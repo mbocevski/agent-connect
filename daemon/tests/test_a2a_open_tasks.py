@@ -17,6 +17,7 @@ from a2a.server.events import EventQueue
 from a2a.types import Message, Part, Role
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
+from agentconnect.a2a_adapter import adapter as adapter_module
 from agentconnect.a2a_adapter.open_tasks import PER_GROUP, PER_PEER, TOTAL, OpenTasks, Turn
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor
@@ -244,11 +245,84 @@ async def test_a_gone_members_queue_doesnt_hold_up_the_group_again(host: Host) -
     await host.greeted(peer, "one")
 
 
-async def test_a_member_that_goes_from_a_group_that_isnt_held_up_is_still_heard(host: Host) -> None:
-    peer = "ac:v0:busy"
-    await host.queue("one", peer, 1)
+def _thinks(host: Host, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """The agent answers "think" once the event is set, anything else at once."""
+    answers, go = host.executor.execute, asyncio.Event()
+
+    async def execute(context: RequestContext, queue: EventQueue) -> None:
+        if context.message is not None and context.message.parts[-1].text == "think":
+            host.executor.record(context)
+            await go.wait()
+        await answers(context, queue)
+
+    monkeypatch.setattr(host.executor, "execute", execute)
+    return go
+
+
+@pytest.mark.parametrize("event", ["member_removed", "member_left"])
+async def test_what_a_member_sent_while_the_agent_answers_another_still_arrives(
+    host: Host, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    go = _thinks(host, monkeypatch)
+    thinks = asyncio.create_task(host.deliver(delivery("one", "ac:v0:a", "think", "think")))
+    await host.executor.wait_for(1, SOON)
+    await host.adapter.on_event(None, _gone("one", event, "ac:v0:c"))
+    go.set()
+    assert await asyncio.wait_for(thinks, SOON) is DeliveryResult.ACK
+    before = len(host.executor.received)
+    await host.greeted("ac:v0:c", "one")
+    assert len(host.executor.received) == before + 1
+
+
+async def test_what_a_member_sent_before_it_left_by_itself_still_arrives(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _thinks(host, monkeypatch)
+    peer = "ac:v0:c"
+    thinks = asyncio.create_task(host.deliver(delivery("one", peer, "think", "think")))
+    await host.executor.wait_for(1, SOON)
     await host.adapter.on_event(None, _gone("one", "member_left", peer))
+    # The agent has that one: it doesn't come again.
+    assert await asyncio.wait_for(thinks, SOON) is DeliveryResult.ACK
+    before = len(host.executor.received)
     await host.greeted(peer, "one")
+    assert len(host.executor.received) == before + 1
+
+
+@pytest.mark.parametrize("event", ["member_removed", "member_left"])
+async def test_what_a_gone_member_sent_keeps_nothing_open(host: Host, event: str) -> None:
+    peer = "ac:v0:busy"
+    await host.adapter.on_event(None, _gone("one", event, peer))
+    # More than its share: each reaches the agent, and none stays open.
+    await asyncio.wait_for(host.queue("one", peer, PER_PEER + 2), SOON)
+    assert host.waits() == PER_PEER + 2
+    await _until(lambda: not host.adapter._open._counted and host.connections() == 0)
+
+
+async def test_a_gone_members_message_at_a_limit_is_dropped_not_kept_waiting(host: Host) -> None:
+    peer = "ac:v0:busy"
+    host.queue("two", peer, PER_PEER)
+    await host.executor.wait_for(PER_PEER, SOON)
+    await host.adapter.on_event(None, _gone("one", "member_left", peer))
+    await asyncio.wait_for(host.queue("one", peer, 2), SOON)
+    assert host.waits() == PER_PEER
+    assert not host.adapter._open._waiting
+
+
+async def test_an_agent_that_never_answers_a_gone_member_holds_nobody_up(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(adapter_module, "GONE_ANSWER_TIMEOUT", 0.2)
+    _thinks(host, monkeypatch)
+    peer = "ac:v0:busy"
+    await host.adapter.on_event(None, _gone("one", "member_left", peer))
+    for i in range(3):
+        last = host.deliver(delivery("one", peer, f"think-{i}", "think"))
+        assert await asyncio.wait_for(last, SOON) is DeliveryResult.ACK
+    # The agent got the first; the ones after it would take as long again.
+    assert len(host.executor.received) == 1
+    assert capfd.readouterr().err.count("a2a_message_dropped") == 2
+    await host.greeted("ac:v0:c", "one")
 
 
 async def test_an_agent_that_never_answers_lets_go_of_a_gone_member(
@@ -291,7 +365,7 @@ async def _fill(tasks: OpenTasks, group: str, peers: int, each: int) -> list[Tur
     return turns
 
 
-async def _waits(tasks: OpenTasks, group: str, peer: str) -> asyncio.Task[None]:
+async def _waits(tasks: OpenTasks, group: str, peer: str) -> asyncio.Task[bool]:
     """A message that is over a limit."""
     begun = asyncio.create_task(tasks.turn(group, peer).begin())
     await asyncio.sleep(0)

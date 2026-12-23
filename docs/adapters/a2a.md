@@ -481,9 +481,22 @@ If the agent never finishes, you can free a group without a restart: remove
 the member whose messages are open, or leave the group. What that member, or
 the group, has open ends then: its connections are closed, it no longer counts,
 and what the agent still says about those tasks reaches nobody. The agent isn't
-told to stop working on them. If the group was waiting, for a limit or for an
-agent that doesn't answer, what the member had sent before it went is dropped
-(`a2a_message_dropped` in the log), and the group's next messages go on.
+told to stop working on them.
+
+What a member had sent before it went still goes to the agent, but doesn't stay
+open and can't hold up the group for long: the group sees the agent's first answer, and then
+the connection is closed. The rest is dropped if:
+
+- one of the member's messages was waiting at a limit when it went, or reaches
+  one later;
+- the agent was still working on its first answer to the member when somebody
+  removed it;
+- the agent takes more than 60 seconds for its first answer to a message of the
+  member that is gone.
+
+The log says `a2a_message_dropped` for each message dropped. The audit log has
+it as delivered all the same: it records what the policy let through to the
+adapter, not what the agent got.
 
 Several peers together can still reach the total. The agent then stays
 reachable, but the groups that have a message open share what comes free, the

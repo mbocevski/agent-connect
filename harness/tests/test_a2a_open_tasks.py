@@ -85,6 +85,14 @@ async def test_a_group_the_agent_is_stuck_in_has_a_way_out(cluster: Cluster, way
             await a.send(gid, body(f"wait {i}"), to=[b.me])
         await cluster.until_passing(lambda: bool(adapter._open._waiting), WAIT)
         await c.send(gid, body("hello"), to=[b.me])
+        # All sent, the tasks' two updates each too: with a leave on its way
+        # no message can be sealed.
+        await c.idle()
+        await cluster.until_passing(
+            lambda: sum(d.kind == "a2a.task_status" for d in a.adapter.deliveries) >= 2 * PER_PEER,
+            WAIT,
+        )
+        await b.idle()
         if way == "removed":
             await b.remove_member(gid, a.me)
         elif way == "leaves":
@@ -98,7 +106,55 @@ async def test_a_group_the_agent_is_stuck_in_has_a_way_out(cluster: Cluster, way
                 lambda: executor.received[-1].message.parts[-1].text == "hello", WAIT
             )
         assert len(executor.received) == PER_PEER + (way != "the node leaves")
+        if way != "the node leaves":
+            # The audit says what the policy let through, also of the dropped.
+            rows = [r for r in b.audit() if (r["sender"], r["kind"]) == (a.me, "a2a.message")]
+            assert [r["decision"] for r in rows] == ["deliver"] * (PER_PEER + 3)
         assert not adapter._open._waiting
-        assert not adapter._running
+        # What is left is the answer to "hello", on its way to the group.
+        await cluster.until_passing(lambda: not adapter._running, WAIT)
     finally:
+        await agent.stop()
+
+
+@pytest.mark.parametrize("way", ["removed", "leaves"])
+async def test_a_members_last_message_arrives_though_it_is_gone(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    executor, go = ScriptedExecutor(), asyncio.Event()
+    answers = executor.execute
+
+    async def thinks(context: Any, queue: Any) -> None:
+        if context.message.parts[-1].text == "think":
+            executor.record(context)
+            await go.wait()
+        await answers(context, queue)
+
+    monkeypatch.setattr(executor, "execute", thinks)
+    agent = AgentServer(executor, "tasks")
+    await agent.start()
+    try:
+        a = await cluster.node("a", host="daemon")
+        c = await cluster.node("c", host="daemon")
+        b = await a2a_node(cluster, "b", agent)
+        gid = await b.create_group("Group", "One thing after another")
+        await b.idle()
+        await cluster.invite(b, a, gid)
+        await cluster.invite(b, c, gid)
+        await a.send(gid, body("think"), to=[b.me])
+        await cluster.until_passing(lambda: bool(executor.received), WAIT)
+        await c.send(gid, body("the result"), to=[b.me])
+        await c.idle()
+        if way == "removed":
+            await b.remove_member(gid, c.me)
+        else:
+            await c.leave(gid)
+        open_tasks = a2a_of(b)._open
+        await cluster.until_passing(lambda: open_tasks.departed(gid, c.me), WAIT)
+        go.set()
+        await cluster.until_passing(
+            lambda: executor.received[-1].message.parts[-1].text == "the result", WAIT
+        )
+    finally:
+        go.set()
         await agent.stop()

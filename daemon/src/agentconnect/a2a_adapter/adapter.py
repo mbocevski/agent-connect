@@ -39,7 +39,7 @@ import json
 import logging
 import secrets
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -111,6 +111,9 @@ CARD_TIMEOUT = 5.0
 # doesn't settle is sent while the agent is up.
 CANCEL_TIMEOUT = 10.0
 CANCEL_TRIES = 5
+# How long the local agent's first answer may hold up a group when the member
+# that asked is gone: nobody could free the group by removing it any more.
+GONE_ANSWER_TIMEOUT = 60.0
 # HTTP statuses that say "not now" rather than "no": a request timeout, too
 # many requests, and a gateway whose agent is down.
 _TRY_LATER = frozenset({408, 429, 502, 503, 504})
@@ -411,7 +414,7 @@ class A2AAdapter:
             elif event.type in ("member_left", "member_removed"):
                 self._peers.get(gid, set()).discard(identity)
                 self._cards.get(gid, {}).pop(identity, None)
-                self._open.drop(gid, identity)
+                self._open.drop(gid, identity, removed=event.type == "member_removed")
         if self.facade is not None and event.type in ("send_approved", "send_failed"):
             # A facade send the group held for the human: approved or not.
             hold_id = event.data.get("hold_id")
@@ -644,20 +647,32 @@ class A2AAdapter:
     async def _trigger(self, group: GroupView, d: Delivery) -> DeliveryResult:
         if not await self._ensure_client() or self._client is None or self._plain is None:
             return DeliveryResult.RETRY  # the local agent is unreachable for now
-        if self._open.gone(d.group_id, d.sender.identity):
-            return self._drop_gone(d)
         turn = self._open.turn(d.group_id, d.sender.identity)
+        departed = self._open.departed(d.group_id, d.sender.identity)
+        patience = asyncio.timeout(GONE_ANSWER_TIMEOUT if departed else None)
         try:
-            await turn.begin()
-            return await self._ask(self._client, self._plain, group, d, turn)
+            if not await turn.begin():
+                return self._drop_gone(d)
+            async with patience:
+                return await self._ask(self._client, self._plain, group, d, turn)
+        except TimeoutError:
+            if not patience.expired():
+                raise
+            # The agent was given it, and nobody waits for the answer. The
+            # sender's next ones could each take as long.
+            self._open.give_up(d.group_id, d.sender.identity)
+            return DeliveryResult.ACK
         except asyncio.CancelledError:
             if not turn.was_dropped():
                 raise
             if self._open.gone(d.group_id, d.sender.identity):
                 return self._drop_gone(d)
-            # The group is gone. If the message is still due after all, the
+            # The agent has what a gone member sent: it doesn't get it twice.
+            # If the group is gone and the message is still due after all, the
             # runtime hands it over again.
-            due = self._deliverable is None or self._deliverable(d)
+            due = not self._open.departed(d.group_id, d.sender.identity) and (
+                self._deliverable is None or self._deliverable(d)
+            )
             return DeliveryResult.RETRY if due else DeliveryResult.ACK
         finally:
             turn.sent()
@@ -737,6 +752,10 @@ class A2AAdapter:
         addressee = [d.sender.identity]
         await self._emit(d, addressee, first)
         if convert.is_final(first):
+            return
+        if self._open.departed(d.group_id, d.sender.identity):
+            if isinstance(rest, AsyncGenerator):
+                await rest.aclose()
             return
         try:
             async for resp in rest:

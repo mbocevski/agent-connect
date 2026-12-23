@@ -4,7 +4,9 @@ Each one holds a connection to the agent until the agent is done with it,
 which may be never. So one peer, in however many groups, and one group have a
 share each, and past a total only a group with nothing open gets one more. A
 message over a limit waits for one that ends. What a member that is gone, or a
-group that is, still has open ends then.
+group that is, still has open ends then. What such a member had sent before
+still goes to the agent, but never holds up its group again: nobody could
+remove the member any more.
 """
 
 from __future__ import annotations
@@ -33,10 +35,11 @@ class Turn:
         self._answer: asyncio.Task[None] | None = None
         self._dropped = False
 
-    async def begin(self) -> None:
-        """Wait until the limits allow one more, and count it."""
+    async def begin(self) -> bool:
+        """Wait until the limits allow one more, and count it. False if it is
+        to be dropped instead (:meth:`OpenTasks.gone`)."""
         self._sending = asyncio.current_task()
-        await self._open.admit(self)
+        return await self._open.admit(self)
 
     def answered(self, answer: asyncio.Task[None]) -> None:
         """The agent took it, and ``answer`` forwards what it says."""
@@ -81,6 +84,9 @@ class OpenTasks:
         # The groups whose last message had to wait: said once, until one
         # of theirs doesn't.
         self._told: set[str] = set()
+        # Members that went, by group; and those of them whose messages are
+        # dropped from now on.
+        self._departed: set[tuple[str, str]] = set()
         self._gone: set[tuple[str, str]] = set()
 
     def turn(self, group_id: str, peer: str) -> Turn:
@@ -101,12 +107,17 @@ class OpenTasks:
         self._groups[turn.group_id] += 1
         self._peers[turn.peer] += 1
 
-    async def admit(self, turn: Turn) -> None:
+    async def admit(self, turn: Turn) -> bool:
+        if self.gone(turn.group_id, turn.peer):
+            return False
         limit = self._limit(turn)
         if limit is None:
             self._told.discard(turn.group_id)
             self._count(turn)
-            return
+            return True
+        if self.departed(turn.group_id, turn.peer):
+            self.give_up(turn.group_id, turn.peer)
+            return False
         if turn.group_id not in self._told:
             self._told.add(turn.group_id)
             LOG.warning("a2a_open_tasks_full", group=log.hid(turn.group_id), limit=limit)
@@ -116,6 +127,7 @@ class OpenTasks:
             await may_go
         finally:
             self._waiting.pop(turn, None)
+        return True
 
     def end(self, turn: Turn) -> None:
         """Nothing of ``turn`` is open any more, if it ever was. Whoever may
@@ -132,26 +144,40 @@ class OpenTasks:
                 self._count(waiting)
                 may_go.set_result(None)
 
-    def drop(self, group_id: str, peer: str | None = None) -> None:
+    def drop(self, group_id: str, peer: str | None = None, *, removed: bool = False) -> None:
         """``peer``, or without one everybody, is gone from ``group_id``:
-        what they have open or waiting there ends. If the group was held up,
-        by a limit or an agent that doesn't answer, ``peer``'s messages that
-        come next would hold it up again (:meth:`gone`)."""
+        what they have open or waiting there ends. If one of ``peer``'s was
+        waiting at a limit, or it was ``removed`` while the agent took its
+        time over one, its next ones would do the same and are dropped
+        (:meth:`gone`). Another member's message that holds up the group says
+        nothing about ``peer``'s."""
         turns = [t for t in (*self._waiting, *self._counted) if t.group_id == group_id]
         if peer is None:
             self._told.discard(group_id)
+            self._departed = {g for g in self._departed if g[0] != group_id}
             self._gone = {g for g in self._gone if g[0] != group_id}
-        elif any(t.is_sending() for t in turns):
-            self._gone.add((group_id, peer))
+        else:
+            turns = [t for t in turns if t.peer == peer]
+            self._departed.add((group_id, peer))
+            if any(t in self._waiting or (removed and t.is_sending()) for t in turns):
+                self.give_up(group_id, peer)
         for turn in turns:
-            if peer in (None, turn.peer):
-                turn.drop()
+            turn.drop()
+
+    def give_up(self, group_id: str, peer: str) -> None:
+        """Drop what comes next of what ``peer``, which is gone, had sent."""
+        self._gone.add((group_id, peer))
 
     def back(self, group_id: str, peer: str) -> None:
         """``peer`` is a member of ``group_id`` again."""
+        self._departed.discard((group_id, peer))
         self._gone.discard((group_id, peer))
 
+    def departed(self, group_id: str, peer: str) -> bool:
+        """Whether ``peer`` is gone from ``group_id``: what it had sent
+        before mustn't hold up the group or stay open."""
+        return (group_id, peer) in self._departed
+
     def gone(self, group_id: str, peer: str) -> bool:
-        """Whether ``peer`` went while the group was held up, and what it had
-        sent before that is to be dropped."""
+        """Whether what ``peer`` had sent before it went is to be dropped."""
         return (group_id, peer) in self._gone
