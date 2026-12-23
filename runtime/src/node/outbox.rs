@@ -1653,6 +1653,53 @@ pub(super) mod tests {
         );
     }
 
+    /// A succession commit that fails for good, its group out of sync: the
+    /// worker has the pair due again and tells the human, but only of the
+    /// round's first failure.
+    #[tokio::test]
+    async fn a_failed_succession_commit_is_due_again_and_told_once() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(&node, "UPDATE groups SET out_of_sync = 1");
+        let due = || {
+            query(
+                &node,
+                "SELECT json_extract(value, '$.due') FROM kv WHERE key LIKE 'succession/due/%'",
+            )
+        };
+        let told = || {
+            query(
+                &node,
+                "SELECT json_extract(data, '$.intent'), json_extract(data, '$.code') \
+                 FROM events WHERE type = 'commit_failed'",
+            )
+        };
+        let mut before = due();
+        assert_eq!(before, Vec::<Vec<SqlValue>>::new());
+        for _ in 0..2 {
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO outbox (kind, group_id, payload, created_at) VALUES ('commit', \
+                     '{group}', '{{\"intent\": {{\"type\": \"succession\", \
+                     \"old_owner\": \"o\", \"new_owner\": \"n\"}}}}', 0)"
+                ),
+            );
+            step(&node).await;
+            assert_eq!(
+                query(&node, "SELECT state FROM outbox ORDER BY seq DESC LIMIT 1"),
+                [[SqlValue::Text("failed".into())]]
+            );
+            assert_eq!(
+                told(),
+                [["succession", "out_of_sync"].map(|s| SqlValue::Text(s.into()))]
+            );
+            let after = due();
+            assert_eq!(after.len(), 1);
+            assert_ne!(after, before, "each failure sets a later try");
+            before = after;
+        }
+    }
+
     /// A node that stopped has no store to read: the queue's reads and the
     /// worker's are the store's error, and a row is held.
     #[tokio::test]

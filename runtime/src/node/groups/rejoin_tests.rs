@@ -188,6 +188,35 @@ fn a_rejoin_tells_what_it_drops_from_the_held() {
     assert_eq!(told, [json!([1])]);
 }
 
+/// A succession commit queued in the old membership fails with it, and the
+/// human hears so.
+#[test]
+fn a_rejoin_fails_the_old_memberships_succession_commit() {
+    let (_dir, node, group) = node();
+    let intent = json!({"intent": {"type": "succession", "old_owner": "o", "new_owner": "n"}});
+    set_up(
+        &node,
+        &json!([
+            ["DELETE FROM outbox", []],
+            [
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', ?, ?, 0)",
+                [group, intent.to_string()]
+            ]
+        ]),
+    );
+    rejoin(&node, &group, "Again", "", "");
+    let told = rows(
+        &node,
+        "SELECT json_extract(data, '$.intent'), json_extract(data, '$.code') FROM events \
+         WHERE type = 'commit_failed'",
+        &[],
+    );
+    assert_eq!(told, [json!(["succession", "rejoined"])]);
+    let left = rows(&node, "SELECT kind, state FROM outbox", &[]);
+    assert_eq!(left, [json!(["commit", "failed"])]);
+}
+
 /// Each case does to the group's record what the Python engine recorded.
 #[test]
 fn a_rejoin_does_what_the_python_records() {

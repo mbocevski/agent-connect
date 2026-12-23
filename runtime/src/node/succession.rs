@@ -629,6 +629,12 @@ mod tests {
         assert!(due().is_some());
         assert!(woken(&node), "the timer is woken");
         assert_eq!(failed(), Ok(false), "a later one");
+        // A group that can't be read isn't taken for one that ended.
+        let before = due();
+        node.tx(|tx| tx.execute("ALTER TABLE groups RENAME TO gone", &[]))
+            .unwrap();
+        assert!(failed().is_err());
+        assert_eq!(due(), before);
     }
 
     fn woken(node: &Native) -> bool {
