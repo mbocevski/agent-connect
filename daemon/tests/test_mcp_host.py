@@ -10,6 +10,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -504,6 +505,60 @@ def test_what_the_node_logs_goes_to_the_log_file(tmp_path: Path) -> None:
     (record,) = started()
     assert (record["logger"], record["level"]) == ("agentconnect.node", "info")
     assert "daemon_started" not in err
+
+
+# Three processes' starts and ends, on a loaded machine; a stuck end has its own limit.
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("ends", ["eof", "SIGTERM", "SIGINT"])
+def test_the_process_ends_cleanly_with_calls_in_flight(tmp_path: Path, ends: str) -> None:
+    """The real command, ended again and again as its tools read, send and
+    wait: with 0 each time, killed by no signal, and the directory is free for
+    the next. A crash at the end of Python shows only in a process of its own."""
+    data = tmp_path / "data"
+    config = tmp_path / "config.toml"
+    config.write_text('[daemon]\nkeystore = "file"\n', encoding="utf-8")
+    command = [sys.executable, "-c", "from agentconnect.cli import app; app()", "mcp"]
+    command += ["--data-dir", str(data), "--relay", "ws://127.0.0.1:9/", "--config", str(config)]
+    client = {"name": "test", "version": "0"}
+    hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+
+    def line(method: str, params: dict[str, Any], n: int | None = None) -> str:
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        return json.dumps(message if n is None else {**message, "id": n}) + "\n"
+
+    def call(n: int, tool: str, **arguments: Any) -> str:
+        return line("tools/call", {"name": f"agentconnect_{tool}", "arguments": arguments}, n)
+
+    for _ in range(3):
+        with subprocess.Popen(
+            command,
+            env={**os.environ, "AC_DATA_DIR": ""},
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            assert proc.stdin is not None
+            assert proc.stdout is not None
+            proc.stdin.write(line("initialize", hello, 0) + line("notifications/initialized", {}))
+            proc.stdin.write(call(1, "create_group", purpose="Busy"))
+            proc.stdin.flush()
+            proc.stdout.readline()
+            group = json.loads(proc.stdout.readline())["result"]["structuredContent"]["group_id"]
+            busy = [call(2, "wait", timeout_s=300)]
+            busy += [call(n, "send", group=group, text="m") for n in range(3, 43)]
+            busy += [call(n, "groups") for n in range(43, 143)]
+            proc.stdin.write("".join(busy))
+            proc.stdin.flush()
+            first = proc.stdout.readline()
+            if ends != "eof":
+                proc.send_signal(signal.Signals[ends])
+            out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 0, err
+        answers = [json.loads(answer) for answer in [first, *out.splitlines()]]
+        # The wait at least was in flight until the end, which cut it off.
+        assert 2 not in {answer["id"] for answer in answers if "result" in answer}
+        DataDirLock(data).release()
 
 
 #: ``agentconnect mcp`` with a panic on another thread once its node runs.
