@@ -10,7 +10,7 @@ use crate::inbound::Failure;
 use crate::inbound::Kind;
 #[cfg(any(test, feature = "testing"))]
 use crate::platform::Failpoints as _;
-use crate::platform::{Timer, Transport};
+use crate::platform::{FailpointError, Timer, Transport};
 
 /// A crash at a failpoint is the whole node's, as a killed process's is: its
 /// other workers find the databases gone and write nothing more, instead of
@@ -34,6 +34,64 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self.failpoints
     }
 
+    /// **Tests only**: arm a failpoint of the core ([`agentconnect_core::failpoint`])
+    /// for one pass: its transaction fails with a storage error, or panics.
+    ///
+    /// # Errors
+    ///
+    /// The core has no failpoint of that name; the node is stopped.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn arm_core_for_tests(
+        &self,
+        name: &str,
+        action: agentconnect_core::failpoint::Action,
+    ) -> Result<(), String> {
+        let databases = self.databases().ok_or("stopped")?;
+        databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failpoints()
+            .arm(name, action, 1)
+            .map_err(|e| e.to_string())
+    }
+
+    /// **Tests only**: the failpoints that fired, in order: the node's, then
+    /// its core's as `core.<point>` (none once the node is cut off).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fired_for_tests(&self) -> Vec<String> {
+        let mut fired = self.failpoints.fired();
+        if let Some(databases) = self.databases() {
+            let core = databases
+                .client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .failpoints()
+                .fired();
+            fired.extend(core.into_iter().map(|p| format!("core.{p}")));
+        }
+        fired
+    }
+
+    /// Pass the failpoint `name`.
+    ///
+    /// # Errors
+    ///
+    /// In a test that armed it to fail.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn hit(&self, name: &str) -> Result<(), FailpointError> {
+        let _cut = CutOff(self);
+        self.failpoints.hit(name)
+    }
+
+    /// No failpoints: a native build.
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline]
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+    pub(super) fn hit(&self, _name: &str) -> Result<(), FailpointError> {
+        Ok(())
+    }
+
     /// Pass the failpoint `<path>.<step>`.
     ///
     /// # Errors
@@ -41,14 +99,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// In a test that armed it to fail: a transient failure.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn failpoint(&self, path: &str, step: &str) -> Result<(), Failure> {
-        let _cut = CutOff(self);
-        self.failpoints
-            .hit(&format!("{path}.{step}"))
-            .map_err(|_| Failure {
-                kind: Kind::Transient,
-                group_id: None,
-                reason: "FailpointError".into(),
-            })
+        self.hit(&format!("{path}.{step}")).map_err(|_| Failure {
+            kind: Kind::Transient,
+            group_id: None,
+            reason: "FailpointError".into(),
+        })
     }
 
     /// No failpoints: a native build.
@@ -62,8 +117,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
 impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     /// The failpoints around the transaction's commit: `<path>.in_tx` now,
-    /// at the end of its body, and `<path>.after_tx` right after the commit,
-    /// before anything that follows it ([`Node::transact`]).
+    /// at the end of its body, and `<path>.after_tx` right after the commit:
+    /// a crash there comes before anything that follows the commit, a
+    /// failure is answered once that has run ([`Node::transact`]).
     ///
     /// # Errors
     ///

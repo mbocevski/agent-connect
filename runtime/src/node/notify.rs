@@ -120,7 +120,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Notifying for Host<T, M> {
             .collect())
     }
 
+    /// Read as a group's event is about to be handed over: its failpoint
+    /// before that is here.
     fn view(&self, group_id: &str) -> Result<Option<Json>, Failure> {
+        self.node()?.failpoint("event", "after_record")?;
         self.tx(|tx| view(tx, group_id))
     }
 
@@ -128,10 +131,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Notifying for Host<T, M> {
         self.adapters.get(adapter).map(|e| e.handlers.as_ref())
     }
 
+    /// An event the adapter took is marked in it: the failpoint between the
+    /// two is here.
     fn transaction(
         &self,
         body: &mut dyn FnMut(&dyn Marks) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
+        self.node()?.failpoint("event", "after_notify")?;
         let mut failed = None;
         let out = self.tx(|tx| {
             let marks = InTx {

@@ -91,9 +91,8 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
             .get(&format!("join/{invite_id}"))
             .map_err(|_| Unread)
     }
-    /// The node arms no failpoints.
-    fn failpoint(&self, _: &str) -> Result<(), FailpointError> {
-        Ok(())
+    fn failpoint(&self, name: &str) -> Result<(), FailpointError> {
+        self.node.hit(name)
     }
     fn join(
         &self,
@@ -136,13 +135,20 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     }
     /// The body in a node transaction under `scope`: its events are told,
     /// its secrets deleted and its wakes run once it commits, and the SAS
-    /// runs a rejoin ended are put back if it rolls back.
+    /// runs a rejoin ended are put back if it rolls back. A join's, which has
+    /// a scope, passes the failpoints around its commit.
     fn apply(
         &self,
         scope: Option<&str>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        self.node.transact(scope, |t| body(&NodeJoinTx { t }))
+        self.node.transact(scope, |t| {
+            body(&NodeJoinTx { t })?;
+            if scope.is_some() {
+                t.failpoints("welcome")?;
+            }
+            Ok(())
+        })
     }
     fn ack(&self, msg_id: &str) {
         self.node.send_ack(msg_id);

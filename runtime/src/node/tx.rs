@@ -590,10 +590,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.leave_scope(saved);
         }
         let done = done.map_err(|e| failed.take().unwrap_or_else(|| storage(e)))?;
+        // A crash there ends it here; a failure is the caller's, once what
+        // follows the commit has run, as nothing between the two can fail.
         #[cfg(any(test, feature = "testing"))]
-        if let Some(path) = after_tx.take() {
-            self.failpoint(&path, "after_tx")?;
-        }
+        let failed_after = after_tx
+            .take()
+            .map_or(Ok(()), |path| self.failpoint(&path, "after_tx"));
         // Committed: the groups found gone are forgotten, then the adapters
         // hear about its events, then the delivery workers and the outbox
         // wake, in that order, and each step runs whatever an earlier one
@@ -639,6 +641,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if outbox.get() {
             self.wake_outbox();
         }
+        #[cfg(any(test, feature = "testing"))]
+        failed_after?;
         Ok(done)
     }
 }
