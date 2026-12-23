@@ -306,6 +306,33 @@ pub(super) fn commit_votes<T: Transport + 'static, M: Timer + 'static>(
     })
 }
 
+/// A succession commit that failed for good (`Engine._succession_failed`),
+/// over the transaction it is given: it is tried again while its round
+/// lasts. Whether the human is to hear of it; always in a group that is no
+/// longer active, where nothing is tried again.
+///
+/// # Errors
+///
+/// The store's, or the port a seam waits for.
+pub(super) fn commit_failed<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    intent: &Json,
+) -> Result<bool, Failure> {
+    let host = SuccessionNode::new(t);
+    let heard = {
+        let mut tx = t.lend();
+        match crate::store::groups::get(&**tx, group_id) {
+            Ok(Some(group)) if group.status == "active" => {
+                crate::succession::commit_failed(&host, &mut **tx, group_id, intent)
+            }
+            Ok(_) => Ok(true),
+            Err(e) => Err(e),
+        }
+    };
+    settled(heard, host.seam())
+}
+
 /// The group timer's check of `group_id` (`Succession.check`), over the
 /// transaction it is given: a pair at the quorum whose delay is
 /// over has its commit queued, and the outbox is woken once that commits.
@@ -575,6 +602,39 @@ mod tests {
         node.tx(|tx| crate::store::succession::put(tx, &row))
             .unwrap();
         vote.to_json()
+    }
+
+    /// A succession commit that failed for good in a group that ended is told
+    /// and leaves nothing to try again; in an active one it is tried again.
+    #[tokio::test]
+    async fn a_failed_succession_is_tried_again_only_in_an_active_group() {
+        let (_dir, node, group) = node();
+        let intent = crate::pyjson::loads(
+            br#"{"type": "succession", "old_owner": "o", "new_owner": "n", "round": 0}"#,
+            4,
+        )
+        .unwrap();
+        let failed = || node.transact(None, |t| commit_failed(t, &group, &intent));
+        let due = || {
+            let key = format!("succession/due/{group}");
+            node.tx(|tx| kv::get(tx, &key)).unwrap()
+        };
+        node.tx(|tx| tx.execute("UPDATE groups SET status = 'left'", &[]))
+            .unwrap();
+        assert_eq!(failed(), Ok(true));
+        assert_eq!(due(), None);
+        node.tx(|tx| tx.execute("UPDATE groups SET status = 'active'", &[]))
+            .unwrap();
+        assert_eq!(failed(), Ok(true), "the first in the round");
+        assert!(due().is_some());
+        assert!(woken(&node), "the timer is woken");
+        assert_eq!(failed(), Ok(false), "a later one");
+        // A group that can't be read isn't taken for one that ended.
+        let before = due();
+        node.tx(|tx| tx.execute("ALTER TABLE groups RENAME TO gone", &[]))
+            .unwrap();
+        assert!(failed().is_err());
+        assert_eq!(due(), before);
     }
 
     fn woken(node: &Native) -> bool {

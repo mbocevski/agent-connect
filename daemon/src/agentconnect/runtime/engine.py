@@ -1568,6 +1568,7 @@ class Engine:
         # Own floor grants a crash left pending although their send is over;
         # their events are recorded, and the renotify after the replay tells them.
         self.floor.reconcile()
+        self.succession.recover()
         # A join recorded as done whose secret a crash left in the keystore.
         self._forget_join_secrets()
         # SAS runs don't survive a restart: their queued messages never go out.
@@ -6236,6 +6237,8 @@ class Engine:
             if intent.get("type") in ("remove", "remove_instances"):
                 # The removal that ends a rule's connection: the human hears.
                 self.rules.removal_failed(row.group_id, str(intent.get("identity")), code)
+            if intent.get("type") == "succession" and not self._succession_failed(row, intent):
+                return
             # (An approved knock's Add failing is the human's
             # knock_approval_failed, not the agent's to hear.)
             await self.emit(
@@ -6245,6 +6248,15 @@ class Engine:
                 intent=intent.get("type"),
                 code=code,
             )
+
+    def _succession_failed(self, row: OutboxRow, intent: dict[str, Any]) -> bool:
+        """A succession commit failed for good: it is tried again while its
+        round lasts. Whether the human is to hear of it; always in a group
+        that is no longer active, where nothing is tried again."""
+        group = self.store.group(row.group_id or "")
+        if group is None or group.status != "active":
+            return True
+        return self.succession.commit_failed(group.group_id, intent)
 
     @staticmethod
     def _knock_row(row: OutboxRow) -> bool:

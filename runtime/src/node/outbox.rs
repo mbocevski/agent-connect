@@ -209,6 +209,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         .map_err(stop_of)
     }
 
+    /// A succession commit failed for good
+    /// (`Engine._succession_failed`), in a transaction of its own: whether
+    /// the human is to hear of it.
+    pub(super) fn outbox_succession_failed(
+        &self,
+        group_id: &str,
+        intent: &Json,
+    ) -> Result<bool, Stop> {
+        self.transact(None, |t| {
+            super::succession::commit_failed(t, group_id, intent)
+        })
+        .map_err(stop_of)
+    }
+
     /// One short transaction of the store, its failure retried.
     pub(super) fn outbox_stored<R>(
         &self,
@@ -487,6 +501,10 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
 
     fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop> {
         self.node.outbox_removal_failed(group_id, identity, code)
+    }
+
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop> {
+        self.node.outbox_succession_failed(group_id, intent)
     }
 
     fn emit<'a>(
@@ -1633,6 +1651,53 @@ pub(super) mod tests {
             [vec![SqlValue::Text("revoked".into()), SqlValue::Integer(1)]],
             "still ending, never ended by a failed removal"
         );
+    }
+
+    /// A succession commit that fails for good, its group out of sync: the
+    /// worker has the pair due again and tells the human, but only of the
+    /// round's first failure.
+    #[tokio::test]
+    async fn a_failed_succession_commit_is_due_again_and_told_once() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(&node, "UPDATE groups SET out_of_sync = 1");
+        let due = || {
+            query(
+                &node,
+                "SELECT json_extract(value, '$.due') FROM kv WHERE key LIKE 'succession/due/%'",
+            )
+        };
+        let told = || {
+            query(
+                &node,
+                "SELECT json_extract(data, '$.intent'), json_extract(data, '$.code') \
+                 FROM events WHERE type = 'commit_failed'",
+            )
+        };
+        let mut before = due();
+        assert_eq!(before, Vec::<Vec<SqlValue>>::new());
+        for _ in 0..2 {
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO outbox (kind, group_id, payload, created_at) VALUES ('commit', \
+                     '{group}', '{{\"intent\": {{\"type\": \"succession\", \
+                     \"old_owner\": \"o\", \"new_owner\": \"n\"}}}}', 0)"
+                ),
+            );
+            step(&node).await;
+            assert_eq!(
+                query(&node, "SELECT state FROM outbox ORDER BY seq DESC LIMIT 1"),
+                [[SqlValue::Text("failed".into())]]
+            );
+            assert_eq!(
+                told(),
+                [["succession", "out_of_sync"].map(|s| SqlValue::Text(s.into()))]
+            );
+            let after = due();
+            assert_eq!(after.len(), 1);
+            assert_ne!(after, before, "each failure sets a later try");
+            before = after;
+        }
     }
 
     /// A node that stopped has no store to read: the queue's reads and the

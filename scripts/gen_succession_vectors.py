@@ -878,6 +878,7 @@ class ServiceRun:
         for new in (a2.identity, a3.identity):
             self.run("vote", [g1, new, None], lambda new=new: svc.vote(g1, new, None))
         self.run("status", [g1], lambda: svc.status(g1))
+        self.failures()
         # Succession off: every route refuses.
         del self.world["policies"][g1]["succession"]
         self.changed("off")
@@ -885,6 +886,53 @@ class ServiceRun:
         self.run("withdraw", [g1], lambda: svc.withdraw(g1))
         self.run("present", [self.g2], lambda: svc.present(self.g2))
         self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+
+    def failures(self) -> None:
+        """A succession commit that fails for good, again and again: its pair
+        is committed again after a delay that doubles up to its longest, and
+        the human hears of the first failure in the round."""
+        svc, g1 = self.svc, self.g1
+        a2, a3 = self.admins
+
+        def queued() -> dict[str, Any]:
+            raw = json.loads(self.store.kv_get(f"succession/queued/{g1}") or "{}")
+            return {"type": "succession", **raw}
+
+        def fail(intent: dict[str, Any]) -> None:
+            self.run("commit_failed", [g1, intent], lambda: svc.commit_failed(g1, intent))
+
+        def check() -> None:
+            self.run("check", [g1], lambda: self.in_tx(lambda: svc.check(g1)))
+
+        policy = self.world["policies"][g1]
+        policy["succession"] = {"quorum": 1}
+        self.bump(g1)
+        self.changed("failures")
+        self.run("vote", [g1, a2.identity, None], lambda: svc.vote(g1, a2.identity, None))
+        for _ in range(9):
+            fail(queued())
+            check()  # not due yet
+            self.run("status", [g1], lambda: svc.status(g1))
+            due = json.loads(self.store.kv_get(f"succession/due/{g1}") or "{}")["due"]
+            self.engine.clock = min(due.values())
+            check()  # due: queued again
+        # The human votes again: at once, and the count starts over.
+        fail(queued())
+        self.run("vote", [g1, a2.identity, None], lambda: svc.vote(g1, a2.identity, None))
+        fail(queued())
+        # An intent of an older daemon, without its round or its pair.
+        for keys in (("round",), ("round", "old_owner", "new_owner")):
+            self.run("vote", [g1, a3.identity, None], lambda: svc.vote(g1, a3.identity, None))
+            fail({k: v for k, v in queued().items() if k not in keys})
+        # One that fails after its round ended leaves the new round's alone.
+        self.run("vote", [g1, a2.identity, None], lambda: svc.vote(g1, a2.identity, None))
+        late = queued()
+        self.bump(g1)
+        self.changed("failed late")
+        self.run("vote", [g1, a2.identity, None], lambda: svc.vote(g1, a2.identity, None))
+        fail(late)
+        # A restart: no row in the outbox holds the commit the mark names.
+        self.run("recover", [], lambda: self.in_tx(svc.recover))
 
 
 def _votes(rows: Any) -> Any:

@@ -384,6 +384,13 @@ fn step(h: &Replay, s: &mut Succession, human: &Human<'_>, st: &Value) -> Result
                 "votes": votes.iter().map(|v| json!({"hex": hex(v)})).collect::<Vec<_>>(),
             })
         }
+        "commit_failed" => json!(in_tx(h, |tx| {
+            succession::commit_failed(h, tx, text(0), &Json::from(&a[1]))
+        })?),
+        "recover" => {
+            in_tx(h, |tx| succession::recover(tx))?;
+            Value::Null
+        }
         "after_commit" => {
             succession::after_commit(h, text(0), &a[1])?;
             Value::Null

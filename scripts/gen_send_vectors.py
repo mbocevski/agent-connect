@@ -1910,6 +1910,10 @@ def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one s
     def removal_failed(group_id: str, identity: str, code: str) -> None:
         script.call(f"removal_failed:{group_id}:{identity}:{code}")
 
+    def succession_failed(group_id: str, intent: dict[str, Any]) -> bool:
+        script.call(f"succession_failed:{group_id}:{json.dumps(intent)}")
+        return bool(case["succession_heard"])
+
     async def emit(group_id: str, etype: str, *, cause: str | None = None, **data: Any) -> None:
         # The cause names the event (its id comes from it): never its data.
         named = "" if cause is None else f":cause={cause}"
@@ -1928,6 +1932,7 @@ def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one s
         floor=types.SimpleNamespace(unsent=unsent),
         sas=types.SimpleNamespace(on_send_failed=on_send_failed),
         rules=types.SimpleNamespace(removal_failed=removal_failed),
+        _succession_failed=lambda row, intent: succession_failed(str(row.group_id), intent),
         _pause_outbox=lambda: script.call("pause"),
         _postpone=lambda seq: script.call(f"postpone:{seq}"),
         _await_commit=lambda group_id: script.call(f"await_commit:{group_id}"),
@@ -2027,6 +2032,21 @@ def worker_vectors() -> dict[str, Any]:
             None if r is None else {**r, "payload_text": json.dumps(r["payload"])}
             for r in case["rows"]
         ]
+        cases.append({"case": {**case, "rows": rows}, **_worker_run(json.loads(json.dumps(case)))})
+    # A succession commit that fails: the human hears of it as the succession
+    # says, and of a benign end never.
+    for heard, outcome in ((True, "failed:not_member"), (False, "failed"), (True, "failed:benign")):
+        payload = {"intent": {"type": "succession", "old_owner": "o", "new_owner": "n", "round": 1}}
+        row = {"seq": 1, "kind": "commit", "group_id": APP_GROUP, "payload": payload}
+        case = {
+            "turns": 1,
+            "rows": [row],
+            "outcomes": [outcome],
+            "group_status": "active",
+            "floor_event": None,
+            "succession_heard": heard,
+        }
+        rows = [{**row, "payload_text": json.dumps(payload)}]
         cases.append({"case": {**case, "rows": rows}, **_worker_run(json.loads(json.dumps(case)))})
     return {"cases": cases}
 

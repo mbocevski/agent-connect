@@ -26,6 +26,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
             Err(failure) => tracing::warn!(reason = %failure.reason, "groups_recover_failed"),
         }
+        // A succession commit that failed, and a crash before its next try
+        // was set.
+        if let Err(failure) = self.tx(crate::succession::recover) {
+            tracing::warn!(reason = %failure.reason, "succession_recover_failed");
+        }
         // A join recorded as ended whose secret a crash left in the keystore.
         if let Err(failure) = self.forget_join_secrets() {
             tracing::warn!(reason = %failure.reason, "join_secrets_sweep_failed");
@@ -479,6 +484,38 @@ mod tests {
             // No await since: no worker has run.
             assert_eq!(pending(&*node, &group), want, "{status}");
             node.stop().await;
+        }
+    }
+
+    /// A round marked as having its succession commit queued is free after a
+    /// restart when no queued row is one: another commit of its group, or a
+    /// succession's that ended, isn't. A row that can't be read might be one.
+    #[tokio::test]
+    async fn a_succession_mark_without_its_commit_goes_at_the_start() {
+        use crate::store::kv;
+        for (payload, state, kept) in [
+            (r#"{"intent": {"type": "succession"}}"#, "queued", true),
+            (r#"{"intent": {"type": "succession"}}"#, "failed", false),
+            (r#"{"intent": {"type": "update"}}"#, "queued", false),
+            ("not JSON", "queued", true),
+        ] {
+            let (_dir, node, group) = crate::node::test_support::node();
+            let mark = format!("succession/queued/{group}");
+            node.tx(|tx| {
+                kv::set(tx, &mark, r#"{"round": 1}"#)?;
+                kv::set(tx, "succession/due/other", "{}")?;
+                let row = [&group, payload, state].map(|s| SqlValue::Text(s.to_owned()));
+                tx.execute(
+                    "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                     VALUES ('commit', ?, ?, ?, 0)",
+                    &row,
+                )
+            })
+            .unwrap();
+            node.recover();
+            let left = |key: &str| node.tx(|tx| kv::get(tx, key)).unwrap().is_some();
+            assert_eq!(left(&mark), kept, "{payload} {state}");
+            assert!(left("succession/due/other"), "only marks go");
         }
     }
 }
