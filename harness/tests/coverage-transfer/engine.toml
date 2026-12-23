@@ -285,13 +285,9 @@ note = ""
 ["test_daemon_failures.py::test_a_restart_goes_on_with_a_leave"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_leave_turns.py::test_commits_without_the_leave_dont_restart_the_wait",
-    "testdata/runtime-leaves.json",
-    "harness/tests/test_join_replay.py::test_a_replay_after_a_restart_is_dropped",
-]
+status = "covered"
+covered_by = ["harness/tests/test_leave_turns.py::test_a_restarted_member_goes_on_with_its_leave"]
+candidates = []
 note = ""
 
 ["test_daemon_failures.py::test_a_send_refused_for_now_holds_up_only_its_group"]
