@@ -194,8 +194,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         .map_err(|failure| failure.reason)
     }
 
-    /// Try each group still to erase; whether none is left.
+    /// Try each group still to erase; whether none is left. The failpoint
+    /// `erase.before_core` fails the pass before it reads anything.
     pub(super) fn erase_step(&self) -> bool {
+        if self.failpoint("erase", "before_core").is_err() {
+            return false;
+        }
         let Ok(mut ids) = self.tx(|tx| noted(tx)) else {
             tracing::warn!("groups_to_erase_unknown");
             return false;

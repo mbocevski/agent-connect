@@ -19,6 +19,7 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.keystore import FileKeystore
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.killed_node import opened
 from agentconnect_harness.rust_node import RustNode
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
@@ -53,10 +54,16 @@ def _left_behind(data_dir: Path, group: bytes) -> dict[str, object]:
     return held
 
 
-async def _cut_off(c: RustNode, copy: Path, point: str, action: str) -> None:
-    """Start the stopped ``c`` on ``copy`` of its data in a process of its
-    own, cut off at ``point``."""
-    asked = {
+def _noted(held: dict[str, object]) -> list[object]:
+    """The note of the groups whose keys are still to erase, if there is one."""
+    rows = held["kv"]
+    assert isinstance(rows, list)
+    return [row for row in rows if row[0] == "groups_to_erase"]
+
+
+def _on_a_copy(c: RustNode, copy: Path) -> dict[str, Any]:
+    """What ``killed_node`` needs to open the stopped ``c`` on ``copy`` of its data."""
+    return {
         "tables": {
             **c.tables,
             "daemon": {**c.tables["daemon"], "data_dir": str(copy)},
@@ -66,9 +73,13 @@ async def _cut_off(c: RustNode, copy: Path, point: str, action: str) -> None:
         "seed": c.seed + c.starts,
         "now_secs": c.clock.now().timestamp(),
         "rest_url": c.rest_url,
-        "failpoint": point,
-        "action": action,
     }
+
+
+async def _cut_off(c: RustNode, copy: Path, point: str, action: str) -> None:
+    """Start the stopped ``c`` on ``copy`` of its data in a process of its
+    own, cut off at ``point``."""
+    asked = {**_on_a_copy(c, copy), "failpoint": point, "action": action}
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "agentconnect_harness.killed_node", stdin=asyncio.subprocess.PIPE
     )
@@ -79,6 +90,20 @@ async def _cut_off(c: RustNode, copy: Path, point: str, action: str) -> None:
         if process.returncode is None:
             process.kill()
             await process.wait()
+    await asyncio.wait_for(c.proxy.wait_no_sessions(), WAIT)
+
+
+async def _erased_once_restarted(c: RustNode, copy: Path, gid: str) -> None:
+    """Start the node on ``copy`` again, cut off nowhere: it erases the keys
+    of the group it left."""
+    node = opened(_on_a_copy(c, copy))
+    node.start(deliveries=True)
+    try:
+        async with asyncio.timeout(WAIT):
+            while node._state_fingerprint_for_testing(gid) is not None:  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
+    finally:
+        await node.stop(flush=0)
     await asyncio.wait_for(c.proxy.wait_no_sessions(), WAIT)
 
 
@@ -232,3 +257,13 @@ async def test_a_crash_leaves_what_a_kill_leaves(
     assert {k for k in killed if crashed[k] != killed[k]} == set()
     if point.endswith((".after_core", ".after_tx", ".after_consume")):
         assert killed != before  # it did get as far as that
+    if point == "leave_timeout.after_tx":
+        for action, held in left.items():
+            # Cut off before the keys went: a note says that they still have to.
+            assert gid in str(_noted(held))
+            assert isinstance(held["core group"], tuple)
+            copy = tmp_path / action
+            await _erased_once_restarted(c, copy, gid)
+            after = _left_behind(copy, raw)
+            assert _noted(after) == []
+            assert isinstance(after["core group"], str)
