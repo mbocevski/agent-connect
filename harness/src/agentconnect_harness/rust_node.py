@@ -764,9 +764,18 @@ class RustNode:
     async def connected(self) -> None:
         from agentconnect_harness.cluster import WAIT  # noqa: PLC0415 (a cycle)
 
+        async def linked() -> bool:
+            try:
+                return bool((await self.status())["relay"]["connected"])
+            except ConnectionResetError:
+                # The node closes a connection whose request doesn't come
+                # within 2 s: this process stalled between the two, as on a
+                # loaded machine. Asked again, as it only reads.
+                return False
+
         async def up() -> None:
             # No pulse on the node: polled (TESTING.md).
-            while not (await self.status())["relay"]["connected"]:  # noqa: ASYNC110
+            while not await linked():  # noqa: ASYNC110
                 await asyncio.sleep(POLL)
 
         await asyncio.wait_for(up(), WAIT)
