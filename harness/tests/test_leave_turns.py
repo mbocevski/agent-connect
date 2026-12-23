@@ -4,6 +4,7 @@ epoch changes meanwhile."""
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -12,6 +13,8 @@ from agentconnect.runtime.groups import LEAVE_COMMIT_GRACE_SECS
 from agentconnect_harness.cluster import Cluster, Node
 
 pytestmark = pytest.mark.rust_wired
+
+Cut = Callable[[Node], Awaitable[None]]
 
 #: Less than a turn: with a commit this often, no epoch lasts a whole one.
 BETWEEN_COMMITS = LEAVE_COMMIT_GRACE_SECS - 15
@@ -98,3 +101,52 @@ async def test_a_new_leave_of_a_member_that_came_back_waits_its_turns(cluster: C
     assert c.me in _listed(b, gid)
     await cluster.advance(1)
     await b.wait(lambda: c.me not in _listed(b, gid))
+
+
+async def test_a_restarted_member_goes_on_with_its_leave(
+    cluster: Cluster, partition: Cut, heal: Cut
+) -> None:
+    """c leaves while a, whose turn is the first, is cut off, and b never gets
+    the proposal. c goes on with its leave after a restart: once b's commit
+    of something else has ended the proposal, c proposes again, and b commits
+    its removal in its turn."""
+    (a, b, c), gid = await cluster.group(3)
+    await a.transfer_ownership(gid, b.me)  # b may commit while a is away
+    for n in (a, b, c):
+        await n.wait(lambda n=n: _info(n, gid)["policy"]["owner"] == b.me)
+    await cluster.settle(gid, a.epoch(gid))
+    lost: list[str] = []
+    losing = True
+
+    def lose(env: dict[str, Any]) -> bool:
+        if losing and env.get("kind") == "proposal":
+            lost.append(env["msg_id"])
+            return True
+        return False
+
+    b.proxy.drop_deliveries(lose)
+    await partition(a)
+    await c.leave(gid)
+    await b.wait(lambda: len(lost) == 1)
+    await c.idle()
+    await c.restart()
+    await c.connected()
+    losing = False
+    epoch = b.epoch(gid)
+    assert await b.change_policy(gid, {"max_agent_turns": 7}) == "committing"
+    await b.wait(lambda: _leaving(b, gid) == {c.me})
+    await b.wait(lambda: _told_leaving(b, c.me) == 1)
+    assert b.epoch(gid) == epoch + 1
+    assert _info(c, gid)["status"] == "active", "nobody has removed it yet"
+    await cluster.advance(LEAVE_COMMIT_GRACE_SECS)
+    await c.wait(lambda: _info(c, gid)["status"] == "left")
+    await heal(a)
+    for n in (a, b):
+        await n.wait(lambda n=n: c.me not in _listed(n, gid))
+        await n.wait(lambda n=n: bool(n.adapter.of_type("member_left")))
+        assert [e.data for e in n.adapter.of_type("member_left")] == [
+            {"identity": c.me, "by": b.me}
+        ]
+    # It has left, and stays so in its next run.
+    await c.restart()
+    assert _info(c, gid)["status"] == "left"
