@@ -181,7 +181,7 @@ mod tests {
     use crate::emit::Event;
     use crate::log::Record;
     use crate::node::lock;
-    use crate::node::test_support::node_on;
+    use crate::node::test_support::{node_on, open_at};
     use crate::platform::Spawn;
     use crate::platform::{ManualTimer, NativeTransport, SqlValue, TokioSpawn};
 
@@ -290,6 +290,11 @@ mod tests {
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
         let (dir, node, group) = node_on(clock, Arc::clone(&timer));
         let node = Arc::new(node);
+        start(&node, adapters, config);
+        (dir, node, group, timer)
+    }
+
+    fn start(node: &Arc<Native>, adapters: &[&Arc<Recorder>], config: &[&str]) {
         let spawn: Arc<dyn Spawn> = Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
         let list = adapters
             .iter()
@@ -302,7 +307,6 @@ mod tests {
             &spawn,
         )
         .unwrap();
-        (dir, node, group, timer)
     }
 
     fn emit(node: &Native, group: &str, kind: &str, n: i64) {
@@ -334,6 +338,34 @@ mod tests {
         assert_eq!(a.seen().len(), 3);
         assert_eq!(a.seen(), b.seen(), "the same events, in the same order");
         assert_eq!(unnotified(&node), 0, "every adapter has them");
+    }
+
+    /// After a restart while only one of two adapters has heard of the
+    /// events, the other one hears of them, and the first not again. A
+    /// human-only event recorded before it reaches neither.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restart_tells_only_the_adapter_that_hasnt_heard() {
+        let (heard, busy) = (
+            Recorder::new("a", Mode::Ack),
+            Recorder::new("b", Mode::Never),
+        );
+        let (dir, node, group, _timer) = started(&[&heard, &busy], &["a", "b"]);
+        emit(&node, &group, "member_spoke", 0);
+        settle().await;
+        assert_eq!(heard.seen().len(), 1);
+        emit(&node, &group, "adapter_available", 1);
+        node.stop_within(Some(Duration::ZERO)).await;
+        drop(node);
+
+        let clock = Arc::new(FakeClock::default());
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let node = Arc::new(open_at(dir.path(), clock, timer).unwrap());
+        let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+        start(&node, &[&a, &b], &["a", "b"]);
+        settle().await;
+        assert_eq!(a.seen(), [""; 0], "it has heard already");
+        assert_eq!(b.seen(), heard.seen());
+        assert_eq!(unnotified(&node), 0);
     }
 
     /// A human-only event is never handed over, and is notified at once.

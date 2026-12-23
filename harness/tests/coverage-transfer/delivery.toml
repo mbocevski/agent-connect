@@ -1021,253 +1021,213 @@ note = ""
 ["test_multi_adapter.py::test_a_crash_after_one_adapter_heard_of_an_event"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_adapters_queue_keeps_its_newest_events",
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
-    "testdata/runtime-adapter-send.json",
-]
+status = "covered"
+covered_by = ["runtime/src/node/notify.rs::a_restart_tells_only_the_adapter_that_hasnt_heard"]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_crash_after_one_adapter_took_a_message"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-adapter-send.json",
-    "testdata/runtime-adapters-route.json",
-    "runtime/src/node/adapter_events.rs::an_adapter_reaches_no_other_adapters_rows",
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::a_restart_hands_a_message_only_to_the_adapter_that_hasnt_taken_it",
+    "runtime/src/delivery/tests.rs::a_dropped_delivery_is_recorded_and_not_handed_over_again",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_dead_adapter_stops_the_early_ack_past_the_pending_limits"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core-py/src/node/adapters.rs::only_an_ack_acks_a_delivery",
-    "testdata/runtime-adapter-send.json",
-    "testdata/runtime-adapters-route.json",
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::a_message_older_than_the_relay_keeps_one_stalls_its_group",
+    "runtime/src/node/deliveries/tests.rs::a_group_past_its_pending_size_keeps_its_copies_at_the_relay",
+    "runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_failing_adapter_holds_up_and_loses_nothing_for_another"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/housekeeping/tests.rs::a_failing_step_holds_up_no_other",
-    "runtime/src/node/notify.rs::a_stuck_adapter_holds_up_only_itself",
-    "runtime/src/relay/tests.rs::a_full_channel_holds_the_link_and_loses_nothing",
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::a_restart_hands_a_message_only_to_the_adapter_that_hasnt_taken_it",
+    "runtime/src/delivery/tests.rs::a_group_is_handed_over_in_order_and_a_retry_holds_the_ones_after",
+    "runtime/src/runner/tests.rs::a_raising_adapter_is_retried_after_its_backoff_and_holds_up_only_itself",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_group_delivers_to_every_adapter_in_its_list"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::pending_deliveries_reach_each_adapter_in_order",
+    "runtime/src/node/notify.rs::recorded_events_reach_each_adapter_in_order",
     "runtime/tests/targets_vectors.rs::a_groups_adapters_are_the_pythons",
-    "testdata/runtime-list-groups.json",
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
+    "runtime/src/node/api/adapters/tests.rs::the_route_answers_and_stores_as_the_pythons",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_pinned_list_with_nothing_running_holds_the_group"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/holds.rs::a_hold_is_all_or_nothing_in_its_savepoint",
-    "testdata/runtime-list-groups.json",
-    "runtime/src/api_server/handlers.rs::each_name_is_served_by_the_group_that_lists_it",
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::a_group_without_a_running_adapter_is_flagged_and_told",
+    "runtime/src/node/notify.rs::a_held_groups_events_wait_for_its_adapters",
+    "runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_reply_triggers_the_adapter_that_sent_the_message_it_answers"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/deliveries/tests.rs::a_reply_triggers_the_adapter_that_sent_what_it_answers",
+status = "covered"
+covered_by = [
     "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
-    "runtime/tests/adapter_send_vectors.rs::an_adapters_send_answers_and_records_as_the_pythons",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_second_handler_that_ignores_its_cancellation_waits_or_is_kept"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_rust_host.py::test_a_stop_gives_up_on_a_handler_that_ignores_its_cancellation",
-    "runtime/src/delivery/tests.rs::close_returns_false_when_a_handler_ignores_its_cancellation",
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
+status = "covered"
+covered_by = [
+    "runtime/src/delivery/tests.rs::handlers_that_ignore_cancel_dont_pile_up",
+    "runtime/src/delivery/tests.rs::worker_failures_dont_pile_up_handlers_that_ignore_cancel",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_slow_adapter_holds_up_only_itself"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/notify.rs::a_stuck_adapter_holds_up_only_itself",
-    "runtime/src/runner/tests.rs::a_raising_adapter_is_retried_after_its_backoff_and_holds_up_only_itself",
-    "runtime/src/delivery/tests.rs::a_stuck_group_holds_up_only_itself",
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::a_restart_hands_a_message_only_to_the_adapter_that_hasnt_taken_it",
+    "runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_a_worker_cancelled_mid_call_keeps_a_handler_that_ignores_it"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/delivery/tests.rs::close_ends_a_worker_waiting_for_a_cancelled_handler",
-    "runtime/src/delivery/tests.rs::worker_failures_dont_pile_up_handlers_that_ignore_cancel",
+status = "covered"
+covered_by = [
     "runtime/src/runner/tests.rs::worker_failures_dont_pile_up_event_handlers_that_ignore_cancel",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_an_adapter_taken_out_gets_nothing_more_of_its_batch"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/notify.rs::the_test_adapters_keep_nothing",
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
-    "testdata/runtime-adapter-send.json",
-]
+status = "covered"
+covered_by = ["runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks"]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_an_adapter_taken_out_of_the_list_holds_up_nothing"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/notify.rs::a_stuck_adapter_holds_up_only_itself",
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
-    "runtime/src/node/holds.rs::a_hold_is_all_or_nothing_in_its_savepoint",
+status = "covered"
+covered_by = [
+    "runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks",
+    "runtime/tests/targets_vectors.rs::a_groups_adapters_are_the_pythons",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_an_adapter_that_never_returns_from_an_event_holds_up_nothing_else"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_adapters_queue_keeps_its_newest_events",
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::an_adapter_stuck_in_an_event_still_gets_its_messages",
     "runtime/src/node/notify.rs::a_stuck_adapter_holds_up_only_itself",
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_an_adapter_whose_ack_is_not_recorded_yet_is_named_when_a_group_stalls"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
-    "runtime/tests/targets_vectors.rs::a_groups_adapters_are_the_pythons",
-    "core-py/src/node/adapters.rs::only_an_ack_acks_a_delivery",
-]
+status = "covered"
+covered_by = ["runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks"]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_adapter_reaches_no_other_adapters_rows",
-    "harness/tests/test_sas_mismatch.py::test_a_message_held_for_approval_cant_be_approved_after_a_mismatch",
-    "core-py/src/node/adapters.rs::only_an_ack_acks_a_delivery",
-]
+status = "covered"
+covered_by = ["runtime/src/node/deliveries/tests.rs::a_message_approved_mid_delivery_comes_next"]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_an_event_handler_that_hangs_times_out_and_is_retried"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_event_not_taken_outlives_a_restart",
-    "runtime/src/delivery/tests.rs::a_handler_past_its_timeout_is_cancelled_and_retried",
-    "runtime/src/node/adapter_events.rs::an_adapters_queue_keeps_its_newest_events",
-]
+status = "covered"
+covered_by = ["runtime/src/runner/tests.rs::a_handler_past_its_timeout_is_cancelled_and_retried"]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_an_upgrade_keeps_a_group_on_the_adapter_it_was_bound_to"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_adapters_queue_keeps_its_newest_events",
-    "runtime/src/node/adapter_events.rs::an_adapters_events_wait_in_order_per_group_until_taken",
-    "runtime/src/node/notify.rs::the_test_adapters_keep_nothing",
-]
-note = ""
+candidates = []
+note = "only a database from before `daemon.adapters` needs its groups pinned, and no upgrade from one is offered: the Rust store adds the column, and nothing pins a group"
 
 ["test_multi_adapter.py::test_no_hand_over_starts_while_two_kept_handlers_run"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/delivery/tests.rs::no_hand_over_starts_while_the_workers_end",
-    "runtime/src/delivery/tests.rs::no_handler_starts_after_close_returned",
-    "runtime/src/node/joins.rs::a_withdrawn_rule_hands_the_join_back_and_that_is_kept",
+status = "covered"
+covered_by = [
+    "runtime/src/runner/tests.rs::worker_failures_dont_pile_up_event_handlers_that_ignore_cancel",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_no_human_event_reaches_an_adapter_whatever_crashes"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_adapter_reaches_no_other_adapters_rows",
-    "runtime/src/node/adapter_events.rs::an_adapters_queue_keeps_its_newest_events",
-    "runtime/src/runner/tests.rs::every_event_reaches_every_adapter_in_order_and_is_then_notified",
+status = "covered"
+covered_by = [
+    "runtime/src/node/notify.rs::a_restart_tells_only_the_adapter_that_hasnt_heard",
+    "runtime/tests/notify_vectors.rs::events_are_handed_over_as_the_python_hands_them_over",
 ]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_settling_runs_when_a_groups_list_changes_not_on_every_wake"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-list-groups.json",
-    "runtime/src/api_server/handlers.rs::each_name_is_served_by_the_group_that_lists_it",
-    "runtime/src/node/api/groups.rs::the_node_lists_its_groups_for_each_caller",
-]
+status = "covered"
+covered_by = ["runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks"]
+candidates = []
 note = ""
 
 ["test_multi_adapter.py::test_two_answering_adapters_reply_no_more_than_one"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
+    "runtime/src/node/deliveries/tests.rs::an_adapter_that_doesnt_answer_gets_context_only",
     "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
-    "testdata/runtime-adapter-send.json",
-    "testdata/runtime-adapters-route.json",
 ]
+candidates = []
 note = ""
 
 ["test_offline_status.py::test_being_online_is_recorded_at_most_once_a_minute"]
