@@ -15,13 +15,15 @@
 ["test_daemon_process.py::test_a_daemon_interrupted_twice_as_its_agent_works_exits_cleanly_and_asks_again"]
 area = "unsorted"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "harness/tests/test_a2a_rust_host.py::test_a_slow_a2a_agent_gets_a_message_once_unless_stopped",
+]
 candidates = [
     "testdata/runtime-older-daemon.json",
     "runtime/tests/older_daemon_vectors.rs::an_older_daemons_entry_is_told_apart_as_the_python_does",
 ]
-note = "Runs the daemon's process as it ships, so on the Rust node."
+note = "It runs the shipped daemon, so the Rust node, as a process. The scenario covers that the message comes again; daemon/tests/test_daemon_signals.py covers the clean exit."
 
 ["test_embedded_killed.py::test_a_kill_after_a_handler_hands_nothing_to_user_code_twice"]
 area = "unsorted"
