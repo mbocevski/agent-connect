@@ -232,6 +232,19 @@ elif args[:2] == ["pr", "checks"]:
     log(f"checks {args[2]}")
     print(json.dumps(prs[args[2]].get("checks", [
         {"name": "ci-ok", "bucket": "pass"}, {"name": "CodeQL", "bucket": "pass"}])))
+elif args[:2] == ["run", "cancel"]:
+    log("cancel " + args[2])
+    if state.get("cancel") == "refused":
+        print("cannot cancel a completed run", file=sys.stderr)
+        sys.exit(1)
+elif args[:2] == ["run", "list"] and "--branch" in args:
+    # The runs on main of one commit, each named for its workflow and PR.
+    sha = flag("--commit")
+    n = next((n for n, pr in prs.items() if pr.get("merge_commit") == sha), "?")
+    print(json.dumps([
+        {"databaseId": f"{name}-{n}", "workflowName": name, "status": status}
+        for name, status in (("ci", "queued"), ("CodeQL", "in_progress"), ("repro", "in_progress"))
+    ] + [{"databaseId": f"done-{n}", "workflowName": "ci", "status": "completed"}]))
 elif args[:2] == ["run", "list"]:
     sha = flag("--commit")
     if "--workflow" not in args:
@@ -308,6 +321,8 @@ elif args[:2] == ["pr", "view"]:
         bot = "true" if pr.get("bot") else "false"
         print("\t".join(["true" if pr.get("fork") else "false", bot, login]))
         print(pr["title"])
+    elif fields == "mergeCommit":
+        print(pr.get("merge_commit", ""))
     elif fields == "mergeable":
         # Nothing asks any more: GitHub says MERGEABLE of a merge ref it has not
         # rebuilt, so the answer says nothing about the main of the moment.
@@ -341,6 +356,7 @@ elif args[:2] == ["pr", "merge"]:
     commit = commit_tree(tree, flag("--subject"), rev("refs/heads/main"))
     og("update-ref", "refs/heads/main", commit)
     pr["state"] = "MERGED"
+    pr["merge_commit"] = commit
     save()
     log(f"merged {n}")
     if state.get("race_after_merge") == n:
@@ -587,6 +603,34 @@ def test_a_batch_is_tested_once_and_merged_in_order(world: World) -> None:
     assert len({c for c in world.calls("ci ")}) == 1
     assert world.main_files() >= {"file-1.txt", "file-2.txt"}
     assert "merge-train: merged: #2 #1" in result.stdout
+
+
+def test_the_runs_of_commits_main_has_moved_past_are_cancelled(world: World) -> None:
+    world.prs(1, 2, 3)
+    result = world.train("--batch", "1", "2", "3")
+    assert result.returncode == 0, result.stderr
+    # ci and CodeQL of all but the last merged, nothing that has ended.
+    assert world.calls("cancel ") == [
+        "cancel ci-1",
+        "cancel CodeQL-1",
+        "cancel ci-2",
+        "cancel CodeQL-2",
+    ]
+
+
+def test_the_last_commit_of_a_batch_is_superseded_by_the_next(world: World) -> None:
+    world.prs(1, 2)
+    result = world.train("--batch", "1", "2", AC_TRAIN_BATCH_SIZE="1")
+    assert result.returncode == 0, result.stderr
+    assert world.calls("cancel ") == ["cancel ci-1", "cancel CodeQL-1"]
+
+
+def test_a_cancel_that_fails_doesnt_stop_the_train(world: World) -> None:
+    world.prs(1, 2, cancel="refused")
+    result = world.train("--batch", "1", "2", AC_TRAIN_BATCH_SIZE="1")
+    assert result.returncode == 0, result.stderr
+    assert world.merged() == ["1", "2"]
+    assert "couldn't cancel run ci-1" in result.stderr
 
 
 def test_what_lands_is_the_tree_the_train_branch_had(world: World) -> None:

@@ -70,7 +70,11 @@
 #      `just merge <pr> <train-branch>`, which refuses unless what GitHub will
 #      squash is the tree the train branch has for that PR, on the main the
 #      batch expects (scripts/merge.sh). So main moving, by anyone else's merge,
-#      stops the batch before the next merge.
+#      stops the batch before the next merge;
+#   5. of the commits it has merged, all but the last are now ones main has
+#      moved past: their `ci` and CodeQL runs on main are cancelled, so that
+#      the runners go to what is still tested. A cancel that fails is said and
+#      nothing more.
 # The train branch is deleted when the batch ends, however it ends. A PR that
 # conflicts with main, or with the PRs before it in its batch, is left out of
 # the train branch and the batch goes on without it: the others are built,
@@ -995,6 +999,38 @@ wait_for_train() {
 
 # One batch: build, test, merge. Succeeds when every PR given has merged; fails
 # when the train branch's run failed (nothing merged). Anything else stops.
+# The commits this train has put on main, in order, less those whose runs it
+# has already cancelled.
+merged_commits=""
+# Adds the commit the PR in $pr became. One that can't be read is left out: its
+# runs, and those of the one before it, then go on.
+note_merged_commit() {
+    local oid
+    oid="$(gh pr view "$pr" --json mergeCommit --jq .mergeCommit.oid 2>/dev/null)" || return 0
+    [[ ! "$oid" =~ ^[0-9a-f]{40}$ ]] || merged_commits+=" $oid"
+}
+# Cancels the runs on main of every commit in merged_commits but the last.
+cancel_superseded() {
+    local oid run runs
+    # shellcheck disable=SC2086  # a list of commit ids
+    set -- $merged_commits
+    while (($# > 1)); do
+        oid="$1"
+        shift
+        runs="$(gh run list --commit "$oid" --branch main --limit 20 --json databaseId,workflowName,status 2>/dev/null \
+            | jq -r '.[] | select(.status != "completed" and (.workflowName == "ci" or .workflowName == "CodeQL")) | .databaseId')" \
+            || { echo "merge-train: couldn't list the runs of ${oid:0:12} on main" >&2; continue; }
+        for run in $runs; do
+            if gh run cancel "$run" >/dev/null 2>&1; then
+                echo "cancelled run $run of ${oid:0:12}, which main has moved past"
+            else
+                echo "merge-train: couldn't cancel run $run of ${oid:0:12}" >&2
+            fi
+        done
+    done
+    merged_commits="$*"
+}
+
 try_batch() {
     local name why
     pin_batch "$@"
@@ -1031,8 +1067,10 @@ try_batch() {
         sed 's/^/    /' "$log"
         landed "$pr"
         step merge merged
+        note_merged_commit
     done
     remove_train
+    cancel_superseded
 }
 
 # The whole list, in batches. A failed batch is split in two.
