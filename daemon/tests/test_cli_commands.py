@@ -881,6 +881,16 @@ def test_verify_follows_a_restart_and_reports_warnings(fake: Fake) -> None:
     assert fake.json("verify", GID)[1]["error"]["code"] == "sas_epoch_changed"
 
 
+def test_verify_says_who_starts_first_after_the_other_side_gave_up(fake: Fake) -> None:
+    """Starting again at once can meet a comparison that hangs on their side,
+    and end as a warning: they go first (SPEC 11.3)."""
+    told = "stop any comparison still running on their side and start it again first"
+    sas_routes(fake, run_view("aborted", reason="peer_cancelled", peer_instance="1" * 32))
+    result = fake.run("verify", GID)
+    assert result.exit_code == 1
+    assert told in result.stdout
+
+
 def test_verify_after_two_warnings_offers_the_mismatch(fake: Fake) -> None:
     stop = "Comparisons with bob ended twice without a code."
     stopped = run_view(

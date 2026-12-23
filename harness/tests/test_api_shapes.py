@@ -5,6 +5,8 @@ daemon's, and the Rust node's, which serves the same table."""
 from __future__ import annotations
 
 import asyncio
+import json
+import random
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -14,9 +16,19 @@ import pytest
 from agentconnect.runtime.api import ROUTE_SPECS, ApiServer, RouteSpec
 from agentconnect.shapes import conforms
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.rust_node import POLL
 
 pytestmark = pytest.mark.rust_wired
+
+CARD: dict[str, Any] = {
+    "name": "Release planner",
+    "description": "Plans release trains.",
+    "version": "1.0.0",
+    "defaultInputModes": ["text/plain"],
+    "defaultOutputModes": ["text/plain"],
+    "skills": [{"id": "plan", "name": "Planning", "description": "Plans.", "tags": ["planning"]}],
+}
 
 # Each declared route, matched as the server matches it.
 ROUTES = [
@@ -328,6 +340,75 @@ async def test_the_floor_route_matches_the_declared_shapes(cluster: Cluster) -> 
         lambda: (bob.node.group_info(gid) or {})["floor"]["effective_moderator"] == alice.node.me
     )
     assert await refused(bob, "POST", path, {"holder": None}, "agent") == (403, "not_permitted")
+
+
+async def test_the_routes_that_end_a_sas_run_match_the_declared_shapes(cluster: Cluster) -> None:
+    """A run cancelled before its code, and the labels of one with a code."""
+    alice = await serve(cluster, "alice", auto_approve=True)
+    bob = await serve(cluster, "bob", auto_approve=True)
+    gid = (await alice.call("POST", "/v0/groups", {"name": "Ops"}))["group_id"]
+    await alice.node.idle()
+    await cluster.invite(alice.node, bob.node, gid)
+    start = f"/v0/groups/{gid}/members/{bob.node.me}/sas"
+    runs = f"/v0/groups/{gid}/sas/runs"
+    run = (await alice.call("POST", start, {}, "human"))["run"]
+    await bob.call("POST", f"/v0/groups/{gid}/members/{alice.node.me}/sas", {}, "human")
+
+    async def done() -> bool:
+        return bool((await alice.node.api("GET", f"{runs}/{run}"))["state"] == "done")
+
+    await until(done)
+    another = (await alice.call("POST", start, {}, "human"))["run"]
+    ended = await alice.call("POST", f"{runs}/{another}/cancel", scope="human")
+    assert ended["state"] == "aborted"
+    # Labels of no instance here count as codes that differ: the group is left.
+    seen = {"self": "0" * 8, "peer": "f" * 8}
+    out = await alice.call("POST", f"{runs}/{run}/labels", seen, "human")
+    assert (out["outcome"], out["status"]) == ("mismatch", "left")
+
+
+async def test_the_succession_routes_match_the_declared_shapes(cluster: Cluster) -> None:
+    """An admin votes and withdraws, then the owner shows it is present."""
+    alice = await serve(cluster, "alice", auto_approve=True)
+    bob = await serve(cluster, "bob", auto_approve=True)
+    carol = await serve(cluster, "carol", auto_approve=True)
+    gid = (await alice.call("POST", "/v0/groups", {"name": "Ops"}))["group_id"]
+    await alice.node.idle()
+    for epoch, admin in ((1, bob), (3, carol)):
+        await cluster.invite(alice.node, admin.node, gid)
+        role = f"/v0/groups/{gid}/members/{admin.node.me}/role"
+        await alice.call("POST", role, {"role": "admin"}, "human")
+        await cluster.settle(gid, epoch + 1)
+    policy = {"succession": {"quorum": 2}}
+    await alice.call("POST", f"/v0/groups/{gid}/policy", policy, "human")
+    await cluster.settle(gid, 5)
+    path = f"/v0/groups/{gid}/succession"
+    vote = await bob.call("POST", f"{path}/vote", {"new_owner": carol.node.me}, "human")
+    assert vote["old_owner"] == alice.node.me
+    shown = await bob.call("GET", path, scope="human")
+    assert [v["voter"] for v in shown["votes"]] == [bob.node.me]
+    assert await bob.call("POST", f"{path}/withdraw", scope="human") == {"status": "committing"}
+    await cluster.settle(gid, 6)
+    assert await alice.call("POST", f"{path}/present", scope="human") == {"status": "committing"}
+    await cluster.settle(gid, 7)
+
+
+async def test_the_listing_routes_match_the_declared_shapes(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random
+) -> None:
+    owner = Recorder(await cluster.node("owner", serve_api=True, directories=(directory.config,)))
+    # The directory is shared: a name of this scenario's own.
+    name = f"h{rng.getrandbits(48):012x}"
+    now = int(cluster.clock.now().timestamp())
+    token = json.loads(directory.token(name, owner.node.me, now))
+    request = {"directory": directory.host, "card": CARD, "token": token}
+    shown = await owner.call("POST", "/v0/listing/preview", request, "human")
+    agreed = {**request, "content_sha256": shown["content_sha256"]}
+    out = await owner.call("POST", "/v0/listing/publish", agreed, "human")
+    assert out["state"] == "published"
+    assert (await owner.call("GET", "/v0/listing"))["listing"]["name"] == name
+    gone = await owner.call("POST", "/v0/listing/withdraw")
+    assert (gone["state"], gone["doors_closed"]) == ("withdrawn", 1)
 
 
 async def refused(

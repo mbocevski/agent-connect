@@ -379,7 +379,9 @@ markers. Don't edit them by hand and don't move the markers; the prose around
 them is yours.
 
 After you change a CLI command or option, a local API route
-(`ROUTE_SPECS` in `daemon/src/agentconnect/runtime/api.py`), a config key
+(`routes.json` in `runtime/src/api_server/`, errors in `errors.json` beside
+it, and the same in the Python runtime's `ROUTE_SPECS` and `API_ERRORS` in
+`daemon/src/agentconnect/runtime/api.py`), a config key
 (`CONFIG_KEYS` in `config.py`), an exit code (`EXIT_CODES` in
 `cli_support.py`) or a `--json` shape (`cli_json.py`), run:
 

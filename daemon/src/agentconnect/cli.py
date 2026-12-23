@@ -1651,6 +1651,8 @@ ABORT_TEXT = {
     "epoch_changed": "The group changed during the comparison.",
     "bad_reveal": "The other daemon's reveal didn't match its commitment.",
     "out_of_order": "The other daemon revealed before it committed.",
+    "peer_cancelled": "The other side gave the comparison up. Before you start again, ask them to "
+    "stop any comparison still running on their side and start it again first.",
     "peer_restarted": "The other daemon started its side again.",
     "send_failed": "The relay refused a comparison message.",
     "proposal_pending": "A member's leave waits for its commit; nothing can be sent until then.",

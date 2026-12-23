@@ -1,0 +1,407 @@
+[
+  {
+    "status": 400,
+    "code": "bad_request",
+    "meaning": "Malformed request: the body is not a JSON object, or a field is missing or has the wrong type."
+  },
+  {
+    "status": 400,
+    "code": "wrong_relay",
+    "meaning": "The invite is for a different relay than this daemon's (SPEC 4.4). Nothing was fetched or sent."
+  },
+  {
+    "status": 400,
+    "code": "unknown_directory",
+    "meaning": "Publish: the directory has no `[[directory]]` table, so no keys are pinned for it."
+  },
+  {
+    "status": 400,
+    "code": "bad_token",
+    "meaning": "Publish: the token is not a listing token (malformed)."
+  },
+  {
+    "status": 400,
+    "code": "bad_listing_ref",
+    "meaning": "Knock: the listing is not `[https://]<host>/a/<name>[.json]` (no query, fragment, user or other path)."
+  },
+  {
+    "status": 400,
+    "code": "self_knock",
+    "meaning": "Knock: the listing is this runtime's own identity's."
+  },
+  {
+    "status": 400,
+    "code": "bad_card",
+    "meaning": "Publish: the card is not valid listing text, or holds fields of a full Agent Card."
+  },
+  {
+    "status": 400,
+    "code": "bad_listing",
+    "meaning": "Publish: the directory refused the listing as malformed. Also `wrong_relay`, `wrong_directory`, `bad_door` and `stale_ts`: the directory's codes (directory/README.md)."
+  },
+  {
+    "status": 400,
+    "code": "open_is_restricted",
+    "meaning": "Rule: an open rule must use the restricted profile, so that a stranger never gets the main agent's tools."
+  },
+  {
+    "status": 400,
+    "code": "unknown_kind",
+    "meaning": "Rule: no rule of this kind can be created yet."
+  },
+  {
+    "status": 401,
+    "code": "auth_failed",
+    "meaning": "The bearer token is missing or wrong."
+  },
+  {
+    "status": 403,
+    "code": "token_invalid",
+    "meaning": "Publish or knock: the listing token doesn't verify under the pinned keys: expired, not valid yet, bad signature, an unpinned key, or for another directory."
+  },
+  {
+    "status": 403,
+    "code": "unknown_key",
+    "meaning": "Publish: the token is signed by a key not pinned for the directory."
+  },
+  {
+    "status": 403,
+    "code": "token_not_for_identity",
+    "meaning": "Publish: the token was issued for another identity (or owner domain)."
+  },
+  {
+    "status": 403,
+    "code": "token_revoked",
+    "meaning": "Publish: the directory refused the token (also `bad_token`, `bad_signature`, `wrong_identity`, `owner_revoked`)."
+  },
+  {
+    "status": 403,
+    "code": "human_only",
+    "meaning": "The operation needs the human token."
+  },
+  {
+    "status": 403,
+    "code": "peer_refused",
+    "meaning": "Separate-OS-user mode: the caller's OS user may not use the socket, or may not use the human token (docs/isolation.md)."
+  },
+  {
+    "status": 403,
+    "code": "forbidden",
+    "meaning": "The daemon refused: the owner must hand over first, or a browser request reached the TCP listener."
+  },
+  {
+    "status": 403,
+    "code": "not_permitted",
+    "meaning": "Policy, role or ownership change: the group policy doesn't let this identity make it now (the core's check, SPEC 9.2). Nothing was queued."
+  },
+  {
+    "status": 404,
+    "code": "not_found",
+    "meaning": "No such endpoint, group, invite or request."
+  },
+  {
+    "status": 405,
+    "code": "method_not_allowed",
+    "meaning": "The path exists but not for this method."
+  },
+  {
+    "status": 408,
+    "code": "timeout",
+    "meaning": "The request line and headers were not received within 2 seconds, or the whole request within 10."
+  },
+  {
+    "status": 409,
+    "code": "stale_epoch",
+    "meaning": "The SAS run's code can't be confirmed any more: more than 600 s passed since it was shown, or a newer run or a warning with the member came since. Compare again."
+  },
+  {
+    "status": 409,
+    "code": "not_done",
+    "meaning": "The SAS run has no code: it is still under way, or it ended without one."
+  },
+  {
+    "status": 409,
+    "code": "conflict",
+    "meaning": "A SAS run with this member is already under way, here or on another instance of your identity."
+  },
+  {
+    "status": 409,
+    "code": "sas_stopped",
+    "meaning": "Two SAS runs with this member ended with a warning. Start again with `acknowledge: true`, or treat it as different codes (`sas/mismatch`)."
+  },
+  {
+    "status": 409,
+    "code": "no_deliveries",
+    "meaning": "Deliveries: this runtime has no delivery queue (`daemon.adapters` has no `mcp`)."
+  },
+  {
+    "status": 409,
+    "code": "no_sse_adapter",
+    "meaning": "Event stream: this runtime has no event feed (`daemon.adapters` has no `sse`)."
+  },
+  {
+    "status": 409,
+    "code": "expired",
+    "meaning": "The invite or request has expired (a knock lapses an hour after it was sent)."
+  },
+  {
+    "status": 409,
+    "code": "invite_not_open",
+    "meaning": "The invite was used up, revoked or never open."
+  },
+  {
+    "status": 409,
+    "code": "bad_invite",
+    "meaning": "The relay's metadata for the invite gives an expiry later than an invite can have, 7 days ahead."
+  },
+  {
+    "status": 409,
+    "code": "set_aside",
+    "meaning": "Held message: it couldn't be read and was set aside (`held_set_aside`); it can't be read, approved or rejected."
+  },
+  {
+    "status": 409,
+    "code": "not_rejoinable",
+    "meaning": "Accept with `rejoin`: the group isn't one this instance was removed from, left, or is out of sync with."
+  },
+  {
+    "status": 409,
+    "code": "rejoin_unverifiable",
+    "meaning": "Accept with `rejoin`: the daemon has no record of the group's creator to check the rejoin against (a group it lost before it kept one)."
+  },
+  {
+    "status": 409,
+    "code": "not_moderated",
+    "meaning": "Floor grant: the group's floor isn't `moderated`."
+  },
+  {
+    "status": 409,
+    "code": "not_permitted",
+    "meaning": "Succession: it is off in this group, the owner isn't who the call takes it to be, or the core refuses the vote (SPEC 7.3). Nothing was sent."
+  },
+  {
+    "status": 409,
+    "code": "human_decides",
+    "meaning": "Leave with the agent token: the owner asked everyone to leave and the human hasn't answered (`stay` or leave)."
+  },
+  {
+    "status": 409,
+    "code": "group_full",
+    "meaning": "Approve: the Add would take the group past its policy's `max_members`. The request stays pending; remove a member first."
+  },
+  {
+    "status": 409,
+    "code": "removal_pending",
+    "meaning": "Approve: the group is full, but a removal this daemon queued isn't merged yet. The request stays pending; approve again once the removal is."
+  },
+  {
+    "status": 409,
+    "code": "too_many_invites",
+    "meaning": "Create invite: the open invites already reserve the whole join ledger (each its share plus its uses, SPEC 6.2); revoke the ones you no longer need."
+  },
+  {
+    "status": 409,
+    "code": "invite_revoked",
+    "meaning": "Create invite: it was revoked, or the group's invites were closed, while the relay registered it. No link is returned; create another if you still need one."
+  },
+  {
+    "status": 409,
+    "code": "too_many_joins",
+    "meaning": "Accept: the agent already has 64 pending joins; each ends when it joins, fails or its invite has expired and no Welcome waits at the relay, and the human's accepts aren't capped."
+  },
+  {
+    "status": 409,
+    "code": "listing_exists",
+    "meaning": "Publish: the runtime already has another listing; withdraw it first."
+  },
+  {
+    "status": 409,
+    "code": "not_withdrawing",
+    "meaning": "Withdraw: `force` only ends a withdrawal the directory hasn't taken."
+  },
+  {
+    "status": 409,
+    "code": "card_changed",
+    "meaning": "Publish: the card or token changed since the preview."
+  },
+  {
+    "status": 409,
+    "code": "name_held",
+    "meaning": "Publish: the directory holds the name for a newer token or a higher `seq`."
+  },
+  {
+    "status": 409,
+    "code": "listing_changed",
+    "meaning": "Knock: the listing changed since it was inspected."
+  },
+  {
+    "status": 409,
+    "code": "already_pending",
+    "meaning": "Knock: a knock on this listing already waits for an answer."
+  },
+  {
+    "status": 409,
+    "code": "door_closed",
+    "meaning": "Knock: the listing has no open door."
+  },
+  {
+    "status": 409,
+    "code": "already_decided",
+    "meaning": "Held message: it was already approved, rejected or decided another way; the message names its status."
+  },
+  {
+    "status": 409,
+    "code": "directory_marks_full",
+    "meaning": "Knock: this runtime keeps as many rollback marks for the directory as it allows; a new listing from it isn't recorded or shown until older marks expire."
+  },
+  {
+    "status": 409,
+    "code": "listing_has_open_rule",
+    "meaning": "Rule: an open rule already opens this listing's door."
+  },
+  {
+    "status": 409,
+    "code": "listing_says_human_approves",
+    "meaning": "Rule: the listing says a human approves every connection, which an open rule would make false; publish it again with the open-door sentence the message gives."
+  },
+  {
+    "status": 409,
+    "code": "mismatch_in_progress",
+    "meaning": "SAS mismatch: another mismatch action is already under way for this group (this daemon allows one at a time)."
+  },
+  {
+    "status": 409,
+    "code": "needs_isolation",
+    "meaning": "Standing rules, and the invites and introductions they approve, need the separate-OS-user mode with a config file root owns (docs/isolation.md); here connections stay a person's, one at a time."
+  },
+  {
+    "status": 409,
+    "code": "needs_restricted_profile",
+    "meaning": "Rule: `accept_agent` needs the restricted profile: an introduction an agent asked for connects only into the restricted tier."
+  },
+  {
+    "status": 409,
+    "code": "no_restricted_endpoint",
+    "meaning": "Rule: no restricted endpoint is configured; set `isolation.restricted_users` (docs/isolation.md)."
+  },
+  {
+    "status": 409,
+    "code": "tier_group",
+    "meaning": "Adapters: a restricted tier's group delivers to the restricted endpoints only."
+  },
+  {
+    "status": 409,
+    "code": "not_a_pair",
+    "meaning": "Introduce: introductions are made in a group of exactly two identities."
+  },
+  {
+    "status": 409,
+    "code": "not_sent",
+    "meaning": "Send or introduce: nothing can be sent to this group right now, because a member's removal hasn't landed yet."
+  },
+  {
+    "status": 409,
+    "code": "one_hop",
+    "meaning": "Rule: a peer connected only by an introduction or an open door can't introduce; pin it first if you trust it."
+  },
+  {
+    "status": 409,
+    "code": "out_of_sync",
+    "meaning": "Create invite: the group is out of sync, so no one could join through it; start a new group."
+  },
+  {
+    "status": 409,
+    "code": "over_ceiling",
+    "meaning": "Rule: the rule is past its kind's ceiling, or the rules together would approve more new connections a day than the limit allows."
+  },
+  {
+    "status": 409,
+    "code": "removal_in_flight",
+    "meaning": "Abandon a removal: it is built and sent, so the relay may still take it; wait for it to land or fail, then abandon."
+  },
+  {
+    "status": 409,
+    "code": "rule_exists",
+    "meaning": "Rule: a rule with this name exists."
+  },
+  {
+    "status": 409,
+    "code": "stale",
+    "meaning": "Introduce: the group is stale (too few members heard from lately); `confirm_stale` sends the introduction anyway."
+  },
+  {
+    "status": 409,
+    "code": "stale_preview",
+    "meaning": "Rule or revoke: the rule, the change or the connections the peer introduced differ from what the preview showed; preview again."
+  },
+  {
+    "status": 410,
+    "code": "listing_withdrawn",
+    "meaning": "Knock: the directory says the listing was withdrawn."
+  },
+  {
+    "status": 413,
+    "code": "too_large",
+    "meaning": "The headers or the body (over 1 MiB) are too large."
+  },
+  {
+    "status": 422,
+    "code": "listing_invalid",
+    "meaning": "Knock: the listing the directory served doesn't verify (signature, canonical form, schema) or its door key is unusable. Also `listing_mismatch` (a listing for another name or directory) and `listing_rolled_back` (older than one this daemon has seen)."
+  },
+  {
+    "status": 422,
+    "code": "listing_mismatch",
+    "meaning": "Knock: the directory served a listing for another name or directory."
+  },
+  {
+    "status": 422,
+    "code": "listing_rolled_back",
+    "meaning": "Knock: the directory served an older listing than one this runtime has seen."
+  },
+  {
+    "status": 429,
+    "code": "too_many_knocks",
+    "meaning": "Knock: 8 knocks (`knock.max_outgoing`) already wait."
+  },
+  {
+    "status": 429,
+    "code": "rate_limited",
+    "meaning": "Too many requests (knocks: one per door in 10 minutes, `knock.per_hour`)."
+  },
+  {
+    "status": 429,
+    "code": "busy",
+    "meaning": "Deliveries: 4 polls of the token wait already."
+  },
+  {
+    "status": 500,
+    "code": "internal",
+    "meaning": "An unexpected failure; the daemon logs it."
+  },
+  {
+    "status": 502,
+    "code": "relay",
+    "meaning": "The relay refused the request. The message names its code when SPEC 8.4 lists it, else `other`; no other text of the relay's is passed on."
+  },
+  {
+    "status": 502,
+    "code": "directory",
+    "meaning": "Publish: the directory refused the listing with a code of its own. Knock: it didn't serve the listing."
+  },
+  {
+    "status": 502,
+    "code": "relay_unreachable",
+    "meaning": "The relay can't be reached: connection refused, a DNS failure or a timeout, or its certificate was refused; the message then says why."
+  },
+  {
+    "status": 503,
+    "code": "busy",
+    "meaning": "A connection whose request line and headers hadn't arrived was closed to make room for a newer one (past 32 such connections, 8 per OS user in the separate-OS-user mode), too many requests with one token are in progress (48 with the agent token, 16 with the human token), or too many event streams are open (4 with one token, 2 of one OS user in the separate-OS-user mode)."
+  },
+  {
+    "status": 503,
+    "code": "listing_unknown",
+    "meaning": "Disable a rule: the rule is disabled, but whether its listing is still published is unknown (it couldn't be read, or its withdrawal didn't finish); check the listing's status."
+  }
+]

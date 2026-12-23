@@ -1,8 +1,8 @@
 //! The local API's route table (`ROUTE_SPECS`): every route the server
-//! serves, who may call it and what it takes and returns, as data
-//! (`routes.json`, written from the Python's table by
-//! `scripts/gen_api_routes.py`). `docs/api.md` is generated from the same
-//! file.
+//! serves, who may call it and what it takes and returns, as data in
+//! `routes.json`, the one place a route is declared. `docs/api.md` is
+//! generated from the same file, and from `errors.json` beside it. A shape's
+//! optional value is written `{"$opt": inner}`: no field is named `$opt`.
 //!
 //! A route's path is matched as the Python matches it: exactly, its
 //! `{name}` segments each one or more of `A-Z a-z 0-9 _ : . -`, against the
@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use crate::pyjson::{self, Json};
 
-/// The table, as the Python's `ROUTE_SPECS` writes it.
+/// The table.
 const TABLE: &str = include_str!("routes.json");
 
 /// A part of a route's path.
@@ -61,15 +61,31 @@ impl std::fmt::Debug for Entry {
     }
 }
 
-fn text(v: &Json, key: &str) -> String {
+/// The fields of a route in the table: each one, and no other.
+const FIELDS: [&str; 9] = [
+    "method",
+    "path",
+    "handler",
+    "summary",
+    "request",
+    "response",
+    "query",
+    "human",
+    "restricted",
+];
+
+fn text(v: &Json, key: &str) -> Result<String, String> {
     match v.get(key) {
-        Some(Json::String(s)) => s.clone(),
-        _ => String::new(),
+        Some(Json::String(s)) => Ok(s.clone()),
+        _ => Err(format!("{key} isn't a string")),
     }
 }
 
-fn flag(v: &Json, key: &str) -> bool {
-    matches!(v.get(key), Some(Json::Bool(true)))
+fn flag(v: &Json, key: &str) -> Result<bool, String> {
+    match v.get(key) {
+        Some(Json::Bool(b)) => Ok(*b),
+        _ => Err(format!("{key} isn't true or false")),
+    }
 }
 
 /// `path`'s literal text and `{name}` parameters.
@@ -92,12 +108,45 @@ fn segments(path: &str) -> Vec<Segment> {
     out
 }
 
+/// A route of the table. It must have each of [`FIELDS`], of its type, and
+/// nothing else: a misspelt `human` read as absent would open the route to
+/// the agent.
+fn entry(r: &Json) -> Result<Entry, String> {
+    let Json::Object(members) = r else {
+        return Err("not an object".to_owned());
+    };
+    if let Some((name, _)) = members.iter().find(|(k, _)| !FIELDS.contains(&k.as_str())) {
+        return Err(format!("{name} is no field of a route"));
+    }
+    if members.len() != FIELDS.len() {
+        return Err(format!("not the {} fields of a route", FIELDS.len()));
+    }
+    let shape = |key: &str| r.get(key).cloned().ok_or(format!("{key} is missing"));
+    let path = text(r, "path")?;
+    let (human, restricted) = (flag(r, "human")?, flag(r, "restricted")?);
+    if human && restricted {
+        return Err("human only, and open to the restricted tier's agent".to_owned());
+    }
+    Ok(Entry {
+        method: text(r, "method")?,
+        segments: segments(&path),
+        path,
+        handler: text(r, "handler")?,
+        summary: text(r, "summary")?,
+        request: shape("request")?,
+        response: shape("response")?,
+        query: text(r, "query")?,
+        human,
+        restricted,
+    })
+}
+
 /// The table, read once.
 ///
 /// # Panics
 ///
-/// If `routes.json` isn't the table `gen_api_routes.py` writes: a build
-/// that ships one is broken, which the tests catch first.
+/// If `routes.json` isn't a list of routes: a build that ships one is
+/// broken, which the tests catch first.
 #[must_use]
 pub fn table() -> &'static [Entry] {
     static TABLE_ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
@@ -107,21 +156,8 @@ pub fn table() -> &'static [Entry] {
         };
         routes
             .iter()
-            .map(|r| {
-                let path = text(r, "path");
-                Entry {
-                    method: text(r, "method"),
-                    segments: segments(&path),
-                    path,
-                    handler: text(r, "handler"),
-                    summary: text(r, "summary"),
-                    request: r.get("request").cloned().unwrap_or(Json::Null),
-                    response: r.get("response").cloned().unwrap_or(Json::Null),
-                    query: text(r, "query"),
-                    human: flag(r, "human"),
-                    restricted: flag(r, "restricted"),
-                }
-            })
+            .enumerate()
+            .map(|(n, r)| entry(r).unwrap_or_else(|why| panic!("routes.json, route {n}: {why}")))
             .collect()
     })
 }
@@ -353,9 +389,40 @@ mod tests {
             [Segment::Param("a".into()), Segment::Literal("/b".into())]
         );
         assert_eq!(segments("/x/{y"), [Segment::Literal("/x/{y".into())]);
-        assert_eq!(
-            text(&Json::Object(vec![("k".into(), Json::Bool(true))]), "k"),
-            ""
-        );
+    }
+
+    /// A route that isn't written out in full, or has a field of another
+    /// name or type, is refused: none is read as open to the agent by
+    /// default.
+    #[test]
+    fn a_route_not_written_out_in_full_is_refused() {
+        let good = |human: &str, more: &str| {
+            format!(
+                r#"{{"method": "GET", "path": "/v0/x", "handler": "_x", "summary": "X.",
+                "request": null, "response": null, "query": "", {human}
+                "restricted": false{more}}}"#
+            )
+        };
+        let read = |text: &str| entry(&pyjson::loads(text.as_bytes(), 8).expect("JSON"));
+        assert!(read(&good(r#""human": true,"#, "")).expect("a route").human);
+        for (human, more, why) in [
+            ("", "", "not the 9 fields of a route"),
+            (r#""humans": true,"#, "", "humans is no field of a route"),
+            (
+                r#""human": true,"#,
+                r#", "x": 1"#,
+                "x is no field of a route",
+            ),
+            (r#""human": "yes","#, "", "human isn't true or false"),
+            (r#""human": null,"#, "", "human isn't true or false"),
+        ] {
+            assert_eq!(read(&good(human, more)).unwrap_err(), why);
+        }
+        let both = good(r#""human": true,"#, "")
+            .replace(r#""restricted": false"#, r#""restricted": true"#);
+        assert!(read(&both).unwrap_err().starts_with("human only, and open"));
+        let number = good(r#""human": true,"#, "").replace(r#""GET""#, "1");
+        assert_eq!(read(&number).unwrap_err(), "method isn't a string");
+        assert_eq!(read("[]").unwrap_err(), "not an object");
     }
 }

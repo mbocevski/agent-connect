@@ -16,12 +16,16 @@ from types import ModuleType
 import agentconnect_core as ac
 import agentconnect_sdk
 from agentconnect.mcp.tools import TOOLS
-from agentconnect.runtime.api import ROUTE_SPECS
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_sdk import embedded
 
 GOVERNING = ("role", "owner", "transfer", "admin", "remove", "verify", "mismatch")
 ROLES_AND_POLICY = ("role", "owner", "transfer", "admin", "policy")
+
+# The table the Rust server is built from: its flags decide who may call.
+ROUTES = json.loads(
+    (Path(__file__).parents[2] / "runtime/src/api_server/routes.json").read_text(encoding="utf-8")
+)
 
 
 # Every route, classified. A new route fails this test until it is added to
@@ -102,14 +106,14 @@ EITHER = {
 
 
 def test_every_route_is_classified_and_the_deciding_ones_need_the_human_token() -> None:
-    routes = {f"{s.method} {s.path}": s.human for s in ROUTE_SPECS}
-    assert len(routes) == len(ROUTE_SPECS)
+    routes = {f"{r['method']} {r['path']}": r["human"] for r in ROUTES}
+    assert len(routes) == len(ROUTES)
     assert {r for r, human in routes.items() if human} == HUMAN
     assert {r for r, human in routes.items() if not human} == EITHER
 
 
 def test_role_and_ownership_routes_need_the_human_token() -> None:
-    governing = {s.path: s.human for s in ROUTE_SPECS if s.path.endswith(("/role", "/owner"))}
+    governing = {r["path"]: r["human"] for r in ROUTES if r["path"].endswith(("/role", "/owner"))}
     assert governing == {
         "/v0/groups/{gid}/members/{identity}/role": True,
         "/v0/groups/{gid}/owner": True,
@@ -167,8 +171,6 @@ def test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator(
         assert not [n for n in names if "moderat" in n or n.startswith("set_floor")], obj
 
 
-#: The routes the node serves.
-NODE_ROUTES = Path(__file__).parents[2] / "runtime/src/api_server/routes.json"
 PROVISIONING = ("export", "import", "provision", "replica", "identity_key")
 
 
@@ -177,7 +179,7 @@ def test_provisioning_a_replica_is_the_clis_alone(runtime_api: ModuleType) -> No
     method, SDK call or MCP tool does either or creates a replica invite. A
     replica invite is `replica: true` on the invites route, which the human
     token alone may set (harness/tests/test_replica_provisioning.py)."""
-    paths = [r["path"] for r in json.loads(NODE_ROUTES.read_text(encoding="utf-8"))]
+    paths = [r["path"] for r in ROUTES]
     assert "/v0/invites/accept" in paths
     assert not [p for p in paths if any(w in p for w in PROVISIONING)]
     names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]

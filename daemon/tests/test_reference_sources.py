@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
 import re
 from pathlib import Path
 
@@ -97,11 +98,14 @@ RUST_SOURCES = Path(__file__).resolve().parents[2] / "runtime" / "src"
 # The helpers of the Rust runtime that build an error answer from a code. A new helper
 # is added here on purpose, so that its codes are read too.
 CODE_FIRST_HELPERS = ("refuse", "refused", "conflict", "RelayError::refused")
-STATUS_FIRST_HELPERS = ("ApiError::new", "api")
+STATUS_FIRST_HELPERS = ("ApiError::new", "api", "refuse")
 CODE_FIRST = re.compile(
     r"(?<![\w:])(?:" + "|".join(map(re.escape, CODE_FIRST_HELPERS)) + r')\(\s*"([a-z_0-9]+)"'
 )
-STATUS_FIRST = re.compile(r"(?:ApiError::new|(?<![\w:.])api)\(\s*\d{3}\s*,\s*\"([a-z_0-9]+)\"")
+STATUS_FIRST = re.compile(
+    r"(?<![\w:.])(?:" + "|".join(map(re.escape, STATUS_FIRST_HELPERS)) + r")"
+    r'\(\s*\d{3}\s*,\s*"([a-z_0-9]+)"'
+)
 TEST_MODULE = re.compile(r"^#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", re.M)
 # Codes the Rust routes build that never reach a caller as an answer, each with why.
 NEVER_ANSWERED = {
@@ -142,17 +146,34 @@ def rust_route_codes() -> set[str]:
     return codes
 
 
+def documented_errors() -> set[tuple[int, str]]:
+    table = json.loads((RUST_SOURCES / "api_server" / "errors.json").read_text(encoding="utf-8"))
+    assert all(e["meaning"] for e in table)
+    return {(e["status"], e["code"]) for e in table}
+
+
 def test_every_error_code_the_rust_routes_answer_is_documented() -> None:
-    documented = {code for _, code, _ in api.API_ERRORS}
+    documented = {code for _, code in documented_errors()}
     missing = rust_route_codes() - documented - set(NEVER_ANSWERED)
     assert not missing, (
-        f"{sorted(missing)} are answered by the Rust routes and not in API_ERRORS: "
+        f"{sorted(missing)} are answered by the Rust routes and not in errors.json: "
         "document each (status and meaning), or list it in NEVER_ANSWERED with the reason"
     )
 
 
+def test_every_refusal_the_routes_recorded_is_documented_with_its_status() -> None:
+    """The refusals in the route vectors, which the Rust routes repeat."""
+    recorded = set()
+    for path in sorted((RUST_SOURCES.parents[1] / "testdata").glob("runtime-api-routes-*.json")):
+        for case in json.loads(path.read_text(encoding="utf-8"))["cases"]:
+            answer = case["answer"]
+            if case["kind"] == "same" and answer and answer["status"] >= 400:
+                recorded.add((answer["status"], json.loads(answer["body"])["code"]))
+    assert recorded - documented_errors() == set()
+
+
 def test_the_never_answered_list_holds_only_codes_that_are_built_and_not_documented() -> None:
-    documented = {code for _, code, _ in api.API_ERRORS}
+    documented = {code for _, code in documented_errors()}
     built = rust_route_codes()
     assert set(NEVER_ANSWERED) <= built, "a code that no route builds any more: remove it"
     assert not set(NEVER_ANSWERED) & documented, "a documented code needs no reason here"
