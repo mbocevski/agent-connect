@@ -207,7 +207,7 @@
   {
     "status": 409,
     "code": "too_many_joins",
-    "meaning": "Accept: the agent already has 64 pending joins; each ends when it joins, fails or its invite expires, and the human's accepts aren't capped."
+    "meaning": "Accept: the agent already has 64 pending joins; each ends when it joins, fails or its invite has expired and no Welcome waits at the relay, and the human's accepts aren't capped."
   },
   {
     "status": 409,
