@@ -172,8 +172,8 @@ async def test_the_terminal_gets_none_of_the_relays_words(
     assert_no_words(result.stdout + result.stderr)
 
 
-# The MCP server runs a node of its own: the cluster's host doesn't matter.
-@pytest.mark.hosts("daemon")
+# The MCP server runs a node of its own, a Rust one.
+@pytest.mark.hosts("rust")
 @hostile
 async def test_a_tool_answers_a_refusal_as_the_relays(
     cluster: Cluster, refusing: RefusingRest, code: str

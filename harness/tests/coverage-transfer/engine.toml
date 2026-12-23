@@ -24,6 +24,14 @@ candidates = [
 ]
 note = "The CLI, the SDK and the MCP server must name an agent's data directory alike; all three stay in Python."
 
+["test_binaries.py::test_a_change_made_while_cargo_builds_is_not_missed"]
+area = "engine"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "Tests how the harness builds the binaries it runs; keep it with the harness."
+
 ["test_binaries.py::test_a_checkout_with_older_sources_gets_its_own_binary"]
 area = "engine"
 why = "not wired"
@@ -38,6 +46,22 @@ why = "not wired"
 status = "rewrite"
 covered_by = []
 candidates = ["testdata/runtime-targets.json"]
+note = "Tests how the harness builds the binaries it runs; keep it with the harness."
+
+["test_binaries.py::test_a_failed_build_leaves_no_note_of_it"]
+area = "engine"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "Tests how the harness builds the binaries it runs; keep it with the harness."
+
+["test_binaries.py::test_a_newer_source_cargo_has_nothing_to_build_for_is_asked_about_once"]
+area = "engine"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
 note = "Tests how the harness builds the binaries it runs; keep it with the harness."
 
 ["test_binaries.py::test_binaries_are_built_where_they_are_looked_for"]
@@ -305,13 +329,13 @@ note = ""
 ["test_daemon_failures.py::test_a_stray_cancelled_error_restarts_a_supervised_worker"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node.rs::a_worker_that_returns_is_started_again_after_a_backoff"]
 candidates = [
     "runtime/src/runner/tests.rs::workers_that_can_do_nothing_dont_restart_each_other",
     "runtime/src/delivery/tests.rs::close_ends_a_worker_waiting_for_a_cancelled_handler",
 ]
-note = ""
+note = "A Rust worker has no CancelledError to raise. One that ends without being told to is started again, and ends with the node."
 
 ["test_daemon_failures.py::test_a_welcome_that_cant_go_out_in_time_removes_the_joiner_again"]
 area = "engine"
@@ -1471,6 +1495,22 @@ covered_by = [
 ]
 candidates = []
 note = ""
+
+["test_killed_node.py::test_a_crash_that_comes_before_the_start_is_through_counts"]
+area = "engine"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "It stays as it is: it tests the harness's process of a node that is cut off."
+
+["test_killed_node.py::test_a_start_that_fails_without_a_crash_is_a_failure"]
+area = "engine"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "It stays as it is: it tests the harness's process of a node that is cut off."
 
 ["test_poison_messages.py::test_a_body_nested_too_deep_is_malformed"]
 area = "engine"

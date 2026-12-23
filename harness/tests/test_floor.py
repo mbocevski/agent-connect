@@ -8,7 +8,6 @@ switch to ``mention`` counts identities and respects ``floor_pinned``."""
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import random
 from collections.abc import Awaitable, Callable
@@ -17,7 +16,6 @@ from typing import Any
 import pytest
 
 from agentconnect.adapter import Delivery
-from agentconnect.runtime.engine import new_msg_id
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, inbox_pending, status
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.twin import kept_until, stored
@@ -31,10 +29,6 @@ def data(node: Node, gid: str, kind: str) -> list[dict[str, Any]]:
     """The group's events of ``kind`` as stored: there as soon as the commit
     or the grant they tell of is."""
     return node.human_events(gid, kind)
-
-
-def raw(gid: str) -> bytes:
-    return base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
 
 
 def info(node: Node, gid: str) -> dict[str, Any]:
@@ -54,12 +48,11 @@ def audited(node: Node, gid: str) -> list[str]:
     return [str(r["reason"]) for r in rows]
 
 
-async def members(cluster: Cluster, *hosts: str | None) -> tuple[list[Node], str]:
-    """A group of one member on each of ``hosts`` (``None``: the cluster's
-    own); :attr:`Cluster.python_host` for one that forges its grants. Each
-    records through a registered adapter, which gets the group's controls
-    too: a node's delivery queue takes only messages and task updates."""
-    first, *others = [await cluster.node(host=h, python_adapter=True) for h in hosts]
+async def members(cluster: Cluster, count: int) -> tuple[list[Node], str]:
+    """A group of ``count`` members. Each records through a registered adapter,
+    which gets the group's controls too: a node's delivery queue takes only
+    messages and task updates."""
+    first, *others = [await cluster.node(python_adapter=True) for _ in range(count)]
     gid = await first.create_group("Floor", "Exercise the floor")
     await first.idle()
     for n in others:
@@ -105,11 +98,9 @@ async def heard(nodes: list[Node], text: str) -> dict[str, bool]:
 
 
 def forge(node: Node, gid: str, holder_: str | None, counter: int = 1, **extra: Any) -> None:
-    """A ``control.floor`` built by a modified daemon: it skips the grant's
+    """A ``control.floor`` built by a modified node: it skips the grant's
     checks and goes straight to the outbox (what the receivers must judge)."""
-    body = {"holder": holder_, "counter": counter, **extra}
-    inner = node.daemon.inner("control.floor", body, ["*"], origin="agent")
-    node.daemon._enqueue("app", gid, {"inner": inner, "msg_id": new_msg_id()})
+    node.queue_inner(gid, "control.floor", {"holder": holder_, "counter": counter, **extra})
 
 
 def grants_seen(node: Node) -> list[Delivery]:
@@ -127,7 +118,7 @@ async def moderated(nodes: list[Node], gid: str, **fields: Any) -> None:
 
 
 async def test_the_moderator_grants_the_floor_and_the_holder_is_triggered(cluster: Cluster) -> None:
-    (a, b, c), gid = await members(cluster, None, None, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid, floor_moderator=b.me)
     for n in (a, b, c):
         assert data(n, gid, "floor_changed")[-1] == floor_event(
@@ -202,7 +193,7 @@ async def test_the_moderator_grants_the_floor_and_the_holder_is_triggered(cluste
 async def test_the_owner_may_grant_and_a_policy_change_resets_the_holder(
     cluster: Cluster,
 ) -> None:
-    (a, b, c), gid = await members(cluster, None, None, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid)  # no moderator: the owner moderates
     assert info(a, gid)["floor"]["effective_moderator"] == a.me
     # The owner's human grants with the human token (origin human, hop 0).
@@ -238,10 +229,9 @@ async def test_the_owner_may_grant_and_a_policy_change_resets_the_holder(
 async def test_grants_the_policy_does_not_allow_are_ignored(
     cluster: Cluster, rng: random.Random
 ) -> None:
-    """a, b and c are modified daemons (the Python one, on every host); d
-    gets what they send and judges it as each member does."""
-    forging = cluster.python_host
-    (a, b, c, d), gid = await members(cluster, forging, forging, forging, None)
+    """a, b and c are modified nodes; d gets what they send and judges it as
+    each member does."""
+    (a, b, c, d), gid = await members(cluster, 4)
     # Not moderated yet: even the owner's grant is ignored.
     forge(a, gid, b.me)
     await say(a, gid, "m1")
@@ -296,7 +286,7 @@ async def test_a_member_refuses_the_grants_its_peers_would_ignore(group: GroupFi
 async def test_the_loop_guard_holds_between_the_moderator_and_the_holder(
     cluster: Cluster,
 ) -> None:
-    (a, b, c), gid = await members(cluster, None, None, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid, max_agent_turns=3)
     await a.grant_floor(gid, b.me, scope="human")
     await a.wait(lambda: holder(b, gid) == holder(c, gid) == b.me)
@@ -510,8 +500,7 @@ async def test_a_moderator_replica_on_a_lower_leaf_still_gets_and_sends_the_floo
     """The moderator's new replica takes a blank lower leaf. Its sibling, in
     the group before the commit, sends it the floor; it then sends the floor
     to the holder's replica that joins next."""
-    # The owner is a Python daemon, which tells who has which leaf.
-    (a, b, c), gid = await members(cluster, cluster.python_host, None, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid, floor_moderator=c.me)
     await c.grant_floor(gid, a.me)
     await a.wait(lambda: holder(a, gid) == holder(b, gid) == holder(c, gid) == a.me)
@@ -520,8 +509,9 @@ async def test_a_moderator_replica_on_a_lower_leaf_still_gets_and_sends_the_floo
     await converged([a, c], gid)
     c2 = await cluster.node("c2", identity_of=c)
     await cluster.invite(a, c2, gid)
-    leaves = {m["mailbox_id"]: int(m["leaf_index"]) for m in a.daemon.client.members(raw(gid))}
-    assert leaves[c2.mailbox] < leaves[c.mailbox]
+    instances = [i for m in info(a, gid)["members"] for i in m["instances"]]
+    leaves = {i["instance_id"]: int(i["leaf_index"]) for i in instances}
+    assert leaves[c2.instance_id] < leaves[c.instance_id]
     await c2.wait(lambda: holder(c2, gid) == a.me)
     a2 = await cluster.node("a2", identity_of=a, python_adapter=True)
     await cluster.invite(a, a2, gid)
@@ -562,7 +552,7 @@ async def test_the_copy_for_newcomers_is_a_daemon_control_at_hop_zero(cluster: C
     """The moderator's last trigger was at the loop guard's limit. The copy
     a newcomer gets is the daemon's own control (hop 0, replying to
     nothing), so it trips nobody's loop guard."""
-    (a, b, c), gid = await members(cluster, None, None, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid, floor_moderator=b.me, max_agent_turns=1)
     await b.grant_floor(gid, c.me)
     await a.wait(lambda: holder(a, gid) == holder(c, gid) == c.me)
@@ -581,7 +571,7 @@ async def test_a_counter_out_of_range_is_a_malformed_grant(cluster: Cluster) -> 
     """A counter SQLite can't hold (2**63) is dropped as malformed when it is
     parsed: nothing is half-recorded, the journal empties, and a restart
     replays nothing."""
-    (a, b, c), gid = await members(cluster, None, cluster.python_host, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid, floor_moderator=b.me)
     forge(b, gid, c.me, counter=2**63)
     await mark(b, [a, c], gid, "r6")
@@ -746,13 +736,13 @@ async def test_a_saturating_counter_is_refused_and_counters_start_again_each_epo
     """A counter is ordered within its epoch only. A jump past 2**32 is
     malformed; the largest allowed one lasts until the next commit, after
     which the new moderator's grants order by time again."""
-    (a, b, c), gid = await members(cluster, None, cluster.python_host, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid, floor_moderator=b.me)
     forge(b, gid, a.me, counter=2**63 - 1)
     forge(b, gid, a.me, counter=2**32 + 1)
     forge(b, gid, c.me, counter=2**32)
     await mark(b, [a, c], gid, "n2")
-    # (b's modified daemon doesn't take what it forged.)
+    # (b doesn't take what it forged.)
     assert await agreed([a, c], gid) == c.me
     assert audited(a, gid).count("malformed") == 2
     assert await a.change_policy(gid, {"floor_moderator": c.me}) == "committing"
@@ -943,11 +933,11 @@ async def test_two_recopies_after_a_drop_leave_the_newcomer_with_the_others(
 async def test_an_older_copy_never_replaces_a_newer_one(
     cluster: Cluster,
 ) -> None:
-    """Copies for d's join epoch, from the moderator's (modified) daemon:
+    """Copies for d's join epoch, from the moderator's (modified) node:
     seq 5 names a, then seq 3 names c with a greater key. d keeps the seq 5
     copy. The members that were there before ignore both: they hold the
     real writes."""
-    (a, b, c), gid = await members(cluster, None, cluster.python_host, None)
+    (a, b, c), gid = await members(cluster, 3)
     await moderated([a, b, c], gid, floor_moderator=b.me)
     await b.grant_floor(gid, b.me)
     await a.wait(lambda: holder(a, gid) == holder(b, gid) == holder(c, gid) == b.me)

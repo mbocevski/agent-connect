@@ -154,14 +154,12 @@ note = ""
 ["test_group_roles.py::test_a_departed_admin_the_store_doesnt_show_back_yet_loses_the_role"]
 area = "groups"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/node/commits.rs::a_departed_admin_the_store_doesnt_show_back_yet_loses_the_role",
-    "harness/tests/test_group_roles.py::test_a_departed_admin_loses_the_role",
-    "harness/tests/test_group_roles.py::test_a_departed_admin_back_before_the_owner_saw_it_go_loses_the_role",
 ]
-note = ""
+candidates = []
+note = "The same store and commit on a Rust node."
 
 ["test_group_roles.py::test_a_dry_run_that_fails_otherwise_is_not_a_refusal"]
 area = "groups"
