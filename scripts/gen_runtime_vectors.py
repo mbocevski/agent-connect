@@ -6455,6 +6455,7 @@ def _expire_case(case: dict[str, Any]) -> dict[str, Any]:
             pending_joins=pending_joins,
             finish_join=lambda i, s: call(f"finish_join:{i}:{s}"),
         ),
+        _check_joins_at=lambda due: calls.append(f"check_joins_at:{due}"),
         _forget_invite_requests=lambda *ids: call(f"forget_invite_requests:{json.dumps(ids)}"),
         _parked=parked,
         _may_join=lambda: calls.append("may_join") or case["may_join"],
@@ -6512,7 +6513,10 @@ def expire_vectors() -> dict[str, Any]:
         ]
         pending = []
         for i in range(rng.randint(0, 2)):
-            expires = rng.choice([None, now - 100, now - 60, now - 59, now + 5, "x", True])
+            gone = now - eng.JOIN_CLOSED_GRACE_SECS - hop
+            expires = rng.choice(
+                [None, gone - 100, gone, gone + 1, now - 60, now - 59, now + 5, "x", True]
+            )
             pending.append(
                 {"invite_id": f"j{i}", "meta": {} if expires is None else {"expires_at": expires}}
             )
@@ -6547,8 +6551,8 @@ def expire_vectors() -> dict[str, Any]:
         (
             [],
             [
-                {"invite_id": "j0", "meta": {"expires_at": now - 100}},
-                {"invite_id": "j1", "meta": {"expires_at": now - 100}},
+                {"invite_id": "j0", "meta": {"expires_at": now - hop - 100}},
+                {"invite_id": "j1", "meta": {"expires_at": now - hop - 100}},
             ],
             {"join/j0": "deferred"},
         ),
@@ -6576,7 +6580,8 @@ def expire_vectors() -> dict[str, Any]:
             "_forget_kept_secrets and _welcome_waiting) against a stand-in engine: the mailbox "
             "noted while connected, kept secrets retried, open invites past their expiry, "
             "pending joins past their invite's expiry and the grace (their expires_at any "
-            "JSON value), a Welcome waiting (fresh, stale or not a number), parked frames, the "
+            "JSON value), due at the joins' check until the relay can't hold their Welcome any "
+            "more, a Welcome waiting (fresh, stale or not a number), parked frames, the "
             "keystore deleting, deferring or refusing each secret, a kept list that isn't one, "
             "and the store failing at call fail_at; then the retention steps. Each step runs "
             "whatever an earlier one met. calls is every call in order, kv_after the key-value "

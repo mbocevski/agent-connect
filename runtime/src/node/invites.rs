@@ -289,6 +289,12 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             invites::add_join(tx, invite_id, meta, display_name, now).map(|()| true)
         })?;
         if added {
+            // Due once it expires, on a connection that stays quiet too.
+            let expires = meta.get("expires_at").map(serde_json::Value::from);
+            if let Some(expires) = crate::expire::py_int(expires.as_ref()) {
+                let lapses = expires.saturating_add(crate::expire::JOIN_CLOSED_GRACE_SECS);
+                self.node.check_joins_at(Some(lapses));
+            }
             return Ok(());
         }
         if self
@@ -1519,7 +1525,7 @@ mod tests {
         assert_eq!(joining(), "pending");
         assert!(w.keys.get(&format!("join/{join}")).unwrap().is_some());
         answer(&w, 200, json!({"status": "revoked"}));
-        w.node.check_joins(true).await;
+        w.node.check_joins(Some(w.node.now_secs())).await;
         assert_eq!(joining(), "failed");
         assert!(
             w.keys.get(&format!("join/{join}")).unwrap().is_none(),

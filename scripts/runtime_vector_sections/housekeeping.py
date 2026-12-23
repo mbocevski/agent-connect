@@ -147,9 +147,9 @@ def _full(group: str, now: int) -> dict[str, Any]:
         _invite("hk-inv-next", group, now + 1),
         _invite("hk-inv-revoked", group, now - 1, "revoked"),
         _invite("hk-inv-unkept", group, now - 5),
-        _join("hk-join-past", {"expires_at": now - GRACE - 1}, now - DAY),
-        _join("hk-join-edge", {"expires_at": now - GRACE}, now - DAY),
-        _join("hk-join-inside", {"expires_at": now - GRACE + 1}, now - DAY),
+        _join("hk-join-past", {"expires_at": now - GRACE - HOP - 1}, now - DAY),
+        _join("hk-join-edge", {"expires_at": now - GRACE - HOP}, now - DAY),
+        _join("hk-join-inside", {"expires_at": now - GRACE - HOP + 1}, now - DAY),
         _join("hk-join-nometa", {}, now - DAY),
         _join("hk-join-text", {"expires_at": "soon"}, now - DAY),
         [
@@ -219,7 +219,7 @@ def _waiting(now: int) -> dict[str, Any]:
     return {
         "name": "waiting",
         "seed": [
-            _join("hk-join-past", {"expires_at": now - GRACE - 1}, now - DAY),
+            _join("hk-join-past", {"expires_at": now - GRACE - HOP - 1}, now - DAY),
             ["INSERT INTO kv (key, value) VALUES ('welcome_waiting', ?)", [str(now - 10)]],
         ],
         "secrets": ["join/hk-join-past"],

@@ -358,8 +358,15 @@ address with an invite.
   join, with the warning above, only after it has seen the invite closed for
   60 seconds, on a connection whose reconnect drain (§8.2) it has handled, and
   after it has handled every frame that arrived before the 60 seconds ended.
-  A relay may never finish the drain, so the joiner MUST NOT wait for it more
-  than 60 seconds past the invite's expiry: the join ends then.
+- A joiner whose invite has expired MUST NOT end the pending join while the
+  Welcome may still be among the messages waiting at the relay: the inviter
+  may have approved it in time. From 60 seconds after the expiry it ends the
+  join, as expired, once it has handled the reconnect drain of its connection
+  and every frame that arrived before those 60 seconds ended. This, not the
+  warning above, applies to an expired invite, whatever the relay says of it.
+- A relay may never finish the drain, or may be out of reach. The joiner MUST
+  end a pending join, whatever the relay sends, 7 days after those 60 seconds:
+  a relay keeps no message longer (§8.3), so no Welcome can still be waiting.
 
 ### 4.4 Link handling
 
@@ -435,8 +442,9 @@ breaks either rule. The MAC stops the relay from renaming the joiner, but
 the name is still chosen by the joiner, so the inviter's UI MUST present
 it as unverified text.
 
-B keeps the invite secret (and so can derive `welcome_key`) until it has
-joined or the invite expires.
+B keeps the invite secret (and so can derive `welcome_key`) until the pending
+join ends: B has joined, or gives up as §4.3 says, which can be up to 7 days
+and 60 seconds after the invite's expiry.
 
 ### 6.2 Validation and approval (inviter)
 

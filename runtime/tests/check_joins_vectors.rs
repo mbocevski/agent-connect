@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
+use agentconnect_runtime::expire::PendingJoin;
 use agentconnect_runtime::inbound::{BoxFuture, Failure};
 use agentconnect_runtime::joins::check::{CheckJoinsHost, check_joins};
 use agentconnect_runtime::pyjson::Json;
@@ -74,13 +75,16 @@ impl CheckJoinsHost for Host<'_> {
         Ok(())
     }
 
-    fn pending_joins(&self) -> Result<Vec<String>, Failure> {
+    fn pending_joins(&self) -> Result<Vec<PendingJoin>, Failure> {
         self.call(json!(["pending_joins"]));
         Ok(self.case["joins"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|j| j["invite_id"].as_str().unwrap().to_owned())
+            .map(|j| PendingJoin {
+                invite_id: j["invite_id"].as_str().unwrap().to_owned(),
+                expires_at: j["meta"].get("expires_at").cloned(),
+            })
             .collect())
     }
 
@@ -111,8 +115,8 @@ impl CheckJoinsHost for Host<'_> {
         }))
     }
 
-    fn fail_join(&self, invite_id: &str) -> Result<bool, Failure> {
-        self.call(json!(["finish_join", invite_id, "failed", null]));
+    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, Failure> {
+        self.call(json!(["finish_join", invite_id, status, null]));
         Ok(true)
     }
 
@@ -144,7 +148,7 @@ fn the_pending_joins_are_checked_as_the_python_checks_them() {
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let host = Host::new(now, case);
-        let answer = block_on(check_joins(&host, case["ends"].as_bool().unwrap()));
+        let answer = block_on(check_joins(&host, case["ends"].as_i64()));
         let calls = host.calls.into_inner().unwrap();
         let expected = case["calls"].as_array().unwrap();
         let waiting_bad = case["waiting"]

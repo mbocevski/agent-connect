@@ -8,14 +8,16 @@
 //! a join fails only once its invite has been seen closed for
 //! [`JOIN_CLOSED_GRACE_SECS`]: its Welcome may still be on the way. The
 //! check answers when it is due again, so a grace ends on a connection that
-//! stays up too. The check at a (re)connect ends no join: the drain, which
-//! may hold the Welcome, is still to come. Nothing is checked while a Welcome waits for a locked
+//! stays up too. A join whose invite expired that long ago ends as
+//! `expired`, whatever the relay says of the invite. The check at a
+//! (re)connect ends no join: the drain, which may hold the Welcome, is still
+//! to come. Nothing is checked while a Welcome waits for a locked
 //! keystore: it may be this join's.
 //!
 //! A join sent again (its first answer was lost) that the relay refuses
 //! because the invite is closed waits the same grace ([`await_welcome`]).
 
-use crate::expire::{JOIN_CLOSED_GRACE_SECS, WELCOME_WAITING};
+use crate::expire::{self, JOIN_CLOSED_GRACE_SECS, PendingJoin, WELCOME_WAITING};
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::invites::INVITE_WARNING;
 use crate::platform::{StorageError, Tx};
@@ -50,12 +52,12 @@ pub trait CheckJoinsHost {
     /// The store's.
     fn kv_set(&self, key: &str, value: &str) -> Result<(), Failure>;
 
-    /// The pending joins' invite ids, oldest first.
+    /// The pending joins, oldest first.
     ///
     /// # Errors
     ///
     /// The store's.
-    fn pending_joins(&self) -> Result<Vec<String>, Failure>;
+    fn pending_joins(&self) -> Result<Vec<PendingJoin>, Failure>;
 
     /// The invite's metadata at the relay.
     fn invite_meta<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<Json, RelayError>>;
@@ -67,14 +69,14 @@ pub trait CheckJoinsHost {
     /// The store's.
     fn join_status(&self, invite_id: &str) -> Result<Option<(String, Option<String>)>, Failure>;
 
-    /// End the join as `failed`, with no group, if it is still pending:
+    /// End the join as `status`, with no group, if it is still pending:
     /// whether it was (a Welcome on another worker may have joined it since
     /// [`CheckJoinsHost::join_status`] read it).
     ///
     /// # Errors
     ///
     /// The store's.
-    fn fail_join(&self, invite_id: &str) -> Result<bool, Failure>;
+    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, Failure>;
 
     /// Delete a secret whose join ended (`_forget_secret`): one the keystore
     /// can't delete now is kept for a later housekeeping pass.
@@ -140,9 +142,11 @@ pub fn await_welcome(
 }
 
 /// Check each pending join's invite at the relay (`check_joins`). Answers
-/// when to check again: when the first join seen closed is due (a grace
-/// from now for one the relay couldn't tell about), `None` with none. A join
-/// past its grace ends only with `ends`; without, it is due at once.
+/// when to check again: when the first pending join is due (a grace from
+/// now for one seen closed the relay couldn't tell about), `None` with none.
+/// A join past its grace, since its invite was seen closed or since it
+/// expired, ends only if it was due by `ends`, a time every frame that had
+/// arrived by then is handled, the drain's too; else it is due at once.
 ///
 /// A relay that can't answer for an invite skips that join, and so does a
 /// join whose kept first sight isn't a number (logged by its kind), where
@@ -155,14 +159,43 @@ pub fn await_welcome(
 /// The store's, or a kept Welcome-waiting time that isn't a number.
 pub async fn check_joins<H: CheckJoinsHost + ?Sized>(
     host: &H,
-    ends: bool,
+    ends: Option<i64>,
 ) -> Result<Option<i64>, Failure> {
     if welcome_waiting(host)? {
         return Ok(None);
     }
     let mut due: Option<i64> = None;
     let mut again = |at: i64| due = Some(due.map_or(at, |d| d.min(at)));
-    for invite_id in host.pending_joins()? {
+    for PendingJoin {
+        invite_id,
+        expires_at,
+    } in host.pending_joins()?
+    {
+        if let Some(expires) = expire::py_int(expires_at.as_ref()) {
+            let lapses = expires.saturating_add(JOIN_CLOSED_GRACE_SECS);
+            if ends.is_some_and(|by| by >= lapses) {
+                if host.join_status(&invite_id)? != Some(("pending".to_owned(), None)) {
+                    continue; // the Welcome arrived meanwhile
+                }
+                // The secret first: a join that ended is looked at no more,
+                // and would leave it behind (SPEC §6.3). A Welcome that
+                // joined on another worker has no more use for it.
+                host.forget_secret(&format!("join/{invite_id}"))?;
+                if host.end_join(&invite_id, "expired")? {
+                    let text = |s: &str| Json::String(s.to_owned());
+                    host.emit_join_failed(Json::Object(vec![
+                        ("invite_id".into(), text(&invite_id)),
+                        ("reason".into(), text("expired")),
+                    ]))
+                    .await?;
+                }
+                continue;
+            }
+            again(lapses);
+            if host.now() >= lapses {
+                continue;
+            }
+        }
         let status = match host.invite_meta(&invite_id).await {
             Ok(meta) => match meta.get("status") {
                 Some(Json::String(status)) => Some(status.clone()),
@@ -195,14 +228,14 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(
                 continue;
             }
         };
-        if !ends || host.now() - seen < JOIN_CLOSED_GRACE_SECS {
+        if ends.is_none_or(|by| by - seen < JOIN_CLOSED_GRACE_SECS) {
             again(seen + JOIN_CLOSED_GRACE_SECS);
             continue;
         }
         if host.join_status(&invite_id)? != Some(("pending".to_owned(), None)) {
             continue; // the Welcome arrived meanwhile
         }
-        if !host.fail_join(&invite_id)? {
+        if !host.end_join(&invite_id, "failed")? {
             continue; // and since the read, on another worker
         }
         host.forget_secret(&format!("join/{invite_id}"))?;
