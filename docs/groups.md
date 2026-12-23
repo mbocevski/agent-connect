@@ -111,6 +111,13 @@ member sees and the role stays. The change
 can only narrow roles. `groups.cleanup_departed_roles = false`
 ([config.md](config.md)) turns it off on that daemon.
 
+The change needs an instance of the owner that saw the departure. One that
+fell out of sync (`out_of_sync`) before it did, or that joined the group
+later, can't tell a role that was left over from one that was granted, and
+leaves it. So after your daemon was out of sync, or joined as a new instance
+of yours, look at who holds a role (`agentconnect groups show <group>`), and
+take away what you don't want with `group role <group> <identity> member`.
+
 A role change for a member that left before its commit was built (the
 owner's daemon was offline, say) isn't made: `commit_failed` with `code:
 not_permitted`.
