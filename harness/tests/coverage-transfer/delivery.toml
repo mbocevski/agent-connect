@@ -475,14 +475,14 @@ note = "A check of the harness's own waits, not of the runtime: it moves with th
 ["test_directory_write_limit.py::test_a_session_may_write_past_the_production_limit"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/tests/directory_vectors.rs::the_limits_are_the_pythons",
     "runtime/src/isolation/tests.rs::links_past_the_limit_are_refused",
     "runtime/src/limits/tests.rs::a_rate_window_never_counts_past_its_limit",
 ]
-note = ""
+note = "A check of the directory the harness starts, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_embedded.py::test_a_failing_handler_is_retried_like_a_failing_webhook"]
 area = "delivery"
@@ -1314,8 +1314,11 @@ note = ""
 ["test_offline_status.py::test_being_online_is_recorded_at_most_once_a_minute"]
 area = "delivery"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/housekeeping/tests.rs::a_pass_while_connected_notes_the_mailbox_once_a_minute",
+    "runtime/src/node/housekeeping/tests.rs::the_mailbox_is_noted_as_read_at_most_once_a_minute",
+]
 candidates = [
     "runtime/src/node/housekeeping/tests.rs::the_mailbox_is_noted_as_read_at_most_once_a_minute",
     "runtime/src/node/housekeeping/tests.rs::a_burst_of_frames_trims_once_a_minute",
@@ -1507,8 +1510,12 @@ note = ""
 ["test_sender_binding.py::test_a_copy_failing_before_the_core_takes_no_key_from_the_real_message"]
 area = "delivery"
 why = "hosts daemon, embedded"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/node.rs::a_group_message_goes_to_the_core_and_waits_for_its_effects",
+    "runtime/src/node/failed.rs::an_unchecked_failure_never_counts_against_the_sender_it_claims",
+    "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
+]
 candidates = [
     "harness/tests/test_sender_binding.py::test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message",
     "harness/tests/test_sender_binding.py::test_a_relabelled_application_message_is_refused_and_the_real_one_delivered",

@@ -1584,7 +1584,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     use agentconnect_core::{
         Client, Identity, Invite, InviteLink, InviteMeta, JoinRequest, MemoryStore, Rng,
     };
-    use agentconnect_runtime::inbound::Kind;
+    use agentconnect_runtime::inbound::{Cause, Failure, Frames as _, Kind};
     use agentconnect_runtime::platform::{SqlValue, Storage as _};
     use agentconnect_runtime::receive::{CoreRefusal, Dispatching, Finishing, Grouping};
 
@@ -2004,6 +2004,50 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
             row("m-rate-1", "deliver", ""),
             row("m-rate-2", "drop", "rate_limited"),
         ]
+    );
+
+    // A copy that failed before the core checked its sender takes no key
+    // from the real message: that one is still delivered, and recorded
+    // beside the copy.
+    databases
+        .store()
+        .transaction(|tx| {
+            let Value::Object(limits) = json!({"sender_per_minute": 100}) else {
+                unreachable!()
+            };
+            agentconnect_runtime::store::policy::set_safety_overrides(tx, &group_id, &limits)
+        })
+        .unwrap();
+    let real = env("m-copied", &sender, &sealed("real"));
+    let failure = Failure {
+        kind: Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    assert!(
+        node.fail_frame(
+            &json!({"t": "deliver", "env": real}),
+            Cause::Failed(failure),
+            true
+        )
+        .await,
+        "settled"
+    );
+    node.handle_env(&real).await.unwrap();
+    let copied = databases
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT sender, state FROM inbox WHERE msg_id = 'm-copied' ORDER BY seq",
+                &[],
+            )
+        })
+        .unwrap();
+    let unchecked = agentconnect_runtime::envelope::unchecked_sender(&real);
+    assert_eq!(
+        copied,
+        [[unchecked.as_str(), "failed"], [sender.as_str(), "pending"]]
+            .map(|r| r.map(|s| SqlValue::Text(s.into())).to_vec())
     );
 
     // Settling a group that ended deletes it from the core.

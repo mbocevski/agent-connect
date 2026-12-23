@@ -15,69 +15,69 @@
 ["test_agent_names.py::test_every_host_takes_the_same_names"]
 area = "engine"
 why = "not wired"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = [
     "core/src/listing/name.rs::a_superseded_key_cannot_take_the_name_back",
     "runtime/src/node/succession.rs::the_host_works_over_the_transaction_and_names_its_seams",
     "runtime/src/node/apply.rs::the_introductions_host_reads_the_transaction_and_names_its_seams",
 ]
-note = "The CLI, the SDK and the MCP server must name an agent's data directory alike; all three stay in Python."
+note = "A check that the CLI, the SDK and the MCP server take the same names, not of the runtime. It starts no Python runtime and stays."
 
 ["test_binaries.py::test_a_checkout_with_older_sources_gets_its_own_binary"]
 area = "engine"
 why = "not wired"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = "Tests how the harness builds the binaries it runs; keep it with the harness."
+note = "A check of where the harness builds the binaries it runs, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_binaries.py::test_a_checkouts_own_target_is_used_as_it_is"]
 area = "engine"
 why = "not wired"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = ["testdata/runtime-targets.json"]
-note = "Tests how the harness builds the binaries it runs; keep it with the harness."
+note = "A check of where the harness builds the binaries it runs, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_binaries.py::test_binaries_are_built_where_they_are_looked_for"]
 area = "engine"
 why = "not wired"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = "Tests how the harness builds the binaries it runs; keep it with the harness."
+note = "A check of where the harness builds the binaries it runs, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_binaries.py::test_each_checkout_has_its_own_directory_under_a_shared_target"]
 area = "engine"
 why = "not wired"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = ["core/tests/sender_binding.rs::an_own_echo_under_another_mailbox_is_refused"]
-note = "Tests how the harness builds the binaries it runs; keep it with the harness."
+note = "A check of where the harness builds the binaries it runs, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_cluster_close.py::test_a_close_that_finishes_says_nothing"]
 area = "engine"
 why = "not wired"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/src/node/api.rs::no_rules_or_the_mode_on_says_nothing",
     "runtime/src/node/delivery_queue/tests.rs::close_stop_and_a_dropped_take_lease_nothing",
     "runtime/src/runner/tests.rs::close_cancels_what_runs_and_starts_nothing_more",
 ]
-note = "Tests the harness's own cluster, which stays; keep it with the harness."
+note = "A check of the harness's own cluster and what it reports, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_cluster_close.py::test_a_stalled_close_names_its_stage_and_dumps_the_tasks"]
 area = "engine"
 why = "not wired"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/src/node/send.rs::a_task_request_with_no_known_runner_asks_only_whom_it_names",
     "runtime/src/node/send.rs::a_task_update_to_a_member_that_never_triggered_it_names_no_request",
 ]
-note = "Tests the harness's own cluster, which stays; keep it with the harness."
+note = "A check of the harness's own cluster and what it reports, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_core_errors.py::test_a_commit_that_fails_marks_the_group_out_of_sync"]
 area = "engine"

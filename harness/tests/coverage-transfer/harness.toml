@@ -15,85 +15,85 @@
 ["test_rust_marks.py::test_a_file_not_wired_expects_the_missing_runtime"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "testdata/runtime-file-keystore.json",
     "core/src/provider.rs::open_keyed_in_refuses_a_wrong_key_and_a_missing_file",
     "runtime/tests/node_api.rs::missing_token_files_are_made_private_and_a_readable_one_is_refused",
 ]
-note = ""
+note = "A check of the harness's own marks: a file not wired to the Rust node. It goes when every file is wired."
 
 ["test_rust_marks.py::test_a_file_not_wired_gets_the_missing_runtime_from_the_cluster"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "testdata/runtime-file-keystore.json",
     "harness/tests/test_rust_host.py::test_the_rust_node_runs_on_the_clusters_clock",
     "core/src/provider.rs::open_keyed_in_refuses_a_wrong_key_and_a_missing_file",
 ]
-note = ""
+note = "A check of the harness's own marks: a file not wired to the Rust node. It goes when every file is wired."
 
 ["test_rust_marks.py::test_a_pending_mark_names_what_it_waits_on"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/src/node/join_requests/tests.rs::a_malformed_welcome_names_the_pending_join_it_opens",
     "harness/tests/test_rust_host.py::test_cancelling_a_stop_that_waits_for_another_leaves_that_one_alone",
     "harness/tests/test_rust_host.py::test_a_wait_on_a_rust_nodes_events_sees_one_that_lands_later",
 ]
-note = ""
+note = "A check of the harness's own marks, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_rust_marks.py::test_a_pending_mark_only_goes_on_a_wired_scenario"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_marks.py::test_scenario",
     "harness/tests/test_rust_knocks.py::test_a_knock_queued_offline_goes_once_the_relay_is_back",
 ]
-note = ""
+note = "A check of the harness's own marks, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_rust_marks.py::test_a_pending_scenario_is_a_strict_expected_failure_with_its_reason"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_marks.py::test_no_reason",
     "harness/tests/test_rust_marks.py::test_scenario",
     "runtime/src/node/decide.rs::a_store_failure_in_a_question_is_strict_and_fails_the_message",
 ]
-note = ""
+note = "A check of the harness's own marks, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_rust_marks.py::test_a_wired_files_cluster_starts_rust_nodes"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_host.py::test_the_rust_node_runs_on_the_clusters_clock",
     "harness/tests/test_rust_host.py::test_two_rust_nodes_exchange_messages",
     "harness/tests/test_rust_host.py::test_a_rust_nodes_event_reader_raises_on_a_404",
 ]
-note = ""
+note = "A check of the harness's own marks, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_rust_marks.py::test_a_wired_files_rust_items_run"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_marks.py::test_fails_on_rust",
     "harness/tests/test_rust_marks.py::test_passes_on_rust",
     "harness/tests/test_rust_host.py::test_two_rust_nodes_exchange_messages",
 ]
-note = ""
+note = "A check of the harness's own marks, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_rust_node_stop.py::test_a_failed_stop_still_ends_the_recorder"]
 area = "harness"
@@ -134,13 +134,13 @@ note = ""
 ["test_timeout_policy.py::test_harness_tests_get_the_larger_timeout"]
 area = "harness"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "testdata/runtime-group-leave-timeout.json",
     "runtime/tests/ownerfile_vectors.rs::a_transport_timeout_is_a_timeout",
 ]
-note = ""
+note = "A check of the harness's own test timeout, not of the runtime. It starts no Python runtime and stays with the harness."
 
 ["test_twin.py::test_a_run_that_differs_fails_with_the_diff"]
 area = "harness"

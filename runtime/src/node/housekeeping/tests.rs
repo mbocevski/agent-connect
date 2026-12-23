@@ -12,7 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::node::test_support::{Native, node_on_keys, query};
+use crate::node::test_support::{Native, node_on_keys, node_with, query};
 use crate::platform::{
     FakeClock, KeyStore, KeyStoreError, MemoryKeyStore, SqlValue, Storage as _, TokioTimer,
 };
@@ -275,6 +275,35 @@ async fn the_mailbox_is_noted_as_read_at_most_once_a_minute() {
     w.node.note_online(false).unwrap();
     assert_eq!(last(), [[SqlValue::Text((now + 60).to_string())]]);
     w.node.stop().await;
+}
+
+/// While the link is up, the pass before a frame notes the mailbox as read
+/// itself, at most once a minute: a node that stays connected has no
+/// reconnect to note it.
+#[tokio::test]
+async fn a_pass_while_connected_notes_the_mailbox_once_a_minute() {
+    use crate::inbound::Frames;
+    use crate::node::outbox::tests::{incoming_peer, query};
+    use crate::platform::{ManualTimer, MemoryTransport, TransportError};
+
+    let clock = Arc::new(FakeClock::new(START));
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _group) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+    let _peer = incoming_peer(&node, &mut incoming).await;
+    let last = || query(&node, "SELECT value FROM kv WHERE key = 'last_online'");
+    let at = |secs: i64| [[SqlValue::Text(secs.to_string())]];
+
+    node.note_online(true).unwrap();
+    let noted = node.now_secs();
+    clock.advance(Duration::from_secs(59));
+    Frames::housekeeping(&node).await;
+    assert_eq!(last(), at(noted), "within the minute");
+    clock.advance(Duration::from_secs(1));
+    Frames::housekeeping(&node).await;
+    assert_eq!(last(), at(noted + 60), "a minute on");
+    node.stop().await;
 }
 
 /// The join ledger's expired entries go from the ledger held in memory
