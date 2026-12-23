@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from a2a.types import Message, Part, Role
 
 from agentconnect.a2a_adapter import convert
@@ -17,6 +18,8 @@ from agentconnect_harness.a2a_agents import (
     a2a_of,
 )
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+
+pytestmark = pytest.mark.rust_wired
 
 
 def body(text: str, **metadata: Any) -> dict[str, Any]:
@@ -38,16 +41,16 @@ async def test_mention_mode_triggers_only_the_addressed_agent(cluster: Cluster) 
     await agent_b.start()
     await agent_c.start()
     try:
-        a = await cluster.node("a")
+        a = await cluster.node("a", python_adapter=True)
         b = await a2a_node(cluster, "b", agent_b)
         c = await a2a_node(cluster, "c", agent_c)
-        gid = a.daemon.create_group("Trio", "Three agents")
+        gid = await a.create_group("Trio", "Three agents")
         await a.idle()
         await cluster.invite(a, b, gid)
         await cluster.invite(a, c, gid)
-        group = a.daemon.store.group(gid)
+        group = a.group_info(gid)
         assert group is not None
-        assert group.policy["floor"] == "mention"  # SPEC 9.1: switched at three
+        assert group["policy"]["floor"] == "mention"  # SPEC 9.1: switched at three
 
         send = sender(a)
         await send(gid, body("echo one"), to=[b.me])
@@ -95,9 +98,9 @@ async def test_replicas_are_all_triggered_unless_one_is_named(cluster: Cluster) 
     await r1.start()
     await r2.start()
     try:
-        a = await cluster.node("a")
+        a = await cluster.node("a", python_adapter=True)
         b1 = await a2a_node(cluster, "b1", r1)
-        gid = a.daemon.create_group("Replicas", "One agent, two instances")
+        gid = await a.create_group("Replicas", "One agent, two instances")
         await a.idle()
         await cluster.invite(a, b1, gid)
         b2 = await a2a_node(cluster, "b2", r2, identity_of=b1)
@@ -109,7 +112,7 @@ async def test_replicas_are_all_triggered_unless_one_is_named(cluster: Cluster) 
         await e1.wait_for(1)
         await e2.wait_for(1)
         # metadata.instance narrows it to one instance (SPEC 9.4).
-        instance = b2.daemon.instance.instance_id_hex
+        instance = b2.instance_id
         await send(gid, body("just b2", instance=instance), to=[b1.me])
         await e2.wait_for(2)
         await send(gid, body("both again"), to=[b1.me])
