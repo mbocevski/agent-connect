@@ -261,8 +261,18 @@ def seen(kind: str, data: dict[str, Any]) -> Seen:
         data = {"invite_id": data["invite_id"]}
     elif kind == "pending_approval":
         keep = ("identity", "display_name", "identity_requests")
-        data = {k: data[k] for k in keep}
+        data = {k: data[k] for k in keep} if data else {}
     return kind, json.dumps(data, sort_keys=True)
+
+
+def told(node: Node, events: Expect) -> list[Seen]:
+    """What ``node``'s agent is told of ``events``. On the Rust runtime a
+    join that waits is all it hears of one: who asks is for the human."""
+    bare = isinstance(node, RustNode)
+    return sorted(
+        seen(kind, d) if kind != "pending_approval" or not bare else (kind, "{}")
+        for kind, d in events
+    )
 
 
 @dataclass(eq=False)
@@ -392,6 +402,7 @@ async def saw(gid: str, expected: dict[Member, Expect]) -> None:
         await m.node.wait(lambda m=m, n=n: m.pending(gid) >= n)
         await m.node.idle()
         assert sorted(await m.human(gid)) == want, m.node.name
+        want = told(m.node, events)
         assert sorted(await m.agent(gid)) == want, m.node.name
         if (recorded := m.adapter(gid)) is not None:
             if len(recorded) < len(want):
