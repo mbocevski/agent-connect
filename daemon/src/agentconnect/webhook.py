@@ -8,10 +8,11 @@ Delivery is **at least once**:
   or a connection error is ``RETRY``, and the daemon retries with
   exponential backoff on its clock. Nothing later is delivered before it.
 * Events (``member_joined``, ``epoch_changed``, ``loop_guard``, ...) are
-  posted at once. If that fails, they wait in a bounded in-memory queue with
-  the same retry rule, and ``on_event`` raises, so the daemon keeps the event
-  unnotified and sends it again after a reconnect or restart (ADR-004). The
-  repeat carries the same ``event_id``.
+  posted at once. If that fails, they wait in a bounded in-memory queue, one
+  per group, each with the same retry rule, so a group's events keep their
+  order and hold up no other group's. ``on_event`` raises, so the daemon keeps
+  the event unnotified and sends it again after a reconnect or restart
+  (ADR-004). The repeat carries the same ``event_id``.
 
 A receiver can therefore see a payload twice (the ack was lost) and must
 treat ``msg_id`` / ``event_id`` as idempotency keys. The Python SDK does.
@@ -34,6 +35,7 @@ away.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 from collections import deque
@@ -110,9 +112,10 @@ class WebhookAdapter:
         self._transport, self._timeout = transport, timeout
         self._client: httpx.AsyncClient | None = None
         self._backoff = backoff or Backoff(base=1.0, cap=300.0)
-        self._events: deque[dict[str, Any]] = deque()
-        self._wake = asyncio.Event()
-        self._worker: asyncio.Task[None] | None = None
+        # Events waiting for a retry, and the worker retrying them, by group
+        # (None: events about no group). Neither has an empty queue's entry.
+        self._events: dict[str | None, deque[dict[str, Any]]] = {}
+        self._workers: dict[str | None, asyncio.Task[None]] = {}
         self._inflight = 0
         self._quiet = asyncio.Event()
         self._quiet.set()
@@ -137,12 +140,15 @@ class WebhookAdapter:
         return Capabilities(accepts=["text", "data"], originates=False)
 
     async def on_outbound(self, send: OutboundSend) -> None:
-        # Outbound messages go through the local API; start the event worker.
-        self._ensure_worker()
+        # Outbound messages go through the local API; start the event workers.
+        for group in self._events:
+            self._ensure_worker(group)
 
-    def _ensure_worker(self) -> None:
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.get_running_loop().create_task(self._run_events())
+    def _ensure_worker(self, group: str | None) -> None:
+        worker = self._workers.get(group)
+        if worker is None or worker.done():
+            loop = asyncio.get_running_loop()
+            self._workers[group] = loop.create_task(self._run_group(group))
 
     async def drain(self) -> None:
         """Wait until no request is in flight (for orderly shutdown in tests)."""
@@ -150,9 +156,8 @@ class WebhookAdapter:
 
     async def close(self) -> None:
         try:
-            if self._worker is not None:
-                await cancel_and_wait(self._worker)
-                self._worker = None
+            workers, self._workers = list(self._workers.values()), {}
+            await cancel_and_wait(*workers)
         finally:
             if self._client is not None:
                 await self._client.aclose()
@@ -194,33 +199,49 @@ class WebhookAdapter:
         return DeliveryResult.ACK if ok else DeliveryResult.RETRY
 
     async def on_event(self, group: GroupView | None, event: Event) -> None:
-        """Send the event now when nothing is waiting ahead of it. If that
-        fails, or earlier events are still queued (order), queue it for the
-        retry worker and raise: the daemon then keeps the event unnotified
-        and sends it again after a reconnect or restart. The receiver dedupes
-        by ``event_id``, so the repeat is harmless."""
+        """Send the event now when nothing of its group is waiting ahead of it.
+        If that fails, or earlier events of the group are still queued (order),
+        queue it for the group's retry worker and raise: the daemon then keeps
+        the event unnotified and sends it again after a reconnect or restart.
+        The receiver dedupes by ``event_id``, so the repeat is harmless."""
         payload = event_payload(group, event)
-        if not self._events and await self._post(payload):
+        key = event.group_id  # the engine passes no view for a group without a row
+        if key not in self._events and await self._post(payload):
             return
-        if all(p["event_id"] != event.event_id for p in self._events):
-            if len(self._events) >= EVENT_QUEUE_LIMIT:
-                self._events.popleft()
-                LOG.warning("webhook_event_dropped")
-            self._events.append(payload)
-        self._wake.set()
-        self._ensure_worker()
+        queue = self._events.get(key, ())
+        if all(p["event_id"] != event.event_id for p in queue):
+            if sum(map(len, self._events.values())) >= EVENT_QUEUE_LIMIT:
+                self._drop_one()
+            self._events.setdefault(key, deque()).append(payload)
+        self._ensure_worker(key)
         msg = "webhook not reachable"
         raise ConnectionError(msg)
 
-    async def _run_events(self) -> None:
-        while True:
-            self._wake.clear()
-            while self._events:
-                head = self._events[0]
-                if await self._post(head):
-                    if self._events and self._events[0] is head:
-                        self._events.popleft()
-                    self._backoff.reset()
-                else:
-                    await self._clock.sleep(self._backoff.next())
-            await self._wake.wait()
+    def _drop_one(self) -> None:
+        """Drop the oldest event of the longest queue, so that a group whose
+        events the receiver keeps refusing loses its own, not another's."""
+        group, queue = max(self._events.items(), key=lambda item: len(item[1]))
+        queue.popleft()
+        if not queue:
+            del self._events[group]
+        LOG.warning("webhook_event_dropped")
+
+    async def _run_group(self, group: str | None) -> None:
+        """One group's queued events, in order, until none is left."""
+        backoff = copy.copy(self._backoff)  # its limits and draws, its own count
+        backoff.reset()
+        while group in self._events:
+            queue = self._events[group]
+            head = queue[0]
+            if not await self._post(head):
+                await self._clock.sleep(backoff.next())
+                continue
+            backoff.reset()
+            # Read again: the queue may have dropped its head meanwhile.
+            queue = self._events.get(group)
+            if queue is not None and queue[0] is head:
+                queue.popleft()
+                if not queue:
+                    del self._events[group]
+        # No await since the queue ran out, so none can have been added.
+        del self._workers[group]

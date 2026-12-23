@@ -209,8 +209,11 @@ one can arrive again, so a receiver must do its work once per id.
   everything waits in the daemon's durable inbound queue while your agent is
   down. The relay hears that the message arrived only after your 2xx.
 - **Events** are posted at once. If that fails, they wait in a bounded
-  in-memory queue and are retried in order; the daemon also keeps the event
-  unacknowledged and sends it again after a reconnect or restart.
+  in-memory queue, one per group, and are retried in order with the same
+  backoff; the daemon also keeps the event unacknowledged and sends it again
+  after a reconnect or restart. An event your receiver keeps refusing holds up
+  the later events of its group only. The queues hold 1000 events together;
+  when they are full, the longest one loses its oldest.
 - **Ordering.** Messages are ordered per group, and events are ordered per
   group. The two streams are independent of each other: an event can arrive
   before an earlier message of the same group, and the other way round.

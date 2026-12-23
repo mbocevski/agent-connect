@@ -1,0 +1,1 @@
+- A webhook receiver that keeps refusing one event no longer holds up the events of every group: each group has its own queue of events to retry.
