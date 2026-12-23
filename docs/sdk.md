@@ -62,6 +62,11 @@ Nothing starts until `async with` (or `await ac.start()`). Deliveries start
 with `serve()`: until then messages wait in the runtime's inbox and nothing
 is lost. Register handlers before `serve()`.
 
+A `wss://` relay's certificate is checked against the system's CA
+certificates. Slim container images often have none; `start()` then raises
+`AgentConnectError` (`bad_config`). Install the `ca-certificates` package, or
+point `SSL_CERT_FILE` at a PEM bundle.
+
 ### One runtime per data directory
 
 Starting takes an exclusive lock on the data directory. If a separate daemon

@@ -14,6 +14,7 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.identity import Seeded
+from agentconnect.keystore import DataDirLock
 from agentconnect.runtime import Config, HandledIds, Options
 from agentconnect.runtime.node import Runtime
 from agentconnect_sdk import (
@@ -318,6 +319,29 @@ async def test_a_config_the_node_refuses_is_an_sdk_error(tmp_path: Path) -> None
     with pytest.raises(AgentConnectError, match="the card keys file didn't load") as e:
         await agent.start()
     assert e.value.code == "bad_config"
+
+
+@pytest.mark.parametrize("relay", [RELAY, "ws://127.0.0.1:9/"])
+async def test_without_ca_certificates_only_a_relay_that_needs_them_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relay: str
+) -> None:
+    """On a system without root certificates, such as a slim container."""
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "none"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "none"))
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=relay)
+    host = agent._host
+    assert host is not None
+    host.config = host.config.with_overrides(keystore="file")
+    if relay.startswith("ws://"):
+        async with agent:
+            assert await agent.groups() == []
+        return
+    with pytest.raises(
+        AgentConnectError, match="install ca-certificates or set SSL_CERT_FILE"
+    ) as e:
+        await agent.start()
+    assert e.value.code == "bad_config"
+    DataDirLock(tmp_path / "bot").release()  # and nothing of it still runs
 
 
 async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(tmp_path: Path) -> None:
