@@ -2558,6 +2558,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(node::drop_gate::_drop_gate_for_testing, m)?,
         wrap_pyfunction!(node::drop_gate::_open_drop_gate_for_testing, m)?,
         wrap_pyfunction!(node::_in_the_runtime_for_testing, m)?,
+        wrap_pyfunction!(exit::late::_end_late_for_testing, m)?,
         wrap_pyfunction!(node::adapters::_node_dispatchers_for_testing, m)?,
     ] {
         m.add_function(f)?;

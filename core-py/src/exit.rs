@@ -12,6 +12,11 @@
 //! later goes to `PyO3`'s list of objects to release, which touches no
 //! interpreter.
 //!
+//! `PyO3` works that list off when something next enters the binding, which
+//! an idle host may not do for long, while the objects may hold what others
+//! wait for: a batch of messages, say. So what drops one without the GIL has
+//! the list worked off right away ([`release_dropped`]).
+//!
 //! The callback then stops every node the host left open, and waits for the
 //! stops under way, one whose awaitable was cancelled included: whatever
 //! ended the host, its nodes let go of their data directories first.
@@ -66,6 +71,8 @@ pub(crate) enum Doing {
     Logs,
     /// Reports an awaitable's end to its event loop.
     Reports,
+    /// Releases the objects dropped without the GIL.
+    Releases,
 }
 
 impl Doing {
@@ -74,6 +81,7 @@ impl Doing {
             Self::Adapters => "the adapters' dispatcher",
             Self::Logs => "the log writer",
             Self::Reports => "an awaitable's report",
+            Self::Releases => "the release of dropped objects",
         }
     }
 }
@@ -228,6 +236,14 @@ pub(crate) fn attach<R>(doing: Doing, f: impl FnOnce(Python<'_>) -> R) -> Option
     Some(Python::attach(f))
 }
 
+/// Has the Python objects dropped so far without the GIL released, on a
+/// thread of the runtime that may wait for it. Not once the interpreter is
+/// exiting: they end with it.
+pub(crate) fn release_dropped() {
+    // Entering Python is what has `PyO3` release them.
+    get_runtime().spawn_blocking(|| attach(Doing::Releases, |_| ()));
+}
+
 /// The `atexit` callback. Without the GIL while it waits: the threads
 /// inside need it to leave.
 #[pyfunction]
@@ -291,6 +307,51 @@ pub(crate) fn _exit_limit_for_testing(py: Python<'_>, secs: f64) {
     *lock_attached(py, &LIMIT) = Duration::try_from_secs_f64(secs).ok();
 }
 
+/// **Tests only**: an awaitable whose task outlives its report, which is
+/// otherwise a matter of the threads' timing. Only with the `test-hooks`
+/// feature, which the release wheel leaves off.
+#[cfg(feature = "test-hooks")]
+pub(crate) mod late {
+    use std::future::{Future, poll_fn};
+    use std::path::PathBuf;
+    use std::pin::pin;
+    use std::sync::{Mutex, PoisonError};
+    use std::task::Poll;
+
+    use pyo3::prelude::*;
+    use pyo3_async_runtimes::tokio::get_runtime;
+
+    use crate::runtime::lock_attached;
+
+    /// What the next awaitable's task waits for.
+    static UNTIL: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    /// Have the task of the next awaitable made end only once something is
+    /// written to the named pipe `fifo`: a test says so without a call into
+    /// the binding, which would itself release what is due.
+    #[pyfunction]
+    pub(crate) fn _end_late_for_testing(py: Python<'_>, fifo: PathBuf) {
+        *lock_attached(py, &UNTIL) = Some(fifo);
+    }
+
+    /// `fut`, held after its first step, which starts the awaitable's work,
+    /// if one was asked for.
+    pub(super) fn held<F: Future<Output = ()>>(fut: F) -> impl Future<Output = ()> {
+        let until = UNTIL.lock().unwrap_or_else(PoisonError::into_inner).take();
+        async move {
+            let mut fut = pin!(fut);
+            if let Some(fifo) = until {
+                let first = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+                if first.is_ready() {
+                    return;
+                }
+                let _ = get_runtime().spawn_blocking(|| std::fs::read(fifo)).await;
+            }
+            fut.await;
+        }
+    }
+}
+
 /// Have the interpreter's exit wait. Registered as the module loads, so it
 /// runs after the callbacks of a host that imported it first.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -308,17 +369,31 @@ struct Reporting;
 tokio::task_local! {
     /// The event loop and context of the awaitable a task runs for.
     static LOCALS: TaskLocals;
+    /// Set in an awaitable's own task, which starts the one its work runs in.
+    static OWN: ();
 }
 
 impl Runtime for Reporting {
     type JoinError = tokio::task::JoinError;
     type JoinHandle = tokio::task::JoinHandle<()>;
 
+    /// An awaitable has two tasks, its own and the one it starts for the
+    /// work. Its own ends last and drops its references to the awaitable
+    /// without the GIL, maybe after the report was the last to enter Python:
+    /// the awaitable, with its result, would stay until something else does.
     fn spawn<F>(fut: F) -> Self::JoinHandle
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        get_runtime().spawn(fut)
+        if OWN.try_with(|()| ()).is_ok() {
+            return get_runtime().spawn(fut);
+        }
+        #[cfg(feature = "test-hooks")]
+        let fut = late::held(fut);
+        get_runtime().spawn(async move {
+            OWN.scope((), fut).await;
+            release_dropped();
+        })
     }
 
     fn spawn_blocking<F>(f: F) -> Self::JoinHandle

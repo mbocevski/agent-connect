@@ -7,6 +7,8 @@ import asyncio
 import contextlib
 import gc
 import json
+import os
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -89,15 +91,23 @@ async def test_a_batch_nobody_claims_is_queued_again(cluster: Cluster) -> None:
     assert await taken(queue) == ["hi"]
 
 
-async def test_a_waiting_take_gets_what_another_left_unclaimed(cluster: Cluster) -> None:
+async def test_a_waiting_take_gets_what_another_left_unclaimed(
+    cluster: Cluster, tmp_path: Path
+) -> None:
     _node, queue, peer, gid = await queue_of(cluster)
     assert await taken(queue) == ["hi"]
+    # The first take's own task ends last, and nothing calls the binding
+    # after it.
+    late = tmp_path / "late"
+    os.mkfifo(late)
+    ac._native._end_late_for_testing(late)
     takes = [asyncio.ensure_future(queue.take(wait_secs=60)) for _ in range(2)]
     await peer.send(gid, {"text": "again"})
     await asyncio.wait(takes, timeout=WAIT, return_when=asyncio.FIRST_COMPLETED)
     (waiting,) = [t for t in takes if not t.done()]
     takes.clear()  # the batch goes with the take that got it
     gc.collect()
+    await asyncio.to_thread(late.write_bytes, b"now")
     _lease, items, _more = (await asyncio.wait_for(waiting, WAIT)).claim()
     assert [json.loads(payload)["a2a"]["text"] for _, payload in items] == ["again"]
 

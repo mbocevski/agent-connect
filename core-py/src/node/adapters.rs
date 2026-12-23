@@ -473,7 +473,9 @@ impl PyNodeAdapter {
                 boundary,
             };
             let reported = reported_rx.await;
+            // With the handler's task, and whatever that holds.
             guard.call = None;
+            crate::exit::release_dropped();
             reported.map_or(Outcome::Retry, |r| outcome_of(&r))
         });
         Handover {

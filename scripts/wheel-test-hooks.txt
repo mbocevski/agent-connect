@@ -20,6 +20,7 @@ _create_group_with_id_for_testing
 _create_instance_for_testing
 _derive_for_testing
 _drop_gate_for_testing
+_end_late_for_testing
 _exit_limit_for_testing
 _generate_for_testing
 _hand_over_for_testing
