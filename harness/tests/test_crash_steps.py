@@ -133,6 +133,7 @@ async def test_another_members_commit_is_merged_and_recorded_once(
     epoch = b.epoch(gid)
     arm(b, point, mode)
     await commit(a, gid, 10)
+    await a.idle()  # its commit is answered: b's retry moves the clock
     await recovered(
         b,
         advance,
@@ -483,6 +484,7 @@ async def test_an_add_confirmed_by_its_copy_survives_a_crash_and_a_later_commit(
     await b.wait(lambda: b.epoch(gid) == epoch + 2)
     await cut_off(a, f"receive.{step}")
     await d.wait(lambda: status(d, gid) == "active")
+    await b.idle()  # its commit is answered: d's retry moves the clock
     # Its first message may wait out a backoff: the later commit can reach it
     # before the Welcome.
     await retried(d, advance, lambda: not d.outbox_queued)
@@ -506,6 +508,9 @@ async def test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_c
     for turns in (10, 11):
         await commit(a, gid, turns)
         await a.idle()
+    # b has a's commits: a clock that moves on without them uses up the tries
+    # of its message.
+    await b.wait(lambda: b.epoch(gid) == a.epoch(gid))
     # A commit of a's that lands while b seals has the message tried again,
     # by a timer of b's.
     await retried(b, advance, lambda: not b.outbox_queued)
