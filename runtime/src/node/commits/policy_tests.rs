@@ -1,9 +1,12 @@
 //! A policy commit while another member's commit is applied, with a second
 //! real member.
 
-use agentconnect_core::GroupPolicy;
-use agentconnect_core::policy::Floor;
 use std::sync::Arc;
+use std::time::Duration;
+
+use agentconnect_core::group::Client;
+use agentconnect_core::policy::{Floor, InvitePermission, RemovePermission};
+use agentconnect_core::{GroupPolicy, Identity, Invite, MemoryStore, Rng};
 
 use super::*;
 use crate::node::Databases;
@@ -31,13 +34,57 @@ impl World {
     /// Build the node's policy change (`changes`) while `commit` is applied,
     /// right after the change was planned.
     fn build_while_applying(&self, changes: &str, commit: Vec<u8>) -> Result<Built, NotBuilt> {
+        let intent = format!(r#"{{"type": "policy", "changes": {changes}}}"#);
+        self.intent_while_applying(&intent, commit)
+    }
+
+    /// Build the node's `intent` while `commit` is applied.
+    fn intent_while_applying(&self, intent: &str, commit: Vec<u8>) -> Result<Built, NotBuilt> {
         let (databases, id) = (self.node.databases().unwrap(), self.id.clone());
         PLANNED.set(Some(Box::new(move || applied(&databases, &id, &commit))));
-        let intent = format!(r#"{{"type": "policy", "changes": {changes}}}"#);
         let intent = pyjson::loads(intent.as_bytes(), 16).unwrap();
         let built = Committer::new(&self.node).build(&self.id, &intent);
         assert!(PLANNED.take().is_none(), "the commit was applied meanwhile");
         built
+    }
+
+    /// The other member adds a third one, which the node's core applies: its
+    /// identity.
+    fn they_add_a_third(&mut self) -> String {
+        let rng = Rng::for_test("node/policy commit third");
+        let third = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node/policy commit third client"),
+            Identity::generate(&rng)
+                .unwrap()
+                .create_instance(&rng, self.them.clock())
+                .unwrap(),
+            Arc::new(agentconnect_core::clock::FakeClock::new(
+                Duration::from_hours(482_136),
+            )),
+        )
+        .unwrap();
+        let invite = Invite::create(
+            self.them.rng(),
+            self.them.clock(),
+            "relay.example.org",
+            Duration::from_hours(1),
+        )
+        .unwrap();
+        let request = third.create_join_request(invite.secret(), "third").unwrap();
+        let verified = self
+            .them
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let out = self
+            .theirs
+            .add_member(&self.them, &verified, &invite, true)
+            .unwrap();
+        self.theirs
+            .confirm_pending_commit(&self.them, &out.msg_id)
+            .unwrap();
+        applied(&self.node.databases().unwrap(), &self.id, &out.commit);
+        third.instance().identity().to_owned()
     }
 
     /// The other member applies the node's commit: the policy it leaves.
@@ -90,6 +137,28 @@ async fn an_owners_change_keeps_the_commit_applied_meanwhile() {
     let policy = w.after(&built);
     assert_eq!(policy.floor, Floor::Moderated, "the admin's change");
     assert_eq!(policy.loop_guard.max_agent_turns, 7);
+}
+
+/// A member is removed while the owner's grant of a role to it is built: the
+/// grant is refused. Regression: it was planned while the member was in the
+/// group, and a member that had left became an admin.
+#[tokio::test]
+async fn a_member_removed_meanwhile_is_given_no_role() {
+    let mut w = World::new().await;
+    let me = w.node.me();
+    w.they_change(|p| {
+        p.admins = vec![std::mem::replace(&mut p.owner, me)];
+        p.invite = InvitePermission::Admins;
+        p.remove = RemovePermission::Admins;
+    });
+    let third = w.they_add_a_third();
+    let out = w.theirs.remove(&w.them, &third).unwrap();
+    w.theirs
+        .confirm_pending_commit(&w.them, &out.msg_id)
+        .unwrap();
+    let intent = format!(r#"{{"type": "role", "identity": "{third}", "role": "admin"}}"#);
+    let built = w.intent_while_applying(&intent, out.commit);
+    assert!(matches!(built, Err(NotBuilt::Refused)), "it isn't there");
 }
 
 /// The hand-over of a reported mismatch, built while an admin's commit is
