@@ -1377,7 +1377,8 @@ mod tests {
         let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
         delivered(&node, &peer).await;
         node.failpoints_for_tests()
-            .arm("confirm.waiting", crate::platform::Action::Crash, 1);
+            .arm("confirm.waiting", crate::platform::Action::Crash, 1)
+            .unwrap();
         let sent = std::cell::RefCell::new(None);
         let answer = |frame: &serde_json::Value| {
             sent.replace(Some(frame.clone()));

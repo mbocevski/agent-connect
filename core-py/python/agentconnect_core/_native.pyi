@@ -302,7 +302,10 @@ class Node:
         """**Tests only**: make the next pass of a failpoint fail
         (``"raise"``), cut the node off (``"crash"``) or kill the process
         (``"kill"``). ``core.<point>`` is one of its core's: a failure of
-        the store there, or a panic."""
+        the store there, or a panic.
+
+        Raises `ValueError` for a failpoint the node or its core doesn't
+        have."""
     def _node_failpoints_fired_for_testing(self) -> list[str]:
         """**Tests only**: the failpoints that fired, in order, then its
         core's as ``core.<point>``."""
