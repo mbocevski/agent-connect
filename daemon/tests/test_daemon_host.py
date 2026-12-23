@@ -118,8 +118,10 @@ def run(config: Path) -> Iterator[Run]:
 def _stopped(proc: subprocess.Popen[str]) -> str:
     """SIGTERM, as systemd stops it: what it logged from then on."""
     proc.send_signal(signal.SIGTERM)
-    _, err = proc.communicate(timeout=30)
-    assert proc.returncode == 0, err
+    # Not `communicate`: it would lose the lines read ahead with the last one.
+    assert proc.stderr is not None
+    err = proc.stderr.read()
+    assert proc.wait(30) == 0, err
     return err
 
 
