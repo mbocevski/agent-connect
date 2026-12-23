@@ -1802,6 +1802,7 @@ def test_a_pr_that_needed_no_platform_job_merges(train: Train) -> None:
         [{"name": MAC + " ", "bucket": "pass"}],
         [{"name": "test (macos-arm64-python)", "bucket": "pass"}],
         # One of the two macOS jobs is not enough.
+        [{"name": "platforms / test (macos-arm64)", "bucket": "pass"}],
         ON_MACOS[:1],
         ON_MACOS[1:],
     ],

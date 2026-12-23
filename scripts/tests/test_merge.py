@@ -433,6 +433,8 @@ def test_only_a_skip_of_the_platform_jobs_stands_in_for_macos(tmp_path: Path, bu
         "platforms / test (macos-arm64)x",
         "x platforms / test (macos-arm64)",
         "test (macos-arm64)",
+        # The one job macOS had before it was split: its result doesn't count.
+        "platforms / test (macos-arm64)",
         "Platforms / test (macos-arm64)",
         "nightly / platforms / test (macos-arm64)",
     ],

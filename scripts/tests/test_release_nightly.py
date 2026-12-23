@@ -1481,6 +1481,7 @@ def test_every_macos_job_of_the_run_has_to_have_succeeded(
     [
         MACOS + " ",
         "test (macos-arm64)",
+        "platforms / test (macos-arm64)",
         "platforms / test (macos-arm64) / x",
         "Platforms / test (macos-arm64)",
     ],
