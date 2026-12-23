@@ -254,6 +254,10 @@ peer's control.
 | `unverified` | signed, but no pinned key matches its `kid` (or its protected header isn't JSON the daemon reads, so it names none) | card used |
 | `invalid` | a pinned key matches, and no signature checks out | card ignored |
 
+An Ed25519 key that is no point of the curve, or one of small order, for which
+anybody can make a signature, verifies no card: a card that names it is
+`invalid`.
+
 A card carries at most 4 signatures. One with more is never verified: it is
 `invalid` if a pinned key matches one of them, else `unverified`, so the
 work spent on one card is bounded and extra signatures can't make a card

@@ -13,6 +13,7 @@ agentconnect-core.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 base64ct.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 hmac.workspace = true
 http-body-util = { workspace = true, optional = true }
@@ -48,6 +49,7 @@ native = [
     "sqlite",
     "dep:aws-lc-rs",
     "dep:base64",
+    "dep:ed25519-dalek",
     "dep:futures-util",
     "dep:http-body-util",
     "dep:hyper",

@@ -114,6 +114,43 @@ fn a_key_is_usable_exactly_when_a_card_it_signed_verifies() {
     }
 }
 
+/// An Ed25519 key that is no point of the curve, or one of small order (which
+/// takes a signature anybody can make), is no usable key: beside a usable one
+/// it is told, stays pinned, and no card verifies with it.
+#[test]
+fn an_ed25519_key_that_is_no_good_point_is_never_usable() {
+    let v = vectors();
+    let entries = v["keysets"]["points"]["keys"].as_array().unwrap();
+    assert!(entries.len() >= 14, "the keys are there");
+    let keys = CardKeys::parse(&v["keysets"]["points"].to_string()).unwrap();
+    let told: Vec<_> = keys.unused().iter().map(|u| (u.entry, u.reason)).collect();
+    let reason = "its `x` is no Ed25519 key that is safe to use";
+    let expected: Vec<_> = (2..=entries.len()).map(|entry| (entry, reason)).collect();
+    assert_eq!(told, expected, "every one but the first");
+    assert_eq!(keys.algorithms().count(), entries.len(), "all stay pinned");
+    for (entry, key) in (1..).zip(entries).skip(1) {
+        let alone = serde_json::json!({"keys": [key]}).to_string();
+        let refused = CardKeys::parse(&alone).unwrap_err();
+        assert_eq!(
+            refused,
+            card_keys::KeysError::NoUsableKey(card_keys::Unused { entry: 1, reason }),
+            "entry {entry}"
+        );
+    }
+    let cards = v["cases"].as_array().unwrap().iter();
+    let cards: Vec<_> = cards.filter(|c| c["keyset"] == "points").collect();
+    assert_eq!(cards.len(), entries.len(), "one card for each key");
+    for (i, case) in cards.into_iter().enumerate() {
+        let card = parse_card(&body(case["body"].as_str().unwrap())).unwrap();
+        let expected = if i == 0 {
+            Status::Verified
+        } else {
+            Status::Invalid
+        };
+        assert_eq!(keys.status(&card), expected, "card {i}");
+    }
+}
+
 #[test]
 fn a_cards_signatures_are_checked_as_the_python_checks_them() {
     let v = vectors();
