@@ -450,8 +450,13 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
     ) -> BoxFuture<'a, Result<Ran, Stop>> {
         Box::pin(async move {
             let app = App::new(self.node);
-            let ran = send::run_app(&app, row, group).await;
-            app.answer(ran)
+            let group_id = group.group_id.clone();
+            let ran = app.answer(send::run_app(&app, row, group).await);
+            if ran == Err(Stop::Transient) {
+                // What kept it from being sealed may be a commit no row holds.
+                self.node.discard_unsent_commit(&group_id);
+            }
+            ran
         })
     }
 
@@ -461,7 +466,10 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         row: &'a OutboxRow,
         group: &'a GroupRow,
     ) -> BoxFuture<'a, Result<Ran, Stop>> {
-        Box::pin(async move { Committer::new(self.node).run(row, group).await })
+        Box::pin(async move {
+            self.node.discard_unsent_commit(&group.group_id);
+            Committer::new(self.node).run(row, group).await
+        })
     }
 
     fn run_proposal<'a>(
@@ -470,6 +478,7 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         group: &'a GroupRow,
     ) -> BoxFuture<'a, Result<Ran, Stop>> {
         Box::pin(async move {
+            self.node.discard_unsent_commit(&group.group_id);
             let host = super::proposals::Proposer::new(self.node);
             crate::groups::proposal::run_proposal(&host, row, group).await
         })
@@ -540,6 +549,12 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         cause: Option<&'a str>,
         data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
+        let update = Json::String("update".into());
+        if kind == "commit_failed" && data.get("intent") == Some(&update) {
+            // A key update a message began with (SPEC 3.1), which nobody
+            // asked for: the next message begins with one again.
+            return ready(Ok(()));
+        }
         ready(self.node.outbox_emit(group_id, kind, cause, &data))
     }
 
@@ -1676,7 +1691,7 @@ pub(super) mod tests {
             &node,
             &format!(
                 "INSERT INTO outbox (kind, group_id, payload, created_at) \
-                 VALUES ('commit', '{group}', '{{\"intent\": {{\"type\": \"update\"}}}}', 0)"
+                 VALUES ('commit', '{group}', '{{\"intent\": {{\"type\": \"policy\"}}}}', 0)"
             ),
         );
         let seq = match &query(&node, "SELECT MAX(seq) FROM outbox")[0][0] {
@@ -2908,6 +2923,295 @@ pub(super) mod tests {
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(sent[0]["kind"], "commit");
         assert_eq!(sent[1]["msg_id"], msg_id.as_str());
+    }
+
+    /// A leave taken in by another member's commit, which ends this node's
+    /// own built one: the core and the group's row are in the next epoch.
+    fn their_commit_wins(node: &Memory, group: &str) {
+        App::new(node)
+            .core(group, |client, g| {
+                g.discard_pending_commit(client)?;
+                let msg_id = g.commit_pending_proposals(client)?.msg_id;
+                g.confirm_pending_commit(client, &msg_id)?;
+                assert!(!g.has_pending_proposals());
+                Ok(())
+            })
+            .unwrap();
+        let epoch = App::new(node).epoch(group).unwrap();
+        write(node, &format!("UPDATE groups SET epoch = {epoch}"));
+        node.frame_done();
+    }
+
+    /// A message is queued, then a leave arrives, then this node queues a
+    /// commit, which goes past the message; another member's commit wins its
+    /// epoch, and this node's is built again in the next. The relay answers
+    /// that one with the code `answer`, or the run is cut off before it
+    /// answers. The message's id.
+    async fn commit_built_again_behind_a_message(
+        node: &Memory,
+        group: &str,
+        peer: &mut Peer,
+        answer: Option<&str>,
+    ) -> String {
+        let msg_id = queue(node, group);
+        peer_leaving(node, group);
+        let update = pyjson::loads(br#"{"intent": {"type": "update"}}"#, 8).unwrap();
+        node.tx(|tx| outbox::enqueue(tx, "commit", Some(group), &update, 0))
+            .unwrap();
+        step(node).await; // the message waits for the leave's commit
+        let run = step(node);
+        tokio::pin!(run);
+        let mut epochs = Vec::new();
+        loop {
+            tokio::select! {
+                () = &mut run => break,
+                frame = next(peer) => {
+                    let env = &frame["env"];
+                    assert_eq!(env["kind"], "commit", "it goes past the message");
+                    epochs.push(env["epoch"].as_u64().unwrap());
+                    let mut error = json!({"t": "error", "msg_id": env["msg_id"], "detail": ""});
+                    if epochs.len() == 1 {
+                        their_commit_wins(node, group);
+                        error["code"] = json!("epoch_conflict");
+                        error["current_epoch"] = json!(epochs[0] + 1);
+                    } else if let Some(code) = answer {
+                        error["code"] = json!(code);
+                    } else {
+                        break; // cut off before the relay's answer
+                    }
+                    say(peer, &error);
+                }
+            }
+        }
+        assert_eq!(epochs, [epochs[0], epochs[0] + 1], "built again");
+        msg_id
+    }
+
+    /// The outbox run for an hour of the node's clock with a relay that takes
+    /// everything: the envelopes sent, in order.
+    async fn an_hour(node: &Memory, peer: &mut Peer) -> Vec<Value> {
+        let mut sent = Vec::new();
+        for _ in 0..60 {
+            node.timer.advance(Duration::from_secs(60));
+            for _ in 0..4 {
+                let ready = NodeSched { node }.next_row().unwrap().is_some();
+                if !ready {
+                    break;
+                }
+                let run = step(node);
+                tokio::pin!(run);
+                loop {
+                    tokio::select! {
+                        () = &mut run => break,
+                        frame = next(peer) => {
+                            say(peer, &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}));
+                            sent.push(frame["env"].clone());
+                        }
+                    }
+                }
+            }
+        }
+        sent
+    }
+
+    /// Every row's kind and state, in order.
+    fn rows(node: &Memory) -> Vec<String> {
+        query(node, "SELECT kind || ':' || state FROM outbox ORDER BY seq")
+            .into_iter()
+            .map(|r| match &r[0] {
+                SqlValue::Text(t) => t.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// The commit went, then the message, in the epoch it made.
+    fn both_went(node: &Memory, sent: &[Value], msg_id: &str) {
+        assert_eq!(rows(node), ["app:done", "commit:done"], "sent: {sent:?}");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["kind"], "commit");
+        assert_eq!(sent[1]["msg_id"], msg_id);
+        assert_eq!(
+            sent[1]["epoch"].as_u64().unwrap(),
+            sent[0]["epoch"].as_u64().unwrap() + 1
+        );
+    }
+
+    /// This node's commit, built and refused for now, stands behind a message
+    /// of its group, which can't be sealed until the commit is through: the
+    /// commit goes first, and then the message. Regression: each waited for the
+    /// other for good, uncounted, and the group's queue stood still.
+    #[tokio::test]
+    async fn an_own_commit_refused_for_now_goes_past_the_message_before_it() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let answer = Some("internal");
+        let msg_id = commit_built_again_behind_a_message(&node, &group, &mut peer, answer).await;
+        let sent = an_hour(&node, &mut peer).await;
+        both_went(&node, &sent, &msg_id);
+    }
+
+    /// The same when the message would begin with a cadence Update: none is
+    /// built while the commit waits. Regression: each try queued one more
+    /// Update, and each failed.
+    #[tokio::test]
+    async fn an_own_commit_goes_past_a_message_whose_update_is_due() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let answer = Some("internal");
+        let msg_id = commit_built_again_behind_a_message(&node, &group, &mut peer, answer).await;
+        write(&node, "UPDATE groups SET last_own_commit_at = 0");
+        let sent = an_hour(&node, &mut peer).await;
+        both_went(&node, &sent, &msg_id);
+    }
+
+    /// The same after the node was cut off before the relay answered and
+    /// started again: the start keeps the commit, which may have been sent.
+    #[tokio::test]
+    async fn an_own_commit_cut_off_goes_past_the_message_after_a_restart() {
+        let (dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = commit_built_again_behind_a_message(&node, &group, &mut peer, None).await;
+        let keys = Arc::clone(&node.keys);
+        node.stop().await;
+        drop((node, peer));
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_137)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let node = crate::node::test_support::open_at_keys(
+            dir.path(),
+            clock,
+            timer,
+            keys,
+            Arc::new(transport),
+            |_| {},
+        )
+        .unwrap();
+        node.recover();
+        let mut peer = incoming_peer(&node, &mut incoming).await;
+        let sent = an_hour(&node, &mut peer).await;
+        both_went(&node, &sent, &msg_id);
+    }
+
+    /// The write that keeps a commit just built fails once: the commit is
+    /// built and sent later, and what is queued behind it goes. Regression:
+    /// the core kept a commit no row had, so the row failed (`not_built`) and
+    /// no message of the group was sealed until the next start.
+    #[tokio::test]
+    async fn a_commit_whose_row_cant_be_kept_once_holds_nothing_up() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let update = pyjson::loads(br#"{"intent": {"type": "update"}}"#, 8).unwrap();
+        node.tx(|tx| outbox::enqueue(tx, "commit", Some(&group), &update, 0))
+            .unwrap();
+        let msg_id = queue(&node, &group);
+        write(
+            &node,
+            "CREATE TRIGGER full BEFORE UPDATE OF payload ON outbox \
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        );
+        step(&node).await;
+        write(&node, "DROP TRIGGER full");
+        assert_eq!(rows(&node), ["commit:queued", "app:queued"]);
+
+        let sent = an_hour(&node, &mut peer).await;
+        assert_eq!(rows(&node), ["commit:done", "app:done"], "sent: {sent:?}");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1]["msg_id"], msg_id.as_str());
+    }
+
+    /// The same with a message queued ahead of the commit no row holds, as
+    /// after a commit that went past it: found when the message can't be
+    /// sealed, and discarded.
+    #[tokio::test]
+    async fn a_commit_no_row_holds_keeps_no_message_from_being_sealed() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        App::new(&node)
+            .core(&group, |client, g| g.update(client))
+            .unwrap();
+        let sent = an_hour(&node, &mut peer).await;
+        assert_eq!(rows(&node), ["app:done"], "sent: {sent:?}");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["msg_id"], msg_id.as_str());
+    }
+
+    /// The other way round: another member's commit wins every epoch, so this
+    /// node's, which goes past the messages, is built again each time. It
+    /// fails after its tries, and the messages go out in their order.
+    #[tokio::test]
+    async fn a_commit_that_never_wins_doesnt_hold_the_messages_for_good() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let first =
+            commit_built_again_behind_a_message(&node, &group, &mut peer, Some("internal")).await;
+        let second = queue(&node, &group);
+        let (mut lost, mut sent) = (0, Vec::new());
+        for _ in 0..60 {
+            node.timer.advance(Duration::from_secs(60));
+            while (NodeSched { node: &node }).next_row().unwrap().is_some() {
+                let run = step(&node);
+                tokio::pin!(run);
+                loop {
+                    tokio::select! {
+                        () = &mut run => break,
+                        frame = next(&mut peer) => {
+                            let env = &frame["env"];
+                            if env["kind"] == "application" {
+                                sent.push(env["msg_id"].clone());
+                                say(&peer, &json!({"t": "accepted", "msg_id": env["msg_id"]}));
+                                continue;
+                            }
+                            lost += 1;
+                            App::new(&node)
+                                .core(&group, |client, g| g.discard_pending_commit(client))
+                                .unwrap();
+                            next_epoch(&node, &group);
+                            let epoch = App::new(&node).epoch(&group).unwrap();
+                            write(&node, &format!("UPDATE groups SET epoch = {epoch}"));
+                            node.frame_done();
+                            say(&peer, &json!({"t": "error", "msg_id": env["msg_id"], "code": "epoch_conflict", "detail": "", "current_epoch": epoch}));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows(&node), ["app:done", "commit:failed", "app:done"]);
+        assert_eq!(sent, [json!(first), json!(second)]);
+        assert!((1..=20).contains(&lost), "{lost}");
+    }
+
+    /// A key update that a message begins with fails for good, as a row of
+    /// its own that went past the message: nobody asked for it, so nobody
+    /// hears of it, and the message goes out.
+    #[tokio::test]
+    async fn a_messages_own_key_update_fails_silently() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        write(&node, "UPDATE groups SET last_own_commit_at = 0");
+        queue(&node, &group);
+        let mut refused = 0;
+        for _ in 0..60 {
+            node.timer.advance(Duration::from_secs(60));
+            while (NodeSched { node: &node }).next_row().unwrap().is_some() {
+                let run = step(&node);
+                tokio::pin!(run);
+                loop {
+                    tokio::select! {
+                        () = &mut run => break,
+                        frame = next(&mut peer) => {
+                            let id = &frame["env"]["msg_id"];
+                            if frame["env"]["kind"] == "commit" {
+                                refused += 1;
+                                say(&peer, &json!({"t": "error", "msg_id": id, "code": "internal", "detail": ""}));
+                            } else {
+                                say(&peer, &json!({"t": "accepted", "msg_id": id}));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(refused > 1, "{refused}");
+        assert_eq!(rows(&node), ["app:done", "commit:failed"]);
+        let told = query(&node, "SELECT data FROM events WHERE type LIKE '%failed'");
+        assert!(told.is_empty(), "{told:?}");
     }
 
     /// The group's next epoch, as a commit that came would lead to it.
