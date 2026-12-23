@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads
+from agentconnect_core import load_json
 from agentconnect_sdk import _log
 from agentconnect_sdk.errors import AgentConnectError, PayloadError, SignatureError
 from agentconnect_sdk.signature import WebhookVerifier
@@ -187,7 +187,7 @@ class WebhookReceiver:
         except SignatureError as e:
             return 401, {"status": "unauthorized", "reason": type(e).__name__}
         try:
-            payload = loads(body, MAX_PAYLOAD_DEPTH)
+            payload = load_json(body)
             if not isinstance(payload, dict):
                 raise PayloadError("body must be an object")
             result = await self._dispatch(payload)

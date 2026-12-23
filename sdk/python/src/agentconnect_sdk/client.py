@@ -34,13 +34,13 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, override
 import httpx
 
 from agentconnect.apiclient import BUSY_ATTEMPTS, busy_backoff, is_busy
-from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads
 from agentconnect.sockets import (
     PeerMismatchError,
     local_async_tcp_transport,
     local_async_transport,
     tcp_base_url,
 )
+from agentconnect_core import load_json
 from agentconnect_sdk import _log
 from agentconnect_sdk.dedupe import Deduper
 from agentconnect_sdk.errors import AgentConnectError, DataDirLockedError, PayloadError
@@ -697,7 +697,7 @@ class AgentConnect:
         Returns ``handled``, ``duplicate`` or ``busy`` (answer 503 for
         ``busy``, 2xx otherwise)."""
         self._webhook_verifier().verify(headers, body)
-        payload = loads(body, MAX_PAYLOAD_DEPTH)
+        payload = load_json(body)
         if not isinstance(payload, dict):
             msg = "body must be an object"
             raise ValueError(msg)
@@ -749,7 +749,7 @@ class AgentConnect:
                         resp.status_code,
                     )
                 async for frame in iter_sse(resp.aiter_lines()):
-                    payload = loads(frame.data, MAX_PAYLOAD_DEPTH)
+                    payload = load_json(frame.data)
                     if isinstance(payload, dict):
                         await self.dispatch(payload)
                     if frame.id is not None and frame.id != "":
@@ -824,7 +824,7 @@ class AgentConnect:
 
 def _json(resp: httpx.Response) -> dict[str, Any]:
     try:
-        data = loads(resp.content, MAX_PAYLOAD_DEPTH)
+        data = load_json(resp.content)
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
