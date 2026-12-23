@@ -170,7 +170,9 @@ def test_a_config_the_node_refuses_is_one_line_and_exit_2(config: Path, tmp_path
         check=False,
     )
     assert done.returncode == 2, done.stderr
-    assert "refusing to start: the card keys file didn't load" in done.stderr.splitlines()[-1]
+    refused = done.stderr.splitlines()[-1]
+    assert "refusing to start: the card keys file" in refused
+    assert "didn't load: it isn't JSON" in refused
 
 
 #: ``agentconnect daemon run`` that stops as soon as it runs.
