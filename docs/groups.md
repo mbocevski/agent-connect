@@ -256,7 +256,7 @@ N − 1 others.
   else is treated as codes that differ: an attacker in the middle uses
   instance ids of its own. That includes a member that left the group, or
   was removed, after the code appeared: it has no instances in your view.
-  And a comparison your daemon has already forgotten (20 minutes after it
+  And a comparison your daemon has already forgotten (30 minutes after it
   started), for 7 days after: it still knows which member it was with. If it
   doesn't know the comparison at all (a restart since), `verify` says so and
   offers the mismatch action; nothing is left without your answer.
