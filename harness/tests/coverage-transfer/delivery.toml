@@ -475,14 +475,14 @@ note = "A check of the harness's own waits, not of the runtime: it moves with th
 ["test_directory_write_limit.py::test_a_session_may_write_past_the_production_limit"]
 area = "delivery"
 why = "not wired"
-status = "obsolete"
+status = "rewrite"
 covered_by = []
 candidates = [
     "runtime/tests/directory_vectors.rs::the_limits_are_the_pythons",
     "runtime/src/isolation/tests.rs::links_past_the_limit_are_refused",
     "runtime/src/limits/tests.rs::a_rate_window_never_counts_past_its_limit",
 ]
-note = "A check of the directory the harness starts, not of the runtime. It starts no Python runtime and stays with the harness."
+note = "It stays as it is: it checks the directory the harness starts and runs no node."
 
 ["test_embedded.py::test_a_failing_handler_is_retried_like_a_failing_webhook"]
 area = "delivery"
