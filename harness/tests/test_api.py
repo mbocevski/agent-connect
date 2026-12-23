@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import os
+import select
 import shutil
 import signal
 import socket
@@ -49,10 +50,6 @@ NO_LIMITS = (
     "test can't set"
 )
 NO_DAEMON_RUN = "`agentconnect daemon run` doesn't start a rust node yet"
-NO_SOCKET_PATH = (
-    "the harness serves a rust node's socket at a path of its own, so a file can't be "
-    "placed there first"
-)
 LIMITS = pytest.mark.rust_pending(NO_LIMITS)
 DAEMON_RUN = pytest.mark.rust_pending(NO_DAEMON_RUN)
 
@@ -68,7 +65,7 @@ def lacks(cluster: Cluster, what: str) -> None:
         raise RustNodeLacksError(what)
 
 
-OVER = [pytest.param("unix", marks=LIMITS), "tcp"]
+OVER = ["unix", "tcp"]
 
 
 class Api:
@@ -168,12 +165,31 @@ async def serve(cluster: Cluster, name: str, sockdir: Path, auto_approve: bool) 
     return Api(node, server)
 
 
-@pytest.mark.rust_pending(NO_SOCKET_PATH)
+def _leave_socket(path: Path) -> None:
+    """A socket nothing listens on, as a daemon that crashed leaves it."""
+    left = socket.socket(socket.AF_UNIX)
+    left.bind(str(path))
+    left.close()
+
+
 async def test_a_file_at_the_socket_path_is_not_replaced(cluster: Cluster, sockdir: Path) -> None:
-    lacks(cluster, NO_SOCKET_PATH)
     # Only a stale socket is removed at start: any other file there stays,
     # and the API doesn't start.
     node = await cluster.node("f", auto_approve=False)
+    if isinstance(node, RustNode):  # it serves as it starts, and a stop removes the directory
+        await node.stop()
+        node.socket.parent.mkdir(mode=0o700)
+        node.socket.write_text("keep me", encoding="utf-8")
+        with pytest.raises(FileExistsError, match="not a socket"):
+            await node.start()
+        assert node.socket.read_text(encoding="utf-8") == "keep me"
+        await node.stop()
+        node.socket.parent.mkdir(mode=0o700)
+        _leave_socket(node.socket)
+        await node.start()
+        assert stat.S_ISSOCK(node.socket.lstat().st_mode)
+        assert (await node.status())["identity"] == node.me
+        return
     path = sockdir / "f.sock"
     path.write_text("keep me", encoding="utf-8")
     node.config = node.config.with_overrides(api_socket=path)
@@ -183,9 +199,7 @@ async def test_a_file_at_the_socket_path_is_not_replaced(cluster: Cluster, sockd
     assert path.read_text(encoding="utf-8") == "keep me"
     # A socket left behind by a daemon that crashed is replaced.
     path.unlink()
-    left = socket.socket(socket.AF_UNIX)
-    left.bind(str(path))
-    left.close()
+    _leave_socket(path)
     server = ApiServer(node.daemon)
     await server.start()
     try:
@@ -532,6 +546,11 @@ class Listening:
         return data_dir(self.node)
 
     @property
+    def address(self) -> str:
+        """Its socket's path."""
+        return str(self.node.socket if self.server is None else self.server.address)
+
+    @property
     def url(self) -> str:
         return f"https://127.0.0.1:{self.port}"
 
@@ -583,6 +602,18 @@ async def tcp_api(cluster: Cluster, name: str) -> Listening:
         return Listening(node, port, server, cert_clock)
 
     return await on_free_port(start)
+
+
+async def unix_api(
+    cluster: Cluster, name: str, sockdir: Path, *, auto_approve: bool = False
+) -> Listening:
+    """A node serving its local API on its socket."""
+    if cluster.host == "rust":
+        node = await cluster.node(name, auto_approve=auto_approve, drive_api_clock=True)
+        assert isinstance(node, RustNode)
+        return Listening(cast("Node", node), clock=node.api_clock)
+    api = await serve(cluster, name, sockdir, auto_approve=auto_approve)
+    return Listening(api.node, server=api.server)
 
 
 async def test_api_over_loopback_tcp_and_cli_status(cluster: Cluster) -> None:
@@ -859,8 +890,6 @@ async def test_half_sent_connections_dont_keep_the_human_out(
     take the capacity a request with a token needs: a human-token request
     and an agent-token request still get through, on the Unix socket and
     on loopback TCP. (Each has waited long enough to give way.)"""
-    if over == "unix":
-        lacks(cluster, NO_LIMITS)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 0)
     if over == "tcp":
         api = await tcp_api(cluster, "half-tcp")
@@ -872,12 +901,11 @@ async def test_half_sent_connections_dont_keep_the_human_out(
             return await asyncio.open_connection("127.0.0.1", api.port, ssl=pinned)
 
     else:
-        unix = await serve(cluster, "half", sockdir, auto_approve=False)
-        api = Listening(unix.node, server=unix.server)
-        transport, base, host = unix.transport, "http://ac", "ac"
+        api = await unix_api(cluster, "half", sockdir)
+        transport, base, host = httpx.AsyncHTTPTransport(uds=api.address), "http://ac", "ac"
 
         async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-            return await asyncio.open_unix_connection(str(unix.server.address))
+            return await asyncio.open_unix_connection(api.address)
 
     held = []
     reads: list[asyncio.Task[bytes]] = []
@@ -892,6 +920,8 @@ async def test_half_sent_connections_dont_keep_the_human_out(
                 reads.append(asyncio.create_task(_until_closed(reader)))
         if (server := api.server) is not None:
             await until(lambda: server._connections == min(HALF_OPEN, MAX_PENDING))
+        if isinstance(clock := api.clock, ApiClock):  # connected isn't accepted yet
+            await until(lambda: clock.sleepers >= HALF_OPEN)
         api.waited()
         async with httpx.AsyncClient(transport=transport, base_url=base) as c:
             for scope in scopes:
@@ -976,35 +1006,42 @@ async def listener(
             return await asyncio.to_thread(handshake)
 
         return api, bare, f"127.0.0.1:{api.port}", secure
-    unix = await serve(cluster, "unix", sockdir, auto_approve=False)
+    unix = await unix_api(cluster, "unix", sockdir)
 
     def connect() -> socket.socket:
         s = socket.socket(socket.AF_UNIX)
-        s.connect(str(unix.server.address))
+        s.connect(unix.address)
         return s
 
     async def plain() -> socket.socket:
         return connect()
 
-    return Listening(unix.node, server=unix.server), connect, "ac", plain
+    return unix, connect, "ac", plain
 
 
 async def _arrive_together(
     cluster: Cluster, sockdir: Path, over: str, n: int, *, slowly: bool = False
 ) -> list[bytes]:
     """Open ``n`` connections, then send a whole request on each at once;
-    the status each one was answered with. ``slowly``: each connection has
-    waited ``EVICT_AFTER`` when the next one comes."""
+    the status each one was answered with. ``slowly``: the first
+    ``MAX_PENDING`` have waited ``EVICT_AFTER`` when the next one comes."""
     api, _connect, host, secure = await listener(cluster, sockdir, over)
     token = api.token("agent")
     socks = []
     try:
         for _ in range(n):
             socks.append(await secure())
-            if slowly:
-                api.waited()
+            if slowly and len(socks) == MAX_PENDING:
+                if isinstance(clock := api.clock, ApiClock):  # the server has them all
+                    await until(lambda: clock.sleepers >= MAX_PENDING)
+                api.waited()  # once: more would run into the time for a request's headers
+        if slowly and over == "unix" and api.server is None:
+            # Connected isn't accepted yet: the later ones are in once the
+            # first of all has given way, before any request can save it.
+            await until(lambda: bool(select.select([socks[0]], [], [], 0)[0]))
         for s in socks:  # blocking: all of them are in before the loop runs
-            s.sendall(whole_request(host, token))
+            with contextlib.suppress(BrokenPipeError):  # closed already: its answer says why
+                s.sendall(whole_request(host, token))
         return list(await asyncio.gather(*(status_of(s) for s in socks)))
     finally:
         for s in socks:
@@ -1025,8 +1062,6 @@ async def test_requests_that_arrive_together_all_get_through(
     and on a busy host longer than EVICT_AFTER; a connection that has sent
     nothing for that long may give way past the limit, which is not what
     this is about. So the delay is pinned out of reach."""
-    if over == "unix":
-        lacks(cluster, NO_LIMITS)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 3600.0)
     assert await _arrive_together(cluster, sockdir, over, n) == [b"200"] * n
 
@@ -1038,8 +1073,6 @@ async def test_quiet_connections_past_the_limit_give_way_once_they_have_waited(
     """What the pin above guards against, made certain instead of left to a
     slow host: with no delay to wait for, the connections that sent nothing
     while later ones connected past the limit are closed."""
-    if over == "unix":
-        lacks(cluster, NO_LIMITS)
     monkeypatch.setattr("agentconnect.runtime.api.EVICT_AFTER", 0)
     statuses = await _arrive_together(cluster, sockdir, over, MAX_PENDING + 8, slowly=True)
     assert statuses.count(b"200") < len(statuses)
@@ -1111,14 +1144,96 @@ async def test_a_connection_that_sent_nothing_gives_way_first(
         await server.stop()
 
 
-@LIMITS
+async def _pass_on(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    with contextlib.suppress(OSError):  # the other side closed
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+        writer.write_eof()
+
+
+@contextlib.asynccontextmanager
+async def holds_the_first(upstream: str, path: Path) -> AsyncGenerator[asyncio.Event]:
+    """A socket at ``path`` in front of ``upstream``: its first client's
+    connection is made, and nothing the client sends is passed on, so to the
+    server it stays one that has sent nothing; every later client's is passed
+    on both ways. The event is set once the first is connected."""
+    connected = asyncio.Event()
+
+    async def client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        first = not connected.is_set()
+        up_reader, up = await asyncio.open_unix_connection(upstream)
+        connected.set()
+        sends = None if first else asyncio.create_task(_pass_on(reader, up))
+        try:
+            await _pass_on(up_reader, writer)
+        finally:
+            if sends is not None:
+                sends.cancel()
+            up.close()
+            writer.close()
+
+    front = await asyncio.start_unix_server(client, path)
+    async with front:
+        yield connected
+
+
+async def _busy_on_a_rust_node(cluster: Cluster, sockdir: Path) -> None:
+    """The scenario below where the server's limits can't be patched: the
+    SDK's connection gives way once the limit's worth of others came after it."""
+    api = await unix_api(cluster, "alice", sockdir, auto_approve=True)
+    alice, clock = api.node, api.clock
+    assert isinstance(clock, ApiClock)
+    bob = await cluster.node("bob")
+    gid = await alice.create_group("Busy")
+    await alice.idle()
+    await cluster.invite(alice, bob, gid)
+    held: list[socket.socket] = []
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        while held:
+            held.pop().close()
+        await until(lambda: clock.sleepers == 0)
+
+    async with holds_the_first(api.address, sockdir / "front.sock") as connected:
+        sdk = AgentConnect(
+            data_dir=api.data_dir,
+            socket=sockdir / "front.sock",
+            config_path=sockdir / "none.toml",
+            sleep=sleep,
+        )
+        try:
+            send = asyncio.create_task(sdk.group(gid).send("once"))
+            await asyncio.wait_for(connected.wait(), WAIT)
+            await until(lambda: clock.sleepers == 1)  # its deadline waits: it is counted
+            api.waited()
+            for _ in range(MAX_PENDING):
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(api.address)
+                held.append(s)
+            msg_id = await asyncio.wait_for(send, WAIT)
+            assert len(sleeps) == 1
+            assert await bob.wait_texts(gid, 1) == ["once"]
+            await alice.idle()
+            await bob.idle()
+            assert [d.msg_id for d in bob.adapter.deliveries] == [msg_id]
+        finally:
+            for s in held:
+                s.close()
+            await sdk.aclose()
+
+
 async def test_a_send_closed_as_busy_is_sent_again_and_delivered_once(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A whole request the daemon hadn't read yet when a newer connection
     closed it to make room (``503 busy``) had no effect, so the SDK sends it
     again after a backoff, and the message is delivered once."""
-    lacks(cluster, NO_LIMITS)
+    if cluster.host == "rust":
+        await _busy_on_a_rust_node(cluster, sockdir)
+        return
     (alice, bob), gid = await cluster.group(2)
     alice.config = alice.config.with_overrides(api_socket=sockdir / "alice.sock")
     alice.daemon.config = alice.config

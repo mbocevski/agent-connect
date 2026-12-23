@@ -76,7 +76,9 @@ async def test_a_message_triggers_the_handler_and_the_reply_carries_hop(
     (answer,) = received(alice)
     assert answer.body["parts"] == [{"text": "echo ping"}]
     assert answer.inner["reply_to"] == [sent]
-    assert answer.hop == 2  # SPEC 10.3: one more than the message replied to
+    # SPEC 10.3: one more than the message replied to, as the reply itself says
+    # it: a receiver that knows that message counts it so whatever it says.
+    assert (answer.inner["hop"], answer.hop) == (2, 2)
     # SPEC 9.3: to the whole group, addressed to the requester.
     assert (answer.to, answer.inner["addressee"], answer.addressed_to_me) == (
         ["*"],
@@ -341,14 +343,15 @@ async def test_sse_filters_by_group_and_refuses_without_the_adapter(
 async def test_the_json_events_log_filters_by_group_and_carries_event_ids(
     cluster: Cluster, sockdir: Path
 ) -> None:
-    _alice, bob, gid = await pair(cluster, sockdir)
+    alice, bob, gid = await pair(cluster, sockdir)
     other = await bob.node.create_group("Other", "Elsewhere")
     await bob.node.idle()
+    await cluster.invite(bob.node, alice, other)  # an event of the other group
     everything = (await bob.sdk._request("GET", "/v0/events"))["events"]
     mine = (await bob.sdk._request("GET", f"/v0/events?group={gid}"))["events"]
     assert mine
     assert {e["group_id"] for e in mine} == {gid}
-    assert len(mine) < len(everything) or other not in {e["group_id"] for e in everything}
+    assert other in {e["group_id"] for e in everything}
     assert all(e["event_id"] for e in everything)
     await bob.close()
 

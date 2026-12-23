@@ -435,6 +435,31 @@ mod tests {
         ));
     }
 
+    /// A token file any other user may read, write or run is refused by name,
+    /// and private again it is the same token.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_token_file_others_can_read_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let path = dir.path().join("api-token");
+        let made = load_token(&path, me, os_bytes).unwrap();
+        for bit in [0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600 | bit)).unwrap();
+            let got = load_token(&path, me, os_bytes).map(|_| ());
+            assert!(
+                matches!(&got, Err(TokenError::NotPrivate(name)) if name == "api-token"),
+                "{bit:o}: {got:?}"
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Compared first, so a failure never prints a token.
+        let same = *load_token(&path, me, os_bytes).unwrap() == *made;
+        assert!(same, "another token");
+    }
+
     /// A token that can't be put in place leaves no stray file beside it.
     #[cfg(feature = "native")]
     #[test]
