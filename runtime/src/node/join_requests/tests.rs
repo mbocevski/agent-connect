@@ -178,6 +178,34 @@ async fn a_valid_request_waits_for_the_human() {
     w.node.stop().await;
 }
 
+/// A request's id is random, and one in 64³ starts as a knock's ids do
+/// (`kn-`). It is a join request by its kind, and handled as any other.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_whose_id_starts_like_a_knocks_still_joins() {
+    let w = world("knock-like", |c| c.auto_approve = true);
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let mut env = envelope(&w, &mailbox, &raw);
+    let id = env["msg_id"].as_str().unwrap();
+    let id = format!("{}{}", crate::knocks::KNOCK_REQUEST_PREFIX, &id[3..]);
+    env["msg_id"] = id.as_str().into();
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT request_id, status, mailbox_id FROM approvals"
+        ),
+        [[text(&id), text("approving"), text(&mailbox)]]
+    );
+    assert_eq!(inbox_state(&w, &env).as_deref(), Some("done"));
+    assert_eq!(
+        count(&w, "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'"),
+        1,
+        "its Add is queued"
+    );
+    w.node.stop().await;
+}
+
 /// With `auto_approve`, the request is approved in its transaction: its
 /// Add is queued, and the outbox woken once it commits.
 #[tokio::test(flavor = "current_thread")]
