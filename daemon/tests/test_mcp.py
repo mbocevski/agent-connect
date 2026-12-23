@@ -25,7 +25,6 @@ import agentconnect_core as ac
 from agentconnect.cli import app
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigError, ConfigSource, config_from_tables
-from agentconnect.deliveries import LEASE_SECS
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLock
 from agentconnect.mcp import StdioFds, ToolError, claim_stdio, default_data_dir
@@ -33,6 +32,7 @@ from agentconnect.mcp.backend import AttachBackend, OwnerGoneError, Pulled, segm
 from agentconnect.mcp.server import LineReader, call_tool, mcp_tools
 from agentconnect.mcp.session import Session
 from agentconnect.mcp.tools import BY_NAME, TOOLS, check_args, message_view
+from agentconnect.payloads import LEASE_SECS
 from agentconnect.tokens import API_TOKEN_FILE
 
 ENV = {"HOME": "/home/u", "XDG_DATA_HOME": "/data"}

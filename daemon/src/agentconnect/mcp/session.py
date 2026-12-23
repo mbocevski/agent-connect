@@ -37,7 +37,6 @@ import httpx
 import agentconnect_core as ac
 from agentconnect import log
 from agentconnect.config import ConfigSource
-from agentconnect.deliveries import LEASE_SECS, delivery_key
 from agentconnect.keystore import DataDirAccessError, DataDirLock
 from agentconnect.mcp.backend import (
     INTERRUPTED,
@@ -48,6 +47,7 @@ from agentconnect.mcp.backend import (
     Pulled,
     ToolError,
 )
+from agentconnect.payloads import LEASE_SECS, delivery_key
 from agentconnect.runtime import Clock, Config, DataDirLockedError, Options, host_options
 
 LOG = log.get("agentconnect.mcp")
