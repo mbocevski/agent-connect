@@ -184,7 +184,7 @@ mod tests {
     use super::*;
     use crate::delivery::{Adapter, Settings};
     use crate::delivery::{Handover, Outcome, View};
-    use crate::emit::Event;
+    use crate::emit::{self, Causes, Event, HUMAN_EVENTS};
     use crate::log::Record;
     use crate::node::lock;
     use crate::node::test_support::{node_on, open_at};
@@ -385,6 +385,85 @@ mod tests {
         settle().await;
         assert_eq!(a.calls.load(Ordering::SeqCst), calls);
         assert_eq!(unnotified(&node), 0);
+    }
+
+    /// Record an event in a transaction of the node's, and nothing after it:
+    /// what a crash right after the commit leaves. `keep` false rolls it
+    /// back, as a crash inside the transaction does. Its id.
+    fn record_only(node: &Native, group: &str, kind: &str, keep: bool) -> String {
+        let mut id = None;
+        let _ = node.tx(|tx| {
+            let host = emit::InTx {
+                tx: std::cell::RefCell::new(tx),
+                engine: node,
+                now: 1,
+            };
+            let event = emit::record(
+                &host,
+                Some(group),
+                kind,
+                Some("the message"),
+                &Json::Object(Vec::new()),
+                &mut Causes::default(),
+                &agentconnect_core::rng::Rng::for_test("record-only"),
+            )
+            .unwrap();
+            id = event.map(|e| e.event_id);
+            if keep {
+                Ok(())
+            } else {
+                Err(StorageError::Backend("cut off".into()))
+            }
+        });
+        id.expect("a new event")
+    }
+
+    /// SPEC §10.2: the human's events reach no adapter, wherever a crash cut
+    /// off the step that raised them. The node that opens next hands its
+    /// adapters what the agent may see, also when the journal's replay raises
+    /// the same events again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_human_event_reaches_an_adapter_after_a_crash() {
+        for committed in [false, true] {
+            let clock = Arc::new(FakeClock::default());
+            let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+            let (dir, node, group) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+            let waiting = unnotified(&node);
+            let humans: Vec<String> = HUMAN_EVENTS
+                .iter()
+                .map(|kind| record_only(&node, &group, kind, committed))
+                .collect();
+            assert_eq!(unnotified(&node), waiting, "none waits for an adapter");
+            let agents = record_only(&node, &group, "member_spoke", committed);
+            assert_eq!(unnotified(&node), waiting + i64::from(committed));
+            drop(node);
+
+            let node = Arc::new(open_at(dir.path(), clock, timer).unwrap());
+            let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+            let spawn: Arc<dyn Spawn> =
+                Arc::new(TokioSpawn::new(tokio::runtime::Handle::current()));
+            node.start_adapters(
+                vec![Arc::clone(&a) as _, Arc::clone(&b) as _],
+                SETTINGS,
+                vec!["a".into(), "b".into()],
+                &spawn,
+            )
+            .unwrap();
+            settle().await;
+            for kind in HUMAN_EVENTS.iter().chain(&["member_spoke"]) {
+                let data = Json::Object(Vec::new());
+                node.emit_event(Some(&group), kind, Some("the message"), &data)
+                    .unwrap();
+            }
+            settle().await;
+            for adapter in [&a, &b] {
+                let seen = adapter.seen();
+                let told = seen.iter().filter(|id| **id == agents).count();
+                assert_eq!(told, 1, "committed: {committed}");
+                assert!(!seen.iter().any(|id| humans.contains(id)));
+            }
+            assert_eq!(unnotified(&node), 0);
+        }
     }
 
     /// An adapter that never answers holds up only its own worker: the one
