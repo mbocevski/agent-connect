@@ -190,6 +190,9 @@ to receive it; a held send set aside may have no `msg_id`). The safety policy's 
 `held_expired`, `held_set_aside`, `repeated_violations`, `message_failed`, `tier_budget_exhausted`) are the human's and never reach the
 webhook or the stream ([safety.md](../safety.md#approvals)); so is
 `invite_flooded` and `join_ledger_full` ([safety.md](../safety.md#knocks)).
+`pending_approval` says that someone who used an invite waits for the human,
+and in which group; its `data` is empty, because the joiner chose everything
+in it, the name included ([safety.md](../safety.md#approvals)).
 `group` is `null` for an event about no group. `data` can contain text chosen
 by a peer, such as a display name.
 

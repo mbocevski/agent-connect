@@ -174,8 +174,8 @@ instances can send one, and a relay that lies about the sender can deliver
 a wrapped KeyPackage under the KeyPackage's own mailbox. So none is dropped for that
 alone: each approval in `GET /v0/approvals` says in `identity_requests` how
 many waiting requests claim its identity now, and `agentconnect approvals`
-prints "N requests claim this identity". Each approval, and its
-`pending_approval` event, also carries the joiner's `instance_id` and
+prints "N requests claim this identity". Each approval, and the human's
+copy of its `pending_approval` event, also carries the joiner's `instance_id` and
 `mailbox_id`, which tell two requests of one identity apart
 (`instance_id` is null for a request stored by an older daemon).
 

@@ -517,6 +517,12 @@ a restricted tier's or a hidden group's), `GET /v0/status` counts only those,
 and it can't read any held content or decide on it (`403 human_only`). What is held of a peer's messages is the human's to know; an
 agent that knew could tell the peer.
 
+A waiting join raises `pending_approval`, which the agent gets too: that
+someone waits for the human, and in which group, with empty `data`. Whoever
+holds the invite link chose the rest (the name, the identity, the ids), so
+it could put words in front of the agent before you let anyone in. Your copy
+has all of it, with the name marked as not verified.
+
 An approved inbound message reaches the adapter as if it had arrived then,
 and triggers the agent if it would have before. An approved outbound message
 is sent, and the agent's adapter gets `send_approved` with its `msg_id` and

@@ -55,6 +55,23 @@ fn event(r: &[SqlValue]) -> Result<Event, StorageError> {
 
 const COLUMNS: &str = "group_id, type, data, at, event_id";
 
+/// The events about someone the human hasn't let in: everything in their
+/// data was chosen by that person (the name, the identity, the ids), so an
+/// agent gets them without any. An event only the human sees isn't here
+/// ([`crate::emit::HUMAN_EVENTS`]).
+const OF_THE_UNAPPROVED: [&str; 1] = ["pending_approval"];
+
+/// The agents' copies of `events`. Every read an agent or an adapter gets
+/// goes through here ([`agent`], [`restricted`], [`unnotified_for`]).
+fn agents_copies(mut events: Vec<Event>) -> Vec<Event> {
+    for event in &mut events {
+        if OF_THE_UNAPPROVED.contains(&event.kind.as_str()) {
+            event.data = Json::Object(Vec::new());
+        }
+    }
+    events
+}
+
 fn select(tx: &dyn Tx, sql: &str, params: &[SqlValue]) -> Result<Vec<Event>, StorageError> {
     tx.query(sql, params)?.iter().map(|r| event(r)).collect()
 }
@@ -397,7 +414,7 @@ pub fn settle_unseen(tx: &mut dyn Tx) -> Result<i64, StorageError> {
 }
 
 /// The group's events `adapter` hasn't accepted yet, oldest first, at
-/// most `limit`.
+/// most `limit`, as an agent gets them.
 ///
 /// # Errors
 ///
@@ -419,6 +436,7 @@ pub fn unnotified_for(
         ),
         &[opt(group_id), t(adapter), SqlValue::Integer(limit)],
     )
+    .map(agents_copies)
 }
 
 /// Mark accepted for `adapter` the group's unnotified events its kind
@@ -552,7 +570,8 @@ pub fn all(
     by(tx, "seq", after, limit, group_id)
 }
 
-/// The events the agent may see, by its own gap-free sequence.
+/// The events the agent may see, as it gets them, by its own gap-free
+/// sequence.
 ///
 /// # Errors
 ///
@@ -563,10 +582,11 @@ pub fn agent(
     limit: i64,
     group_id: Option<&str>,
 ) -> Result<Vec<Event>, StorageError> {
-    by(tx, "agent_seq", after, limit, group_id)
+    by(tx, "agent_seq", after, limit, group_id).map(agents_copies)
 }
 
-/// The events the restricted tier's agent may see, by its own sequence.
+/// The events the restricted tier's agent may see, as it gets them, by its
+/// own sequence.
 ///
 /// # Errors
 ///
@@ -577,7 +597,7 @@ pub fn restricted(
     limit: i64,
     group_id: Option<&str>,
 ) -> Result<Vec<Event>, StorageError> {
-    by(tx, "restricted_seq", after, limit, group_id)
+    by(tx, "restricted_seq", after, limit, group_id).map(agents_copies)
 }
 
 #[cfg(test)]
