@@ -88,21 +88,53 @@ def _engine(case: dict[str, Any], calls: list[list[Any]]) -> Any:
     return engine
 
 
-@pytest.mark.parametrize("case", VECTORS["cases"], ids=lambda c: c["name"])
-def test_the_python_checks_the_pending_joins_as_recorded(case: dict[str, Any]) -> None:
+def _checked(case: dict[str, Any]) -> tuple[list[list[Any]], str | None, int | None]:
+    """The calls the engine makes in ``case``, what it raises and when the check
+    is due again."""
     calls: list[list[Any]] = []
-    raised, due = None, None
     try:
         due = asyncio.run(Engine.check_joins(_engine(case, calls), ends=case["ends"]))
     except ValueError as e:
-        raised = type(e).__name__
-    assert calls == case["calls"]
-    assert (raised, due) == (case["raised"], case["due"])
+        return calls, type(e).__name__, None
+    return calls, None, due
 
 
-def test_the_known_differences_are_where_the_python_stops() -> None:
-    """The cases marked ``differs`` keep the Python's values: it raises at a
-    kept time that isn't a number, where the Rust goes on. A case more or less
-    here is a difference to look at, not one to add."""
-    marked = {c["name"]: c["raised"] for c in VECTORS["cases"] if "differs" in c}
-    assert marked == dict.fromkeys(("seen_not_a_number", "drawn_98", "drawn_118"), "ValueError")
+#: Where the two are known to differ, at a join's kept time that can't be right:
+#: the Rust, whose values the file has, counts from now, keeps that and goes on.
+#: The Python stops at one that isn't a number, and waits for one in the future.
+#: A failure in another case is a difference to look at, not one to add here.
+STOPS = ("seen_not_a_number", "drawn_98", "drawn_118")
+WAITS = "seen_closed_a_second_ahead"
+
+
+def _case(name: str) -> dict[str, Any]:
+    (case,) = [c for c in VECTORS["cases"] if c["name"] == name]
+    return dict(case)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [c for c in VECTORS["cases"] if c["name"] not in (*STOPS, WAITS)],
+    ids=lambda c: c["name"],
+)
+def test_the_python_checks_the_pending_joins_as_recorded(case: dict[str, Any]) -> None:
+    assert _checked(case) == (case["calls"], case["raised"], case["due"])
+
+
+@pytest.mark.parametrize("name", STOPS)
+def test_the_python_stops_at_a_kept_time_that_is_not_a_number(name: str) -> None:
+    """Up to there it makes the same calls."""
+    case = _case(name)
+    calls, raised, _ = _checked(case)
+    assert raised == "ValueError"
+    assert case["raised"] is None
+    assert calls == case["calls"][: len(calls)]
+    assert len(calls) < len(case["calls"])
+
+
+def test_the_python_waits_for_a_kept_time_in_the_future() -> None:
+    """It keeps no other, and is due 60 seconds after it."""
+    case, now = _case(WAITS), VECTORS["now"]
+    assert _checked(case) == (case["calls"][:-1], None, now + 61)
+    assert case["calls"][-1] == ["kv_set", "join_closed/inv-0", str(now)]
+    assert case["due"] == now + 60

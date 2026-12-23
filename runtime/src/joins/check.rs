@@ -104,6 +104,15 @@ fn seconds(value: &str) -> Result<i64, Failure> {
     })
 }
 
+/// When a join's invite was first seen closed, if the `kept` time can be right:
+/// `None` for one that isn't a number (a damaged store) or that is in the future
+/// (the clock was ahead when it was kept, and was put right since). Such a time
+/// counts as none, so that the join still ends with its warning.
+fn seen_closed(kept: Option<String>, now: i64) -> Option<i64> {
+    kept.and_then(|seen| seconds(&seen).ok())
+        .filter(|seen| *seen <= now)
+}
+
 /// Whether a Welcome waits for a locked keystore and may still come
 /// (`_welcome_waiting`).
 fn welcome_waiting<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<bool, Failure> {
@@ -119,7 +128,7 @@ fn welcome_waiting<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<bool, Failure
 /// lost: this instance's own Add closes a single-use invite. So the join
 /// stays pending for [`JOIN_CLOSED_GRACE_SECS`], for its Welcome, and
 /// [`check_joins`] ends it if none came: when that is due, or `None` if the
-/// join is no longer pending. A kept first sight that isn't a number counts
+/// join is no longer pending. A kept first sight that can't be right counts
 /// from now.
 ///
 /// # Errors
@@ -134,7 +143,7 @@ pub fn await_welcome(
         return Ok(None); // joined, or over
     }
     let key = format!("{SEEN_CLOSED}/{invite_id}");
-    let kept = kv::get(tx, &key)?.and_then(|seen| seconds(&seen).ok());
+    let kept = seen_closed(kv::get(tx, &key)?, now);
     if kept.is_none() {
         kv::set(tx, &key, &now.to_string())?;
     }
@@ -148,9 +157,11 @@ pub fn await_welcome(
 /// expired, ends only if it was due by `ends`, a time every frame that had
 /// arrived by then is handled, the drain's too; else it is due at once.
 ///
-/// A relay that can't answer for an invite skips that join, and so does a
-/// join whose kept first sight isn't a number (logged by its kind), where
-/// the Python raises and leaves every join after it to the next connect.
+/// A relay that can't answer for an invite skips that join. A kept first sight
+/// that can't be right counts from now and is kept anew, so that the join still
+/// ends with its warning. The Python raises at one that isn't a number, which
+/// leaves that join and every one after it to the next connect, and waits for
+/// one in the future.
 /// A join a Welcome ended meanwhile is left as it ended: its secret stays
 /// and nothing is told.
 ///
@@ -216,17 +227,10 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(
             }
             continue;
         }
-        let Some(seen) = seen else {
+        let Some(seen) = seen_closed(seen, host.now()) else {
             host.kv_set(&key, &host.now().to_string())?;
             again(host.now() + JOIN_CLOSED_GRACE_SECS);
             continue;
-        };
-        let seen = match seconds(&seen) {
-            Ok(seen) => seen,
-            Err(failure) => {
-                tracing::warn!(kind = ?failure.kind, "check_joins_skipped");
-                continue;
-            }
         };
         if ends.is_none_or(|by| by - seen < JOIN_CLOSED_GRACE_SECS) {
             again(seen + JOIN_CLOSED_GRACE_SECS);

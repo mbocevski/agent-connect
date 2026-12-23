@@ -348,7 +348,9 @@ answer changed, not that it is right. Therefore:
   (`daemon/tests/test_check_joins_vectors.py` is the example). Where the two are known
   to differ, the case keeps the Python's values and has a `differs` member with the
   reason. Such a case is never written over, and the Rust test fails once the
-  difference is gone.
+  difference is gone. When the Rust is meant to answer otherwise, remove the member
+  and write the case, and let the Python replay name the cases in which the engine
+  still does what it did.
 - **Only runtime vectors are written this way.** For a wire format the SPEC decides
   what is right.
 
