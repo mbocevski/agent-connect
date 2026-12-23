@@ -330,14 +330,15 @@ async def test_what_the_adapter_holds_of_a_revoked_peer_is_gone_after_a_crash(
         await b.connected()
         await agent.stop()
         await a.send(gid, body("for c only"), to=[c.me])
-        await a.send(gid, body("echo held"), to=[b.me])
-        await c.send(gid, body("echo of c"), to=[b.me])
 
         def held() -> list[tuple[str, str]]:
             b_context = a2a_of(b)._context.entries(gid)
             return [(e["sender"], e["parts"][-1]["text"]) for e in b_context]
 
+        # Kept first: a message the agent can't take holds up what follows it.
         await b.wait(lambda: held() == [(a.me, "for c only")])
+        await a.send(gid, body("echo held"), to=[b.me])
+        await c.send(gid, body("echo of c"), to=[b.me])
 
         def waiting(of: Node) -> list[str]:
             rows = dump(b.data_dir, ["inbox"])["inbox"]
