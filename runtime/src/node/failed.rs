@@ -51,7 +51,7 @@ fn text<'v>(env: &'v Value, key: &str) -> Option<&'v str> {
 
 /// The violation window a group's settings don't set
 /// (`violation_window_secs`).
-pub(super) const DEFAULT_WINDOW: i64 = 600;
+pub(super) const DEFAULT_WINDOW: i64 = crate::policy::DEFAULT_VIOLATION_WINDOW_SECS;
 
 /// A setting of the group's safety policy, else its default.
 pub(super) fn knob(settings: &Settings, name: &str, default: i64) -> i64 {
@@ -93,7 +93,11 @@ fn counted(
     identity: &str,
     reason: &str,
 ) -> Option<Json> {
-    let threshold = knob(settings, "violation_threshold", 10);
+    let threshold = knob(
+        settings,
+        "violation_threshold",
+        crate::policy::DEFAULT_VIOLATION_THRESHOLD,
+    );
     let window = knob(settings, "violation_window_secs", DEFAULT_WINDOW);
     let (alert, taken) = violations
         .lock()

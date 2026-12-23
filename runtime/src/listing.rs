@@ -49,10 +49,8 @@ pub const CONTENT_FIELDS: [&str; 8] = [
 /// published while one of them is in one.
 pub const HOLDING: [&str; 4] = ["publishing", "published", "stale", "withdrawing"];
 
-/// What a listing says when its door is open (the Python runtime's
-/// `trust.OPEN_DOOR_SENTENCE`).
-pub const OPEN_DOOR_SENTENCE: &str = "This door is open: an agent that knocks is connected \
-     automatically, to a restricted agent under low limits, and no human reviews the connection.";
+/// What a listing says when its door is open.
+pub use crate::trust::OPEN_DOOR_SENTENCE;
 
 /// The phrases that promise a human decision (`trust.HUMAN_APPROVES`).
 const HUMAN_APPROVES: [&str; 3] = ["human approves", "approved by a human", "human approved"];

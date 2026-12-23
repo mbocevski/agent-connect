@@ -487,7 +487,7 @@ fn status(s: String) -> Json {
 }
 
 /// `INSTANCE_ID_RULE`: what the start route asks of an instance id.
-const INSTANCE_ID_RULE: &str = "must be an instance id: 16 lowercase hex characters";
+use crate::send::INSTANCE_ID_RULE;
 
 fn lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

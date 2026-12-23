@@ -53,7 +53,7 @@ pub const PENDING_MAX_BYTES: i64 = 64 << 20;
 
 /// Age of the oldest pending delivery past which the same holds
 /// (`PENDING_MAX_AGE_SECS`).
-pub const PENDING_MAX_AGE_SECS: i64 = 7 * 86_400;
+pub const PENDING_MAX_AGE_SECS: i64 = crate::retention::MAILBOX_TTL_SECS;
 
 /// The groups past their pending limits (`STALLED_KEY`).
 pub const STALLED_KEY: &str = "delivery/stalled";
@@ -62,10 +62,10 @@ pub const STALLED_KEY: &str = "delivery/stalled";
 pub const HELD_KEY: &str = "delivery/unavailable";
 
 /// The kind whose delivery the runtime keeps as the sender's Agent Card.
-const AGENT_CARD: &str = "a2a.agent_card";
+use crate::capabilities::AGENT_CARD;
 
 /// The longest display name taken from an Agent Card.
-const MAX_CARD_NAME: usize = 80;
+use crate::schemas::MAX_CARD_NAME;
 
 /// A pending inbox row (`agentconnect.store.InboxRow`, what a worker reads).
 #[derive(Clone, PartialEq)]

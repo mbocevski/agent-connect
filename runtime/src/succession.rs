@@ -47,7 +47,8 @@ use crate::trust::canonical;
 pub const KIND: &str = "control.succession_vote";
 /// A vote this daemon signs is valid this long (the longest SPEC §7.3
 /// allows).
-pub const LIFETIME_SECS: i64 = 7 * 86_400;
+#[allow(clippy::cast_possible_wrap)] // far below i64::MAX
+pub const LIFETIME_SECS: i64 = agentconnect_core::succession::MAX_VOTE_SECS as i64;
 /// The least another admin's daemon waits, after it sees a quorum, before
 /// it commits the succession itself.
 pub const DELAY_MIN_SECS: i64 = 30;

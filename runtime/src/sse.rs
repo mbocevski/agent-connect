@@ -60,9 +60,8 @@ pub const ADAPTER_NAME: &str = "sse";
 /// The restricted tier's hub, on a feed of its own (ADR-007 Decision 6).
 pub const RESTRICTED_NAME: &str = "restricted-sse";
 
-/// Feed items kept, the newest (`FEED_KEEP`); also the most a replay
-/// gives.
-pub const FEED_KEEP: i64 = 10_000;
+/// Also the most a replay gives.
+pub use crate::retention::FEED_KEEP;
 
 /// Live items a subscriber may have unread before it is dropped
 /// (`SUBSCRIBER_QUEUE`).

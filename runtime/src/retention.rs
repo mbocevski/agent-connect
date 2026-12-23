@@ -28,10 +28,13 @@ pub const MAX_EVENT_ROWS: i64 = 100_000;
 /// (`RETENTION_EVERY_SECS`).
 pub const RETENTION_EVERY_SECS: i64 = 60;
 
+/// How long the relay keeps a mailbox's messages, in seconds (SPEC 8.3).
+pub const MAILBOX_TTL_SECS: i64 = 7 * 24 * 3600;
+
 /// How long a message may still be redelivered, in seconds: its hop, its
 /// journal tombstone and its counted handlings are kept that long
 /// (`HOP_MEMORY_SECS`).
-pub const HOP_MEMORY_SECS: i64 = 7 * 24 * 3600;
+pub const HOP_MEMORY_SECS: i64 = MAILBOX_TTL_SECS;
 
 /// A day, in seconds (`DAY_SECS`).
 pub const DAY_SECS: i64 = 86_400;

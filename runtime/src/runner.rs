@@ -35,8 +35,8 @@ use crate::platform::{Spawn, Timer};
 
 /// The supervisor's backoff after the workers failed, 1 s up to 60 s
 /// (`Engine._supervised`).
-const SUPERVISOR_BASE: f64 = 1.0;
-const SUPERVISOR_CAP: f64 = 60.0;
+pub(crate) const SUPERVISOR_BASE: f64 = 1.0;
+pub(crate) const SUPERVISOR_CAP: f64 = 60.0;
 
 /// The work a runner splits into workers.
 pub trait Jobs: Send + Sync + Sized + 'static {

@@ -67,9 +67,9 @@ pub const UPDATE_DEFER_SECS: i64 = 600;
 /// (SPEC §11.5; `ENDED_KEEP_SECS`).
 pub const ENDED_KEEP_SECS: i64 = 7 * 24 * 3600;
 /// The greatest epoch a run is carried in (a JSON-safe integer).
-pub const MAX_EPOCH: u64 = (1 << 53) - 1;
+pub use agentconnect_core::sas::MAX_EPOCH;
 /// A nonce's and a commitment's length in bytes.
-pub const NONCE_LEN: usize = 32;
+pub use agentconnect_core::sas::NONCE_LEN;
 /// An identity key's length in bytes (SPEC §2).
 const KEY_LEN: usize = 32;
 

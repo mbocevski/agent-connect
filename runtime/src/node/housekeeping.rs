@@ -53,7 +53,7 @@ const DEFAULT_WINDOW: i64 = super::failed::DEFAULT_WINDOW;
 
 /// A group's transcript retention its settings don't set
 /// (`transcript_retention_days`).
-const DEFAULT_TRANSCRIPT_DAYS: i64 = 7;
+const DEFAULT_TRANSCRIPT_DAYS: i64 = crate::policy::DEFAULT_TRANSCRIPT_RETENTION_DAYS;
 
 /// What the passes keep between them: when the tables were last trimmed,
 /// when the mailbox was last noted as read, and how long events are kept.

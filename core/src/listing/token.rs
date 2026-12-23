@@ -23,7 +23,7 @@ pub const TOKEN_SKEW_SECS: u64 = 300;
 /// Longest `TokenRevocation.reason`, in characters.
 const MAX_REASON_CHARS: usize = 200;
 /// At most two directory keys are valid at once, so `DK` can rotate.
-const MAX_DIRECTORY_KEYS: usize = 2;
+pub const MAX_DIRECTORY_KEYS: usize = 2;
 
 const fn bad(what: &'static str) -> Error {
     Error::InvalidToken(what)

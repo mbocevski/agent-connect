@@ -63,8 +63,7 @@ pub const CONTENT_KINDS: [&str; 4] = [
     "a2a.task_cancel",
 ];
 
-/// Queued messages kept, the newest (`QUEUE_KEEP`).
-pub const QUEUE_KEEP: i64 = 10_000;
+pub use crate::retention::QUEUE_KEEP;
 
 /// The most messages one take returns (`MAX_BATCH`).
 pub const MAX_BATCH: usize = 50;

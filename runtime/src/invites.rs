@@ -959,7 +959,8 @@ fn roster_of(stored: Option<&str>) -> Result<Vec<String>, GroupError> {
 /// The longest an invite lives: the relay registers none past it
 /// (`invite_max_ttl`, 168 hours), and the inviter's daemon asks for none
 /// longer (`ttl_secs`, at most 7 days).
-const INVITE_MAX_TTL_SECS: i64 = 7 * 86_400;
+#[allow(clippy::cast_possible_wrap)] // far below i64::MAX
+pub(crate) const INVITE_MAX_TTL_SECS: i64 = agentconnect_core::invite::MAX_TTL.as_secs() as i64;
 
 /// How far this daemon's clock may run behind the relay's that set an
 /// invite's expiry: an honest invite at the relay's ceiling, seen through a
