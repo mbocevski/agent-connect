@@ -20,10 +20,10 @@ from agentconnect.api_tls import CERT_FILE
 from agentconnect.identity import Seeded, load_identity, load_instance
 from agentconnect.keystore import FileKeystore
 from agentconnect.runtime.api import ApiServer
-from agentconnect.runtime.engine import UPDATE_AFTER_SECS
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, compare, status
 from agentconnect_harness.hosted_node import HostedNode
+from agentconnect_harness.limits import UPDATE_AFTER_SECS
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import on_free_port
 from agentconnect_harness.twin import dump

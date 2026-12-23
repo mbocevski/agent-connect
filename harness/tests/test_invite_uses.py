@@ -13,16 +13,13 @@ import pytest
 
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError
-from agentconnect.runtime.engine import (
-    HOP_MEMORY_SECS,
-    INVITE_WARNING,
-    JOIN_CLOSED_GRACE_SECS,
-    new_msg_id,
-)
+from agentconnect.runtime.engine import INVITE_WARNING
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.limits import HOP_MEMORY_SECS, JOIN_CLOSED_GRACE_SECS
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 from agentconnect_harness.twin import stored
+from agentconnect_harness.wire import new_msg_id
 
 pytestmark = pytest.mark.rust_wired
 

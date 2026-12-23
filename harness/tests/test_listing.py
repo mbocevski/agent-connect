@@ -18,11 +18,12 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.failpoints import SimulatedCrash
-from agentconnect.relay import RelayError, Why, b64
+from agentconnect.relay import RelayError, Why
 from agentconnect.runtime.api import ROUTE_SPECS
 from agentconnect.shapes import conforms
 from agentconnect_harness.cluster import Cluster, Node, api_token, serve_api
 from agentconnect_harness.directory import DirectoryProcess
+from agentconnect_harness.wire import b64
 
 CARD: dict[str, Any] = {
     "name": "Release planner",

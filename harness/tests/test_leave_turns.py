@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.groups import LEAVE_COMMIT_GRACE_SECS
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.limits import LEAVE_COMMIT_GRACE_SECS
 
 pytestmark = pytest.mark.rust_wired
 

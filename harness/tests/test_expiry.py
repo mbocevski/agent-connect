@@ -9,15 +9,12 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from agentconnect.keystore import FileKeystore
-from agentconnect.runtime.engine import (
-    JOIN_CLOSED_GRACE_SECS,
-    MAX_PARKED_GROUPS,
-    MAX_PARKED_PER_GROUP,
-    new_msg_id,
-)
+from agentconnect.runtime.engine import MAX_PARKED_GROUPS, MAX_PARKED_PER_GROUP
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.limits import JOIN_CLOSED_GRACE_SECS
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.twin import stored
+from agentconnect_harness.wire import new_msg_id
 
 pytestmark = pytest.mark.rust_wired
 

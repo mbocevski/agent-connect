@@ -11,8 +11,9 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.forkwatch import GRACE_SECS, key
+from agentconnect.runtime.forkwatch import key
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.limits import FORK_GRACE_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import RustNode
 
@@ -88,16 +89,16 @@ async def test_the_others_still_talking_in_the_old_epoch_raise_one_alert(
     await forked(a, gid, malicious_relay(a), committed(a, gid))
     epoch = a.epoch(gid)
     await says(b, a, gid, "in flight")  # within the grace: counts for nothing
-    await cluster.advance(GRACE_SECS)
+    await cluster.advance(FORK_GRACE_SECS)
     await says(b, a, gid, "late")
-    await cluster.advance(GRACE_SECS - 1)
+    await cluster.advance(FORK_GRACE_SECS - 1)
     await says(b, a, gid, "too soon after it")
     await says(c, a, gid, "another member's first")
     assert not alerts(a)
     await cluster.advance(1)
     await says(b, a, gid, "still the old epoch")
     assert alerts(a) == [{"reason": "commit_not_fanned_out", "epoch": epoch, "identity": b.me}]
-    await cluster.advance(GRACE_SECS)
+    await cluster.advance(FORK_GRACE_SECS)
     await says(c, a, gid, "and on")
     assert len(alerts(a)) == 1
     assert not alerts(b)
@@ -110,7 +111,7 @@ async def test_a_commit_that_reaches_everyone_raises_nothing(cluster: Cluster) -
     await committed(a, gid)
     await cluster.settle(gid, epoch + 1)
     for n, text in enumerate(("one", "two", "three")):
-        await cluster.advance(2 * GRACE_SECS)
+        await cluster.advance(2 * FORK_GRACE_SECS)
         await says(b, a, gid, text)
         assert a.epoch(gid) == epoch + 1, n
     assert not alerts(a)
@@ -140,7 +141,7 @@ async def test_a_member_kept_back_is_noticed_though_another_followed(
     if not isinstance(a, RustNode):
         assert watched(a, gid) == [c.mailbox]
     for text in ("carol, old epoch", "carol, still"):
-        await cluster.advance(GRACE_SECS)
+        await cluster.advance(FORK_GRACE_SECS)
         await says(c, a, gid, text)
     assert alerts(a) == [{"reason": "commit_not_fanned_out", "epoch": epoch + 1, "identity": c.me}]
 
@@ -152,7 +153,7 @@ async def test_late_messages_close_together_raise_nothing(
     sealed before, or a few at once."""
     (a, b), gid = await cluster.group(2)
     await forked(a, gid, malicious_relay(a), committed(a, gid))
-    await cluster.advance(10 * GRACE_SECS)
+    await cluster.advance(10 * FORK_GRACE_SECS)
     for text in ("one", "two", "three"):
         await says(b, a, gid, text)
     assert not alerts(a)
@@ -185,7 +186,7 @@ async def test_with_interval_freshness_the_old_beacons_raise_it(cluster: Cluster
     # beacon of theirs due, and the clock waits until a has handled one.
     for _ in range(4):
         count = len(handled())
-        await cluster.advance(max(T, GRACE_SECS))
+        await cluster.advance(max(T, FORK_GRACE_SECS))
         # A timer that hadn't looked yet when the clock moved plans from the
         # new time, so its beacon can need a little more.
         await advance_until(cluster.advance, STEP, lambda count=count: len(handled()) > count)
@@ -201,7 +202,7 @@ async def test_an_anchored_group_that_stays_fresh_still_hears_of_it(cluster: Clu
     s, h, _d1, _d2 = nodes
     await forked(s, gid, s.proxy, committed(s, gid))
     for n in range(3):
-        await tick(cluster, nodes, fleet, GRACE_SECS)
+        await tick(cluster, nodes, fleet, FORK_GRACE_SECS)
         await says(h, s, gid, f"old {n}")
     assert not stale(s, gid)
     assert len(alerts(s)) == 1
@@ -232,9 +233,9 @@ async def test_a_member_the_commit_added_is_not_among_those_awaited(
     if not isinstance(a, RustNode):
         assert d.mailbox in a.daemon.forks.others(gid)
         assert watched(a, gid) == [b.mailbox]
-    await cluster.advance(GRACE_SECS)
+    await cluster.advance(FORK_GRACE_SECS)
     await says(b, a, gid, "old one")
-    await cluster.advance(GRACE_SECS)
+    await cluster.advance(FORK_GRACE_SECS)
     await says(b, a, gid, "old two")
     assert [e["identity"] for e in alerts(a)] == [b.me]
 
@@ -248,7 +249,7 @@ async def test_nobody_left_to_follow_raises_nothing(
     await forked(a, gid, malicious_relay(a), a.remove_member(gid, b.me))
     if not isinstance(a, RustNode):
         assert watched(a, gid) is None
-    await cluster.advance(GRACE_SECS)
+    await cluster.advance(FORK_GRACE_SECS)
     await b.send(gid, {"text": "one"})
     await b.idle()
     await a.idle()
@@ -264,7 +265,7 @@ async def test_the_watch_survives_a_restart_and_what_waited_doesnt_count(
     await forked(a, gid, malicious_relay(a), committed(a, gid))
     await a.stop()
     for text in ("one", "two"):
-        await cluster.advance(2 * GRACE_SECS)
+        await cluster.advance(2 * FORK_GRACE_SECS)
         await b.send(gid, {"text": text})
         await b.idle()
     await a.start()
@@ -273,6 +274,6 @@ async def test_the_watch_survives_a_restart_and_what_waited_doesnt_count(
     await a.idle()
     assert not alerts(a)
     for text in ("three", "four"):
-        await cluster.advance(GRACE_SECS)
+        await cluster.advance(FORK_GRACE_SECS)
         await says(b, a, gid, text)
     assert len(alerts(a)) == 1

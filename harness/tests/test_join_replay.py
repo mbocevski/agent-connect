@@ -19,12 +19,12 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.relay import b64
-from agentconnect.runtime.engine import APPROVAL_TIMEOUT_SECS
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.limits import APPROVAL_TIMEOUT_SECS
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 from agentconnect_harness.twin import stored
+from agentconnect_harness.wire import b64
 
 pytestmark = pytest.mark.rust_wired
 

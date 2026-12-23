@@ -15,22 +15,8 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.relay import b64, unb64
-from agentconnect.runtime.engine import DaemonError, TransientError, new_msg_id
-from agentconnect.runtime.sas import (
-    BUDGET,
-    ENDED_KEEP_SECS,
-    RUN_TIMEOUT_SECS,
-    SAME_WINDOW_SECS,
-    SAS_CANCEL,
-    SAS_COMMIT,
-    SAS_EVENTS,
-    SAS_KINDS,
-    SAS_REVEAL,
-    UNPAIRED_NOTICE_SECS,
-    UPDATE_DEFER_SECS,
-    Run,
-)
+from agentconnect.runtime.engine import DaemonError, TransientError
+from agentconnect.runtime.sas import SAS_EVENTS, SAS_KINDS, Run
 from agentconnect.store import SAS_RESET_NOTICE, SAS_RUN_MARKER, Store
 from agentconnect_harness.cluster import (
     WAIT,
@@ -41,8 +27,20 @@ from agentconnect_harness.cluster import (
     unpaired,
     verify,
 )
+from agentconnect_harness.limits import (
+    SAS_BUDGET,
+    SAS_CANCEL,
+    SAS_COMMIT,
+    SAS_ENDED_KEEP_SECS,
+    SAS_REVEAL,
+    SAS_RUN_TIMEOUT_SECS,
+    SAS_SAME_WINDOW_SECS,
+    SAS_UNPAIRED_NOTICE_SECS,
+    SAS_UPDATE_DEFER_SECS,
+)
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.wire import b64, new_msg_id, unb64
 
 from .test_freshness import ran
 
@@ -218,7 +216,7 @@ async def test_old_epochs_and_old_runs_never_pair_or_complete(
     assert view(a, gid, first)["state"] == "waiting"
     # A reveal answering an earlier run's commitment in the same epoch: ignored.
     old_commitment = run(a, first).commitment or b""
-    await advance(RUN_TIMEOUT_SECS + 1)  # the first run times out
+    await advance(SAS_RUN_TIMEOUT_SECS + 1)  # the first run times out
     assert (await ended(a, gid, first))["reason"] == "timed_out"
     second = await started(a, gid, m.me)
     m.reveal(gid, a.me, old_commitment, m.nonce())
@@ -350,7 +348,7 @@ async def test_same_within_600_s_also_after_an_epoch_change(
     # Too late.
     run_a, _ = await compare(a, c, gid)
     assert run_a["state"] == "done"
-    await advance(SAME_WINDOW_SECS + 1)
+    await advance(SAS_SAME_WINDOW_SECS + 1)
     await refused("stale_epoch", same(c, run_a["run"]))
     # A newer run with the peer ends the window of the earlier one.
     run_a, _ = await compare(a, c, gid)
@@ -382,7 +380,7 @@ async def test_two_warnings_stop_and_the_count_survives_a_restart(
     # timestamp and, on a frozen clock, never expires.
     last = run(a, run_id).commitment
     await m_node.wait(lambda: any(h.commitment == last for h in m_node.daemon.sas._held.values()))
-    await advance(RUN_TIMEOUT_SECS + 1)
+    await advance(SAS_RUN_TIMEOUT_SECS + 1)
     await m_node.wait(lambda: not m_node.daemon.sas._held)
     await a.restart()
     assert a.daemon.store.sas_warnings(gid, m.me)[0] == 2
@@ -402,12 +400,12 @@ async def test_an_unpaired_run_reports_a_possible_fork(cluster: Cluster, advance
     (a, b), gid = await cluster.group(2, serve_api=True)
     run_id = await sent_out(a, gid, b)
     assert not view(a, gid, run_id)["unpaired"]
-    await advance(UNPAIRED_NOTICE_SECS + 1)
+    await advance(SAS_UNPAIRED_NOTICE_SECS + 1)
     await a.wait(lambda: view(a, gid, run_id)["unpaired"])
     assert "don't see the same group" in view(a, gid, run_id)["unpaired_text"]
     assert a.human_events(gid, "sas_unpaired")
     await act(a, gid, run_id, "peer-started")
-    await advance(RUN_TIMEOUT_SECS)
+    await advance(SAS_RUN_TIMEOUT_SECS)
     seen = await ended(a, gid, run_id)
     # Told the peer had started, a run that never paired is a warning.
     assert (seen["reason"], seen["warning"]) == ("timed_out", True)
@@ -418,7 +416,7 @@ async def test_a_held_commitment_expires(group: GroupFixture, advance: Advance) 
     await sent_out(b, gid, a)
     peer = b.me
     await b.stop()  # it can't cancel it
-    await advance(RUN_TIMEOUT_SECS + 1)
+    await advance(SAS_RUN_TIMEOUT_SECS + 1)
     await ran([a])  # the timer that drops it
     # Nothing is left to pair with: a's own run waits.
     run_a = (await a.sas_start(gid, peer))["run"]
@@ -518,7 +516,7 @@ async def test_a_due_update_is_deferred_at_most_600_s(
     a.daemon.send_message(gid, {"text": "two"})
     await a.idle()
     assert a.epoch(gid) == epoch + 1
-    await advance(UPDATE_DEFER_SECS - 100)
+    await advance(SAS_UPDATE_DEFER_SECS - 100)
     a.daemon.sas.mismatch(gid, run_id)  # ends the run, keeps the deferral clock
     await started(a, gid, b.me)
     a.daemon.send_message(gid, {"text": "three"})
@@ -568,10 +566,10 @@ async def test_the_ceremony_budget_counts_only_what_is_addressed_here(
 ) -> None:
     (a, b, m_node), gid = await group(3)
     m = Crafted(m_node, rng)
-    for _ in range(2 * BUDGET):
+    for _ in range(2 * SAS_BUDGET):
         m.commit(gid, b.me, m.nonce())  # for b: not a's budget
     last = None
-    for _ in range(BUDGET + 1):
+    for _ in range(SAS_BUDGET + 1):
         last = m.commit(gid, a.me, m.nonce())
     await m.node.idle()
     await a.wait(lambda: not a.daemon.status()["inbox_pending"])
@@ -724,7 +722,7 @@ async def test_another_member_cant_use_up_a_peers_budget(
     """Finding 2: Mallory certifies an instance under Bob's instance id and
     floods Alice. The budget is Mallory's own: Bob's run with Alice pairs."""
     (a, b, m), gid = await group(3)
-    for _ in range(2 * BUDGET):
+    for _ in range(2 * SAS_BUDGET):
         inject_commit(a, gid, (m.me, b.daemon.instance.instance_id_hex), rng.randbytes(32))
     run_a, run_b = await compare(a, b, gid)
     assert run_a["state"] == run_b["state"] == "done"
@@ -770,7 +768,7 @@ async def test_a_restart_cancels_the_commitment_it_left(
     run_a = (await a.sas_start(gid, b.me))["run"]
     await a.idle()
     assert view(a, gid, run_a)["state"] == "waiting"
-    await advance(RUN_TIMEOUT_SECS + 1)
+    await advance(SAS_RUN_TIMEOUT_SECS + 1)
     seen = await ended(a, gid, run_a)
     assert (seen["reason"], seen["warning"], seen["warnings"]) == ("timed_out", False, 0)
 
@@ -817,7 +815,7 @@ async def test_a_timeout_and_the_human_cancel_before_the_reveal(
     await advance(1)
     await b.proxy.inject(late[0])
     await b.wait(lambda: len(b.human_events(gid, "sas_requested")) > before)
-    await advance(RUN_TIMEOUT_SECS - 1)
+    await advance(SAS_RUN_TIMEOUT_SECS - 1)
     assert (await ended(a, gid, run_a))["reason"] == "timed_out"
     await b_pairs_with_nothing("timed out")
 
@@ -849,7 +847,7 @@ async def test_cancels_honoured_only_before_the_reveal_and_from_the_sender(
     await m_node.idle()
     await a.wait(lambda: not a.daemon.status()["inbox_pending"])
     assert view(a, gid, run_id)["state"] == "exchanging"
-    await advance(RUN_TIMEOUT_SECS + 1)
+    await advance(SAS_RUN_TIMEOUT_SECS + 1)
     seen = await ended(a, gid, run_id)
     assert (seen["reason"], seen["warning"]) == ("timed_out", True)
 
@@ -917,14 +915,14 @@ async def test_labels_of_crossed_replicas_or_of_a_fork(cluster: Cluster) -> None
     assert (b.group_info(gid) or {})["status"] == "left"
 
 
-FORGOTTEN = 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS + 1  # a run is forgotten after this
+FORGOTTEN = 2 * SAS_RUN_TIMEOUT_SECS + SAS_SAME_WINDOW_SECS + 1  # a run is forgotten after this
 
 
 async def test_labels_for_a_forgotten_run_act_on_what_it_left(
     cluster: Cluster, advance: Advance
 ) -> None:
     """A run that showed a code is forgotten 2 x 600 s after it started, but
-    a tombstone (its group and peer) stays for ENDED_KEEP_SECS: a labels
+    a tombstone (its group and peer) stays for SAS_ENDED_KEEP_SECS: a labels
     report for it is still acted on as codes that differ."""
     (a, b), gid = await cluster.group(2, serve_api=True)
     run_id = str((await compare(a, b, gid))[0]["run"])
@@ -963,7 +961,7 @@ async def test_labels_for_a_run_not_known_never_leave(cluster: Cluster, advance:
     run_id = str((await compare(a, b, gid))[0]["run"])
     await advance(FORGOTTEN)
     await a.wait(lambda: forgotten(a, gid, run_id))
-    await advance(ENDED_KEEP_SECS)
+    await advance(SAS_ENDED_KEEP_SECS)
     await refused_and_stays(a, gid, run_id)
 
 

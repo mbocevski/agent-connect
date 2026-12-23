@@ -31,11 +31,12 @@ from agentconnect.clock import FakeClock, SystemClock
 from agentconnect.config import Config
 from agentconnect.mcp.backend import AttachBackend, OwnerGoneError, ToolError
 from agentconnect.runtime import api as api_module
-from agentconnect.runtime.api import EVICT_AFTER, MAX_PENDING, MAX_PENDING_HARD, ApiServer
+from agentconnect.runtime.api import EVICT_AFTER, ApiServer
 from agentconnect.sockets import local_async_tcp_transport
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, api_token
+from agentconnect_harness.limits import MAX_PENDING, MAX_PENDING_HARD
 from agentconnect_harness.relay import on_free_port
 from agentconnect_harness.rust_node import POLL, ApiClock, RustNode
 from agentconnect_sdk import AgentConnect, AgentConnectError

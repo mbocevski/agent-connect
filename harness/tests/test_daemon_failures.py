@@ -21,18 +21,17 @@ from agentconnect.adapter import (
 )
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError
-from agentconnect.runtime.engine import (
+from agentconnect.runtime.engine import DaemonError, Engine
+from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
+from agentconnect_harness.limits import (
     JOIN_CLOSED_GRACE_SECS,
     MAX_COMMIT_ATTEMPTS,
     RATE_WINDOW_SECS,
     UPDATE_AFTER_MESSAGES,
     WELCOME_MARGIN_SECS,
-    DaemonError,
-    Engine,
-    new_msg_id,
 )
-from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
 from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.wire import new_msg_id
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]

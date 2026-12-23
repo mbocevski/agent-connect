@@ -20,10 +20,12 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.limits import MAX_DEPTH, MAX_RECIPIENTS, SENDER_PER_MINUTE, U32_MAX
+from agentconnect.limits import SENDER_PER_MINUTE, U32_MAX
 from agentconnect.policy import SafetyPolicy
-from agentconnect.runtime.engine import Engine, journal_key, new_msg_id
+from agentconnect.runtime.engine import Engine, journal_key
 from agentconnect_harness.cluster import WAIT, Node
+from agentconnect_harness.limits import MAX_DEPTH, MAX_RECIPIENTS
+from agentconnect_harness.wire import new_msg_id
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]

@@ -22,15 +22,10 @@ import httpx
 import pytest
 
 from agentconnect.isolation import AGENT_DIR_MODE, PeerCred, PeerGate
-from agentconnect.runtime.api import (
-    MAX_AGENT_REQUESTS,
-    MAX_PENDING,
-    MAX_PENDING_PER_PEER_HARD,
-    MAX_STREAMS_PER_PEER,
-    ApiServer,
-)
+from agentconnect.runtime.api import MAX_STREAMS_PER_PEER, ApiServer
 from agentconnect.sse import SseAdapter
 from agentconnect_harness.cluster import WAIT, Cluster, api_token
+from agentconnect_harness.limits import MAX_AGENT_REQUESTS, MAX_PENDING, MAX_PENDING_PER_PEER_HARD
 
 pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
 

@@ -16,12 +16,12 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.backoff import Backoff
 from agentconnect.isolation import PeerGate
-from agentconnect.relay import b64, unb64
-from agentconnect.runtime.engine import Postponed, new_msg_id
+from agentconnect.runtime.engine import Postponed
 from agentconnect.runtime.trust import PINNED
 from agentconnect_harness.cluster import WAIT, Cluster, Node, verify
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.twin import stored
+from agentconnect_harness.wire import b64, new_msg_id, unb64
 
 pytestmark = pytest.mark.rust_wired
 
