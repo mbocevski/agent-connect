@@ -2056,6 +2056,32 @@ candidates = [
 ]
 note = "The held timer's pass sets a row that can't be read aside at once, whatever its window: the node's held_step runs expiry before it looks for the next item due."
 
+["test_housekeeping.py::test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry"]
+area = "housekeeping"
+reaches = "uses cancel_and_wait from agentconnect.tasks"
+status = "covered"
+covered_by = [
+    "runtime/src/node/frames/tests.rs::a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry",
+]
+candidates = [
+    "harness/tests/test_invite_uses.py::test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry",
+    "runtime/src/node/frames/tests.rs::a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry",
+    "runtime/src/node/joiner/tests.rs::a_welcome_nothing_opens_joins_nothing",
+]
+note = "Without the expiry pass during the wait, that test fails."
+
+["test_housekeeping.py::test_a_due_join_waits_for_the_drain_and_every_frame_in"]
+area = "housekeeping"
+reaches = "reads private runtime._engine"
+status = "covered"
+covered_by = ["runtime/src/node/frames/tests.rs::a_join_past_its_grace_waits_for_the_drain"]
+candidates = [
+    "runtime/src/inbound/tests.rs::followups_are_handled_before_the_frame_is_processed",
+    "runtime/src/node/housekeeping/tests.rs::a_burst_of_frames_trims_once_a_minute",
+    "runtime/tests/receive_vectors.rs::frames_are_handled_as_the_python_handles_them",
+]
+note = "Broken in the Rust runtime, either half of the wait fails that test."
+
 ["test_housekeeping.py::test_a_failing_pass_on_reconnect_still_checks_the_joins"]
 area = "housekeeping"
 reaches = "reads private runtime._engine"

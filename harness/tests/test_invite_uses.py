@@ -14,7 +14,7 @@ import pytest
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError
 from agentconnect.runtime.engine import INVITE_WARNING, JOIN_CLOSED_GRACE_SECS, new_msg_id
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 from agentconnect_harness.twin import stored
@@ -35,7 +35,7 @@ async def seen_closed(node: Node, invite: dict[str, Any]) -> dict[str, list[dict
                 await node.restart()
                 await node.api("POST", "/v0/invites/inspect", {"url": invite["url"]})
             else:
-                await node.daemon.check_joins()
+                await node.daemon.check_joins(ends=True)
             kept = await stored(node, "kv", "joins")
             if any(r["key"] == f"join_closed/{invite['invite_id']}" for r in kept["kv"]):
                 return kept
@@ -144,6 +144,94 @@ async def test_a_join_whose_answer_was_lost_takes_its_welcome_after_a_restart(
     assert (join["status"], join["group_id"]) == ("joined", gid)
 
 
+@pytest.mark.parametrize("reconnects", [False, True], ids=["one-connection", "reconnect"])
+async def test_a_welcome_late_in_the_drain_still_completes_the_join(
+    cluster: Cluster, advance: Advance, *, reconnects: bool
+) -> None:
+    """SPEC 4.3: the join was approved while the joiner was away, which used
+    up the invite. What waits at the relay, the Welcome with it, takes longer
+    to arrive than the grace: on the connection that saw the invite closed,
+    or on a later one. The join waits for it."""
+    a = await cluster.node("a", auto_approve=False)
+    gid = await a.create_group("One use")
+    await a.idle()
+    b = await cluster.node("b")
+    invite = await a.create_invite(gid, max_uses=1)
+    await b.accept_invite(invite["url"])
+    await b.idle()
+    await a.wait(lambda: bool(a.approvals()))
+    joiner = b.me
+    await b.stop()
+    await a.approve(a.approvals()[0]["request_id"])
+    await a.wait(lambda: joiner in member_ids(a, gid))
+    await a.idle()
+    held: list[Frame] = []
+
+    def drain(frame: Frame) -> list[Frame]:
+        """Holds back what waited at the relay, the drain's end with it."""
+        if frame.get("t") in ("deliver", "drained"):
+            held.append(frame)
+            return []
+        return [frame]
+
+    b.proxy.server_filters.append(drain)
+    await b.start()
+    await seen_closed(b, invite)
+    held.clear()
+    if reconnects:
+        await advance(JOIN_CLOSED_GRACE_SECS + 10)
+    await b.start()
+    await b.wait(lambda: any(f.get("t") == "drained" for f in held))
+    if not reconnects:
+        await advance(JOIN_CLOSED_GRACE_SECS + 10)
+    for _ in range(3):  # time for a check, which asks the relay as this does
+        if isinstance(b, RustNode):
+            await b.api("POST", "/v0/invites/inspect", {"url": invite["url"]})
+        else:
+            await b.daemon.rest.invite_meta(invite["invite_id"])
+    assert not b.adapter.of_type("join_failed")
+    b.proxy.server_filters.remove(drain)
+    for frame in held:
+        await b.proxy.inject(frame)
+    await b.wait(lambda: b.has_group(gid))
+    assert not b.adapter.of_type("join_failed")
+
+
+async def test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry(
+    cluster: Cluster, advance: Advance
+) -> None:
+    """SPEC 4.3: a relay that says the invite is used, but never finishes the
+    drain and then sends nothing, can't keep the join pending for good."""
+    a = await cluster.node("a", auto_approve=False)
+    gid = await a.create_group("One use")
+    await a.idle()
+    b = await cluster.node("b")
+    invite = await a.create_invite(gid, max_uses=1, ttl_secs=600)
+    await b.accept_invite(invite["url"])
+    await b.idle()
+    await a.wait(lambda: bool(a.approvals()))
+    await b.stop()
+    await a.approve(a.approvals()[0]["request_id"])
+    await a.idle()
+    await a.stop()
+    silent: list[Frame] = []
+
+    def withhold(frame: Frame) -> list[Frame]:
+        if frame.get("t") in ("deliver", "drained"):
+            silent.append(frame)
+            return []
+        return [frame]
+
+    b.proxy.server_filters.append(withhold)
+    await b.start()
+    await seen_closed(b, invite)
+    await b.start()
+    await advance_until(advance, 60, lambda: bool(b.adapter.of_type("join_failed")))
+    (failed,) = b.adapter.of_type("join_failed")
+    assert failed.data["reason"] == "expired"
+    assert any(f.get("t") == "drained" for f in silent)
+
+
 async def test_a_joiner_beaten_to_the_invite_is_warned_without_a_reconnect(
     cluster: Cluster, advance: Advance
 ) -> None:
@@ -248,17 +336,17 @@ async def test_check_joins_tolerates_relay_trouble(
 
     monkeypatch.setattr(b.daemon.rest, "invite_meta", meta)
     for _ in range(3):
-        await b.daemon.check_joins()
+        await b.daemon.check_joins(ends=True)
     assert b.daemon.store.join_status(invite["invite_id"]) == ("pending", None)
     # Unknown at the relay counts as closed: seen once, then failed after the grace.
-    await b.daemon.check_joins()
+    await b.daemon.check_joins(ends=True)
     answers.append({"status": "revoked"})
     await advance(JOIN_CLOSED_GRACE_SECS - 1)
-    await b.daemon.check_joins()
+    await b.daemon.check_joins(ends=True)
     assert b.daemon.store.join_status(invite["invite_id"]) == ("pending", None)
     answers.append({"status": "revoked"})
     await advance(1)
-    await b.daemon.check_joins()
+    await b.daemon.check_joins(ends=True)
     assert b.daemon.store.join_status(invite["invite_id"]) == ("failed", None)
 
 

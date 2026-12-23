@@ -190,6 +190,8 @@
 "test_held_set_aside.py::test_the_held_routes_answer_when_expiry_fails" = "uses ApiServer from agentconnect.runtime.api"
 "test_held_set_aside.py::test_the_held_routes_answer_with_a_corrupt_row" = "uses ApiServer from agentconnect.runtime.api"
 "test_held_set_aside.py::test_the_timer_sets_a_row_that_cant_be_read_aside_at_once" = "reads private runtime._engine"
+"test_housekeeping.py::test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry" = "uses cancel_and_wait from agentconnect.tasks"
+"test_housekeeping.py::test_a_due_join_waits_for_the_drain_and_every_frame_in" = "reads private runtime._engine"
 "test_housekeeping.py::test_a_failing_pass_on_reconnect_still_checks_the_joins" = "reads private runtime._engine"
 "test_housekeeping.py::test_a_step_failing_for_good_holds_up_none_after_it" = "reads private runtime._engine"
 "test_housekeeping.py::test_an_invite_whose_secret_can_be_neither_deleted_nor_kept_stays_open" = "reads private runtime._engine"

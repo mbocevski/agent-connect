@@ -130,11 +130,15 @@ fn invite(node: &Memory, group: &str, invite_id: &str, max_uses: i64, approved: 
 }
 
 fn join(node: &Memory, invite_id: &str) {
+    join_with(node, invite_id, &json!({}));
+}
+
+fn join_with(node: &Memory, invite_id: &str, meta: &Value) {
     let now = node.now_secs();
     node.databases()
         .unwrap()
         .store()
-        .transaction(|tx| invites::add_join(tx, invite_id, &json(&json!({})), "me", now))
+        .transaction(|tx| invites::add_join(tx, invite_id, &json(meta), "me", now))
         .unwrap();
 }
 
@@ -235,6 +239,7 @@ async fn a_join_refused_when_sent_again_ends_only_after_the_grace() {
     write(&node, "DELETE FROM outbox");
     join(&node, "inv-r");
     secret(&node, "join/inv-r");
+    drain(&node);
     let mut worker = pin!(node.connect_worker());
     assert!(poll(worker.as_mut()).is_pending());
 
@@ -265,6 +270,108 @@ async fn a_join_refused_when_sent_again_ends_only_after_the_grace() {
     let told: Value = serde_json::from_str(&told).unwrap();
     assert_eq!(told["reason"], "invite_used");
     assert_eq!(told["warning"], crate::invites::INVITE_WARNING);
+}
+
+/// Handles the connection's drain, as the inbound worker would.
+fn drain(node: &Memory) {
+    while node.frames_counted().0 > node.frames_counted().1 {
+        node.frame_done();
+    }
+    crate::receive::Dispatching::caught_up(node, node.link.connections());
+    node.frame_done();
+}
+
+/// The relay reads the invite as used, never finishes the drain and sends
+/// nothing: the join ends all the same, once the invite is past its expiry
+/// and the grace, on the same connection.
+#[tokio::test]
+async fn a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry() {
+    let (transport, mut incoming) = MemoryTransport::new(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({"status": "exhausted"}).to_string().into_bytes(),
+        })
+    });
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _group) = node_with(clock, Arc::clone(&timer), Arc::new(transport));
+    let _peer = incoming_peer(&node, &mut incoming).await;
+    join_with(
+        &node,
+        "inv-r",
+        &json!({"expires_at": node.now_secs() + 300}),
+    );
+    secret(&node, "join/inv-r");
+    let mut worker = pin!(node.connect_worker());
+    for _ in 0..6 {
+        assert!(poll(worker.as_mut()).is_pending());
+        assert_eq!(join_state(&node, "inv-r"), "pending");
+        timer.advance(Duration::from_secs(60));
+    }
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "expired");
+    assert!(!has_secret(&node, "join/inv-r"));
+    let told = text(&node, "SELECT data FROM events WHERE type = 'join_failed'").unwrap();
+    assert!(told.contains("expired"), "{told}");
+}
+
+/// A join seen closed long ago doesn't end at the connect, nor on it before
+/// the drain, which may hold its Welcome, is handled, nor while a frame
+/// that came since is still to be handled. Then it does.
+#[tokio::test]
+async fn a_join_past_its_grace_waits_for_the_drain() {
+    let (transport, mut incoming) = MemoryTransport::new(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({"status": "exhausted"}).to_string().into_bytes(),
+        })
+    });
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _group) = node_with(clock, timer, Arc::new(transport));
+    let peer = incoming_peer(&node, &mut incoming).await;
+    let queued = node.frames_counted().0;
+    say(&peer, &json!({"t": "deliver", "env": {}}));
+    while node.frames_counted().0 == queued {
+        tokio::task::yield_now().await;
+    }
+    join(&node, "inv-r");
+    secret(&node, "join/inv-r");
+    write(
+        &node,
+        "INSERT INTO kv (key, value) VALUES ('join_closed/inv-r', '0')",
+    );
+    let mut worker = pin!(node.connect_worker());
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "pending");
+    // Every frame that came is handled, but the drain's end hasn't come.
+    while node.frames_counted().1 < node.frames_counted().0 {
+        node.frame_done();
+    }
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "pending");
+    // The other way round, on a worker that starts now.
+    let queued = node.frames_counted().0;
+    say(&peer, &json!({"t": "deliver", "env": {}}));
+    while node.frames_counted().0 == queued {
+        tokio::task::yield_now().await;
+    }
+    crate::receive::Dispatching::caught_up(&node, node.link.connections());
+    let mut worker = pin!(node.connect_worker());
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "pending");
+    assert!(has_secret(&node, "join/inv-r"));
+    // A frame that comes while it waits holds it up no longer.
+    let queued = node.frames_counted().0;
+    say(&peer, &json!({"t": "deliver", "env": {}}));
+    while node.frames_counted().0 == queued {
+        tokio::task::yield_now().await;
+    }
+    node.frame_done();
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(join_state(&node, "inv-r"), "failed");
 }
 
 /// The Welcome came before the join was sent again: the refusal changes
