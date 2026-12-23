@@ -101,7 +101,8 @@ def run_of(  # noqa: PLR0913
 
 
 LISTING = "actions/workflows/nightly.yml/runs?status=completed&per_page=100"
-MACOS = "platforms / test (macos-arm64)"
+MACOS_RUST = "platforms / test (macos-arm64-rust)"
+MACOS = "platforms / test (macos-arm64-python)"
 
 
 def ci_listing(sha: str) -> str:
@@ -140,7 +141,12 @@ def ci_job(name: str, conclusion: str | None = "success") -> dict[str, Any]:
     }
 
 
-GREEN_JOBS = [ci_job("ci-ok"), ci_job("platforms / test (linux-arm64)"), ci_job(MACOS)]
+GREEN_JOBS = [
+    ci_job("ci-ok"),
+    ci_job("platforms / test (linux-arm64)"),
+    ci_job(MACOS_RUST),
+    ci_job(MACOS),
+]
 
 
 def ci_replies(
@@ -1464,7 +1470,7 @@ def test_every_macos_job_of_the_run_has_to_have_succeeded(
     tmp_path: Path, conclusion: str | None, order: int
 ) -> None:
     pair = [ci_job(MACOS), ci_job(MACOS, conclusion)]
-    jobs = [ci_job("ci-ok"), *(pair if order == 0 else reversed(pair))]
+    jobs = [ci_job("ci-ok"), ci_job(MACOS_RUST), *(pair if order == 0 else reversed(pair))]
     out = _ci_check(tmp_path, ci_replies(HEAD, jobs=jobs))
     assert out.returncode == 1
     assert "the macOS job of the latest ci run on aaaaaaaa has not succeeded" in out.stderr
@@ -1475,12 +1481,15 @@ def test_every_macos_job_of_the_run_has_to_have_succeeded(
     [
         MACOS + " ",
         "test (macos-arm64)",
+        "platforms / test (macos-arm64)",
         "platforms / test (macos-arm64) / x",
         "Platforms / test (macos-arm64)",
     ],
 )
 def test_no_other_jobs_name_counts_as_the_macos_job(tmp_path: Path, name: str) -> None:
-    out = _ci_check(tmp_path, ci_replies(HEAD, jobs=[ci_job("ci-ok"), ci_job(name)]))
+    out = _ci_check(
+        tmp_path, ci_replies(HEAD, jobs=[ci_job("ci-ok"), ci_job(MACOS_RUST), ci_job(name)])
+    )
     assert out.returncode == 1
     assert "has no macOS job" in out.stderr
 
@@ -1517,8 +1526,18 @@ def test_the_macos_jobs_name_is_the_one_ci_gives_it() -> None:
     assert "\n  platforms:\n" in (workflows / "ci.yml").read_text(encoding="utf-8")
     platforms = (workflows / "platform-tests.yml").read_text(encoding="utf-8")
     assert "    name: test (${{ matrix.name }})\n" in platforms
-    assert "macos-arm64" in platforms
-    assert f'MACOS = "{MACOS}"' in RELEASE_CI.read_text(encoding="utf-8")
+    for job in ("macos-arm64-rust", "macos-arm64-python"):
+        assert f'"name":"{job}"' in platforms
+    source = RELEASE_CI.read_text(encoding="utf-8")
+    assert f'"{MACOS_RUST}"' in source
+    assert f'"{MACOS}"' in source
+
+
+@pytest.mark.parametrize("present", [MACOS_RUST, MACOS])
+def test_one_macos_job_is_not_enough_for_a_release(tmp_path: Path, present: str) -> None:
+    out = _ci_check(tmp_path, ci_replies(HEAD, jobs=[ci_job("ci-ok"), ci_job(present)]))
+    assert out.returncode == 1
+    assert "has no macOS job" in out.stderr
 
 
 @needs_tools

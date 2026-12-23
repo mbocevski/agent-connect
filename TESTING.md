@@ -80,7 +80,10 @@ doesn't start the heavy jobs.
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
 
-**Where macOS runs.** The macOS job runs on every push to `main`, to a train
+**Where macOS runs.** On macOS `just test` runs as two jobs,
+`platforms / test (macos-arm64-rust)` (the Rust tests and the keyring test)
+and `platforms / test (macos-arm64-python)` (the manifest check and the Python
+tests); both have to pass. They run on every push to `main`, to a train
 branch and to a release branch, in the nightly, and in a pull request's own run only when no batch
 will test that pull request: its author is a bot (Dependabot), it comes from a
 fork, or it changes a file under `.github/`. Those are the three kinds
@@ -97,7 +100,7 @@ batch, takes the label for the same reason (`just pr macos`).
 **The merge train's tests and bash 3.2.** The train's scripts have to work
 with the bash macOS ships, 3.2. Their three test files
 (`scripts/tests/test_merge_train*.py`) start hundreds of processes each, which
-took a third of the macOS job's Python time, so they are skipped on macOS and
+took a third of the macOS Python time, so they are skipped on macOS and
 run under bash 3.2 on Linux: the `train-tests` job, which always runs and
 which `ci-ok` waits for. It runs `scripts/train-tests-bash32.sh` inside the
 official bash 3.2 image, pinned by digest in `scripts/train-tests-bash32.image`,
@@ -462,6 +465,17 @@ runtime runtime.lcov` lists, by file, the lines no test ran, counted as the
 ratchet counts them; with `--since origin/main` only the lines a branch changed
 or added. So a failing ratchet needs no coverage run of your own.
 
+**What a pull request adds.** The ratchet lets each pull request spend a little
+of the margin, so a pull request's run also runs `scripts/cov_diff.py`: of the
+lines the pull request adds or changes in a Rust crate's code that a test could
+run, it fails when more than 8 are uncovered and they are more than 2% of those
+lines. Test code isn't counted (files under `tests/`, `tests.rs`, and everything
+from a file's first `#[cfg(test)]` module on). It lists the uncovered lines as
+`file:line`, so the fix is a test over that behaviour. There is no exemption:
+a pull request with real defensive code adds a test or restructures. Only a
+pull request's run has a base to compare with; trains and `main` don't run it.
+The ratchet stays as the backstop.
+
 The one reset so far: the `runtime` baseline went from 99.55% to the measured 99.33% on
 2026-12-20, by the owner's decision. The runtime had been ported in many pull requests
 that each added untested lines (defensive arms their callers rule out, arguments of
@@ -486,11 +500,12 @@ test code included (leaving it out would have lowered the figure by about 0.06 p
 The separate-OS-user mode (`docs/isolation.md`) is tested in the fast tier
 with an injected peer-credential provider. The tests that connect as a
 real second user (`nobody`) are marked `@pytest.mark.multiuser` and skipped
-unless it runs as root with `AC_RUN_MULTIUSER=1`:
-`sudo AC_RUN_MULTIUSER=1 uv run --all-packages pytest -m multiuser`. The other
+unless it runs as root with `AC_RUN_MULTIUSER=1`. `just test-multiuser` runs
+them on Linux, as root of a user namespace, or with `sudo` where a namespace
+isn't allowed, and fails if one is skipped; CI's `python` job runs it. The other
 user runs `/usr/bin/python3`, or the interpreter `AC_MULTIUSER_PYTHON` names,
 which it must be able to enter and run. The `isolation-hosts` workflow runs them
-on macOS, with the checks of `scripts/isolation-host-check.sh`.
+on macOS too, with the checks of `scripts/isolation-host-check.sh`.
 
 ## Benchmarks
 

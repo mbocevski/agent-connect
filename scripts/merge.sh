@@ -201,7 +201,7 @@ while IFS= read -r check; do
 done <"$root/.github/required-checks.txt"
 [[ "$missing" -eq 0 ]] || fail "required checks are not all green"
 
-# macOS. CI leaves the macOS job out of a pull request's run when a batch can
+# macOS, whose tests run as two jobs. CI leaves them out of a pull request's run when a batch can
 # test it: the batch's run, on its train branch, has every job, and a PR of a
 # batch merges on that run (below). Merged by itself, the PR's own run is all
 # that tested it, so it has to have passed on macOS: its run includes the job
@@ -210,24 +210,34 @@ done <"$root/.github/required-checks.txt"
 # macOS result is one whose change needed no platform job at all, which shows
 # as the `platforms` job skipped. Not with a merge queue, which takes no batch.
 # A release PR is no exception: no batch takes it, so the label is its way.
-macos_check='platforms / test (macos-arm64)'
+macos_checks=('platforms / test (macos-arm64-rust)' 'platforms / test (macos-arm64-python)')
 platforms_job='platforms'
 no_macos_hint="Merge it with 'just merge-train --batch $pr', whose run tests it on macOS; or add the 'macos' label to it and push or re-run its CI, and merge it when that has passed"
 [[ -z "$release" ]] || no_macos_hint="No batch takes a release PR: add the 'macos' label to it and push or re-run its CI, and merge it when that has passed"
 if [[ "$queue" == 0 && -z "$train" ]]; then
-    macos="$(verdict_of "$macos_check")" || fail "couldn't read the checks of #$pr"
-    case "$macos" in
-        pass) echo "macOS: '$macos_check' passed on this head" ;;
-        missing)
-            # Skipped: there is such a check, and every one of them says so.
-            skipped="$(jq -r --arg n "$platforms_job" '[.[] | select(.name == $n) | .bucket] | length > 0 and all(.[]; . == "skipping")' <<<"$checks_json")" \
-                || fail "couldn't read the checks of #$pr"
-            [[ "$skipped" == "true" ]] \
-                || fail "#$pr has no macOS result: its run left the macOS job out, as it does for a pull request that a batch can test. $no_macos_hint"
-            echo "macOS: not needed, the platform jobs were skipped for this change"
-            ;;
-        *) fail "the macOS job of #$pr ('$macos_check') has not passed (it is: $macos)" ;;
-    esac
+    # Both jobs: a failed one refuses whatever the other says, and a missing
+    # one counts as no result unless the platform jobs were skipped.
+    listed=0
+    lacking=0
+    for check in "${macos_checks[@]}"; do
+        macos="$(verdict_of "$check")" || fail "couldn't read the checks of #$pr"
+        case "$macos" in
+            pass)
+                echo "macOS: '$check' passed on this head"
+                listed=$((listed + 1))
+                ;;
+            missing) lacking=1 ;;
+            *) fail "the macOS job of #$pr ('$check') has not passed (it is: $macos)" ;;
+        esac
+    done
+    if ((lacking)); then
+        # Skipped: there is such a check, and every one of them says so.
+        skipped="$(jq -r --arg n "$platforms_job" '[.[] | select(.name == $n) | .bucket] | length > 0 and all(.[]; . == "skipping")' <<<"$checks_json")" \
+            || fail "couldn't read the checks of #$pr"
+        [[ "$skipped" == "true" && "$listed" == 0 ]] \
+            || fail "#$pr has no macOS result: its run left the macOS jobs out, as it does for a pull request that a batch can test. $no_macos_hint"
+        echo "macOS: not needed, the platform jobs were skipped for this change"
+    fi
 fi
 
 # A PR of a tested batch: everything the header lists. Sets main_before to the
