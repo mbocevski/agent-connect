@@ -651,9 +651,9 @@ class Node:
         bring this instance back into."""
         return await self.daemon.accept_invite(url, display_name, rejoin=rejoin)
 
-    async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> None:
-        """Send ``body`` to the group as the agent."""
-        self.daemon.send_message(group_id, body, to=to)
+    async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> str:
+        """Send ``body`` to the group as the agent; its ``msg_id``."""
+        return self.daemon.send_message(group_id, body, to=to)
 
     @property
     def instance_id(self) -> str:
@@ -1308,6 +1308,7 @@ class Cluster:
         first_host: str | None = None,
         python: Collection[int] = (),
         python_adapter: bool = False,
+        serve_api: bool = False,
     ) -> tuple[list[Node], str]:
         """``n`` members, fully joined. ``mode="replicas"``: every member is an
         instance of one identity. ``invite="multi"``: they all redeem one
@@ -1316,12 +1317,15 @@ class Cluster:
         group and invites the others (:attr:`python_host` for one the
         scenario drives through the Python daemon). ``python``: the members,
         by their place in the list, that are on :attr:`python_host`.
-        ``python_adapter``: as :meth:`node` takes it, for every member."""
+        ``python_adapter`` and ``serve_api``: as :meth:`node` takes them, for
+        every member."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
         first = await self.node(
-            host=self.python_host if 0 in python else first_host, python_adapter=python_adapter
+            host=self.python_host if 0 in python else first_host,
+            python_adapter=python_adapter,
+            serve_api=serve_api,
         )
         gid = await first.create_group("Harness", "Exercise the daemon")
         await first.idle()
@@ -1334,6 +1338,7 @@ class Cluster:
                 identity_of=first if mode == "replicas" else None,
                 host=self.python_host if i in python else None,
                 python_adapter=python_adapter,
+                serve_api=serve_api,
             )
             if url is None:
                 await self.invite(first, joiner, gid)

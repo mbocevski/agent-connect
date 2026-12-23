@@ -11,27 +11,54 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.engine import DaemonError
-from agentconnect.runtime.errors import ApiError
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.proxy import Frame, RelayProxy
+from agentconnect_harness.rust_node import ApiCallError, RustNode
 
 Proxy = Callable[[Node], RelayProxy]
+
+pytestmark = pytest.mark.rust_wired
 
 T = 60  # the smallest interval: S = 30, a beacon counts for 120 s
 K = 2
 FRESHNESS = {"interval": T, "identities": K}
 STEP = 10
+SETTLED = 0.03
 
 
 def stale(node: Node, gid: str) -> bool:
-    group = node.daemon.store.group(gid)
-    assert group is not None
-    return node.daemon.freshness.is_stale(group)
+    info = node.group_info(gid)
+    assert info is not None
+    return bool(info["stale"])
 
 
-def events(node: Node, kind: str) -> list[dict[str, Any]]:
-    return [e for e in node.daemon.store.events(limit=10_000) if e["type"] == kind]
+def members(node: Node, gid: str) -> set[str]:
+    info = node.group_info(gid)
+    return set() if info is None else {m["identity"] for m in info["members"]}
+
+
+async def committed(node: Node, gid: str) -> None:
+    """The human of ``node``, the owner or an admin, queues a commit that
+    leaves the members and the freshness as they are."""
+    info = node.group_info(gid)
+    assert info is not None
+    pinned = info["policy"]["floor_pinned"]
+    assert await node.change_policy(gid, {"floor_pinned": not pinned}) == "committing"
+
+
+async def make_admin(cluster: Cluster, owner: Node, member: Node, gid: str) -> None:
+    """The owner makes ``member`` an admin, whose human may commit too."""
+    epoch = owner.epoch(gid)
+    assert await owner.set_role(gid, member.me, "admin") == "committing"
+    await cluster.settle(gid, epoch + 1)
+
+
+async def said(node: Node, gid: str, text: str) -> dict[str, Any]:
+    """The answer to the agent of ``node`` that sends ``text``."""
+    if isinstance(node, RustNode):
+        path = f"/v0/groups/{gid}/messages"
+        return await node.api("POST", path, {"text": text}, scope="agent")
+    return await node.runtime.agent.send(gid, text=text)
 
 
 def no_beacon_reached_an_adapter(*nodes: Node) -> None:
@@ -41,7 +68,7 @@ def no_beacon_reached_an_adapter(*nodes: Node) -> None:
 
 async def turn_on(cluster: Cluster, owner: Node, gid: str, nodes: list[Node]) -> None:
     epoch = owner.epoch(gid)
-    owner.daemon.change_policy(gid, {"freshness": FRESHNESS})
+    assert await owner.change_policy(gid, {"freshness": FRESHNESS}) == "committing"
     await cluster.settle(gid, epoch + 1)
 
 
@@ -57,6 +84,23 @@ def unheld(node: Node, gid: str) -> list[Any]:
     return out
 
 
+async def ran(nodes: list[Node]) -> None:
+    """Wait until what the last advance woke on the Rust nodes ran: no timer
+    of theirs is due, and no frame came through a proxy for
+    :data:`SETTLED` seconds. Nothing on such a node says that its beacon
+    went out; one that comes later still counts, as the clock stands still."""
+    loop = asyncio.get_running_loop()
+    for n in nodes:
+        if isinstance(n, RustNode):
+            await n.wait(lambda n=n: n.native is None or n.native._next_wake_for_testing() != 0)
+    seen, since = -1, loop.time()
+    while loop.time() - since < SETTLED:
+        now = sum(len(n.proxy.delivered) for n in nodes)
+        if now != seen:
+            seen, since = now, loop.time()
+        await asyncio.sleep(0.005)
+
+
 async def tick(cluster: Cluster, nodes: list[Node], gid: str, seconds: float) -> None:
     """Let ``seconds`` pass in steps: after each, every node's beacon timer
     has run, and every beacon queued so far has reached its live peers
@@ -67,8 +111,12 @@ async def tick(cluster: Cluster, nodes: list[Node], gid: str, seconds: float) ->
         step = min(STEP, left)
         left -= step
         await cluster.advance(step)
+        if any(isinstance(n, RustNode) for n in nodes):
+            await ran(nodes)
         now = cluster.clock.unix_millis() / 1000
         for n in nodes:
+            if isinstance(n, RustNode):
+                continue
             await n.wait(
                 lambda n=n, now=now: (n.daemon.freshness.next_beacon(gid) or now + 1) > now
             )
@@ -85,20 +133,20 @@ async def test_an_honest_group_stays_fresh_across_a_commit(cluster: Cluster) -> 
     await tick(cluster, nodes, gid, T)
     for n in nodes:
         await n.wait(lambda n=n: not stale(n, gid))
-    told = {n.me: len(events(n, "group_stale")) for n in nodes}
+    told = {n.me: len(n.human_events(gid, "group_stale")) for n in nodes}
     epoch = a.epoch(gid)
-    b.daemon.update(gid)
+    await committed(a, gid)
     await cluster.settle(gid, epoch + 1)
     await tick(cluster, nodes, gid, 3 * T)
     assert not any(stale(n, gid) for n in nodes)
-    assert {n.me: len(events(n, "group_stale")) for n in nodes} == told
-    a.daemon.send_message(gid, {"text": "still fresh"})
+    assert {n.me: len(n.human_events(gid, "group_stale")) for n in nodes} == told
+    await a.send(gid, {"text": "still fresh"})
     assert await b.wait_texts(gid, 1) == ["still fresh"]
     no_beacon_reached_an_adapter(*nodes)
 
 
 def _from(*nodes: Node) -> Callable[[Frame], bool]:
-    mailboxes = {n.daemon.mailbox for n in nodes}
+    mailboxes = {n.mailbox for n in nodes}
     return lambda env: env.get("sender") in mailboxes
 
 
@@ -112,6 +160,7 @@ async def _withheld(
     sends would be refused there; with the Update c's still go)."""
     nodes, gid = await cluster.group(3)
     a, b, c = nodes
+    await make_admin(cluster, a, c, gid)
     await turn_on(cluster, a, gid, nodes)
     await tick(cluster, nodes, gid, T)
     for n in nodes:
@@ -120,7 +169,7 @@ async def _withheld(
     proxy.drop_deliveries(_from(a))
     malicious_relay(c).drop_deliveries(_from(a))
     epoch = a.epoch(gid)
-    a.daemon.update(gid)
+    await committed(a, gid)
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
     return a, b, c, gid, proxy
 
@@ -136,14 +185,15 @@ async def test_a_withheld_removal_makes_the_held_member_stale(
     await tick(cluster, [a, b, c], gid, 2 * T + T // 2 + STEP)
     await b.wait(lambda: stale(b, gid))
     assert b.epoch(gid) == epoch
-    assert b.daemon.freshness.counted(gid) == {c.me}, "c is heard, and alone"
-    (told,) = events(b, "group_stale")[-1:]
-    assert told["data"]["reason"] == "too_few_heard"
-    sent = await b.runtime.agent.send(gid, text="for the old members")
+    if not isinstance(b, RustNode):
+        assert b.daemon.freshness.counted(gid) == {c.me}, "c is heard, and alone"
+    (told,) = b.human_events(gid, "group_stale")[-1:]
+    assert told["reason"] == "too_few_heard"
+    sent = await said(b, gid, "for the old members")
     assert (sent["status"], sent.get("stale")) == ("queued", True)
     await tick(cluster, [a, b, c], gid, 2 * T)
     assert "for the old members" not in c.adapter.texts(gid)
-    assert b.daemon.store.outbox_state_of(sent["msg_id"]) == "queued"
+    assert b.outbox_queued > 0
     no_beacon_reached_an_adapter(a, b, c)
 
 
@@ -159,7 +209,7 @@ async def test_a_commit_fed_to_the_held_member_alone_buys_nothing(
     epoch = b.epoch(gid)
     to_c = malicious_relay(c)
     to_c.fork_own_commits()
-    c.daemon.update(gid)
+    await committed(c, gid)
     await c.wait(lambda: bool(to_c.forked))
     await proxy.inject({"t": "deliver", "env": to_c.forked[-1]["env"]})
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
@@ -215,16 +265,15 @@ async def test_an_offline_peer_makes_a_small_group_stale_until_it_returns(
     await c.stop()
     await tick(cluster, [a, b], gid, 2 * T + T // 2 + STEP)
     await a.wait(lambda: stale(a, gid))
-    sent = await a.runtime.agent.send(gid, text="while c is away")
+    sent = await said(a, gid, "while c is away")
     assert sent.get("stale") is True
     await c.start()
     await c.connected()
     await tick(cluster, nodes, gid, 2 * T)
     await a.wait(lambda: not stale(a, gid))
-    await a.wait(lambda: a.daemon.store.outbox_state_of(sent["msg_id"]) != "queued")
     assert "while c is away" in await b.wait_texts(gid, 1)
-    (fresh,) = events(a, "group_fresh")[-1:]
-    assert fresh["data"]["reason"] == "heard"
+    (fresh,) = a.human_events(gid, "group_fresh")[-1:]
+    assert fresh["reason"] == "heard"
 
 
 async def test_a_sybil_the_victims_own_daemon_adds_never_counts(
@@ -238,6 +287,7 @@ async def test_a_sybil_the_victims_own_daemon_adds_never_counts(
     hearing c alone, though c and d together are k."""
     nodes, gid = await cluster.group(3)
     v, a, c = nodes
+    await make_admin(cluster, v, a, gid)
     await turn_on(cluster, v, gid, nodes)
     await tick(cluster, nodes, gid, T)
     for n in nodes:
@@ -246,34 +296,36 @@ async def test_a_sybil_the_victims_own_daemon_adds_never_counts(
     to_v.drop_deliveries(_from(a))
     to_c.drop_deliveries(_from(a))
     epoch = a.epoch(gid)
-    a.daemon.update(gid)
+    await committed(a, gid)
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
-    url = (await v.daemon.create_invite(gid))["url"]
+    url = (await v.create_invite(gid))["url"]
     to_v.fork_own_commits()
     to_v.fork_own("welcome_wrapped")
     d = await cluster.node("sybil")
-    await d.daemon.accept_invite(url)
-    await v.wait(lambda: d.me in {m.identity for m in v.daemon.store.members(gid)})
+    await d.accept_invite(url)
+    await v.wait(lambda: d.me in members(v, gid))
     await v.idle()
     forked = {f["env"]["kind"]: f["env"] for f in to_v.forked}
     await to_c.inject({"t": "deliver", "env": forked["commit"]})
     await malicious_relay(d).inject({"t": "deliver", "env": forked["welcome_wrapped"]})
-    await d.wait(lambda: d.daemon.store.group(gid) is not None)
+    await d.wait(lambda: d.has_group(gid))
     # The relay never saw d join: it takes d's messages and shows them to v.
     to_d = malicious_relay(d)
     to_d.fork_own("application")
     shown = 0
-    await c.wait(lambda: d.me in {m.identity for m in c.daemon.store.members(gid)})
-    assert d.me in {m.identity for m in v.daemon.store.members(gid)}
+    await c.wait(lambda: d.me in members(c, gid))
+    assert d.me in members(v, gid)
     for _ in range(4 * T // STEP):
         await tick(cluster, [v, a, c, d], gid, STEP)
         for frame in to_d.forked[shown:]:
             await to_v.inject({"t": "deliver", "env": frame["env"]})
         shown = len(to_d.forked)
-    await v.wait(lambda: d.me in v.daemon.freshness.credited(gid))
+    last = to_d.forked[-1]["env"]
+    await v.wait(lambda: v.inbox_state(d.mailbox, last["msg_id"]) == "done")
     assert stale(v, gid)
-    assert v.daemon.freshness.credited(gid) == {c.me, d.me}, "d is heard"
-    assert v.daemon.freshness.counted(gid) == {c.me}, "and doesn't count"
+    if not isinstance(v, RustNode):
+        assert v.daemon.freshness.credited(gid) == {c.me, d.me}, "d is heard"
+        assert v.daemon.freshness.counted(gid) == {c.me}, "and doesn't count"
 
 
 async def test_a_member_that_joins_starts_stale_and_beacons(cluster: Cluster) -> None:
@@ -290,13 +342,23 @@ async def test_a_member_that_joins_starts_stale_and_beacons(cluster: Cluster) ->
     # Not cluster.invite: the joiner's card and capabilities wait while it
     # is stale, so its outbox isn't empty until it is fresh.
     await cluster.invite(a, joiner, gid, approve=False)
-    await joiner.wait(lambda: bool(events(joiner, "group_stale")))
+    await joiner.wait(lambda: bool(joiner.human_events(gid, "group_stale")))
     assert stale(joiner, gid)
-    assert [e["data"]["reason"] for e in events(joiner, "group_stale")] == ["too_few_heard"]
+    assert [e["reason"] for e in joiner.human_events(gid, "group_stale")] == ["too_few_heard"]
     everyone = [*nodes, joiner]
     await tick(cluster, everyone, gid, 2 * T)
     await joiner.wait(lambda: not stale(joiner, gid))
-    await a.wait(lambda: joiner.me in a.daemon.freshness.counted(gid))
+    if not isinstance(a, RustNode):
+        await a.wait(lambda: joiner.me in a.daemon.freshness.counted(gid))
+
+
+async def _with_a_python_member(cluster: Cluster) -> tuple[list[Node], str]:
+    """A group of three on the cluster's host, but for the last member: a
+    Python node, whose beacons the scenario writes."""
+    (a, b), gid = await cluster.group(2)
+    c = await cluster.node(host=cluster.python_host)
+    await cluster.invite(a, c, gid)
+    return [a, b, c], gid
 
 
 async def test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told(
@@ -304,7 +366,7 @@ async def test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told(
 ) -> None:
     """c's clock runs more than S ahead: its beacons don't count, and each
     other member's human is told once, not to the agent."""
-    nodes, gid = await cluster.group(3)
+    nodes, gid = await _with_a_python_member(cluster)
     a, b, c = nodes
     # Far more than S = T / 2: the test's ticks don't wait for receivers,
     # so a beacon may be processed a few ticks after it was sealed.
@@ -319,25 +381,23 @@ async def test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told(
     await turn_on(cluster, a, gid, nodes)
     await tick(cluster, nodes, gid, 3 * T)
     for n in (a, b):
-        assert c.me not in n.daemon.freshness.credited(gid)
         assert stale(n, gid), "only one other identity counts"
-        (told,) = events(n, "beacon_clock_ahead")
-        assert told["data"]["identity"] == c.me
+        (told,) = n.human_events(gid, "beacon_clock_ahead")
+        assert told["identity"] == c.me
         assert not [e for e in n.adapter.events if e.type == "beacon_clock_ahead"]
 
 
 async def test_only_the_daemon_sends_a_beacon(cluster: Cluster) -> None:
     """A beacon's `at` is the daemon's clock: neither the human token nor
     the agent's may send one with a time of its choosing."""
-    (a, _b), gid = await cluster.group(2)
-    body = {"epoch": a.epoch(gid), "at": 1}
-    for origin in ("human", "agent"):
-        with pytest.raises(DaemonError) as e:
-            a.daemon.queue_message(gid, body, kind="control.beacon", origin=origin)
-        assert e.value.code == "forbidden", origin
-    with pytest.raises(DaemonError) as refused:
-        await a.runtime.agent.send(gid, body=body, kind="control.beacon")
-    assert refused.value.code == "forbidden"  # 403 at the API
+    a = await cluster.node(serve_api=True)
+    gid = await a.create_group("Harness", "Exercise the daemon")
+    await cluster.invite(a, await cluster.node(), gid)
+    request = {"body": {"epoch": a.epoch(gid), "at": 1}, "kind": "control.beacon"}
+    for scope in ("human", "agent"):
+        with pytest.raises(ApiCallError) as e:
+            await a.api("POST", f"/v0/groups/{gid}/messages", request, scope=scope)
+        assert (e.value.status, e.value.body["code"]) == (403, "forbidden"), scope
 
 
 @pytest.mark.parametrize("bad", ["at", "epoch"])
@@ -347,7 +407,7 @@ async def test_a_malformed_beacon_is_dropped_and_counted(
     """A beacon outside its schema, or one naming another epoch than the
     one it was sealed in, is dropped as malformed and counts against its
     sender (SPEC 7.3, 10.2), never recorded as handled."""
-    nodes, gid = await cluster.group(3)
+    nodes, gid = await _with_a_python_member(cluster)
     a, b, c = nodes
 
     def seal(inner: dict[str, Any], epoch: int) -> None:
@@ -367,12 +427,14 @@ async def test_a_malformed_beacon_is_dropped_and_counted(
     await tick(cluster, nodes, gid, T)
     sent = c.daemon.freshness._queued[gid]
     for n in (a, b):
-        await n.wait(lambda n=n: n.daemon.store.inbox_state(c.daemon.mailbox, sent) is not None)
-        assert n.daemon.store.inbox_state(c.daemon.mailbox, sent) == "dropped"
-        assert n.daemon.safety.violations(gid, c.me) >= 1
-        assert c.me not in n.daemon.freshness.credited(gid)
+        await n.wait(lambda n=n: n.inbox_state(c.mailbox, sent) is not None)
+        assert n.inbox_state(c.mailbox, sent) == "dropped"
+        assert stale(n, gid), "only one other identity counts"
+        if not isinstance(n, RustNode):
+            assert n.daemon.safety.violations(gid, c.me) >= 1
 
 
+@pytest.mark.rust_pending("a rust node's timer can't be broken from outside")
 async def test_the_gate_holds_once_credits_lapse_though_the_timer_stopped(
     cluster: Cluster, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -396,7 +458,7 @@ async def test_the_gate_holds_once_credits_lapse_though_the_timer_stopped(
         await cluster.advance(STEP)
     assert b.daemon.freshness.counted(gid) == set()
     assert stale(b, gid)
-    sent = await b.runtime.agent.send(gid, text="after every credit lapsed")
+    sent = await said(b, gid, "after every credit lapsed")
     assert sent.get("stale") is True
     await tick(cluster, [a, c], gid, STEP)
     await b.wait(lambda: b.daemon.store.outbox_state_of(sent["msg_id"]) == "queued")
@@ -422,6 +484,7 @@ async def test_a_restart_doesnt_make_a_lapsed_group_fresh(
     assert stale(b, gid)
 
 
+@pytest.mark.rust_pending("whom a rust node counts isn't readable from outside")
 async def test_a_removed_identity_counts_again_only_as_a_newcomer(cluster: Cluster) -> None:
     """d is removed while b is fresh: it stops being countable with the
     commit that removes it, so when it is added again it waits like any
@@ -432,17 +495,18 @@ async def test_a_removed_identity_counts_again_only_as_a_newcomer(cluster: Clust
     await tick(cluster, nodes, gid, T)
     for n in nodes:
         await n.wait(lambda n=n: not stale(n, gid))
-    a.daemon.remove_member(gid, d.me)
-    await b.wait(lambda: d.me not in {m.identity for m in b.daemon.store.members(gid)})
+    await a.remove_member(gid, d.me)
+    await b.wait(lambda: d.me not in members(b, gid))
     assert d.me not in b.daemon.freshness.countable(gid)
     await tick(cluster, [a, b, c], gid, 3 * T)
     await b.wait(lambda: not stale(b, gid))
     assert d.me not in b.daemon.freshness.countable(gid)
     await cluster.invite(a, d, gid, approve=False)
-    await b.wait(lambda: d.me in {m.identity for m in b.daemon.store.members(gid)})
+    await b.wait(lambda: d.me in members(b, gid))
     assert d.me not in b.daemon.freshness.countable(gid), "a newcomer, not countable at once"
 
 
+@pytest.mark.rust_pending("a rust node's step can't be failed from outside")
 async def test_one_groups_failing_step_stops_no_other_group(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -467,6 +531,7 @@ async def test_one_groups_failing_step_stops_no_other_group(
         await n.wait(lambda n=n: not stale(n, gid))
 
 
+@pytest.mark.rust_pending("a rust node's commit can't be interrupted from outside")
 async def test_a_timer_step_during_a_merge_doesnt_let_a_newcomer_count(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -492,11 +557,12 @@ async def test_a_timer_step_during_a_merge_doesnt_let_a_newcomer_count(
     monkeypatch.setattr(b.daemon.floor, "after_commit", floor_then_timer)
     d = await cluster.node("d")
     await cluster.invite(a, d, gid, approve=False)
-    await b.wait(lambda: d.me in {m.identity for m in b.daemon.store.members(gid)})
+    await b.wait(lambda: d.me in members(b, gid))
     await b.wait(lambda: bool(ran))
     assert d.me not in b.daemon.freshness.countable(gid), "a newcomer, not countable at once"
 
 
+@pytest.mark.rust_pending("a rust node's state isn't writable from outside")
 async def test_state_without_its_members_is_started_again(cluster: Cluster) -> None:
     """State that doesn't record the members freshness processed is treated
     as absent: the group is stale and rebuilds, and an identity left in its
@@ -521,24 +587,35 @@ async def test_the_human_confirms_an_introduction_into_a_stale_group(cluster: Cl
     stale (a control of the human's), so the daemon asks first: refused
     with `stale` until the request confirms it, and then sent, its answer
     saying the group is stale."""
-    (a, b), gid = await cluster.group(2)
+    a, b = await cluster.node(), await cluster.node(serve_api=True)
+    gid = await a.create_group("Harness", "Exercise the daemon")
+    await cluster.invite(a, b, gid)
     epoch = a.epoch(gid)
-    a.daemon.change_policy(gid, {"freshness": {"interval": T, "identities": 1}})
+    freshness = {"interval": T, "identities": 1}
+    assert await a.change_policy(gid, {"freshness": freshness}) == "committing"
     await cluster.settle(gid, epoch + 1)
     assert stale(b, gid)
     c = await cluster.node("carol")
-    with pytest.raises(ApiError) as refused:
-        b.daemon.introductions.introduce(gid, c.me, origin="human")
-    assert (refused.value.status, refused.value.code) == (409, "stale")
-    assert not unheld(b, gid)
-    sent = b.daemon.introductions.introduce(gid, c.me, origin="human", confirm_stale=True)
+    path = f"/v0/groups/{gid}/introductions"
+    with pytest.raises(ApiCallError) as refused:
+        await b.api("POST", path, {"identity": c.me})
+    assert (refused.value.status, refused.value.body["code"]) == (409, "stale")
+    if not isinstance(b, RustNode):
+        assert not unheld(b, gid)
+    sent = await b.api("POST", path, {"identity": c.me, "confirm_stale": True})
     assert sent["stale"] is True
     assert "stale" in sent["warning"]
     # Not held while stale: it leaves b's outbox.
-    await b.wait(lambda: not b.daemon.store.outbox())
+    await b.idle()
 
 
-@pytest.mark.parametrize("older_state", [False, True])
+@pytest.mark.parametrize(
+    "older_state",
+    [
+        False,
+        pytest.param(True, marks=pytest.mark.rust_pending("no way to write the state")),
+    ],
+)
 async def test_a_member_forked_by_a_false_accepted_goes_stale(
     cluster: Cluster, malicious_relay: Proxy, older_state: bool
 ) -> None:
@@ -556,7 +633,7 @@ async def test_a_member_forked_by_a_false_accepted_goes_stale(
     await tick(cluster, nodes, gid, T)
     for n in nodes:
         await n.wait(lambda n=n: not stale(n, gid))
-    told = {n.me: len(events(n, "group_stale")) for n in nodes}
+    told = {n.me: len(n.human_events(gid, "group_stale")) for n in nodes}
     proxy = malicious_relay(a)
     withheld: dict[str, str] = {}
     sent = asyncio.Event()
@@ -571,7 +648,7 @@ async def test_a_member_forked_by_a_false_accepted_goes_stale(
 
     proxy.client_filters.append(client)
     epoch = a.epoch(gid)
-    a.daemon.update(gid)
+    await committed(a, gid)
     await asyncio.wait_for(sent.wait(), WAIT)
     await proxy.inject({"t": "accepted", "msg_id": withheld["msg_id"]})
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
@@ -587,13 +664,14 @@ async def test_a_member_forked_by_a_false_accepted_goes_stale(
     await tick(cluster, [b, c, d], gid, (3 if older_state else 2) * T + T // 2 + STEP)
     assert [n.epoch(gid) for n in (b, c, d)] == [epoch] * 3
     assert stale(a, gid)
-    assert len(events(a, "group_stale")) == told[a.me] + 1
+    assert len(a.human_events(gid, "group_stale")) == told[a.me] + 1
     assert not any(stale(n, gid) for n in (b, c, d))
-    assert {n.me: len(events(n, "group_stale")) for n in (b, c, d)} == {
+    assert {n.me: len(n.human_events(gid, "group_stale")) for n in (b, c, d)} == {
         n.me: told[n.me] for n in (b, c, d)
     }
 
 
+@pytest.mark.rust_pending("a rust node's effects can't be failed from outside")
 async def test_the_epoch_entry_is_recorded_when_a_commit_s_effects_fail(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -468,12 +468,13 @@ class RustNode:
             body["display_name"] = display_name
         return await self.api("POST", "/v0/invites/accept", body)
 
-    async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> None:
-        """Send ``body`` to the group as the agent."""
+    async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> str:
+        """Send ``body`` to the group as the agent; its ``msg_id``."""
         request: dict[str, Any] = {"body": body}
         if to is not None:
             request["to"] = to
-        await self.api("POST", f"/v0/groups/{group_id}/messages", request, scope="agent")
+        answer = await self.api("POST", f"/v0/groups/{group_id}/messages", request, scope="agent")
+        return str(answer["msg_id"])
 
     async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
         """Send a message as the agent or the human, with the fields the

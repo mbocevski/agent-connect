@@ -382,8 +382,9 @@ async fn a_sole_member_leaves_at_once() {
 /// registered now or not, from a former member as well. Another group's
 /// stays, and so do the feed's events and the human's transcript.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one seeded store, every place in it
+#[allow(clippy::too_many_lines)]
 async fn nothing_that_waits_for_the_agent_outlasts_the_mismatch() {
+    // One seeded store, every place in it.
     const FORMER: &str = "ac:v0:former";
     const COUNTS: &str = "SELECT (SELECT count(*) FROM inbox WHERE state = 'pending'), \
          (SELECT count(*) FROM adapter_events), (SELECT count(*) FROM feed), \
