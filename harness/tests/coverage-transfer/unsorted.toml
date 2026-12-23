@@ -12,6 +12,17 @@
 # candidates: the generator's suggestions, by shared words; check them.
 # why: what keeps the scenario off the node.
 
+["test_daemon_process.py::test_a_daemon_interrupted_twice_as_its_agent_works_exits_cleanly_and_asks_again"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-older-daemon.json",
+    "runtime/tests/older_daemon_vectors.rs::an_older_daemons_entry_is_told_apart_as_the_python_does",
+]
+note = "Runs the daemon's process as it ships, so on the Rust node."
+
 ["test_embedded_killed.py::test_a_kill_after_a_handler_hands_nothing_to_user_code_twice"]
 area = "unsorted"
 why = "not wired"

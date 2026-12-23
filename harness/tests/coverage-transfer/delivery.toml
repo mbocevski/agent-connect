@@ -1526,3 +1526,16 @@ candidates = [
     "runtime/tests/introductions_agent_limits.rs::an_introduction_the_human_stopped_meanwhile_isnt_queued",
 ]
 note = "Runs on the hosts as they ship, so on the Rust node once a host is switched to it."
+
+["test_slow_agents.py::test_an_a2a_agents_answer_while_the_node_stops_reaches_the_group_once"]
+area = "delivery"
+why = "not wired"
+status = "covered"
+covered_by = [
+    "harness/tests/test_rust_host.py::test_an_answer_given_while_the_node_stops_goes_out_once_after_the_next_start",
+]
+candidates = [
+    "harness/tests/test_a2a_rust_host.py::test_a_local_agent_answers_a_group_through_the_rust_node",
+    "runtime/src/api_server.rs::a_waiting_route_answers_at_once_when_the_server_stops",
+]
+note = "Runs on the daemon as it ships, so on the Rust node."
