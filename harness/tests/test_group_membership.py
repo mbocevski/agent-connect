@@ -12,11 +12,13 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.engine import DaemonError
 from agentconnect.runtime.groups import LEAVE_COMMIT_GRACE_SECS, update_threshold
 from agentconnect.store import OutboxRow
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
 from agentconnect_harness.proxy import Frame, RelayProxy
+from agentconnect_harness.rust_node import ApiCallError
+
+pytestmark = pytest.mark.rust_wired
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
@@ -45,8 +47,22 @@ def data(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e.data for e in node.adapter.unique_events() if e.type == kind]
 
 
-def instance_of(node: Node) -> str:
-    return node.daemon.instance.instance_id_hex
+def info(node: Node, gid: str) -> dict[str, Any]:
+    held = node.group_info(gid)
+    assert held is not None
+    return held
+
+
+def instance_ids(node: Node, gid: str) -> list[str]:
+    """The instances in the group, as ``node`` has them."""
+    return [i["instance_id"] for m in info(node, gid)["members"] for i in m["instances"]]
+
+
+async def told(nodes: list[Node], kind: str) -> None:
+    """Wait until each node's adapter was handed an event of ``kind``: a
+    registered adapter gets it after the commit it tells of is merged."""
+    for n in nodes:
+        await n.wait(lambda n=n: bool(data(n, kind)))
 
 
 def is_proposal(frame: Frame) -> bool:
@@ -54,9 +70,9 @@ def is_proposal(frame: Frame) -> bool:
 
 
 async def build(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node], str]:
-    """``n`` distinct members; ``overrides`` go to every node's config."""
+    """``n`` distinct members; ``overrides`` go to every node."""
     first = await cluster.node(**overrides)
-    gid = first.daemon.create_group("Membership", "Exercise leaves and removals")
+    gid = await first.create_group("Membership", "Exercise leaves and removals")
     await first.idle()
     nodes = [first]
     for _ in range(n - 1):
@@ -67,19 +83,22 @@ async def build(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node],
 
 
 @pytest.mark.parametrize("size", [3, 5])
-async def test_leaves_and_removals_converge_and_say_who(group: GroupFixture, size: int) -> None:
-    nodes, gid = await group(size)
+async def test_leaves_and_removals_converge_and_say_who(cluster: Cluster, size: int) -> None:
+    # The notice of a leave goes to an adapter, not to a node's delivery queue.
+    nodes, gid = await build(cluster, size, python_adapter=True)
     a, leaver, removed = nodes[0], nodes[-2], nodes[-1]
     staying = [n for n in nodes if n not in (leaver, removed)]
 
-    assert await leaver.daemon.leave(gid) == "leaving"
-    assert await leaver.daemon.leave(gid) == "leaving"  # asked twice: one notice
-    assert leaver.daemon.group_info(gid)["leaving"]["blocked"] is False
+    assert await leaver.leave(gid) == {"status": "leaving"}
+    assert await leaver.leave(gid) == {"status": "leaving"}  # asked twice: one notice
+    assert info(leaver, gid)["leaving"]["blocked"] is False
     await leaver.wait(lambda: status(leaver, gid) == "left")
     await converged([*staying, removed], gid)
+    await told([*staying, removed], "member_left")
+    await told([leaver], "left")
     for n in [*staying, removed]:
         assert data(n, "member_leaving") == [
-            {"identity": leaver.me, "instance_id": instance_of(leaver)}
+            {"identity": leaver.me, "instance_id": leaver.instance_id}
         ]
         # The lowest leaf not leaving (the creator's) committed it.
         assert data(n, "member_left") == [{"identity": leaver.me, "by": a.me}]
@@ -89,15 +108,17 @@ async def test_leaves_and_removals_converge_and_say_who(group: GroupFixture, siz
         assert not notice.addressed_to_me
         assert notice.sender.identity == leaver.me
     assert data(leaver, "left") == [{"confirmed": True, "by": a.me}]
-    assert leaver.daemon.group_info(gid)["leaving"] is None
+    assert info(leaver, gid)["leaving"] is None
 
-    a.daemon.remove_member(gid, removed.me)
+    await a.remove_member(gid, removed.me)
     await removed.wait(lambda: status(removed, gid) == "removed")
     await converged(staying, gid)
+    await told(staying, "member_removed")
+    await told([removed], "removed")
     assert data(removed, "removed") == [{"by": a.me}]
     for n in staying:
         assert data(n, "member_removed") == [{"identity": removed.me, "by": a.me}]
-    assert len(a.daemon.client.members(raw(gid))) == size - 2
+    assert len(instance_ids(a, gid)) == size - 2
 
 
 async def test_another_instance_of_the_leavers_identity_commits_its_leave(
@@ -106,11 +127,11 @@ async def test_another_instance_of_the_leavers_identity_commits_its_leave(
     """The committer is the lowest leaf not leaving, whoever's it is: here the
     only other leaf is the leaver's own identity's."""
     (a, a2), gid = await group(2, "replicas")
-    assert await a2.daemon.leave(gid) == "leaving"
+    assert await a2.leave(gid) == {"status": "leaving"}
     await a2.wait(lambda: status(a2, gid) == "left")
-    await a.wait(lambda: len(a.daemon.client.members(raw(gid))) == 1)
+    await a.wait(lambda: len(instance_ids(a, gid)) == 1)
     assert data(a, "instance_left") == [
-        {"identity": a.me, "instance_id": instance_of(a2), "by": a.me}
+        {"identity": a.me, "instance_id": a2.instance_id, "by": a.me}
     ]
 
 
@@ -119,12 +140,13 @@ async def test_the_next_member_commits_a_leave_after_the_grace_period(
 ) -> None:
     (a, b, c), gid = await group(3)
     await partition(a)  # the member that would commit it
-    await c.daemon.leave(gid)
-    await b.wait(lambda: len(b.daemon.client.pending_leaves(raw(gid))) == 1)
+    await c.leave(gid)
+    await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
     await b.idle()
     assert status(c, gid) == "active"
     await advance(LEAVE_COMMIT_GRACE_SECS)
     await c.wait(lambda: status(c, gid) == "left")
+    await b.idle()  # its commit is answered: `heal` moves the clock
     await heal(a)
     await converged([a, b], gid)
     for n in (a, b):
@@ -135,7 +157,7 @@ async def test_owner_instances_leaving_at_once_keep_one_whose_leave_waits_for_a_
     cluster: Cluster, advance: Advance, malicious_relay: Proxy
 ) -> None:
     a = await cluster.node("owner", groups_leave_timeout_secs=LEAVE_TIMEOUT)
-    gid = a.daemon.create_group("Owners", "Two owner instances leave at once")
+    gid = await a.create_group("Owners", "Two owner instances leave at once")
     await a.idle()
     # Leaves 0 and 1 are the owner's, 2 the member's: whichever proposal
     # reaches the member first, it isn't the one to commit.
@@ -162,8 +184,8 @@ async def test_owner_instances_leaving_at_once_keep_one_whose_leave_waits_for_a_
 
         malicious_relay(node).client_filters.append(watch)
         malicious_relay(node).server_filters.append(hold)
-    assert await a.daemon.leave(gid) == "leaving"
-    assert await a2.daemon.leave(gid) == "leaving"
+    assert await a.leave(gid) == {"status": "leaving"}
+    assert await a2.leave(gid) == {"status": "leaving"}
     await until(lambda: len(sent) == 2)
     for node in (a, a2):
         for frame in held[node.name]:
@@ -178,14 +200,14 @@ async def test_owner_instances_leaving_at_once_keep_one_whose_leave_waits_for_a_
     await converged([stays, b], gid)
     for n in (stays, b):
         assert data(n, "instance_left") == [
-            {"identity": a.me, "instance_id": instance_of(went), "by": a.me}
+            {"identity": a.me, "instance_id": went.instance_id, "by": a.me}
         ]
     await stays.wait(lambda: bool(data(stays, "leave_blocked")))
     (blocked,) = data(stays, "leave_blocked")
     assert (blocked["reason"], blocked["timed_out"]) == ("owner_must_transfer", False)
-    assert stays.daemon.group_info(gid)["leaving"]["blocked"] is True
-    with pytest.raises(DaemonError, match="transfer ownership"):
-        await stays.daemon.leave(gid)
+    assert info(stays, gid)["leaving"]["blocked"] is True
+    with pytest.raises(ApiCallError, match="transfer ownership"):
+        await stays.leave(gid)
 
     # The timeout never deletes the owner's last instance's state.
     await advance(LEAVE_TIMEOUT)
@@ -195,7 +217,7 @@ async def test_owner_instances_leaving_at_once_keep_one_whose_leave_waits_for_a_
     assert data(stays, "left") == []
 
     # Once ownership moved, the leave goes on.
-    stays.daemon.set_policy(gid, owner=b.me, admins=[])
+    await stays.transfer_ownership(gid, b.me, keep_admin=False)
     await stays.wait(lambda: status(stays, gid) == "left")
     assert data(stays, "left") == [{"confirmed": True, "by": b.me}]
     await b.wait(lambda: data(b, "member_left") == [{"identity": a.me, "by": b.me}])
@@ -211,13 +233,13 @@ async def test_a_transfer_that_drops_the_new_owners_leave_blocks_it(
     (a, b, c), gid = await group(3)
     # The owner never sees b's proposal; c stores it and waits its turn.
     malicious_relay(a).drop_deliveries(lambda env: env.get("kind") == "proposal")
-    await b.daemon.leave(gid)
-    await c.wait(lambda: len(c.daemon.client.pending_leaves(raw(gid))) == 1)
-    a.daemon.set_policy(gid, owner=b.me, admins=[])
+    await b.leave(gid)
+    await c.wait(lambda: len(info(c, gid)["pending_leaves"]) == 1)
+    await a.transfer_ownership(gid, b.me, keep_admin=False)
     await b.wait(lambda: bool(data(b, "leave_blocked")))
     await converged([a, b, c], gid)
-    assert b.daemon.group_info(gid)["leaving"]["blocked"] is True
-    assert c.daemon.client.pending_leaves(raw(gid)) == []
+    assert info(b, gid)["leaving"]["blocked"] is True
+    assert info(c, gid)["pending_leaves"] == []
     for n in (a, b, c):
         roles = {(r["identity"], r["from"], r["to"], r["by"]) for r in data(n, "role_changed")}
         assert roles == {(a.me, "owner", "member", a.me), (b.me, "member", "owner", a.me)}
@@ -233,7 +255,7 @@ async def test_a_leave_nobody_commits_ends_locally_after_the_timeout(
     (a, b, c), gid = await build(cluster, 3, groups_leave_timeout_secs=LEAVE_TIMEOUT)
     for n in (a, b):
         malicious_relay(n).drop_deliveries(lambda env: env.get("kind") == "proposal")
-    await c.daemon.leave(gid)
+    await c.leave(gid)
     await c.idle()
     await advance(LEAVE_TIMEOUT - 1)
     assert status(c, gid) == "active"
@@ -241,7 +263,7 @@ async def test_a_leave_nobody_commits_ends_locally_after_the_timeout(
     await c.wait(lambda: status(c, gid) == "left")
     assert data(c, "left") == [{"confirmed": False}]
     # The others never saw the leave: c's leaf stays until someone removes it.
-    assert len(a.daemon.client.members(raw(gid))) == 3
+    assert len(instance_ids(a, gid)) == 3
 
 
 async def test_a_dead_replica_is_removed_by_its_own_identity(
@@ -252,41 +274,41 @@ async def test_a_dead_replica_is_removed_by_its_own_identity(
     await cluster.invite(a, b2, gid)
     for n in (a, b, c):
         assert data(n, "instance_joined") == [
-            {"identity": b.me, "instance_id": instance_of(b2), "by": a.me}
+            {"identity": b.me, "instance_id": b2.instance_id, "by": a.me}
         ]
         assert [d["identity"] for d in data(n, "member_joined")].count(b.me) <= 1
-    info_b = next(m for m in b.daemon.group_info(gid)["members"] if m["identity"] == b.me)
+    info_b = next(m for m in info(b, gid)["members"] if m["identity"] == b.me)
     assert {i["instance_id"]: i["self"] for i in info_b["instances"]} == {
-        instance_of(b): True,
-        instance_of(b2): False,
+        b.instance_id: True,
+        b2.instance_id: False,
     }
 
-    with pytest.raises(DaemonError, match="leave instead"):
-        b.daemon.remove_instances(gid, b.me, [instance_of(b)])
-    with pytest.raises(DaemonError, match="no such instance"):
-        b.daemon.remove_instances(gid, b.me, [instance_of(a)])
-    with pytest.raises(DaemonError, match="16 hex"):
-        b.daemon.remove_instances(gid, b.me, ["B2"])
-    with pytest.raises(DaemonError, match="no such member"):
-        b.daemon.remove_instances(gid, "ac:v0:nobody", [instance_of(b2)])
+    with pytest.raises(ApiCallError, match="leave instead"):
+        await b.remove_instances(gid, b.me, [b.instance_id])
+    with pytest.raises(ApiCallError, match="no such instance"):
+        await b.remove_instances(gid, b.me, [a.instance_id])
+    with pytest.raises(ApiCallError, match="16 hex"):
+        await b.remove_instances(gid, b.me, ["B2"])
+    with pytest.raises(ApiCallError, match="no such member"):
+        await b.remove_instances(gid, "ac:v0:nobody", [b2.instance_id])
     # A plain member may not remove another identity's instance: the core refuses.
-    c.daemon.remove_instances(gid, b.me, [instance_of(b2)])
+    await c.remove_instances(gid, b.me, [b2.instance_id])
     await c.wait(lambda: bool(data(c, "commit_failed")))
     assert data(c, "commit_failed")[0]["intent"] == "remove_instances"
 
+    dead = b2.instance_id
     await b2.stop()  # the replica died
-    b.daemon.remove_instances(gid, b.me, [instance_of(b2)])
+    await b.remove_instances(gid, b.me, [dead])
     await converged([a, b, c], gid)
     for n in (a, b, c):
-        assert data(n, "instance_removed") == [
-            {"identity": b.me, "instance_id": instance_of(b2), "by": b.me}
-        ]
+        assert data(n, "instance_removed") == [{"identity": b.me, "instance_id": dead, "by": b.me}]
         assert data(n, "member_removed") == []
-    assert [m["instance_id_hex"] for m in a.daemon.client.members(raw(gid))].count(
-        instance_of(b2)
-    ) == 0
+    assert dead not in instance_ids(a, gid)
 
 
+# It sets the message count in the running store; a node's threshold is held by
+# runtime/tests/update_due_vectors.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_the_update_threshold_is_drawn_per_instance_and_epoch(group: GroupFixture) -> None:
     (a, b), gid = await group(2)
     # b's control.capabilities, sent as it joined, counts toward the
@@ -298,7 +320,7 @@ async def test_the_update_threshold_is_drawn_per_instance_and_epoch(group: Group
         )
     )
     epoch = a.epoch(gid)
-    threshold = update_threshold(gid, epoch, instance_of(a))
+    threshold = update_threshold(gid, epoch, a.instance_id)
     assert 900 <= threshold <= 1000
     a.daemon.store.update_group(gid, msgs_since_commit=threshold - 1)
     a.daemon.send_message(gid, {"text": "below"})
@@ -309,6 +331,10 @@ async def test_the_update_threshold_is_drawn_per_instance_and_epoch(group: Group
     assert a.epoch(gid) == epoch + 1
 
 
+# It runs the Python runtime's own outbox step; a node's is held by
+# runtime/tests/group_proposal_vectors.rs, and its timer going on past a group
+# it can't check by runtime/src/node/group_timer.rs.
+@pytest.mark.hosts("daemon", "embedded")
 async def test_a_queued_proposal_that_can_no_longer_go_out_is_dropped(
     cluster: Cluster, group: GroupFixture
 ) -> None:

@@ -512,11 +512,15 @@ class ServiceRun:
             return f()
 
     def receive(
-        self, peer: Peer | None = None, introduced: str | None = None, how: str | None = None
+        self,
+        peer: Peer | None = None,
+        introduced: str | None = None,
+        how: str | None = None,
+        asked_by: str = "human",
     ) -> None:
         """An introduction arrives from a peer: often good, else wrong in
         one of the ways checks 1 to 10 catch. The tail names the peer, the
-        identity and how."""
+        identity, how and who asked for it."""
         rng, now = self.rng, self.engine.clock
         scripted = peer is not None
         # B1 mostly: the rule lists B1 and B2, and B2 came in by an open door.
@@ -527,7 +531,7 @@ class ServiceRun:
             else rng.choice([self.pairs[peer.identity]] * 6 + [self.trio, self.gone])
         )
         introduced = introduced or rng.choice([*self.others, self.peers[0].identity])
-        origin = "human" if scripted else rng.choice(["human", "human", "agent"])
+        origin = asked_by if scripted else rng.choice(["human", "human", "agent"])
         how = how or rng.choice(
             ["good"] * 6
             + [
@@ -1091,6 +1095,20 @@ class ServiceRun:
             [pair, self.others[1], "agent", False],
             lambda: svc.introduce(pair, self.others[1], origin="agent", confirm_stale=False),
         )
+        # A rule for what humans asked for only: the same introduction isn't
+        # listed when an agent asked for it.
+        self.sql(
+            "UPDATE trust_rules SET fields = ? WHERE name = 'introductions'",
+            json.dumps(
+                {"accept_agent": False, "from": [b1.identity], "require_verified": False},
+                sort_keys=True,
+            ),
+        )
+        self.world["groups"][pair] = "active"
+        self.world["members"][pair][1]["instances"] = [b1.instance]
+        self.engine.clock += 7200
+        self.receive(b1, self.others[0], "good", asked_by="agent")
+        self.receive(b1, self.others[0], "good")
 
 
 def _maybe(i: Any) -> Any:

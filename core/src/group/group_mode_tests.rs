@@ -1083,7 +1083,8 @@ fn check_policy_change_agrees_with_set_policy() {
 /// does), and the dry run reasons about the same commit: an owner transfer
 /// to the leaver is refused, a `max_members` that fits only after the
 /// leave is accepted. The leaver's own dry run fails as its `set_policy`
-/// does, and so does a dry run while a commit is pending.
+/// does, and so does a dry run while a commit is pending, but an invalid
+/// policy is refused as such even then.
 #[test]
 fn check_policy_change_agrees_with_set_policy_while_leaves_are_pending() {
     let clock = Arc::new(FakeClock::default());
@@ -1170,6 +1171,15 @@ fn check_policy_change_agrees_with_set_policy_while_leaves_are_pending() {
     assert_eq!(
         m.gs[0].set_policy(&m.cs[0], &base).map(|_| ()),
         Err(Error::CommitPending)
+    );
+    // A policy that breaks the rules is refused for that all the same.
+    let invalid = GroupPolicy {
+        max_members: 0,
+        ..base
+    };
+    assert_eq!(
+        m.gs[0].check_policy_change(&m.cs[0], &invalid),
+        Err(Error::InvalidGroupContext("policy max_members"))
     );
     m.gs[0].discard_pending_commit(&m.cs[0]).unwrap();
     drop(out);

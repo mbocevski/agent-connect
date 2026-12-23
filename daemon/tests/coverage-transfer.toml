@@ -2269,7 +2269,6 @@ reaches = "uses DaemonError from agentconnect.runtime.engine"
 status = "covered"
 covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_api.py::test_a_refused_requests_body_is_read_before_the_answer",
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
 ]
@@ -2286,7 +2285,6 @@ covered_by = [
 candidates = [
     "runtime/src/schemas/tests.rs::a_cancel_keeps_its_hint_and_its_a2a_fields",
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
 ]
 note = "The a2a.task_cancel schema keeps id and metadata.instance, and with_instance writes the hint as metadata.instance (the hinted a2a.message cases)."
 
@@ -2297,7 +2295,6 @@ status = "covered"
 covered_by = ["runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_in_a_moderated_group_a_hint_narrows_within_the_moderator_and_the_holder",
 ]
 note = "Over the seeded and scripted messages a hint only takes triggering away: a message that triggers this member plainly triggers nobody once it carries another instance or a malformed hint, list and object included, and a null hint changes nothing."
@@ -2310,7 +2307,6 @@ covered_by = ["runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked",
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
 ]
 note = "A hint naming this instance keeps whom the floor triggers, another instance or a malformed hint (a bad string, uppercase, a number, a list, an object) triggers nobody, and a null hint is none, in each floor mode."
 
@@ -2320,7 +2316,6 @@ reaches = "uses DaemonError from agentconnect.runtime.engine"
 status = "covered"
 covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_in_a_moderated_group_a_hint_narrows_within_the_moderator_and_the_holder",
 ]
@@ -2334,7 +2329,6 @@ covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_th
 candidates = [
     "harness/tests/test_readme.py::test_readme_quickstart_is_well_formed",
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
 ]
 note = "With no hint given, a hinted kind whose body carries a well-formed hint or a null one is queued as it is, and a body whose metadata isn't an object is left to the limits, as the Python answers."
 
@@ -2345,7 +2339,6 @@ status = "covered"
 covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked",
 ]
 note = "a2a.message, a2a.task_status, a2a.task_artifact and a2a.task_cancel each take an instance hint and are queued in an active group, the hint written into the body's metadata."
@@ -2357,7 +2350,6 @@ status = "covered"
 covered_by = ["runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it"]
 candidates = [
     "harness/tests/test_instance_hint.py::test_a_hint_naming_no_instance_of_the_recipients_triggers_nobody",
-    "harness/tests/test_instance_hint.py::test_a_malformed_hint_is_refused_and_a_peers_one_triggers_nobody",
     "harness/tests/test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked",
 ]
 note = "A hint on a control kind is refused as bad_request naming the hinted kinds, and a non-hinted kind whose body carries a malformed instance is queued unchecked."

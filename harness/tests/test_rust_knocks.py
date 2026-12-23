@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import random
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -98,6 +99,38 @@ async def test_each_of_the_knockers_routes_does_what_it_says(
     await k.wait(lambda: (k.api_now("GET", "/v0/status") or {})["outbox_queued"] == 0)
     owner.daemon.send_message(gid, {"text": "hello knocker"})
     assert await k.wait_texts(gid, 1) == ["hello knocker"]
+
+
+async def test_the_relay_holds_no_knock_in_clear(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random
+) -> None:
+    """A Rust node's knock waits at the relay for an owner who is offline, as
+    ciphertext: neither the relay's files nor its log hold who knocks, its
+    display name, its instance or the listing."""
+    owner, ref = await listed(cluster, directory, rng)
+    name = f"kn-{rng.getrandbits(48):012x}"
+    k = cast("RustNode", await cluster.node(name, directories=(directory.config,)))
+    await owner.stop()
+    await k.api("POST", "/v0/knocks", {"listing": ref}, scope="agent")
+    await k.wait(lambda: k.outbox_queued == 0)
+    assert await knock_status(k) == "sent"
+    secrets = {
+        "identity": k.me,
+        "display name": name,
+        "instance": (await k.api("GET", "/v0/status"))["instance_id"],
+        "listing name": ref.rsplit("/", 1)[1],
+    }
+    database = Path(cluster.relay.db)
+    files = b"".join(f.read_bytes() for f in sorted(database.parent.glob(f"{database.name}*")))
+    log = "".join(cluster.relay.output)
+    # What the relay may know, its mailboxes, is there: the right files.
+    assert owner.daemon.mailbox.encode() in files
+    for what, value in secrets.items():
+        assert value.encode() not in files, f"{what} in the relay's files"
+        assert value not in log, f"{what} in the relay's log"
+    await owner.start()
+    (request,) = await pending(owner)
+    assert (request["identity"], request["display_name"]) == (k.me, name)
 
 
 async def test_without_a_directory_the_knockers_routes_answer_as_pythons(cluster: Cluster) -> None:

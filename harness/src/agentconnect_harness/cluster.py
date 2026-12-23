@@ -25,7 +25,7 @@ import asyncio
 import io
 import random
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -50,6 +50,7 @@ from agentconnect.config import Config, ConfigSource, DirectoryConfig, config_fr
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError, b64, unb64
+from agentconnect.runtime.agent import a2a_text
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
 from agentconnect.runtime.errors import error_reply
@@ -507,6 +508,27 @@ class Node:
             raise _api_call_error(e) from e
         return {"status": "removing"}
 
+    async def set_safety(
+        self, group_id: str, changes: dict[str, Any], sender: str | None = None
+    ) -> None:
+        """The human changes the group's safety policy, for ``sender`` only
+        when one is given; a refusal raises :class:`ApiCallError`."""
+        try:
+            self.daemon.update_safety(group_id, changes, sender)
+        except Exception as e:
+            raise _api_call_error(e) from e
+
+    async def remove_instances(
+        self, group_id: str, identity: str, instances: list[str]
+    ) -> dict[str, Any]:
+        """The human removes these instances of a member, one's own replicas
+        included; a refusal raises :class:`ApiCallError`."""
+        try:
+            self.daemon.remove_instances(group_id, identity, instances)
+        except Exception as e:
+            raise _api_call_error(e) from e
+        return {"status": "removing"}
+
     # SAS is the human's (SPEC 11): these are the human's calls, as the
     # local API's human routes make them.
 
@@ -602,15 +624,22 @@ class Node:
         except Exception as e:
             raise _api_call_error(e) from e
 
-    async def create_group(self, name: str, purpose: str = "") -> str:
-        return self.daemon.create_group(name, purpose)
+    async def create_group(
+        self, name: str, purpose: str = "", policy: dict[str, Any] | None = None
+    ) -> str:
+        return self.daemon.create_group(name, purpose, policy)
 
     async def create_invite(self, group_id: str, **kwargs: Any) -> dict[str, Any]:
-        return await self.daemon.create_invite(group_id, **kwargs)
+        try:
+            return await self.daemon.create_invite(group_id, **kwargs)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     async def accept_invite(
         self, url: str, display_name: str | None = None, *, rejoin: str | None = None
     ) -> dict[str, Any]:
+        """The human accepts an invite; ``rejoin`` names the group it may
+        bring this instance back into."""
         return await self.daemon.accept_invite(url, display_name, rejoin=rejoin)
 
     async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> None:
@@ -621,6 +650,22 @@ class Node:
     def instance_id(self) -> str:
         """This instance's id."""
         return self.daemon.instance.instance_id_hex
+
+    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
+        """Send a message as the agent or the human, with the fields the local
+        API's route takes (``text`` or ``body``, ``to``, ``kind``,
+        ``reply_to``, ``addressee``, ``instance``); its ``msg_id``. A refusal
+        raises :class:`ApiCallError`."""
+        try:
+            if scope == "agent":
+                return str((await self.runtime.agent.send(group_id, **fields))["msg_id"])
+            text, body = fields.pop("text", None), fields.pop("body", None)
+            if body is None:
+                body = a2a_text(group_id, text, human=True)
+            msg_id, _ = self.daemon.queue_message(group_id, body, origin="human", **fields)
+        except Exception as e:
+            raise _api_call_error(e) from e
+        return msg_id
 
     async def grant_floor(
         self, group_id: str, holder: str | None, *, scope: str = "agent"
@@ -660,26 +705,41 @@ class Node:
 
     async def change_policy(self, group_id: str, fields: dict[str, Any]) -> str:
         """The human's policy change: the commit's status."""
-        return self.daemon.change_policy(group_id, fields)
+        try:
+            return self.daemon.change_policy(group_id, fields)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     async def set_role(self, group_id: str, identity: str, role: str) -> str:
         """The human's role change for a member: the commit's status."""
-        return self.daemon.set_role(group_id, identity, role)
+        try:
+            return self.daemon.set_role(group_id, identity, role)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
-    async def transfer_ownership(self, group_id: str, identity: str) -> str:
+    async def transfer_ownership(
+        self, group_id: str, identity: str, *, keep_admin: bool = True
+    ) -> str:
         """The owner's human hands the group to ``identity``: the commit's status."""
-        return self.daemon.transfer_ownership(group_id, identity)
+        try:
+            return self.daemon.transfer_ownership(group_id, identity, keep_admin=keep_admin)
+        except Exception as e:
+            raise _api_call_error(e) from e
 
     def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
         """The data of the human's events of ``kind`` in the group, as
         ``GET /v0/events?group=`` reads them with the human token: a read
         by group never marks them read, so retention is left as it was."""
+        return [dict(e["data"]) for e in self.event_rows(group_id) if e["type"] == kind]
+
+    def event_rows(self, group_id: str) -> list[dict[str, Any]]:
+        """All the group's events for the human, in order."""
         rows: list[dict[str, Any]] = []
         after = 0
         while batch := self.daemon.store.events(after, group_id=group_id):
             rows += batch
             after = int(batch[-1]["seq"])
-        return [dict(e["data"]) for e in rows if e["type"] == kind]
+        return rows
 
     def succession(self, group_id: str) -> dict[str, Any]:
         """The group's owner succession as the human reads it."""
@@ -839,7 +899,7 @@ def group_state(node: Node, group_id: str) -> tuple[Any, ...]:
     )
 
 
-def _inbox_pending(node: Node) -> int:
+def inbox_pending(node: Node) -> int:
     """How many inbound messages ``node`` holds for later, as its status
     says (a read a wait's predicate may make)."""
     if isinstance(node, RustNode):
@@ -855,8 +915,8 @@ async def unpaired(a: Node, b: Node, group_id: str) -> tuple[str, str]:
     run_b = str((await b.sas_start(group_id, a.me))["run"])
     await a.idle()
     await b.idle()
-    await a.wait(lambda: not _inbox_pending(a))
-    await b.wait(lambda: not _inbox_pending(b))
+    await a.wait(lambda: not inbox_pending(a))
+    await b.wait(lambda: not inbox_pending(b))
     for node, run in ((a, run_a), (b, run_b)):
         view = node.sas_run(group_id, run)
         # Still waiting, or ended without pairing (an out-of-sync group sends nothing).
@@ -908,6 +968,16 @@ async def converged(nodes: list[Node], group_id: str) -> None:
         return len({repr(group_state(n, group_id)) for n in nodes}) == 1
 
     await nodes[0].wait(same)
+
+
+def share_identity(original: Node, data_dir: Path) -> None:
+    """Give the node of ``data_dir`` the identity of ``original``, before its
+    first start: it becomes another instance of it."""
+    secret = FileKeystore(original.data_dir / "keys").get("identity")
+    if secret is None:
+        msg = "the original node has no identity"
+        raise RuntimeError(msg)
+    FileKeystore(data_dir / "keys").put("identity", secret)
 
 
 class Cluster:
@@ -977,13 +1047,12 @@ class Cluster:
         if (host or self.host) == "rust":
             if (
                 not self.rust_wired
-                or identity_of is not None
                 or options is not None
                 or {k for k in overrides if not k.startswith(("policy_", "groups_"))}
                 - {"directories", "sdk_handler_timeout", "api_tcp_port", "drive_api_clock"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
-                # replicas, Options seams and other config.
+                # Options seams and other config.
                 # It always serves its local API, so ``serve_api`` asks for
                 # nothing more there.
                 raise RustRuntimeMissingError
@@ -994,17 +1063,14 @@ class Cluster:
                 data_dir,
                 python_adapter=python_adapter or make_adapters is not None,
                 make_adapters=make_adapters,
+                identity_of=identity_of,
                 **overrides,
             )
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
         if identity_of is not None:
-            secret = FileKeystore(identity_of.config.data_dir / "keys").get("identity")
-            if secret is None:
-                msg = "the original node has no identity"
-                raise RuntimeError(msg)
-            FileKeystore(data_dir / "keys").put("identity", secret)
+            share_identity(identity_of, data_dir)
         config = Config(
             relay_url=proxy.url,
             relay_host=self.relay.host,
@@ -1067,6 +1133,7 @@ class Cluster:
         sdk_handler_timeout: int = 120,
         api_tcp_port: int = 0,
         drive_api_clock: bool = False,
+        identity_of: Node | None = None,
         **settings: Any,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
@@ -1075,6 +1142,8 @@ class Cluster:
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
+        if identity_of is not None:
+            share_identity(identity_of, data_dir)
 
         def table(section: str) -> dict[str, Any]:
             """``<section>_<key>`` settings, as the Python config names them."""
@@ -1221,32 +1290,42 @@ class Cluster:
         """
         return "daemon" if self.host == "rust" else None
 
-    async def group(
+    async def group(  # noqa: PLR0913
         self,
         n: int,
         mode: str = "distinct",
         invite: str = "single",
         *,
         first_host: str | None = None,
+        python: Collection[int] = (),
+        python_adapter: bool = False,
     ) -> tuple[list[Node], str]:
         """``n`` members, fully joined. ``mode="replicas"``: every member is an
         instance of one identity. ``invite="multi"``: they all redeem one
         invite with ``max_uses = n - 1``, one after the other.
         ``first_host``: the host of the first member, which creates the
         group and invites the others (:attr:`python_host` for one the
-        scenario drives through the Python daemon)."""
+        scenario drives through the Python daemon). ``python``: the members,
+        by their place in the list, that are on :attr:`python_host`.
+        ``python_adapter``: as :meth:`node` takes it, for every member."""
         if mode not in ("distinct", "replicas") or invite not in ("single", "multi"):
             msg = f"unknown mode {mode} or invite {invite}"
             raise ValueError(msg)
-        first = await self.node(host=first_host)
+        first = await self.node(
+            host=self.python_host if 0 in python else first_host, python_adapter=python_adapter
+        )
         gid = await first.create_group("Harness", "Exercise the daemon")
         await first.idle()
         nodes = [first]
         url = None
         if invite == "multi" and n > 1:
             url = (await first.create_invite(gid, max_uses=n - 1))["url"]
-        for _ in range(n - 1):
-            joiner = await self.node(identity_of=first if mode == "replicas" else None)
+        for i in range(1, n):
+            joiner = await self.node(
+                identity_of=first if mode == "replicas" else None,
+                host=self.python_host if i in python else None,
+                python_adapter=python_adapter,
+            )
             if url is None:
                 await self.invite(first, joiner, gid)
             else:

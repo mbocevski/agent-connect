@@ -17,6 +17,9 @@ from agentconnect_harness.cluster import Cluster
 from agentconnect_harness.relay import RelayProcess
 from agentconnect_harness.rust_node import RustNode
 
+# Every node here is a Rust one: the harness's own part, not a scenario.
+pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
+
 type Taken = tuple[str, list[tuple[int, str]], bool]
 
 

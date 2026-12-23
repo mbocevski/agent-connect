@@ -176,7 +176,6 @@ async def test_safety_routes_match_the_declared_shapes(cluster: Cluster) -> None
     assert len(alice.seen) == 12
 
 
-@pytest.mark.rust_pending("a rust node can't be started as another instance of an identity yet")
 async def test_membership_routes_match_the_declared_shapes(cluster: Cluster) -> None:
     alice = await serve(cluster, "alice", auto_approve=True)
     bob = await serve(cluster, "bob", auto_approve=True)

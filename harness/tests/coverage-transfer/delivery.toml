@@ -119,57 +119,45 @@ candidates = [
 ]
 note = ""
 
-["test_api_shapes.py::test_membership_routes_match_the_declared_shapes"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_api_shapes.py::test_safety_routes_match_the_declared_shapes",
-    "harness/tests/test_api_shapes.py::test_role_and_policy_routes_match_the_declared_shapes",
-    "harness/tests/test_api_shapes.py::test_responses_and_requests_match_the_declared_shapes",
-]
-note = ""
-
 ["test_cancellation.py::test_await_epoch_can_be_cancelled_during_its_cleanup"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = ""
+note = "It cancels a Python task inside its own cleanup; a Rust wait that is cancelled is dropped and has no cleanup to be cancelled in."
 
 ["test_cancellation.py::test_ownership_transfer_can_be_cancelled_during_its_cleanup"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = []
-note = ""
+note = "It cancels a Python task inside its own cleanup; a Rust wait that is cancelled is dropped and has no cleanup to be cancelled in."
 
 ["test_cancellation.py::test_ownership_transfer_cancelled_while_waiting_stops_the_send"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/src/node/deliveries/tests.rs::an_adapters_send_after_the_stop_answers_busy",
     "runtime/src/api_server.rs::a_waiting_route_answers_at_once_when_the_server_stops",
     "runtime/src/delivery/tests.rs::a_cancelled_handler_that_stops_in_time_isnt_reported",
 ]
-note = ""
+note = "It cancels the Python task that sends the hand-over; on the Rust node the send is part of the wait and is dropped with it."
 
 ["test_cancellation.py::test_stop_can_be_cancelled_and_still_releases_everything"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/tests/node.rs::stop_waits_for_the_workers_before_it_releases_the_directory"]
 candidates = [
     "runtime/tests/node.rs::stop_waits_for_the_workers_before_it_releases_the_directory",
     "runtime/src/delivery/tests.rs::a_cancelled_handler_that_stops_in_time_isnt_reported",
     "harness/tests/test_rust_host.py::test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped",
 ]
-note = ""
+note = "Only read: a stop releases the directory once its workers ended; that a cancelled stop does is in core-py/tests/test_node_stop_calls.py (test_a_stop_cancelled_at_once_still_ends_the_calls)."
 
 ["test_cli_lifecycle.py::test_a_revoked_invite_raises_the_same_warning"]
 area = "delivery"
@@ -756,23 +744,13 @@ covered_by = []
 candidates = []
 note = ""
 
-["test_expiry.py::test_expired_invites_and_joins_lose_their_secrets"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::join_request_for_another_invite_or_expired_is_rejected",
-    "runtime/tests/expire_vectors.rs::an_invite_or_join_whose_secret_can_be_neither_deleted_nor_kept_stays",
-    "runtime/src/node/frames/tests.rs::a_refused_join_fails_and_forgets_its_secret",
-]
-note = ""
-
 ["test_expiry.py::test_parked_frames_are_bounded_and_deduplicated"]
 area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = [
+    "runtime/src/welcome/tests.rs::past_its_bounds_a_frame_is_refused_never_another_pushed_out",
+]
 candidates = [
     "runtime/src/welcome/tests.rs::frames_are_released_in_the_order_parked",
     "runtime/src/node/joiner/tests.rs::parked_frames_go_once_no_join_can_come",
@@ -1364,50 +1342,59 @@ note = ""
 ["test_review_t60.py::test_a_rule_decides_no_join_into_a_full_group"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "runtime/src/node/join_requests/tests.rs::the_pinned_rule_approves_a_pinned_join",
     "runtime/src/node/joiner/tests.rs::a_welcome_for_a_pending_join_joins_its_group",
 ]
-note = ""
+note = "Fails when a rule may decide a join into a full group."
 
 ["test_review_t60.py::test_a_rule_decides_no_join_on_a_replica_invite"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/join_record_vectors.rs::a_verified_request_is_recorded_as_the_python_does",
+]
 candidates = [
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "runtime/src/node/join_requests/tests.rs::the_pinned_rule_approves_a_pinned_join",
     "runtime/src/node/join_requests/tests.rs::a_rule_at_its_cap_leaves_the_join_to_the_human",
 ]
-note = ""
+note = "Fails when a rule may decide a request on a replica invite."
 
 ["test_review_t60.py::test_received_messages_count_towards_the_cadence_update"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/effects_vectors.rs::a_groups_events_have_the_pythons_effects",
+    "runtime/tests/update_due_vectors.rs::an_update_is_due_when_the_pythons_is",
+    "runtime/tests/group_members_vectors.rs::a_commit_and_a_removal_are_followed_as_the_python_does",
+    "runtime/src/node/outbox.rs::a_due_cadence_update_goes_before_the_message",
+]
 candidates = [
     "runtime/src/node/outbox.rs::a_due_cadence_update_goes_before_the_message",
     "runtime/src/send/safety_tests.rs::every_message_counts_against_the_one_limiter",
     "core/tests/review_t60.rs::a_message_from_two_epochs_back_is_refused",
 ]
-note = ""
+note = "The first three fail when a received message isn't counted, when the count makes no Update due and when a commit doesn't start it again; the last was only read."
 
 ["test_review_t60.py::test_the_relay_holds_no_knock_in_clear"]
 area = "delivery"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["harness/tests/test_rust_knocks.py::test_the_relay_holds_no_knock_in_clear"]
 candidates = [
     "testdata/knocks.json",
     "harness/tests/test_rust_knocks.py::test_a_knock_the_relay_refuses_fails_and_says_why",
     "harness/tests/test_rust_knocks.py::test_a_knock_queued_offline_goes_once_the_relay_is_back",
 ]
-note = ""
+note = "The same check of the relay's files and log, with a Rust knocker."
 
 ["test_sdk_attach_fallback.py::test_an_agent_with_adapters_of_its_own_doesnt_attach"]
 area = "delivery"

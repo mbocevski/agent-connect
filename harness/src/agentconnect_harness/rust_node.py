@@ -200,6 +200,8 @@ class ApiCallError(Exception):
         super().__init__(f"{status} {body.get('code')}: {body.get('message')}")
         self.status = status
         self.body = body
+        #: The refusal's code, as a ``DaemonError`` carries it.
+        self.code = str(body.get("code"))
 
 
 class ApiClock:
@@ -442,8 +444,13 @@ class RustNode:
         """The human rejects a request; a refusal raises :class:`ApiCallError`."""
         return await self.api("POST", f"/v0/approvals/{request_id}/reject")
 
-    async def create_group(self, name: str, purpose: str = "") -> str:
-        answer = await self.api("POST", "/v0/groups", {"name": name, "purpose": purpose})
+    async def create_group(
+        self, name: str, purpose: str = "", policy: dict[str, Any] | None = None
+    ) -> str:
+        body: dict[str, Any] = {"name": name, "purpose": purpose}
+        if policy is not None:
+            body["policy"] = policy
+        answer = await self.api("POST", "/v0/groups", body)
         return str(answer["group_id"])
 
     async def create_invite(self, group_id: str, **body: Any) -> dict[str, Any]:
@@ -452,6 +459,8 @@ class RustNode:
     async def accept_invite(
         self, url: str, display_name: str | None = None, *, rejoin: str | None = None
     ) -> dict[str, Any]:
+        """The human accepts an invite; ``rejoin`` names the group it may
+        bring this instance back into."""
         body: dict[str, Any] = {"url": url}
         if rejoin is not None:
             body["rejoin"] = rejoin
@@ -465,6 +474,14 @@ class RustNode:
         if to is not None:
             request["to"] = to
         await self.api("POST", f"/v0/groups/{group_id}/messages", request, scope="agent")
+
+    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
+        """Send a message as the agent or the human, with the fields the
+        route takes (``text`` or ``body``, ``to``, ``kind``, ``reply_to``,
+        ``addressee``, ``instance``); its ``msg_id``. A refusal raises
+        :class:`ApiCallError`."""
+        path = f"/v0/groups/{group_id}/messages"
+        return str((await self.api("POST", path, fields, scope=scope))["msg_id"])
 
     async def grant_floor(
         self, group_id: str, holder: str | None, *, scope: str = "agent"
@@ -490,9 +507,12 @@ class RustNode:
         )
         return str(answer["status"])
 
-    async def transfer_ownership(self, group_id: str, identity: str) -> str:
+    async def transfer_ownership(
+        self, group_id: str, identity: str, *, keep_admin: bool = True
+    ) -> str:
         """The owner's human hands the group to ``identity``: the commit's status."""
-        answer = await self.api("POST", f"/v0/groups/{group_id}/owner", {"identity": identity})
+        body = {"identity": identity, "keep_admin": keep_admin}
+        answer = await self.api("POST", f"/v0/groups/{group_id}/owner", body)
         return str(answer["status"])
 
     def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
@@ -503,6 +523,10 @@ class RustNode:
         still holds it, as the Python runtime's store reads it; a 404 raises,
         as :meth:`succession` does, so a check that an event is absent never
         passes on an answer that wasn't the events."""
+        return [dict(e["data"]) for e in self.event_rows(group_id) if e["type"] == kind]
+
+    def event_rows(self, group_id: str) -> list[dict[str, Any]]:
+        """All the group's events for the human, in order."""
         rows: list[dict[str, Any]] = []
         after = 0
         while True:
@@ -515,7 +539,7 @@ class RustNode:
                 break
             rows += batch
             after = int(batch[-1]["seq"])
-        return [dict(e["data"]) for e in rows if e["type"] == kind]
+        return rows
 
     def succession(self, group_id: str) -> dict[str, Any]:
         """The group's owner succession as the human reads it."""
@@ -587,6 +611,24 @@ class RustNode:
 
     # SAS is the human's (SPEC 11): every one of these calls goes through the
     # human's routes with the human token, as a person would.
+
+    async def set_safety(
+        self, group_id: str, changes: dict[str, Any], sender: str | None = None
+    ) -> None:
+        """The human changes the group's safety policy, for ``sender`` only
+        when one is given; a refusal raises :class:`ApiCallError`."""
+        body: dict[str, Any] = {"set": changes}
+        if sender is not None:
+            body["sender"] = sender
+        await self.api("POST", f"/v0/groups/{group_id}/safety", body)
+
+    async def remove_instances(
+        self, group_id: str, identity: str, instances: list[str]
+    ) -> dict[str, Any]:
+        """The human removes these instances of a member, one's own replicas
+        included; a refusal raises :class:`ApiCallError`."""
+        path = f"/v0/groups/{group_id}/members/{identity}/remove"
+        return await self.api("POST", path, {"instances": instances})
 
     async def sas_start(self, group_id: str, identity: str) -> dict[str, Any]:
         """The human starts a SAS run with ``identity``."""

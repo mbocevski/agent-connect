@@ -698,6 +698,34 @@ pub(super) mod tests {
         node.stop().await;
     }
 
+    /// A frame given up may be the commit that hands this instance the
+    /// group: its view isn't current again until a later connection's drain
+    /// is handled, so the overdue leave waits, whether the frame was given
+    /// up during the drain or after it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_overdue_leave_waits_after_a_frame_was_given_up() {
+        use crate::inbound::Frames;
+
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let now = node.link.connections();
+        let drained = |connection: u64| serde_json::json!({"t": crate::relay::CAUGHT_UP, "connection": connection});
+        let failure = crate::node::inbound::storage("StorageError");
+        leaving_overdue(&node, &group, false);
+        let mut revoke = node.timer_backoff();
+        // Live: the drain was handled before it.
+        Frames::dispatch(&node, &drained(now)).await.unwrap();
+        assert!(node.link_drained());
+        Frames::gave_up(&node, &failure).await;
+        node.group_timer_step(&mut revoke).await.unwrap();
+        assert_eq!(group_status(&node, &group), "active");
+        // During the drain: its end doesn't make up for the frame.
+        Frames::dispatch(&node, &drained(now)).await.unwrap();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        assert_eq!(group_status(&node, &group), "active");
+        assert_eq!(told(&node, "left"), Vec::<Vec<SqlValue>>::new());
+        node.stop().await;
+    }
+
     /// An instance of the owner never times out on its own, caught up or
     /// not: the human is told once more that the leave waits (timed out,
     /// `owner_must_transfer`, the owner's last instance here), and the
@@ -732,8 +760,8 @@ pub(super) mod tests {
     /// is at the quorum has its commit queued once that pair's delay is
     /// over, and the outbox woken. Until then the delay's end is when the
     /// pass is due again.
-    #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::cast_precision_loss)] // unix seconds
+    #[tokio::test(flavor = "current_thread")]
     async fn one_groups_failed_check_never_stops_another_groups_succession() {
         use agentconnect_core::policy::Succession as Quorum;
         use agentconnect_core::succession::SuccessionVote;

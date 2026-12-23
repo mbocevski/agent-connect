@@ -23,9 +23,13 @@ from agentconnect.runtime.api import ApiServer
 from agentconnect.shapes import conforms
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
-from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.relay import on_free_port
+from agentconnect_harness.rust_node import RustNode
+from agentconnect_harness.twin import kept_until, stored
 
+pytestmark = pytest.mark.rust_wired
+
+Kept = dict[str, list[dict[str, Any]]]
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
 
@@ -54,26 +58,15 @@ def data(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e.data for e in node.adapter.unique_events() if e.type == kind]
 
 
-async def instance(node: Node) -> str:
-    if isinstance(node, HostedNode):
-        return str((await node.status())["instance_id"])
-    return instance_of(node)
-
-
-def instance_of(node: Node) -> str:
-    return node.daemon.instance.instance_id_hex
-
-
 @pytest_asyncio.fixture
 async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Path]]]:
-    """Serve a node's local API on a loopback port; the config for its CLI."""
+    """Serve a node's local API, on a loopback port (a rust node already
+    serves it on its socket); the config for its CLI."""
     servers: list[ApiServer] = []
 
     async def start(node: Node) -> Path:
-        if isinstance(node, HostedNode):  # it serves its API itself
-            return config_for(
-                node.config.data_dir, node.config.relay_url, f'socket = "{node.socket}"'
-            )
+        if isinstance(node, RustNode):
+            return config_for(node.data_dir, node.proxy.url, f'socket = "{node.socket}"')
 
         async def tcp_api(port: int) -> ApiServer:
             node.daemon.config = node.config.with_overrides(api_tcp_port=port)
@@ -84,7 +77,7 @@ async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Path]]]:
         server = await on_free_port(tcp_api)
         servers.append(server)
         port = node.daemon.config.api_tcp_port
-        return config_for(node.config.data_dir, node.config.relay_url, f"tcp_port = {port}")
+        return config_for(node.data_dir, node.proxy.url, f"tcp_port = {port}")
 
     yield start
     for s in servers:
@@ -104,7 +97,7 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     token, and X2 joins: every member reports `instance_joined`. X then
     removes X2 with `remove --instance`: `instance_removed`."""
     (a, x, c), gid = await group(3)
-    source = config_for(x.config.data_dir, x.config.relay_url)
+    source = config_for(x.data_dir, x.proxy.url)
     export = cluster.tmp / "x.export"
 
     # The runtime holds the data directory: nothing is exported.
@@ -112,18 +105,18 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     assert (code, out["error"]["code"]) == (2, "runtime_running")
     assert not export.exists()
 
-    me = x.me
+    identity = x.me
     await stopped(x)
     code, made = await asyncio.to_thread(cli, source, "identity", "export", "--out", str(export))
     assert code == 0, made
     assert conforms(made, SCHEMAS["identity export"])
-    assert (made["identity"], made["file"]) == (me, str(export))
+    assert (made["identity"], made["file"]) == (identity, str(export))
     assert export.stat().st_mode & 0o777 == 0o600
     assert made["code"] not in export.read_text(encoding="utf-8")
     # A copied data directory is not a replica: the import refuses it.
     copy = cluster.tmp / "x-copy"
-    shutil.copytree(x.config.data_dir, copy)
-    copied = config_for(copy, x.config.relay_url)
+    shutil.copytree(x.data_dir, copy)
+    copied = config_for(copy, x.proxy.url)
     code, out = await asyncio.to_thread(
         cli, copied, "identity", "import", str(export), "--code", made["code"]
     )
@@ -131,16 +124,16 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     await x.start()
 
     target = cluster.tmp / "x2"
-    fresh = config_for(target, x.config.relay_url)
+    fresh = config_for(target, x.proxy.url)
     code, imported = await asyncio.to_thread(
         cli, fresh, "identity", "import", str(export), "--code", made["code"]
     )
     assert code == 0, imported
     assert conforms(imported, SCHEMAS["identity import"])
-    assert imported["identity"] == x.me
-    assert imported["instance_id"] != await instance(x)
+    assert imported["identity"] == identity
+    assert imported["instance_id"] != x.instance_id
     x2 = await cluster.node("x2", data_dir=target)
-    assert (x2.me, await instance(x2)) == (x.me, imported["instance_id"])
+    assert (x2.me, x2.instance_id) == (x.me, imported["instance_id"])
 
     x_cli = await serve(x)
     code, out = await asyncio.to_thread(cli, x_cli, "invite", "create", "--group", gid)
@@ -188,6 +181,8 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     for n in (a, x, c):
         await n.wait(lambda n=n: data(n, "instance_removed") == gone)
         assert data(n, "member_removed") == []
+    invites = {i["invite_id"]: i for i in (await stored(x, "invites"))["invites"]}
+    assert invites[invite["invite_id"]]["replica"] == 1
 
 
 async def test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_the_human(
@@ -197,26 +192,26 @@ async def test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_t
     approved automatically (auto_approve is on), and the human tells it
     from any other instance of the identity by its instance id."""
     (a, x), gid = await group(2)
-    made = await x.daemon.create_invite(gid, max_uses=2, replica=True)
+    made = await x.create_invite(gid, max_uses=2, replica=True)
     outsider = await cluster.node("outsider")
-    await outsider.daemon.accept_invite(made["url"])
-    await x.wait(lambda: any(r["reason"] == "join_not_replica" for r in x.daemon.store.audit(gid)))
-    (row,) = [r for r in x.daemon.store.audit(gid) if r["reason"] == "join_not_replica"]
+    await outsider.accept_invite(made["url"])
+    await x.wait(lambda: any(r["reason"] == "join_not_replica" for r in x.audit()))
+    (row,) = [r for r in x.audit() if r["reason"] == "join_not_replica"]
     assert (row["sender"], row["decision"]) == (outsider.me, "drop")
-    assert x.daemon.approvals() == []
-    assert not [e for e in x.daemon.store.events() if e["type"] == "pending_approval"]
+    assert x.approvals() == []
+    assert x.human_events(gid, "pending_approval") == []
 
     x2 = await cluster.node("x2", identity_of=x)
-    await x2.daemon.accept_invite(made["url"])
-    await x.wait(lambda: len(x.daemon.approvals()) == 1)
-    (waiting,) = x.daemon.approvals()
-    assert (waiting["identity"], waiting["instance_id"]) == (x.me, instance_of(x2))
-    assert waiting["mailbox_id"] == x2.daemon.instance.mailbox_id
-    x.daemon.approve(waiting["request_id"])
+    await x2.accept_invite(made["url"])
+    await x.wait(lambda: len(x.approvals()) == 1)
+    (waiting,) = x.approvals()
+    assert (waiting["identity"], waiting["instance_id"]) == (x.me, x2.instance_id)
+    assert waiting["mailbox_id"] == x2.mailbox
+    await x.approve(waiting["request_id"])
     await converged([a, x, x2], gid)
-    assert outsider.daemon.store.group(gid) is None
+    assert not outsider.has_group(gid)
     assert data(a, "instance_joined") == [
-        {"identity": x.me, "instance_id": instance_of(x2), "by": x.me}
+        {"identity": x.me, "instance_id": x2.instance_id, "by": x.me}
     ]
 
 
@@ -224,24 +219,29 @@ async def test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite
     cluster: Cluster, group: GroupFixture
 ) -> None:
     (a, b), gid = await group(2)
-    assert a.daemon.change_policy(gid, {"invite": "members"}) == "committing"
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
     await converged([a, b], gid)
-    plain = await b.daemon.create_invite(gid)
+    plain = await b.create_invite(gid)
     b2 = await cluster.node("b2", identity_of=b)
-    replica = await b.daemon.create_invite(gid, replica=True, instance=instance_of(b2))
-    assert a.daemon.change_policy(gid, {"invite": "owner"}) == "committing"
+    replica = await b.create_invite(gid, replica=True, instance=b2.instance_id)
+    assert await a.change_policy(gid, {"invite": "owner"}) == "committing"
     await converged([a, b], gid)
-    await b.wait(lambda: b.daemon.store.invite(plain["invite_id"])["status"] == "revoked")  # ty: ignore[not-subscriptable]
-    assert b.daemon.store.invite(replica["invite_id"])["status"] == "open"  # ty: ignore[not-subscriptable]
 
-    await b2.daemon.accept_invite(replica["url"])
+    def status_of(kept: Kept, invite: dict[str, Any]) -> str:
+        return next(r["status"] for r in kept["invites"] if r["invite_id"] == invite["invite_id"])
+
+    kept = await kept_until(b, lambda kept: status_of(kept, plain) == "revoked", "invites")
+    assert status_of(kept, replica) == "open"
+    await b.start()
+
+    await b2.accept_invite(replica["url"])
     await converged([a, b, b2], gid)
     assert data(a, "instance_joined") == [
-        {"identity": b.me, "instance_id": instance_of(b2), "by": b.me}
+        {"identity": b.me, "instance_id": b2.instance_id, "by": b.me}
     ]
     # Removed from the group, its replica invites close too.
-    another = await b.daemon.create_invite(gid, replica=True)
-    a.daemon.remove_member(gid, b.me)
+    await b.create_invite(gid, replica=True)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: status(b, gid) == "removed")
     # Revoked at the relay, then forgotten with the group it was for.
-    await b.wait(lambda: b.daemon.store.invite(another["invite_id"]) is None)
+    await kept_until(b, lambda kept: kept["invites"] == [], "invites")

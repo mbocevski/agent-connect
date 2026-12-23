@@ -21,6 +21,7 @@ ciphertext or keys, random by design.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import json
 import random
@@ -33,7 +34,7 @@ from typing import Any
 
 import agentconnect_core as ac
 from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.relay import run_relay
 
 Scenario = Callable[[Cluster], Awaitable[None]]
@@ -118,6 +119,22 @@ async def stored(node: Node, *tables: str) -> dict[str, list[dict[str, Any]]]:
     await node.stop()
     await node.proxy.wait_no_sessions()
     return dump(node.data_dir, tables)
+
+
+async def kept_until(
+    node: Node, predicate: Callable[[dict[str, list[dict[str, Any]]]], bool], *tables: str
+) -> dict[str, list[dict[str, Any]]]:
+    """:func:`stored`, once ``predicate`` holds for it: for what a node
+    writes on its own and no route shows. While it doesn't hold, the node is
+    started again to go on, and runs longer each time, so the stop can't cut
+    the same work off for ever. The node is left stopped."""
+    runs = 0.01
+    async with asyncio.timeout(WAIT):
+        while not predicate(kept := await stored(node, *tables)):
+            await node.start()
+            await asyncio.sleep(runs)
+            runs *= 2
+        return kept
 
 
 def dump(data_dir: Path, tables: Iterable[str]) -> dict[str, list[dict[str, Any]]]:

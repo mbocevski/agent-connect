@@ -423,6 +423,31 @@ async fn a_sole_members_leave_ends_the_group() {
     assert_eq!(outbox_kinds(&node), before, "group.delete queued");
 }
 
+/// The relay's release is queued in the sole member's leave: when it can't
+/// be, the leave is undone with it, and the group stays.
+#[tokio::test]
+async fn a_sole_members_leave_and_its_release_are_stored_together() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let run = |sql: &str| node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    let kinds = outbox_kinds(&node);
+    run(
+        "CREATE TRIGGER refuse BEFORE INSERT ON outbox WHEN NEW.kind = 'frame' \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    assert_eq!(node.leave(&human, &group).unwrap_err().status, 500);
+    let status = query(&node, "SELECT status FROM groups");
+    assert_eq!(status, [[SqlValue::Text("active".into())]]);
+    assert_eq!(outbox_kinds(&node), kinds, "nothing queued");
+    run("DROP TRIGGER refuse");
+    assert_eq!(
+        Value::from(&node.leave(&human, &group).unwrap()),
+        json!({"status": "left"})
+    );
+    assert_eq!(outbox_kinds(&node).len(), kinds.len() + 1);
+}
+
 /// While the owner's close waits for the human, the agent may not leave
 /// (`409 human_decides`); a group hidden from the agent isn't there for
 /// either caller of this route.

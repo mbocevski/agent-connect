@@ -28,10 +28,10 @@ note = "It runs the shipped daemon, so the Rust node, as a process. The scenario
 ["test_embedded_killed.py::test_a_kill_after_a_handler_hands_nothing_to_user_code_twice"]
 area = "unsorted"
 why = "not wired"
-status = "unreviewed"
+status = "rewrite"
 covered_by = []
 candidates = []
-note = ""
+note = "The SDK stays, and its killed agent runs the Rust node: only the peer is a Python one."
 
 ["test_embedded_killed.py::test_the_runtime_logs_to_the_agents_stderr"]
 area = "unsorted"
@@ -72,50 +72,50 @@ note = ""
 ["test_python_nodes.py::test_a_scenarios_name_says_which_runtime_its_nodes_run"]
 area = "unsorted"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/tests/data_dir_lock.rs::the_lock_is_one_runtimes_and_says_whose",
     "harness/tests/test_rust_marks.py::test_scenario",
     "runtime/src/node.rs::the_node_reads_the_keystore_it_opened_with",
 ]
-note = ""
+note = "It checks which runtime the harness's Python nodes run, and goes with the Python runtime."
 
 ["test_python_nodes.py::test_a_switched_host_reaches_only_the_scenarios_about_it"]
 area = "unsorted"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_marks.py::test_scenario",
     "runtime/tests/node_api_knocks.rs::only_the_human_reaches_the_claim_routes",
     "harness/tests/test_runtime_over_node.py::test_a_message_and_its_events_reach_the_hosts_adapter",
 ]
-note = ""
+note = "It checks which runtime the harness's Python nodes run, and goes with the Python runtime."
 
 ["test_python_nodes.py::test_every_scenario_about_a_host_is_there"]
 area = "unsorted"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_rust_marks.py::test_scenario",
     "harness/tests/test_runtime_over_node.py::test_a_message_and_its_events_reach_the_hosts_adapter",
     "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
 ]
-note = ""
+note = "It checks which runtime the harness's Python nodes run, and goes with the Python runtime."
 
 ["test_python_nodes.py::test_no_scenario_about_a_host_runs_on_the_harness_own_nodes"]
 area = "unsorted"
 why = "not wired"
-status = "unreviewed"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/tests/node.rs::a_started_node_runs_its_inbound_worker",
     "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
     "runtime/src/node/floor.rs::the_host_answers_for_the_node",
 ]
-note = ""
+note = "It checks which runtime the harness's Python nodes run, and goes with the Python runtime."
 
 ["test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays"]
 area = "unsorted"
