@@ -30,6 +30,8 @@ enum Mode {
     Never,
     /// Acks, as one of the restricted tier's endpoints.
     Restricted,
+    /// Acks its deliveries, and never answers an event.
+    StuckInEvents,
 }
 
 /// An adapter that records the deliveries handed to it.
@@ -40,6 +42,8 @@ struct Recorder {
     answers: bool,
     seen: Mutex<Vec<Json>>,
     calls: AtomicUsize,
+    /// How many events it was handed.
+    events: AtomicUsize,
     /// While `false`, [`Mode::Ack`] keeps the adapter's calls waiting: they
     /// have the delivery, and the node has no ack yet.
     go: tokio::sync::watch::Sender<bool>,
@@ -53,6 +57,7 @@ impl Recorder {
             answers: true,
             seen: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
+            events: AtomicUsize::new(0),
             go: tokio::sync::watch::Sender::new(true),
         })
     }
@@ -88,7 +93,7 @@ impl Adapter for Recorder {
     fn deliver(&self, _: &View, delivery: &Json) -> Handover {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let outcome = match self.mode {
-            Mode::Ack | Mode::Restricted => {
+            Mode::Ack | Mode::Restricted | Mode::StuckInEvents => {
                 lock(&self.seen).push(delivery.clone());
                 Some(Outcome::Ack)
             }
@@ -109,8 +114,13 @@ impl Adapter for Recorder {
         }
     }
     fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
+        self.events.fetch_add(1, Ordering::SeqCst);
         Handover {
-            outcome: Box::pin(async { Outcome::Ack }),
+            outcome: if self.mode == Mode::StuckInEvents {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Outcome::Ack })
+            },
             stopped: Box::pin(async {}),
         }
     }
@@ -1241,6 +1251,7 @@ async fn an_adapter_that_doesnt_answer_gets_context_only() {
         answers: false,
         seen: Mutex::new(Vec::new()),
         calls: AtomicUsize::new(0),
+        events: AtomicUsize::new(0),
         go: tokio::sync::watch::Sender::new(true),
     });
     let b = Recorder::new("b", Mode::Ack);
@@ -1358,4 +1369,120 @@ async fn the_cores_require_verified_holds_until_the_group_is_verified() {
     crate::settle::Settle::wake_delivery(&*node);
     settle().await;
     assert_eq!(a.msg_ids(), ["m-0"], "verified: handed over");
+}
+
+/// A group is stalled by the age of its oldest pending message alone, once
+/// it is older than the relay keeps one: what comes next isn't acked early,
+/// and the human hears which adapter is behind.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_older_than_the_relay_keeps_one_stalls_its_group() {
+    let (_dir, node, group, timer) = opened();
+    let (a, stuck) = (
+        Recorder::new("a", Mode::Ack),
+        Recorder::new("stuck", Mode::Never),
+    );
+    start(&node, &[&a, &stuck], &["a", "stuck"]);
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    write(
+        &node,
+        "UPDATE inbox SET received_at = ? WHERE msg_id = 'm-0'",
+        &[SqlValue::Integer(node.now_secs())],
+    );
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-0"]);
+    let stalled = || {
+        query(
+            &node,
+            "SELECT json_extract(data, '$.adapters') FROM events WHERE type = 'delivery_stalled'",
+        )
+    };
+    let age = u64::try_from(deliver::PENDING_MAX_AGE_SECS).unwrap();
+    for (step, over) in [(age, false), (1, true)] {
+        timer.advance(Duration::from_secs(step));
+        crate::settle::Settle::wake_delivery(&*node);
+        settle().await;
+        assert_eq!(
+            crate::receive::Finishing::pending_over(&*node, &group),
+            over
+        );
+        let told: &[_] = if over { &[[text("[\"stuck\"]")]] } else { &[] };
+        assert_eq!(stalled(), told);
+    }
+}
+
+/// After a restart while only one of two adapters has a message, the other
+/// one gets it, and the one that took it doesn't get it again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restart_hands_a_message_only_to_the_adapter_that_hasnt_taken_it() {
+    let (dir, node, group, _timer) = opened();
+    let (took, busy) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+    busy.go.send_replace(false);
+    start(&node, &[&took, &busy], &["a", "b"]);
+    receive(&node, &group, "m-0", "a2a.message", "{}");
+    settle().await;
+    assert_eq!(took.msg_ids(), ["m-0"]);
+    assert_eq!(busy.msg_ids(), ["m-0"], "it has it, and hasn't answered");
+    node.stop_within(Some(Duration::ZERO)).await;
+    drop(node);
+
+    let clock = Arc::new(FakeClock::default());
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let node = Arc::new(open_at(dir.path(), clock, timer).unwrap());
+    let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+    start(&node, &[&a, &b], &["a", "b"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), [""; 0], "it has it already");
+    assert_eq!(b.msg_ids(), ["m-0"]);
+    assert_eq!(state(&node, "m-0"), "done");
+}
+
+/// Past the size its pending messages may have, a group's next ones aren't
+/// acked early: their copies stay at the relay.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_past_its_pending_size_keeps_its_copies_at_the_relay() {
+    let (_dir, node, group, _timer) = opened();
+    record(&node, &group, ("m-0", "pending"), "a2a.message", "{}", &[]);
+    write(
+        &node,
+        "UPDATE inbox SET received_at = ?",
+        &[SqlValue::Integer(node.now_secs())],
+    );
+    for (bytes, over) in [
+        (deliver::PENDING_MAX_BYTES, false),
+        (deliver::PENDING_MAX_BYTES + 1, true),
+    ] {
+        write(
+            &node,
+            "UPDATE inbox_pending_bytes SET bytes = ?",
+            &[SqlValue::Integer(bytes)],
+        );
+        assert_eq!(
+            crate::receive::Finishing::pending_over(&*node, &group),
+            over
+        );
+    }
+}
+
+/// An adapter that never returns from an event holds up no message: its own
+/// come through beside the event, and another adapter's.
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapter_stuck_in_an_event_still_gets_its_messages() {
+    let (_dir, node, group, _timer) = opened();
+    let (hole, a) = (
+        Recorder::new("hole", Mode::StuckInEvents),
+        Recorder::new("a", Mode::Ack),
+    );
+    start(&node, &[&hole, &a], &["hole", "a"]);
+    let data = Json::Object(Vec::new());
+    node.emit_event(Some(&group), "member_spoke", Some("cause"), &data)
+        .unwrap();
+    settle().await;
+    assert_eq!(hole.events.load(Ordering::SeqCst), 1, "it is in the event");
+    for msg_id in ["m-0", "m-1"] {
+        receive(&node, &group, msg_id, "a2a.message", "{}");
+    }
+    settle().await;
+    assert_eq!(hole.msg_ids(), ["m-0", "m-1"]);
+    assert_eq!(a.msg_ids(), hole.msg_ids());
+    assert_eq!(hole.events.load(Ordering::SeqCst), 1, "and still is");
 }
