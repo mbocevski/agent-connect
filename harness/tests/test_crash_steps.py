@@ -439,7 +439,9 @@ async def test_a_message_waiting_in_the_queue_is_read_before_an_own_commit_is_me
     for turns in (10, 11):
         await commit(a, gid, turns)
     await c.wait(lambda: bool(texts(c, gid)))
-    await retried(a, advance, lambda: bool(texts(a, gid)))
+    # The clock moves until a's commits are through as well: one that waited
+    # too long for the queue is tried again by a timer of its own.
+    await retried(a, advance, lambda: bool(texts(a, gid)) and not a.outbox_queued)
     await converged([a, b, c], gid)
     assert info(a, gid)["policy"]["loop_guard"]["max_agent_turns"] == 11
     await exactly(a, gid, ["m"])
