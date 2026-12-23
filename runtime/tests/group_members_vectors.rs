@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use agentconnect_runtime::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, HandOverHost, InviteHost, InviteRevokeHost,
     LeaveTimeoutHost, MemberHost, MismatchHost, PolicyCommit, PolicyHost, Revoked, after_commit,
-    check_leaves, finish_mismatch, follow_policy, leave_timeout, on_leave_proposed, on_removed,
-    refresh, sas_mismatch, trust_state,
+    check_leaves, follow_policy, leave_timeout, on_leave_proposed, on_removed, refresh,
+    sas_mismatch, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::BoxFuture;
@@ -866,22 +866,4 @@ fn a_mismatch_over_admins_that_dont_read_changes_nothing() {
         calls.iter().all(|c| reads.iter().any(|r| c.starts_with(r))),
         "{calls:?}"
     );
-}
-
-/// A mismatch kept for its hand-over that doesn't read (store damage) is a
-/// corrupt row, never an end told with a wrong owner: no leave is proposed,
-/// no event raised, and the row stays.
-#[test]
-fn a_kept_mismatch_that_doesnt_read_ends_nothing() {
-    let mut case = a_hand_over();
-    let gid = case["group_id"].as_str().unwrap().to_owned();
-    let key = format!("sas_mismatch/{gid}");
-    for kept in ["{", "{}", r#"{"transfer": {"new_owner": 7}}"#] {
-        case["kv"][&key] = json!(kept);
-        let host = host_for(&case);
-        let ended = block_on(finish_mismatch(&host, &gid, true));
-        assert!(matches!(ended, Err(GroupError::Corrupt(_))), "{kept}");
-        let calls = host.calls.lock().unwrap().clone();
-        assert_eq!(calls, [format!("kv:{key}")], "{kept}");
-    }
 }

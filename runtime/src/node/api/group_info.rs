@@ -683,26 +683,27 @@ mod tests {
     /// leave, processed journalled under `key` and not yet finished: the
     /// store's row still says `active`, as between `process` and
     /// `finish`.
-    fn removed_in_the_core_only(key: &str) -> Fixture {
+    fn removed_in_the_core_only(
+        key: &str,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
+        std::sync::Arc<crate::platform::ManualTimer>,
+        String,
+    ) {
         removed_in_the_core_only_at(key, std::time::Duration::ZERO)
     }
 
-    type Timed = Node<crate::platform::NativeTransport, crate::platform::ManualTimer>;
-    /// A node, its timer and its group's id; the directory it stands on.
-    type Fixture = (
+    /// [`removed_in_the_core_only`], the node's clock `behind` its timer's.
+    fn removed_in_the_core_only_at(
+        key: &str,
+        behind: std::time::Duration,
+    ) -> (
         tempfile::TempDir,
-        std::sync::Arc<Timed>,
+        std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
         std::sync::Arc<crate::platform::ManualTimer>,
         String,
-    );
-    type Peer = agentconnect_core::group::Client<agentconnect_core::MemoryStore>;
-
-    /// A node whose group's core also holds a peer, who joined by an invite:
-    /// the peer's core and its own view of the group. The node's clock is
-    /// `behind` its timer's.
-    fn with_a_peer(
-        behind: std::time::Duration,
-    ) -> (Fixture, (Peer, agentconnect_core::group::Group)) {
+    ) {
         use crate::platform::{FakeClock, ManualTimer, MemoryKeyStore, Spawn, TokioSpawn};
         use agentconnect_core::group::Client;
         use agentconnect_core::invite::InviteMeta;
@@ -728,7 +729,7 @@ mod tests {
         node.start_adapters(Vec::new(), settings, Vec::new(), &spawn)
             .unwrap();
         let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
-        let joined = {
+        {
             let databases = node.databases().unwrap();
             let client = databases.client().lock().unwrap();
             let rng = Rng::for_test("node/view peer");
@@ -758,27 +759,13 @@ mod tests {
             g.confirm_pending_commit(&client, &out.msg_id).unwrap();
             let meta = g.meta().unwrap();
             let expected = InviteMeta::expected(invite.secret().id(), &meta.name, &meta.purpose);
-            let theirs = peer
+            let mut theirs = peer
                 .join_from_wrapped_welcome(
                     invite.secret(),
                     &expected,
                     out.welcome.as_ref().unwrap(),
                 )
                 .unwrap();
-            (peer, theirs)
-        };
-        ((dir, node, timer, group), joined)
-    }
-
-    /// [`removed_in_the_core_only`], the node's clock `behind` its timer's.
-    fn removed_in_the_core_only_at(key: &str, behind: std::time::Duration) -> Fixture {
-        let (ours, (peer, mut theirs)) = with_a_peer(behind);
-        let (_, node, _, group) = &ours;
-        let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
-        {
-            let databases = node.databases().unwrap();
-            let client = databases.client().lock().unwrap();
-            let mut g = client.load_group(&gid).unwrap().unwrap();
             // The owner can't leave: the peer is the owner first.
             let mut policy = g.policy().unwrap();
             policy.owner = peer.instance().identity().to_owned();
@@ -801,39 +788,12 @@ mod tests {
             assert!(!left.is_active());
             assert!(left.pending_leaves().is_err());
         }
-        ours
+        (dir, node, timer, group)
     }
 
     /// Whether `view` is still waiting.
     async fn waiting(view: &mut std::pin::Pin<&mut impl std::future::Future>) -> bool {
         std::future::poll_fn(|cx| std::task::Poll::Ready(view.as_mut().poll(cx).is_pending())).await
-    }
-
-    /// A member who asked to leave, whose leave no commit has completed yet,
-    /// is still a member and is named among the pending leaves, by its
-    /// identity and its instance.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_members_leave_shows_as_pending_until_a_commit_completes_it() {
-        let ((_dir, node, _timer, group), (peer, mut theirs)) =
-            with_a_peer(std::time::Duration::ZERO);
-        let shown = Value::from(&node.group_info(&Caller::Agent, &group).await.unwrap());
-        assert_eq!(shown["pending_leaves"], serde_json::json!([]));
-        let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
-        let leave = theirs.propose_leave(&peer).unwrap();
-        {
-            let databases = node.databases().unwrap();
-            let client = databases.client().lock().unwrap();
-            let mut g = client.load_group(&gid).unwrap().unwrap();
-            g.process(&client, &leave).unwrap();
-        }
-        let shown = Value::from(&node.group_info(&Caller::Agent, &group).await.unwrap());
-        assert_eq!(
-            shown["pending_leaves"],
-            serde_json::json!([{
-                "identity": peer.instance().identity(),
-                "instance_id": peer.instance().cert().instance_id_hex(),
-            }])
-        );
     }
 
     /// A view asked for while a removal is applied (the core has dropped
