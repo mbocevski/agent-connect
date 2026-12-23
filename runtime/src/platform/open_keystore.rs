@@ -101,8 +101,8 @@ pub fn resolve_keystore(
 /// as [`keyring_usable`] says: the store and the kind it opened. Nothing
 /// else is ever opened in its place: a keystore that can't be opened is the
 /// error, never another keystore or keys held in memory. A first open
-/// records the kind before any key is read or made. Call it holding the
-/// data directory's lock.
+/// records the kind before any key is read or made. Temporary key files a
+/// crash left are removed. Call it holding the data directory's lock.
 ///
 /// # Errors
 ///
@@ -147,7 +147,9 @@ pub(crate) fn open_keystore_with(
     let store: Arc<dyn KeyStore> = if picked == KEYRING {
         keyring(data_dir)?
     } else {
-        Arc::new(FileKeyStore::open(&data_dir.join("keys"))?)
+        let store = FileKeyStore::open(&data_dir.join("keys"))?;
+        store.remove_leftovers();
+        Arc::new(store)
     };
     if recorded.is_none() {
         super::keystore_record::write(data_dir, picked)?;

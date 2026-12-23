@@ -276,3 +276,128 @@ fn a_fifo_at_a_key_name_is_refused_without_waiting() {
         Err(backend("a key file is not a regular file"))
     );
 }
+
+/// The names left in `keys`.
+fn names(keys: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(keys)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A crash between writing a secret's temporary file and putting it in place
+/// leaves the secret there: the next start removes it, whatever the secret,
+/// and keeps every key. Regression: nothing did.
+#[test]
+fn the_next_start_removes_temporary_files_a_crash_left() {
+    use crate::platform::open_keystore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let (_, kind) = open_keystore("file", dir.path()).unwrap();
+    assert_eq!(kind, "file");
+    let store = FileKeyStore::open(&keys).unwrap();
+    let id = agentconnect_core::encoding::b64(&secret("leftover-id")[..16]);
+    let all = [
+        "identity",
+        "db_key",
+        &format!("join/{id}"),
+        &format!("invite/{id}"),
+    ];
+    for name in all {
+        store.put(name, &secret(name)).unwrap();
+        let path = store.path(name).unwrap();
+        store.fresh(&path, &secret("leftover")).unwrap();
+        store.fresh(&path, b"").unwrap(); // cut off before it was written
+    }
+    // Cut off between the link and the removal: the same file, twice.
+    let linked = store.fresh(&store.path("instance").unwrap(), b"i").unwrap();
+    fs::hard_link(&linked, keys.join("instance")).unwrap();
+    assert_eq!(names(&keys).len(), 14);
+
+    let (opened, _) = open_keystore("file", dir.path()).unwrap();
+    assert_eq!(names(&keys).len(), 5, "{:?}", names(&keys));
+    for name in all {
+        assert_eq!(
+            opened.get(name).unwrap().as_deref(),
+            Some(&secret(name).to_vec())
+        );
+    }
+    assert_eq!(
+        opened.get("instance").unwrap().as_deref(),
+        Some(&b"i".to_vec())
+    );
+}
+
+/// Only what this keystore writes goes: not a name that differs from the
+/// pattern in anything, nor a symlink, what it points to, or a directory at
+/// a name that matches.
+#[test]
+fn only_this_keystores_own_temporary_files_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let store = FileKeyStore::open(&keys).unwrap();
+    let others = [
+        "identity.12-0.tmp",
+        ".identity.12-0.tmp.bak",
+        ".identity.12-0",
+        ".identity.12.tmp",
+        ".identity.tmp",
+        ".identity.12-.tmp",
+        ".identity.-0.tmp",
+        ".identity.012-0.tmp",
+        ".identity.12-00.tmp",
+        ".identity.+12-0.tmp",
+        ".identity.12-0-0.tmp",
+        ".identity.4294967296-0.tmp",
+        ".identity.a1b2c3d4.tmp",
+        ".Identity.12-0.tmp",
+        ".my notes.12-0.tmp",
+        ".join__.12-0.tmp",
+        "..12-0.tmp",
+        ".12-0.tmp",
+    ];
+    for name in others {
+        fs::write(keys.join(name), b"x").unwrap();
+    }
+    let elsewhere = dir.path().join("elsewhere");
+    fs::write(&elsewhere, b"x").unwrap();
+    symlink(&elsewhere, keys.join(".identity.12-1.tmp")).unwrap();
+    fs::create_dir(keys.join(".identity.12-2.tmp")).unwrap();
+    fs::write(keys.join(".identity.12-3.tmp"), b"x").unwrap();
+    let mut left = names(&keys);
+    left.retain(|n| n != ".identity.12-3.tmp");
+
+    store.remove_leftovers();
+    assert_eq!(names(&keys), left);
+    assert_eq!(fs::read(&elsewhere).unwrap(), b"x");
+}
+
+/// A leftover that can't be removed doesn't stop the start, and what is
+/// logged names neither the file nor its secret.
+#[test]
+fn a_leftover_that_cant_be_removed_is_logged_without_its_name() {
+    use crate::log::{Collector, Record};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileKeyStore::open(&dir.path().join("keys")).unwrap();
+    fs::remove_dir(dir.path().join("keys")).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<Record>::new()));
+    let sink = Arc::clone(&seen);
+    let logging =
+        tracing::subscriber::set_default(Collector::new(tracing::Level::WARN, move |r| {
+            sink.lock().unwrap().push(r);
+        }));
+    store.remove_leftovers();
+    drop(logging);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].event, "key_leftovers_not_removed");
+    assert_eq!(
+        seen[0].fields,
+        [("error".to_owned(), serde_json::json!("NotFound"))]
+    );
+}
