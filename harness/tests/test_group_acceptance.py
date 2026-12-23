@@ -17,26 +17,32 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.adapter import Delivery
-from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.relay import b64, unb64
-from agentconnect.runtime.engine import new_msg_id
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
     Node,
+    advance_until,
     converged,
     group_state,
+    inbox_pending,
+    instance_of,
     status,
     unpaired,
     verify,
 )
 from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.relay_link import relay_request
+from agentconnect_harness.rust_node import ApiCallError, RustNode
 from agentconnect_sdk import AgentConnect, Message
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
+Advance = Callable[[float], Awaitable[None]]
+
+UPDATE_AFTER_SECS = 24 * 3600  # SPEC 3.1
 
 pytestmark = pytest.mark.rust_wired
 
@@ -159,7 +165,7 @@ async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pa
 
 
 async def test_fork_in_a_five_member_group_shows_in_sas_runs(
-    cluster: Cluster, malicious_relay: Proxy
+    cluster: Cluster, malicious_relay: Proxy, advance: Advance
 ) -> None:
     """The relay forks a group of five: b's commit reaches only a, and the
     others' commits never reach a and b. Each side agrees on its own view,
@@ -167,20 +173,24 @@ async def test_fork_in_a_five_member_group_shows_in_sas_runs(
     number. A SAS run within a side gives both humans the same code; a run
     across the fork never pairs: the humans comparing codes catch it (SPEC
     11, 12)."""
-    # b and c each send an Update when asked, which only a Python node does.
-    nodes, gid = await cluster.group(5, python=(1, 2))
+    nodes, gid = await cluster.group(5)
     a, b, c, d, e = nodes
     minority, majority = [a, b], [c, d, e]
     await converged(nodes, gid)
     epoch = a.epoch(gid)
     shared = a.state(gid)
+    # A day later each member renews its leaf before its next message: only
+    # those that send one commit (SPEC 3.1).
+    await advance(UPDATE_AFTER_SECS)
 
     for n in minority:
         malicious_relay(n).drop_deliveries(lambda env: env.get("kind") == "commit")
     fork = malicious_relay(b)
-    fork.fork_own_commits()
-    b.daemon.update(gid)
-    await until(lambda: len(fork.forked) == 1)
+    fork.fork_own("commit", "application")  # b's message goes the way of its commit
+    await b.post(gid, text="b renews its leaf")
+    await until(lambda: len(fork.forked) == 2)
+    assert [f["env"]["kind"] for f in fork.forked] == ["commit", "application"]
+    fork.client_filters.pop()  # from here on b's messages reach the relay
     await malicious_relay(a).inject({"t": "deliver", "env": fork.forked[0]["env"]})
     await converged(minority, gid)
     await converged(majority, gid)
@@ -189,7 +199,7 @@ async def test_fork_in_a_five_member_group_shows_in_sas_runs(
 
     # The majority moves on through the real relay: the same epoch number on
     # both sides now, and still two codes.
-    c.daemon.update(gid)
+    await c.post(gid, text="c renews its leaf")
     await converged(majority, gid)
     assert {n.epoch(gid) for n in nodes} == {epoch + 1}
     assert group_state(a, gid) != group_state(c, gid)
@@ -251,17 +261,29 @@ def seen(kind: str, data: dict[str, Any]) -> Seen:
         data = {"invite_id": data["invite_id"]}
     elif kind == "pending_approval":
         keep = ("identity", "display_name", "identity_requests")
-        data = {k: data[k] for k in keep}
+        data = {k: data[k] for k in keep} if data else {}
     return kind, json.dumps(data, sort_keys=True)
+
+
+def told(node: Node, events: Expect) -> list[Seen]:
+    """What ``node``'s agent is told of ``events``. On the Rust runtime a
+    join that waits is all it hears of one: who asks is for the human."""
+    bare = isinstance(node, RustNode)
+    return sorted(
+        seen(kind, d) if kind != "pending_approval" or not bare else (kind, "{}")
+        for kind, d in events
+    )
 
 
 @dataclass(eq=False)
 class Member:
     """One member's node, with the CLI its human (and agent) runs and how
-    far each of them has read the events."""
+    far each of them has read the events. ``bridged``: its groups deliver to
+    an A2A agent, not to the recording adapter."""
 
     node: Node
     config: Path
+    bridged: bool = False
     human_after: int = 0
     agent_after: int = 0
     recorded: int = 0
@@ -272,7 +294,7 @@ class Member:
 
     @property
     def instance(self) -> str:
-        return self.node.daemon.instance.instance_id_hex
+        return self.node.instance_id
 
     def _invoke(self, args: list[str], input: str | None) -> tuple[int, str]:
         result = run_cli([*args, "--config", str(self.config)], input=input)
@@ -305,8 +327,7 @@ class Member:
         self, method: str, path: str, body: dict[str, Any] | None = None, *, human: bool = False
     ) -> Any:
         """A local API request with the agent's token, or the human's."""
-        client = ApiClient(self.node.config, human=human)
-        return await asyncio.to_thread(client.request, method, path, body)
+        return await self.node.api(method, path, body, scope="human" if human else "agent")
 
     async def agent(self, gid: str) -> list[Seen]:
         """The group's events the agent hasn't read yet (``GET /v0/events``,
@@ -319,7 +340,7 @@ class Member:
     def adapter(self, gid: str) -> list[Seen] | None:
         """What the node's adapter was told since the last step, if the
         group delivers to it (an A2A node's group delivers to its agent)."""
-        if self.node.adapter.name not in self.node.daemon.adapter_names(gid):
+        if self.bridged:
             return None
         events = self.node.adapter.unique_events()
         new, self.recorded = events[self.recorded :], len(events)
@@ -330,8 +351,8 @@ class Member:
         return len(
             [
                 e
-                for e in self.node.daemon.store.events(after=self.human_after, limit=10_000)
-                if e["group_id"] == gid and e["type"] in TRACKED
+                for e in self.node.event_rows(gid)
+                if int(e["seq"]) > self.human_after and e["type"] in TRACKED
             ]
         )
 
@@ -339,26 +360,32 @@ class Member:
     async def sdk(self) -> AsyncGenerator[AgentConnect]:
         """The agent's SDK client: the embedded host's own, or one attached
         to the daemon's local API."""
-        if self.node.sdk is not None:
-            yield self.node.sdk
+        if (own := embedded(self.node)) is not None:
+            yield own
             return
-        client = AgentConnect.attach(data_dir=self.node.config.data_dir, config_path=self.config)
+        client = AgentConnect.attach(data_dir=self.node.data_dir, config_path=self.config)
         try:
             yield client
         finally:
             await client.aclose()
 
 
-async def member(cluster: Cluster, node: Node) -> Member:
-    """A config.toml for the node's CLI (its local API on the socket in its
-    data directory); what its adapter was told so far counts as read."""
+def embedded(node: Node) -> AgentConnect | None:
+    """The SDK client the node runs in, if it is embedded in one."""
+    return None if isinstance(node, RustNode) else node.sdk
+
+
+async def member(cluster: Cluster, node: Node, *, bridged: bool = False) -> Member:
+    """A config.toml for the node's CLI, with its local API's socket; what
+    its adapter was told so far counts as read."""
     path = cluster.tmp / f"{node.name}.toml"
     path.write_text(
-        f'[relay]\nurl = "{node.config.relay_url}"\n'
-        f'[daemon]\ndata_dir = "{node.config.data_dir}"\nkeystore = "file"\n',
+        f'[relay]\nurl = "{node.proxy.url}"\n'
+        f'[daemon]\ndata_dir = "{node.data_dir}"\nkeystore = "file"\n'
+        f'[api]\nsocket = "{node.socket}"\n',
         encoding="utf-8",
     )
-    m = Member(node, path)
+    m = Member(node, path, bridged)
     m.recorded = len(node.adapter.unique_events())
     return m
 
@@ -375,6 +402,7 @@ async def saw(gid: str, expected: dict[Member, Expect]) -> None:
         await m.node.wait(lambda m=m, n=n: m.pending(gid) >= n)
         await m.node.idle()
         assert sorted(await m.human(gid)) == want, m.node.name
+        want = told(m.node, events)
         assert sorted(await m.agent(gid)) == want, m.node.name
         if (recorded := m.adapter(gid)) is not None:
             if len(recorded) < len(want):
@@ -436,7 +464,6 @@ def policy(by: str, **changes: Any) -> tuple[str, dict[str, Any]]:
 # Driven through the CLI and the SDK on each node's socket, with a replica.
 # The whole life of a group of five takes most of the usual limit by itself.
 @pytest.mark.timeout(60)
-@pytest.mark.rust_pending("the rust host doesn't serve the CLI's socket yet")
 async def test_a_group_of_five_lives_through_every_change_and_converges(
     cluster: Cluster,
 ) -> None:
@@ -453,12 +480,31 @@ async def test_a_group_of_five_lives_through_every_change_and_converges(
         await server.stop()
 
 
+async def settled(cluster: Cluster, members: list[Member], gid: str) -> None:
+    """:func:`converged`, with the clock moved on for what is still queued.
+    A node that seals a message while a commit of another member's comes in
+    seals it again after a wait of up to a second, and what it queued behind
+    it waits too: the approvals here make commits one right after another.
+    The clock stands until the members agree, so a slow machine ends no other
+    wait."""
+    nodes = [m.node for m in members]
+
+    def agree() -> bool:
+        if any(status(n, gid) != "active" for n in nodes):
+            return False
+        return len({repr(group_state(n, gid)) for n in nodes}) == 1
+
+    await nodes[0].wait(agree)
+    await advance_until(cluster.advance, 1.0, lambda: not any(n.outbox_queued for n in nodes))
+    await converged(nodes, gid)
+
+
 async def lifecycle(  # noqa: PLR0915
     cluster: Cluster, server: AgentServer, executor: HelloWorldExecutor
 ) -> None:
     a = await member(cluster, await cluster.node("a", auto_approve=False, serve_api=True))
     # b's group messages go to a local A2A agent.
-    b = await member(cluster, await a2a_node(cluster, "b", server, serve_api=True))
+    b = await member(cluster, await a2a_node(cluster, "b", server, serve_api=True), bridged=True)
     c, d, e = [await member(cluster, await cluster.node(n, serve_api=True)) for n in "cde"]
     mallory = await cluster.node("mallory", auto_approve=False)
 
@@ -494,19 +540,20 @@ async def lifecycle(  # noqa: PLR0915
     # of b's that b sent to her own invite: she sends it in b's name, from
     # her own mailbox, and a drops it (SPEC 6.2 step 3). The human approves
     # the four.
-    bait_group = mallory.daemon.create_group("Bait", "A link b's agent was given")
+    bait_group = await mallory.create_group("Bait", "A link b's agent was given")
     await mallory.idle()
-    bait = await mallory.daemon.create_invite(bait_group)
+    bait = await mallory.create_invite(bait_group)
     async with b.sdk() as sdk:
         assert (await sdk.accept(bait["url"], "bob"))["status"] == "pending"
+
+    b_mailbox = b.node.mailbox
 
     def stale_of_b() -> dict[str, Any] | None:
         return next(
             (
                 f
                 for f in mallory.proxy.delivered
-                if f["env"].get("kind") == "join_request"
-                and f["env"]["sender"] == b.node.daemon.mailbox
+                if f["env"].get("kind") == "join_request" and f["env"]["sender"] == b_mailbox
             ),
             None,
         )
@@ -515,28 +562,23 @@ async def lifecycle(  # noqa: PLR0915
     for i, (m, name) in enumerate(((b, "bob"), (c, "carol"), (d, "dave"), (e, "erin")), 1):
         async with m.sdk() as sdk:
             assert (await sdk.accept(url, name))["status"] == "pending"
-        await a.node.wait(lambda i=i: len(a.node.daemon.approvals()) == i)
+        await a.node.wait(lambda i=i: len(a.node.approvals()) == i)
     stale = stale_of_b()
     assert stale is not None
-    msg_id = new_msg_id()
+    msg_id = b64(cluster.rng.randbytes(16))
     env = {
         "v": 0,
         "kind": "join_request",
         "msg_id": msg_id,
-        "sender": mallory.daemon.mailbox,
+        "sender": mallory.mailbox,
         "ct": b64(forged_request(stale, url, "bob (laptop)")),
     }
     link = ac.parse_invite_url(url)
-    mallory.daemon._enqueue(
-        "frame",
-        None,
-        {"frame": {"t": "join", "invite_id": link.invite_id_b64, "env": env}, "msg_id": msg_id},
-    )
-    await a.node.wait(
-        lambda: (
-            a.node.daemon.store.inbox_state(f"join:{mallory.daemon.mailbox}", msg_id) is not None
-        )
-    )
+    forged = {"t": "join", "invite_id": link.invite_id_b64, "env": env}
+    await mallory.stop()
+    answer = await relay_request(cluster.relay, instance_of(mallory), forged)
+    assert answer["t"] == "accepted"
+    await a.node.wait(lambda: a.node.inbox_state(f"join:{env['sender']}", msg_id) is not None)
     listed = (await a.cli("approvals", "list"))["approvals"]
     claims = {x["display_name"]: x for x in listed}
     assert sorted(claims) == ["bob", "carol", "dave", "erin"]
@@ -546,7 +588,7 @@ async def lifecycle(  # noqa: PLR0915
         approved = await a.cli("approvals", "approve", claims[name]["request_id"], "--yes")
         assert (approved["status"], approved["group_id"]) == ("approving", gid)
     founders = [a, b, c, d, e]
-    await converged([m.node for m in founders], gid)
+    await settled(cluster, founders, gid)
     joins = [
         ("member_joined", {"identity": m.me, "instances": [m.instance], "by": a.me})
         for m in (b, c, d, e)
@@ -585,16 +627,7 @@ async def lifecycle(  # noqa: PLR0915
             e: welcomed,
         },
     )
-    assert b.node.daemon.store.group(bait_group) is None  # mallory never let b in
-    # b's group goes to its A2A agent; the others' to the recording adapter,
-    # whose events `saw` checks too.
-    assert [m.node.adapter.name in m.node.daemon.adapter_names(gid) for m in founders] == [
-        True,
-        False,
-        True,
-        True,
-        True,
-    ]
+    assert not b.node.has_group(bait_group)  # mallory never let b in
 
     # 4. The humans compare short codes, a pair at a time (SPEC 11): b's
     # human runs `agentconnect verify` with each other member while that
@@ -602,16 +635,15 @@ async def lifecycle(  # noqa: PLR0915
     # API, where the old answer naming an epoch is refused.
     for other in (a, c, d, e):
         verifying = asyncio.ensure_future(b.cli("verify", gid, other.me, input="y\ny\n"))
-        await b.node.wait(lambda: bool(b.node.daemon.sas._active))
-        other.node.daemon.sas_start(gid, b.me)
+        await other.node.sas_start(gid, b.me)
         verified = await verifying
         assert (verified["outcome"], verified["verified"]) == ("verified", [other.me])
     shown = await a.cli("groups", "show", gid)
     run = await a.api("POST", f"/v0/groups/{gid}/members/{c.me}/sas", {}, human=True)
-    c.node.daemon.sas_start(gid, a.me)
-    await a.node.wait(lambda: a.node.daemon.sas_run(gid, run["run"])["state"] == "done")
+    await c.node.sas_start(gid, a.me)
+    await a.node.wait(lambda: a.node.sas_run(gid, run["run"])["state"] == "done")
     path = f"/v0/groups/{gid}/members/{c.me}/verify"
-    with pytest.raises(ApiClientError) as refused:
+    with pytest.raises(ApiCallError) as refused:
         await a.api("POST", path, {"epoch": shown["epoch"]}, human=True)
     assert (refused.value.status, refused.value.code) == (400, "bad_request")
     assert await a.api("POST", path, {"run": run["run"]}, human=True) == {"verified": True}
@@ -624,16 +656,17 @@ async def lifecycle(  # noqa: PLR0915
     # 5. c's human provisions a replica on another host: export the identity
     # from the stopped runtime, import it into an empty data directory, and
     # add it with a replica invite pinned to the new instance.
+    c_me = c.me
     await c.node.stop()
     await asyncio.wait_for(c.node.proxy.wait_no_sessions(), WAIT)
     export = cluster.tmp / "c.export"
     made = await c.cli("identity", "export", "--out", str(export))
-    assert made["identity"] == c.me
+    assert made["identity"] == c_me
     await c.node.start()
     replica_dir = cluster.tmp / "c2"
     replica_config = cluster.tmp / "c2.toml"
     replica_config.write_text(
-        f'[relay]\nurl = "{c.node.config.relay_url}"\n'
+        f'[relay]\nurl = "{c.node.proxy.url}"\n'
         f'[daemon]\ndata_dir = "{replica_dir}"\nkeystore = "file"\n',
         encoding="utf-8",
     )
@@ -649,7 +682,7 @@ async def lifecycle(  # noqa: PLR0915
     async with c2.sdk() as sdk:
         assert (await sdk.accept(replica["url"]))["status"] == "pending"
     everyone = [*founders, c2]
-    await converged([m.node for m in everyone], gid)
+    await settled(cluster, everyone, gid)
     new_instance = ("instance_joined", {"identity": c.me, "instance_id": c2.instance, "by": c.me})
     # c's daemon approved the pinned request itself (auto_approve is on).
     asked_in = (
@@ -674,7 +707,7 @@ async def lifecycle(  # noqa: PLR0915
     # 6. a's human makes b an admin.
     changed = await a.cli("group", "role", gid, b.me, "admin")
     assert (changed["role"], changed["status"]) == ("admin", "committing")
-    await converged([m.node for m in everyone], gid)
+    await settled(cluster, everyone, gid)
     made_admin = [policy(a.me, admins=[b.me]), role(b.me, "member", "admin", a.me)]
     await saw(gid, {m: made_admin for m in everyone})
 
@@ -682,7 +715,7 @@ async def lifecycle(  # noqa: PLR0915
     # and b's agent gives the floor to c.
     changed = await a.cli("group", "policy", gid, "--floor", "moderated", "--moderator", b.me)
     assert changed["status"] == "committing"
-    await converged([m.node for m in everyone], gid)
+    await settled(cluster, everyone, gid)
 
     def floor(holder: str | None, by: str, reason: str) -> tuple[str, dict[str, Any]]:
         return (
@@ -705,7 +738,7 @@ async def lifecycle(  # noqa: PLR0915
     await saw(gid, {m: moderated for m in everyone})
     granted = await b.cli("group", "floor", gid, c.me)
     assert (granted["holder"], granted["status"]) == (c.me, "granted")
-    await converged([m.node for m in everyone], gid)
+    await settled(cluster, everyone, gid)
     await saw(gid, {m: [floor(c.me, b.me, "grant")] for m in everyone})
 
     # 8. Messages to one instance. a's agent writes to c's new replica: only
@@ -744,14 +777,14 @@ async def lifecycle(  # noqa: PLR0915
     # 9. a's human changes the policy: admins may invite, and fewer agent turns.
     changed = await a.cli("group", "policy", gid, "--invite", "admins", "--max-agent-turns", "12")
     assert changed["status"] == "committing"
-    await converged([m.node for m in everyone], gid)
+    await settled(cluster, everyone, gid)
     retuned = [policy(a.me, invite="admins", loop_guard={"max_agent_turns": 12})]
     await saw(gid, {m: retuned for m in everyone})
 
     # 10. a's human hands the group over to d and stays an admin.
     handed = await a.cli("group", "transfer", gid, d.me, "--yes")
     assert (handed["keep_admin"], handed["status"]) == (True, "committing")
-    await converged([m.node for m in everyone], gid)
+    await settled(cluster, everyone, gid)
     transferred = [
         policy(a.me, owner=d.me, admins=[b.me, a.me]),
         role(a.me, "owner", "admin", a.me),
@@ -764,7 +797,7 @@ async def lifecycle(  # noqa: PLR0915
     removed = await c.cli("remove", gid, c.me, "--instance", c2.instance, "--yes")
     assert (removed["status"], removed["instances"]) == ("removing", [c2.instance])
     await c2.node.wait(lambda: status(c2.node, gid) == "removed")
-    await converged([m.node for m in founders], gid)
+    await settled(cluster, founders, gid)
     gone_instance = ("instance_removed", {"identity": c.me, "instance_id": c2.instance, "by": c.me})
     await saw(gid, {m: [gone_instance] for m in founders} | {c2: [("removed", {"by": c.me})]})
 
@@ -772,7 +805,7 @@ async def lifecycle(  # noqa: PLR0915
     assert removed["status"] == "removing"
     await e.node.wait(lambda: status(e.node, gid) == "removed")
     staying = [a, b, c, d]
-    await converged([m.node for m in staying], gid)
+    await settled(cluster, staying, gid)
     gone_member = ("member_removed", {"identity": e.me, "by": b.me})
     await saw(gid, {m: [gone_member] for m in staying} | {e: [("removed", {"by": b.me})]})
 
@@ -780,7 +813,7 @@ async def lifecycle(  # noqa: PLR0915
     assert left["status"] == "leaving"
     await a.node.wait(lambda: status(a.node, gid) == "left")
     rest = [b, c, d]
-    await converged([m.node for m in rest], gid)
+    await settled(cluster, rest, gid)
     # The lowest leaf that isn't leaving commits it: b's (a's is the lowest).
     leaving = [
         ("member_leaving", {"identity": a.me, "instance_id": a.instance}),
@@ -805,10 +838,10 @@ async def lifecycle(  # noqa: PLR0915
     await c.node.start()
     stream += [await send(i) for i in range(4, 6)]
     await cluster.until_passing(lambda: len(a2a_messages(c.node, d.node)) >= len(stream))
-    await c.node.wait(lambda: c.node.daemon.status()["inbox_pending"] == 0)
+    await c.node.wait(lambda: inbox_pending(c.node) == 0)
     assert a2a_messages(c.node, d.node) == stream
     assert all(the.addressed_to_me for i in stream for the in deliveries(c.node, i))
-    if c.node.sdk is not None:
+    if embedded(c.node) is not None:
         handled = [
             x.msg_id for x in c.node.handled if isinstance(x, Message) and x.msg_id in stream
         ]
@@ -831,7 +864,7 @@ async def lifecycle(  # noqa: PLR0915
     await saw(gid, {m: [] for m in rest})
 
     # 13. Every member left agrees on everything.
-    await converged([m.node for m in rest], gid)
+    await settled(cluster, rest, gid)
     views = [await m.cli("groups", "show", gid) for m in rest]
     assert len({v["epoch"] for v in views}) == 1
     assert all("sas" not in v for v in views)
