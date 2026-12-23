@@ -201,7 +201,7 @@ repos:
         priority: 20
         name: ty check
         language: system
-        entry: uv run --all-packages --frozen ty check
+        entry: scripts/hooks/ty-check.sh
         types: [python]
         pass_filenames: false
 
