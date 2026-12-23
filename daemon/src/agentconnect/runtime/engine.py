@@ -74,7 +74,7 @@ from agentconnect.adapter import (
 from agentconnect.backoff import Backoff
 from agentconnect.callback import GRACE_SECS, STOP_GRACE_SECS, StoreEvents
 from agentconnect.clock import Clock, SystemClock, unix_seconds
-from agentconnect.config import JOIN_FAILURE_WINDOW_SECS, Config
+from agentconnect.config import JOIN_FAILURE_WINDOW_SECS, Config, url_origin
 from agentconnect.failpoints import FailpointError, Failpoints, SimulatedCrash
 from agentconnect.identity import (
     Seeded,
@@ -8238,25 +8238,6 @@ class Engine:
             "held_messages": len(self.held_messages()),
             "offline": self.offline(),
         }
-
-
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
-_HOST_PORT = re.compile(r"(?:[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?")
-
-
-def url_origin(url: str) -> str:
-    """The scheme and host (with its port) of ``url``, only when it is well
-    formed and has no credentials; otherwise a placeholder. An ``@``
-    anywhere after the scheme redacts it: a password may hold ``/``,
-    ``?`` or ``#``, so the authority's end can't be known. The Rust
-    runtime's transport shows a URL the same way (``platform::url_origin``)."""
-    scheme, sep, rest = url.partition("://")
-    if not sep or not _SCHEME.fullmatch(scheme):
-        return "<not a URL>"
-    if "@" in rest:
-        return "<redacted>"
-    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
-    return f"{scheme}://{authority}" if _HOST_PORT.fullmatch(authority) else "<redacted>"
 
 
 def ac_identity_key(identity: str) -> bytes:

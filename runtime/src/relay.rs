@@ -403,7 +403,13 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{host_port}")));
+    // An @ after the authority: a password with a / in it, cut in two.
+    let shown = if rest[authority.len()..].contains('@') {
+        "<redacted>"
+    } else {
+        host_port
+    };
+    let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{shown}")));
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => host_port.split(':').next().unwrap_or_default(),

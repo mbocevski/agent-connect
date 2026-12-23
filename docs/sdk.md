@@ -67,6 +67,9 @@ certificates. Slim container images often have none; `start()` then raises
 `AgentConnectError` (`bad_config`). Install the `ca-certificates` package, or
 point `SSL_CERT_FILE` at a PEM bundle.
 
+Settings the runtime refuses raise `bad_config` too. Its message shows a refused
+URL's scheme, host and port only, or `<redacted>` when the URL has an `@`.
+
 ### One runtime per data directory
 
 Starting takes an exclusive lock on the data directory. If a separate daemon

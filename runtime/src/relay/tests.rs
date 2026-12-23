@@ -1300,6 +1300,10 @@ fn a_refused_relay_url_shows_no_userinfo_path_or_query() {
     for hidden in ["user", "pw", "/v0", "t=x"] {
         assert!(!err.contains(hidden), "{err}");
     }
+    let err = check_relay_url("ws://user:pw/1@relay.example.org", "wss", "ws")
+        .unwrap_err()
+        .to_string();
+    assert!(err.ends_with(": ws://<redacted>"), "{err}");
     let err = check_relay_url("user:pw@relay.example.org", "wss", "ws").unwrap_err();
     assert_eq!(err.to_string(), "bad_relay_url: not a URL");
 }

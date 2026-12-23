@@ -1,10 +1,17 @@
+import base64
+import json
 import secrets
+import traceback
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 import agentconnect.config as config_module
+import agentconnect_core as ac
 from agentconnect.a2a_adapter import A2AOptions
+from agentconnect.cli import app
+from agentconnect.cli_support import EXIT_USAGE
 from agentconnect.config import (
     ConfigError,
     config_warnings,
@@ -354,3 +361,72 @@ def test_an_unlisted_a2a_adapter_is_warned_about(tmp_path: Path) -> None:
         environ={"HOME": str(tmp_path)},
     )
     assert config_warnings(listed) == []
+
+
+RELAY = "[relay]\nurl = {url}"
+WEBHOOK = "[webhook]\ncallback_url = {url}"
+A2A = "[a2a]\nlocal_agent_url = {url}"
+DIRECTORY_HOST = "[[directory]]\nhost = {url}"
+DIRECTORY = '[[directory]]\nhost = "directory.example.org"\nkeys = ["{key}"]\nurl = {url}'
+
+
+@pytest.mark.parametrize(
+    ("text", "url", "shown"),
+    [
+        (RELAY, "http://relay.test:9/{pw}", "http://relay.test:9"),
+        (RELAY, "http://relay.test?t={pw}", "http://relay.test"),
+        (RELAY, "http://relay.test#{pw}", "http://relay.test"),
+        (RELAY, "http://u:{pw}@relay.test:9/x", "<redacted>"),
+        (RELAY, "http://u:{pw}\uff20relay.test", "<redacted>"),
+        (RELAY, "http://u:a/{pw}@relay.test", "<redacted>"),
+        (RELAY, "wss://u:{pw}@[relay.test", "<redacted>"),
+        (RELAY, " wss://u:{pw}@relay.test", "<not a URL>"),
+        (RELAY, "u:{pw}@relay.test", "<not a URL>"),
+        (RELAY, "wss://u:{pw}/x@relay.test", "<redacted>"),
+        (RELAY, "wss://u:{pw}@relay.test:0", "relay.test:0"),
+        ("[relay]\nhost = {url}", "u:{pw}@relay.test", "<redacted>"),
+        (WEBHOOK, "ftp://u:{pw}@127.0.0.1/", "<redacted>"),
+        (WEBHOOK, "ftp://127.0.0.1/{pw}", "ftp://127.0.0.1"),
+        (A2A, "ftp://u:{pw}@127.0.0.1/", "<redacted>"),
+        (A2A, "http://agent.test/{pw}", "http://agent.test"),
+        (A2A, "http://127.0.0.1:99999/{pw}", "http://127.0.0.1:99999"),
+        (DIRECTORY, "http://u:{pw}@directory.test", "<redacted>"),
+        (DIRECTORY, "http://directory.test/{pw}", "http://directory.test"),
+        (DIRECTORY_HOST, "u:{pw}@directory.test", "<redacted>"),
+    ],
+)
+def test_a_refused_url_is_shown_without_its_password(
+    tmp_path: Path, text: str, url: str, shown: str
+) -> None:
+    pw = secrets.token_hex(8)
+    key = base64.urlsafe_b64encode(ac.Identity.generate().public_key).rstrip(b"=").decode()
+    path = tmp_path / "config.toml"
+    path.write_text(
+        text.replace("{key}", key).replace("{url}", json.dumps(url.replace("{pw}", pw)))
+    )
+    with pytest.raises(ConfigError) as e:
+        load_config(path, environ={})
+    assert repr(shown) in str(e.value)
+    assert pw not in "".join(traceback.format_exception(e.value))
+
+
+def test_a_refused_url_from_the_environment_is_shown_without_its_password(tmp_path: Path) -> None:
+    pw = secrets.token_hex(8)
+    with pytest.raises(ConfigError, match="<redacted>") as e:
+        load_config(
+            tmp_path / "none.toml", environ={"AC_RELAY_URL": f"http://u:{pw}@relay.example.org"}
+        )
+    assert pw not in str(e.value)
+
+
+@pytest.mark.parametrize("command", [["daemon", "run"], ["status"], ["mcp", "--agent", "bot"]])
+def test_the_commands_show_a_refused_url_without_its_password(
+    tmp_path: Path, command: list[str]
+) -> None:
+    pw = secrets.token_hex(8)
+    path = write(tmp_path, f'[relay]\nurl = "http://u:{pw}@relay.example.org"\n')
+    env = {"XDG_DATA_HOME": str(tmp_path / "data"), "AC_RELAY_URL": "", "AC_DATA_DIR": ""}
+    result = CliRunner().invoke(app, [*command, "--config", str(path)], env=env)
+    assert result.exit_code == EXIT_USAGE
+    assert "got '<redacted>'" in result.output
+    assert pw not in result.output

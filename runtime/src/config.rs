@@ -326,6 +326,23 @@ pub fn py_repr(s: &str) -> String {
     out
 }
 
+/// A refused URL as an error quotes it: its scheme, host and port, for the
+/// rest may hold a password or a token ([`crate::platform::url_origin`]).
+fn url_shown(url: &str) -> String {
+    py_repr(&crate::platform::url_origin(url))
+}
+
+/// A refused host as an error quotes it: a placeholder when it holds what
+/// only a URL does, so perhaps a password or a token; or when it is `cut`
+/// from a URL inside its password.
+fn host_shown(host: &str, cut: bool) -> String {
+    if cut || host.contains(['@', '\u{fe6b}', '\u{ff20}', '/', '\\', '?', '#']) {
+        py_repr("<redacted>")
+    } else {
+        py_repr(host)
+    }
+}
+
 /// A tuple of strings as Python writes it: `('a', 'b')`.
 fn py_tuple(items: &[&str]) -> String {
     let inner: Vec<String> = items.iter().map(|s| py_repr(s)).collect();
@@ -378,13 +395,13 @@ fn split<'a>(url: &'a str, what: &str) -> Result<Url<'a>> {
     if url != url.trim() || url.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
         return refuse(format!(
             "{what} must not have control characters or surrounding whitespace: {}",
-            py_repr(url)
+            url_shown(url)
         ));
     }
     let parts = urlsplit(url);
     let (open, close) = (parts.netloc.contains('['), parts.netloc.contains(']'));
     if open != close || (open && !bracketed_netloc_ok(parts.netloc)) {
-        return refuse(format!("{what} is not a valid URL: {}", py_repr(url)));
+        return refuse(format!("{what} is not a valid URL: {}", url_shown(url)));
     }
     Ok(parts)
 }
@@ -688,7 +705,7 @@ fn check_relay_url(url: &str) -> Result<()> {
     if !matches!(parts.scheme.as_str(), "ws" | "wss") || parts.netloc.is_empty() {
         return refuse(format!(
             "relay url must be ws:// or wss://, got {}",
-            py_repr(url)
+            url_shown(url)
         ));
     }
     let loopback = matches!(
@@ -711,7 +728,7 @@ fn check_callback_url(url: &str, allow_remote: bool) -> Result<()> {
     else {
         return refuse(format!(
             "webhook callback_url must be http:// or https://, got {}",
-            py_repr(url)
+            url_shown(url)
         ));
     };
     if parts.netloc.contains('@') {
@@ -798,7 +815,7 @@ fn a2a(data: &Map<String, Value>, load: &Load<'_>) -> Result<A2a> {
         let Some(host) = host else {
             return refuse(format!(
                 "a2a.local_agent_url must be http:// or https://, got {}",
-                py_repr(url)
+                url_shown(url)
             ));
         };
         if parts.netloc.contains('@') {
@@ -807,13 +824,13 @@ fn a2a(data: &Map<String, Value>, load: &Load<'_>) -> Result<A2a> {
         if !is_loopback(&host) {
             return refuse(format!(
                 "a2a.local_agent_url must be loopback, got {}",
-                py_repr(url)
+                url_shown(url)
             ));
         }
         if !parts.port_ok() {
             return refuse(format!(
                 "a2a.local_agent_url has an invalid port: {}",
-                py_repr(url)
+                url_shown(url)
             ));
         }
     }
@@ -1037,7 +1054,7 @@ pub fn directory_url(url: &str, host: &str) -> Result<String> {
     if parts.scheme != "https" && !plain {
         return refuse(format!(
             "directory.url must be https:// (or http:// for a loopback directory), got {}",
-            py_repr(url)
+            url_shown(url)
         ));
     }
     if hostname.is_none()
@@ -1074,7 +1091,7 @@ fn directories(data: &Map<String, Value>) -> Result<Vec<DirectoryConfig>> {
         let Ok(host) = agentconnect_core::identity::canonical_relay_host(&host_raw) else {
             return refuse(format!(
                 "directory.host {} is not a valid host",
-                py_repr(&host_raw)
+                host_shown(&host_raw, false)
             ));
         };
         let texts = list_or(table, "keys")?;
@@ -1169,9 +1186,20 @@ fn resolve_relay(url: &str, host: &str) -> Result<String> {
     if !url.is_empty() {
         check_relay_url(url)?;
     }
+    let mut cut = false;
     let host = if host.is_empty() {
         // The URL's authority without any userinfo (SPEC 8.1.1).
-        let netloc = urlsplit(url).netloc;
+        let Url {
+            netloc,
+            path,
+            query,
+            fragment,
+            ..
+        } = urlsplit(url);
+        // An @ after the authority: a password with a / in it, cut in two.
+        cut = [path, query, fragment]
+            .iter()
+            .any(|part| part.contains('@'));
         netloc
             .rsplit_once('@')
             .map_or(netloc, |(_, h)| h)
@@ -1185,7 +1213,7 @@ fn resolve_relay(url: &str, host: &str) -> Result<String> {
     agentconnect_core::identity::canonical_relay_host(&host).or_else(|_| {
         refuse(format!(
             "relay host {} is not a valid host[:port]",
-            py_repr(&host)
+            host_shown(&host, cut)
         ))
     })
 }
