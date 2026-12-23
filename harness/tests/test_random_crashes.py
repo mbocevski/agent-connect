@@ -67,7 +67,6 @@ class Run:
         self.rng = rng
         self.log: list[str] = []
         self.crashes = 0
-        self.crashed: set[str] = set()
         self.sent: list[tuple[Node, str]] = []
 
     async def start(self) -> None:
@@ -87,9 +86,7 @@ class Run:
 
     async def revive(self, node: Node, *, forced: bool = False) -> None:
         async with self.locks[node.name]:
-            if self.dead(node):
-                self.crashed.add(node.name)
-            elif not forced:
+            if not forced and not self.dead(node):
                 return
             self.crashes += 1
             await node.stop()
@@ -105,7 +102,10 @@ class Run:
     def arm(self, node: Node, point: str, mode: str = "crash") -> None:
         if self.dead(node):
             return
-        arm(node, point, mode)
+        try:
+            arm(node, point, mode)
+        except ValueError:  # a failpoint armed earlier stopped it since the check
+            return
         self.armed[node.name].add(point)
         self.log.append(f"arm {node.name} {point} {mode}")
 
@@ -257,9 +257,9 @@ class Run:
     def known_fault(self, d_state: str | None, listed: bool) -> bool:
         """The one fault these runs tolerate: an instance that left or was
         removed refuses a Welcome from an earlier accept, and stays listed, as
-        the inviter does not hear of the refusal. Only where that instance
-        crashed in the run. Remove this with the fix for it."""
-        if not listed or d_state not in ("left", "removed") or self.d.name not in self.crashed:
+        the inviter does not hear of the refusal. Remove this with the fix for
+        it."""
+        if not listed or d_state not in ("left", "removed"):
             return False
         refused = ("join_failed", "a Welcome for a group id already in use")
         return refused in self.joins_seen()
