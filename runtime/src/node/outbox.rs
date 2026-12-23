@@ -29,7 +29,7 @@
 //! confirms it once the relay takes it, and takes it back if its row fails.
 //! So does this instance's leave proposal ([`super::proposals`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -333,6 +333,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
                 .is_none_or(|group| self.node.holds_in(tx, row, &group)))
         })
         .unwrap_or(true)
+    }
+
+    fn unconfirmed_commits(&self) -> Result<BTreeMap<String, i64>, StorageError> {
+        self.read(outbox::unconfirmed_commits)
     }
 
     /// Judged by the core's own state; a group the store or the core can't
@@ -2721,6 +2725,102 @@ pub(super) mod tests {
         for id in [&first, &second] {
             assert_eq!(row(&node, id)[0], SqlValue::Text("done".into()));
         }
+    }
+
+    /// Commits that went ahead of a queued message while a leave waited for
+    /// its commit: this node's is refused as another member's took the leave
+    /// in, is built again, and the relay answers "not now". The leave no
+    /// longer lets it go first, but MLS seals nothing while it is pending, so
+    /// it still goes ahead of the message. Regression: each waited for the
+    /// other for good, and the group's messages with them.
+    #[tokio::test]
+    async fn a_built_commit_goes_ahead_of_the_messages_once_the_leave_is_in() {
+        for code in ["internal", "over_budget"] {
+            let (_dir, node, group, mut peer) = connected_to_peer().await;
+            let msg_id = queue(&node, &group);
+            let update = json_object! {"intent": json_object! {"type": "update"}};
+            let now = node.now_secs();
+            node.outbox_stored(|tx| outbox::enqueue(tx, "commit", Some(&group), &update, now))
+                .unwrap();
+            peer_leaving(&node, &group);
+            step(&node).await;
+            let relay = async {
+                let first = next(&mut peer).await;
+                assert_eq!(first["env"]["kind"], "commit");
+                let epoch = first["env"]["epoch"].as_u64().unwrap();
+                // Another member's commit takes the leave in.
+                App::new(&node)
+                    .core(&group, |client, g| {
+                        g.discard_pending_commit(client)?;
+                        let msg_id = g.commit_pending_proposals(client)?.msg_id;
+                        g.confirm_pending_commit(client, &msg_id)
+                    })
+                    .unwrap();
+                write(&node, &format!("UPDATE groups SET epoch = {}", epoch + 1));
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": first["env"]["msg_id"], "code": "epoch_conflict", "detail": "", "current_epoch": epoch + 1}),
+                );
+                let again = next(&mut peer).await;
+                assert_eq!(again["env"]["epoch"], json!(epoch + 1), "built again");
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": again["env"]["msg_id"], "code": code, "detail": ""}),
+                );
+                again["env"].clone()
+            };
+            let ((), commit) = tokio::join!(step(&node), relay);
+            node.timer.advance(Duration::from_secs(61));
+            let sent = drained(&node, &mut peer).await;
+            assert_eq!(sent.len(), 2, "{code}: {sent:?}");
+            assert_eq!(sent[0], commit, "{code}: the same commit first");
+            assert_eq!(sent[1]["msg_id"], json!(msg_id), "{code}");
+            assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        }
+    }
+
+    /// What a built commit goes ahead of: every row of its own group that
+    /// isn't built yet, whatever its kind. Not a sealed message, nor another
+    /// group's, and not once it is confirmed, however long its Welcome waits.
+    #[tokio::test]
+    async fn only_an_unconfirmed_commit_goes_ahead_and_only_of_unbuilt_rows() {
+        let (_dir, node, group, _peer) = connected_to_peer().await;
+        let app = |fields: Json| ("app", group.clone(), fields);
+        let env = || json_object! {"v": Json::Number(0.into())};
+        let built = |confirmed: bool| json_object! {"env": env(), "confirmed": confirmed};
+        let first = |front: (&str, String, Json), commit: Json| {
+            write(&node, "DELETE FROM outbox");
+            let mut seqs = [
+                ("front", front),
+                ("commit", ("commit", group.clone(), commit)),
+            ]
+            .map(|(name, (kind, group, payload))| {
+                let seq = node
+                    .outbox_stored(|tx| outbox::enqueue(tx, kind, Some(&group), &payload, 0))
+                    .unwrap();
+                (seq, name)
+            });
+            seqs.sort_unstable();
+            let next = NodeSched { node: &node }.next_row().unwrap().unwrap().seq;
+            seqs.iter().find(|(seq, _)| *seq == next).unwrap().1
+        };
+        let empty = || Json::Object(Vec::new());
+        let sas = json_object! {"sas": json_object! {"run": "r"}};
+        for front in [
+            app(empty()),
+            app(sas),
+            ("proposal", group.clone(), empty()),
+            ("commit", group.clone(), json_object! {"env": Json::Null}),
+        ] {
+            let what = format!("{front:?}");
+            assert_eq!(first(front, built(false)), "commit", "{what}");
+        }
+        let sealed = app(json_object! {"env": env()});
+        assert_eq!(first(sealed, built(false)), "front", "sealed already");
+        let other = ("app", "another group".to_owned(), empty());
+        assert_eq!(first(other, built(false)), "front", "another group's");
+        assert_eq!(first(app(empty()), built(true)), "front", "confirmed");
+        assert_eq!(first(app(empty()), empty()), "front", "not built");
     }
 
     /// The other member of a group of two leaves while a message is queued:

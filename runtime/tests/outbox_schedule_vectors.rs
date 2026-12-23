@@ -6,7 +6,7 @@
 //! scheduling state after each step, to the last bit of every time. The
 //! Python side is `daemon/tests/test_send_vectors.py`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -70,6 +70,11 @@ impl Queue for Host<'_> {
     fn holds(&self, row: &OutboxRow, _group_id: &str) -> bool {
         // A missing `sas` and a null one are the same to the Python side.
         row.kind == "app" && row.payload.get("sas").is_none_or(|s| *s == Json::Null)
+    }
+
+    /// The Python runtime leaves a built commit behind the messages.
+    fn unconfirmed_commits(&self) -> Result<BTreeMap<String, i64>, StorageError> {
+        Ok(BTreeMap::new())
     }
 
     fn awaits_commit(&self, group_id: &str) -> bool {
