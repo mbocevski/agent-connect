@@ -17,7 +17,6 @@ from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.types import Message, Part, Role, SendMessageRequest
 
-import agentconnect_core as ac
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
 from agentconnect.adapter import Delivery
 from agentconnect_harness.a2a_agents import (
@@ -27,8 +26,8 @@ from agentconnect_harness.a2a_agents import (
     a2a_node,
     a2a_of,
 )
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, converged
-from agentconnect_harness.crash import arm, fired, stored, until
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, converged, on_the_store
+from agentconnect_harness.crash import arm, fired, until
 from agentconnect_harness.rust_node import RustNode
 from agentconnect_harness.twin import dump
 
@@ -289,21 +288,21 @@ def connected_by_a_rule(node: Node, gid: str, peer: Node) -> None:
     """Record in the stopped ``node`` that a rule of its human pinned
     ``peer`` and connected it: only the separate-user mode makes such a rule
     over the API."""
-    db = ac.Database(str(node.data_dir / "daemon.sqlite3"), stored(node, "db_key"))
-    now = int(node.clock.now().timestamp())
+    now = str(int(node.clock.now().timestamp()))
     caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
     pins = {"entries": [{"identity": peer.me, "label": None}]}
-    db.execute(
+    on_the_store(
+        node,
         "INSERT INTO trust_rules VALUES ('pinned', 'pinned', 1, ?, ?, ?, 'standard', NULL, ?)",
-        [now, now, json.dumps(caps), json.dumps(pins)],
+        *(now, now, json.dumps(caps), json.dumps(pins)),
     )
-    db.execute(
+    on_the_store(
+        node,
         "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
         "rule_hash, approved_at, mailbox_id) "
         "VALUES (?, ?, 'pinned', 'pin', 'knock', 'r', 'h', ?, ?)",
-        [gid, peer.me, now, peer.mailbox],
+        *(gid, peer.me, now, peer.mailbox),
     )
-    db.close()
 
 
 async def test_what_the_adapter_holds_of_a_revoked_peer_is_gone_after_a_crash(

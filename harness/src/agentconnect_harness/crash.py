@@ -14,8 +14,7 @@ from typing import Any
 
 import agentconnect_core as ac
 from agentconnect.adapter import Event
-from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import WAIT, Cluster, Node, converged
+from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, core_of, on_the_store
 from agentconnect_harness.rust_node import RustNode
 
 Advance = Callable[..., Awaitable[None]]
@@ -36,15 +35,6 @@ def started(node: RustNode) -> ac.Node:
         msg = "the node is stopped"
         raise RuntimeError(msg)
     return node.native
-
-
-def stored(node: Node, name: str) -> bytes:
-    """A secret of ``node``'s keystore, which it holds."""
-    secret = FileKeystore(node.data_dir / "keys").get(name)
-    if secret is None:
-        msg = f"the node keeps no {name}"
-        raise LookupError(msg)
-    return secret
 
 
 async def until(predicate: Callable[[], bool]) -> None:
@@ -97,9 +87,7 @@ async def cut_off(node: Node, point: str) -> int:
     await until(lambda: fired(node, point))
     await node.stop()
     await asyncio.wait_for(node.proxy.wait_no_sessions(), WAIT)
-    db = ac.Database(str(node.data_dir / "daemon.sqlite3"), stored(node, "db_key"))
-    db.execute("UPDATE events SET notified = 0")
-    db.close()
+    on_the_store(node, "UPDATE events SET notified = 0")
     heard = len(node.adapter.events)
     await node.start()
     await node.connected()
@@ -120,12 +108,6 @@ async def told(
     ids = {e.event_id for e in those(node.adapter.events)}
     expect(len(ids) == 1, f"{kind} was told under {len(ids)} ids")
     return dict(those(node.adapter.events)[0].data)
-
-
-def core_of(node: Node) -> ac.Client:
-    """The core state of a stopped node."""
-    path = node.data_dir / "mls.sqlite3"
-    return ac.Client(str(path), stored(node, "instance"), stored(node, "db_key"))
 
 
 async def nothing_left(node: Node) -> None:
