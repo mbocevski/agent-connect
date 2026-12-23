@@ -84,11 +84,10 @@ def test_the_hook_leaves_an_installed_binding_for_the_next_sync_to_rebuild(tmp_p
     binding = tree / "binding"
     (binding / "src" / "agentconnect_core").mkdir(parents=True)
     (binding / "src" / "agentconnect_core" / "__init__.py").write_text("")
-    (binding / "input.txt").write_text("first")
     (binding / "pyproject.toml").write_text(
         '[project]\nname = "agentconnect-core"\nversion = "0"\nrequires-python = ">=3.12"\n'
         '[build-system]\nrequires = ["uv_build"]\nbuild-backend = "uv_build"\n'
-        '[tool.uv]\ncache-keys = [{ file = "pyproject.toml" }, { file = "input.txt" }]\n'
+        '[tool.uv]\ncache-keys = [{ file = "pyproject.toml" }, { env = "AC_BINDING_INPUT" }]\n'
     )
     (tree / "pyproject.toml").write_text(
         '[project]\nname = "tree"\nversion = "0"\nrequires-python = ">=3.12"\n'
@@ -99,6 +98,10 @@ def test_the_hook_leaves_an_installed_binding_for_the_next_sync_to_rebuild(tmp_p
     # The caller's environment and its lock settings (CI freezes every lock).
     theirs = ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_FROZEN", "UV_LOCKED")
     env = {k: v for k, v in os.environ.items() if k not in theirs} | {"UV_OFFLINE": "1"}
+    # What the binding is built from is named by a variable: of a file uv
+    # reads the status change time, which a test can't set, and the macOS
+    # runners keep it in whole seconds.
+    env["AC_BINDING_INPUT"] = "first"
 
     def run(*args: str) -> None:
         subprocess.run(args, cwd=tree, env=env, capture_output=True, check=True)
@@ -111,12 +114,7 @@ def test_the_hook_leaves_an_installed_binding_for_the_next_sync_to_rebuild(tmp_p
     run("uv", "lock")
     run("uv", "sync", "--all-packages", "--frozen")
     first = built()
-    (binding / "input.txt").write_text("changed")
-    # uv records when the newest of these files changed. A file system that
-    # keeps whole seconds (the RAM disk of the macOS runners) would give both
-    # writes the same time.
-    later = (binding / "pyproject.toml").stat().st_mtime + 5
-    os.utime(binding / "input.txt", (later, later))
+    env["AC_BINDING_INPUT"] = "changed"
     run(str(SCRIPT))
     assert built() == first
     run("uv", "sync", "--all-packages", "--frozen")
