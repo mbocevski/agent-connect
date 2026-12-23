@@ -155,7 +155,7 @@ demo-record: demo-image
 
 # The nightly workflow also runs nightly-fuzz for each crate.
 # Nightly tier: mutation testing, quarantined tests, long property runs
-test-nightly: nightly-mutants nightly-py nightly-relay-load
+test-nightly: nightly-mutants nightly-py nightly-crashes nightly-relay-load
 
 # Needs a nightly toolchain and cargo-fuzz. A crash stops it, with the input
 # in <crate>/fuzz/artifacts/<target>/.
@@ -220,6 +220,21 @@ nightly-relay-load:
 
 nightly-py: build-relay-dev
     AC_RUN_QUARANTINE=1 HYPOTHESIS_PROFILE=nightly scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15
+
+# Members send, commit, join and leave while nodes crash and restart, in rounds
+# until the time is up; each round has a seed of its own, which a failure names.
+# Random runs with crashes and restarts, for `minutes`
+nightly-crashes minutes="30": build-relay-dev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    seed=${AC_TEST_SEED:-$RANDOM$RANDOM}
+    end=$((SECONDS + 60 * {{ minutes }}))
+    while ((SECONDS < end)); do
+        echo "nightly-crashes: round with AC_TEST_SEED=$seed"
+        AC_RANDOM_CRASHES=1 AC_TEST_SEED=$seed scripts/ram-tmp.sh uv run --all-packages --frozen \
+            pytest -q -n auto harness/tests/test_random_crashes.py
+        seed=$((seed + 1))
+    done
 
 # Rust branch coverage (non-gating, needs a nightly toolchain)
 cov-rust-branch:

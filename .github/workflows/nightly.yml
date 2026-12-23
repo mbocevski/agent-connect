@@ -192,6 +192,26 @@ jobs:
       - run: uv sync --all-packages
       - run: just nightly-py
 
+  # Random runs with crashes and restarts (non-gating).
+  crashes:
+    runs-on: ubuntu-24.04
+    # The rounds take 30 minutes; the rest is the build.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: just
+      - run: uv sync --all-packages
+      - run: just nightly-crashes 30
+
   # The browser member in headless Chromium (browser-tests.yml).
   browser:
     uses: ./.github/workflows/browser-tests.yml
@@ -235,7 +255,7 @@ jobs:
   # which mutants shard or image failed.
   notify:
     if: always()
-    needs: [platforms, audit, image-scan, mutants, python-long, browser, rust-branch-coverage, links]
+    needs: [platforms, audit, image-scan, mutants, python-long, crashes, browser, rust-branch-coverage, links]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
