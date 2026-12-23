@@ -957,6 +957,28 @@ async def test_a_waiting_take_answers_empty_when_the_node_stops(tmp_path: Path) 
     assert (await take).claim() == ("", [], False)
 
 
+async def test_a_loop_of_takes_ends_with_the_node(tmp_path: Path) -> None:
+    """A take after the stop answers empty at once, so `is_open` has to say
+    by then that the node stopped, or a host's loop would go on for good."""
+    node = _open(tmp_path / "data", holder="mcp")
+    node.start(deliveries=True)
+    queue = node.delivery_queue()
+    open_after: list[bool] = []
+
+    async def host() -> None:
+        while node.is_open:
+            assert (await queue.take(wait_secs=60)).claim() == ("", [], False)
+            open_after.append(node.is_open)
+
+    taking = asyncio.ensure_future(host())
+    await _waiting(queue, 1)
+    await node.stop()
+    await asyncio.wait_for(taking, 5)
+    assert open_after == [False], "one take, and the loop knew why it ended"
+    late = await asyncio.wait_for(queue.take(wait_secs=60), 5)
+    assert late.claim() == ("", [], False)
+
+
 async def test_a_cancelled_take_leases_nothing_and_stops_waiting(tmp_path: Path) -> None:
     node = _open(tmp_path / "data", holder="mcp")
     node.start(deliveries=True)

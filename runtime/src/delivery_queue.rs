@@ -387,9 +387,13 @@ impl<M: Timer> DeliveryQueue<M> {
     /// empty. Choosing and leasing happen with no wait between them, so a
     /// take dropped at any point leases nothing it doesn't return.
     ///
+    /// A closed queue answers at once, whatever the wait: a caller that asks
+    /// again looks first whether its node still runs.
+    ///
     /// # Errors
     ///
-    /// [`QueueError`]: no store, or the store's failure.
+    /// [`QueueError`]: no store, or the store's failure. Not the node's
+    /// stop: that is an empty batch.
     pub async fn take(
         &self,
         ask: &Ask,
@@ -417,8 +421,13 @@ impl<M: Timer> DeliveryQueue<M> {
                 return Ok(Batch::empty());
             }
             let now = self.now();
-            if let Some(batch) = self.lease(ask, limit, now)? {
-                return Ok(batch);
+            match self.lease(ask, limit, now) {
+                Ok(Some(batch)) => return Ok(batch),
+                Ok(None) => {}
+                // The whole stop went by since the queue was found open: as
+                // if it had been found closed.
+                Err(QueueError::Storage(StorageError::Stopped)) => return Ok(Batch::empty()),
+                Err(e) => return Err(e),
             }
             if now >= deadline {
                 return Ok(Batch::empty());

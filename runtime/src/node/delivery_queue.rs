@@ -19,9 +19,8 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueStore for NodeStore<T, M> 
         &self,
         f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        let stopped = || StorageError::Backend("the node is stopped".into());
-        let node = self.0.upgrade().ok_or_else(stopped)?;
-        let lent = node.lend().ok_or_else(stopped)?;
+        let node = self.0.upgrade().ok_or(StorageError::Stopped)?;
+        let lent = node.lend().ok_or(StorageError::Stopped)?;
         lent.databases.store().transaction(|tx| f(tx))
     }
 }

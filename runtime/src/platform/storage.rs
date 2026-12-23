@@ -25,6 +25,10 @@ pub enum StorageError {
     /// The backend failed (I/O, a corrupt page, a SQL error).
     #[error("storage: {0}")]
     Backend(String),
+    /// The node has stopped and let go of its store. Nothing is wrong with
+    /// the store: nothing was read or written.
+    #[error("storage: the node is stopped")]
+    Stopped,
     /// The caller's transaction gave up; nothing it wrote is kept.
     #[error("transaction aborted: {0}")]
     Aborted(String),

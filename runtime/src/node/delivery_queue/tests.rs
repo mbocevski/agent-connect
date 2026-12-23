@@ -937,3 +937,73 @@ async fn the_queues_debug_shows_no_lease() {
     let shown = format!("{queue:?}");
     assert!(!shown.contains(&batch.lease), "{shown}");
 }
+
+/// The node's store, whose first call comes only once the whole stop is through.
+struct StoppedMeanwhile {
+    store: NodeStore<NativeTransport, ManualTimer>,
+    node: Arc<TestNode>,
+}
+
+impl QueueStore for StoppedMeanwhile {
+    fn tx(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(self.node.stop());
+            });
+        });
+        self.store.tx(f)
+    }
+}
+
+/// A take that found the queue open, and reaches the store only after the
+/// node stopped, answers empty like one that was waiting. An ack still
+/// fails: nothing was taken off the queue.
+#[tokio::test(flavor = "current_thread")]
+async fn a_take_the_stop_overtakes_answers_empty() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    queue.bind_store(Arc::new(StoppedMeanwhile {
+        store: NodeStore(Arc::downgrade(&node)),
+        node: Arc::clone(&node),
+    }));
+    let batch = take_now(&queue).await;
+    assert!(batch.lease.is_empty() && batch.items.is_empty() && !batch.more);
+    assert!(node.databases().is_none(), "the stop was through");
+    let refused = queue.ack("lease", &[1]).unwrap_err();
+    assert_eq!(refused.to_string(), "storage: the node is stopped");
+}
+
+/// A store that fails each call.
+struct Fails(fn() -> StorageError);
+
+impl QueueStore for Fails {
+    fn tx(
+        &self,
+        _: &mut dyn FnMut(&mut dyn Tx) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        Err((self.0)())
+    }
+}
+
+/// Any other failure of the store is the take's error, also one that says
+/// the same as a stop, and also while the queue closes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_store_that_fails_fails_the_take() {
+    let (_dir, _node, queue, _timer) = queue_at(1_735_689_600);
+    let failures: [fn() -> StorageError; 3] = [
+        || StorageError::Backend("disk I/O error".into()),
+        || StorageError::Backend("the node is stopped".into()),
+        || StorageError::Corrupt("queue.payload".into()),
+    ];
+    for failure in failures {
+        queue.bind_store(Arc::new(Fails(failure)));
+        let taken = queue.take(&Ask::default(), std::future::pending()).await;
+        assert_eq!(taken.unwrap_err().to_string(), failure().to_string());
+    }
+}
