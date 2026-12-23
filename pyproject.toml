@@ -74,6 +74,8 @@ known-first-party = [
 
 [tool.ty.environment]
 python-version = "3.12"
+# The binding's stub from this checkout, installed or not (scripts/hooks/ty-check.sh).
+extra-paths = ["core-py/python"]
 
 [tool.ty.src]
 include = [
