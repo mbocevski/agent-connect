@@ -604,10 +604,11 @@ mod tests {
     }
 
     /// The relay takes an invite's registration, and answers it only once
-    /// `release` is told.
+    /// `release` is told; with `revoke`, a revoke only once that is told.
     struct Slow {
         relay: MemoryTransport,
         release: tokio::sync::Notify,
+        revoke: Option<tokio::sync::Notify>,
     }
 
     impl Transport for Slow {
@@ -624,11 +625,14 @@ mod tests {
             if request.method == "POST" {
                 self.release.notified().await;
             }
+            if let Some(revoke) = self.revoke.as_ref().filter(|_| request.method == "DELETE") {
+                revoke.notified().await;
+            }
             self.relay.request(request).await
         }
     }
 
-    fn slow() -> Arc<Slow> {
+    fn slow(revoke: bool) -> Arc<Slow> {
         let (relay, _links) = MemoryTransport::new(|_: &HttpRequest| {
             Ok(HttpResponse {
                 status: 200,
@@ -639,6 +643,7 @@ mod tests {
         Arc::new(Slow {
             relay,
             release: tokio::sync::Notify::new(),
+            revoke: revoke.then(tokio::sync::Notify::new),
         })
     }
 
@@ -649,7 +654,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_revoke_wins_over_a_registration_still_running() {
         for (close, cut) in [(false, false), (true, false), (false, true), (true, true)] {
-            let slow = slow();
+            let slow = slow(false);
             let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
             let keys = Arc::new(MemoryKeyStore::new());
             let (_dir, node, group) = node_over(
@@ -710,6 +715,77 @@ mod tests {
             assert!(!node.invites_host().registering(&id));
             assert_eq!(row()[1], SqlValue::Text("revoking".into()));
         }
+    }
+
+    /// A connect that finds an invite this run is registering, next to one an
+    /// earlier run left, and gets to it only once its registration ended:
+    /// it is open and its link handed out, so it stays; the other is revoked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_keeps_an_invite_registered_while_it_revokes_another() {
+        let slow = slow(true);
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let keys = Arc::new(MemoryKeyStore::new());
+        let (_dir, node, group) = node_over(
+            Arc::clone(&clock),
+            Arc::new(ManualTimer::new(clock)),
+            Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
+            Arc::clone(&slow),
+        );
+        let now = node.now_secs();
+        node.tx(|tx| {
+            crate::store::invites::add_invite(
+                tx,
+                &NewInvite {
+                    invite_id: "left",
+                    group_id: &group,
+                    expires_at: now + 600,
+                    max_uses: 1,
+                    status: "registering",
+                    replica: false,
+                    instance: None,
+                    pinned_only: false,
+                    no_fallback: false,
+                    or_introduced: false,
+                },
+                now - 60,
+            )
+        })
+        .unwrap();
+        let secret = node.event_rng().array::<32>().unwrap();
+        keys.put("invite/left", &secret).unwrap();
+
+        let options = body(&json!({}));
+        let mut creating = Box::pin(node.create_invite(&Caller::Agent, &group, &options));
+        assert!(futures_util::poll!(&mut creating).is_pending());
+        let mut connected = Box::pin(node.on_connected());
+        assert!(futures_util::poll!(&mut connected).is_pending());
+        slow.release.notify_one();
+        let made = Value::from(&creating.await.unwrap());
+        let id = made["invite_id"].as_str().unwrap();
+        slow.revoke.as_ref().unwrap().notify_one();
+        assert!(
+            futures_util::poll!(&mut connected).is_ready(),
+            "a revoke more"
+        );
+
+        let state = |id: &str| {
+            node.stored(|tx| crate::store::invites::invite(tx, id))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(state(id).status, "open");
+        assert!(keys.get(&format!("invite/{id}")).unwrap().is_some());
+        assert_eq!(state("left").status, "revoked");
+        assert!(keys.get("invite/left").unwrap().is_none());
+        let revoked: Vec<String> = slow
+            .relay
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "DELETE")
+            .map(|r| r.url)
+            .collect();
+        assert_eq!(revoked.len(), 1);
+        assert!(revoked[0].ends_with("/v0/invites/left"), "{revoked:?}");
     }
 
     /// Revoking an invite revokes it at the relay, marks it, and forgets

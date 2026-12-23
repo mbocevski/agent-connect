@@ -754,6 +754,16 @@ pub async fn abandon_unregistered_invites<H: InviteApiHost + ?Sized>(
         if host.registering(invite_id) {
             continue; // a registration in progress in this run
         }
+        // One of this run's may have ended since the list was read, and its
+        // link be handed out. Nothing opens this one after the read below: an
+        // invite is opened by its registration alone, which has its id in the
+        // set from before the row is there until after it is open.
+        if host
+            .invite(invite_id)?
+            .is_none_or(|i| i.status != "registering")
+        {
+            continue;
+        }
         if !revoked_after_failed_registration(host, invite_id).await {
             continue;
         }
