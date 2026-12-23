@@ -19,6 +19,10 @@ import agentconnect_core as ac
 #: Far below the 30 s a request waits for the relay's answer.
 PROMPT_SECS = 10
 
+#: The 25 rounds of a race, in tests of their own: a round opens a node, which
+#: takes up to 0.4 s on a busy macOS runner, and all in one took 10 s there.
+PARTS, ROUNDS = 5, 5
+
 
 class SilentRelay:
     """A relay on loopback that takes every connection, reads what it is
@@ -107,6 +111,11 @@ class Host:
         return json.loads(data)
 
 
+@pytest.fixture(params=range(PARTS))
+def part() -> None:
+    """Runs a race's test once for each part of its rounds."""
+
+
 @pytest.fixture
 async def host(tmp_path: Path, relay: SilentRelay) -> AsyncIterator[Host]:
     started = Host(tmp_path / "data", relay)
@@ -175,6 +184,7 @@ async def test_a_call_after_the_stop_is_refused(host: Host) -> None:
         await asyncio.wait_for(asyncio.shield(stopping), PROMPT_SECS)
 
 
+@pytest.mark.usefixtures("part")
 async def test_a_call_racing_a_stop_ends_with_it(
     tmp_path: Path, relay: SilentRelay, callers: ThreadPoolExecutor
 ) -> None:
@@ -182,7 +192,7 @@ async def test_a_call_racing_a_stop_ends_with_it(
     waiting for the relay, the call returns, the stop ends, and the data
     directory opens again."""
     data = tmp_path / "data"
-    for _ in range(25):
+    for _ in range(ROUNDS):
         host = Host(data, relay)
         together = threading.Barrier(5)
 
@@ -199,6 +209,7 @@ async def test_a_call_racing_a_stop_ends_with_it(
                 done.result(timeout=PROMPT_SECS)
 
 
+@pytest.mark.usefixtures("part")
 async def test_calls_racing_two_stops_end_before_either_does(
     tmp_path: Path, relay: SilentRelay, callers: ThreadPoolExecutor
 ) -> None:
@@ -206,7 +217,7 @@ async def test_calls_racing_two_stops_end_before_either_does(
     second waits for the first, so once either has ended the data directory
     opens again."""
     data = tmp_path / "data"
-    for _ in range(25):
+    for _ in range(ROUNDS):
         host = Host(data, relay)
         together = threading.Barrier(5)
 
