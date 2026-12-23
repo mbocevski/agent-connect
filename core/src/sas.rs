@@ -166,9 +166,16 @@ pub fn code_info(epoch: u64, a: &Participant<'_>, b: &Participant<'_>) -> Result
 }
 
 /// The code of one completed run: 48 bits, rendered as emoji or decimal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sas {
     bytes: [u8; 6],
+}
+
+/// Without the code, which is for the two humans who compare it.
+impl fmt::Debug for Sas {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sas(..)")
+    }
 }
 
 impl Sas {
@@ -254,6 +261,12 @@ mod tests {
         assert!(dbg.contains(&id) && dbg.contains("instance_id: 7"));
         assert!(!dbg.contains("nonce"));
         assert!(!dbg.contains(&format!("{:?}", &nonce[..4])));
+    }
+
+    #[test]
+    fn a_code_prints_without_its_bytes() {
+        let bytes: [u8; 6] = Rng::for_test("sas-debug").array().unwrap();
+        assert_eq!(format!("{:?}", Sas { bytes }), "Sas(..)");
     }
 
     #[test]

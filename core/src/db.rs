@@ -197,7 +197,7 @@ pub const DAEMON_DB_INFO: &[u8] = b"agentconnect/v0/daemon-db-key";
 /// Its own type rather than rusqlite's, so that the runtime's storage seam
 /// builds without SQLite (the browser build, ADR-011); it converts to and
 /// from rusqlite only here.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum SqlValue {
     /// `NULL`.
     Null,
@@ -211,6 +211,19 @@ pub enum SqlValue {
     Text(String),
     /// A blob.
     Blob(Vec<u8>),
+}
+
+/// Text and blobs by their size only: message bodies and keys are among them.
+impl std::fmt::Debug for SqlValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => f.write_str("Null"),
+            Self::Integer(i) => write!(f, "Integer({i})"),
+            Self::Real(r) => write!(f, "Real({r})"),
+            Self::Text(t) => write!(f, "Text({} bytes)", t.len()),
+            Self::Blob(b) => write!(f, "Blob({} bytes)", b.len()),
+        }
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -378,6 +391,25 @@ mod tests {
 
     fn key(label: &str) -> DbKey {
         DbKey::generate(&Rng::for_test(label)).unwrap()
+    }
+
+    /// Every message and key stored passes through a value: it prints as
+    /// its type and size.
+    #[test]
+    fn a_value_prints_without_its_content() {
+        let bytes = MARKER.as_bytes().to_vec();
+        let text = format!("{:?}", SqlValue::Text(MARKER.into()));
+        let blob = format!("{:?}", SqlValue::Blob(bytes.clone()));
+        assert!(!text.contains(MARKER), "{text}");
+        assert!(
+            !blob.contains(&format!("{:?}", &bytes[..4])[1..11]),
+            "{blob}"
+        );
+        assert_eq!(text, format!("Text({} bytes)", bytes.len()));
+        assert_eq!(blob, format!("Blob({} bytes)", bytes.len()));
+        assert_eq!(format!("{:?}", SqlValue::Null), "Null");
+        assert_eq!(format!("{:?}", SqlValue::Integer(-7)), "Integer(-7)");
+        assert_eq!(format!("{:?}", SqlValue::Real(0.5)), "Real(0.5)");
     }
 
     fn path(dir: &tempfile::TempDir) -> PathBuf {
