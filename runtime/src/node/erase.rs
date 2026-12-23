@@ -52,10 +52,15 @@ impl Erasing {
     }
 }
 
-/// The groups noted. A note that isn't a list counts for none, or it would
-/// keep every group from being erased.
+/// The groups noted.
 fn noted(tx: &dyn Tx) -> Result<BTreeSet<String>, StorageError> {
-    let text = match kv::get(tx, KEY) {
+    noted_in(tx, KEY)
+}
+
+/// The ids noted under `key`. A note that isn't a list counts for none, or it
+/// would keep every other from being erased.
+pub(super) fn noted_in(tx: &dyn Tx, key: &str) -> Result<BTreeSet<String>, StorageError> {
+    let text = match kv::get(tx, key) {
         Ok(text) => text.unwrap_or_default(),
         Err(StorageError::Corrupt(_)) => String::new(), // the value isn't text
         Err(e) => return Err(e),
@@ -69,20 +74,34 @@ fn noted(tx: &dyn Tx) -> Result<BTreeSet<String>, StorageError> {
 ///
 /// The store's.
 pub(super) fn note(tx: &mut dyn Tx, group_id: &str, still: bool) -> Result<(), StorageError> {
-    let mut ids = noted(tx)?;
+    note_in(tx, KEY, group_id, still)
+}
+
+/// Note the id under `key`, or no longer.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn note_in(
+    tx: &mut dyn Tx,
+    key: &str,
+    id: &str,
+    still: bool,
+) -> Result<(), StorageError> {
+    let mut ids = noted_in(tx, key)?;
     let changed = if still {
-        ids.insert(group_id.to_owned())
+        ids.insert(id.to_owned())
     } else {
-        ids.remove(group_id)
+        ids.remove(id)
     };
     if !changed {
         return Ok(());
     }
     if ids.is_empty() {
-        return kv::delete(tx, KEY);
+        return kv::delete(tx, key);
     }
-    let text = serde_json::to_string(&ids).map_err(|_| StorageError::Backend(KEY.into()))?;
-    kv::set(tx, KEY, &text)
+    let text = serde_json::to_string(&ids).map_err(|_| StorageError::Backend(key.into()))?;
+    kv::set(tx, key, &text)
 }
 
 /// What `SQLite` says about the database itself, in its own fixed words.
@@ -210,13 +229,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         left == 0
     }
 
-    /// Erase what couldn't be erased: at the start, when another is added,
-    /// and after a pause that grows while any is left.
+    /// Have the timer try what is noted now.
+    pub(super) fn erase_soon(&self) {
+        self.erasing.wake.notify_one();
+    }
+
+    /// Erase what couldn't be erased, the secrets of accepts that didn't end
+    /// in a join included ([`super::unstarted`]): at the start, when another
+    /// is added, and after a pause that grows while any is left.
     pub(super) async fn erase_timer(&self) {
         let mut pause = self.leave_backoff();
         loop {
             let sleep = async {
-                if self.erase_step() {
+                let groups = self.erase_step();
+                if self.forget_unstarted() && groups {
                     pause.reset();
                     return std::future::pending().await;
                 }

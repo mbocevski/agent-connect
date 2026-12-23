@@ -93,6 +93,8 @@ a removal among them, don't wait for it. An invite's or a
 join's secret that the keystore can't delete yet (a locked keyring, a
 failing disk) is kept for later and deleted on a later housekeeping pass,
 once it can be; one that keeps failing holds up no other housekeeping.
+If accepting an invite fails or is cut off by a crash before the join is
+recorded, the link's secret is deleted too, at once or at the next start.
 While the keyring stays locked the runtime never catches
 up, so leave timeouts don't fire until it opens.
 

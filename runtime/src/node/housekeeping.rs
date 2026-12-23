@@ -226,6 +226,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// The join secrets' lock, for a sweep: a join being started is waited
+    /// for.
+    pub(super) fn sweeping_join_secrets(&self) -> MutexGuard<'_, ()> {
+        match self.invites.join_secrets.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(blocked) = super::lock(&self.invites.hooks.blocked).as_ref() {
+                    let _ = blocked.send("blocked");
+                }
+                super::lock(&self.invites.join_secrets)
+            }
+        }
+    }
+
     /// Delete the secrets of joins that ended (`_forget_join_secrets`,
     /// SPEC §6.3): each joined, failed or expired join's `join/<invite_id>`;
     /// a pending join's stays. One the keystore can't delete now is kept
@@ -239,17 +255,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The store's, or a name the keystore refuses (a bug): the secrets
     /// after it wait for the next call.
     pub(super) fn forget_join_secrets(&self) -> Result<(), Failure> {
-        let _sweeping = match self.invites.join_secrets.try_lock() {
-            Ok(held) => held,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                if let Some(blocked) = super::lock(&self.invites.hooks.blocked).as_ref() {
-                    let _ = blocked.send("blocked");
-                }
-                super::lock(&self.invites.join_secrets)
-            }
-        };
+        let _sweeping = self.sweeping_join_secrets();
         let host = Housekeeper(self);
         for invite_id in host.tx(|tx| invites::joined_invites(tx))? {
             expire::forget_secret(&host, &format!("join/{invite_id}"))?;

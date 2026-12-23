@@ -37,7 +37,8 @@ pub(super) struct InviteState {
     pub(super) registering: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Held while a join's secret is kept and its row added
     /// ([`InviteApiHost::start_join`]), and while the secrets of ended joins
-    /// are read and deleted ([`Node::forget_join_secrets`]): a sweep that
+    /// ([`Node::forget_join_secrets`]) and of accepts that ended in none
+    /// ([`Node::forget_unstarted`]) are read and deleted: a sweep that
     /// read an invite's old join as ended never deletes the secret of the
     /// same invite accepted again. Taken before any store transaction.
     pub(super) join_secrets: std::sync::Mutex<()>,
@@ -48,8 +49,8 @@ pub(super) struct InviteState {
 
 /// Test hooks into the join secrets' steps: `between` runs once inside
 /// [`InviteApiHost::start_join`], after the secret is kept and before the
-/// join is added; `blocked` hears when a sweep of the ended joins'
-/// secrets waits for a join being started.
+/// join is added; `blocked` hears when a sweep of the join secrets waits
+/// for a join being started.
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct JoinSecretHooks {
@@ -287,6 +288,8 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
                     return Ok(false);
                 }
             }
+            // The join holds its secret from here on.
+            super::unstarted::note(tx, invite_id, false)?;
             invites::add_join(tx, invite_id, meta, display_name, now).map(|()| true)
         })?;
         if added {
@@ -309,6 +312,9 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         Err(GroupError::Refused(crate::invites::too_many_joins()))
     }
 
+    /// The invite is noted before its secret is kept ([`super::unstarted`]):
+    /// a crash or a failure before the join is added leaves the note, and the
+    /// secret is deleted by it.
     fn start_join(
         &self,
         invite_id: &str,
@@ -317,12 +323,19 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         display_name: &str,
     ) -> Result<(), GroupError> {
         let _started = super::lock(&self.node.invites.join_secrets);
-        self.put_secret(&format!("join/{invite_id}"), url.as_bytes())?;
-        #[cfg(test)]
-        if let Some(between) = super::lock(&self.node.invites.hooks.between).take() {
-            between();
+        self.node.note_unstarted(invite_id)?;
+        let started = (|| {
+            self.put_secret(&format!("join/{invite_id}"), url.as_bytes())?;
+            #[cfg(test)]
+            if let Some(between) = super::lock(&self.node.invites.hooks.between).take() {
+                between();
+            }
+            self.add_join(invite_id, meta, display_name)
+        })();
+        if started.is_err() {
+            self.node.erase_soon();
         }
-        self.add_join(invite_id, meta, display_name)
+        started
     }
 
     fn new_msg_id(&self) -> String {
