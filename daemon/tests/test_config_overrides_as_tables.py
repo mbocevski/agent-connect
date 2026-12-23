@@ -103,7 +103,7 @@ def test_the_source_of_a_config_makes_it_again(tmp_path: Path, rng: random.Rando
     password = f"password-{rng.getrandbits(128):032x}"
     path = tmp_path / "config.toml"
     path.write_text(
-        f'[relay]\nurl = "wss://user:{password}@relay.example.org/v0/ws"\n'
+        f'[relay]\nurl = "wss://relay.example.org/v0/ws?token={password}"\n'
         '[daemon]\ndisplay_name = "from-file"\n',
         encoding="utf-8",
     )
@@ -116,7 +116,7 @@ def test_the_source_of_a_config_makes_it_again(tmp_path: Path, rng: random.Rando
     assert config == load_config(path, ENV, **overrides)
     again = config_from_tables(source.tables, source.root_owned, source.path, source.environ)
     assert again == config
-    # A URL may carry a password, and a variable anything: neither is shown.
+    # A URL may carry a token, and a variable anything: neither is shown.
     assert password not in repr(source)
     assert "env.example.org" not in repr(source)
     # With no file read, the path is still the one relative values are from.

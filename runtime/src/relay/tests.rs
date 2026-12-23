@@ -889,7 +889,7 @@ impl crate::platform::Transport for Hanging {
 fn a_relay_url_is_secure_unless_the_relay_is_this_machine() {
     for ok in [
         "wss://relay.example.org/v0/ws",
-        "wss://user@relay.example.org:8443/v0/ws",
+        "wss://relay.example.org:8443/v0/ws",
         "ws://localhost:8080/v0/ws",
         "ws://127.0.0.1:8080/v0/ws",
         "ws://[::1]:8080/v0/ws",
@@ -903,6 +903,9 @@ fn a_relay_url_is_secure_unless_the_relay_is_this_machine() {
         "ws://localhost.example.org/v0/ws",
         "https://relay.example.org/v0/ws",
         "wss:///v0/ws",
+        "wss://user@relay.example.org:8443/v0/ws",
+        "ws://user:pw@127.0.0.1:8080/v0/ws",
+        "wss://user:12/pw@relay.example.org/v0/ws",
         "relay.example.org",
     ] {
         assert_eq!(
@@ -1300,6 +1303,13 @@ fn a_refused_relay_url_shows_no_userinfo_path_or_query() {
     for hidden in ["user", "pw", "/v0", "t=x"] {
         assert!(!err.contains(hidden), "{err}");
     }
+    let err = check_relay_url("wss://user:pw@relay.example.org", "wss", "ws")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "bad_relay_url: a user name or password, or an @, isn't supported: wss://relay.example.org"
+    );
     let err = check_relay_url("ws://user:pw/1@relay.example.org", "wss", "ws")
         .unwrap_err()
         .to_string();

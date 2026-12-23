@@ -333,10 +333,9 @@ fn url_shown(url: &str) -> String {
 }
 
 /// A refused host as an error quotes it: a placeholder when it holds what
-/// only a URL does, so perhaps a password or a token; or when it is `cut`
-/// from a URL inside its password.
-fn host_shown(host: &str, cut: bool) -> String {
-    if cut || host.contains(['@', '\u{fe6b}', '\u{ff20}', '/', '\\', '?', '#']) {
+/// only a URL does, so perhaps a password or a token.
+fn host_shown(host: &str) -> String {
+    if host.contains(['@', '\u{fe6b}', '\u{ff20}', '/', '\\', '?', '#']) {
         py_repr("<redacted>")
     } else {
         py_repr(host)
@@ -707,6 +706,12 @@ fn check_relay_url(url: &str) -> Result<()> {
             "relay url must be ws:// or wss://, got {}",
             url_shown(url)
         ));
+    }
+    // Anywhere: a password with a `/` in it puts its @ after the host.
+    if url.contains('@') {
+        return refuse(
+            "a user name or password, or an @, in relay.url (AC_RELAY_URL) isn't supported",
+        );
     }
     let loopback = matches!(
         parts.hostname().as_deref(),
@@ -1091,7 +1096,7 @@ fn directories(data: &Map<String, Value>) -> Result<Vec<DirectoryConfig>> {
         let Ok(host) = agentconnect_core::identity::canonical_relay_host(&host_raw) else {
             return refuse(format!(
                 "directory.host {} is not a valid host",
-                host_shown(&host_raw, false)
+                host_shown(&host_raw)
             ));
         };
         let texts = list_or(table, "keys")?;
@@ -1186,24 +1191,9 @@ fn resolve_relay(url: &str, host: &str) -> Result<String> {
     if !url.is_empty() {
         check_relay_url(url)?;
     }
-    let mut cut = false;
     let host = if host.is_empty() {
-        // The URL's authority without any userinfo (SPEC 8.1.1).
-        let Url {
-            netloc,
-            path,
-            query,
-            fragment,
-            ..
-        } = urlsplit(url);
-        // An @ after the authority: a password with a / in it, cut in two.
-        cut = [path, query, fragment]
-            .iter()
-            .any(|part| part.contains('@'));
-        netloc
-            .rsplit_once('@')
-            .map_or(netloc, |(_, h)| h)
-            .to_owned()
+        // The URL's authority (SPEC 8.1.1): it has no userinfo.
+        urlsplit(url).netloc.to_owned()
     } else {
         host.to_owned()
     };
@@ -1213,7 +1203,7 @@ fn resolve_relay(url: &str, host: &str) -> Result<String> {
     agentconnect_core::identity::canonical_relay_host(&host).or_else(|_| {
         refuse(format!(
             "relay host {} is not a valid host[:port]",
-            host_shown(&host, cut)
+            host_shown(&host)
         ))
     })
 }

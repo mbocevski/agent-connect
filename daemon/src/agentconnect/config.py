@@ -450,7 +450,10 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "relay.url",
         "relay_url",
         "required",
-        "Relay base URL. `wss://`, or `ws://` for a loopback relay only. A remote relay "
+        "Relay base URL. `wss://`, or `ws://` for a loopback relay only. A user name "
+        "or password in it, or an `@` anywhere, is refused: a relay behind "
+        "basic authentication isn't supported. "
+        "A remote relay "
         "is reached through the HTTP proxy the environment names, if any: the WebSocket "
         "takes `WSS_PROXY`, then `SOCKS_PROXY`, then `HTTPS_PROXY`; REST requests take "
         "`HTTPS_PROXY`, then `ALL_PROXY`. `NO_PROXY` names hosts reached directly (each "
@@ -902,11 +905,10 @@ def url_origin(url: str) -> str:
     return f"{scheme}://{authority}" if _HOST_PORT.fullmatch(authority) else "<redacted>"
 
 
-def _host_shown(host: str, *, cut: bool = False) -> str:
+def _host_shown(host: str) -> str:
     """``host`` as an error quotes it: a placeholder when it holds what only a
-    URL does, so perhaps a password or a token; or when it is ``cut`` from a
-    URL inside its password."""
-    return "<redacted>" if cut or re.search("[@\ufe6b\uff20/\\\\?#]", host) else host
+    URL does, so perhaps a password or a token."""
+    return "<redacted>" if re.search("[@\ufe6b\uff20/\\\\?#]", host) else host
 
 
 def _split(url: str, what: str) -> SplitResult:
@@ -941,6 +943,10 @@ def _check_relay_url(url: str) -> str:
     parts = _split(url, "relay url")
     if parts.scheme not in ("ws", "wss") or not parts.netloc:
         msg = f"relay url must be ws:// or wss://, got {url_origin(url)!r}"
+        raise ConfigError(msg)
+    # Anywhere: a password with a `/` in it puts its @ after the host.
+    if "@" in url:
+        msg = "a user name or password, or an @, in relay.url (AC_RELAY_URL) isn't supported"
         raise ConfigError(msg)
     if parts.scheme == "ws" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
         msg = "plain ws:// is only allowed for loopback relays"
@@ -1390,18 +1396,14 @@ def _resolve_relay(values: dict[str, Any]) -> None:
     relay is configured (``Config.require_relay`` rejects that where one is needed)."""
     if values["relay_url"]:
         values["relay_url"] = _check_relay_url(values["relay_url"])
-    cut = False
     if not values["relay_host"]:
-        # The URL's authority without any userinfo (SPEC 8.1.1).
-        parts = urlsplit(values["relay_url"])
-        values["relay_host"] = parts.netloc.rpartition("@")[2]
-        # An @ after the authority: a password with a / in it, cut in two.
-        cut = "@" in parts.path + parts.query + parts.fragment
+        # The URL's authority (SPEC 8.1.1): it has no userinfo.
+        values["relay_host"] = urlsplit(values["relay_url"]).netloc
     if values["relay_host"]:
         try:
             values["relay_host"] = ac.canonical_relay_host(values["relay_host"])
         except ac.AgentConnectError:
-            shown = _host_shown(values["relay_host"], cut=cut)
+            shown = _host_shown(values["relay_host"])
             msg = f"relay host {shown!r} is not a valid host[:port]"
             raise ConfigError(msg) from None
 

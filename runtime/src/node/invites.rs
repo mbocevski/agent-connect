@@ -855,6 +855,16 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (400, "wrong_relay"));
+        // A link's relay with a login in it: the link is refused, no more.
+        let login = url.replace("relay.test", "user:hidden@relay.test");
+        let e = w
+            .node
+            .inspect_invite(&Caller::Agent, &body(&json!({"url": login})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "bad_request"));
+        assert!(e.message.contains("user name or password"), "{}", e.message);
+        assert!(!e.message.contains("hidden"), "{}", e.message);
         answer(&w, 404, json!({"code": "invite_not_open"}));
         let e = w
             .node

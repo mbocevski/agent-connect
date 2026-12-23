@@ -1541,10 +1541,7 @@ def valid_cases() -> list[dict[str, Any]]:
     return [
         case("no file: every default", {}),
         case("a wss relay; the host from the URL", {"relay": {"url": "wss://Relay.Example.org"}}),
-        case(
-            "a relay URL with userinfo and a port: the host drops the userinfo",
-            {"relay": {"url": "wss://user@relay.example.org:8443/"}},
-        ),
+        case("a relay URL with a port", {"relay": {"url": "wss://relay.example.org:8443/"}}),
         case("a plain ws relay on loopback", {"relay": {"url": "ws://127.0.0.1:8080"}}),
         case("plain ws to ::1", {"relay": {"url": "ws://[::1]:9000"}}),
         case(
@@ -1928,6 +1925,9 @@ def differential_cases() -> list[dict[str, Any]]:
         "http://127.0.0.1:99999/?t=a",
     ]:
         out.append(case(f"a2a, hidden: {u!r}", {"a2a": {"local_agent_url": u}}))
+    for u in ["http://user:pw@d.example.org", "https://user:pw@d.example.org\x01"]:
+        entry = {"host": "d.example.org", "keys": [_key(1001)], "url": u}
+        out.append(case(f"directory, hidden: {u!r}", {"directory": [entry]}))
     for i, u in enumerate(
         [
             "http://127.0.0.1:8808/",

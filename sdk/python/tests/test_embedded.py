@@ -134,6 +134,14 @@ def test_a_refused_relay_is_shown_without_its_password() -> None:
     assert pw not in str(e.value)
 
 
+def test_a_relay_with_a_login_is_refused() -> None:
+    pw = secrets.token_hex(8)
+    with pytest.raises(AgentConnectError, match="isn't supported") as e:
+        configure(relay=f"wss://u:{pw}@relay.example.org")
+    assert e.value.code == "bad_config"
+    assert pw not in str(e.value)
+
+
 def test_a_relay_is_required() -> None:
     with pytest.raises(AgentConnectError, match=r"relay\.url is required") as e:
         configure(relay=None)

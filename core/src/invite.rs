@@ -378,6 +378,11 @@ fn is_loopback(host: &str) -> bool {
 }
 
 fn check_host(host: &str) -> Result<()> {
+    if host.contains('@') {
+        return Err(Error::InvalidInviteUrl(
+            "a user name or password isn't supported",
+        ));
+    }
     let ok = !host.is_empty()
         && host.len() <= 253
         && host
