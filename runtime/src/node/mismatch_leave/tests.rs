@@ -1201,3 +1201,56 @@ async fn the_timer_passes_when_woken_and_when_due() {
     assert!(!task.is_finished(), "a failed pass doesn't end it");
     task.abort();
 }
+
+/// Not a mismatch, but it needs a peer that may remove this node: its removal
+/// merges just before a message is sealed. The message fails at once, not
+/// after a backoff, and not as one nobody is left to receive (a control isn't
+/// asked that).
+#[tokio::test]
+async fn a_message_whose_sender_was_just_removed_fails_at_once() {
+    for kind in ["control.capabilities", "a2a.message"] {
+        just_removed(kind).await;
+    }
+}
+
+async fn just_removed(kind: &str) {
+    let mut w = World::new().await;
+    let me = w.node.me();
+    let out = w.theirs.remove(&w.them, &me).unwrap();
+    let removal = w.commit(&out);
+    let payload = json_object! {
+        "msg_id": "m-out",
+        "inner": json_object! {"kind": kind, "body": Json::Null},
+    };
+    w.node
+        .tx(|tx| crate::store::outbox::enqueue(tx, "app", Some(&w.id), &payload, 0))
+        .unwrap();
+    let (databases, id) = (w.node.databases().unwrap(), w.theirs.group_id().to_vec());
+    let sender = w.them.instance().mailbox_id();
+    let removed = std::sync::atomic::AtomicBool::new(false);
+    *w.node.outbox.epoch_read.lock().unwrap() = Some(Box::new(move || {
+        if !removed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let client = databases.client().lock().unwrap();
+            let mut group = client.load_group(&id).unwrap().unwrap();
+            let ct = b64_decode(removal["ct"].as_str().unwrap(), "ct").unwrap();
+            group.process_from(&client, &sender, &ct).unwrap();
+            assert!(!group.is_active());
+        }
+    }));
+    crate::node::outbox::tests::step(&w.node).await;
+    assert_eq!(
+        query(&w.node, "SELECT state FROM outbox WHERE kind = 'app'"),
+        [[SqlValue::Text("failed".into())]],
+        "{kind}"
+    );
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT data FROM events WHERE type = 'send_failed'"
+        ),
+        [[SqlValue::Text(
+            r#"{"msg_id": "m-out", "code": "failed"}"#.into()
+        )]],
+        "{kind}"
+    );
+}

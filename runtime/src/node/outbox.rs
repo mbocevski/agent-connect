@@ -67,6 +67,10 @@ pub(super) fn unit(rng: &Rng) -> f64 {
 /// What the outbox worker keeps on the node.
 pub(super) struct OutboxState {
     sched: Mutex<Scheduler>,
+    /// Called each time a message's run has read its group's epoch, for a
+    /// test to move the group on before the message is sealed.
+    #[cfg(test)]
+    pub(super) epoch_read: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl OutboxState {
@@ -74,6 +78,8 @@ impl OutboxState {
     pub(super) fn new(rng: Rng) -> Self {
         Self {
             sched: Mutex::new(Scheduler::new(Box::new(move || unit(&rng)))),
+            #[cfg(test)]
+            epoch_read: Mutex::new(None),
         }
     }
 }
@@ -624,7 +630,12 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
     }
 
     fn epoch(&self, group_id: &str) -> Result<u64, Stop> {
-        self.core(group_id, |_, g| Ok(g.epoch()))
+        let epoch = self.core(group_id, |_, g| Ok(g.epoch()))?;
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.node.outbox.epoch_read).as_ref() {
+            hook();
+        }
+        Ok(epoch)
     }
 
     /// SPEC §3.1's cadence (`GroupService.update_due`).
@@ -655,8 +666,16 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         self.core(group_id, |_, g| Ok(g.has_pending_proposals()))
     }
 
+    /// Not asked of a group that a commit has just removed this instance
+    /// from: its messages fail as such, whoever is left there.
     fn alone(&self, group_id: &str) -> Result<bool, Stop> {
-        self.core(group_id, |_, g| Ok(g.members()?.len() == 1))
+        self.core(group_id, |_, g| {
+            if !g.is_active() {
+                return Ok(None);
+            }
+            Ok(Some(g.members()?.len() == 1))
+        })?
+        .ok_or(Stop::LeftMeanwhile)
     }
 
     /// A message was sealed (`Sas.on_sealed`), right after the seal's
@@ -862,11 +881,16 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
     }
 
     /// Sealed in the group's current epoch, read with the ciphertext under
-    /// the one client lock.
+    /// the one client lock. A group that a commit has just removed this
+    /// instance from seals nothing any more: no later try would.
     fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop> {
-        self.app.core(group_id, |client, g| {
-            Ok((g.seal(client, plaintext)?, g.epoch()))
-        })
+        let sealed = self.app.core(group_id, |client, g| {
+            if !g.is_active() {
+                return Ok(None);
+            }
+            Ok(Some((g.seal(client, plaintext)?, g.epoch())))
+        })?;
+        sealed.ok_or(Stop::LeftMeanwhile)
     }
 
     fn store_payload(&mut self, seq: i64, payload: &Json) -> Result<(), Stop> {
@@ -1210,6 +1234,137 @@ pub(super) mod tests {
         };
         tokio::join!(step(&node), relay);
         assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+    }
+
+    /// From now on, each of the first `times` epochs a message's run reads is
+    /// over before the message is sealed: a commit merges in between.
+    fn commit_after_each_epoch_read(node: &Arc<Memory>, group: &str, times: u32) {
+        let left = std::sync::atomic::AtomicU32::new(times);
+        let (weak, group) = (Arc::downgrade(node), group.to_owned());
+        *lock(&node.outbox.epoch_read) = Some(Box::new(move || {
+            use std::sync::atomic::Ordering::SeqCst;
+            let node = weak.upgrade().unwrap();
+            if left
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                App::new(&node)
+                    .core(&group, |client, g| {
+                        let msg_id = g.update(client)?.msg_id;
+                        g.confirm_pending_commit(client, &msg_id)
+                    })
+                    .unwrap();
+            }
+        }));
+    }
+
+    /// A commit that merges between the read of the epoch and the seal
+    /// leaves nothing to wait for: the message goes at once, in the new
+    /// epoch, whatever the clock does.
+    #[tokio::test]
+    async fn a_commit_merged_just_before_the_seal_doesnt_put_the_message_off() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        let epoch = App::new(&node).epoch(&group).unwrap();
+        commit_after_each_epoch_read(&node, &group, 2);
+        let sent = drained(&node, &mut peer).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["epoch"], epoch + 2);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+    }
+
+    /// Such commits aren't tries: a message the relay refused once, which as
+    /// many of them as a run takes then overtake, is still sent.
+    #[tokio::test]
+    async fn commits_before_the_seal_dont_use_up_a_refused_messages_tries() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        let mut sealed_in = Vec::new();
+        {
+            let run = step(&node);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    () = &mut run => break,
+                    frame = next(&mut peer) => {
+                        let epoch = frame["env"]["epoch"].as_u64().unwrap();
+                        sealed_in.push(epoch);
+                        if sealed_in.len() == 1 {
+                            commit_after_each_epoch_read(&node, &group, 7);
+                            say(&peer, &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": epoch + 1}));
+                        } else {
+                            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        assert_eq!(sealed_in, [sealed_in[0], sealed_in[0] + 7]);
+    }
+
+    /// The commit that overtakes a message may be the one that puts the group
+    /// out of sync, or ends it: the message fails as it would in a new run,
+    /// and isn't sealed again.
+    #[tokio::test]
+    async fn a_message_overtaken_as_its_group_ends_is_not_sealed_again() {
+        for (change, code) in [
+            ("out_of_sync = 1", "out_of_sync"),
+            ("status = 'left'", "failed"),
+        ] {
+            let (_dir, node, group, mut peer) = connected_to_peer().await;
+            let node = Arc::new(node);
+            let msg_id = queue(&node, &group);
+            commit_after_each_epoch_read(&node, &group, 1);
+            let commit = lock(&node.outbox.epoch_read).take().unwrap();
+            let weak = Arc::downgrade(&node);
+            *lock(&node.outbox.epoch_read) = Some(Box::new(move || {
+                commit();
+                write(
+                    &weak.upgrade().unwrap(),
+                    &format!("UPDATE groups SET {change}"),
+                );
+            }));
+            {
+                let run = step(&node);
+                tokio::pin!(run);
+                tokio::select! {
+                    () = &mut run => {}
+                    frame = next(&mut peer) => panic!("{change}: sent {frame}"),
+                }
+            }
+            assert_eq!(
+                row(&node, &msg_id)[0],
+                SqlValue::Text("failed".into()),
+                "{change}"
+            );
+            assert_eq!(
+                query(
+                    &node,
+                    "SELECT json_extract(data, '$.code') FROM events WHERE type = 'send_failed'"
+                ),
+                [[SqlValue::Text(code.into())]],
+                "{change}"
+            );
+        }
+    }
+
+    /// Commits that merge before every seal don't keep the run going for
+    /// good: the message is put off after a while, not failed.
+    #[tokio::test]
+    async fn commits_before_every_seal_put_the_message_off_in_the_end() {
+        let (_dir, node, group, _peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        commit_after_each_epoch_read(&node, &group, u32::MAX);
+        step(&node).await;
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)]
+        );
+        assert_eq!(node.outbox_postponed().len(), 1);
     }
 
     /// With nothing queued the worker waits until a row is queued; a store
