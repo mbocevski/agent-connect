@@ -1,6 +1,7 @@
 //! What the native transport does about a network that went away: what the
-//! relay link learns of a connection between two whole
-//! frames: the answer to its ping, and a message that is still arriving.
+//! relay link learns of a connection between two whole frames (the answer to
+//! its ping, a message that is still arriving), and which connection a REST
+//! call takes.
 
 use std::time::Duration;
 
