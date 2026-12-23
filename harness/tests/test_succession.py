@@ -14,14 +14,19 @@ from typing import Any
 
 import pytest
 
+import agentconnect_core as ac
 from agentconnect.apiclient import ApiClient, ApiClientError
-from agentconnect.runtime.engine import DaemonError, new_msg_id
+from agentconnect.keystore import FileKeystore
+from agentconnect.runtime.engine import DaemonError
 from agentconnect.runtime.succession import KIND, LIFETIME_SECS, VOTES_PER_MINUTE
 from agentconnect_harness.cluster import (
+    WAIT,
     Cluster,
     Node,
     advance_until,
     converged,
+    core_of,
+    send_as,
     serve_api,
 )
 from agentconnect_harness.proxy import RelayProxy
@@ -30,6 +35,8 @@ from agentconnect_harness.rust_node import ApiCallError, RustNode
 Cut = Callable[[Node], Awaitable[None]]
 Advance = Callable[[float], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
+
+UPDATE_AFTER_SECS = 24 * 3600  # SPEC 3.1
 
 pytestmark = pytest.mark.rust_wired
 
@@ -87,19 +94,59 @@ def kept(node: Node, gid: str) -> list[tuple[str, str]]:
     return sorted((v["voter"], v["new_owner"]) for v in node.succession(gid)["votes"])
 
 
-def vote_bytes(node: Node, gid: str, voter: str) -> bytes:
-    row = next(v for v in node.daemon.store.succession_votes(gid) if v["voter"] == voter)
-    return bytes(row["vote"])
+def stored_votes(node: Node, gid: str) -> dict[str, bytes]:
+    """The signed votes in the stopped ``node``'s store, by voter: what a
+    member with a changed runtime has to forge with."""
+    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    db_key = FileKeystore(data_dir / "keys").get("db_key")
+    assert db_key is not None
+    store = ac.Database(str(data_dir / "daemon.sqlite3"), db_key)
+    rows = store.query("SELECT voter, vote FROM succession_votes WHERE group_id = ?", (gid,))
+    store.close()
+    return {str(voter): bytes(vote) for voter, vote in rows}
 
 
-async def succession_group(
-    cluster: Cluster, quorum: int = 2, *, python: str = ""
-) -> tuple[list[Node], str]:
+def identity_of(node: Node) -> ac.Identity:
+    """The stopped ``node``'s identity, read from its keys."""
+    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    secret = FileKeystore(data_dir / "keys").get("identity")
+    assert secret is not None
+    return ac.Identity.from_secret_bytes(secret)
+
+
+async def votes_of(node: Node, gid: str) -> dict[str, bytes]:
+    """:func:`stored_votes` of a running node: a node holds its files alone,
+    so it is stopped for the read and started again."""
+    await node.stop()
+    votes = stored_votes(node, gid)
+    await asyncio.wait_for(node.proxy.wait_no_sessions(), WAIT)
+    await node.start()
+    return votes
+
+
+async def forced(
+    cluster: Cluster, node: Node, gid: str, votes: list[bytes], new_owner: str
+) -> None:
+    """The stopped ``node`` sends a succession commit with ``votes``, past
+    its core's checks: it removes the owner and installs ``new_owner``."""
+    core = core_of(node)
+    before = json.loads(core.policy(raw(gid)))
+    after = before | {
+        "owner": new_owner,
+        "succession_round": before["succession_round"] + 1,
+    }
+    # As a valid one does (SPEC 9.1): the votes alone decide.
+    after.pop("vote_seq", None)
+    leaves = [m["leaf_index"] for m in core.members(raw(gid)) if m["identity"] == before["owner"]]
+    assert leaves
+    out = core._succession_commit_unchecked_for_testing(raw(gid), votes, leaves, canonical(after))
+    await send_as(cluster, node, gid, out["commit"], kind="commit", epoch=out["epoch"])
+
+
+async def succession_group(cluster: Cluster, quorum: int = 2) -> tuple[list[Node], str]:
     """The owner o and three admins a, b and c, with succession on at
-    ``quorum``. On the rust host o is a Python node, and so are the admins
-    ``python`` names: those that send what no node sends by itself (a commit
-    or a vote made by hand, an Update asked for)."""
-    nodes, gid = await cluster.group(4, python=["oabc".index(x) for x in "o" + python])
+    ``quorum``."""
+    nodes, gid = await cluster.group(4)
     o = nodes[0]
     for x in nodes[1:]:
         assert await o.set_role(gid, x.me, "admin") == "committing"
@@ -162,17 +209,24 @@ async def test_the_voters_are_told_when_the_follow_up_runs_late(
     assert succeeded["voters"] == sorted([a.me, b.me])
 
 
-async def test_other_commits_keep_votes_and_the_owners_end_them(cluster: Cluster) -> None:
-    (o, a, b, c), gid = await succession_group(cluster, python="b")
+async def test_other_commits_keep_votes_and_the_owners_end_them(
+    cluster: Cluster, advance: Advance
+) -> None:
+    (o, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
-    # Another admin's commit leaves the round alone.
-    b.daemon._enqueue("commit", gid, {"intent": {"type": "update"}})
+    # A day later each member renews its leaf by a commit before its next
+    # message (SPEC 3.1). Another admin's commit leaves the round alone.
+    await advance(UPDATE_AFTER_SECS)
+    epoch = c.epoch(gid)
+    await b.post(gid, text="b renews its leaf")
     await converged([o, a, b, c], gid)
+    assert c.epoch(gid) == epoch + 1
     assert kept(c, gid) == [(a.me, c.me)]
     # The owner's commit ends the round: the vote is void.
-    o.daemon._enqueue("commit", gid, {"intent": {"type": "update"}})
+    await o.post(gid, text="o renews its leaf")
     await converged([o, a, b, c], gid)
+    assert c.epoch(gid) == epoch + 2
     assert kept(c, gid) == []
     await b.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
@@ -193,11 +247,11 @@ async def test_the_owners_present_commit_voids_votes(cluster: Cluster) -> None:
 async def test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected(
     cluster: Cluster,
 ) -> None:
-    (o, a, b, c), gid = await succession_group(cluster, python="b")
+    (o, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    withdrawn = vote_bytes(b, gid, a.me)
+    withdrawn = (await votes_of(b, gid))[a.me]
     assert await a.succession_withdraw(gid) == "committing"
     await converged([o, a, b, c], gid)
     assert policy(c, gid)["vote_seq"] == {a.me: 1}
@@ -207,9 +261,10 @@ async def test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected(
     await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
     assert policy(c, gid)["owner"] == o.me
     # b forces a commit with the withdrawn vote: every member rejects it.
-    succeeded = canonical(policy(b, gid) | {"owner": c.me, "succession_round": 2})
-    o_leaves = [m["leaf_index"] for m in b.daemon.client.members(raw(gid)) if m["identity"] == o.me]
-    b.unchecked_succession(gid, [withdrawn, vote_bytes(b, gid, b.me)], o_leaves, succeeded)
+    b_me = b.me
+    await b.stop()
+    votes = [withdrawn, stored_votes(b, gid)[b_me]]
+    await forced(cluster, b, gid, votes, c.me)
     for honest in (o, a, c):
         await honest.wait(lambda h=honest: bool(agent(h, "unauthorized_commit")))
         assert policy(honest, gid)["owner"] == o.me
@@ -218,17 +273,15 @@ async def test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected(
 async def test_a_forged_vote_in_a_commit_is_rejected_by_every_member(
     cluster: Cluster,
 ) -> None:
-    (o, a, b, c), gid = await succession_group(cluster, python="b")
+    (o, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    real = json.loads(vote_bytes(b, gid, a.me))
+    await b.stop()
+    real = json.loads(stored_votes(b, gid)[a.me])
     # c's vote, signed by nobody: a's signature over a's own vote.
-    forged = real | {"voter": c.me}
-    p = policy(b, gid)
-    o_leaves = [m["leaf_index"] for m in b.daemon.client.members(raw(gid)) if m["identity"] == o.me]
-    succeeded = canonical(p | {"owner": c.me, "succession_round": p["succession_round"] + 1})
-    b.unchecked_succession(gid, [canonical(real), canonical(forged)], o_leaves, succeeded)
+    votes = [canonical(real), canonical(real | {"voter": c.me})]
+    await forced(cluster, b, gid, votes, c.me)
     for honest in (o, a, c):
         await honest.wait(lambda h=honest: bool(agent(h, "unauthorized_commit")))
         assert policy(honest, gid)["owner"] == o.me
@@ -266,7 +319,7 @@ async def test_old_votes_dont_apply_after_ownership_returns(cluster: Cluster) ->
 async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut
 ) -> None:
-    (o, a, b, c), gid = await succession_group(cluster, python="b")
+    (o, a, b, c), gid = await succession_group(cluster)
     await partition(o)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
@@ -276,11 +329,6 @@ async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay
     # see the quorum and one of them commits after its 30 to 120 seconds.
     malicious_relay(b).fail_next("send", "not_member", kind="commit", times=EVERY)
     await b.succession_vote(gid, c.me)
-    # b queued its commit: neither its timer nor another look queues another.
-    queued = len(b.daemon.store.outbox())
-    b.daemon.succession._on_quorum_change(gid, own=(o.me, c.me))
-    assert b.daemon.succession.check(gid) is None
-    assert len(b.daemon.store.outbox()) == queued
     await refused(b, gid)
     await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
     due = c.succession(gid)["commit_due"]
@@ -413,7 +461,7 @@ def sent_commits(proxy: RelayProxy) -> list[str]:
 async def five_with_succession(cluster: Cluster) -> tuple[list[Node], str]:
     """The owner and four admins, with succession on at quorum 2: room for
     two candidates at the quorum at once."""
-    nodes, gid = await cluster.group(5, first_host=cluster.python_host)
+    nodes, gid = await cluster.group(5)
     o = nodes[0]
     for x in nodes[1:]:
         assert await o.set_role(gid, x.me, "admin") == "committing"
@@ -553,6 +601,9 @@ async def test_a_due_row_an_older_daemon_kept_reads_as_none(
     await commits_after_its_delay(nodes, gid, advance)
 
 
+# On the node: runtime/src/node/group_timer.rs
+# (one_groups_failed_check_never_stops_another_groups_succession).
+@pytest.mark.hosts("daemon", "embedded")
 async def test_one_groups_failing_timer_doesnt_stop_the_pass(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -573,7 +624,7 @@ async def test_a_stolen_owner_wins_by_removing_a_voter_first(cluster: Cluster) -
     (o, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
-    o.daemon.remove_member(gid, a.me)
+    await o.remove_member(gid, a.me)
     await converged([o, b, c], gid)
     assert kept(c, gid) == []
     await b.succession_vote(gid, c.me)
@@ -662,15 +713,14 @@ async def test_the_human_api_votes_withdraws_and_shows_votes(
 async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
     cluster: Cluster, advance: Advance
 ) -> None:
-    (_, a, b, c), gid = await succession_group(cluster, python="b")
+    (_, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    real = json.loads(vote_bytes(b, gid, a.me))
+    real = json.loads((await votes_of(b, gid))[a.me])
 
     def send(body: dict[str, Any]) -> None:
-        inner = b.daemon.inner(KIND, body, ["*"], origin="human")
-        b.daemon._enqueue("app", gid, {"inner": inner, "msg_id": new_msg_id()})
+        b.queue_inner(gid, KIND, body, origin="human")
 
     send({"vote": real})  # a's vote, sent by b
     send({"note": "no vote"})
@@ -692,9 +742,9 @@ async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
 
 async def test_a_new_group_never_starts_with_succession(cluster: Cluster) -> None:
     """Its owner turns succession on by a commit, which starts a round."""
-    (a, _), _ = await cluster.group(2, first_host=cluster.python_host)
-    with pytest.raises(DaemonError, match="after the group is created") as e:
-        a.daemon.create_group("Fleet", "Devices", {"succession": {"quorum": 2}})
+    (a, _), _ = await cluster.group(2)
+    with pytest.raises((ApiCallError, DaemonError), match="after the group is created") as e:
+        await a.create_group("Fleet", "Devices", {"succession": {"quorum": 2}})
     assert e.value.code == "bad_request"
 
 
@@ -704,16 +754,15 @@ async def test_an_older_vote_delivered_late_doesnt_replace_a_newer_one(
     """A relay that holds a's first vote back and delivers it after the
     second can't make it stand: the vote a member keeps is the voter's
     latest, by its round, counter and time, not the last one delivered."""
-    (_, a, b, c), gid = await succession_group(cluster, quorum=3, python="a")
+    (_, a, b, c), gid = await succession_group(cluster, quorum=3)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
-    first = json.loads(vote_bytes(a, gid, a.me))
+    first = json.loads((await votes_of(a, gid))[a.me])
     await advance(1)
     await a.succession_vote(gid, b.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, b.me)])
     # The first vote, arriving again from a, as a relay delivering it late would.
-    inner = a.daemon.inner(KIND, {"vote": first}, ["*"], origin="human")
-    a.daemon._enqueue("app", gid, {"inner": inner, "msg_id": new_msg_id()})
+    a.queue_inner(gid, KIND, {"vote": first}, origin="human")
     await c.wait(lambda: ("drop", "succession:stale") in audit(c))
     await b.wait(lambda: ("drop", "succession:stale") in audit(b))
     assert kept(c, gid) == kept(b, gid) == [(a.me, b.me)]
@@ -723,13 +772,13 @@ async def test_two_votes_in_one_second_keep_the_second_everywhere(cluster: Clust
     """The human changes its vote within the second: the second vote is
     signed as later than the first, so no member can be made to keep the
     first by the order they arrive in."""
-    (_, a, b, c), gid = await succession_group(cluster, quorum=3, python="b")
+    (_, a, b, c), gid = await succession_group(cluster, quorum=3)
     await a.succession_vote(gid, c.me)
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    first = json.loads(vote_bytes(b, gid, a.me))
+    first = json.loads((await votes_of(b, gid))[a.me])
     await a.succession_vote(gid, b.me)
     await b.wait(lambda: kept(b, gid) == [(a.me, b.me)])
-    second = json.loads(vote_bytes(b, gid, a.me))
+    second = json.loads((await votes_of(b, gid))[a.me])
     assert second["issued_at"] > first["issued_at"]
     await c.wait(lambda: kept(c, gid) == [(a.me, b.me)])
 
@@ -740,14 +789,18 @@ async def test_two_instances_votes_in_one_second_keep_the_same_one_everywhere(
     """Two votes of one identity alike in round, counter and time (two of
     its instances voting in the same second): every member keeps the one
     with the greater canonical bytes, whichever arrives first."""
-    (_, a, b, c), gid = await succession_group(cluster, quorum=3, python="a")
-    gid_raw, now = raw(gid), a.daemon.now()
-    policy_raw = a.daemon.client.policy(gid_raw)
+    (_, a, b, c), gid = await succession_group(cluster, quorum=3)
+    await a.stop()
+    gid_raw, policy_raw = raw(gid), core_of(a).policy(raw(gid))
     signed = sorted(
         (
             json.loads(
-                a.daemon.identity.sign_succession_vote(
-                    policy_raw, gid_raw, new, issued_at=now, lifetime_secs=LIFETIME_SECS
+                identity_of(a).sign_succession_vote(
+                    policy_raw,
+                    gid_raw,
+                    new,
+                    issued_at=now(cluster),
+                    lifetime_secs=LIFETIME_SECS,
                 )
             )
             for new in (b.me, c.me)
@@ -755,10 +808,11 @@ async def test_two_instances_votes_in_one_second_keep_the_same_one_everywhere(
         key=canonical,
     )
     low, high = signed
+    await asyncio.wait_for(a.proxy.wait_no_sessions(), WAIT)
+    await a.start()
 
     def send(vote: dict[str, Any]) -> None:
-        inner = a.daemon.inner(KIND, {"vote": vote}, ["*"], origin="human")
-        a.daemon._enqueue("app", gid, {"inner": inner, "msg_id": new_msg_id()})
+        a.queue_inner(gid, KIND, {"vote": vote}, origin="human")
 
     send(low)
     await c.wait(lambda: kept(c, gid) == [(a.me, low["new_owner"])])
