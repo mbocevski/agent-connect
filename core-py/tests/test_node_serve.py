@@ -17,6 +17,7 @@ import os
 import shutil
 import socket
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -391,10 +392,25 @@ async def test_a_port_in_use_says_so_as_the_system_does(short: Path) -> None:
             await node.stop()
 
 
+def _entries(data: Path) -> set[Path]:
+    return set(data.iterdir()) if data.exists() else set()
+
+
+def _remove_all_but(data: Path, keep: set[Path]) -> None:
+    """Undo what an open added to ``data``: its keys were held in memory and
+    are gone with the node, so nothing opens that database again."""
+    for path in _entries(data) - keep:
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
 async def _open_tcp(data: Path, api_clock: float | None = None) -> tuple[ac.Node, int]:
     """A test node configured for loopback TCP, started and serving on a
     free port (tried again if another process took it meanwhile), its API
     server on a test clock from ``api_clock`` when given."""
+    there = _entries(data)
     for _ in range(5):
         port = _free_port()
         node = _open_with(data, {"api": {"tcp_port": port}})
@@ -407,9 +423,25 @@ async def _open_tcp(data: Path, api_clock: float | None = None) -> tuple[ac.Node
             await node.stop()
             if e.errno != errno.EADDRINUSE:
                 raise
+            _remove_all_but(data, there)
             continue  # the port was taken meanwhile: another
         return node, port
     raise AssertionError("no free port")
+
+
+async def test_a_port_taken_meanwhile_is_tried_again(
+    short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = short / "data"
+    data.mkdir(mode=0o700)
+    made = ensure_certificate(data, datetime.now(UTC))
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        ports = iter([int(taken.getsockname()[1]), _free_port()])
+        monkeypatch.setattr(sys.modules[__name__], "_free_port", lambda: next(ports))
+        node, _port = await _open_tcp(data)
+    # What was in the directory before the first try is still there.
+    assert (data / FINGERPRINT_FILE).read_text().strip() == made.fingerprint
+    await node.stop()
 
 
 async def _tcp_get(port: int, data: Path, path: str, **headers: str) -> httpx.Response:
