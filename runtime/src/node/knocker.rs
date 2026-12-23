@@ -1491,6 +1491,28 @@ mod tests {
         node.stop().await;
     }
 
+    /// A knock's frame while the store can't be read is tried again, never
+    /// counted as failed: nothing says the knock is gone.
+    #[tokio::test]
+    async fn a_knock_frame_over_an_unreadable_store_is_tried_again() {
+        let (_dir, node, _group, cfg, _both) = node();
+        node.start_knocker(&cfg);
+        let payload = crate::pyjson::loads(
+            br#"{"frame": {"t": "knock"}, "msg_id": "m-1", "knock_id": "k-1"}"#,
+            16,
+        )
+        .unwrap();
+        write(&node, "ALTER TABLE knocks RENAME TO away", &[]);
+        assert_eq!(node.knock_send_frame(&payload).await, Err(Stop::Transient));
+        write(&node, "ALTER TABLE away RENAME TO knocks", &[]);
+        // Read again, it is what it was: no knock of this node's.
+        assert_eq!(
+            node.knock_send_frame(&payload).await,
+            Ok(Ran::Failed("failed".into()))
+        );
+        node.stop().await;
+    }
+
     /// A fresh knock's frame while the relay link is down waits for it
     /// (the row stays queued, nothing is failed or told); one whose
     /// `msg_id` isn't text is sent under none, the same way.

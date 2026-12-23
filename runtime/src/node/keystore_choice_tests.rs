@@ -170,3 +170,36 @@ async fn volatile_keys_leave_the_record_alone() {
     assert_eq!(std::fs::read(&record).unwrap(), before);
     assert!(!has_key_files(dir.path()));
 }
+
+/// The open every host uses, with `file` configured: the keys go to the
+/// data directory's key files, whether or not this machine has a keyring,
+/// and the next open is the same identity.
+#[tokio::test]
+async fn the_configured_open_keeps_its_keys_in_the_files_it_was_told_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || -> Native {
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        Node::open_configured(
+            &config(dir.path(), "file"),
+            clock,
+            Arc::new(TokioTimer),
+            Arc::new(NativeTransport::new().unwrap()),
+            Options {
+                testing: Some(Seeded::new(7)),
+                ..Options::default()
+            },
+        )
+        .unwrap()
+    };
+    let node = open();
+    let me = node.me();
+    node.stop().await;
+    assert!(has_key_files(dir.path()));
+    assert_eq!(
+        crate::platform::keystore_record::read(dir.path()).unwrap(),
+        Some("file")
+    );
+    let node = open();
+    assert_eq!(node.me(), me);
+    node.stop().await;
+}

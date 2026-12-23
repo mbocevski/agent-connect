@@ -10,8 +10,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, DataDir};
-use agentconnect_runtime::platform::SqlValue;
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, Storage};
+use agentconnect_runtime::platform::{SqlValue, Tx};
 use sha2::{Digest, Sha256};
 
 fn wal(dir: &Path) -> u64 {
@@ -115,4 +115,38 @@ fn inside_a_transaction_it_waits_for_the_next_pass() {
     assert!(wal(dir.path()) > 0);
     assert!(data.daemon.checkpoint().unwrap());
     assert_eq!(wal(dir.path()), 0);
+}
+
+/// A transaction that panicked rolled back and leaves the store in use: the
+/// next transaction runs, sees none of its writes, and the checkpoint still
+/// empties the log.
+#[test]
+fn a_transaction_that_panicked_leaves_the_store_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = DataDir::open(dir.path(), &keys()).unwrap();
+    hold_and_decide(&data.daemon);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        data.daemon.transaction(|tx| {
+            tx.execute("DELETE FROM held", &[])?;
+            std::panic::resume_unwind(Box::new("scripted"));
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+    }));
+    assert!(panicked.is_err());
+    assert!(data.daemon.checkpoint().unwrap());
+    assert_eq!(wal(dir.path()), 0);
+    let held = |within: bool| {
+        let count = |tx: &mut dyn Tx| tx.query("SELECT COUNT(*) FROM held", &[]);
+        if within {
+            data.daemon
+                .transaction_within(Duration::from_secs(1), count)
+        } else {
+            data.daemon.transaction(count)
+        }
+        .unwrap()
+    };
+    for within in [false, true] {
+        assert_eq!(held(within), [[SqlValue::Integer(1)]], "{within}");
+    }
 }
