@@ -63,7 +63,8 @@ pub enum Stop {
     Transient,
     /// A mismatch was reported in the row's group while its commit was
     /// being sent: the row fails, and the leave settles the commit
-    /// (`LeftMeanwhileError`, SPEC §11.5).
+    /// (`LeftMeanwhileError`, SPEC §11.5). Or this instance was removed just
+    /// before its message was sealed.
     LeftMeanwhile,
     /// A leave waits for its commit and MLS seals nothing until then: the
     /// message stays queued and the commit goes ahead of it
@@ -501,6 +502,10 @@ fn check_sealable<H: AppHost + ?Sized>(
     Ok(None)
 }
 
+/// How many commits in a row may merge just before a message is sealed until
+/// its run puts it off.
+const MAX_OVERTAKEN: u32 = 8;
+
 /// Seal and send an application message's row (`_run_app`).
 ///
 /// # Errors
@@ -516,6 +521,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
     if group.out_of_sync {
         return Ok(Ran::Failed("out_of_sync".into()));
     }
+    let mut overtaken = 0;
     let mut payload = row.payload.clone();
     let mut dropped = false;
     loop {
@@ -539,7 +545,8 @@ pub async fn run_app<H: AppHost + ?Sized>(
             }
             let (group_id, mailbox) = (group.group_id.clone(), host.mailbox().to_owned());
             let mut sealing = payload.clone();
-            let event = host.seal_tx(&mut |tx| {
+            let mut moved = false;
+            let sealed = host.seal_tx(&mut |tx| {
                 let mut p = sealing.clone();
                 let mut event = None;
                 if truthy(p.get("floor")) {
@@ -556,7 +563,8 @@ pub async fn run_app<H: AppHost + ?Sized>(
                 if sealed_in != epoch {
                     // A commit merged since the epoch was read: the floor's
                     // and the beacon's fills name the old one. Nothing is
-                    // stored, and the row is sealed again after a backoff.
+                    // stored.
+                    moved = true;
                     return Err(Stop::Transient);
                 }
                 let msg_id = p
@@ -579,7 +587,15 @@ pub async fn run_app<H: AppHost + ?Sized>(
                 tx.store_payload(row.seq, &p)?;
                 sealing = p;
                 Ok(event)
-            })?;
+            });
+            if moved {
+                overtaken += 1;
+                if overtaken < MAX_OVERTAKEN {
+                    // Nothing is in the way: at once, in the new epoch.
+                    continue;
+                }
+            }
+            let event = sealed?;
             payload = sealing;
             host.sas_on_sealed(sas.as_ref());
             if let Some(event) = event {
