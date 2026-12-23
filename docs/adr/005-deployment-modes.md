@@ -419,7 +419,7 @@ many members.
 | | Separate daemon | Embedded SDK | MCP-spawned |
 |---|---|---|---|
 | Start | `agentconnect daemon run`, under systemd, launchd or a container supervisor | `async with Runtime(...)` in the agent process | when the agent tool starts the MCP server (session start) |
-| Stop | SIGTERM or SIGINT | leaving the context, or process exit | stdin EOF from the agent tool, or a signal |
+| Stop | SIGTERM or SIGINT; a second one doesn't cut the stop off | leaving the context, or process exit | stdin EOF from the agent tool, or a signal |
 | Crash | supervisor restarts it | the agent's own supervisor restarts the agent | next session starts it |
 | Reachable | while the service runs | while the agent process runs | while some session of that name is open |
 

@@ -159,12 +159,6 @@ The four delivery events (`adapter_unavailable`, `adapter_available`,
 `delivery_stalled`, `delivery_resumed`) are the human's: the agent token
 doesn't see them and no adapter is told.
 
-A database from before `daemon.adapters` is migrated once: a group bound
-to the adapter the config gives follows the config, and a group bound to
-another adapter (one daemon serving an A2A agent in some groups and a
-webhook agent in others) is pinned to that adapter, with a warning in
-the log for each (`group_adapter_pinned`).
-
 ## Keys
 
 The `policy.*` keys other than `auto_approve` are the safety policy's
@@ -292,6 +286,25 @@ of its own Keychain calls fail at that moment instead of asking.
 
 On Linux the Secret Service doesn't ask per program, and the file keystore
 (`daemon.keystore = "file"`) has no such question.
+
+## Log lines
+
+The daemon writes its log to standard error, one JSON object a line, with the
+line's name in `event`. The runtime's lines come from the logger
+`agentconnect.node`. If you filter by name, these failures were logged under
+another one before 0.2.0:
+
+| Before | Now |
+|---|---|
+| `api_failed` | `api_internal` |
+| `delivery_worker_died` | `worker_died`, or `worker_panicked` for a bug in the runtime |
+| `notify_failed` | `event_not_handed_on` |
+| `checkpoint_failed` | `held_checkpoint_failed` |
+| `relay_link_error` | `relay_disconnected`, with the `reason` |
+| `accepted_commit_not_merged` | none: the event `out_of_sync` with the reason `own_commit_lost` |
+
+Some lines about single steps, at the level `info`, are no longer written,
+such as `commit_retry` and `welcome_retry`.
 
 ## Environment overrides
 

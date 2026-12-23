@@ -597,7 +597,8 @@ def test_packaged_config_turns_the_mode_on() -> None:
 def test_daemon_run_refuses_an_unsafe_setup(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
-        f'[relay]\nurl = "ws://127.0.0.1:1"\n[daemon]\ndata_dir = "{tmp_path / "data"}"\n'
+        f'[relay]\nurl = "ws://127.0.0.1:1"\n'
+        f'[daemon]\nkeystore = "file"\ndata_dir = "{tmp_path / "data"}"\n'
         f'[api]\ntcp_port = 8080\n[isolation]\nenabled = true\ngroup = "{GID}"\n',
         encoding="utf-8",
     )
@@ -613,7 +614,7 @@ def test_daemon_run_refuses_a_held_data_directory_without_a_traceback(tmp_path: 
     data = tmp_path / "data"
     path = tmp_path / "config.toml"
     path.write_text(
-        f'[relay]\nurl = "ws://127.0.0.1:1"\n[daemon]\ndata_dir = "{data}"\n',
+        f'[relay]\nurl = "ws://127.0.0.1:1"\n[daemon]\nkeystore = "file"\ndata_dir = "{data}"\n',
         encoding="utf-8",
     )
     lock = DataDirLock(data)
@@ -637,7 +638,7 @@ def test_daemon_run_refuses_a_newer_database_without_a_traceback(
     from agentconnect import daemon as daemon_host  # noqa: PLC0415 - patched here only
     from agentconnect.store import SchemaTooNewError  # noqa: PLC0415
 
-    async def serve(_cfg: object) -> None:
+    async def serve(_cfg: object, **_kw: object) -> None:
         raise SchemaTooNewError(tmp_path / "daemon.sqlite3", 9, 1)
 
     monkeypatch.setattr(daemon_host, "serve", serve)

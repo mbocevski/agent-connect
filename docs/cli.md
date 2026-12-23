@@ -126,7 +126,8 @@ work on the data directory itself, and only the CLI offers them
   run the human commands as that user:
   `sudo -u agentconnect agentconnect approvals approve <request_id> --config
   /etc/agentconnect/config.toml`. `daemon run` refuses to start (exit 2) when
-  that mode's permission checks fail. As an agent's user, a human command
+  that mode's permission checks fail, as it does with a setting the runtime
+  can't use. As an agent's user, a human command
   fails with `human_only` (exit 3), `approvals list` shows only the agent's
   own held sends and says so (`scope: agent` in its JSON), and pointing the
   CLI at the daemon's configuration fails with `token_unreadable` (exit 3):
@@ -601,7 +602,7 @@ agentconnect knocks [OPTIONS]
 
 Run agentconnectd in the foreground (JSON logs on stderr).
 
-Needs relay.url (AC_RELAY_URL): there is no built-in relay. Starts the adapters named by daemon.adapters (webhook, sse, mcp), and the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the relay is connected; the rest stay in the encrypted outbox for the next start. It refuses to start, with one line on stderr and exit 2, when another runtime holds the data directory (stop it, or use another directory), a newer version has migrated its database (run that version), or the separate-OS-user mode's checks fail.
+Needs relay.url (AC_RELAY_URL): there is no built-in relay. Starts the adapters named by daemon.adapters (webhook, sse, mcp), and the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the relay is connected; the rest stay in the encrypted outbox for the next start. Deliveries still running then get up to 5 seconds to finish. It refuses to start, with one line on stderr and exit 2, when another runtime holds the data directory (stop it, or use another directory), a newer version has migrated its database (run that version), or the separate-OS-user mode's checks fail.
 
 ```text
 agentconnect daemon run [OPTIONS]

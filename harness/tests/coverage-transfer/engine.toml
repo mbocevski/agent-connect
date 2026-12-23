@@ -486,6 +486,17 @@ candidates = [
 ]
 note = ""
 
+["test_daemon_failures.py::test_a_stray_cancelled_error_restarts_a_supervised_worker"]
+area = "engine"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/runner/tests.rs::workers_that_can_do_nothing_dont_restart_each_other",
+    "runtime/src/delivery/tests.rs::close_ends_a_worker_waiting_for_a_cancelled_handler",
+]
+note = ""
+
 ["test_daemon_failures.py::test_a_welcome_that_cant_go_out_in_time_removes_the_joiner_again"]
 area = "engine"
 why = "not wired"
@@ -690,7 +701,6 @@ covered_by = [
     "runtime/src/node/outbox.rs::an_agents_message_is_sealed_stored_sent_and_done",
 ]
 candidates = [
-    "runtime/src/invites.rs::a_relay_error_reads_as_the_pythons",
     "runtime/src/node/outbox.rs::the_relays_answers_keep_the_row_or_send_it_again",
     "harness/tests/test_api.py::test_api_errors",
 ]

@@ -1017,7 +1017,7 @@ class Cluster:
             **overrides,
         )
         chosen = host or self.host
-        if chosen == "embedded" and not self.python_nodes:
+        if not self.python_nodes:
             hosted = HostedNode(
                 name,
                 {},

@@ -12,6 +12,19 @@
 # candidates: the generator's suggestions, by shared words; check them.
 # why: what keeps the scenario off the node.
 
+["test_daemon_process.py::test_a_daemon_interrupted_twice_as_its_agent_works_exits_cleanly_and_asks_again"]
+area = "unsorted"
+why = "not wired"
+status = "covered"
+covered_by = [
+    "harness/tests/test_a2a_rust_host.py::test_a_slow_a2a_agent_gets_a_message_once_unless_stopped",
+]
+candidates = [
+    "testdata/runtime-older-daemon.json",
+    "runtime/tests/older_daemon_vectors.rs::an_older_daemons_entry_is_told_apart_as_the_python_does",
+]
+note = "It runs the shipped daemon, so the Rust node, as a process. The scenario covers that the message comes again; daemon/tests/test_daemon_signals.py covers the clean exit."
+
 ["test_embedded_killed.py::test_a_kill_after_a_handler_hands_nothing_to_user_code_twice"]
 area = "unsorted"
 why = "not wired"
@@ -29,6 +42,30 @@ candidates = [
     "testdata/runtime-agent-card.json",
     "testdata/runtime-agent-card-sig.json",
     "runtime/src/isolation/tests.rs::the_main_socket_admits_the_runtime_the_agents_and_the_humans_only",
+]
+note = ""
+
+["test_log_flood.py::test_a_flood_of_one_event_leaves_the_others_in_the_log"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/log.rs::a_flood_of_one_event_leaves_the_others_theirs",
+    "runtime/tests/audit_floods.rs::a_flood_of_routine_rows_keeps_every_other_row",
+    "runtime/src/log/limit.rs::a_flood_about_one_group_leaves_the_others_theirs",
+]
+note = ""
+
+["test_log_flood.py::test_made_up_frames_cant_fill_the_log"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/inbound.rs::made_up_frames_cant_fill_the_log",
+    "testdata/runtime-log.json",
+    "runtime/tests/audit_floods.rs::a_flooder_cant_erase_its_own_injection",
 ]
 note = ""
 
@@ -77,6 +114,18 @@ candidates = [
     "runtime/tests/node.rs::a_started_node_runs_its_inbound_worker",
     "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
     "runtime/src/node/floor.rs::the_host_answers_for_the_node",
+]
+note = ""
+
+["test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays"]
+area = "unsorted"
+why = "hosts daemon"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
+    "harness/tests/test_relay_text.py::test_a_refused_invite_is_answered_as_the_relays_refusal",
+    "runtime/src/api_server/head.rs::each_refusal_answers_as_the_python_does",
 ]
 note = ""
 

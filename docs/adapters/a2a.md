@@ -511,10 +511,12 @@ reachable, but the groups that have a message open share what comes free, the
 longest waiting first. A peer counts by its identity, so someone who gets
 several identities into groups with the agent has a share for each.
 
-Stopping the daemon cancels calls to the agent that are still running and
-stops the facade, even if the daemon is interrupted again while the adapter
-closes. A message the agent hadn't answered yet comes again after the next
-start, with the same `messageId`.
+When the daemon stops, queued sends first get up to 3 seconds to go out.
+Calls to the agent that are still running then have up to 5 seconds, after
+which they are cancelled, and the facade stops. A second signal doesn't
+shorten this. A message the agent hadn't answered yet comes again after the
+next start, with the same `messageId`. An answer it gives in those 5 seconds
+is kept and goes out after the next start.
 
 ## Limits
 

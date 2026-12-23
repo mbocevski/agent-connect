@@ -642,14 +642,6 @@ candidates = [
 ]
 note = ""
 
-["test_embedded_lifecycle.py::test_a_stray_cancelled_error_restarts_a_supervised_worker"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["runtime/src/delivery/tests.rs::close_ends_a_worker_waiting_for_a_cancelled_handler"]
-note = ""
-
 ["test_embedded_lifecycle.py::test_a_stuck_handler_holds_up_its_group_only"]
 area = "delivery"
 why = "not wired"
@@ -798,17 +790,6 @@ candidates = [
     "runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons",
     "runtime/src/node/deliveries/tests.rs::a_reply_triggers_the_adapter_that_sent_what_it_answers",
 ]
-note = ""
-
-["test_headless.py::test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume"]
-area = "delivery"
-why = "not wired"
-status = "covered"
-covered_by = [
-    "runtime/src/node/sse/tests.rs::a_subscriber_waits_for_its_next_item_and_ends_once_it_overflowed",
-    "runtime/src/api_server.rs::a_client_that_stops_reading_loses_its_stream_at_the_write_deadline",
-]
-candidates = ["runtime/src/api_server.rs::a_request_too_slow_is_answered_408"]
 note = ""
 
 ["test_headless.py::test_a_wrong_token_is_refused"]
@@ -1516,6 +1497,21 @@ candidates = [
 ]
 note = ""
 
+["test_slow_agents.py::test_a_slow_a2a_agent_gets_a_message_once_unless_stopped"]
+area = "delivery"
+why = "not wired"
+status = "covered"
+covered_by = [
+    "runtime/src/delivery/tests.rs::an_adapter_that_times_its_deliveries_is_cancelled_by_close_only",
+    "harness/tests/test_rust_host.py::test_a_delivery_to_an_adapter_that_times_its_own_is_cancelled_by_the_stop_only",
+]
+candidates = [
+    "testdata/runtime-agent-card.json",
+    "runtime/src/node/api/send/tests.rs::a_stale_groups_answer_says_so_unless_the_message_goes_at_once",
+    "testdata/runtime-agent-card-sig.json",
+]
+note = "Runs on the hosts as they ship, so on the Rust node once a host is switched to it."
+
 ["test_slow_agents.py::test_a_slow_webhook_gets_a_message_once_unless_stopped"]
 area = "delivery"
 why = "not wired"
@@ -1530,3 +1526,16 @@ candidates = [
     "runtime/tests/introductions_agent_limits.rs::an_introduction_the_human_stopped_meanwhile_isnt_queued",
 ]
 note = "Runs on the hosts as they ship, so on the Rust node once a host is switched to it."
+
+["test_slow_agents.py::test_an_a2a_agents_answer_while_the_node_stops_reaches_the_group_once"]
+area = "delivery"
+why = "not wired"
+status = "covered"
+covered_by = [
+    "harness/tests/test_rust_host.py::test_an_answer_given_while_the_node_stops_goes_out_once_after_the_next_start",
+]
+candidates = [
+    "harness/tests/test_a2a_rust_host.py::test_a_local_agent_answers_a_group_through_the_rust_node",
+    "runtime/src/api_server.rs::a_waiting_route_answers_at_once_when_the_server_stops",
+]
+note = "Runs on the daemon as it ships, so on the Rust node."

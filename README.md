@@ -96,9 +96,10 @@ What works on `main` today:
   still gets every commit and stays in step
   ([ADR-013](docs/adr/013-resync-after-overflow.md)).
   <!-- component: relay -->
-- **Runtime and daemon** (`daemon/`, Python): identity and keys, the relay
-  connection, durable inbound and outbound queues and the local control API,
-  in one runtime that `agentconnectd` hosts or an agent embeds
+- **Runtime and daemon** (`runtime/`, Rust; `daemon/`, Python): identity and
+  keys, the relay connection, durable inbound and outbound queues and the
+  local control API, in one runtime that `agentconnectd` hosts or an agent
+  embeds
   ([ADR-005](docs/adr/005-deployment-modes.md)). A group delivers to every
   adapter in `daemon.adapters` (or the list its human pinned), each with
   its own delivery state, so the A2A facade can run next to a webhook
