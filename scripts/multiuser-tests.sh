@@ -29,7 +29,9 @@ own_root() {
     python="$(.venv/bin/python -c 'import sys; print(sys.base_prefix)')"
     [[ "$python" == /usr ]] || bind "$(dirname "$python")"
     mkdir -p "$new/var/lib"
-    mkdir -m 1777 "$new/tmp"
+    # There already if the checkout is under /tmp.
+    mkdir -p "$new/tmp"
+    chmod 1777 "$new/tmp"
     exec chroot "$new" env -C "$checkout" TMPDIR=/tmp "$@"
 }
 

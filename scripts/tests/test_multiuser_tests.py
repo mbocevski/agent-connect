@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -118,6 +119,31 @@ def test_it_fails_with_neither_a_namespace_nor_sudo(tmp_path: Path) -> None:
     done = _run(tmp_path, 'echo "11 passed"', uid=1000)
     assert done.returncode == 1
     assert "passed" not in done.stdout
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the root of its own is for Linux")
+def test_a_checkout_under_tmp_gets_a_root_of_its_own(tmp_path: Path) -> None:
+    """Binding the checkout has made the new root's /tmp already; it is still
+    one that every user can write to."""
+    new = tmp_path / "root"
+    new.mkdir()
+    stubs = tmp_path / "stubs"
+    _program(stubs / "mount", "exit 0")
+    _program(stubs / "chroot", 'shift; exec "$@"')
+    with tempfile.TemporaryDirectory(dir="/tmp") as checkout:
+        _program(Path(checkout, ".venv", "bin", "python"), "echo /usr")
+        done = subprocess.run(
+            [str(SCRIPT), "--own-root", str(new), "pwd"],
+            cwd=checkout,
+            env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == checkout
+        assert Path(f"{new}{checkout}").is_dir()
+    assert (new / "tmp").stat().st_mode & 0o7777 == 0o1777
 
 
 @pytest.mark.parametrize(
