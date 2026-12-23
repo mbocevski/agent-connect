@@ -21,6 +21,10 @@ A file a script writes also says which, `"generated_by": [script]` or
 the files it writes (`scripts/runtime_vector_names.py`) must have the file, and the Python reference is then a test that
 mentions the script.
 
+A runtime vector file that its Rust test writes says `"written_by"` with that
+test's path instead, and one that nothing writes any more says `"frozen"` with its
+SHA-256 ([TESTING.md](../../TESTING.md)). An entry has at most one of the three.
+
 `just contract` holds a sidecar to the manifest's rules. Every data file has
 exactly one entry, in the manifest or here; an entry in both fails, as does a
 sidecar without its data file. Only `.json` data files can have a sidecar, and

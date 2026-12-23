@@ -1,6 +1,11 @@
 //! The joiner's reconnect check of its pending joins makes the Python
 //! engine's calls, in its order, and fails where it raises
-//! (`runtime-check-joins.json`, `Engine.check_joins`).
+//! (`Engine.check_joins`), but for the cases marked `differs`: at a join whose
+//! kept first sight isn't a number the Python stops, and the Rust goes on. The
+//! file, recorded from the Python, is written by this suite now (`TESTING.md`).
+
+#[path = "common/replay.rs"]
+mod replay;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,6 +17,8 @@ use agentconnect_runtime::joins::check::{CheckJoinsHost, check_joins};
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::relay::RelayError;
 use serde_json::{Value, json};
+
+const FILE: &str = "runtime-check-joins.json";
 
 /// A host over one case's seeded state, recording each call as the Python
 /// stand-in engine records it.
@@ -138,47 +145,45 @@ fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
         .block_on(f)
 }
 
+/// The clock of every case.
+const NOW: i64 = 1_740_000_000;
+
+/// What the check does in `case`: its calls, whether it failed, and when it is
+/// due again.
+fn checked(case: &Value) -> Value {
+    let host = Host::new(NOW, case);
+    let answer = block_on(check_joins(&host, case["ends"].as_i64()));
+    json!({
+        "calls": host.calls.into_inner().unwrap(),
+        "raised": answer.is_err().then_some("ValueError"),
+        "due": answer.unwrap_or_default(),
+    })
+}
+
 #[test]
 fn the_pending_joins_are_checked_as_the_python_checks_them() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-check-joins.json");
+    replay::check(FILE, &["calls", "raised", "due"], checked);
+}
+
+/// The file's cases, for what must be in it.
+fn cases() -> Vec<Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(FILE);
     let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let now = vectors["now"].as_i64().unwrap();
-    let cases = vectors["cases"].as_array().unwrap();
-    let mut skipped = 0;
-    for case in cases {
-        let name = case["name"].as_str().unwrap();
-        let host = Host::new(now, case);
-        let answer = block_on(check_joins(&host, case["ends"].as_i64()));
-        let calls = host.calls.into_inner().unwrap();
-        let expected = case["calls"].as_array().unwrap();
-        let waiting_bad = case["waiting"]
-            .as_str()
-            .is_some_and(|w| !w.is_empty() && w.trim().parse::<i64>().is_err());
-        if case["raised"].is_null() || waiting_bad {
-            assert_eq!(&calls, expected, "{name}: the calls");
-            assert_eq!(answer.is_err(), !case["raised"].is_null(), "{name}: raised");
-            if let Ok(due) = answer {
-                assert_eq!(json!(due), case["due"], "{name}: when to check again");
-            }
-        } else {
-            // Deliberately unlike the Python, which raises at a join whose
-            // kept first sight isn't a number and leaves every join after it
-            // to the next connect: that join alone is skipped. Up to it, the
-            // same calls.
-            assert!(calls.starts_with(expected), "{name}: the calls up to it");
-            assert!(answer.is_ok(), "{name}: the joins after it go on");
-        }
-        skipped += usize::from(!case["raised"].is_null() && !waiting_bad);
-    }
-    assert!(skipped > 0, "a bad first sight is drawn");
-    // Every path is in the file: a join failed, one first seen closed, one
-    // left alone, one skipped for the relay, and a raise.
-    let all = Value::Array(
-        cases
-            .iter()
-            .flat_map(|c| c["calls"].as_array().unwrap().clone())
-            .collect(),
-    );
+    assert_eq!(vectors["now"], NOW);
+    vectors["cases"].as_array().unwrap().clone()
+}
+
+/// Every path is in the file: a join failed, one first seen closed, one left
+/// alone, one skipped for the relay, and a failure.
+#[test]
+fn the_cases_reach_every_path() {
+    let cases = cases();
+    let calls: Vec<&Value> = cases
+        .iter()
+        .flat_map(|c| c["calls"].as_array().unwrap())
+        .collect();
     for op in [
         "finish_join",
         "kv_set",
@@ -186,13 +191,105 @@ fn the_pending_joins_are_checked_as_the_python_checks_them() {
         "join_status",
         "emit",
     ] {
-        assert!(
-            all.as_array().unwrap().iter().any(|c| c[0] == op),
-            "{op} is drawn"
+        assert!(calls.iter().any(|c| c[0] == op), "{op} is drawn");
+    }
+    assert!(cases.iter().any(|c| !c["raised"].is_null()), "a failure");
+}
+
+/// A case with a known difference: the Python stopped at a join whose kept first
+/// sight isn't a number. Up to it the calls are the same, and the Rust goes on.
+#[test]
+fn a_known_difference_makes_the_same_calls_until_the_python_stopped() {
+    let mut marked = 0;
+    for case in cases().iter().filter(|c| c.get(replay::DIFFERS).is_some()) {
+        let done = checked(case);
+        let calls = done["calls"].as_array().unwrap();
+        let until = case["calls"].as_array().unwrap();
+        assert!(calls.starts_with(until), "{}", case["name"]);
+        assert_eq!(done["raised"], Value::Null, "{}", case["name"]);
+        marked += 1;
+    }
+    assert!(marked > 0, "a bad first sight is in the file");
+}
+
+/// One pending join, whose invite the relay calls `status`.
+fn one_join(status: &str, seen: Option<i64>, expires_at: Option<i64>) -> Value {
+    json!({
+        "invite_id": "inv-0",
+        "meta": expires_at.map_or_else(|| json!({}), |at| json!({"expires_at": at})),
+        "answer": {"status": status},
+        "seen": seen.map(|at| at.to_string()),
+        "state": ["pending", null],
+    })
+}
+
+/// How the check ended the join, if it did, and when it is due again.
+fn ended(join: &Value) -> (Option<String>, Value) {
+    let done = checked(&json!({"waiting": "", "ends": NOW, "joins": [join]}));
+    let status = done["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c[0] == "finish_join")
+        .map(|c| c[2].as_str().unwrap().to_owned());
+    (status, done["due"].clone())
+}
+
+/// A join waits 60 seconds for its Welcome after its invite was seen closed,
+/// and after it expired: a second less keeps it, the 60th second ends it.
+/// Written by hand, so the limit doesn't rest on values this suite wrote.
+#[test]
+fn a_join_ends_at_the_sixtieth_second_and_not_before() {
+    for (ago, seen_closed, expired) in [
+        (59, None, None),
+        (60, Some("failed"), Some("expired")),
+        (61, Some("failed"), Some("expired")),
+    ] {
+        let next = |end: Option<&str>| end.map_or(json!(NOW + 1), |_| Value::Null);
+        assert_eq!(
+            ended(&one_join("revoked", Some(NOW - ago), None)),
+            (seen_closed.map(str::to_owned), next(seen_closed)),
+            "seen closed {ago} s ago"
+        );
+        assert_eq!(
+            ended(&one_join("open", None, Some(NOW - ago))),
+            (expired.map(str::to_owned), next(expired)),
+            "expired {ago} s ago"
         );
     }
-    assert!(
-        cases.iter().any(|c| !c["raised"].is_null()),
-        "a raise is drawn"
-    );
+}
+
+/// A Welcome that waits for a locked keystore holds up the check for seven
+/// days: until then the joins aren't looked at.
+#[test]
+fn a_waiting_welcome_holds_up_the_check_for_seven_days() {
+    const DAYS: i64 = 604_800;
+    for (ago, held_up) in [(DAYS - 1, true), (DAYS, false), (DAYS + 1, false)] {
+        let done = checked(&json!({
+            "waiting": (NOW - ago).to_string(),
+            "ends": NOW,
+            "joins": [one_join("revoked", Some(NOW - 60), None)],
+        }));
+        let calls = done["calls"].as_array().unwrap();
+        assert_eq!(calls.len() == 1, held_up, "waiting for {ago} s: {calls:?}");
+    }
+}
+
+/// A join whose kept first sight isn't a number doesn't keep the joins after it
+/// from being checked: the Python raised there and left them to the next connect.
+#[test]
+fn a_join_with_a_bad_first_sight_holds_up_none_after_it() {
+    let mut bad = one_join("revoked", None, None);
+    bad["seen"] = json!("soon");
+    let mut late = one_join("revoked", Some(NOW - 60), None);
+    late["invite_id"] = json!("inv-1");
+    let done = checked(&json!({"waiting": "", "ends": NOW, "joins": [bad, late]}));
+    assert_eq!(done["raised"], Value::Null);
+    let ends: Vec<&Value> = done["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c[0] == "finish_join")
+        .collect();
+    assert_eq!(ends, [&json!(["finish_join", "inv-1", "failed", null])]);
 }

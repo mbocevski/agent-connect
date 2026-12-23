@@ -45,6 +45,7 @@
 "test_callback.py::test_events_are_queued_durably_and_retried_in_order" = "uses Store from agentconnect.store"
 "test_callback.py::test_handled_ids_are_bounded" = "uses Store from agentconnect.store"
 "test_callback.py::test_the_event_queue_is_bounded" = "uses Store from agentconnect.store"
+"test_check_joins_vectors.py::test_the_python_checks_the_pending_joins_as_recorded" = "uses Engine from agentconnect.runtime.engine"
 "test_cli_commands.py::test_a_relays_refusal_is_never_explained_as_our_own" = "uses error_reply from agentconnect.runtime.errors"
 "test_control_words.py::test_a_control_word_is_kept" = "uses normalize from agentconnect.schemas"
 "test_control_words.py::test_a_task_id_isnt_a_control_word" = "uses normalize from agentconnect.schemas"

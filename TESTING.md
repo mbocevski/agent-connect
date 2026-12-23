@@ -285,13 +285,17 @@ part of `just test` and a CI job) fails when:
 
 - a file in `testdata/` has no entry, or an entry has no file;
 - a file has an entry both in the manifest and in a sidecar;
-- a declared suite has no test source that mentions the file name.
+- a declared suite has no test source that mentions the file name;
+- a frozen file isn't as it was recorded, or `written_by` names no test that
+  writes the file.
 
 The vectors of the Rust runtime (`testdata/runtime-*.json`) are written by
 `scripts/gen_runtime_vectors.py`. A new file takes a module of its own in
 [`scripts/runtime_vector_sections/`](scripts/runtime_vector_sections/README.md),
 found by glob, for the same reason; their entries say `generated_by` that script, and
 `daemon/tests/test_runtime_vectors.py` holds the script's files to those entries.
+
+A file can also be [written from Rust](#runtime-vectors-written-from-rust).
 
 Vendored vectors are kept byte-for-byte; the pre-commit hooks exempt them from
 the end-of-file fixer, the typo check and the attribution scan. First vector: `testdata/sas-emoji.json`, the Matrix SAS
@@ -315,6 +319,43 @@ A vector case may carry `pending`, naming a SPEC rule that the code doesn't
 implement yet. The tests check that a
 pending case doesn't pass yet, so the change that implements the rule must
 drop the mark.
+
+### Runtime vectors written from Rust
+
+A runtime vector file can also be written by the Rust test that replays it. Its
+entry then says `written_by` and names the test, which hands the file to
+`replay::check` (`runtime/tests/common/replay.rs`).
+`runtime/tests/check_joins_vectors.rs` is the example. To add or change a case:
+
+1. Write the case's name and inputs in the file by hand, one case to a line, and
+   leave its expected values out.
+2. Run `just runtime-vectors check_joins`. It writes the expected values of the
+   cases that are new or differ and lists them by name. Every other line stays as
+   it is to the byte. The run always ends as failed, so it can't pass for a check.
+3. Read the diff, then run the tests.
+
+The expected values come from the code under test, so on their own they show that an
+answer changed, not that it is right. Therefore:
+
+- **A changed value in an existing case is a change in behaviour.** The same pull
+  request needs a test whose expectation is written by hand.
+- **A case for a limit comes three times:** just before it, at it and just after it.
+  A case far beyond a limit passes with a wrong limit too. A test with the limit
+  written out as a number goes with them.
+- **The Python replay stays for as long as the Python engine is there.** The
+  generator was also what compared the file with the engine. Whoever moves a file to
+  its Rust test adds a Python test that replays every case
+  (`daemon/tests/test_check_joins_vectors.py` is the example). Where the two are known
+  to differ, the case keeps the Python's values and has a `differs` member with the
+  reason. Such a case is never written over, and the Rust test fails once the
+  difference is gone.
+- **Only runtime vectors are written this way.** For a wire format the SPEC decides
+  what is right.
+
+A file that nothing writes any more is **frozen**: its entry has the file's SHA-256 as
+`frozen`, and `just contract` fails when the file changes. The Rust tests go on
+replaying it. `uv run --no-project python scripts/check_manifest.py --freeze NAME...`
+marks files. When a frozen file has to change, have its Rust test write it instead.
 
 ### Daemon database schema
 

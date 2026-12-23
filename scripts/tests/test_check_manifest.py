@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -342,3 +343,125 @@ def test_only_sidecars_and_the_readme_belong_beside_them(sidecar_repo: Path) -> 
 def test_a_manifest_entry_that_isnt_an_object_is_reported(repo: Path) -> None:
     _manifest(repo, {"vec.json": "rust"})
     assert check_manifest.check(repo) == ["vec.json: its entry isn't an object"]
+
+
+# -- who writes a file: a suite of its own, or nobody any more --------------------
+
+
+WRITER = "runtime/tests/vec.rs"
+WRITES = 'const FILE: &str = "vec.json";\nreplay::check(FILE, &["out"], run);'
+
+
+@pytest.fixture
+def written_repo(tmp_path: Path) -> Path:
+    _write(tmp_path / "testdata" / "vec.json", "[]\n")
+    _manifest(tmp_path, {"vec.json": {"suites": ["rust"], "written_by": WRITER}})
+    _write(tmp_path / WRITER, WRITES)
+    return tmp_path
+
+
+def test_a_file_its_rust_test_writes_passes(written_repo: Path) -> None:
+    assert check_manifest.check(written_repo) == []
+
+
+@pytest.mark.parametrize(
+    ("writer", "text"),
+    [
+        ("runtime/tests/gone.rs", WRITES),
+        ("daemon/tests/test_vec.py", WRITES),
+        ("../runtime/tests/vec.rs", WRITES),
+        (["runtime/tests/vec.rs"], WRITES),
+        (WRITER, WRITES.replace("vec.json", "other.json")),
+        (WRITER, 'include_str!("../../testdata/vec.json");'),
+    ],
+)
+def test_written_by_names_a_rust_test_that_writes_the_file(
+    written_repo: Path, writer: object, text: str
+) -> None:
+    _write(written_repo / WRITER, text)
+    # Another test reads the file, so the suite itself is in order.
+    _write(written_repo / "core" / "tests" / "vec.rs", '"vec.json"')
+    _manifest(written_repo, {"vec.json": {"suites": ["rust"], "written_by": writer}})
+    (problem,) = check_manifest.check(written_repo)
+    assert problem.startswith("vec.json: 'written_by' must name a test in runtime/tests")
+
+
+def _frozen(root: Path) -> dict[str, Any]:
+    entry = json.loads((root / "testdata/MANIFEST.json").read_text(encoding="utf-8"))["files"]
+    return dict(entry["vec.json"])
+
+
+def test_a_frozen_file_changed_by_hand_is_reported(repo: Path) -> None:
+    check_manifest.freeze(repo, ["vec.json"])
+    assert len(_frozen(repo)["frozen"]) == 64
+    assert check_manifest.check(repo) == []
+    _write(repo / "testdata" / "vec.json", "[ ]")
+    (problem,) = check_manifest.check(repo)
+    assert problem.startswith("vec.json: frozen, and not as it was recorded")
+    # Freezing it again is what a change that is meant has to show in the diff.
+    before = _frozen(repo)["frozen"]
+    check_manifest.freeze(repo, ["vec.json"])
+    assert check_manifest.check(repo) == []
+    assert _frozen(repo)["frozen"] != before
+
+
+@pytest.mark.parametrize("other", ["written_by", "generated_by"])
+def test_a_frozen_file_has_no_writer(repo: Path, other: str) -> None:
+    check_manifest.freeze(repo, ["vec.json"])
+    entry = _frozen(repo) | {other: WRITER}
+    _manifest(repo, {"vec.json": entry})
+    problems = check_manifest.check(repo)
+    assert f"vec.json: only one of 'frozen', {other!r} can hold" in problems
+
+
+@pytest.mark.parametrize("digest", ["", "00", 5, None])
+def test_a_frozen_mark_is_a_checksum(repo: Path, digest: object) -> None:
+    _manifest(repo, {"vec.json": {"suites": ["rust", "python"], "frozen": digest}})
+    assert len(check_manifest.check(repo)) == 1
+
+
+def test_freezing_drops_the_generator_and_the_suites_that_read_the_file_no_more(
+    sidecar_repo: Path,
+) -> None:
+    """What stays of a sidecar once the script that wrote its file is gone."""
+    sidecar = sidecar_repo / "testdata/manifest.d/vec.json"
+    entry = {"description": "What é is.", "suites": ["rust", "python"], "generated_by": ["gone.py"]}
+    _write(sidecar, json.dumps(entry))
+    (sidecar_repo / "daemon/tests/test_vec.py").unlink()
+    check_manifest.freeze(sidecar_repo, ["vec.json"])
+    frozen = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert list(frozen) == ["description", "suites", "frozen"]
+    assert frozen["suites"] == ["rust"]
+    assert '"suites": ["rust"],' in sidecar.read_text(encoding="utf-8")
+    assert "é" in sidecar.read_text(encoding="utf-8")
+    assert check_manifest.check(sidecar_repo) == []
+
+
+def test_freezing_leaves_the_manifests_other_lines_alone(repo: Path) -> None:
+    text = """{
+  "version": 1,
+  "files": {
+    "other.json": {
+      "suites": ["rust", "python"]
+    },
+    "vec.json": {
+      "description": "One.",
+      "suites": ["rust", "python"]
+    }
+  }
+}
+"""
+    _write(repo / "testdata/MANIFEST.json", text)
+    check_manifest.freeze(repo, ["vec.json"])
+    check_manifest.freeze(repo, ["vec.json"])  # once more changes nothing
+    digest = _frozen(repo)["frozen"]
+    marked = text.replace(
+        '"One.",\n      "suites": ["rust", "python"]',
+        f'"One.",\n      "suites": ["rust", "python"],\n      "frozen": "{digest}"',
+    )
+    assert (repo / "testdata/MANIFEST.json").read_text(encoding="utf-8") == marked
+
+
+def test_only_a_listed_file_can_be_frozen(repo: Path) -> None:
+    with pytest.raises(SystemExit, match=r"nope\.json has no entry"):
+        check_manifest.freeze(repo, ["nope.json"])

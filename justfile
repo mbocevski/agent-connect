@@ -97,6 +97,10 @@ vectors:
     AC_REGENERATE_VECTORS=1 cargo test -p agentconnect-core --lib --locked vectors
     for s in scripts/gen_*_vectors.py; do uv run --all-packages --frozen python "$s" || exit 1; done
 
+# Write the expected values of a runtime vector file from its Rust test, runtime/tests/<name>_vectors.rs (TESTING.md); ends as failed, so that it can't pass for a check
+runtime-vectors name:
+    AC_REGENERATE_VECTORS=1 cargo test -p agentconnect-runtime --locked --test {{name}}_vectors
+
 # Contract data: every testdata/ file is in MANIFEST.json and used by its suites
 contract:
     uv run --no-project python scripts/check_manifest.py
