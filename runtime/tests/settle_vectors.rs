@@ -169,13 +169,14 @@ impl Settle for World {
         self.leaving
     }
 
-    fn delete_group(&self, group_id: &[u8]) -> Result<(), String> {
-        self.fail("delete")?;
+    fn delete_group(&self, group_id: &[u8]) {
+        if self.fail("delete").is_err() {
+            return;
+        }
         self.state.borrow_mut()["deleted"]
             .as_array_mut()
             .unwrap()
             .push(json!(b64(group_id)));
-        Ok(())
     }
 
     fn wake_delivery(&self) {

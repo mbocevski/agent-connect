@@ -579,3 +579,41 @@ async fn a_kept_mismatch_that_doesnt_read_ends_nothing() {
     assert!(!held_by_core(&node, &group));
     assert_eq!(told(&node)["transfer"]["new_owner"], "ac:v0:peer");
 }
+
+/// While the hand-over waits, a message the relay sends again erases
+/// nothing: the hand-over and the leave after it need the state.
+#[tokio::test]
+async fn a_repeated_message_leaves_a_waiting_hand_over_its_state() {
+    use crate::receive::Dispatching as _;
+    let (_dir, node, group, mut peer) = connected().await;
+    add_peer(&node, &group);
+    node.caught_up(node.link.connections());
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let (sender, msg_id) = (node.mailbox(), node.try_new_msg_id().unwrap());
+    let env = json!({"v": 0, "kind": "application", "group_id": group, "epoch": 1,
+        "msg_id": msg_id, "sender": sender, "ct": "bm90IG1scw"});
+    write(
+        &node,
+        &format!(
+            "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
+             VALUES ('{sender}', '{msg_id}', '{group}', 'done', 0)"
+        ),
+    );
+    let relay = async {
+        let mut frame = next(&mut peer).await;
+        while frame["t"] != "send" {
+            frame = next(&mut peer).await;
+        }
+        node.handle_env(&env).await.unwrap();
+        assert!(held_by_core(&node, &group), "during the wait");
+        say(
+            &peer,
+            &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+        );
+    };
+    let (answer, ()) = tokio::join!(node.sas_mismatch(&human, &group, Some("r1")), relay);
+    answer.unwrap();
+    assert_eq!(told(&node)["transfer"]["confirmed"], json!(true));
+    assert!(held_by_core(&node, &group), "the leave needs it");
+}

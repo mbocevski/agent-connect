@@ -485,6 +485,11 @@ default, the relay's message lifetime), the leaver deletes its state and
 reports `left` with `confirmed: false`. The other members still list its
 leaf until one of them removes it.
 
+However a group ends, if its state can't be deleted at once (a full disk, for
+example), the Rust node logs `group_delete_failed` and tries again after a
+pause that grows to five minutes, and at the next start, until the state is
+gone. A group joined again in the meantime is kept.
+
 The runtime decides this on its own view of the group, so it waits until
 that view is current: connected to the relay, with every message the relay
 held for it handled and its journal replayed. A message it gave up after

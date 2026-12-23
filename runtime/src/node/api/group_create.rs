@@ -111,6 +111,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // with it.
         let held = self.databases();
         let made = gid.clone();
+        let erasing = self.erasing();
         after_commit::on_rollback(Box::new(move || {
             let Some(databases) = held else {
                 return;
@@ -124,8 +125,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Ok(None) => Ok(()),
                 Err(e) => Err(e),
             };
-            if gone.is_err() {
-                tracing::warn!("group_create_undo_failed");
+            if let Err(e) = gone {
+                let reason = crate::node::erase::core_error(&e);
+                tracing::warn!(reason, "group_create_undo_failed");
+                erasing.soon(&agentconnect_core::encoding::b64(&made));
             }
         }));
         let group_id = agentconnect_core::encoding::b64(&gid);

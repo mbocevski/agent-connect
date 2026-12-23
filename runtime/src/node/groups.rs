@@ -925,7 +925,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::test_support::{Native, node};
+    use crate::node::test_support::{Native, end_groups, node};
     use crate::platform::SqlValue;
 
     fn core_group(node: &Native, group: &str) -> bool {
@@ -1408,6 +1408,7 @@ mod tests {
     #[tokio::test]
     async fn a_group_is_forgotten_only_once_its_transaction_commits() {
         let (_dir, node, group) = node();
+        end_groups(&node);
         node.transact(None, |t| {
             GroupsHost::new(t).forget_group_later(&group);
             Err::<(), _>(not_ported("test roll back"))

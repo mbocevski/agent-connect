@@ -6,7 +6,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::node::test_support::{Native, node, node_on, query};
+use crate::node::test_support::{
+    Native, let_core_delete, node, node_on, query, refuse_core_delete,
+};
 use crate::platform::{FakeClock, ManualTimer, SqlValue};
 use crate::tokens::HumanDigest;
 
@@ -215,6 +217,31 @@ async fn a_create_whose_records_fail_leaves_no_core_group() {
     let made = agentconnect_core::encoding::b64(&made);
     assert_eq!(core_policy(&node, &made), None, "the core's group is gone");
     assert_eq!(query(&node, "SELECT COUNT(*) FROM groups"), groups_before);
+}
+
+/// A group made for a create that failed, and that the core can't delete at
+/// once, is erased by the node's timer.
+#[tokio::test]
+async fn a_failed_creates_group_is_erased_later() {
+    let (dir, node) = fresh();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    node.tx(|tx| tx.execute("DROP TABLE outbox", &[]).map(drop))
+        .unwrap();
+    refuse_core_delete(dir.path(), &*node.keys);
+    super::MADE.with(|m| *m.borrow_mut() = None);
+    node.create_group(&human, &body(&json!({"name": "lost"})))
+        .unwrap_err();
+    let made = super::MADE.with(|m| m.borrow_mut().take()).unwrap();
+    let made = agentconnect_core::encoding::b64(&made);
+    assert!(core_policy(&node, &made).is_some(), "not deleted yet");
+    let_core_delete(dir.path(), &*node.keys);
+    tokio::select! {
+        biased;
+        () = node.erase_timer() => {}
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(core_policy(&node, &made), None);
 }
 
 /// The restricted tier can't create a group (the Python's route isn't one

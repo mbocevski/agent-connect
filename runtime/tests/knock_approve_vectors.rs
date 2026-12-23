@@ -393,8 +393,9 @@ impl KnockOwnerHost for Host {
     fn delete_group(&self, group_id: &[u8]) {
         self.log(json!(["delete_group", b64(group_id)]));
     }
-    fn delete_group_soon(&self, group_id: &[u8]) {
+    fn delete_group_soon(&self, _: &mut dyn Tx, group_id: &[u8]) -> Result<(), StorageError> {
         self.log_after_commit(json!(["delete_group", b64(group_id)]));
+        Ok(())
     }
     fn refresh(&self, tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
         self.log(json!(["refresh", group_id]));

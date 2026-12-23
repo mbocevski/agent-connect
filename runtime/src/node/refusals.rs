@@ -69,8 +69,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// the commits'). The relay brings most of these about, as often as it
     /// likes and in any order, so a group is told out of sync once until it is
     /// rejoined: one that is already only takes the new reason. Without a
-    /// `cause` the event gets an id of this node's own, never one from `data`,
-    /// which the relay chose.
+    /// `cause` the event gets an id of this node's own, not one from `data`,
+    /// which the relay chose; only a random source that fails leaves that one.
     ///
     /// # Errors
     ///

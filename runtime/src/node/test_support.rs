@@ -208,17 +208,45 @@ pub(crate) fn log_records() -> &'static std::sync::Mutex<Vec<crate::log::Record>
     })
 }
 
+/// The node left every group it is in, as its store says: the core's state
+/// of one it is in is never deleted.
+pub(crate) fn end_groups(node: &Native) {
+    node.tx(|tx| {
+        tx.execute("UPDATE groups SET status = 'left'", &[])
+            .map(drop)
+    })
+    .unwrap();
+}
+
+/// Another connection to the core's database of the open node in `dir`.
+pub(crate) fn core_store(dir: &Path, keys: &dyn KeyStore) -> rusqlite::Connection {
+    let key = keys.get(DB_KEY).unwrap().unwrap();
+    let key = agentconnect_core::DbKey::from_bytes(&key).unwrap();
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    agentconnect_core::provider::open_keyed(&dir.join(MLS_DB), &key, flags).unwrap()
+}
+
+/// The core's store of the open node in `dir` refuses to delete a group,
+/// until [`let_core_delete`].
+pub(crate) fn refuse_core_delete(dir: &Path, keys: &dyn KeyStore) {
+    core_store(dir, keys)
+        .execute_batch(
+            "CREATE TRIGGER stuck BEFORE DELETE ON openmls_group_data \
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+        )
+        .unwrap();
+}
+
+pub(crate) fn let_core_delete(dir: &Path, keys: &dyn KeyStore) {
+    core_store(dir, keys)
+        .execute_batch("DROP TRIGGER stuck")
+        .unwrap();
+}
+
 /// Drop the core's group tables under the open node in `dir`, so its reads
 /// fail as the core's store does: the transient kind, which may pass.
 pub(crate) fn fail_core_store(dir: &Path, keys: &dyn KeyStore) {
-    let key = keys.get(DB_KEY).unwrap().unwrap();
-    let key = agentconnect_core::DbKey::from_bytes(&key).unwrap();
-    let mls = agentconnect_core::provider::open_keyed(
-        &dir.join(MLS_DB),
-        &key,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .unwrap();
+    let mls = core_store(dir, keys);
     let tables: Vec<String> = mls
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'openmls%'")
         .unwrap()

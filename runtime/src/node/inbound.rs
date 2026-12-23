@@ -708,16 +708,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
         self.keeps_for_leave(group_id).unwrap_or(true)
     }
 
-    fn delete_group(&self, group_id: &[u8]) -> Result<(), String> {
-        let databases = self.databases().ok_or("stopped")?;
-        let client = databases
-            .client()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match client.load_group(group_id).map_err(|e| e.to_string())? {
-            Some(group) => group.delete(&client).map_err(|e| e.to_string()),
-            None => Ok(()),
-        }
+    fn delete_group(&self, group_id: &[u8]) {
+        self.erase_group(&agentconnect_core::encoding::b64(group_id));
     }
 
     fn wake_delivery(&self) {

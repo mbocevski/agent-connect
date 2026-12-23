@@ -260,7 +260,11 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> NodeKnockHost<'n, T, M> {
             std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         for action in pending {
             match action {
-                Pending::Delete(group_id) => KnockOwnerHost::delete_group(self, &group_id),
+                Pending::Delete(group_id) => {
+                    if let Some(node) = self.node.get() {
+                        node.erase_group(&b64(&group_id));
+                    }
+                }
                 Pending::Notify(events) => {
                     for event in &events {
                         if emit::queue(&self.node, event).is_err() {
@@ -549,25 +553,14 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         Ok(client.create_group(name, purpose)?.group_id().to_vec())
     }
     fn delete_group(&self, group_id: &[u8]) {
-        let Some(databases) = self.node.get().and_then(|n| n.databases()) else {
-            return;
-        };
-        let client = databases
-            .client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let deleted = match client.load_group(group_id) {
-            Ok(Some(group)) => group.delete(&client),
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        };
-        if deleted.is_err() {
-            // `contextlib.suppress`: its rows are gone either way.
-            tracing::warn!("knock_group_delete_failed");
+        if let Some(node) = self.node.get() {
+            node.erase_unnoted_group(&b64(group_id));
         }
     }
-    fn delete_group_soon(&self, group_id: &[u8]) {
+    fn delete_group_soon(&self, tx: &mut dyn Tx, group_id: &[u8]) -> Result<(), StorageError> {
+        super::erase::note(tx, &b64(group_id), true)?;
         self.after_commit(Pending::Delete(group_id.to_vec()));
+        Ok(())
     }
     /// The new group's members, policy and epoch, read from the core into
     /// the approval's transaction (`refresh_in`).
@@ -1364,7 +1357,7 @@ mod tests {
 
     use super::*;
     use crate::node::api::Isolation;
-    use crate::node::test_support::{Native, node};
+    use crate::node::test_support::{Native, end_groups, node};
     use crate::platform::{NativeTransport, SqlValue, Storage};
 
     fn text(s: &str) -> SqlValue {
@@ -2828,6 +2821,7 @@ mod tests {
     #[test]
     fn a_knocks_group_is_deleted_from_the_core() {
         let (_dir, node, group) = node();
+        end_groups(&node);
         let host = NodeKnockHost::new(&node).unwrap();
         host.delete_group(&[7; 16]);
         assert!(in_core(&node, &group));
@@ -2937,11 +2931,16 @@ mod tests {
     #[test]
     fn a_group_deleted_soon_goes_once_the_host_flushes() {
         let (_dir, node, group) = node();
+        end_groups(&node);
         let host = NodeKnockHost::new(&node).unwrap();
         let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
-        host.delete_group_soon(&gid);
+        node.tx(|tx| host.delete_group_soon(tx, &gid)).unwrap();
         assert!(in_core(&node, &group), "not before the commit");
+        let noted = "SELECT value FROM kv WHERE key = 'groups_to_erase'";
+        let noted = || crate::node::test_support::query(&node, noted).len();
+        assert_eq!(noted(), 1, "with the commit");
         host.flush();
+        assert_eq!(noted(), 0);
         assert!(!in_core(&node, &group));
     }
 

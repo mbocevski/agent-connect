@@ -839,7 +839,7 @@ mod tests {
 
     use super::*;
     use crate::inbound::Kind;
-    use crate::node::test_support::{Native, node, query};
+    use crate::node::test_support::{Native, end_groups, node, query};
     use crate::platform::{NativeTransport, SqlValue, Storage as _, TokioTimer};
 
     fn control(group_id: &str, kind: &str, body: &Value) -> Message {
@@ -1785,6 +1785,7 @@ mod tests {
     #[tokio::test]
     async fn a_commit_that_forgets_a_group_keeps_its_row_and_wakes_the_outbox_after() {
         let (_dir, node, group) = node();
+        end_groups(&node);
         let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
         let in_core = |node: &Native| {
             node.databases()

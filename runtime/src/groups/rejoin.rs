@@ -166,6 +166,32 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
     Ok(Before { owner, members })
 }
 
+/// [`rejoined`] for a rejoin whose bookkeeping failed for good: only what
+/// makes this instance a member again. The group is active, and a mismatch or
+/// a leave of the old membership is over, so nothing takes the new
+/// membership's keys for the old one's. A mismatch still waited for is told,
+/// if its record reads.
+///
+/// # Errors
+///
+/// The store's.
+pub async fn rejoined_unread<H: RejoinHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<(), GroupError> {
+    if let Ok(Some(kept)) = host.kv(&super::mismatch_key(group_id))
+        && let Ok(mut data) = crate::pyjson::loads(kept.as_bytes(), crate::limits::MAX_DEPTH)
+        && matches!(data, Json::Object(_))
+    {
+        super::pop(&mut data, "at"); // when it was reported: not the event's
+        host.emit(group_id, "sas_mismatch", None, data).await?;
+    }
+    for key in LEAVE_KEYS.iter().chain(&["sas_mismatch", "mismatch_leave"]) {
+        host.kv_delete(&format!("{key}/{group_id}"))?;
+    }
+    host.update_group(group_id, &[("status", Json::String("active".into()))])
+}
+
 /// After a rejoin, once the group is read again from the core
 /// (`GroupService.tell_rejoined`): the human hears what changed
 /// (`group_rejoined`: who invited, by the identity that sent the Welcome

@@ -8,7 +8,7 @@
 //!   forgotten, a group that is no longer active deleted in the core unless
 //!   a leave after a mismatch still needs its state. All of it is
 //!   idempotent, and the core's failures are ignored: the next sight of the
-//!   message tries again.
+//!   message tries again, and the host erases what it couldn't.
 //! - **A Welcome the core joined is never consumed while its group has no
 //!   row here.** It is settled through its journal entry instead
 //!   ([`journal::fail_entry_bare`]), which records the group out of sync,
@@ -45,12 +45,8 @@ pub trait Settle: Bare {
     /// (`MismatchLeaves.keeps`), or that can't be told.
     fn kept_for_leave(&self, group_id: &str) -> bool;
 
-    /// Delete the group in the core.
-    ///
-    /// # Errors
-    ///
-    /// The core's failure.
-    fn delete_group(&self, group_id: &[u8]) -> Result<(), String>;
+    /// Delete the group in the core; the host tries again what fails.
+    fn delete_group(&self, group_id: &[u8]);
 
     /// Wake the delivery workers.
     fn wake_delivery(&self);
@@ -127,7 +123,7 @@ pub async fn settle_recorded<S: Settle>(host: &S, env: &Value) {
             .is_some_and(|status| status != "active")
         && !host.kept_for_leave(group_id)
     {
-        let _ = host.delete_group(&gid);
+        host.delete_group(&gid);
     }
     host.wake_delivery();
 }
