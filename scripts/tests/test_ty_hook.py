@@ -112,6 +112,11 @@ def test_the_hook_leaves_an_installed_binding_for_the_next_sync_to_rebuild(tmp_p
     run("uv", "sync", "--all-packages", "--frozen")
     first = built()
     (binding / "input.txt").write_text("changed")
+    # uv records when the newest of these files changed. A file system that
+    # keeps whole seconds (the RAM disk of the macOS runners) would give both
+    # writes the same time.
+    later = (binding / "pyproject.toml").stat().st_mtime + 5
+    os.utime(binding / "input.txt", (later, later))
     run(str(SCRIPT))
     assert built() == first
     run("uv", "sync", "--all-packages", "--frozen")
