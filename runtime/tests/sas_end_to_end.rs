@@ -1243,6 +1243,56 @@ fn commitments_for_others_dont_use_up_the_budget() {
     assert_eq!(told, ["sas_requested"]);
 }
 
+/// The budget is the sending member's own: another member that sends under
+/// the peer's instance id, however much, doesn't use up the peer's, whose
+/// run still pairs and gives the code.
+#[test]
+fn a_flood_under_the_peers_instance_id_leaves_the_peers_budget() {
+    let (mut a, mut b, clock) = pair_of_sides();
+    let m = client("m", &clock);
+    let (_, commit) = join(&a.client, &mut a.group, &m);
+    b.group.process(&b.client, &commit).unwrap();
+    let (sa, sb) = (open(), open());
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id, m_id) = (a.identity(), b.identity(), m.instance().identity());
+    let rng = Rng::for_test("sas-e2e/flood");
+    let mut runs = std::mem::take(&mut a.runs);
+    for _ in 0..2 * BUDGET {
+        let mut flood = ceremony(&b, "control.sas_commit", &a_id, &rng.array().unwrap());
+        flood.insert("sender".into(), json!(m_id));
+        let (instance, epoch) = (b.instance(), b.group.epoch());
+        act(&sa.1, &mut a, |h| {
+            let group_id = h.side.group_id();
+            run::on_message(h, &mut runs, &group_id, m_id, &instance, epoch, &flood).unwrap();
+        });
+    }
+    a.runs = runs;
+    let asked: Vec<_> = a
+        .told
+        .iter()
+        .map(|(kind, d)| (kind.as_str(), &d["peer"]))
+        .collect();
+    assert_eq!(
+        asked,
+        [("sas_requested", &json!(m_id))],
+        "one prompt, for the flooder"
+    );
+    let run_a = start(&sa.1, &human, &mut a, &b_id);
+    let run_b = start(&sb.1, &human, &mut b, &a_id);
+    while deliver(&sa.1, &mut a, &mut b, Tamper::None)
+        + deliver(&sb.1, &mut b, &mut a, Tamper::None)
+        > 0
+    {}
+    let va = view(&sa.1, &human, &mut a, &run_a);
+    let vb = view(&sb.1, &human, &mut b, &run_b);
+    assert_eq!(
+        (&va["state"], &vb["state"]),
+        (&json!("done"), &json!("done"))
+    );
+    assert_eq!(va["sas"], vb["sas"]);
+}
+
 /// A commitment names its peer twice, in the body and as the addressee; one
 /// that names two different members is malformed, and holds nothing.
 #[test]

@@ -283,7 +283,9 @@ note = ""
 area = "freshness"
 why = "rust_pending"
 status = "covered"
-covered_by = ["runtime/tests/sas_runs_vectors.rs::the_runs_do_what_the_python_does_step_by_step"]
+covered_by = [
+    "runtime/tests/sas_end_to_end.rs::a_flood_under_the_peers_instance_id_leaves_the_peers_budget",
+]
 candidates = [
     "runtime/tests/sas_end_to_end.rs::a_commitment_addressed_to_another_member_is_ignored",
     "runtime/tests/audit_floods.rs::sybils_cant_push_out_another_members_approval",
