@@ -356,18 +356,24 @@ async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_m
 # -- concurrent changes ----------------------------------------------------------------------
 
 
-def hold_until_the_conflict(proxy: RelayProxy) -> tuple[list[Frame], list[bool]]:
-    """Keep the next commits from the node behind ``proxy`` until its own
-    commit is refused for its epoch, so both are built in one epoch: the
-    commits kept back, and whether the refusal came."""
+def is_commit(frame: Frame) -> bool:
+    return bool((frame.get("env") or {}).get("kind") == "commit")
+
+
+def hold_until_the_conflict(
+    proxy: RelayProxy, *, all_kinds: bool = False
+) -> tuple[list[Frame], list[bool]]:
+    """Keep the next commits (``all_kinds``: whatever is delivered) from the
+    node behind ``proxy`` until its own commit is refused for its epoch, so
+    both are built in one epoch: the frames kept back, and whether the refusal
+    came."""
     held: list[Frame] = []
     released: list[bool] = []
 
     def hold(frame: Frame) -> list[Frame]:
-        env = frame.get("env") or {}
         if released:
             return [frame]
-        if frame.get("t") == "deliver" and env.get("kind") == "commit":
+        if frame.get("t") == "deliver" and (all_kinds or is_commit(frame)):
             held.append(frame)
             return []
         if frame.get("t") == "error" and frame.get("code") == "epoch_conflict":
@@ -727,6 +733,102 @@ async def test_a_departed_admin_back_before_the_owner_saw_it_go_loses_the_role(
     assert c.me in policy(b, gid)["admins"]
     kv = {r["key"]: r["value"] for r in (await stored(a, "kv"))["kv"]}
     assert json.loads(kv.get(f"departed_roles/{gid}") or "{}") == {}
+
+
+async def admins_that_may_do_all(nodes: list[Node], gid: str, admins: list[Node]) -> None:
+    a = nodes[0]
+    assert await a.change_policy(gid, {"invite": "admins", "remove": "admins"}) == "committing"
+    await converged(nodes, gid)
+    for who in admins:
+        assert await a.set_role(gid, who.me, "admin") == "committing"
+        await converged(nodes, gid)
+    assert await a.change_policy(gid, {"floor_moderator": admins[-1].me}) == "committing"
+    await converged(nodes, gid)
+
+
+# The Python runtime takes the role in a commit of its own after the removal.
+@pytest.mark.hosts("rust")
+async def test_an_owners_removal_takes_the_role_whatever_the_owner_sees_next(
+    cluster: Cluster, group: GroupFixture, malicious_relay: Proxy
+) -> None:
+    """The owner removes an admin, and the relay keeps the answer from the
+    owner, lets another admin add the one that went, and hands the owner that
+    Add first. The owner falls out of sync and commits nothing more; the
+    role went with the removal, for a member on the Python runtime too."""
+    (a, b, d, c), gid = await group(4, python=[2])
+    await admins_that_may_do_all([a, b, d, c], gid, [b, c])
+    held: list[Frame] = []
+
+    def hold(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "accepted" or is_commit(frame):
+            held.append(frame)
+            return []
+        return [frame]
+
+    proxy = malicious_relay(a)
+    proxy.server_filters.append(hold)
+    epoch = b.epoch(gid)
+    await a.remove_member(gid, c.me)
+    await c.wait(lambda: status(c, gid) == "removed")
+    for x in (b, d):
+        await x.wait(lambda x=x: x.epoch(gid) == epoch + 1)
+        assert (policy(x, gid)["admins"], policy(x, gid)["floor_moderator"]) == ([b.me], None)
+    back = await cluster.node(identity_of=c)
+    await cluster.invite(b, back, gid, approve=False)
+    await back.wait(lambda: back.has_group(gid))
+    await until(lambda: any((f.get("env") or {}).get("sender") == b.mailbox for f in held))
+    proxy.server_filters.remove(hold)
+    held.sort(key=lambda f: (f.get("env") or {}).get("sender") != b.mailbox)
+    for frame in held:
+        await proxy.inject(frame)
+    await a.wait(lambda: bool(info(a, gid)["out_of_sync"]))
+    await converged([b, d, back], gid)
+    for x in (b, d, back):
+        assert policy(x, gid)["admins"] == [b.me]
+        assert member_view(x, gid, c.me)["role"] == "member"
+
+
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("beaten_by", ["removal", "leave", "removal and return"])
+async def test_an_owners_removal_beaten_by_another_commit_still_takes_the_role(
+    cluster: Cluster,
+    group: GroupFixture,
+    malicious_relay: Proxy,
+    advance: Callable[[float], Awaitable[None]],
+    beaten_by: str,
+) -> None:
+    """The relay takes another admin's commit that removes the same member
+    first, or carries the member's own leave, and the owner's is refused for
+    its epoch. Built again, it has nobody to remove, or the member that came
+    back meanwhile: the role goes either way."""
+    (a, b, d, c), gid = await group(4, python=[2])
+    await admins_that_may_do_all([a, b, d, c], gid, [b, c])
+    held, released = hold_until_the_conflict(malicious_relay(a), all_kinds=True)
+    if beaten_by == "leave":
+        assert await c.leave(gid) == {"status": "leaving"}
+        await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
+        # The owner, the lowest leaf, doesn't hear of it: another commits it.
+        await advance_until(advance, 60, lambda: status(c, gid) == "left")
+        await b.idle()
+        await d.idle()
+    else:
+        await b.remove_member(gid, c.me)
+        await c.wait(lambda: status(c, gid) == "removed")
+    others = [b, d]
+    returns = beaten_by == "removal and return"
+    if returns:
+        back = await cluster.node(identity_of=c)
+        await cluster.invite(b, back, gid, approve=False)
+        await back.wait(lambda: back.has_group(gid))
+    await until(lambda: sum(map(is_commit, held)) == 1 + returns)
+    await a.remove_member(gid, c.me)
+    await until(lambda: bool(released))
+    for x in (a, *others):
+        await x.wait(lambda x=x: policy(x, gid)["admins"] == [b.me])
+    await converged([a, *others], gid)
+    assert policy(d, gid)["floor_moderator"] is None
+    assert c.me not in {m["identity"] for m in info(d, gid)["members"]}
+    assert data(a, "commit_failed") == []
 
 
 async def test_a_returned_admin_loses_the_role_after_a_cleanup_with_nothing_to_drop(

@@ -851,7 +851,9 @@ pub fn remove_instances<H: PolicyHost + ?Sized>(
 
 /// Make a member an admin or a plain member (`set_role`; the owner's role
 /// changes with [`transfer_to`]). Only the owner may, which the core
-/// checks.
+/// checks. An identity that is gone but still holds a role can be made a
+/// plain member, which takes that role; the Python runtime answers
+/// `not_found`.
 ///
 /// # Errors
 ///
@@ -866,10 +868,24 @@ pub fn set_role<H: PolicyHost + ?Sized>(
         return Err(refused("bad_request", "role must be admin or member").into());
     }
     let gid = active_group(host, group_id)?.group_id;
-    if !host.identities(&gid)?.iter().any(|i| i == identity) {
+    let present = host.identities(&gid)?.iter().any(|i| i == identity);
+    if !present && role != "member" {
         return Err(refused("not_found", "no such member").into());
     }
     let current = host.policy(&gid)?;
+    if !present {
+        if !role_holders(&current).iter().any(|h| h == identity) {
+            return Err(refused("not_found", "no such member").into());
+        }
+        let drop = Json::Object(vec![
+            ("type".into(), Json::String("drop_roles".into())),
+            (
+                "identities".into(),
+                Json::Array(vec![Json::String(identity.into())]),
+            ),
+        ]);
+        return change_policy(host, group_id, &drop);
+    }
     if is(current.get("owner"), identity) {
         return Err(refused(
             "bad_request",

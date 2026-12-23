@@ -239,10 +239,10 @@ async def test_an_admin_added_back_before_the_removal_is_tried_again_loses_the_r
     cluster: Cluster, advance: Advance, step: str
 ) -> None:
     """Recording an admin's removal fails, and the Add that brings it back
-    comes before the next try: the role goes all the same."""
+    comes before the next try: the role is gone all the same."""
     (a, b, c), gid = await removes_an_admin(cluster, f"confirm.{step}", "raise")
     back = await comes_back(cluster, b, c, gid)
-    await retried(a, advance, lambda: c.me not in info(a, gid)["policy"]["admins"])
+    await retried(a, advance, lambda: a.outbox_queued == 0 and a.epoch(gid) == b.epoch(gid))
     await converged([a, b, back], gid)
     assert info(back, gid)["policy"]["admins"] == [b.me]
     await nothing_left(a)

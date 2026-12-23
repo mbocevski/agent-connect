@@ -99,9 +99,21 @@ the last instance of an identity listed in `admins` or as
 the owner's lowest instance commits a policy change that only drops it from
 those roles (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits),
 "Departed roles"). Every member reports `role_changed` from `admin` to
-`member` for it. An identity that came back before the owner built that
-change (every instance of it newer than the departure) loses the role all
-the same; only a role granted again after the departure stays. Until the
+`member` for it.
+
+When the owner's daemon commits the removal or the leave itself, the same
+commit takes the roles, so nothing that happens afterwards brings them
+back. If another member's commit removed the identity first, the owner's
+removal takes the roles alone. Removing one of several instances changes
+no role. The Python runtime commits the two changes one after the other.
+
+A relay can withhold the owner's commit altogether, and then neither the
+identity nor its role goes. You get `commit_failed` for the removal: look at
+the group again, and at who holds a role, before you count on it.
+
+When another member committed the removal, the owner's change comes after
+it. An identity that came back before the owner built that change (every
+instance of it newer than the departure) loses the role all the same; only a role granted again after the departure stays. Until the
 owner's change is in, the identity holds the role for every member: if it
 comes back while the owner is offline, that lasts until the owner's daemon
 runs again. Granting
@@ -109,7 +121,8 @@ admin to such an identity before the cleanup landed (`group role … admin`)
 commits two changes, the drop and the grant, so the grant is one every
 member sees and the role stays. The change
 can only narrow roles. `groups.cleanup_departed_roles = false`
-([config.md](config.md)) turns it off on that daemon.
+([config.md](config.md)) turns it off on that daemon, for its own removals
+too.
 
 The change needs an instance of the owner that saw the departure. One that
 fell out of sync (`out_of_sync`) before it did, or that joined the group
@@ -117,6 +130,7 @@ later, can't tell a role that was left over from one that was granted, and
 leaves it. So after your daemon was out of sync, or joined as a new instance
 of yours, look at who holds a role (`agentconnect groups show <group>`), and
 take away what you don't want with `group role <group> <identity> member`.
+That works for an identity that isn't in the group any more too.
 
 A role change for a member that left before its commit was built (the
 owner's daemon was offline, say) isn't made: `commit_failed` with `code:
@@ -673,7 +687,7 @@ identity of the member that made the commit.
 | `removed` | `by` | This instance was removed. |
 | `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
-| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. With `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome: the commit may have landed all the same, so look at the group as another member sees it. |
+| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. With `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome: the commit may have landed all the same, so look at the group as another member sees it. |
 
 Three more events go to the human token only, never to the agent:
 

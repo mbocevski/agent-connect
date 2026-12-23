@@ -36,9 +36,8 @@ impl AddedBack {
         let event = applies(&w, &out);
         follows(&w, &their_env(&w, &out), &event).await;
 
-        let committer = Committer::new(&w.node);
-        let intent = json!({"type": "remove", "identity": third});
-        let built = committer.build(&w.id, &Json::from(&intent)).unwrap();
+        // One that leaves the role, as a node that doesn't clean up builds.
+        let built = built(in_core(&w, |c, g| g.remove(c, &third)));
         let env = json!({
             "v": 0, "kind": "commit", "group_id": w.id, "epoch": built.epoch,
             "msg_id": built.msg_id, "sender": w.node.mailbox(),
@@ -71,7 +70,7 @@ impl AddedBack {
 }
 
 /// The queued commits that take departed roles away.
-fn cleanups(w: &World) -> Vec<Json> {
+pub(super) fn cleanups(w: &World) -> Vec<Json> {
     w.node
         .stored(|tx| store::outbox::in_state(tx, "queued"))
         .unwrap()
@@ -81,7 +80,7 @@ fn cleanups(w: &World) -> Vec<Json> {
         .collect()
 }
 
-fn in_core<R>(
+pub(super) fn in_core<R>(
     w: &World,
     f: impl FnOnce(
         &agentconnect_core::group::Client<agentconnect_core::SqliteStore>,
@@ -95,16 +94,16 @@ fn in_core<R>(
 }
 
 /// The node's core applies their commit `out`.
-fn applies(w: &World, out: &CommitOut) -> Event {
+pub(super) fn applies(w: &World, out: &CommitOut) -> Event {
     in_core(w, |c, g| g.process(c, &out.commit))
 }
 
-fn their_env(w: &World, out: &CommitOut) -> Value {
+pub(super) fn their_env(w: &World, out: &CommitOut) -> Value {
     w.forwarded("commit", out.epoch, &out.msg_id, &out.commit)
 }
 
 /// The node records what follows from the commit in `env`.
-async fn follows(w: &World, env: &Value, event: &Event) {
+pub(super) async fn follows(w: &World, env: &Value, event: &Event) {
     let event = crate::node::event::event_value(event, false);
     crate::receive::finish(&w.node, env, &event, false, "receive")
         .await

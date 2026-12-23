@@ -299,13 +299,30 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
         }
     }
 
+    /// A removal and a leave take the roles of those they leave with no
+    /// instance in the same commit, if this node cleans up departed roles
+    /// (`groups.cleanup_departed_roles`) and is the owner's. The core tells
+    /// both from the group as it builds the commit, so each time it is built.
     fn build_core(&self, group_id: &str, intent: &Json) -> Option<Result<CommitOut, Call>> {
+        let drop_roles = self.node.cleanup_departed_roles;
         let built = match text(intent, "type").unwrap_or_default() {
             "update" => self.core(group_id, |c, g| g.update(c)),
-            "proposals" => self.core(group_id, |c, g| g.commit_pending_proposals(c)),
+            "proposals" => self.core(group_id, |c, g| {
+                if drop_roles {
+                    g.commit_pending_proposals_and_drop_roles(c)
+                } else {
+                    g.commit_pending_proposals(c)
+                }
+            }),
             "remove" => {
                 let identity = text(intent, "identity").unwrap_or_default().to_owned();
-                self.core(group_id, move |c, g| g.remove(c, &identity))
+                self.core(group_id, move |c, g| {
+                    if drop_roles {
+                        g.remove_and_drop_roles(c, &identity)
+                    } else {
+                        g.remove(c, &identity)
+                    }
+                })
             }
             "remove_instances" => {
                 let wanted: Vec<String> = match intent.get("instances") {
@@ -318,8 +335,13 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let identity = text(intent, "identity").unwrap_or_default().to_owned();
                 self.core(group_id, move |c, g| {
                     let members = g.members()?;
+                    if drop_roles && !members.iter().any(|m| m.identity == identity) {
+                        // All of them went another way first: a role is left.
+                        return g.remove_and_drop_roles(c, &identity);
+                    }
                     let mut leaves = Vec::new();
                     for want in &wanted {
                         let found: Vec<u32> = members
@@ -332,7 +354,11 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
                         }
                         leaves.extend(found);
                     }
-                    g.remove_instances(c, &leaves)
+                    if drop_roles {
+                        g.remove_instances_and_drop_roles(c, &leaves)
+                    } else {
+                        g.remove_instances(c, &leaves)
+                    }
                 })
             }
             "withdraw_votes" => self.core(group_id, |c, g| g.withdraw_votes(c)),
@@ -1015,6 +1041,8 @@ thread_local! {
 mod order_tests;
 #[cfg(test)]
 mod policy_tests;
+#[cfg(test)]
+mod removal_tests;
 
 #[cfg(test)]
 mod tests {

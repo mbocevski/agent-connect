@@ -1,0 +1,1 @@
+- When the owner removes an admin or the floor's moderator, the same commit takes the role away. A relay that held back the owner's messages could get a removed admin added back with the role. `agentconnect group role <group> <identity> member` also takes the role of an identity that isn't in the group any more.
