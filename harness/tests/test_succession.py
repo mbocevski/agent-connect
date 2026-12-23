@@ -110,6 +110,15 @@ async def succession_group(
     return nodes, gid
 
 
+async def taken_over(nodes: list[Node], gid: str, by: Node) -> None:
+    """Wait until every one of ``nodes`` has ``by`` as the owner. The commit
+    is queued a moment after the vote or the timer that starts it, and until
+    then the nodes agree too, on the old owner."""
+    for x in nodes:
+        await x.wait(lambda x=x: policy(x, gid)["owner"] == by.me)
+    await converged(nodes, gid)
+
+
 async def test_two_admins_replace_a_lost_owner(cluster: Cluster, partition: Cut, heal: Cut) -> None:
     (o, a, b, c), gid = await succession_group(cluster)
     await partition(o)  # the lost device
@@ -118,7 +127,7 @@ async def test_two_admins_replace_a_lost_owner(cluster: Cluster, partition: Cut,
     # b has a's vote, so its own completes the quorum: b's daemon commits at once.
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
     await b.succession_vote(gid, c.me, old_owner=o.me)
-    await converged([a, b, c], gid)
+    await taken_over([a, b, c], gid, c)
     for x in (a, b, c):
         p = policy(x, gid)
         assert (p["owner"], p["admins"]) == (c.me, [a.me, b.me, c.me])
@@ -288,8 +297,7 @@ async def test_votes_survive_a_restart_and_another_admin_commits_after_its_delay
     # One move to the due time, then no more: c's commit is sent and
     # confirmed with the clock still (harness/CONTRACT.md).
     await advance(due - now(cluster))
-    await converged([a, b, c], gid)
-    assert policy(a, gid)["owner"] == c.me
+    await taken_over([a, b, c], gid, c)
 
 
 async def test_a_vote_for_another_candidate_waits_out_the_delay(
@@ -318,9 +326,8 @@ async def test_a_vote_for_another_candidate_waits_out_the_delay(
     # One move to the due time, then no more: c's commit is sent and
     # confirmed with the clock still (harness/CONTRACT.md).
     await advance(due - now(cluster))
-    await converged([a, b, c], gid)
+    await taken_over([a, b, c], gid, c)
     assert len(commits) == 1
-    assert policy(a, gid)["owner"] == c.me
 
 
 async def refused_alone(
@@ -386,9 +393,12 @@ async def test_a_retry_ends_quietly_when_another_admin_committed_first(
     (_, a, b, c), gid = await refused_alone(cluster, malicious_relay, partition, times=9)
     await heal(a)
     await a.wait(lambda: a.succession(gid)["commit_due"] is not None)
-    while policy(a, gid)["owner"] != c.me:
-        await advance(60)
+    # One move to the due time: another would cut short a's wait for its
+    # own commit's answer.
+    await advance(a.succession(gid)["commit_due"] - now(cluster))
+    await a.wait(lambda: policy(a, gid)["owner"] == c.me)
     await b.wait(lambda: policy(b, gid)["owner"] == c.me)
+    await a.idle()  # the same for the next move
     await advance(600)
     await converged([a, b], gid)
     assert b.succession(gid)["commit_due"] is None
@@ -441,9 +451,8 @@ async def test_an_own_vote_commits_the_pair_it_completes_not_the_first(
     await d.succession_vote(gid, a.me)
     await c.wait(lambda: (d.me, a.me) in kept(c, gid))
     await c.succession_vote(gid, a.me)
-    await converged([a, b, c, d], gid)
+    await taken_over([a, b, c, d], gid, a)
     for x in (a, b, c, d):
-        assert policy(x, gid)["owner"] == a.me
         (succeeded,) = human(x, gid, "owner_succeeded")
         assert succeeded["voters"] == sorted([c.me, d.me])
 
@@ -481,8 +490,7 @@ async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     # One move to the new pair's due time, then no more: c's commit is sent
     # and confirmed with the clock still (harness/CONTRACT.md).
     await advance(c.succession(gid)["commit_due"] - now(cluster))
-    await converged([a, b, c, d], gid)
-    assert policy(b, gid)["owner"] == c.me
+    await taken_over([a, b, c, d], gid, c)
 
 
 async def quorum_waiting_at_c(

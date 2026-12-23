@@ -57,6 +57,7 @@ async def test_a_member_that_lost_only_application_messages_stays_in_step(
         await advance(61)
     assert await a.change_policy(gid, {"max_members": 5}) == "committing"
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    await a.idle()  # its commit is answered: `heal` moves the clock
     await heal(b)
     # The commit was kept, after the messages that fit.
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
