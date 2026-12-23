@@ -5,6 +5,7 @@ tasks, the seen set) in the node's store."""
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast, override
@@ -16,6 +17,7 @@ from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.types import Message, Part, Role, SendMessageRequest
 
+import agentconnect_core as ac
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
 from agentconnect.adapter import Delivery
 from agentconnect_harness.a2a_agents import (
@@ -25,8 +27,10 @@ from agentconnect_harness.a2a_agents import (
     a2a_node,
     a2a_of,
 )
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, converged
+from agentconnect_harness.crash import arm, fired, stored, until
 from agentconnect_harness.rust_node import RustNode
+from agentconnect_harness.twin import dump
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
@@ -279,3 +283,94 @@ async def test_a_slow_a2a_agent_gets_a_message_once_unless_stopped(cluster: Clus
     finally:
         executor.done.set()
         await agent.stop()
+
+
+def connected_by_a_rule(node: Node, gid: str, peer: Node) -> None:
+    """Record in the stopped ``node`` that a rule of its human pinned
+    ``peer`` and connected it: only the separate-user mode makes such a rule
+    over the API."""
+    db = ac.Database(str(node.data_dir / "daemon.sqlite3"), stored(node, "db_key"))
+    now = int(node.clock.now().timestamp())
+    caps = {"new_per_hour": 10, "new_per_day": 20, "open_at_once": 50, "lifetime_secs": None}
+    pins = {"entries": [{"identity": peer.me, "label": None}]}
+    db.execute(
+        "INSERT INTO trust_rules VALUES ('pinned', 'pinned', 1, ?, ?, ?, 'standard', NULL, ?)",
+        [now, now, json.dumps(caps), json.dumps(pins)],
+    )
+    db.execute(
+        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
+        "rule_hash, approved_at, mailbox_id) "
+        "VALUES (?, ?, 'pinned', 'pin', 'knock', 'r', 'h', ?, ?)",
+        [gid, peer.me, now, peer.mailbox],
+    )
+    db.close()
+
+
+async def test_what_the_adapter_holds_of_a_revoked_peer_is_gone_after_a_crash(
+    cluster: Cluster,
+) -> None:
+    """The human revokes a connection while the adapter holds a message of
+    its peer that the agent couldn't take yet, and another kept as context.
+    The node dies right after the revoke's commit: both went with it, and
+    the agent, back after the restart, is handed neither."""
+    executor = ScriptedExecutor()
+    agent = AgentServer(executor, "bee")
+    await agent.start()
+    try:
+        b = await a2a_node(cluster, "b", agent, serve_api=True)
+        a = await cluster.node("a", host="daemon")
+        c = await cluster.node("c", host="daemon")
+        gid = await b.create_group("Trio", "End a connection")
+        await b.idle()
+        for node in (a, c):
+            await cluster.invite(b, node, gid)
+        await converged([a, b, c], gid)
+        await b.stop()
+        connected_by_a_rule(b, gid, a)
+        await b.start()
+        await b.connected()
+        await agent.stop()
+        await a.send(gid, body("for c only"), to=[c.me])
+        await a.send(gid, body("echo held"), to=[b.me])
+        await c.send(gid, body("echo of c"), to=[b.me])
+
+        def held() -> list[tuple[str, str]]:
+            b_context = a2a_of(b)._context.entries(gid)
+            return [(e["sender"], e["parts"][-1]["text"]) for e in b_context]
+
+        await b.wait(lambda: held() == [(a.me, "for c only")])
+
+        def waiting(of: Node) -> list[str]:
+            rows = dump(b.data_dir, ["inbox"])["inbox"]
+            return [
+                r["msg_id"]
+                for r in rows
+                if r["state"] == "pending" and str(r["sender"]).endswith(of.mailbox)
+            ]
+
+        await until(lambda: len(waiting(a)) == len(waiting(c)) == 1)
+        arm(b, "revoke.after_tx")
+        with pytest.raises(Exception):  # noqa: B017, PT011 - the node died
+            await b.api("POST", "/v0/trust/connections/revoke", {"group_id": gid, "identity": a.me})
+        await until(lambda: fired(b, "revoke.after_tx"))
+        await b.stop()
+        # The commit had both, whatever the start clears.
+        assert dump(b.data_dir, ["a2a_context"])["a2a_context"] == []
+        assert (waiting(a), len(waiting(c))) == ([], 1)
+
+        await agent.start()
+        await b.start()
+        await b.connected()
+        (seen,) = await executor.wait_for(1)
+        assert seen.message.parts[-1].text == "echo of c"
+        assert "context_messages" not in convert.to_json(seen.message)["metadata"]
+        await advance_until(cluster.advance, 60, lambda: a.me not in members_of(b, gid))
+        assert len(executor.received) == 1
+    finally:
+        await agent.stop()
+
+
+def members_of(node: Node, gid: str) -> set[str]:
+    info = node.group_info(gid)
+    assert info is not None
+    return {m["identity"] for m in info["members"]}
