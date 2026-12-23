@@ -129,7 +129,7 @@ pub(crate) mod sealed {
     /// One processing-journal entry (ADR-004). `result` and `context` are
     /// `None` once the entry is consumed: only the ids and the hash stay, to
     /// recognise a redelivery.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct JournalRow {
         /// The group for a group message; empty for a Welcome.
         pub scope: Vec<u8>,
@@ -145,6 +145,17 @@ pub(crate) mod sealed {
         pub result: Option<Vec<u8>>,
         /// The caller's context bytes, until consumed.
         pub context: Option<Vec<u8>>,
+    }
+
+    impl std::fmt::Debug for JournalRow {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // The result holds a message's plaintext.
+            f.debug_struct("JournalRow")
+                .field("key", &self.key)
+                .field("at", &self.at)
+                .field("consumed", &self.result.is_none())
+                .finish_non_exhaustive()
+        }
     }
 
     /// OpenMLS over a connection we own, so that `core`'s records and the
@@ -199,12 +210,19 @@ pub trait Store: sealed::Backend + Send {}
 
 /// In-memory storage, for tests. A transaction snapshots the whole store
 /// and a rollback restores it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemoryStore {
     mls: MemoryStorage,
     records: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
     journal: Mutex<BTreeMap<(Vec<u8>, String), JournalRow>>,
     snapshots: Mutex<Vec<Snapshot>>,
+}
+
+impl std::fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keys and plaintext are among what it holds.
+        f.write_str("MemoryStore")
+    }
 }
 
 type Snapshot = (
@@ -1587,6 +1605,41 @@ mod tests {
 
     use super::*;
     use crate::clock::FakeClock;
+
+    /// The journal keeps a message's decrypted result until it is consumed:
+    /// neither its row nor the store in memory prints what they hold.
+    #[test]
+    fn neither_the_journal_nor_the_store_prints_what_it_holds() {
+        let rng = Rng::for_test("journal-debug");
+        let [result, context, record]: [[u8; 16]; 3] =
+            std::array::from_fn(|_| rng.array().unwrap());
+        let row = JournalRow {
+            scope: b"scope".to_vec(),
+            key: "sender/id".into(),
+            group_id: b"group".to_vec(),
+            hash: "hash".into(),
+            at: 12,
+            result: Some(result.to_vec()),
+            context: Some(context.to_vec()),
+        };
+        let store = MemoryStore::new();
+        sealed::Backend::journal_put(&store, &row).unwrap();
+        sealed::Backend::put_record(&store, b"record", Some(&record)).unwrap();
+        let shown = format!("{row:?} {store:?}");
+        for held in [result, context, record] {
+            let bytes = format!("{:?}", &held[..4]);
+            assert!(!shown.contains(bytes.trim_matches(['[', ']'])), "{shown}");
+        }
+        assert!(shown.contains("sender/id") && shown.contains("at: 12"));
+        assert!(shown.contains("consumed: false"));
+        assert_eq!(format!("{store:?}"), "MemoryStore");
+        let consumed = JournalRow {
+            result: None,
+            context: None,
+            ..row
+        };
+        assert!(format!("{consumed:?}").contains("consumed: true"));
+    }
     use crate::group::Client;
     use crate::identity::Identity;
     use crate::invite::{Invite, InviteMeta};

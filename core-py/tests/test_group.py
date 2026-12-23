@@ -101,6 +101,7 @@ def test_one_to_one_round_trip(rng: random.Random) -> None:
     assert code_a == code_b
     assert len(code_a.emoji_indices) == 7
     assert repr(a.sas_nonce()) == "SasNonce(..)"
+    assert repr(code_a) == "Sas(..)"
     nonce, peer = a.sas_nonce(), rng.randbytes(32)
     with pytest.raises(ac.AgentConnectError, match="different epoch"):
         a.sas_code(gid, 0, nonce, b.identity, int(b.instance_id_hex, 16), peer)

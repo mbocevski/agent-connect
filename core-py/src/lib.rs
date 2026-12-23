@@ -524,8 +524,9 @@ impl Sas {
         })
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        guarded(|| Ok(format!("Sas({})", self.0.decimal())))
+    /// Without the code, which is for the two humans who compare it.
+    fn __repr__(&self) -> &'static str {
+        "Sas(..)"
     }
 }
 
