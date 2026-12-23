@@ -684,6 +684,8 @@ impl Node {
     /// the failpoint `name` fail (`"raise"`), cut the node off there
     /// (`"crash"`) or kill this process (`"kill"`). `core.<point>` is one of
     /// its core's: a failure of the store there, or a panic.
+    ///
+    /// Raises `ValueError` for a failpoint the node or its core doesn't have.
     #[cfg(feature = "test-hooks")]
     fn _arm_node_failpoint_for_testing(
         &self,

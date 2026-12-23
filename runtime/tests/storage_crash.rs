@@ -60,7 +60,7 @@ fn a_failpoint_inside_a_transaction_leaves_the_database_as_it_was() {
     made(dir.path());
     let s = open(dir.path());
     s.transaction(|tx| put(tx, "before")).unwrap();
-    let fp = ArmedFailpoints::new();
+    let fp = ArmedFailpoints::new(&["store.mid_tx"]);
     let step = |s: &SqlCipherStorage| {
         s.transaction(|tx| {
             put(tx, "during")?;
@@ -69,9 +69,9 @@ fn a_failpoint_inside_a_transaction_leaves_the_database_as_it_was() {
             put(tx, "after")
         })
     };
-    fp.arm("store.mid_tx", Action::Error, 1);
+    fp.arm("store.mid_tx", Action::Error, 1).unwrap();
     assert!(matches!(step(&s), Err(StorageError::Aborted(_))));
-    fp.arm("store.mid_tx", Action::Crash, 1);
+    fp.arm("store.mid_tx", Action::Crash, 1).unwrap();
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&s)));
     assert!(crashed.is_err());
     assert_eq!(fp.fired(), ["store.mid_tx", "store.mid_tx"]);

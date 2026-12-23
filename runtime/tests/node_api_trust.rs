@@ -938,11 +938,13 @@ async fn a_failure_inside_the_revokes_transaction_rolls_it_back() {
         panic!("the human");
     };
     let before = store_tables(&node);
-    node.failpoints_for_tests().arm(
-        "revoke.in_tx",
-        agentconnect_runtime::platform::Action::Error,
-        1,
-    );
+    node.failpoints_for_tests()
+        .arm(
+            "revoke.in_tx",
+            agentconnect_runtime::platform::Action::Error,
+            1,
+        )
+        .unwrap();
     let e = node
         .trust_revoke(&human, &group, None, false, false)
         .expect_err("the failpoint");
