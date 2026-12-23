@@ -607,6 +607,7 @@ async fn a_handshake_that_goes_wrong_ends_the_connection() {
         Peer {
             to_runtime,
             from_runtime,
+            ..
         },
     ) = incoming.recv().await.unwrap();
     drop(from_runtime);
@@ -649,6 +650,7 @@ async fn a_write_that_fails_takes_the_link_down() {
     let Peer {
         to_runtime,
         mut from_runtime,
+        ..
     } = incoming.recv().await.unwrap().1;
     to_runtime
         .send(json!({"t": "challenge", "nonce": nonce(&w.rng)}).to_string())
@@ -2000,4 +2002,216 @@ async fn rest_calls_log_their_answers_and_never_their_paths() {
             ),
         ]
     );
+}
+
+/// A link whose connections can ping, with room for `room` frames.
+fn pinging(
+    w: &World,
+    room: usize,
+) -> (Arc<Link>, UnboundedReceiver<(String, Peer)>, FrameReceiver) {
+    let (transport, incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (link, frames) = running_on(w, transport.with_pings(), room);
+    (link, incoming, frames)
+}
+
+fn running_on<T: Transport + 'static>(
+    w: &World,
+    transport: T,
+    room: usize,
+) -> (Arc<RelayLink<T, ManualTimer>>, FrameReceiver) {
+    let (frames_tx, frames) = frame_channel(room, FRAME_QUEUE_BYTES);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-silent-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    tokio::spawn(async move { runner.run().await });
+    (link, frames)
+}
+
+/// Let `looks` looks at the connection pass, [`LOOK_EVERY`] apart.
+async fn looks(w: &World, looks: u32) {
+    for _ in 0..looks {
+        settle().await;
+        w.timer.advance(LOOK_EVERY);
+    }
+    settle().await;
+}
+
+async fn settle() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The network goes away and nothing closes the connection: the link asks
+/// after 20 s, gives up 20 s later, says it is down, and connects again.
+#[tokio::test]
+async fn a_connection_that_went_silent_is_dropped_and_made_again() {
+    let w = world("relay-silent");
+    let (link, mut incoming, _frames) = pinging(&w, FRAME_QUEUE);
+    let mut dead = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    looks(&w, PING_AFTER - 1).await;
+    assert!(dead.pings.try_recv().is_err(), "asked too early");
+    looks(&w, 1).await;
+    assert!(dead.pings.try_recv().is_ok(), "no ping");
+    looks(&w, GONE_AFTER - 1).await;
+    assert!(link.connected(), "given up too early");
+    let l = Arc::clone(&link);
+    let waiting = tokio::spawn(async move { l.request(&json!({"t": "send"}), "m1", || ()).await });
+    looks(&w, 1).await;
+    assert!(!link.connected(), "a dead connection is told as connected");
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(RelayError::NotConnected(_))
+    ));
+    w.timer.advance(Duration::from_secs(8));
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    assert_eq!(link.connections(), 2);
+}
+
+/// Anything received keeps the connection: the ping's answer, another frame
+/// without that answer, or part of a frame that is still arriving.
+#[tokio::test]
+async fn any_byte_received_keeps_the_connection() {
+    let w = world("relay-alive");
+    let (link, mut incoming, _frames) = pinging(&w, FRAME_QUEUE);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for turn in 0..12 {
+        looks(&w, PING_AFTER + GONE_AFTER - 1).await;
+        assert!(peer.pings.try_recv().is_ok(), "no ping in turn {turn}");
+        if turn % 2 == 0 {
+            peer.traffic.add_received(1);
+        } else {
+            say(&peer, &json!({"t": "deliver", "seq": turn}));
+        }
+    }
+    assert!(link.connected());
+    assert_eq!(link.connections(), 1);
+}
+
+/// While the engine is full the link reads nothing, so it can't tell silence:
+/// it neither pings nor gives up, and starts counting again once it reads.
+#[tokio::test]
+async fn a_busy_engine_is_not_a_silent_relay() {
+    let w = world("relay-busy-engine");
+    let (link, mut incoming, mut frames) = pinging(&w, 1);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..3 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+    }
+    looks(&w, 5 * (PING_AFTER + GONE_AFTER)).await;
+    assert!(link.connected());
+    assert!(peer.pings.try_recv().is_err());
+    for seq in 0..3 {
+        assert_eq!(frames.recv().await.unwrap()["seq"], seq);
+    }
+    looks(&w, GONE_AFTER).await;
+    assert!(link.connected());
+    looks(&w, PING_AFTER + GONE_AFTER + 1).await;
+    assert!(!link.connected(), "the watch didn't start again");
+}
+
+/// A machine that slept asks at its first look after waking, and gives the
+/// connection its whole time to answer.
+#[tokio::test]
+async fn after_a_sleep_it_asks_at_once_and_waits_for_the_answer() {
+    let w = world("relay-slept");
+    let (link, mut incoming, _frames) = pinging(&w, FRAME_QUEUE);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    settle().await;
+    w.timer.advance(Duration::from_hours(8));
+    settle().await;
+    assert!(peer.pings.try_recv().is_ok(), "no ping after waking");
+    looks(&w, GONE_AFTER - 1).await;
+    assert!(link.connected(), "no time to answer");
+    looks(&w, 1).await;
+    assert!(!link.connected());
+}
+
+/// A connection whose writes after the handshake wait for the test, which
+/// moves them on byte by byte through the traffic.
+struct Slow(
+    crate::platform::MemoryConnection,
+    bool,
+    Arc<tokio::sync::Notify>,
+);
+
+impl Connection for Slow {
+    async fn send(&mut self, frame: String) -> Result<(), TransportError> {
+        if std::mem::replace(&mut self.1, true) {
+            self.2.notified().await;
+        }
+        self.0.send(frame).await
+    }
+
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        self.0.recv().await
+    }
+
+    fn traffic(&self) -> Option<Traffic> {
+        self.0.traffic()
+    }
+
+    async fn ping(&mut self) -> Result<(), TransportError> {
+        self.0.ping().await
+    }
+}
+
+struct SlowTransport(MemoryTransport, Arc<tokio::sync::Notify>);
+
+impl Transport for SlowTransport {
+    type Conn = Slow;
+
+    async fn connect(&self, url: &str) -> Result<Slow, TransportError> {
+        let conn = self.0.connect(url).await?;
+        Ok(Slow(conn, false, Arc::clone(&self.1)))
+    }
+
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.0.request(request).await
+    }
+}
+
+/// A long frame on a slow line goes out however long it takes, as long as it
+/// moves; one the network takes nothing of ends the connection.
+#[tokio::test]
+async fn a_slow_write_is_kept_while_it_moves_and_dropped_when_it_doesnt() {
+    let w = world("relay-slow-write");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let done = Arc::new(tokio::sync::Notify::new());
+    let transport = SlowTransport(transport.with_pings(), Arc::clone(&done));
+    let (link, _frames) = running_on(&w, transport, FRAME_QUEUE);
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    link.post(&json!({"t": "send", "n": 1})).unwrap();
+    for _ in 0..10 {
+        looks(&w, PING_AFTER + GONE_AFTER - 1).await;
+        peer.traffic.add_written(1);
+    }
+    assert!(link.connected());
+    done.notify_one();
+    assert_eq!(next(&mut peer).await["n"], 1);
+
+    link.post(&json!({"t": "send", "n": 2})).unwrap();
+    looks(&w, PING_AFTER + GONE_AFTER - 1).await;
+    assert!(link.connected(), "given up too early");
+    looks(&w, 1).await;
+    assert!(!link.connected());
 }

@@ -30,8 +30,21 @@ Filter = Callable[[Frame], list[Frame]]
 class _Session:
     def __init__(self, client: ServerConnection) -> None:
         self.client = client
+        #: Nothing passes any more, and nothing says so (:meth:`RelayProxy.unplug`).
+        self.unplugged = False
+
+    def unplug(self) -> None:
+        self.unplugged = True
+        self.client.transport.pause_reading()
+
+    async def close(self) -> None:
+        if self.unplugged:
+            self.client.transport.abort()  # it reads no close frame
+        await self.client.close()
 
     async def to_client(self, frame: Frame) -> None:
+        if self.unplugged:
+            return
         with contextlib.suppress(websockets.WebSocketException):
             await self.client.send(json.dumps(frame))
 
@@ -86,7 +99,14 @@ class RelayProxy:
         """Partition: close the daemon's connection and refuse new ones."""
         self.partitioned = True
         for s in list(self._sessions):
-            await s.client.close()
+            await s.close()
+
+    def unplug(self) -> None:
+        """The network goes away without closing the daemon's connection: the
+        proxy reads nothing more from it and sends nothing on it, no pong and
+        no close either. New connections pass."""
+        for s in list(self._sessions):
+            s.unplug()
 
     def heal(self) -> None:
         self.partitioned = False
@@ -345,7 +365,7 @@ class RelayProxy:
                 async def s2c() -> None:
                     async for raw in upstream:
                         for fr in self._apply(self.server_filters, json.loads(raw)):
-                            if fr.get("t") == "deliver":
+                            if fr.get("t") == "deliver" and not session.unplugged:
                                 self.delivered.append(fr)
                             await session.to_client(fr)
                         self.changed.set()
@@ -361,7 +381,7 @@ class RelayProxy:
             pass
         finally:
             self._sessions.discard(session)
-            await client.close()
+            await session.close()
             self._gone.set()
 
 

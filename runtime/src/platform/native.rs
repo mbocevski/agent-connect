@@ -19,8 +19,11 @@
 //! takes one, as the Python's `trust_env=False` clients don't.
 
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +34,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::rt::TokioExecutor;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -39,7 +43,8 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use super::pinned::PinnedTransport;
 use super::proxy::{self, Choice, Env, Proxy};
 use super::transport::{
-    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Transport, TransportError,
+    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Traffic, Transport,
+    TransportError,
 };
 use super::tunnel::{self, Stream};
 /// How long a TCP connection may take to open.
@@ -214,12 +219,68 @@ fn needs_tls(url: &str) -> bool {
 #[derive(Debug)]
 pub struct NativeConnection {
     ws: Ws,
+    traffic: Traffic,
+}
+
+/// A stream that counts the bytes passing through it. It sits under the
+/// relay's TLS and the WebSocket, so a message still arriving counts, and so
+/// does a pong the library answers for itself.
+struct Counted<S> {
+    io: S,
+    traffic: Traffic,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
+        self.traffic.add_received(buf.filled().len() - before);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let taken = ready!(Pin::new(&mut self.io).poll_write(cx, buf))?;
+        self.traffic.add_written(taken);
+        Poll::Ready(Ok(taken))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let taken = ready!(Pin::new(&mut self.io).poll_write_vectored(cx, bufs))?;
+        self.traffic.add_written(taken);
+        Poll::Ready(Ok(taken))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 /// The WebSocket, over TCP to the relay or through a proxy's tunnel.
 enum Ws {
-    Direct(WebSocketStream<MaybeTlsStream<TcpStream>>),
-    Proxied(WebSocketStream<MaybeTlsStream<Stream>>),
+    Direct(WebSocketStream<MaybeTlsStream<Counted<TcpStream>>>),
+    Proxied(WebSocketStream<MaybeTlsStream<Counted<Stream>>>),
 }
 
 impl std::fmt::Debug for Ws {
@@ -231,11 +292,11 @@ impl std::fmt::Debug for Ws {
     }
 }
 
-async fn send<S>(ws: &mut WebSocketStream<S>, frame: String) -> Result<(), TransportError>
+async fn send<S>(ws: &mut WebSocketStream<S>, message: Message) -> Result<(), TransportError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    ws.send(Message::text(frame))
+    ws.send(message)
         .await
         .map_err(|e| TransportError::Connection(chain(&e)))
 }
@@ -259,10 +320,7 @@ where
 
 impl Connection for NativeConnection {
     async fn send(&mut self, frame: String) -> Result<(), TransportError> {
-        match &mut self.ws {
-            Ws::Direct(ws) => send(ws, frame).await,
-            Ws::Proxied(ws) => send(ws, frame).await,
-        }
+        self.write(Message::text(frame)).await
     }
 
     /// Cancel-safe: `next` takes nothing from the stream until it yields.
@@ -270,6 +328,23 @@ impl Connection for NativeConnection {
         match &mut self.ws {
             Ws::Direct(ws) => recv(ws).await,
             Ws::Proxied(ws) => recv(ws).await,
+        }
+    }
+
+    fn traffic(&self) -> Option<Traffic> {
+        Some(self.traffic.clone())
+    }
+
+    async fn ping(&mut self) -> Result<(), TransportError> {
+        self.write(Message::Ping(Bytes::new())).await
+    }
+}
+
+impl NativeConnection {
+    async fn write(&mut self, message: Message) -> Result<(), TransportError> {
+        match &mut self.ws {
+            Ws::Direct(ws) => send(ws, message).await,
+            Ws::Proxied(ws) => send(ws, message).await,
         }
     }
 }
@@ -316,12 +391,26 @@ impl Transport for NativeTransport {
                 .max_message_size(Some(MAX_WS_MESSAGE))
                 .max_frame_size(Some(MAX_WS_MESSAGE));
             let connector = Connector::Rustls(Arc::clone(&tls));
+            let traffic = Traffic::default();
+            let uri: hyper::Uri = url.parse().map_err(|e| failed(&e))?;
+            let (host, port) = target(&uri)?;
             let ws = match choice {
                 Choice::Direct => {
-                    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+                    let connected = async {
+                        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+                        tcp.set_nodelay(true)?;
+                        io::Result::Ok(tcp)
+                    };
+                    let io = connected
+                        .await
+                        .map_err(|e| TransportError::Connection(chain(&e)))?;
+                    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
                         url,
+                        Counted {
+                            io,
+                            traffic: traffic.clone(),
+                        },
                         Some(config),
-                        true,
                         Some(connector),
                     )
                     .await
@@ -330,13 +419,13 @@ impl Transport for NativeTransport {
                 }
                 Choice::Refused(raised) => return Err(unusable(raised)),
                 Choice::Proxy(proxy) => {
-                    let uri: hyper::Uri = url.parse().map_err(|e| failed(&e))?;
-                    let (host, port) = target(&uri)?;
-                    let stream =
-                        tunnel::open(&proxy, &host, port, &tls, tunnel::WS_HANDSHAKE).await?;
+                    let io = tunnel::open(&proxy, &host, port, &tls, tunnel::WS_HANDSHAKE).await?;
                     let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
                         url,
-                        stream,
+                        Counted {
+                            io,
+                            traffic: traffic.clone(),
+                        },
                         Some(config),
                         Some(connector),
                     )
@@ -345,7 +434,7 @@ impl Transport for NativeTransport {
                     Ws::Proxied(ws)
                 }
             };
-            Ok(NativeConnection { ws })
+            Ok(NativeConnection { ws, traffic })
         }
     }
 
