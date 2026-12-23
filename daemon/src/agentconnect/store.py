@@ -184,7 +184,7 @@ def _scrubbed(payload: dict[str, Any]) -> dict[str, Any]:
 # column's new type or JSON shape), with no change to the tables: the Rust
 # runtime fails a message on a row it can't read rather than retrying it,
 # so such a value must only ever meet a reader that knows it.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class SchemaTooNewError(Exception):
@@ -481,13 +481,14 @@ CREATE TABLE IF NOT EXISTS a2a_seen (
 CREATE INDEX IF NOT EXISTS a2a_seen_n ON a2a_seen (n);
 CREATE TABLE IF NOT EXISTS a2a_context (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    adapter TEXT NOT NULL,
     group_id TEXT NOT NULL,
     sender TEXT NOT NULL,
     instance TEXT NOT NULL,
     msg_id TEXT NOT NULL,
     entry TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS a2a_context_group ON a2a_context (group_id, seq);
+CREATE INDEX IF NOT EXISTS a2a_context_group ON a2a_context (group_id, adapter, seq);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -1066,6 +1067,11 @@ class Store:
         # WAL mode the last commits can roll back after their effects (frames
         # sent, acks) went out (ADR-004).
         self._db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+        # Before version 4 the A2A context didn't say which adapter kept it.
+        # Its rows don't outlive a node's start: the table is made again.
+        context = {r[0] for r in self._all("SELECT name FROM pragma_table_info('a2a_context')")}
+        if context and "adapter" not in context:
+            self._db.execute("DROP TABLE a2a_context")
         self._db.executescript(SCHEMA)
         self._depth = 0
         self._after_commit: list[Callable[[], None]] = []

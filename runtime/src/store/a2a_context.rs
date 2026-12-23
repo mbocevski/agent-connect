@@ -8,6 +8,11 @@
 //! What is kept, and its text, is the adapter's: each entry is the JSON its
 //! `_remember` makes (`json.dumps(entry)`), kept as given. A group keeps at
 //! most its newest `cap` entries, as the adapter's `deque(maxlen=cap)` does.
+//!
+//! The main agent's adapter and the restricted tier's each keep their own, as
+//! two Python adapters do: a group can leave the tier while the node runs, and
+//! what the one agent's adapter kept is never shown to the other agent. A
+//! withdrawal, and the end of a group, take both adapters' entries.
 
 use std::collections::BTreeSet;
 
@@ -25,15 +30,17 @@ pub struct Withdrawn {
     pub size: i64,
 }
 
-/// Keep `entry` (the adapter's JSON text) for `group_id`, sent by `sender`'s
-/// instance `instance` as message `msg_id`, and leave the group its newest
-/// `cap` entries. A `cap` of 0 keeps nothing.
+/// Keep `entry` (`adapter`'s JSON text) for `group_id`, sent by `sender`'s
+/// instance `instance` as message `msg_id`, and leave the adapter its newest
+/// `cap` entries of the group. A `cap` of 0 keeps nothing.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
+#[allow(clippy::too_many_arguments)]
 pub fn keep(
     tx: &mut dyn Tx,
+    adapter: &str,
     group_id: &str,
     sender: &str,
     instance: &str,
@@ -45,29 +52,43 @@ pub fn keep(
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO a2a_context (group_id, sender, instance, msg_id, entry) \
-         VALUES (?, ?, ?, ?, ?)",
-        &[t(group_id), t(sender), t(instance), t(msg_id), t(entry)],
+        "INSERT INTO a2a_context (adapter, group_id, sender, instance, msg_id, entry) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+        &[
+            t(adapter),
+            t(group_id),
+            t(sender),
+            t(instance),
+            t(msg_id),
+            t(entry),
+        ],
     )?;
     let cap = i64::try_from(cap).unwrap_or(i64::MAX);
     tx.execute(
-        "DELETE FROM a2a_context WHERE group_id = ? AND seq NOT IN \
-         (SELECT seq FROM a2a_context WHERE group_id = ? ORDER BY seq DESC LIMIT ?)",
-        &[t(group_id), t(group_id), SqlValue::Integer(cap)],
+        "DELETE FROM a2a_context WHERE group_id = ? AND adapter = ? AND seq NOT IN \
+         (SELECT seq FROM a2a_context WHERE group_id = ? AND adapter = ? \
+         ORDER BY seq DESC LIMIT ?)",
+        &[
+            t(group_id),
+            t(adapter),
+            t(group_id),
+            t(adapter),
+            SqlValue::Integer(cap),
+        ],
     )?;
     Ok(())
 }
 
-/// `group_id`'s entries, oldest first.
+/// What `adapter` keeps of `group_id`, oldest first.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`], or [`StorageError::Corrupt`] for a row that
 /// isn't text.
-pub fn entries(tx: &dyn Tx, group_id: &str) -> Result<Vec<String>, StorageError> {
+pub fn entries(tx: &dyn Tx, adapter: &str, group_id: &str) -> Result<Vec<String>, StorageError> {
     tx.query(
-        "SELECT entry FROM a2a_context WHERE group_id = ? ORDER BY seq",
-        &[t(group_id)],
+        "SELECT entry FROM a2a_context WHERE group_id = ? AND adapter = ? ORDER BY seq",
+        &[t(group_id), t(adapter)],
     )?
     .iter()
     .map(|row| text(&row[0], "a2a_context.entry"))
@@ -109,6 +130,19 @@ pub fn withdraw(
         });
     }
     Ok(gone)
+}
+
+/// Forget what `adapter` keeps of `group_id`: its local agent has it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn forget(tx: &mut dyn Tx, adapter: &str, group_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM a2a_context WHERE group_id = ? AND adapter = ?",
+        &[t(group_id), t(adapter)],
+    )?;
+    Ok(())
 }
 
 /// Forget every group's context: at the node's start, as the adapter's

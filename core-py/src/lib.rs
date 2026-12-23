@@ -2491,6 +2491,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<node::Node>()?;
     m.add_class::<node::DeliveryQueue>()?;
+    m.add_class::<node::A2AStore>()?;
+    m.add_class::<node::CapabilitiesChanged>()?;
     m.add_class::<node::DeliverableCheck>()?;
     m.add_class::<node::TakenBatch>()?;
     m.add_class::<node::AdapterSend>()?;

@@ -83,6 +83,12 @@ class _FinishesAsItCloses:
     def _bind_events(self, queue: Any) -> None:
         return None
 
+    def _bind_a2a_store(self, store: Any) -> None:
+        return None
+
+    def _bind_capabilities_changed(self, changed: Any) -> None:
+        return None
+
     async def _outbound(self, send: Any) -> None:
         return None
 

@@ -925,7 +925,8 @@ class Cluster:
         otherwise. ``options`` adds Options seams to each start.
         ``python_adapter`` registers a rust node's recording adapter (this
         one, when given one) on the node as a Python adapter, in place of its
-        delivery queue; a Python host registers it so anyway."""
+        delivery queue; a Python host registers it so anyway. A rust node
+        with ``make_adapters`` registers its recording adapter so too."""
         if (host or self.host) == "browser":
             raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
@@ -933,13 +934,12 @@ class Cluster:
             if (
                 not self.rust_wired
                 or identity_of is not None
-                or make_adapters
                 or options is not None
                 or {k for k in overrides if not k.startswith("policy_")}
                 - {"directories", "sdk_handler_timeout", "api_tcp_port", "drive_api_clock"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
-                # replicas, extra adapters, Options seams and other config.
+                # replicas, Options seams and other config.
                 # It always serves its local API, so ``serve_api`` asks for
                 # nothing more there.
                 raise RustRuntimeMissingError
@@ -948,7 +948,8 @@ class Cluster:
                 auto_approve,
                 default_adapter,
                 data_dir,
-                python_adapter=python_adapter,
+                python_adapter=python_adapter or make_adapters is not None,
+                make_adapters=make_adapters,
                 **overrides,
             )
         proxy = RelayProxy(self.relay.ws_url)
@@ -998,6 +999,7 @@ class Cluster:
         data_dir: Path | None,
         *,
         python_adapter: bool | RecordingAdapter = False,
+        make_adapters: Callable[[Config, Clock], list[Adapter]] | None = None,
         directories: Sequence[DirectoryConfig] = (),
         sdk_handler_timeout: int = 120,
         api_tcp_port: int = 0,
@@ -1037,6 +1039,10 @@ class Cluster:
             ],
             "sdk": {"handler_timeout_secs": sdk_handler_timeout},
         }
+        if default_adapter == "a2a":
+            # The config names an agent or it is refused. The adapter
+            # ``make_adapters`` builds has its own options, not these.
+            tables["a2a"] = {"local_agent_url": "http://127.0.0.1:1/"}
         node = RustNode(
             name,
             tables,
@@ -1050,6 +1056,12 @@ class Cluster:
             peers=self.nodes,
             recording=None if isinstance(python_adapter, bool) else python_adapter,
             python_adapter=python_adapter is not False,
+            make_extra=None
+            if make_adapters is None
+            else lambda: make_adapters(
+                Config(relay_url=proxy.url, relay_host=self.relay.host, data_dir=data_dir),
+                self.clock,
+            ),
         )
         try:
             await node.start()

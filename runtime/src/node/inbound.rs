@@ -191,7 +191,9 @@ impl Stored for String {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    pub(super) fn now_secs(&self) -> i64 {
+    /// The node's time, in whole seconds since the Unix epoch.
+    #[must_use]
+    pub fn now_secs(&self) -> i64 {
         i64::try_from(self.clock.unix_millis() / 1000).unwrap_or(i64::MAX)
     }
 

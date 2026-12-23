@@ -437,13 +437,16 @@ async fn nothing_that_waits_for_the_agent_outlasts_the_mismatch() {
                 ),
             );
         }
-        write(
-            &node,
-            &format!(
-                "INSERT INTO a2a_context (group_id, sender, instance, msg_id, entry) \
-             VALUES ('{g}', '{FORMER}', '00', '{tag}-context', '{{}}')"
-            ),
-        );
+        // The main agent's adapter and the restricted tier's keep their own.
+        for adapter in ["a2a", "restricted-a2a"] {
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO a2a_context (adapter, group_id, sender, instance, msg_id, entry) \
+                 VALUES ('{adapter}', '{g}', '{FORMER}', '00', '{tag}-context', '{{}}')"
+                ),
+            );
+        }
         write(
             &node,
             &format!(
@@ -455,12 +458,12 @@ async fn nothing_that_waits_for_the_agent_outlasts_the_mismatch() {
     seed(&group, "x");
     seed("another", "y");
     let counted = |n: [i64; 6]| [n.map(SqlValue::Integer)];
-    assert_eq!(query(&node, COUNTS), counted([4, 4, 4, 4, 2, 2]));
+    assert_eq!(query(&node, COUNTS), counted([4, 4, 4, 4, 4, 2]));
     assert!(node.deliverable(&group, FORMER, "00", "x-due").unwrap());
     let proof = HumanDigest::for_tests(TOKEN);
     let human = proof.admit(TOKEN).unwrap();
     node.sas_mismatch(&human, &group, None).await.unwrap();
-    assert_eq!(query(&node, COUNTS), counted([2, 2, 3, 3, 1, 2]));
+    assert_eq!(query(&node, COUNTS), counted([2, 2, 3, 3, 2, 2]));
     assert!(!node.deliverable(&group, FORMER, "00", "x-due").unwrap());
     let audited = query(
         &node,
@@ -474,7 +477,7 @@ async fn nothing_that_waits_for_the_agent_outlasts_the_mismatch() {
         audited,
         [
             row("x-bad", "", "unreadable_delivery", 1),
-            row("x-context", FORMER, "sas_mismatch", 1),
+            row("x-context", FORMER, "sas_mismatch", 2),
             row("x-due", FORMER, "sas_mismatch", 1),
             row("x-kept", FORMER, "sas_mismatch", 4),
         ]
@@ -488,8 +491,8 @@ async fn a_mismatch_rolled_back_drops_nothing() {
     write(
         &node,
         &format!(
-            "INSERT INTO a2a_context (group_id, sender, instance, msg_id, entry) \
-         VALUES ('{group}', 'ac:v0:p', '00', 'm', '{{}}')"
+            "INSERT INTO a2a_context (adapter, group_id, sender, instance, msg_id, entry) \
+         VALUES ('a2a', '{group}', 'ac:v0:p', '00', 'm', '{{}}')"
         ),
     );
     write(

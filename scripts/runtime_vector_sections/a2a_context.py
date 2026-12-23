@@ -19,6 +19,7 @@ import json
 from typing import Any
 
 from agentconnect.a2a_adapter.adapter import MAX_CONTEXT_ENTRY, A2AAdapter, A2AOptions
+from agentconnect.a2a_adapter.context import MemoryContext
 from agentconnect.adapter import Delivery, Sender
 
 FILE = "runtime-a2a-context.json"
@@ -62,10 +63,17 @@ def _delivery(  # noqa: PLR0913 - a message's every part, named
     )
 
 
+def _memory(adapter: A2AAdapter) -> MemoryContext:
+    if not isinstance(adapter._context, MemoryContext):
+        msg = "the adapter isn't bound to a node here"
+        raise TypeError(msg)
+    return adapter._context
+
+
 def _contexts(adapter: A2AAdapter) -> dict[str, list[str]]:
     return {
-        group: [json.dumps(entry) for _, entry in kept]
-        for group, kept in sorted(adapter._context.items())
+        group: [json.dumps(entry) for entry in adapter._context.entries(group)]
+        for group in sorted(_memory(adapter)._groups)
     }
 
 
@@ -81,7 +89,7 @@ def _run(cap: int, steps: list[dict[str, Any]]) -> dict[str, Any]:
             d = _delivery(**step["delivery"])
             adapter._remember(d)
             twin._remember(d)
-            ((_, entry),) = twin._context[d.group_id]
+            (entry,) = twin._context.entries(d.group_id)
             done["entry"] = json.dumps(entry)
         else:
             instances = step["instances"]

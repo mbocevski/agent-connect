@@ -5,7 +5,7 @@
   "identity": "ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY",
   "name": "Fixture",
   "purpose": "made by the Python runtime",
-  "schema_version": 3,
+  "schema_version": 4,
   "seed": 359,
   "stamped_from": 0
 }
