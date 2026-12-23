@@ -748,6 +748,10 @@ fn check_relay_url(url: &str) -> Result<()> {
 /// over https.
 fn check_callback_url(url: &str, allow_remote: bool) -> Result<()> {
     let parts = split(url, "webhook callback_url")?;
+    // An encoded login, not a zone.
+    if parts.netloc.contains('%') && !parts.netloc.starts_with('[') {
+        return refuse("a % in the host of webhook callback_url isn't supported");
+    }
     let Some(host) = parts
         .hostname()
         .filter(|_| matches!(parts.scheme.as_str(), "http" | "https"))
@@ -1066,8 +1070,8 @@ fn never_dialled(hostname: &str) -> bool {
 
 /// A directory's base URL checked as `agentconnect.config._directory_url`
 /// checks it, and made `scheme://netloc`: `https`, or `http` for a loopback
-/// host only; a host, and no userinfo, query, fragment or path (a final `/`
-/// is dropped); an `https` host that could be dialled. `host` names the
+/// host only; a host, and no userinfo, `%`, query, fragment or path (a final
+/// `/` is dropped); an `https` host that could be dialled. `host` names the
 /// directory in the messages, which may quote the URL.
 ///
 /// # Errors
@@ -1075,6 +1079,12 @@ fn never_dialled(hostname: &str) -> bool {
 /// [`ConfigError`] saying why.
 pub fn directory_url(url: &str, host: &str) -> Result<String> {
     let parts = split(url, "directory.url")?;
+    // E.g. an encoded login, which would be looked up as a name.
+    if parts.netloc.contains('%') {
+        return refuse(format!(
+            "a % in the host of directory.url for {host} isn't supported"
+        ));
+    }
     let hostname = parts.hostname();
     let plain = parts.scheme == "http" && hostname.as_deref().is_some_and(is_loopback);
     if parts.scheme != "https" && !plain {

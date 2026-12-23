@@ -593,7 +593,7 @@ mod tests {
 
     /// Python's `urlsplit` takes an `IPvFuture` in brackets, and so does the
     /// config; nothing can dial one, so the client refuses it, the one place
-    /// it is stricter. A zoned loopback literal is still an IP literal.
+    /// it is stricter. A zone, loopback's too, is the config's to refuse.
     #[test]
     fn an_ipvfuture_host_is_refused_by_the_client() {
         assert!(crate::config::directory_url("https://[v1.fe]", "d").is_ok());
@@ -601,7 +601,7 @@ mod tests {
             client("https://[v1.fe]").unwrap_err().code,
             "bad_directory_url"
         );
-        assert!(client("http://[::1%25lo]:8471").is_ok());
+        assert!(crate::config::directory_url("http://[::1%25lo]:8471", "d").is_err());
     }
 
     /// A taken URL is dialled; a failed request is `unreachable`.
