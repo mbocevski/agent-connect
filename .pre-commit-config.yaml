@@ -44,7 +44,7 @@ repos:
         priority: 10
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
+    rev: v0.17.8
     hooks:
       - id: ruff-check
         priority: 2
@@ -64,7 +64,7 @@ repos:
         args: []
 
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
         priority: 10
@@ -111,7 +111,7 @@ repos:
         require_serial: true
 
   - repo: https://github.com/vale-cli/vale
-    rev: v3.31.0
+    rev: v3.32.0
     hooks:
       - id: vale
         priority: 10
