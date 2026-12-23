@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import threading
+import weakref
 from pathlib import Path
 from typing import Any, cast
 
@@ -948,6 +949,30 @@ async def test_a_cancelled_take_leases_nothing_and_stops_waiting(tmp_path: Path)
     with pytest.raises(asyncio.CancelledError):
         await take
     await _waiting(queue, 0)
+    await node.stop()
+
+
+async def test_an_awaitable_is_freed_without_another_call_into_the_binding(
+    tmp_path: Path,
+) -> None:
+    """Its task ends after its report has left Python: what the task held is
+    let go of then, not when something next calls the binding, which an idle
+    host may not do for long."""
+    node = _open(tmp_path / "data", holder="mcp")
+    node.start(deliveries=True)
+    queue = node.delivery_queue()
+    loop, freed = asyncio.get_running_loop(), asyncio.Event()
+    late = tmp_path / "late"
+    os.mkfifo(late)
+    ac._native._end_late_for_testing(late)
+    take = queue.take()
+    gone = weakref.ref(take, lambda _: loop.call_soon_threadsafe(freed.set))
+    await take
+    del take
+    # Written off the loop, which gets to what the awaitable's end left it.
+    await asyncio.to_thread(late.write_bytes, b"now")
+    await asyncio.wait_for(freed.wait(), 5)
+    assert gone() is None
     await node.stop()
 
 

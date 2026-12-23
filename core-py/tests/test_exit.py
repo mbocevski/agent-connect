@@ -20,7 +20,7 @@ import agentconnect_core as ac
 #: exit has begun, and well into it: the loop count is many turns of the GIL,
 #: and the exit needs few to begin finalising. No clock is involved.
 _CHILD = """
-import asyncio, atexit, json, os, sys, threading, time, warnings
+import asyncio, atexit, json, os, sys, threading, time, warnings, weakref
 
 
 
@@ -125,6 +125,11 @@ def sink(level, event, logger, fields):
     hold()
 
 
+def freed(_):
+    logged.set()
+    hold()
+
+
 def log():
     ac._native._log_for_testing("info", "held", "", "")
     logged.wait()
@@ -173,6 +178,20 @@ async def main():
         loop.closed = threading.Event()
         stopping = asyncio.ensure_future(node.stop(flush=0))
         kept.wait()
+        return
+    if case == "release":
+        # The binding frees the awaitable last, on a thread of its own.
+        late = data + "-late"
+        os.mkfifo(late)
+        ac._native._end_late_for_testing(late)
+        take = node.delivery_queue().take()
+        gone = weakref.ref(take, freed)
+        await take
+        del take
+        with open(late, "wb") as fifo:
+            fifo.write(b"now")
+        while not logged.is_set():
+            await asyncio.sleep(0)  # the loop lets go of it too
         return
     loop.armed = True
     if case == "stopped":
@@ -257,7 +276,7 @@ def _run(tmp_path: Path, case: str) -> subprocess.CompletedProcess[str]:
     return done
 
 
-@pytest.mark.parametrize("case", ["stopped", "open", "dispatcher", "log"])
+@pytest.mark.parametrize("case", ["stopped", "open", "dispatcher", "log", "release"])
 def test_the_exit_waits_for_a_thread_that_is_inside_python(tmp_path: Path, case: str) -> None:
     done = _run(tmp_path, case)
     assert done.returncode == 0, done.stderr

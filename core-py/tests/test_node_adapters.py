@@ -9,6 +9,7 @@ import asyncio
 import gc
 import json
 import time
+import weakref
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any, cast, override
@@ -761,6 +762,31 @@ async def test_nothing_is_handed_over_before_every_adapter_has_started(tmp_path:
         assert log == ["slow", "ready given left"]
     finally:
         await node.stop()
+
+
+async def test_an_ended_hand_over_is_freed_without_another_call_into_the_binding(
+    tmp_path: Path,
+) -> None:
+    """The node lets go of the handler's task, and of all it holds, as the
+    hand-over ends, not when something next calls the binding."""
+    loop, freed = asyncio.get_running_loop(), asyncio.Event()
+    tasks: list[weakref.ref[Any]] = []
+
+    class Once(Face):
+        @override
+        async def event_json(self, view: str | None, event: str) -> None:
+            def gone(_: object) -> None:
+                loop.call_soon_threadsafe(freed.set)
+
+            tasks.append(weakref.ref(cast("Any", asyncio.current_task()), gone))
+
+    data = tmp_path / "data"
+    node = _open(data)
+    await _start(node, Once())
+    _leave_a_group(node, data)
+    await asyncio.wait_for(freed.wait(), 5)
+    assert [task() for task in tasks] == [None]
+    await node.stop()
 
 
 @pytest.mark.parametrize("ends", ["fails", "is cancelled"])
