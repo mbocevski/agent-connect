@@ -854,6 +854,77 @@ async fn a_stopped_nodes_queue_retries_and_answers_empty() {
     assert!(batch.lease.is_empty() && batch.items.is_empty());
 }
 
+/// A call of the queue (or an SSE hub) inside the store as its node stops
+/// isn't one of the node's workers, but holds the databases all the same:
+/// the stop waits for it, so the data directory is free once it returned
+/// and a start right after isn't refused. A call that comes later gets
+/// nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_waits_for_a_call_inside_the_store() {
+    let (dir, node, _queue, _timer) = queue_at(1_735_689_600);
+    let locked = || crate::data_dir::DataDirLock::probe(dir.path()).unwrap().0;
+    let store = NodeStore(Arc::downgrade(&node));
+    let (inside, entered) = std::sync::mpsc::channel();
+    let (go_on, held) = std::sync::mpsc::channel::<()>();
+    let call = std::thread::spawn(move || {
+        store.tx(&mut |_| {
+            inside.send(()).unwrap();
+            held.recv().unwrap();
+            Ok(())
+        })
+    });
+    entered.recv().unwrap();
+    let stopping = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.stop().await }
+    });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(node.databases().is_none(), "taken: nothing new gets them");
+    assert!(
+        NodeStore(Arc::downgrade(&node))
+            .tx(&mut |_| Ok(()))
+            .is_err()
+    );
+    assert!(!stopping.is_finished(), "the stop waits for the call");
+    assert!(locked());
+    go_on.send(()).unwrap();
+    stopping.await.unwrap();
+    assert!(!locked(), "free once the stop returned");
+    call.join().unwrap().unwrap();
+}
+
+/// A call lets go of the databases before it is off the count: a stop that
+/// sees none left finds the data directory free.
+#[tokio::test(flavor = "current_thread")]
+async fn a_call_lets_go_of_the_databases_before_it_is_off_the_count() {
+    let (_dir, node, _queue, _timer) = queue_at(1_735_689_600);
+    let databases = node.databases().unwrap();
+    let holders = Arc::strong_count(&databases);
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let lent = node.lend().unwrap();
+        assert_eq!(Arc::strong_count(&databases), holders + 1);
+        // While the count is read here, the call can't take itself off it.
+        let count = node.host_calls.borrow();
+        assert_eq!(*count, 1);
+        threads.spawn(move || {
+            drop(lent);
+            done.send(()).unwrap();
+        });
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&databases) > holders && std::time::Instant::now() < give_up {
+            std::thread::yield_now();
+        }
+        let let_go = Arc::strong_count(&databases) == holders;
+        let still_counted = ended.try_recv().is_err();
+        drop(count);
+        assert!(let_go && still_counted, "{let_go} {still_counted}");
+    });
+    assert_eq!(*node.host_calls.borrow(), 0);
+}
+
 /// The queue's `Debug` shows no lease token it holds.
 #[tokio::test(flavor = "current_thread")]
 async fn the_queues_debug_shows_no_lease() {
