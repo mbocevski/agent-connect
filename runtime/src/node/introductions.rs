@@ -319,6 +319,50 @@ mod tests {
         node.stop().await;
     }
 
+    /// A flood from one introducer writes one audit row an hour: none in the
+    /// hour's last second, one again once the hour is over.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_flood_is_audited_once_an_hour() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use agentconnect_core::clock::FakeClock;
+
+        use crate::introductions::{INTRODUCTIONS_PER_MINUTE, Introductions, Sender};
+        use crate::node::test_support::{node_on, query};
+        use crate::platform::TokioTimer;
+        use crate::pyjson::Json;
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) = node_on(Arc::clone(&clock), Arc::new(TokioTimer));
+        let sender = Sender {
+            identity: "ac:v0:flooding".to_owned(),
+            instance_id_hex: "0000000000000000".to_owned(),
+            signature_key: None,
+        };
+        let mut taken = Introductions::new();
+        for (wait, rows) in [(0, 1), (3599, 1), (1, 2)] {
+            clock.advance(Duration::from_secs(wait));
+            node.transact(None, |t| {
+                let host = super::IntroHost::new(t);
+                let mut tx = t.lend();
+                for _ in 0..=INTRODUCTIONS_PER_MINUTE {
+                    taken
+                        .on_message(&host, &mut **tx, &group, &sender, &Json::Null)
+                        .unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+            let audited = query(
+                &node,
+                "SELECT at FROM audit WHERE reason = 'introduction:rate_limited'",
+            );
+            assert_eq!(audited.len(), rows, "{wait} s later");
+        }
+        node.stop().await;
+    }
+
     /// The core's refusal of an introduction reaches the answer by its kind
     /// alone, never the core's text, which may quote what it was given.
     #[tokio::test(flavor = "current_thread")]

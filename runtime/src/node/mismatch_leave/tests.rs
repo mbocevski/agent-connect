@@ -24,6 +24,9 @@ use crate::send::{BoxFuture, Ran, Stop};
 use crate::tokens::HumanDigest;
 
 const TOKEN: &str = "the human's token";
+/// How long the leave is tried (SPEC §11.5), written out so that a changed
+/// `KEEP_SECS` shows.
+const A_DAY: i64 = 86_400;
 
 /// A point a step waits at while the test holds it there.
 #[derive(Default)]
@@ -502,7 +505,7 @@ async fn a_rejoin_that_couldnt_be_recorded_keeps_its_keys() {
 async fn the_limit_ends_the_leave() {
     let mut w = World::reported().await;
     w.pass(&["accepted", "accepted"]).await;
-    w.advance(KEEP_SECS - 1);
+    w.advance(A_DAY - 1);
     w.node.recover();
     w.node.expire_mismatch_leaves().unwrap();
     assert!(w.held(), "one second left");
@@ -519,7 +522,7 @@ async fn a_start_after_the_limit_erases_the_state() {
     let w = World::reported().await;
     w.node.recover();
     assert!(w.held(), "a restart in time keeps it");
-    w.advance(KEEP_SECS);
+    w.advance(A_DAY);
     w.node.recover();
     assert!(!w.held());
     w.node.expire_mismatch_leaves().unwrap();

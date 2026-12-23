@@ -286,6 +286,14 @@ async fn the_knockers_lookups_answer_as_the_pythons_do() {
                 .transaction(|tx| table::seen(tx, "directory.example.org", "planner"))
                 .unwrap();
             assert_eq!(seen_json(seen), step["seen"], "{name} step {i}: seen");
+            if let Some(directory) = step["filled"].as_str() {
+                let filler = lookups
+                    .host()
+                    .store
+                    .transaction(|tx| table::seen(tx, directory, "filler-0"))
+                    .unwrap();
+                assert_eq!(json!(filler.is_some()), step["filler_kept"], "{name}");
+            }
         }
     }
 }
