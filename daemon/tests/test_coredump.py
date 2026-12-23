@@ -1,4 +1,4 @@
-"""A crash of the daemon or the MCP server leaves no memory image on disk."""
+"""A crash of an ``agentconnect`` command leaves no memory image on disk."""
 
 from __future__ import annotations
 
@@ -16,23 +16,29 @@ import pytest
 from agentconnect import coredump
 from agentconnect.coredump import disable, report
 
-# The real command, up to where it starts the runtime (which loads the keys).
+# The real command, up to where it starts the runtime or reads the identity.
 SAYS_ITS_LIMITS = """
 import ctypes, json, resource, sys
-from agentconnect import cli, daemon, mcp
-async def serve(*_args, **_kw):
+from agentconnect import cli, daemon, mcp, provision
+def say(*_args, **_kw):
     said = {"limit": resource.getrlimit(resource.RLIMIT_CORE)}
     if sys.platform == "linux":
         said["dumpable"] = ctypes.CDLL(None).prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE
     print(json.dumps(said), file=sys.stderr)
+    sys.exit(0)
+async def serve(*_args, **_kw):
+    say()
 daemon.serve = mcp.serve = serve
+provision.export_identity = say
 resource.setrlimit(resource.RLIMIT_CORE, (resource.getrlimit(resource.RLIMIT_CORE)[1],) * 2)
 cli.app()
 """
 
 
-@pytest.mark.parametrize("command", [["daemon", "run"], ["mcp"]])
-def test_the_command_turns_core_dumps_off_before_the_runtime_starts(
+@pytest.mark.parametrize(
+    "command", [["daemon", "run"], ["mcp"], ["identity", "export", "--out", "/nowhere/key"]]
+)
+def test_a_command_turns_core_dumps_off_before_it_reads_a_key(
     tmp_path: Path, command: list[str]
 ) -> None:
     config = tmp_path / "config.toml"
@@ -96,15 +102,15 @@ def test_what_cant_be_set_is_named_and_the_rest_is_still_set(
     monkeypatch.setattr(resource, "setrlimit", refused)
     monkeypatch.setattr(ctypes, "CDLL", lambda *_, **__: libc)
     monkeypatch.setattr(coredump.sys, "platform", "linux")
-    assert disable() == ["core_limit"]
+    disable()
+    report()
     assert libc.calls == [[4, 0, 0, 0, 0]]
     libc.answer = -1
-    assert disable() == ["core_limit", "dumpable"]
-    report(["core_limit", "dumpable"])
-    (line,) = capsys.readouterr().err.splitlines()
-    said = json.loads(line)
-    assert (said["event"], said["level"]) == ("core_dumps_not_off", "warning")
-    assert said["failed"] == ["core_limit", "dumpable"]
+    disable()
+    report()
+    said = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [(s["event"], s["level"]) for s in said] == [("core_dumps_not_off", "warning")] * 2
+    assert [s["failed"] for s in said] == [["core_limit"], ["core_limit", "dumpable"]]
 
 
 def test_only_the_limit_is_set_where_there_is_no_flag(
@@ -114,7 +120,7 @@ def test_only_the_limit_is_set_where_there_is_no_flag(
     monkeypatch.setattr(resource, "setrlimit", lambda *a: limits.append(a))
     monkeypatch.setattr(ctypes, "CDLL", lambda *_, **__: pytest.fail("no prctl on macOS"))
     monkeypatch.setattr(coredump.sys, "platform", "darwin")
-    assert disable() == []
+    disable()
     assert limits == [(resource.RLIMIT_CORE, (0, 0))]
-    report([])
+    report()
     assert capsys.readouterr().err == ""

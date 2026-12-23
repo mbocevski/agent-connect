@@ -259,13 +259,12 @@ def daemon_run(
     why), or the separate-OS-user mode's checks fail. It turns core dumps off
     for itself, so a crash doesn't write its memory to disk.
     """
-    dumps = coredump.disable()
     with guard(False):
         cfg = load(config, need_relay=True)
     if tcp_port:
         cfg = cfg.with_overrides(api_tcp_port=tcp_port)
     log.configure()
-    coredump.report(dumps)
+    coredump.report()
     log.forward_node_logs()
     with guard(False):
         try:
@@ -330,7 +329,6 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     --log-file. Stops on stdin EOF, SIGTERM or SIGINT. It turns core dumps
     off for itself, so a crash doesn't write its memory to disk.
     """
-    dumps = coredump.disable()
     from agentconnect import mcp as mcp_host  # noqa: PLC0415 - heavy, and this command only
 
     with guard(False):
@@ -343,7 +341,7 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     if log_file is not None:
         sys.stderr = log_file.expanduser().open("a", encoding="utf-8", buffering=1)
     log.configure()
-    coredump.report(dumps)
+    coredump.report()
     log.forward_node_logs()
     fds = mcp_host.claim_stdio()
     with guard(False):
@@ -3666,4 +3664,6 @@ def main(
     ] = None,
 ) -> None:
     """AgentConnect CLI."""
+    # Before any command reads a token or a key.
+    coredump.disable()
     cli_support.select_agent(agent)
