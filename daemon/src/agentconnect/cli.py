@@ -251,7 +251,8 @@ def daemon_run(
     the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On
     SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the
     relay is connected; the rest stay in the encrypted outbox for the next
-    start. It refuses to start, with one line on stderr and exit 2, when
+    start. Deliveries still running then get up to 5 seconds to finish. It
+    refuses to start, with one line on stderr and exit 2, when
     another runtime holds the data directory (stop it, or use another
     directory), a newer version has migrated its database (run that
     version), or the separate-OS-user mode's checks fail.
@@ -264,7 +265,7 @@ def daemon_run(
     log.forward_node_logs()
     with guard(False):
         try:
-            asyncio.run(daemon_host.serve(cfg))
+            asyncio.run(daemon_host.serve(cfg, last=True))
         except ConfigError as e:
             raise CliError("bad_config", f"refusing to start: {e}", EXIT_USAGE) from None
         except IsolationError as e:

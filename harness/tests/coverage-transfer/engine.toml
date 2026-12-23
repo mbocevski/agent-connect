@@ -701,7 +701,6 @@ covered_by = [
     "runtime/src/node/outbox.rs::an_agents_message_is_sealed_stored_sent_and_done",
 ]
 candidates = [
-    "runtime/src/invites.rs::a_relay_error_reads_as_the_pythons",
     "runtime/src/node/outbox.rs::the_relays_answers_keep_the_row_or_send_it_again",
     "harness/tests/test_api.py::test_api_errors",
 ]

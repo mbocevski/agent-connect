@@ -173,6 +173,51 @@ def test_a_config_the_node_refuses_is_one_line_and_exit_2(config: Path, tmp_path
     assert "refusing to start: the card keys file didn't load" in done.stderr.splitlines()[-1]
 
 
+#: ``agentconnect daemon run`` that stops as soon as it runs.
+RUNS_ONCE = """
+import asyncio, os, signal
+from agentconnect.cli import app
+from agentconnect.runtime import NodeRuntime
+
+start = NodeRuntime.start
+
+async def start_then_signalled(self):
+    await start(self)
+    asyncio.get_running_loop().call_soon(os.kill, os.getpid(), signal.SIGTERM)
+
+NodeRuntime.start = start_then_signalled
+app()
+"""
+
+
+@pytest.mark.parametrize("relay", ["wss://relay.example.org", "ws://127.0.0.1:9/"])
+def test_without_ca_certificates_only_a_relay_that_needs_them_is_refused(
+    config: Path, tmp_path: Path, relay: str
+) -> None:
+    """On a system without root certificates, such as a slim container."""
+    nowhere = str(tmp_path / "none")
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+    done = subprocess.run(
+        [sys.executable, "-c", RUNS_ONCE, "daemon", "run", "--config", str(config)],
+        env={**environ, "AC_RELAY_URL": relay, "SSL_CERT_FILE": nowhere, "SSL_CERT_DIR": nowhere},
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    lines = done.stderr.splitlines()
+    if relay.startswith("ws://"):
+        assert done.returncode == 0, done.stderr
+        assert "no_ca_certificates" in {json.loads(line)["event"] for line in lines}
+    else:
+        assert done.returncode == 2, done.stderr
+        assert lines[-1].endswith(
+            "refusing to start: no CA certificates found: "
+            "install ca-certificates or set SSL_CERT_FILE"
+        )
+        assert "Traceback" not in done.stderr
+
+
 def test_busy_exits_repeat_cleanly(run: Run, config: Path) -> None:
     """Stopped again and again with an event stream open, a delivery poll
     waiting and sends in flight: it exits with 0 each time, killed by no

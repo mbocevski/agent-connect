@@ -56,10 +56,33 @@ NodeRuntime.start, NodeRuntime.stop = start_then_signalled, stop_signalled
 app()
 """
 
+#: ``agentconnect daemon run`` that gets a signal once it runs, and another
+#: when it has stopped and only the process is still to end.
+AT_THE_END = """
+import asyncio, atexit, os, signal
+from agentconnect.cli import app
+from agentconnect.runtime import NodeRuntime
+
+start = NodeRuntime.start
+
+def signal_now():
+    os.kill(os.getpid(), signal.{sig})
+
+async def start_then_signalled(self):
+    await start(self)
+    asyncio.get_running_loop().call_soon(signal_now)
+
+NodeRuntime.start = start_then_signalled
+atexit.register(signal_now)
+app()
+"""
+
 
 @pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
-@pytest.mark.parametrize("script", [AT_THE_START, AT_THE_STOP], ids=["start", "stop"])
-def test_a_signal_during_the_start_or_the_stop_lets_the_stop_finish(
+@pytest.mark.parametrize(
+    "script", [AT_THE_START, AT_THE_STOP, AT_THE_END], ids=["start", "stop", "end"]
+)
+def test_a_signal_while_it_starts_stops_or_ends_leaves_a_clean_exit(
     tmp_path: Path, script: str, sig: str
 ) -> None:
     config = tmp_path / "config.toml"

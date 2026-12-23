@@ -224,11 +224,12 @@ one can arrive again, so a receiver must do its work once per id.
   runs your handler once.
   `sdk.handler_timeout_secs` doesn't shorten a message's request. An event's
   request ends at whichever of the two limits is shorter.
-- **Shutdown.** Stopping the daemon cancels a request in flight. The
-  message stays unacknowledged and is sent again after the restart, and the
-  daemon stops even if it is interrupted again while the adapters close.
-  The local API stops with the daemon, so your agent may not reach it with
-  an answer then. Send the answer again once the daemon runs.
+- **Shutdown.** Queued sends first get up to 3 seconds to go out. Then the
+  local API closes, and a request in flight has up to 5 seconds for its `2xx`
+  before it is cancelled. The message of a cancelled request stays
+  unacknowledged and is sent again after the restart. A second signal doesn't
+  shorten this. If your agent can't reach the API with an answer meanwhile,
+  send the answer again once the daemon runs.
 
 ## Send
 

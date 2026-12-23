@@ -1062,6 +1062,18 @@ candidates = [
 ]
 note = "queue::add answers false for an event id queued already and keeps an adapter's newest `keep` (4 in the vectors); another adapter's queue is apart."
 
+["test_cli_commands.py::test_a_relays_refusal_is_never_explained_as_our_own"]
+area = "cli_commands"
+reaches = "uses error_reply from agentconnect.runtime.errors"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
+    "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
+    "runtime/src/relay/tests.rs::a_refusal_holds_no_text_of_the_relays",
+]
+note = ""
+
 ["test_control_words.py::test_a_control_word_is_kept"]
 area = "control_words"
 reaches = "uses normalize from agentconnect.schemas"
@@ -9978,6 +9990,18 @@ candidates = [
 ]
 note = ""
 
+["test_relay_link.py::test_a_detail_is_read_for_its_meaning"]
+area = "relay_link"
+reaches = "uses Why from agentconnect.relay"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/relay/tests.rs::a_detail_is_read_for_its_meaning",
+    "runtime/tests/relay_client.rs::the_native_transport_reads_the_response_headers",
+    "runtime/tests/relay_client.rs::the_native_transport_reads_up_to_the_cap_and_refuses_a_frame_past_it",
+]
+note = ""
+
 ["test_relay_link.py::test_a_frame_nested_too_deep_to_parse_is_dropped"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
@@ -9989,6 +10013,42 @@ candidates = [
     "harness/tests/test_poison_messages.py::test_a_body_nested_too_deep_is_malformed",
     "harness/tests/test_poison_messages.py::test_json_too_deep_to_parse_is_malformed",
     "runtime/src/limits/tests.rs::objects_nested_too_deep_are_malformed",
+]
+note = ""
+
+["test_relay_link.py::test_a_refusal_holds_no_text_of_the_relays"]
+area = "relay_link"
+reaches = "uses RelayError from agentconnect.relay"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/relay/tests.rs::a_refusal_holds_no_text_of_the_relays",
+    "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
+    "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
+]
+note = ""
+
+["test_relay_link.py::test_a_refusal_keeps_the_codes_of_the_spec"]
+area = "relay_link"
+reaches = "uses RELAY_CODES from agentconnect.relay"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_relay_limits.py::test_other_refusals_leave_the_group_as_it_is",
+    "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
+    "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
+]
+note = ""
+
+["test_relay_link.py::test_a_refusal_with_no_code_is_the_relays_failure"]
+area = "relay_link"
+reaches = "uses RelayError from agentconnect.relay"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
+    "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
+    "harness/tests/test_relay_text.py::test_a_code_the_node_uses_too_is_still_the_relays",
 ]
 note = ""
 
@@ -10062,6 +10122,18 @@ covered_by = [
     "runtime/src/relay/tests.rs::more_handshakes_that_go_wrong_try_again",
 ]
 candidates = ["runtime/tests/relay_client.rs::the_native_transport_says_why_a_connection_failed"]
+note = ""
+
+["test_relay_link.py::test_reconnecting_doesnt_help_a_relay_fill_the_log"]
+area = "relay_link"
+reaches = "uses RelayLink from agentconnect.relay"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/relay/tests.rs::reconnecting_doesnt_help_a_relay_fill_the_log",
+    "testdata/relay-auth.json",
+    "testdata/relay-frames.json",
+]
 note = ""
 
 ["test_relay_link.py::test_rest_maps_transport_and_body_errors"]
@@ -10247,7 +10319,6 @@ covered_by = [
 ]
 candidates = [
     "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
-    "runtime/src/invites.rs::a_relay_error_reads_as_the_pythons",
     "harness/tests/test_invite_uses.py::test_check_joins_tolerates_relay_trouble",
 ]
 note = ""
@@ -10362,7 +10433,6 @@ covered_by = [
 ]
 candidates = [
     "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
-    "runtime/src/invites.rs::a_relay_error_reads_as_the_pythons",
     "harness/tests/test_daemon_failures.py::test_storage_full_pauses_every_group_until_the_relay_takes_messages_again",
 ]
 note = ""
@@ -11257,6 +11327,18 @@ candidates = [
     "harness/tests/test_relay_limits.py::test_a_lost_group_create_reply_leaves_the_group_in_sync",
 ]
 note = "The outbox dropped, a create answers 500 and leaves no core group and no row."
+
+["test_runtime.py::test_an_ignored_frame_is_logged_without_the_relays_text"]
+area = "runtime"
+reaches = "reads private rt._engine._dispatch_frame"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/inbound.rs::an_ignored_frame_is_logged_without_the_relays_text",
+    "testdata/relay-frames.json",
+    "harness/tests/test_scenarios.py::test_replayed_frames_are_ignored",
+]
+note = ""
 
 ["test_runtime.py::test_errors_map_to_one_answer_in_every_host"]
 area = "runtime"

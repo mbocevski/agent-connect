@@ -18,10 +18,11 @@ from agentconnect.runtime import Config, NodeRuntime, SystemClock
 SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
-async def serve(config: Config, ready: asyncio.Event | None = None) -> None:
+async def serve(config: Config, ready: asyncio.Event | None = None, *, last: bool = False) -> None:
     """Run the daemon until a signal (or cancellation); ``ready`` is set
     once the runtime and its local API are up. Logging is the caller's
-    (``agentconnect.log.configure``)."""
+    (``agentconnect.log.configure``). With ``last``, the process ends after
+    this: a signal that comes then is ignored, as everything is released."""
     clock = SystemClock()
     runtime = NodeRuntime(config, adapters=build_adapters(config, clock), clock=clock)
     stop = asyncio.Event()
@@ -43,3 +44,5 @@ async def serve(config: Config, ready: asyncio.Event | None = None) -> None:
         for sig in SIGNALS:
             with contextlib.suppress(NotImplementedError):
                 loop.remove_signal_handler(sig)
+            if last:
+                signal.signal(sig, signal.SIG_IGN)

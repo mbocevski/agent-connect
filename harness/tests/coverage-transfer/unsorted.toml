@@ -43,6 +43,30 @@ candidates = [
 ]
 note = ""
 
+["test_log_flood.py::test_a_flood_of_one_event_leaves_the_others_in_the_log"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/log.rs::a_flood_of_one_event_leaves_the_others_theirs",
+    "runtime/tests/audit_floods.rs::a_flood_of_routine_rows_keeps_every_other_row",
+    "runtime/src/log/limit.rs::a_flood_about_one_group_leaves_the_others_theirs",
+]
+note = ""
+
+["test_log_flood.py::test_made_up_frames_cant_fill_the_log"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/inbound.rs::made_up_frames_cant_fill_the_log",
+    "testdata/runtime-log.json",
+    "runtime/tests/audit_floods.rs::a_flooder_cant_erase_its_own_injection",
+]
+note = ""
+
 ["test_python_nodes.py::test_a_scenarios_name_says_which_runtime_its_nodes_run"]
 area = "unsorted"
 why = "not wired"
@@ -88,6 +112,18 @@ candidates = [
     "runtime/tests/node.rs::a_started_node_runs_its_inbound_worker",
     "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
     "runtime/src/node/floor.rs::the_host_answers_for_the_node",
+]
+note = ""
+
+["test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays"]
+area = "unsorted"
+why = "hosts daemon"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
+    "harness/tests/test_relay_text.py::test_a_refused_invite_is_answered_as_the_relays_refusal",
+    "runtime/src/api_server/head.rs::each_refusal_answers_as_the_python_does",
 ]
 note = ""
 
