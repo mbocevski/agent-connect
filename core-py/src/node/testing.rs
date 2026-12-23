@@ -1,10 +1,14 @@
 //! **Tests only** (the `test-hooks` build): reads of the node's own state
 //! that no public surface gives, for the harness's scenarios on the `rust`
-//! host. Each is a read: it changes nothing the node holds.
+//! host (each changes nothing the node holds), and the clock a test gives
+//! the API server.
 
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
+use agentconnect_core::clock::FakeClock;
 use agentconnect_core::encoding::b64_decode;
+use agentconnect_runtime::platform::ManualTimer;
 use agentconnect_runtime::receive::Lookups as _;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -50,4 +54,16 @@ pub(super) fn state_fingerprint(node: &Native, group_id: &str) -> PyResult<Optio
         PyRuntimeError::new_err(format!("group read failed: {}", e.kind().as_str()))
     })?;
     Ok(group.map(|g| g.state_fingerprint_for_testing()))
+}
+
+/// A clock for the API server that only the test moves, starting at
+/// `now_secs` after the Unix epoch.
+///
+/// # Errors
+///
+/// `ValueError` for a time before the epoch, or unreadable.
+pub(super) fn api_clock(now_secs: f64) -> PyResult<Arc<ManualTimer>> {
+    let start = Duration::try_from_secs_f64(now_secs)
+        .map_err(|_| PyValueError::new_err("now_secs is a time after the Unix epoch"))?;
+    Ok(Arc::new(ManualTimer::new(Arc::new(FakeClock::new(start)))))
 }

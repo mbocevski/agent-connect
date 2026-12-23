@@ -241,6 +241,16 @@ class Node:
         the config names, as ``open`` does."""
     def _advance_for_testing(self, seconds: float) -> None:
         """**Tests only**: move a test node's clock forward."""
+    def _set_api_clock_for_testing(self, now_secs: float) -> None:
+        """**Tests only**: have ``serve`` take the API server's deadlines and
+        its certificate's dates from a clock of its own, starting at
+        ``now_secs``."""
+    def _advance_api_for_testing(self, seconds: float) -> None:
+        """**Tests only**: move the API server's test clock forward."""
+    def _api_sleepers_for_testing(self) -> int:
+        """**Tests only**: the API server's sleeps waiting on its test
+        clock: the certificate's renewal and each open connection's
+        deadline."""
     def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:
         """**Tests only**: the state of the inbox row recorded under
         ``(sender, msg_id)``, or ``None``. A read only."""

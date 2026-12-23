@@ -936,7 +936,7 @@ class Cluster:
                 or make_adapters
                 or options is not None
                 or {k for k in overrides if not k.startswith("policy_")}
-                - {"directories", "sdk_handler_timeout"}
+                - {"directories", "sdk_handler_timeout", "api_tcp_port", "drive_api_clock"}
             ):
                 # Not on the rust node yet: a file not wired to it, and
                 # replicas, extra adapters, Options seams and other config.
@@ -1000,6 +1000,8 @@ class Cluster:
         python_adapter: bool | RecordingAdapter = False,
         directories: Sequence[DirectoryConfig] = (),
         sdk_handler_timeout: int = 120,
+        api_tcp_port: int = 0,
+        drive_api_clock: bool = False,
         **policy: Any,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
@@ -1043,11 +1045,18 @@ class Cluster:
             self.clock,
             self.rng.getrandbits(63),
             rest_url=self.rest_url or self.relay.http_url,
+            api_tcp_port=api_tcp_port,
+            drive_api_clock=drive_api_clock,
             peers=self.nodes,
             recording=None if isinstance(python_adapter, bool) else python_adapter,
             python_adapter=python_adapter is not False,
         )
-        await node.start()
+        try:
+            await node.start()
+        except OSError:  # its TCP port was taken: the caller tries another
+            await node.stop()
+            await proxy.stop()
+            raise
         self.nodes.append(cast("Node", node))
         return cast("Node", node)
 

@@ -28,7 +28,13 @@ import httpx
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.api_tls import CERT_FILE, FINGERPRINT_FILE, KEY_FILE, ensure_certificate
+from agentconnect.api_tls import (
+    CERT_FILE,
+    FINGERPRINT_FILE,
+    KEY_FILE,
+    LIFETIME,
+    ensure_certificate,
+)
 from agentconnect.sockets import bind_path, local_async_tcp_transport, tcp_base_url
 from agentconnect_harness.relay import RelayProcess
 
@@ -385,13 +391,16 @@ async def test_a_port_in_use_says_so_as_the_system_does(short: Path) -> None:
             await node.stop()
 
 
-async def _open_tcp(data: Path) -> tuple[ac.Node, int]:
+async def _open_tcp(data: Path, api_clock: float | None = None) -> tuple[ac.Node, int]:
     """A test node configured for loopback TCP, started and serving on a
-    free port (tried again if another process took it meanwhile)."""
+    free port (tried again if another process took it meanwhile), its API
+    server on a test clock from ``api_clock`` when given."""
     for _ in range(5):
         port = _free_port()
         node = _open_with(data, {"api": {"tcp_port": port}})
         node.start()
+        if api_clock is not None:
+            node._set_api_clock_for_testing(api_clock)
         try:
             node.serve()
         except OSError as e:
@@ -438,6 +447,36 @@ async def test_the_node_serves_loopback_tcp_to_a_pinning_client(short: Path) -> 
     finally:
         await node.stop()
     assert node.address is None
+
+
+async def test_a_test_clock_for_the_api_server_is_set_before_it_serves(short: Path) -> None:
+    """The API server's test clock is its own: the certificate is dated by
+    it, not by the node's clock, and only its renewal waits on it. There is
+    none unless a test sets one, and none can be set once the node serves."""
+    node = _open(short / "unserved")
+    with pytest.raises(RuntimeError, match="system clock"):
+        node._advance_api_for_testing(1)
+    with pytest.raises(RuntimeError, match="system clock"):
+        node._api_sleepers_for_testing()
+    with pytest.raises(ValueError, match="after the Unix epoch"):
+        node._set_api_clock_for_testing(-1)
+    await node.stop()
+
+    data = short / "data"
+    node, _port = await _open_tcp(data, api_clock=START + 86_400)
+    try:
+        with pytest.raises(RuntimeError, match="serves already"):
+            node._set_api_clock_for_testing(START)
+        with pytest.raises(ValueError, match="duration"):
+            node._advance_api_for_testing(-1)
+        dated = datetime.fromtimestamp(START + 86_400, UTC)
+        assert ensure_certificate(data, dated).not_after == dated + LIFETIME
+        async with asyncio.timeout(10):
+            while node._api_sleepers_for_testing() != 1:  # noqa: ASYNC110 - no pulse
+                await asyncio.sleep(0.005)
+    finally:
+        await node.stop()
+    assert node._api_sleepers_for_testing() == 0
 
 
 async def test_a_certificate_the_python_daemon_made_is_served_unchanged(short: Path) -> None:

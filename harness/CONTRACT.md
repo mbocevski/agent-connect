@@ -147,7 +147,10 @@ events the node hands it, as on a Python host, with its send on the node in
 `node.adapter.send`. The node takes only an adapter that keeps nothing. Its
 local API is
 served on its socket (`Node.serve`), and a scenario calls it with the
-human or agent token, as a client does (`node.api`). It has no change
+human or agent token, as a client does (`node.api`). With
+`Cluster.node(api_tcp_port=...)` it is served on that loopback TCP port
+instead, and the same calls go there over TLS with the pinned certificate.
+It has no change
 pulse, so its waits read the node again every 20 ms, and on any
 frame through a relay proxy; so does a Python node's wait in a cluster
 that has a Rust node.
@@ -221,6 +224,14 @@ stderr: a node's `daemon_started` names its identity as
 
 Moving the clock:
 
+- A Rust node's API server takes its connections' deadlines and its
+  certificate's dates from the system's time. With
+  `Cluster.node(drive_api_clock=True)` it takes them from a clock of its own
+  that starts at the present and moves only when the scenario says so
+  (`node.api_clock.advance`), whatever the cluster's clock does. Its
+  `sleepers` counts the certificate's renewal and each open connection's
+  deadline. The hooks behind it are in the `test-hooks` build only
+  (`Node._set_api_clock_for_testing`).
 - A scenario checks what a woken timer did only by waiting for the state
   it expects: `await cluster.advance(seconds, until=predicate)`, never an
   assertion straight after `cluster.advance`. A Rust node's timers run on

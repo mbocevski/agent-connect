@@ -20,6 +20,7 @@ import socket
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, override
 
@@ -30,7 +31,8 @@ from agentconnect.adapter import (
     Event,
     RecordingAdapter,
 )
-from agentconnect.clock import FakeClock
+from agentconnect.api_tls import read_pin
+from agentconnect.clock import FakeClock, SystemClock
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.proxy import RelayProxy
 
@@ -43,6 +45,9 @@ POLL = 0.02
 #: How long one take from the delivery queue waits before the recorder
 #: takes again: short, so nothing of a test's node waits long after it.
 TAKE_WAIT = 0.5
+
+#: Where a node's local API listens on TCP.
+LOOPBACK = "127.0.0.1"
 
 OK = 200
 NOT_FOUND = 404
@@ -65,12 +70,14 @@ def _wait() -> float:
     return WAIT
 
 
-def _http_request(method: str, path: str, body: Any, token: str | None) -> bytes:
+def _http_request(
+    method: str, path: str, body: Any, token: str | None, host: str = "localhost"
+) -> bytes:
     """One request as a client writes it, the connection closed after."""
     payload = b"" if body is None else json.dumps(body).encode()
     head = [
         f"{method} {path} HTTP/1.1",
-        "Host: localhost",
+        f"Host: {host}",
         "Connection: close",
         f"Content-Length: {len(payload)}",
     ]
@@ -88,15 +95,35 @@ def _http_answer(raw: bytes) -> tuple[int, dict[str, Any]]:
     return int(status_line.split()[1]), json.loads(answer)
 
 
+def _connect(at: Path, tcp_port: int, data_dir: Path) -> socket.socket:
+    """A blocking connection to a local API: on loopback TCP, with the
+    certificate pinned in ``data_dir``, or on its socket at ``at``."""
+    if tcp_port:
+        raw = socket.create_connection((LOOPBACK, tcp_port), timeout=_wait())
+        return read_pin(data_dir).context.wrap_socket(raw, server_hostname=LOOPBACK)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(_wait())
+    s.connect(str(at))
+    return s
+
+
 async def socket_request(
     path_to: Path, method: str, path: str, body: Any = None, *, token: str | None
 ) -> tuple[int, dict[str, Any]]:
     """One request over a local API's Unix socket at ``path_to``, as a
     client sends it: the answer's status and JSON. Either runtime's node
     serves it."""
-    reader, writer = await asyncio.open_unix_connection(str(path_to))
+    streams = await asyncio.open_unix_connection(str(path_to))
+    return await _exchange(streams, _http_request(method, path, body, token))
+
+
+async def _exchange(
+    streams: tuple[asyncio.StreamReader, asyncio.StreamWriter], request: bytes
+) -> tuple[int, dict[str, Any]]:
+    """Send ``request`` on a new connection: the answer's status and JSON."""
+    reader, writer = streams
     try:
-        writer.write(_http_request(method, path, body, token))
+        writer.write(request)
         await writer.drain()
         raw = await reader.read()
     finally:
@@ -174,6 +201,25 @@ class ApiCallError(Exception):
         self.body = body
 
 
+class ApiClock:
+    """The clock of a rust node's API server, when a scenario drives it
+    (``api_clock``): its connections' deadlines and its certificate's dates
+    follow it, and the node's own clock doesn't. It answers after the node
+    stopped too."""
+
+    def __init__(self, native: ac.Node) -> None:
+        self._native = native
+
+    @property
+    def sleepers(self) -> int:
+        """The renewal of the certificate, and each open connection's deadline."""
+        return self._native._api_sleepers_for_testing()
+
+    def advance(self, by: timedelta | float) -> None:
+        seconds = by.total_seconds() if isinstance(by, timedelta) else by
+        self._native._advance_api_for_testing(seconds)
+
+
 @dataclass
 class RustNode:
     """A node on the Rust runtime, in a cluster."""
@@ -202,6 +248,12 @@ class RustNode:
     _recording: asyncio.Task[None] | None = field(default=None, repr=False)
     # A short directory for the API socket: pytest's paths can be too long.
     _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
+    #: Serve the local API on this loopback TCP port, in place of the socket.
+    api_tcp_port: int = 0
+    #: Give the API server a clock the scenario drives (:class:`ApiClock`),
+    #: starting now: clients check the certificate's dates on the system's.
+    drive_api_clock: bool = False
+    api_clock: ApiClock | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.python_adapter:
@@ -228,7 +280,8 @@ class RustNode:
 
     async def start(self) -> None:
         self._sockdir.mkdir(mode=0o700, exist_ok=True)  # a stop removes it
-        tables = {**self.tables, "api": {"socket": str(self.socket)}}
+        api = {"tcp_port": self.api_tcp_port} if self.api_tcp_port else {"socket": str(self.socket)}
+        tables = {**self.tables, "api": api}
         self.native = ac.Node._open_for_testing(
             json.dumps(tables),
             config_path=self.data_dir / "config.toml",
@@ -240,6 +293,10 @@ class RustNode:
             now_secs=self.clock.now().timestamp(),
             relay_rest_url=self.rest_url,
         )
+        if self.drive_api_clock:
+            self.native._set_api_clock_for_testing(SystemClock().now().timestamp())
+            self.api_clock = ApiClock(self.native)
+
         if self.python_adapter:
             await self.native.start_with_adapters([NodeAdapter(self.adapter)])
             self.native.serve()
@@ -329,18 +386,26 @@ class RustNode:
     async def request(
         self, method: str, path: str, body: Any = None, *, token: str | None
     ) -> tuple[int, dict[str, Any]]:
-        """One request over the node's socket, as a client sends it: the
-        answer's status and JSON."""
-        return await socket_request(self.socket, method, path, body, token=token)
+        """One request over the node's socket, or its TCP port, as a client
+        sends it: the answer's status and JSON."""
+        if not self.api_tcp_port:
+            return await socket_request(self.socket, method, path, body, token=token)
+        streams = await asyncio.open_connection(
+            LOOPBACK, self.api_tcp_port, ssl=read_pin(self.data_dir).context
+        )
+        return await _exchange(streams, _http_request(method, path, body, token, self._api_host))
+
+    @property
+    def _api_host(self) -> str:
+        """The ``Host`` its requests name: the TCP listener checks it."""
+        return f"{LOOPBACK}:{self.api_tcp_port}" if self.api_tcp_port else "localhost"
 
     def api_now(self, method: str, path: str, *, scope: str = "human") -> dict[str, Any] | None:
         """A read of the local API that blocks until it answers, for a
         :meth:`wait`'s predicate: the node serves it on its own threads.
         A 404 answers ``None``; any other error raises :class:`ApiCallError`."""
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(_wait())
-            s.connect(str(self.socket))
-            s.sendall(_http_request(method, path, None, self.token(scope)))
+        with _connect(self.socket, self.api_tcp_port, self.data_dir) as s:
+            s.sendall(_http_request(method, path, None, self.token(scope), self._api_host))
             chunks = []
             while chunk := s.recv(65536):
                 chunks.append(chunk)
