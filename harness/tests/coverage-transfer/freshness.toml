@@ -1220,11 +1220,8 @@ note = ""
 ["test_succession.py::test_the_voters_are_told_when_the_follow_up_runs_late"]
 area = "freshness"
 why = "rust_pending"
-status = "covered"
-covered_by = [
-    "runtime/tests/succession_edges.rs::a_succession_tells_the_voters_its_commit_carried",
-    "runtime/src/node/commits.rs::a_succession_followed_after_a_restart_names_its_voters",
-]
+status = "unreviewed"
+covered_by = []
 candidates = [
     "runtime/src/node/succession.rs::a_commits_follow_up_stops_on_the_store_or_a_seam",
     "runtime/src/node/succession.rs::a_succession_commit_is_told_to_the_human",
