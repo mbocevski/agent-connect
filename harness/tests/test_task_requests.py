@@ -211,6 +211,7 @@ async def test_a_late_joiner_counts_no_violations(group: GroupFixture, cluster: 
         for _ in range(SENDER_PER_MINUTE + 15)
     ]
     assert await handled(c, b, ids[-1]) == "dropped"
+    assert all(c.inbox_state(b.mailbox, m) in {"done", "dropped"} for m in ids)
     reasons = {r["reason"] for r in c.audit() if r["msg_id"] in ids}
     assert reasons == {"not_requested", "context_rate_limited"}
     assert c.human_events(gid, "repeated_violations") == []
@@ -536,6 +537,8 @@ async def test_every_trick_against_one_request_gives_three_triggers(cluster: Clu
     ids += [update(a2, gid, "t1", b, [request], s) for s in ("input-required", "completed")]
     ids.append(update(a2, gid, "t9", b, [request], "TASK_STATE_AUTH_REQUIRED"))
     assert await handled(b, a2, ids[-1]) == "done"
+    # Each one arrived: what didn't trigger was refused here, not lost.
+    assert {d.msg_id for d in b.adapter.deliveries} >= set(ids)
     states = [delivered(b.adapter, m).body["status"]["state"] for m in fired(b, ids)]
     assert states == [IR, "TASK_STATE_AUTH_REQUIRED", "TASK_STATE_COMPLETED"]
 
