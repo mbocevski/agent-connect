@@ -39,7 +39,7 @@ import json
 import logging
 import secrets
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -71,6 +71,7 @@ from agentconnect import log
 from agentconnect.a2a_adapter import cards, convert
 from agentconnect.a2a_adapter.context import Context, MemoryContext, NodeContext, NodeStore
 from agentconnect.a2a_adapter.facade import Facade
+from agentconnect.a2a_adapter.open_tasks import OpenTasks, Turn
 from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import (
     Capabilities,
@@ -98,6 +99,10 @@ SEEN_FILE = "a2a-seen.db"
 MAX_CONTEXT_ENTRY = 64 * 1024  # bytes of JSON; bigger context entries are summarised
 MAX_TASKS = 1024  # local agent tasks kept in memory (a cache of the database's)
 TASKS_PER_PEER = 64  # tasks kept per requesting instance in the database
+# No limit on the connections themselves: what may hold one open is limited by
+# group and peer (open_tasks), and at a limit of the pool's own a cancel or
+# another group's message would wait for a task that may never end.
+CONNECTIONS = httpx.Limits(max_connections=None, max_keepalive_connections=20, keepalive_expiry=5.0)
 # Each limit below is set for the call and for its HTTP request: a
 # cancellation that comes just as the connection opens is swallowed under the
 # HTTP client, whose own reads have no limit, and the call would never end.
@@ -270,6 +275,7 @@ class A2AAdapter:
         # once each, until the agent answers one.
         self._cancels_unsettled: set[str] = set()
         self._running: set[asyncio.Task[None]] = set()
+        self._open = OpenTasks()
         self.facade: Facade | None = None
         self.facade_token: str | None = None
         self._deliverable: Callable[[Delivery], bool] | None = None
@@ -401,19 +407,23 @@ class A2AAdapter:
         if gid is not None and isinstance(identity, str):
             if event.type == "member_joined":
                 self._peers.setdefault(gid, set()).add(identity)
+                self._open.back(gid, identity)
             elif event.type in ("member_left", "member_removed"):
                 self._peers.get(gid, set()).discard(identity)
                 self._cards.get(gid, {}).pop(identity, None)
+                self._open.drop(gid, identity, freed=event.type == "member_removed")
         if self.facade is not None and event.type in ("send_approved", "send_failed"):
             # A facade send the group held for the human: approved or not.
             hold_id = event.data.get("hold_id")
             if isinstance(hold_id, str):
                 self.facade.decided(hold_id, str(event.data.get("code", "approved")))
+        if gid is not None and event.type == "joined":
+            self._open.back(gid)  # before the card: messages don't wait for it
         if event.type == "joined" and self.options.local_agent_url is not None:
             # SPEC: the card goes out on join; fetch it fresh first.
             await self._load_card()
         if gid is not None and event.type in ("removed", "left"):
-            self._forget(gid)
+            self._forget(gid, left=event.type == "left")
         if event.event_id:
             self._seen.add("e", event.event_id)
 
@@ -428,7 +438,9 @@ class A2AAdapter:
                 headers["Authorization"] = f"Bearer {self.options.local_agent_token}"
             uds = self.options.local_agent_socket
             transport = (
-                None if uds is None else receiver_async_transport(uds, self.options.receiver_uids)
+                None
+                if uds is None
+                else receiver_async_transport(uds, self.options.receiver_uids, limits=CONNECTIONS)
             )
             # No read timeout: a stream may stay quiet while the agent works.
             # No environment proxies and no redirects: the token and the
@@ -437,6 +449,7 @@ class A2AAdapter:
                 headers=headers,
                 timeout=httpx.Timeout(30.0, read=None),
                 transport=transport,
+                limits=CONNECTIONS,
                 trust_env=False,
                 follow_redirects=False,
             )
@@ -633,12 +646,59 @@ class A2AAdapter:
     async def _trigger(self, group: GroupView, d: Delivery) -> DeliveryResult:
         if not await self._ensure_client() or self._client is None or self._plain is None:
             return DeliveryResult.RETRY  # the local agent is unreachable for now
+        if self._store is not None:
+            gone = self._store.sender_gone(d.group_id, d.sender.identity)
+            self._open.sender(d.group_id, d.sender.identity, gone=gone)
+        turn = self._open.turn(d.group_id, d.sender.identity)
+        allowed = self._open.patience(d.group_id, d.sender.identity)
+        patience = asyncio.timeout(allowed)
+        began = asyncio.get_running_loop().time()
+        try:
+            if not await turn.begin():
+                return self._drop_gone(d)
+            async with patience:
+                return await self._ask(self._client, self._plain, group, d, turn)
+        except TimeoutError:
+            if not patience.expired():
+                raise
+            # The agent was given it, and nobody waits for the answer. The
+            # sender, which is gone, had its time: its next ones are dropped.
+            self._open.give_up(d.group_id, d.sender.identity)
+            return DeliveryResult.ACK
+        except asyncio.CancelledError:
+            if not turn.was_dropped():
+                raise
+            if self._open.gone(d.group_id, d.sender.identity):
+                return self._drop_gone(d)
+            # The agent has it already: it doesn't get it twice.
+            return DeliveryResult.ACK
+        finally:
+            if allowed is not None:  # a member's time doesn't count, if it goes meanwhile
+                took = asyncio.get_running_loop().time() - began
+                self._open.spent(d.group_id, d.sender.identity, took)
+            turn.sent()
+
+    @staticmethod
+    def _drop_gone(d: Delivery) -> DeliveryResult:
+        LOG.warning(
+            "a2a_message_dropped",
+            group=log.hid(d.group_id),
+            msg=log.hid(d.msg_id),
+            reason="sender_gone",
+        )
+        return DeliveryResult.ACK
+
+    async def _ask(
+        self, client: Client, plain: Client, group: GroupView, d: Delivery, turn: Turn
+    ) -> DeliveryResult:
+        """Send ``d`` to the local agent. ``turn`` is told what forwards the
+        agent's answer, if there is one."""
         if self._deliverable is not None and not self._deliverable(d):
             return DeliveryResult.ACK  # dropped meanwhile: the local agent never sees it
         request = SendMessageRequest(message=self._local_message(d))
         try:
             try:
-                first, stream = await self._send_local(self._client, self._plain, request)
+                first, stream = await self._send_local(client, plain, request)
             except A2AClientError as e:
                 if not _connection_dropped(e):
                     raise
@@ -646,7 +706,7 @@ class A2AAdapter:
                 # a pooled keep-alive connection as the request went out on
                 # it (uvicorn closes one idle for 5 s). Send it once more,
                 # on a new connection, as a RETRY would later.
-                first, stream = await self._send_local(self._client, self._plain, request)
+                first, stream = await self._send_local(client, plain, request)
         except A2AClientError as e:
             refused = _refusal(e)
             if refused is not None:
@@ -662,7 +722,7 @@ class A2AAdapter:
         # The answer first: it is the group's even when the message can't be
         # recorded as handled, and comes again.
         if first is not None:
-            self._spawn(self._forward(d, first, stream))
+            turn.answered(self._spawn(self._forward(d, first, stream)))
         self._context.told(d.group_id, self._seen, _seen_key(d.sender.identity, d.msg_id))
         return DeliveryResult.ACK
 
@@ -679,10 +739,11 @@ class A2AAdapter:
             stream = aiter(plain.send_message(request))
             return await anext(stream, None), stream
 
-    def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
+    def _spawn(self, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         task = asyncio.get_running_loop().create_task(work)
         self._running.add(task)
         task.add_done_callback(self._running.discard)
+        return task
 
     async def _forward(
         self, d: Delivery, first: StreamResponse, rest: AsyncIterator[StreamResponse]
@@ -692,6 +753,10 @@ class A2AAdapter:
         addressee = [d.sender.identity]
         await self._emit(d, addressee, first)
         if convert.is_final(first):
+            return
+        if self._open.departed(d.group_id, d.sender.identity):
+            if isinstance(rest, AsyncGenerator):
+                await rest.aclose()
             return
         try:
             async for resp in rest:
@@ -879,10 +944,11 @@ class A2AAdapter:
                 LOG.warning("capabilities_notify_failed", adapter=self.name)
         return True
 
-    def _forget(self, group_id: str) -> None:
+    def _forget(self, group_id: str, *, left: bool) -> None:
         for table in (self._groups, self._cards, self._peers):
             table.pop(group_id, None)
         self._context.forget(group_id)
+        self._open.drop(group_id, freed=left)
 
 
 def _refusal(e: BaseException) -> PeerMismatchError | None:

@@ -1453,6 +1453,17 @@ class Store:
                 )
         return set(members) - before, gone
 
+    def sender_gone(self, group_id: str, identity: str) -> bool:
+        """Whether ``identity`` is no member of the group any more, or this
+        node isn't. False for a group the store doesn't know."""
+        row = self._one(
+            "SELECT 1 FROM groups g WHERE g.group_id = ? AND (g.status != 'active' OR NOT EXISTS "
+            "(SELECT 1 FROM members m WHERE m.group_id = g.group_id AND m.identity = ?))",
+            group_id,
+            identity,
+        )
+        return row is not None
+
     def set_display_name(self, group_id: str, identity: str, name: str) -> None:
         self._db.execute(
             "UPDATE members SET display_name = ? WHERE group_id = ? AND identity = ?",

@@ -279,6 +279,7 @@ async def test_an_adapter_keeps_its_tasks_and_seen_set_in_the_nodes_store(tmp_pa
     again.store.a2a_seen_prune(1)
     assert again.store.a2a_seen_has("h1") is False
     assert again.store.request_asks("g", "m1", "ac:v0:peer", "00") is False
+    assert again.store.sender_gone("g", "ac:v0:peer") is False  # no such group
     await node.stop()
 
 

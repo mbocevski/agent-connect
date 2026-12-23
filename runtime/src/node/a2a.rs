@@ -14,7 +14,7 @@ use super::Node;
 use super::deliveries::{DELIVERABLE_WAIT, deliverable_in};
 use crate::platform::{Storage as _, StorageError, Timer, Transport};
 use crate::store::a2a::{self, Task};
-use crate::store::{a2a_context, tasks};
+use crate::store::{a2a_context, membership, tasks};
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Keep `entry`, the JSON text the A2A adapter `adapter`'s `_remember` made of
@@ -192,6 +192,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// Whether `identity` is no member of `group_id` any more, or this node
+    /// isn't (`Store.sender_gone`): the A2A adapter keeps nothing of such a
+    /// sender open.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] from the store, or for a node that is stopped.
+    pub fn a2a_sender_gone(
+        self: &Arc<Self>,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<bool, StorageError> {
+        self.host_tx(DELIVERABLE_WAIT, |tx| {
+            membership::sender_gone(&*tx, group_id, identity)
+        })
+    }
+
     /// Forget every group's context, as a restart forgets the Python
     /// adapter's: at the node's start, before anything is delivered.
     pub(super) fn clear_a2a_context(&self) -> Result<(), StorageError> {
@@ -232,6 +249,29 @@ mod tests {
         assert!(!node.a2a_request_asks("g", "m1", "ac:v0:a", "i1").unwrap());
         node.clear_a2a_context().unwrap();
         assert_eq!(node.a2a_context("a2a", "g").unwrap(), Vec::<String>::new());
+    }
+
+    /// A sender is gone once it is no member, or this node isn't; not in a
+    /// group the node doesn't have.
+    #[test]
+    fn a_sender_is_gone_with_its_membership_or_this_nodes() {
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        let gone = |group: &str, who| node.a2a_sender_gone(group, who).unwrap();
+        let set = |sql: &str| {
+            node.host_tx(DELIVERABLE_WAIT, |tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        assert!(gone(&group, "ac:v0:a"));
+        assert!(!gone("another", "ac:v0:a"));
+        set("INSERT INTO members (group_id, identity, instances) \
+             SELECT group_id, 'ac:v0:a', '[]' FROM groups");
+        assert!(!gone(&group, "ac:v0:a"));
+        assert!(gone(&group, "ac:v0:b"));
+        for (status, ended) in [("left", true), ("active", false), ("removed", true)] {
+            set(&format!("UPDATE groups SET status = '{status}'"));
+            assert_eq!(gone(&group, "ac:v0:a"), ended, "{status}");
+        }
     }
 
     const MAIN: &str = "a2a";

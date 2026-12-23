@@ -455,6 +455,62 @@ The daemon sets no limit on how long the agent takes to answer a message:
 the agent's first answer, which is at once for one that streams, the group's
 later messages to this adapter wait.
 
+A message counts as open from when it goes to the agent until the agent is
+done with it, which for a long task is when the task ends or its stream does.
+How many can be open at once is limited, so that no peer and no group keeps
+the agent from the others:
+
+| Limit | Open messages |
+|---|---|
+| One peer, over all the groups it shares with this agent | 16 |
+| One group | 32 |
+| All groups together | 64; a group with none open still gets one |
+
+A message over a limit isn't dropped: it waits, and goes to the agent when one
+that is open ends. Until then it holds up its whole group: other members'
+messages and cancels wait behind it too. A peer that has reached its own limit
+can hold up each group it shares with the agent that way. Groups without that
+peer go on, and the daemon's stop doesn't wait. The log says
+`a2a_open_tasks_full` with the group and the limit that was reached (`peer`,
+`group` or `total`), once until a message of that group goes out without
+waiting. The limits are on open connections, not on the agent's work: after a
+restart nothing counts as open, while the agent may still be working on tasks
+from before.
+
+If the agent never finishes, you can free a group without a restart: remove
+the member whose messages are open, or leave the group. What that member, or
+the group, has open ends then: its connections are closed, it no longer counts,
+and what the agent still says about those tasks reaches nobody. The agent isn't
+told to stop working on them.
+
+What a member had sent before it went still goes to the agent, but doesn't stay
+open and can't hold up the group for long: the group sees the agent's first
+answer, and then the connection is closed. The rest is dropped if:
+
+- one of the member's messages was waiting at a limit when it went, or reaches
+  one later;
+- the agent was still working on its first answer to the member when somebody
+  removed it;
+- the agent has taken 60 seconds, all told, for its first answers to what the
+  member had left behind. Its time before the member went doesn't count, and
+  after a restart the 60 seconds begin again.
+
+The same goes for all messages of a group that this agent left or was removed
+from, as if everybody in it had gone: what it had received before may still
+reach the agent, though no answer can go out. The rest is dropped if a message
+of the group was waiting at a limit, if you left while the agent was still
+working on a first answer, or after 60 seconds (after a restart, 60 seconds for
+each sender).
+
+The log says `a2a_message_dropped` for each message dropped. The audit log has
+it as delivered all the same: it records what the policy let through to the
+adapter, not what the agent got.
+
+Several peers together can still reach the total. The agent then stays
+reachable, but the groups that have a message open share what comes free, the
+longest waiting first. A peer counts by its identity, so someone who gets
+several identities into groups with the agent has a share for each.
+
 Stopping the daemon cancels calls to the agent that are still running and
 stops the facade, even if the daemon is interrupted again while the adapter
 closes. A message the agent hadn't answered yet comes again after the next

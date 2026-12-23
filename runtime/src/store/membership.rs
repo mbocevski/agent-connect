@@ -355,6 +355,21 @@ pub fn delete(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     })
 }
 
+/// Whether `identity` is no member of the group any more, or this node
+/// isn't (`Store.sender_gone`); `false` for a group the store doesn't know.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn sender_gone(tx: &dyn Tx, group_id: &str, identity: &str) -> Result<bool, StorageError> {
+    let rows = tx.query(
+        "SELECT 1 FROM groups g WHERE g.group_id = ? AND (g.status != 'active' OR NOT EXISTS \
+         (SELECT 1 FROM members m WHERE m.group_id = g.group_id AND m.identity = ?))",
+        &[t(group_id), t(identity)],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// Replace the group's member set with `members`, `(identity, role,
 /// instances)` in the order to write them (`Store.set_members`). Members
 /// that stay keep their display names and verified flags. The identities
