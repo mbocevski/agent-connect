@@ -461,6 +461,7 @@ impl<P: PinnedTransport, M: Timer> DirectoryClient<P, M> {
             .await
             .map_err(|e| match e {
                 TransportError::TimedOut => DirectoryError::new("timeout", 0, ""),
+                TransportError::NoRoots => DirectoryError::new("unreachable", 0, &e.to_string()),
                 _ => unreachable(),
             })
     }

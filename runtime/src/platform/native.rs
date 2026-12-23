@@ -55,6 +55,10 @@ pub struct NativeTransport {
     /// and HTTP alike: never the process's default provider, which another
     /// crate linking aws-lc would make ambiguous.
     tls: Arc<rustls::ClientConfig>,
+    /// Whether [`Self::tls`] trusts any root. Without one no certificate
+    /// passes, and a TLS connection is refused before it is dialled, with the
+    /// reason.
+    has_roots: bool,
     /// Where the proxy variables are read from, at each connection.
     proxy_env: ProxyEnv,
 }
@@ -128,29 +132,62 @@ impl NativeTransport {
     #[cfg(feature = "testing")]
     #[must_use]
     pub fn with_roots(roots: rustls::RootCertStore) -> Self {
-        Self::of(Arc::new(
-            tls_builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        ))
+        Self::trusting(roots)
+    }
+
+    fn trusting(roots: rustls::RootCertStore) -> Self {
+        let has_roots = !roots.is_empty();
+        let tls = tls_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self::of(Arc::new(tls), has_roots)
+    }
+
+    /// The transport of a node whose relay is `relay_url`: [`Self::new`],
+    /// but a system without root certificates is refused only when the relay
+    /// needs them. With a plain `ws://` relay (loopback only,
+    /// [`crate::relay::check_relay_url`]) the transport makes no TLS
+    /// connection there: each one asked of it fails with
+    /// [`TransportError::NoRoots`].
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::NoRoots`].
+    pub fn for_relay(relay_url: &str) -> Result<Self, TransportError> {
+        match Self::new() {
+            Err(TransportError::NoRoots) if !needs_tls(relay_url) => {
+                tracing::warn!("no_ca_certificates");
+                Ok(Self::trusting(rustls::RootCertStore::empty()))
+            }
+            made => made,
+        }
+    }
+
+    /// Refuse `url` when it needs TLS and there is no root to trust.
+    fn check_trust(&self, url: &str) -> Result<(), TransportError> {
+        if self.has_roots || !needs_tls(url) {
+            Ok(())
+        } else {
+            Err(TransportError::NoRoots)
+        }
     }
 
     /// A transport with the OS's root certificates.
     ///
     /// # Errors
     ///
-    /// [`TransportError::Connection`] if no root certificate can be loaded.
+    /// [`TransportError::NoRoots`] if no root certificate can be loaded.
     pub fn new() -> Result<Self, TransportError> {
         use hyper_rustls::ConfigBuilderExt as _;
 
         let tls = tls_builder()
             .with_native_roots()
-            .map_err(|e| TransportError::Connection(chain(&e)))?
+            .map_err(|_| TransportError::NoRoots)?
             .with_no_client_auth();
-        Ok(Self::of(Arc::new(tls)))
+        Ok(Self::of(Arc::new(tls), true))
     }
 
-    fn of(tls: Arc<rustls::ClientConfig>) -> Self {
+    fn of(tls: Arc<rustls::ClientConfig>, has_roots: bool) -> Self {
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
@@ -162,9 +199,15 @@ impl NativeTransport {
         Self {
             http: Client::builder(TokioExecutor::new()).build(https),
             tls,
+            has_roots,
             proxy_env: ProxyEnv::Process,
         }
     }
+}
+
+/// Whether `url` is anything but plain `ws://` or `http://`.
+fn needs_tls(url: &str) -> bool {
+    !(url.starts_with("ws://") || url.starts_with("http://"))
 }
 
 /// A WebSocket the native transport opened.
@@ -265,8 +308,10 @@ impl Transport for NativeTransport {
     ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
         let url = url.to_owned();
         let tls = Arc::clone(&self.tls);
+        let trust = self.check_trust(&url);
         let choice = proxy::ws_proxy(&self.proxy_env.now(), &url);
         async move {
+            trust?;
             let config = WebSocketConfig::default()
                 .max_message_size(Some(MAX_WS_MESSAGE))
                 .max_frame_size(Some(MAX_WS_MESSAGE));
@@ -310,8 +355,10 @@ impl Transport for NativeTransport {
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         let http = self.http.clone();
         let tls = Arc::clone(&self.tls);
+        let trust = self.check_trust(&request.url);
         let choice = proxy::rest_proxy(&self.proxy_env.now(), &request.url);
         async move {
+            trust?;
             let response = match choice {
                 Choice::Direct => http
                     .request(hyper_request(request)?)
@@ -427,7 +474,9 @@ impl PinnedTransport for NativeTransport {
         timeout: Duration,
     ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send {
         let tls = Arc::clone(&self.tls);
+        let trust = self.check_trust(&request.url);
         async move {
+            trust?;
             tokio::time::timeout(timeout, exchange(&tls, request, address, max_body))
                 .await
                 .map_err(|_| TransportError::TimedOut)?

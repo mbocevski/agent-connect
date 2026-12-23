@@ -40,6 +40,9 @@ pub enum TransportError {
     /// The exchange took longer than it was allowed.
     #[error("timed out")]
     TimedOut,
+    /// The system has no root certificates to check a server's against.
+    #[error("no CA certificates found: install ca-certificates or set SSL_CERT_FILE")]
+    NoRoots,
 }
 
 /// One HTTP request.

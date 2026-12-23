@@ -613,3 +613,21 @@ async fn a_request_the_relay_leaves_unanswered_or_a_plain_one_fails() {
     let e = plain.request(request).await.unwrap_err();
     assert_eq!(e.to_string(), "request: only https:// goes through a proxy");
 }
+
+/// Without any root certificate a plain `ws://` relay can still be dialled,
+/// but not through an `https://` proxy: its certificate is refused, and it is
+/// never asked for anything.
+#[tokio::test]
+async fn without_roots_an_https_proxy_is_refused_for_a_plain_relay() {
+    let (tls, _) = identity(&["localhost"]);
+    let proxy = proxy(Answer::Tunnel, 1, Some(tls)).await;
+    let transport =
+        NativeTransport::with_roots(RootCertStore::empty()).with_proxy_env(Env::of([(
+            "WS_PROXY",
+            format!("https://localhost:{}", proxy.port),
+        )]));
+    let connected = transport.connect("ws://relay.example.org/").await;
+    let e = connected.map(drop).unwrap_err().to_string();
+    assert!(e.contains("UnknownIssuer"), "{e}");
+    assert!(proxy.asked.lock().unwrap().is_empty());
+}
