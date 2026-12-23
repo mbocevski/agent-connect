@@ -122,6 +122,26 @@ async fn what_couldnt_be_erased_is_erased_later() {
     }
 }
 
+/// A test can hold the timer still: its first pass fails at the failpoint,
+/// and the group stays, noted, until the pause is over.
+#[tokio::test]
+async fn a_pass_failed_at_its_failpoint_leaves_the_group_until_the_next() {
+    let w = World::new();
+    w.node.tx(|tx| note(tx, &w.group, true)).unwrap();
+    let points = w.node.failpoints_for_tests();
+    points.arm("erase.before_core", Action::Error, 1);
+    let timer = w.run();
+    settle().await;
+    assert_eq!(points.fired(), ["erase.before_core"]);
+    assert!(w.held());
+    assert_eq!(w.noted(), [w.group.as_str()]);
+    w.timer.advance(Duration::from_secs(2));
+    settle().await;
+    assert!(!w.held());
+    assert_eq!(w.noted(), Vec::<String>::new());
+    timer.abort();
+}
+
 /// The transaction that ends a group notes it: a crash after the commit and
 /// before the first try loses nothing, even if no row names the group. One
 /// that rolls back notes nothing.

@@ -29,13 +29,14 @@ class FailedStart:
 
 
 async def test_a_crash_that_comes_before_the_start_is_through_counts() -> None:
-    node: Any = FailedStart(["receive.before_core"])
-    await until_cut_off(node)
+    node: Any = FailedStart(["erase.before_core", "receive.before_core"])
+    await until_cut_off(node, "receive.before_core")
     assert node.stopped
 
 
-async def test_a_start_that_fails_without_a_crash_is_a_failure() -> None:
-    node: Any = FailedStart([])
+@pytest.mark.parametrize("fired", [[], ["erase.before_core"]], ids=["nothing", "the_eraser"])
+async def test_a_start_that_fails_without_a_crash_is_a_failure(fired: list[str]) -> None:
+    node: Any = FailedStart(fired)
     with pytest.raises(RuntimeError, match="listings"):
-        await until_cut_off(node)
+        await until_cut_off(node, "receive.before_core")
     assert not node.stopped
