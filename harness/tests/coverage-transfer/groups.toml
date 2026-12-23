@@ -26,18 +26,6 @@ candidates = [
 ]
 note = ""
 
-["test_group_acceptance.py::test_a_group_of_five_lives_through_every_change_and_converges"]
-area = "groups"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::update_commits_converge_and_change_sas",
-    "runtime/src/node/groups.rs::a_sas_failure_keeps_its_kind_through_the_groups",
-    "testdata/group-policy.json",
-]
-note = ""
-
 ["test_group_leave_safety.py::test_a_frame_given_up_in_the_drain_is_not_caught_up"]
 area = "groups"
 why = "hosts daemon, embedded"
