@@ -282,10 +282,10 @@ fn drain(node: &Memory) {
 }
 
 /// The relay reads the invite as used, never finishes the drain and sends
-/// nothing: the join ends all the same, once the invite is past its expiry
-/// and the grace, on the same connection.
+/// nothing: the join ends all the same, on the same connection, once the
+/// invite is so long past its expiry that no Welcome can wait there.
 #[tokio::test]
-async fn a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry() {
+async fn a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages() {
     let (transport, mut incoming) = MemoryTransport::new(|_| {
         Ok(HttpResponse {
             status: 200,
@@ -304,16 +304,60 @@ async fn a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry() {
     );
     secret(&node, "join/inv-r");
     let mut worker = pin!(node.connect_worker());
-    for _ in 0..6 {
+    let kept = u64::try_from(crate::retention::HOP_MEMORY_SECS).unwrap();
+    for secs in [360, kept - 60, 60] {
         assert!(poll(worker.as_mut()).is_pending());
         assert_eq!(join_state(&node, "inv-r"), "pending");
-        timer.advance(Duration::from_secs(60));
+        timer.advance(Duration::from_secs(secs));
     }
     assert!(poll(worker.as_mut()).is_pending());
     assert_eq!(join_state(&node, "inv-r"), "expired");
     assert!(!has_secret(&node, "join/inv-r"));
     let told = text(&node, "SELECT data FROM events WHERE type = 'join_failed'").unwrap();
     assert!(told.contains("expired"), "{told}");
+}
+
+/// However many joins expired while the node was away, the pending joins'
+/// bound for the agent is free again once the drain is handled.
+#[tokio::test]
+async fn joins_expired_while_away_free_the_agents_bound_after_the_drain() {
+    let (transport, mut incoming) = MemoryTransport::new(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({"status": "expired"}).to_string().into_bytes(),
+        })
+    });
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _group) = node_with(clock, timer, Arc::new(transport));
+    let _peer = incoming_peer(&node, &mut incoming).await;
+    let past = json!({"expires_at": node.now_secs() - crate::expire::JOIN_CLOSED_GRACE_SECS});
+    let ids: Vec<String> = (0..crate::invites::MAX_AGENT_PENDING_JOINS)
+        .map(|n| format!("inv-{n}"))
+        .collect();
+    for id in &ids {
+        join_with(&node, id, &past);
+        secret(&node, &format!("join/{id}"));
+    }
+    let mut worker = pin!(node.connect_worker());
+    assert!(poll(worker.as_mut()).is_pending());
+    let pending = || {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| invites::pending_joins(tx))
+            .unwrap()
+            .len()
+    };
+    assert_eq!(pending(), ids.len(), "the drain may hold a Welcome of each");
+    drain(&node);
+    assert!(poll(worker.as_mut()).is_pending());
+    assert_eq!(pending(), 0);
+    assert!(
+        ids.iter()
+            .all(|id| !has_secret(&node, &format!("join/{id}")))
+    );
 }
 
 /// A join seen closed long ago doesn't end at the connect, nor on it before

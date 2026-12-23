@@ -107,7 +107,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// next connect (where the Python's one `try` around the two does).
     pub(super) async fn on_connected(&self) {
         self.housekeep().await;
-        self.check_joins(false).await;
+        self.check_joins(None).await;
         if let Err(e) = crate::invites::abandon_unregistered_invites(&self.invites_host()).await {
             // By its kind alone: its text may carry a relay's detail.
             let kind = match e {
@@ -121,9 +121,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Check the pending joins at the relay ([`check_joins`]), and set when
-    /// to check again. Those past their grace end only with `ends`. A failure
-    /// is logged by its kind.
-    pub(super) async fn check_joins(&self, ends: bool) {
+    /// to check again. Those due by `ends` end. A failure is logged by its
+    /// kind.
+    pub(super) async fn check_joins(&self, ends: Option<i64>) {
         match check_joins(&Housekeeper(self), ends).await {
             Ok(due) => self.check_joins_at(due),
             Err(failure) => tracing::warn!(kind = ?failure.kind, "check_joins_failed"),
@@ -141,10 +141,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// Wait for the time a join seen closed is due (`_joins_timer`), then
-    /// for the drain, which may hold its Welcome: whether that was handled
-    /// ([`Self::drain_handled`]).
-    async fn joins_due(&self) -> bool {
+    /// Wait for the time a pending join is due (`_joins_timer`), then for
+    /// the drain, which may hold its Welcome ([`Self::drain_handled`]): the
+    /// time every frame that had arrived by then is handled, `None` if the
+    /// drain wasn't.
+    async fn joins_due(&self) -> Option<i64> {
         loop {
             let due = *self.joins_due.at();
             let sleep = async {
@@ -158,7 +159,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             tokio::select! {
                 () = self.joins_due.wake.notified() => {}
-                () = sleep => return self.drain_handled().await,
+                () = sleep => {
+                    let asked = self.now_secs();
+                    return self.drain_handled().await.then_some(asked);
+                }
             }
         }
     }
@@ -188,11 +192,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// The connect worker: [`Node::on_connected`] once the link is up, and
     /// again each time it comes back. While it stays up, the joins whose
-    /// invite was seen closed are checked again once their grace is over and
-    /// the drain is handled, and end then if no Welcome came. A relay may
-    /// never finish the drain, nor send a frame, so the expired joins are
-    /// ended meanwhile. While the link is down nothing is asked, and the
-    /// next connect checks them.
+    /// invite was seen closed, or has expired, are checked again once their
+    /// grace is over and the drain is handled, and end then if no Welcome
+    /// came. A relay may never finish the drain, nor send a frame, so the
+    /// joins whose Welcome it can't hold any more are ended meanwhile
+    /// ([`Self::housekeep`]). While the link is down nothing is asked, and
+    /// the next connect checks them.
     pub(super) async fn connect_worker(&self) {
         let mut link = self.link.connected_changes();
         loop {
@@ -209,9 +214,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         break;
                     }
                     handled = self.joins_due() => {
-                        if handled {
+                        if handled.is_some() {
                             *self.joins_due.at() = None;
-                            self.check_joins(true).await;
+                            self.check_joins(handled).await;
                         } else if self.link_connected() {
                             self.housekeep().await;
                         }
@@ -313,12 +318,8 @@ impl<T: Transport + 'static, M: Timer + 'static> CheckJoinsHost for Housekeeper<
         self.tx(|tx| kv::set(tx, key, value))
     }
 
-    fn pending_joins(&self) -> Result<Vec<String>, Failure> {
-        Ok(self
-            .tx(|tx| invites::pending_joins(tx))?
-            .into_iter()
-            .map(|j| j.invite_id)
-            .collect())
+    fn pending_joins(&self) -> Result<Vec<PendingJoin>, Failure> {
+        Expiring::pending_joins(self)
     }
 
     fn invite_meta<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<Json, RelayError>> {
@@ -332,12 +333,13 @@ impl<T: Transport + 'static, M: Timer + 'static> CheckJoinsHost for Housekeeper<
         self.tx(|tx| invites::join_status(tx, invite_id))
     }
 
-    fn fail_join(&self, invite_id: &str) -> Result<bool, Failure> {
-        self.tx(|tx| invites::end_pending_join(tx, invite_id, "failed"))
+    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, Failure> {
+        self.tx(|tx| invites::end_pending_join(tx, invite_id, status))
     }
 
     /// Not under the join secrets' lock: the relay answers this invite as
-    /// closed, so no accept of it again reaches the join's start.
+    /// closed or it expired, so no accept of it again reaches the join's
+    /// start.
     fn forget_secret(&self, name: &str) -> Result<(), Failure> {
         expire::forget_secret(self, name)
     }
@@ -425,6 +427,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
 
     fn expire_join(&self, invite_id: &str) -> Result<bool, Failure> {
         self.tx(|tx| invites::end_pending_join(tx, invite_id, "expired"))
+    }
+
+    fn check_joins_at(&self, due: i64) {
+        self.0.check_joins_at(Some(due));
     }
 
     fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {

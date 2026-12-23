@@ -661,8 +661,8 @@ impl crate::joins::check::CheckJoinsHost for Closed<'_> {
     fn kv_set(&self, key: &str, value: &str) -> Result<(), crate::inbound::Failure> {
         self.host.kv_set(key, value)
     }
-    fn pending_joins(&self) -> Result<Vec<String>, crate::inbound::Failure> {
-        self.host.pending_joins()
+    fn pending_joins(&self) -> Result<Vec<crate::expire::PendingJoin>, crate::inbound::Failure> {
+        crate::joins::check::CheckJoinsHost::pending_joins(&self.host)
     }
     fn invite_meta<'a>(
         &'a self,
@@ -687,8 +687,8 @@ impl crate::joins::check::CheckJoinsHost for Closed<'_> {
         }
         read
     }
-    fn fail_join(&self, invite_id: &str) -> Result<bool, crate::inbound::Failure> {
-        self.host.fail_join(invite_id)
+    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, crate::inbound::Failure> {
+        self.host.end_join(invite_id, status)
     }
     fn forget_secret(&self, name: &str) -> Result<(), crate::inbound::Failure> {
         self.host.forget_secret(name)
@@ -730,7 +730,8 @@ async fn a_welcome_between_the_checks_read_and_its_fail_wins() {
         seen: "0",
         racing: true,
     };
-    crate::joins::check::check_joins(&racing, true)
+    let now = node.now_secs();
+    crate::joins::check::check_joins(&racing, Some(now))
         .await
         .unwrap();
     assert_eq!(
@@ -775,7 +776,10 @@ async fn a_join_with_a_bad_kept_time_is_skipped_and_the_rest_are_checked() {
         seen: "0",
         racing: false,
     };
-    crate::joins::check::check_joins(&host, true).await.unwrap();
+    let now = node.now_secs();
+    crate::joins::check::check_joins(&host, Some(now))
+        .await
+        .unwrap();
     assert_eq!(
         query(
             &node,

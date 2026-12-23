@@ -2056,16 +2056,16 @@ candidates = [
 ]
 note = "The held timer's pass sets a row that can't be read aside at once, whatever its window: the node's held_step runs expiry before it looks for the next item due."
 
-["test_housekeeping.py::test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry"]
+["test_housekeeping.py::test_a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages"]
 area = "housekeeping"
 reaches = "uses cancel_and_wait from agentconnect.tasks"
 status = "covered"
 covered_by = [
-    "runtime/src/node/frames/tests.rs::a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry",
+    "runtime/src/node/frames/tests.rs::a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages",
 ]
 candidates = [
-    "harness/tests/test_invite_uses.py::test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry",
-    "runtime/src/node/frames/tests.rs::a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry",
+    "harness/tests/test_invite_uses.py::test_a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages",
+    "runtime/src/node/frames/tests.rs::a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages",
     "runtime/src/node/joiner/tests.rs::a_welcome_nothing_opens_joins_nothing",
 ]
 note = "Without the expiry pass during the wait, that test fails."

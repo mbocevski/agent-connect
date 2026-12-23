@@ -1806,6 +1806,8 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
         _forget_invite_requests=lambda *ids: rec.call(f"forget_invite_requests:{','.join(ids)}"),
         _enqueue=lambda kind, gid, payload: rec.call(f"enqueue_frame:{json.dumps(payload)}"),
         _rejoinable=Engine._rejoinable,
+        # The Rust node sets the join's due time where it adds the join.
+        _check_joins_at=lambda _due: None,
     )
     for name in (
         "create_invite",

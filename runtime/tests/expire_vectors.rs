@@ -111,6 +111,12 @@ impl Expiring for Engine<'_> {
             .map(|()| true)
     }
 
+    fn check_joins_at(&self, due: i64) {
+        self.calls
+            .borrow_mut()
+            .push(format!("check_joins_at:{due}"));
+    }
+
     fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
         let result = self.call(format!("emit:join_failed:{invite_id}:expired"));
         Box::pin(async move { result })
@@ -219,7 +225,7 @@ fn a_step_failing_for_good_holds_up_none_after_it() {
     let case = json!({
         "connected": true,
         "invites": [{"invite_id": "i0", "expires_at": now - 1}],
-        "pending": [{"invite_id": "j0", "meta": {"expires_at": now - 100}}],
+        "pending": [{"invite_id": "j0", "meta": {"expires_at": now - 100 - HOP_MEMORY_SECS}}],
         "keystore": {},
         "may_join": false,
     });
@@ -273,8 +279,8 @@ fn an_invite_or_join_whose_secret_can_be_neither_deleted_nor_kept_stays() {
             {"invite_id": "i1", "expires_at": now - 1},
         ],
         "pending": [
-            {"invite_id": "j0", "meta": {"expires_at": now - 100}},
-            {"invite_id": "j1", "meta": {"expires_at": now - 100}},
+            {"invite_id": "j0", "meta": {"expires_at": now - 100 - HOP_MEMORY_SECS}},
+            {"invite_id": "j1", "meta": {"expires_at": now - 100 - HOP_MEMORY_SECS}},
         ],
         "keystore": {"invite/i0": "deferred", "join/j0": "deferred"},
         "may_join": false,

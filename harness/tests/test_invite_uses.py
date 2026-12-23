@@ -13,7 +13,12 @@ import pytest
 
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError
-from agentconnect.runtime.engine import INVITE_WARNING, JOIN_CLOSED_GRACE_SECS, new_msg_id
+from agentconnect.runtime.engine import (
+    HOP_MEMORY_SECS,
+    INVITE_WARNING,
+    JOIN_CLOSED_GRACE_SECS,
+    new_msg_id,
+)
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.rust_node import ApiCallError, RustNode
@@ -35,7 +40,7 @@ async def seen_closed(node: Node, invite: dict[str, Any]) -> dict[str, list[dict
                 await node.restart()
                 await node.api("POST", "/v0/invites/inspect", {"url": invite["url"]})
             else:
-                await node.daemon.check_joins(ends=True)
+                await node.daemon.check_joins(ends=node.daemon.now())
             kept = await stored(node, "kv", "joins")
             if any(r["key"] == f"join_closed/{invite['invite_id']}" for r in kept["kv"]):
                 return kept
@@ -197,7 +202,60 @@ async def test_a_welcome_late_in_the_drain_still_completes_the_join(
     assert not b.adapter.of_type("join_failed")
 
 
-async def test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry(
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "not-approved"])
+async def test_a_joiner_back_after_the_invites_expiry_takes_its_waiting_welcome(
+    cluster: Cluster, advance: Advance, *, approved: bool
+) -> None:
+    """SPEC 4.3: the join was approved in time while the joiner was away, and
+    the joiner is back only after the invite's expiry. Its Welcome waits at
+    the relay, and it joins. With none waiting the join ends once the drain
+    is handled, as expired, with no warning that the link was used."""
+    a = await cluster.node("a", auto_approve=False)
+    gid = await a.create_group("One use")
+    await a.idle()
+    b = await cluster.node("b")
+    invite = await a.create_invite(gid, max_uses=1, ttl_secs=600)
+    await b.accept_invite(invite["url"])
+    await b.idle()
+    await a.wait(lambda: bool(a.approvals()))
+    joiner = b.me
+    await b.stop()
+    if approved:
+        await a.approve(a.approvals()[0]["request_id"])
+        await a.wait(lambda: joiner in member_ids(a, gid))
+        await a.idle()
+    await advance(600 + 2 * JOIN_CLOSED_GRACE_SECS)
+    await b.start()
+    await b.wait(lambda: b.has_group(gid) or bool(b.adapter.of_type("join_failed")))
+    assert b.has_group(gid) == approved
+    failed = [e.data for e in b.adapter.of_type("join_failed")]
+    if approved:
+        assert failed == []
+    else:
+        assert failed == [{"invite_id": invite["invite_id"], "reason": "expired"}]
+
+
+async def test_a_join_expires_on_a_connection_that_stays_quiet(
+    cluster: Cluster, advance: Advance
+) -> None:
+    """SPEC 4.3: nobody approves the join, and no frame comes: it ends at the
+    invite's expiry and the grace all the same."""
+    a = await cluster.node("a", auto_approve=False)
+    gid = await a.create_group("One use")
+    b = await cluster.node("b")
+    await a.idle()
+    invite = await a.create_invite(gid, max_uses=1, ttl_secs=600)
+    await b.accept_invite(invite["url"])
+    await b.idle()
+    await a.wait(lambda: bool(a.approvals()))
+    await advance(600)
+    assert not b.adapter.of_type("join_failed")
+    await advance_until(advance, 10, lambda: bool(b.adapter.of_type("join_failed")))
+    (failed,) = b.adapter.of_type("join_failed")
+    assert failed.data["reason"] == "expired"
+
+
+async def test_a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages(
     cluster: Cluster, advance: Advance
 ) -> None:
     """SPEC 4.3: a relay that says the invite is used, but never finishes the
@@ -226,6 +284,8 @@ async def test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry(
     await b.start()
     await seen_closed(b, invite)
     await b.start()
+    await advance(HOP_MEMORY_SECS)
+    assert not b.adapter.of_type("join_failed")
     await advance_until(advance, 60, lambda: bool(b.adapter.of_type("join_failed")))
     (failed,) = b.adapter.of_type("join_failed")
     assert failed.data["reason"] == "expired"
@@ -336,17 +396,17 @@ async def test_check_joins_tolerates_relay_trouble(
 
     monkeypatch.setattr(b.daemon.rest, "invite_meta", meta)
     for _ in range(3):
-        await b.daemon.check_joins(ends=True)
+        await b.daemon.check_joins(ends=b.daemon.now())
     assert b.daemon.store.join_status(invite["invite_id"]) == ("pending", None)
     # Unknown at the relay counts as closed: seen once, then failed after the grace.
-    await b.daemon.check_joins(ends=True)
+    await b.daemon.check_joins(ends=b.daemon.now())
     answers.append({"status": "revoked"})
     await advance(JOIN_CLOSED_GRACE_SECS - 1)
-    await b.daemon.check_joins(ends=True)
+    await b.daemon.check_joins(ends=b.daemon.now())
     assert b.daemon.store.join_status(invite["invite_id"]) == ("pending", None)
     answers.append({"status": "revoked"})
     await advance(1)
-    await b.daemon.check_joins(ends=True)
+    await b.daemon.check_joins(ends=b.daemon.now())
     assert b.daemon.store.join_status(invite["invite_id"]) == ("failed", None)
 
 

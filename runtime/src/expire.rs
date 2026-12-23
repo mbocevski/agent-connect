@@ -12,9 +12,11 @@
 //!    the ended invites' join requests are forgotten (SPEC §6.2).
 //! 4. Unless a Welcome waits for a locked keystore (and may still come,
 //!    within [`HOP_MEMORY_SECS`]), a pending join past its invite's expiry
-//!    plus [`JOIN_CLOSED_GRACE_SECS`] fails (`join_failed`, `expired`) and
-//!    its secret goes. The waiting mark is cleared once it is stale or no
-//!    join is left to wait for.
+//!    plus [`JOIN_CLOSED_GRACE_SECS`] is due: the joins' check ends it once
+//!    what waits at the relay, its Welcome perhaps, is handled. Once the
+//!    relay can't hold its Welcome any more ([`HOP_MEMORY_SECS`] later) it
+//!    fails here (`join_failed`, `expired`) and its secret goes. The waiting
+//!    mark is cleared once it is stale or no join is left to wait for.
 //! 5. With no join pending, parked frames are dropped.
 //! 6. The retention steps, each its own: old hop rows and journal
 //!    tombstones, the join replay ledger, held messages, the safety policy,
@@ -147,6 +149,10 @@ pub trait Expiring {
     /// The store's failure.
     fn expire_join(&self, invite_id: &str) -> Result<bool, Failure>;
 
+    /// Check the pending joins at `due` too, once what waits at the relay
+    /// is handled (`_check_joins_at`).
+    fn check_joins_at(&self, due: i64);
+
     /// Tell the human the join failed (`join_failed`, `expired`).
     fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>>;
 
@@ -274,7 +280,7 @@ fn welcome_waiting<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<bool, Fai
 
 /// Python's `isinstance(v, int)` for a JSON value, as its integer: a
 /// boolean is one too.
-fn py_int(v: Option<&Value>) -> Option<i64> {
+pub(crate) fn py_int(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Bool(b) => Some(i64::from(*b)),
         Value::Number(n) => n.as_i64(),
@@ -310,8 +316,9 @@ fn expire_invites<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failur
 }
 
 /// Unless a Welcome waits, the pending joins past their expiry and the
-/// grace fail, each on its own as an invite does; a stale waiting mark is
-/// cleared.
+/// grace are due at the joins' check, and those whose Welcome the relay
+/// can't hold any more fail, each on its own as an invite does; a stale
+/// waiting mark is cleared.
 async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
     let waiting = welcome_waiting(host, now)?;
     let pending = host.pending_joins()?;
@@ -321,7 +328,14 @@ async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Fa
             let Some(expires) = py_int(join.expires_at.as_ref()) else {
                 continue;
             };
-            if now >= expires + JOIN_CLOSED_GRACE_SECS {
+            let lapses = expires.saturating_add(JOIN_CLOSED_GRACE_SECS);
+            if now < lapses {
+                continue;
+            }
+            if now < lapses.saturating_add(HOP_MEMORY_SECS) {
+                // Its Welcome may wait at the relay.
+                host.check_joins_at(lapses);
+            } else {
                 // Not under the join secrets' lock: past its expiry and the
                 // grace, the relay no longer answers the invite as open,
                 // so no accept of it again reaches the join's start.
