@@ -2041,7 +2041,7 @@ pub fn recover(h: &mut dyn Host) -> Result<(), Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2113,109 +2113,21 @@ mod tests {
         SasNonce::generate(&agentconnect_core::rng::Rng::for_test("sas/mark")).unwrap()
     }
 
-    /// A host every call of which fails the test: what a step must never
-    /// reach.
-    struct Untouched;
-
-    impl Host for Untouched {
-        fn tx(&mut self) -> &mut dyn Tx {
-            unreachable!("the store")
-        }
-        fn now(&self) -> i64 {
-            unreachable!("the clock")
-        }
-        fn me(&self) -> &str {
-            unreachable!("me")
-        }
-        fn instance(&self) -> &str {
-            unreachable!("the instance")
-        }
-        fn random_id(&mut self) -> Result<String, Error> {
-            unreachable!("an id")
-        }
-        fn group_status(&mut self, _: &str) -> Result<Option<String>, Error> {
-            unreachable!("the group")
-        }
-        fn members(&mut self, _: &str) -> Result<Vec<MemberRow>, Error> {
-            unreachable!("the members")
-        }
-        fn core_epoch(&mut self, _: &str) -> Result<u64, Error> {
-            unreachable!("the epoch")
-        }
-        fn has_pending_commit(&mut self, _: &str) -> Result<bool, Error> {
-            unreachable!("a pending commit")
-        }
-        fn has_pending_proposals(&mut self, _: &str) -> Result<bool, Error> {
-            unreachable!("pending proposals")
-        }
-        fn sas_nonce(&mut self) -> Result<SasNonce, Error> {
-            unreachable!("a nonce")
-        }
-        fn sas_commitment(&mut self, _: &str, _: &str, _: &SasNonce) -> Result<Bytes32, Error> {
-            unreachable!("a commitment")
-        }
-        fn sas_code(
-            &mut self,
-            _: &str,
-            _: u64,
-            _: &SasNonce,
-            _: &str,
-            _: u64,
-            _: &Bytes32,
-        ) -> Result<Code, Error> {
-            unreachable!("a code")
-        }
-        fn expected_commitment(
-            &mut self,
-            _: &str,
-            _: u64,
-            _: &str,
-            _: u64,
-            _: &str,
-            _: &Bytes32,
-        ) -> Result<Bytes32, Error> {
-            unreachable!("a peer's commitment")
-        }
-        fn set_verified(&mut self, _: &str, _: &str, _: Option<u64>) -> Result<bool, Error> {
-            unreachable!("a verification")
-        }
-        fn enqueue(
-            &mut self,
-            _: &str,
-            _: &str,
-            _: Json,
-            _: Vec<String>,
-            _: String,
-            _: Json,
-        ) -> Result<(), Error> {
-            unreachable!("a message")
-        }
-        fn tell(&mut self, _: &str, _: &str, _: Json) {
-            unreachable!("an event")
-        }
-        fn wake(&mut self) {
-            unreachable!("a wake")
-        }
-        fn drop_queued_sas(&mut self) -> Result<(), Error> {
-            unreachable!("the queue")
-        }
-    }
-
     /// A run that ended, or already shows its code, derives none, whatever
-    /// it holds: no call reaches the core. So a run that ended `failed`
-    /// never shows a code, from any caller.
-    #[test]
-    fn an_ended_run_or_one_with_its_code_derives_none() {
-        for (state, code) in [
-            ("aborted", None),
-            ("done", None),
-            (
-                "exchanging",
-                Some(Code {
-                    decimal: "493827".into(),
-                    emoji_indices: vec![17, 42],
-                }),
-            ),
+    /// it holds: the core isn't asked, which over `h`, a host that knows no
+    /// group `g`, would end the run or count a try. So a run that ended
+    /// `failed` never shows a code, from any caller.
+    pub(crate) fn an_ended_run_or_one_with_its_code_derives_none(h: &mut dyn Host) {
+        let shown = Code {
+            decimal: "493827".into(),
+            emoji_indices: vec![17, 42],
+        };
+        for (state, code, asks) in [
+            ("aborted", None, false),
+            ("done", None, false),
+            ("exchanging", Some(shown), false),
+            // The core is asked for one that waits for its code.
+            ("exchanging", None, true),
         ] {
             let mut runs = Runs::new();
             let mut r = run("a", "p1");
@@ -2226,10 +2138,24 @@ mod tests {
             r.peer_nonce = Some(*nonce().expose());
             r.code.clone_from(&code);
             runs.all.push(r);
-            maybe_done(&mut Untouched, &mut runs, 0).unwrap();
-            assert_eq!(runs.all[0].state, state);
-            assert_eq!(runs.all[0].code, code);
+            maybe_done(h, &mut runs, 0).unwrap();
+            let r = &runs.all[0];
+            assert_eq!(r.code, code);
+            let untouched = r.state == state && r.reason.is_none() && r.code_tries == 0;
+            assert_eq!(untouched, !asks, "{state}");
         }
+    }
+
+    /// A run that ends leaves another one under way with the same peer.
+    pub(crate) fn the_end_of_a_run_leaves_the_one_under_way(h: &mut dyn Host) {
+        let mut runs = Runs::new();
+        runs.all = vec![run("old", "p1"), run("new", "p1")];
+        let key = ("g".to_owned(), "p1".to_owned());
+        runs.active.insert(key.clone(), "new".into());
+        end(h, &mut runs, 0, "failed").unwrap();
+        assert_eq!(runs.active.get(&key).map(String::as_str), Some("new"));
+        end(h, &mut runs, 1, "failed").unwrap();
+        assert!(runs.active.is_empty());
     }
 
     /// Two runs under way, `a` with a nonce and `b` without.

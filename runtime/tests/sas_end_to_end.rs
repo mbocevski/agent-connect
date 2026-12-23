@@ -230,6 +230,7 @@ impl Host for RealHost<'_> {
     }
 
     fn core_epoch(&mut self, group_id: &str) -> Result<u64, Error> {
+        self.fault("core_epoch")?;
         Ok(if group_id == self.side.group_id() {
             self.side.group.epoch()
         } else {
@@ -806,6 +807,185 @@ fn a_store_failure_checking_the_reveal_or_deriving_the_code_is_retried() {
         assert!(
             !a.told.iter().any(|(k, _)| k == "sas_code"),
             "{op}: no code shown"
+        );
+    }
+}
+
+fn busy() -> Error {
+    Error::Transient("busy".into())
+}
+
+/// Run `f` on `side`'s runs, in a transaction of `store`.
+fn on_runs<R>(
+    store: &Store<SqlCipherStorage>,
+    side: &mut Side,
+    f: impl FnOnce(&mut RealHost<'_>, &mut Runs) -> R,
+) -> R {
+    let mut runs = std::mem::take(&mut side.runs);
+    let got = act(store, side, |h| f(h, &mut runs));
+    side.runs = runs;
+    got
+}
+
+/// The kinds of the ceremony messages `side` queued, in order.
+fn queued(side: &Side) -> Vec<&str> {
+    side.queued
+        .iter()
+        .map(|q| q.inner["kind"].as_str().unwrap())
+        .collect()
+}
+
+/// The human gives a run up while the core can't tell the epoch: the
+/// cancel is sent all the same, since a peer left with the commitment would
+/// wait for its reveal. If the store failed, nothing is sent and the run
+/// stays under way for the human to give up again.
+#[test]
+fn a_cancel_is_sent_when_the_epoch_cant_be_read_now() {
+    for (failure, passes) in [(busy(), true), (disk(), false)] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let run_id = start(&store, &human, &mut a, &b.identity());
+        a.queued.clear();
+        a.fail = Some(("core_epoch", failure));
+        let group_id = a.group_id();
+        let got = on_runs(&store, &mut a, |h, runs| {
+            run::cancel(&human, h, runs, &group_id, &run_id)
+        });
+        assert!(a.fail.is_none(), "the failure was met");
+        let state = view(&store, &human, &mut a, &run_id)["state"].clone();
+        if passes {
+            got.unwrap();
+            assert_eq!(state, "aborted");
+            assert_eq!(queued(&a), ["control.sas_cancel"]);
+        } else {
+            assert!(matches!(got, Err(RunError::Failed(Error::Storage(_)))));
+            assert_eq!(state, "waiting");
+            assert!(a.queued.is_empty());
+        }
+    }
+}
+
+/// A commit moved the epoch while the core couldn't tell it: the runs are
+/// judged on the timer's first pass that can read it, and until then the
+/// timer looks again each second and leaves them as they are. The committer
+/// is still named then.
+#[test]
+fn an_epoch_that_cant_be_read_is_judged_once_it_can() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let run_id = start(&store, &human, &mut a, &b.identity());
+    let c = client("c", &clock);
+    join(&a.client, &mut a.group, &c);
+    let (group_id, committer) = (a.group_id(), b.identity());
+
+    a.fail = Some(("core_epoch", busy()));
+    on_runs(&store, &mut a, |h, runs| {
+        run::on_epoch_changed(h, runs, &group_id, Some(&committer)).unwrap();
+    });
+    assert_eq!(view(&store, &human, &mut a, &run_id)["state"], "waiting");
+
+    a.fail = Some(("core_epoch", busy()));
+    let (now, due) = on_runs(&store, &mut a, |h, runs| {
+        (h.now(), run::step(h, runs).unwrap())
+    });
+    assert!(a.fail.is_none(), "the pass asked again");
+    assert_eq!(due, Some(now + 1));
+    assert_eq!(view(&store, &human, &mut a, &run_id)["state"], "waiting");
+
+    on_runs(&store, &mut a, |h, runs| run::step(h, runs).unwrap());
+    let got = view(&store, &human, &mut a, &run_id);
+    assert_eq!(
+        (&got["state"], &got["reason"], &got["committer"]),
+        (
+            &json!("aborted"),
+            &json!("epoch_changed"),
+            &json!(committer)
+        ),
+        "{got}"
+    );
+}
+
+/// The store failing as the epoch is read after a commit is the commit's
+/// step to try again, and no run is ended for it.
+#[test]
+fn a_store_failure_reading_the_new_epoch_is_the_steps_to_retry() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let run_id = start(&store, &human, &mut a, &b.identity());
+    a.fail = Some(("core_epoch", disk()));
+    let group_id = a.group_id();
+    let got = on_runs(&store, &mut a, |h, runs| {
+        run::on_epoch_changed(h, runs, &group_id, None)
+    });
+    assert!(matches!(got, Err(Error::Storage(_))), "{got:?}");
+    assert_eq!(view(&store, &human, &mut a, &run_id)["state"], "waiting");
+}
+
+/// After a restart, a commitment sent before it is cancelled even while
+/// the core can't tell the epoch, so its peer doesn't pair with it. If the
+/// store failed, the start does.
+#[test]
+fn a_restart_cancels_what_was_sent_when_the_epoch_cant_be_read_now() {
+    for (failure, passes) in [(busy(), true), (disk(), false)] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        start(&store, &human, &mut a, &b.identity());
+        let sent = a.queued[0].inner["body"]["commitment"].clone();
+        a.queued.clear();
+        a.runs = Runs::new();
+        a.fail = Some(("core_epoch", failure));
+        let got = act(&store, &mut a, |h| run::recover(h));
+        assert!(a.fail.is_none(), "the failure was met");
+        if passes {
+            got.unwrap();
+            assert_eq!(queued(&a), ["control.sas_cancel"]);
+            assert_eq!(a.queued[0].inner["body"]["commitment"], sent);
+        } else {
+            assert!(matches!(got, Err(Error::Storage(_))), "{got:?}");
+            assert!(a.queued.is_empty());
+        }
+    }
+}
+
+/// Comparisons with a member are stopped after too many warnings: the
+/// refusal names who committed only when a commit ended one of them.
+#[test]
+fn a_stop_names_committers_only_if_there_were_any() {
+    for named in [false, true] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (group_id, peer) = (a.group_id(), b.identity());
+        let committers: Vec<String> = named.then(|| peer.clone()).into_iter().collect();
+        let got = on_runs(&store, &mut a, |h, runs| {
+            agentconnect_runtime::store::sas::set_warnings(
+                h.tx(),
+                &group_id,
+                &peer,
+                agentconnect_runtime::sas::WARNING_STOP,
+                &committers,
+            )
+            .unwrap();
+            run::start(&human, h, runs, &group_id, &peer, None, false)
+        });
+        let Err(RunError::Refused(refusal)) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(refusal.code, "sas_stopped");
+        assert_eq!(
+            refusal.message.contains("ended by commits from"),
+            named,
+            "{}",
+            refusal.message
         );
     }
 }

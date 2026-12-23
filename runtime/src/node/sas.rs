@@ -676,6 +676,20 @@ pub(super) mod tests {
         n
     }
 
+    /// The runs' own checks that need a host, over the node's.
+    #[tokio::test]
+    async fn the_runs_own_checks_hold_over_the_nodes_host() {
+        use crate::sas::run::tests as checks;
+        let (_dir, node, _group) = node();
+        node.transact(None, |t| {
+            let mut host = SasHost::new(t);
+            checks::an_ended_run_or_one_with_its_code_derives_none(&mut host);
+            checks::the_end_of_a_run_leaves_the_one_under_way(&mut host);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// A random source that fails stops a SAS start for good: the route
     /// answers an error, and nothing is left of the run, in memory or in the
     /// store (no run, no queued ceremony message, no event), so no id made
