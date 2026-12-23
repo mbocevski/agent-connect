@@ -53,6 +53,8 @@ CODE_FIELDS = {
     "attempt",
     "attempts",
     "code",
+    # Which of the relay's two connections: `websocket` or `rest`.
+    "connection",
     "connections",
     "count",
     # Seconds to the next try, of the reconnect backoff.
