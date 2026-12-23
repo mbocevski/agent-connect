@@ -20,6 +20,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
+import agentconnect_sdk
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config
 from agentconnect.mcp.backend import AttachBackend
@@ -81,6 +82,28 @@ SDK_LOCAL = {
     "AgentConnect.receive",
     "AgentConnect.webhook_receiver",
     "AgentConnect.serve",
+}
+# What else the package exports: values the SDK hands out, errors, and what a
+# webhook receiver needs. None of them holds a client or asks the runtime.
+SDK_OTHER = {
+    "AgentConnectError",
+    "DataDirLockedError",
+    "Deduper",
+    "Event",
+    "GroupInfo",
+    "Message",
+    "PayloadError",
+    "ReplayError",
+    "SchemaTooNewError",
+    "Sender",
+    "SignatureError",
+    "SkewError",
+    "TaskState",
+    "TrustState",
+    "WebhookVerifier",
+    "parse_payload",
+    "sign",
+    "verify",
 }
 # The runtime an embedded client carries, for a program that hosts it itself.
 SDK_HOST = {
@@ -245,6 +268,8 @@ def test_every_method_and_tool_has_an_entry() -> None:
     sdk = {f"{c.__name__}.{n}" for c in (AgentConnect, Group) for n in public(c)}
     assert sdk == SDK.keys() | SDK_LOCAL
     assert not SDK.keys() & SDK_LOCAL
+    # A class exported next to these two would have methods nobody listed.
+    assert set(agentconnect_sdk.__all__) == {"AgentConnect", "Group"} | SDK_OTHER
     assert public(embedded.EmbeddedHost) == SDK_HOST
     assert public(NodeAgentApi) == AGENT_API.keys()
     assert sorted(t.name for t in TOOLS) == sorted(MCP)
