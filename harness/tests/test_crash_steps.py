@@ -441,7 +441,7 @@ async def test_a_message_waiting_in_the_queue_is_read_before_an_own_commit_is_me
 
 @pytest.mark.parametrize("step", STEPS)
 async def test_an_add_confirmed_by_its_copy_survives_a_crash_and_a_later_commit(
-    cluster: Cluster, malicious_relay: Proxy, step: str
+    cluster: Cluster, malicious_relay: Proxy, advance: Advance, step: str
 ) -> None:
     """Only the fan-out copy confirms the approval's Add (``accepted`` never
     comes), the node crashes while applying it, and another member commits
@@ -473,6 +473,9 @@ async def test_an_add_confirmed_by_its_copy_survives_a_crash_and_a_later_commit(
     await b.wait(lambda: b.epoch(gid) == epoch + 2)
     await cut_off(a, f"receive.{step}")
     await d.wait(lambda: status(d, gid) == "active")
+    # Its first message may wait out a backoff: the later commit can reach it
+    # before the Welcome.
+    await retried(d, advance, lambda: not d.outbox_queued)
     await converged([a, b, d], gid)
     assert a.epoch(gid) == epoch + 2
     assert data(a, gid, "commit_failed") == []
