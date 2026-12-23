@@ -25,14 +25,16 @@
 //! The keys verify with `aws-lc-rs`, which has no Ed448: a pinned Ed448 key
 //! is kept (so a card it signed is `invalid`, never `unverified`) but never
 //! verifies, and nor does an RSA key under 2048 bits or over 8192, or with an
-//! exponent over 33 bits, which the Python accepts. A key file holding private key material (`d`) is refused.
-//! Those differences are deliberate, and each fails closed.
+//! exponent over 33 bits, which the Python accepts. A key file holding private
+//! key material (`d`) is refused. Those differences are deliberate, and each
+//! fails closed. An Ed25519 key of small order verifies in neither runtime.
 
 use std::collections::BTreeMap;
 
 use aws_lc_rs::signature::{
     self, ParsedPublicKey, RsaParameters, RsaPublicKeyComponents, VerificationAlgorithm,
 };
+use ed25519_dalek::VerifyingKey;
 use serde_json::Value;
 
 use crate::agent_card::Card;
@@ -109,29 +111,22 @@ pub struct Unused {
     pub reason: &'static str,
 }
 
-/// A pinned key: the algorithm `PyJWK` bound it to, and, when this runtime
-/// can verify with it, how.
+/// Why a kept key is unusable: its algorithm or size.
+const UNSUPPORTED: &str = "its algorithm or size isn't supported";
+/// Why a kept key is unusable: its point.
+const BAD_POINT: &str = "its `x` is no Ed25519 key that is safe to use";
+
+/// A pinned key: the algorithm `PyJWK` bound it to, and how this runtime
+/// verifies with it, or why it can't.
 #[derive(Debug)]
 struct Pinned {
     alg: String,
-    verifier: Option<Verifier>,
+    verifier: Result<Verifier, &'static str>,
 }
 
 /// A key `PyJWK` builds: one this runtime verifies with, or one it keeps
-/// (so a card it signed is `invalid`) but can't verify with.
-enum Loaded {
-    Usable(Verifier),
-    Unusable,
-}
-
-impl Loaded {
-    fn verifier(self) -> Option<Verifier> {
-        match self {
-            Self::Usable(v) => Some(v),
-            Self::Unusable => None,
-        }
-    }
-}
+/// (so a card it signed is `invalid`) but can't verify with, and why.
+type Loaded = Result<Verifier, &'static str>;
 
 /// How a usable pinned key verifies.
 enum Verifier {
@@ -244,16 +239,15 @@ impl CardKeys {
         }
         // Kept all the same: a card one of these signed is refused, never
         // taken for one signed with a key that isn't pinned.
-        unused.extend(
-            keys.values()
-                .filter(|(_, pinned)| pinned.verifier.is_none())
-                .map(|(entry, _)| Unused {
-                    entry: *entry,
-                    reason: "its algorithm or size isn't supported",
-                }),
-        );
+        unused.extend(keys.values().filter_map(|(entry, pinned)| {
+            let reason = pinned.verifier.as_ref().err()?;
+            Some(Unused {
+                entry: *entry,
+                reason,
+            })
+        }));
         unused.sort_by_key(|u| u.entry);
-        if keys.values().all(|(_, pinned)| pinned.verifier.is_none()) {
+        if keys.values().all(|(_, pinned)| pinned.verifier.is_err()) {
             return Err(unused
                 .first()
                 .map_or(KeysError::Empty, |first| KeysError::NoUsableKey(*first)));
@@ -350,7 +344,7 @@ impl CardKeys {
         if alg.is_empty() || !ALGORITHMS.contains(&alg.as_str()) || *alg != key.alg {
             return false;
         }
-        let Some(verifier) = &key.verifier else {
+        let Ok(verifier) = &key.verifier else {
             return false;
         };
         let Some(sig) = py_b64url(signature.as_bytes()) else {
@@ -482,8 +476,8 @@ fn pyjwk(jwk: &serde_json::Map<String, Value>) -> Result<Option<Pinned>, KeysErr
             match rsa(jwk) {
                 // PS512 isn't in the allowlist: no card's signature is
                 // checked with it.
-                Some(_) if !ALGORITHMS.contains(&alg.as_str()) => None,
-                Some(loaded) => loaded.verifier(),
+                Some(_) if !ALGORITHMS.contains(&alg.as_str()) => Err(UNSUPPORTED),
+                Some(loaded) => loaded,
                 None => return Ok(None),
             }
         }
@@ -492,7 +486,7 @@ fn pyjwk(jwk: &serde_json::Map<String, Value>) -> Result<Option<Pinned>, KeysErr
                 return Ok(None);
             }
             match ec(jwk, &alg) {
-                Some(loaded) => loaded.verifier(),
+                Some(loaded) => loaded,
                 None => return Ok(None),
             }
         }
@@ -502,7 +496,7 @@ fn pyjwk(jwk: &serde_json::Map<String, Value>) -> Result<Option<Pinned>, KeysErr
                 return Ok(None);
             }
             match okp(jwk) {
-                Some(loaded) => loaded.verifier(),
+                Some(loaded) => loaded,
                 None => return Ok(None),
             }
         }
@@ -554,9 +548,9 @@ fn rsa(jwk: &serde_json::Map<String, Value>) -> Option<Loaded> {
     }
     let bits = |v: &[u8]| v.len() * 8 - v.first().map_or(8, |b| b.leading_zeros() as usize);
     if !(2048..=8192).contains(&bits(&n)) || bits(&e) > MAX_EXPONENT_BITS {
-        return Some(Loaded::Unusable);
+        return Some(Err(UNSUPPORTED));
     }
-    Some(Loaded::Usable(Verifier::Rsa { n, e }))
+    Some(Ok(Verifier::Rsa { n, e }))
 }
 
 /// An EC public key as `PyJWT` reads it (its `crv` and coordinate lengths,
@@ -583,22 +577,30 @@ fn ec(jwk: &serde_json::Map<String, Value>, alg: &str) -> Option<Loaded> {
     // A key on another curve than its alg's fails at `PyJWT`'s prepare_key,
     // and only ES256/384/512 are allowed.
     Some(if curve_alg == alg && ALGORITHMS.contains(&alg) {
-        Loaded::Usable(Verifier::Parsed(parsed))
+        Ok(Verifier::Parsed(parsed))
     } else {
-        Loaded::Unusable
+        Err(UNSUPPORTED)
     })
 }
 
 /// An OKP public key: Ed25519 (32 bytes) verifies here; Ed448 (57 bytes)
-/// loads, as the Python's does, but never verifies here.
+/// loads, as the Python's does, but never verifies here. Nor does an Ed25519
+/// key that is no point of the curve, which `aws-lc` finds out only when it
+/// verifies, or one of small order, which takes signatures made without any
+/// key.
 fn okp(jwk: &serde_json::Map<String, Value>) -> Option<Loaded> {
     let crv = jwk.get("crv").and_then(Value::as_str)?;
     let x = py_b64url(jwk.get("x")?.as_str()?.as_bytes())?;
     match crv {
-        "Ed25519" if x.len() == 32 => Some(Loaded::Usable(Verifier::Parsed(
-            ParsedPublicKey::new(&signature::ED25519, &x).ok()?,
-        ))),
-        "Ed448" if x.len() == 57 => Some(Loaded::Unusable),
+        "Ed25519" if x.len() == 32 => {
+            let point = VerifyingKey::try_from(x.as_slice());
+            if !point.is_ok_and(|key| !key.is_weak()) {
+                return Some(Err(BAD_POINT));
+            }
+            let parsed = ParsedPublicKey::new(&signature::ED25519, &x).ok()?;
+            Some(Ok(Verifier::Parsed(parsed)))
+        }
+        "Ed448" if x.len() == 57 => Some(Err(UNSUPPORTED)),
         _ => None,
     }
 }

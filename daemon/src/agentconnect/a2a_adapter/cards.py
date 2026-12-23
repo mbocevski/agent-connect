@@ -30,6 +30,7 @@ from a2a.types import (
     StringList,
 )
 from a2a.utils.signing import SignatureVerificationError, create_signature_verifier
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from jwt import PyJWK
 from jwt.exceptions import PyJWKError, PyJWTError
 from jwt.utils import base64url_decode
@@ -41,6 +42,11 @@ from agentconnect.schemas import MAX_SIGNATURES
 # it forge cards, and accepting HS* invites algorithm confusion.
 ALGORITHMS = ["ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "EdDSA"]
 BEARER = "agentconnectBearer"
+# The y of each point of small order on edwards25519 (order 1, 2, 4 and 8).
+# A key that is one takes signatures anybody can make, without any key.
+_P25519 = 2**255 - 19
+_ORDER8_Y = 0x05FC536D880238B13933C6D305ACDFD5F098EFF289F4C345B027B2C28F95E826
+_SMALL_ORDER_Y = frozenset({0, 1, _P25519 - 1, _ORDER8_Y, _P25519 - _ORDER8_Y})
 
 
 def load_jwks(path: Path | None) -> dict[str, PyJWK]:
@@ -59,6 +65,14 @@ def load_jwks(path: Path | None) -> dict[str, PyJWK]:
         except PyJWTError:
             continue
     return keys
+
+
+def _small_order(key: PyJWK) -> bool:
+    """Whether an Ed25519 key is a point of small order, however spelled."""
+    if not isinstance(key.key, Ed25519PublicKey):
+        return False
+    y = int.from_bytes(key.key.public_bytes_raw(), "little") % 2**255
+    return y % _P25519 in _SMALL_ORDER_Y
 
 
 def _kids(card: AgentCard) -> list[str | None]:
@@ -88,6 +102,10 @@ def signature_status(card: AgentCard, keys: Mapping[str, PyJWK]) -> str:
     def key_for(kid: str | None, _jku: str | None) -> PyJWK:
         if kid is None or kid not in keys:
             msg = "no pinned key"
+            raise PyJWKError(msg)
+        if _small_order(keys[kid]):
+            # Kept, so a card that names it is refused, never unverified.
+            msg = "not a key that is safe to use"
             raise PyJWKError(msg)
         return keys[kid]
 

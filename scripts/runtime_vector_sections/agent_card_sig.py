@@ -23,6 +23,10 @@ bytes, RSA keys from a seeded prime search), and every signature is
 deterministic (RSASSA-PKCS1-v1_5, ECDSA as RFC 6979 makes it, EdDSA, and
 RSASSA-PSS from its encoding with a seeded salt), so the file is the same on
 every run. No key or signature is written in by hand.
+
+The keyset ``points`` holds Ed25519 keys that no card may verify with: an
+``x`` that is no point of the curve, and every encoding of the curve's eight
+points of small order, each with a card "signed" without any key.
 """
 
 # ruff: noqa: PLR2004 - key sizes and byte offsets
@@ -38,6 +42,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from a2a.utils.signing import _canonicalize_agent_card
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -184,6 +189,55 @@ def okp_jwk(public: bytes, crv: str, kid: str, alg: str | None) -> dict[str, Any
     return jwk
 
 
+# -- Ed25519 keys nobody holds ---------------------------------------------------
+
+P25519 = 2**255 - 19
+D25519 = -121665 * pow(121666, -1, P25519) % P25519
+
+
+def on_curve(y: int) -> bool:
+    """Whether a point of edwards25519 has this ``y`` (RFC 8032 §5.1.3)."""
+    x2 = (y * y - 1) * pow(D25519 * y * y + 1, -1, P25519) % P25519
+    return pow(x2, (P25519 - 1) // 2, P25519) in (0, 1)
+
+
+def small_order() -> list[bytes]:
+    """Every encoding of a point of order 1, 2, 4 or 8: the ``y`` of each,
+    with either sign, and also past the field's prime where that fits. The
+    order 8 ones double to ``y`` = 0, so d*y^4 + 2*y^2 - 1 = 0."""
+    # The square roots of d + 1 give y^2 = (-1 ± root) / d.
+    square = (D25519 + 1) % P25519
+    minus_one = pow(2, (P25519 - 1) // 4, P25519)  # its square root
+
+    def root(n: int) -> int | None:
+        r = pow(n, (P25519 + 3) // 8, P25519)
+        for candidate in (r, r * minus_one % P25519):
+            if candidate * candidate % P25519 == n % P25519:
+                return candidate
+        return None
+
+    r = root(square) or 0
+    squares = ((s - 1) * pow(D25519, -1, P25519) % P25519 for s in (r, P25519 - r))
+    order8 = {y for y in map(root, squares) if y is not None and on_curve(y)}
+    ys = {0, 1, P25519 - 1, *order8, *(P25519 - y for y in order8)}
+    fits = sorted(n for y in ys for n in (y, y + P25519) if n < 2**255)
+    return [(n | sign << 255).to_bytes(32, "little") for n in fits for sign in (0, 1)]
+
+
+def forge(public: bytes, message: bytes) -> bytes | None:
+    """A signature of ``message`` under a small-order key, made without any
+    key: S = 0 and R one of the small-order points, or ``None`` when no R
+    fits this message."""
+    key = ed25519.Ed25519PublicKey.from_public_bytes(public)
+    for r in small_order():
+        try:
+            key.verify(r + bytes(32), message)
+        except InvalidSignature:
+            continue
+        return r + bytes(32)
+    return None
+
+
 # -- signing, deterministically --------------------------------------------------
 
 
@@ -317,6 +371,17 @@ BASE: dict[str, Any] = {
     "defaultOutputModes": ["text/plain"],
     "skills": [{"id": "s", "name": "Skill", "description": "d", "tags": ["t"]}],
 }
+
+
+def forged_card(kid: str, public: bytes) -> dict[str, Any]:
+    """A card with a signature of `forge`, under the small-order key ``kid``."""
+    for n in range(1000):
+        card = {**BASE, "version": f"1.{n}"}
+        header = {"alg": "EdDSA", "kid": kid}
+        made = signature(card, header, lambda d: forge(public, d) or b"")
+        if made["signature"]:
+            return {**card, "signatures": [made]}
+    raise ValueError(kid)
 
 
 def vectors(gen):  # noqa: PLR0915 - one case list, written out
@@ -470,6 +535,16 @@ def vectors(gen):  # noqa: PLR0915 - one case list, written out
             rsa_jwk(kinds["rsa-e34"].key, "rsa-e34", None),
         ]
     }
+    point_rng = random.Random(gen.SEED + 8813)  # noqa: S311 - test vectors, not secrets
+    # Beside a usable key, so that both runtimes load the file.
+    off_curve = next(
+        y for y in iter(lambda: point_rng.getrandbits(255) % P25519, None) if not on_curve(y)
+    )
+    points = {"off-curve": off_curve.to_bytes(32, "little")}
+    points |= {f"small-{i}": key for i, key in enumerate(small_order())}
+    keysets["points"] = {
+        "keys": [jwks[10], *(okp_jwk(x, "Ed25519", kid, None) for kid, x in points.items())]
+    }
     loaded_sets = {name: load(doc) for name, doc in keysets.items()}
     started = {name: keys for name, keys in loaded_sets.items() if isinstance(keys, dict)}
 
@@ -615,6 +690,13 @@ def vectors(gen):  # noqa: PLR0915 - one case list, written out
         card = dict(BASE)
         header = {"alg": signer.alg, "kid": kid}
         case({**card, "signatures": [signature(card, header, signer.sign)]}, "kinds")
+    # A card under each key of `points`: one its real owner signed, and the
+    # ones anybody can sign.
+    case(signed("ed25519"), "points")
+    case(signed("ed25519", {"alg": "EdDSA", "kid": "off-curve"}), "points")
+    for kid, x in points.items():
+        if kid != "off-curve":
+            case(forged_card(kid, x), "points")
 
     signing_log = logging.getLogger("a2a.utils.signing")
     level = signing_log.level
