@@ -150,6 +150,21 @@ async def test_calls_that_wait_dont_hold_up_the_others(
             await asyncio.gather(*waiting)
 
 
+async def test_a_stopped_runtime_keeps_no_thread_of_its_calls(
+    config: Config, options: Options
+) -> None:
+    """A host may start and stop many. A call made after the stop is refused
+    by the node, as one during it."""
+    async with made(config, options) as rt:
+        await asyncio.gather(*(rt.agent.list_groups() for _ in range(10)))
+        threads = list(rt._calls._threads)
+        assert threads
+    await asyncio.to_thread(lambda: [t.join(10) for t in threads])
+    assert not any(t.is_alive() for t in threads)
+    with pytest.raises(RuntimeError, match=r"^the node is stopped$"):
+        await rt.agent.list_groups()
+
+
 def test_a_loop_that_ends_stops_the_runtime_left_open_on_it(
     config: Config, options: Options
 ) -> None:
@@ -166,7 +181,7 @@ def test_a_loop_that_ends_stops_the_runtime_left_open_on_it(
 
     rt, waiting = asyncio.run(host())
     assert waiting.cancelled()
-    rt.agent._threads.shutdown()  # what the exit waits for
+    rt._calls.shutdown()  # what the exit waits for
     assert not rt.running
     DataDirLock(config.data_dir).release()  # and it let go of the directory
 
