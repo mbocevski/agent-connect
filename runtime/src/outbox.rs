@@ -21,6 +21,9 @@
 //!   the group until a commit takes the leave in, so messages not sealed yet
 //!   wait, in order ([`Scheduler::await_commit`]), and that commit, queued
 //!   behind them, goes past.
+//! - **A message behind the group** (SPEC §8.3). One the relay refused
+//!   because its sender misses commits waits for the next of them
+//!   ([`Scheduler::conflicted`]), and holds up its own lane only.
 //! - **After a (re)connect.** Application messages wait until the inbound
 //!   worker has handled the relay's drain, at most [`APP_HOLD_SECS`]: one
 //!   sealed before that is sealed in an epoch the group may have left
@@ -33,6 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::commit::REBUILD_WAIT_SECS;
 use crate::platform::StorageError;
 use crate::pyjson::Json;
 use crate::store::outbox::OutboxRow;
@@ -46,6 +50,10 @@ pub const COMMIT_RECHECK_SECS: f64 = 60.0;
 pub const RATE_WINDOW_SECS: f64 = 1.0;
 /// How many "not now" answers a row's own sends get before it fails.
 pub const MAX_COMMIT_ATTEMPTS: u32 = 8;
+/// How long after a message's first epoch conflict the ones that a new epoch
+/// follows don't count toward its [`MAX_COMMIT_ATTEMPTS`] tries: commits that
+/// never stop can't hold its lane for good.
+pub const BEHIND_SECS: f64 = 600.0;
 /// Relay answers that pause the whole outbox: the mailbox's send rate, or
 /// the relay's storage.
 pub const PAUSE_RELAY_ERRORS: [&str; 2] = ["rate_limited", "storage_full"];
@@ -101,6 +109,13 @@ pub trait Queue {
     /// that is out of sync or gone: its rows then run, and each ends as such
     /// a row does.
     fn awaits_commit(&self, group_id: &str) -> bool;
+
+    /// Whether a message sealed in `epoch` of `group_id`, which the relay
+    /// refused as too old, still waits for the group's next epoch. An
+    /// implementation answers `false` when it can't tell, for a group that is
+    /// out of sync or gone, and while a leave waits for its commit: the row
+    /// then runs, and ends or waits as such a row does.
+    fn awaits_epoch(&self, group_id: &str, epoch: u64) -> bool;
 }
 
 /// Whether `row` can't go while a leave waits for its commit: an application
@@ -146,12 +161,36 @@ pub enum Refused {
     Fail,
 }
 
+/// How [`Scheduler::conflicted`] takes an epoch conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    /// Seal the message again now.
+    Again,
+    /// The message waits for its group's next epoch.
+    Wait,
+    /// That answer used up the message's last try: the caller fails the row.
+    Fail,
+}
+
+/// A message's epoch conflicts so far.
+#[derive(Debug, Clone, PartialEq)]
+struct Behind {
+    /// When the first came.
+    since: f64,
+    /// How many counted.
+    tries: u32,
+    /// The group whose next epoch the message waits for, the epoch it was
+    /// sealed in, and until when it waits.
+    waits: Option<(String, u64, f64)>,
+}
+
 /// The outbox's scheduling state (`Engine._postponed`, `_refusals`,
 /// `_throttled_until`, `_throttle`, `_app_gate` and `_app_gate_ends`).
 /// Nothing of it is kept across a restart, as in the Python runtime.
 pub struct Scheduler {
     postponed: BTreeMap<i64, Postponed>,
     refusals: BTreeMap<i64, u32>,
+    behind: BTreeMap<i64, Behind>,
     throttled_until: f64,
     throttle: Delays,
     app_gate: (u64, f64),
@@ -169,6 +208,7 @@ impl std::fmt::Debug for Scheduler {
         f.debug_struct("Scheduler")
             .field("postponed", &self.postponed)
             .field("refusals", &self.refusals)
+            .field("behind", &self.behind)
             .field("throttled_until", &self.throttled_until)
             .field("app_gate", &self.app_gate)
             .field("app_gate_ends", &self.app_gate_ends)
@@ -203,6 +243,7 @@ impl Scheduler {
         Self {
             postponed: BTreeMap::new(),
             refusals: BTreeMap::new(),
+            behind: BTreeMap::new(),
             throttled_until: 0.0,
             throttle: Delays::default(),
             app_gate: (0, 0.0),
@@ -261,14 +302,22 @@ impl Scheduler {
         for again in self.awaiting.values_mut().filter(|t| **t <= now) {
             *again = now + COMMIT_RECHECK_SECS;
         }
+        self.end_epoch_waits(queue, now);
+        let waiting = self.behind.values().any(|b| b.waits.is_some());
         let stale = queue.stale()?;
-        if self.postponed.is_empty() && !held && stale.is_empty() && self.awaiting.is_empty() {
+        if self.postponed.is_empty()
+            && !waiting
+            && !held
+            && stale.is_empty()
+            && self.awaiting.is_empty()
+        {
             return queue.next();
         }
         let lanes = queue.lanes()?;
         let queued: BTreeSet<i64> = lanes.iter().map(|(seq, _)| *seq).collect();
         // Rows finished some other way.
         self.postponed.retain(|seq, _| queued.contains(seq));
+        self.behind.retain(|seq, _| queued.contains(seq));
         let mut seen: BTreeSet<Option<&str>> = BTreeSet::new();
         for (seq, lane) in &lanes {
             let lane = lane.as_deref();
@@ -295,7 +344,9 @@ impl Scheduler {
                 }
             }
             seen.insert(lane);
-            if self.postponed.get(seq).is_some_and(|w| w.at > now) {
+            if self.postponed.get(seq).is_some_and(|w| w.at > now)
+                || self.behind.get(seq).is_some_and(|b| b.waits.is_some())
+            {
                 continue;
             }
             let row = match row {
@@ -365,6 +416,60 @@ impl Scheduler {
         Refused::Postpone
     }
 
+    /// The relay refused message `seq`, sealed in epoch `sealed` of
+    /// `group_id`, as of an epoch it no longer takes. `at` is the group's
+    /// epoch here now; `late`: commits the relay took haven't come yet, so
+    /// the message waits for the next, at most [`REBUILD_WAIT_SECS`]. Each
+    /// such answer counts toward the message's [`MAX_COMMIT_ATTEMPTS`]
+    /// tries, but for one that a new epoch follows, in the first
+    /// [`BEHIND_SECS`]. The counts start again with the runtime.
+    pub fn conflicted(
+        &mut self,
+        seq: i64,
+        group_id: &str,
+        sealed: u64,
+        at: u64,
+        late: bool,
+        now: f64,
+    ) -> Conflict {
+        let behind = self.behind.entry(seq).or_insert_with(|| Behind {
+            since: now,
+            tries: 0,
+            waits: None,
+        });
+        if at > sealed && now - behind.since < BEHIND_SECS {
+            return Conflict::Again;
+        }
+        behind.tries += 1;
+        if behind.tries >= MAX_COMMIT_ATTEMPTS {
+            self.behind.remove(&seq);
+            return Conflict::Fail;
+        }
+        if at > sealed || !late {
+            return Conflict::Again;
+        }
+        behind.waits = Some((group_id.to_owned(), sealed, now + REBUILD_WAIT_SECS));
+        Conflict::Wait
+    }
+
+    /// End the waits for an epoch that came, whose conflict then doesn't
+    /// count, or that lasted long enough.
+    fn end_epoch_waits(&mut self, queue: &dyn Queue, now: f64) {
+        for behind in self.behind.values_mut() {
+            let Some((group_id, sealed, until)) = &behind.waits else {
+                continue;
+            };
+            if !queue.awaits_epoch(group_id, *sealed) {
+                if now - behind.since < BEHIND_SECS {
+                    behind.tries -= 1;
+                }
+                behind.waits = None;
+            } else if *until <= now {
+                behind.waits = None;
+            }
+        }
+    }
+
     /// Pause the whole outbox: the next try waits out the shared backoff,
     /// which a send that goes through resets, and never less than the
     /// relay's rate window, so the first try after a pause finds room
@@ -386,14 +491,15 @@ impl Scheduler {
     pub fn finished(&mut self, seq: i64, done: bool) {
         self.postponed.remove(&seq);
         self.refusals.remove(&seq);
+        self.behind.remove(&seq);
         if done {
             self.throttle = Delays::default();
         }
     }
 
     /// When the outbox looks again with nothing new queued: the end of a
-    /// pause, else the first of a postponed row's time, the end of the wait
-    /// for the drain and the next look at a group that waits for a commit;
+    /// pause, else the first of a postponed row's time, the end of a wait for
+    /// an epoch, the end of the wait for the drain and the next look at a group that waits for a commit;
     /// `None` waits for a new row (`_outbox_idle`).
     #[must_use]
     pub fn due(&self, now: f64) -> Option<f64> {
@@ -404,8 +510,149 @@ impl Scheduler {
         self.postponed
             .values()
             .map(|w| w.at)
+            .chain(
+                self.behind
+                    .values()
+                    .filter_map(|b| Some(b.waits.as_ref()?.2)),
+            )
             .chain(gate)
             .chain(self.awaiting.values().copied())
             .reduce(f64::min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Message rows, each in its lane, and the epoch every group is in.
+    struct Lanes {
+        rows: Vec<(i64, &'static str)>,
+        epoch: u64,
+    }
+
+    impl Queue for Lanes {
+        fn next(&self) -> Result<Option<OutboxRow>, StorageError> {
+            self.row(self.rows[0].0)
+        }
+
+        fn lanes(&self) -> Result<Vec<(i64, Option<String>)>, StorageError> {
+            let lane = |(seq, group): &(i64, &str)| (*seq, Some((*group).to_owned()));
+            Ok(self.rows.iter().map(lane).collect())
+        }
+
+        fn row(&self, seq: i64) -> Result<Option<OutboxRow>, StorageError> {
+            let row = self.rows.iter().find(|r| r.0 == seq);
+            Ok(row.map(|(seq, group)| OutboxRow {
+                seq: *seq,
+                kind: "app".into(),
+                group_id: Some((*group).into()),
+                payload: Json::Object(Vec::new()),
+                state: "queued".into(),
+            }))
+        }
+
+        fn stale(&self) -> Result<BTreeSet<String>, StorageError> {
+            Ok(BTreeSet::new())
+        }
+
+        fn holds(&self, _: &OutboxRow, _: &str) -> bool {
+            false
+        }
+
+        fn awaits_commit(&self, _: &str) -> bool {
+            false
+        }
+
+        fn awaits_epoch(&self, _: &str, epoch: u64) -> bool {
+            self.epoch <= epoch
+        }
+    }
+
+    fn scheduler() -> Scheduler {
+        Scheduler::new(Box::new(|| 0.5))
+    }
+
+    fn next(sched: &mut Scheduler, queue: &Lanes, now: f64) -> Option<i64> {
+        sched.next_row(queue, now, 1, 1).unwrap().map(|r| r.seq)
+    }
+
+    /// A message behind its group holds up the ones after it, in order, and
+    /// no other group's; it goes again once the next epoch comes.
+    #[test]
+    fn a_message_behind_its_group_holds_up_its_own_lane_until_the_next_epoch() {
+        let mut sched = scheduler();
+        let mut queue = Lanes {
+            rows: vec![(1, "g"), (2, "g"), (3, "other")],
+            epoch: 5,
+        };
+        assert_eq!(next(&mut sched, &queue, 0.0), Some(1));
+        assert_eq!(sched.conflicted(1, "g", 5, 5, true, 0.0), Conflict::Wait);
+        assert_eq!(next(&mut sched, &queue, 0.0), Some(3));
+        queue.rows.pop();
+        assert_eq!(next(&mut sched, &queue, 0.0), None);
+        assert_eq!(sched.due(0.0), Some(REBUILD_WAIT_SECS));
+        queue.epoch = 6;
+        assert_eq!(next(&mut sched, &queue, 1.0), Some(1));
+        assert_eq!(sched.due(1.0), None);
+        // In a later epoch already: nothing to wait for.
+        assert_eq!(sched.conflicted(1, "g", 5, 6, true, 1.0), Conflict::Again);
+    }
+
+    /// No commit comes: each wait ends after a while and counts, and so does
+    /// a conflict with none on its way. The last try fails the message.
+    #[test]
+    fn a_conflict_no_new_epoch_follows_counts_toward_the_tries() {
+        let queue = Lanes {
+            rows: vec![(1, "g")],
+            epoch: 5,
+        };
+        let mut sched = scheduler();
+        let mut now = 0.0;
+        for _ in 1..MAX_COMMIT_ATTEMPTS {
+            assert_eq!(sched.conflicted(1, "g", 5, 5, true, now), Conflict::Wait);
+            now += REBUILD_WAIT_SECS;
+            assert_eq!(next(&mut sched, &queue, now - 1.0), None);
+            assert_eq!(next(&mut sched, &queue, now), Some(1));
+        }
+        assert_eq!(sched.conflicted(1, "g", 5, 5, true, now), Conflict::Fail);
+        for _ in 1..MAX_COMMIT_ATTEMPTS {
+            assert_eq!(sched.conflicted(1, "g", 5, 5, false, now), Conflict::Again);
+        }
+        assert_eq!(sched.conflicted(1, "g", 5, 5, false, now), Conflict::Fail);
+    }
+
+    /// Conflicts that a new epoch follows don't count, however many, until
+    /// [`BEHIND_SECS`] after the first: from then on every one does. The
+    /// epoch comes after the relay's answer (`waits`) or before it.
+    #[test]
+    fn commits_that_never_stop_dont_hold_a_message_for_good() {
+        for waits in [true, false] {
+            let mut sched = scheduler();
+            let mut queue = Lanes {
+                rows: vec![(1, "g")],
+                epoch: 5,
+            };
+            let mut conflict = |now: f64| {
+                let sealed = queue.epoch;
+                let at = if waits { sealed } else { sealed + 1 };
+                let taken = sched.conflicted(1, "g", sealed, at, true, now);
+                queue.epoch += 1;
+                assert_eq!(next(&mut sched, &queue, now), Some(1));
+                taken
+            };
+            let want = if waits {
+                Conflict::Wait
+            } else {
+                Conflict::Again
+            };
+            for second in 0..100 {
+                assert_eq!(conflict(f64::from(second)), want);
+            }
+            for _ in 1..MAX_COMMIT_ATTEMPTS {
+                assert_eq!(conflict(BEHIND_SECS), want);
+            }
+            assert_eq!(conflict(BEHIND_SECS), Conflict::Fail);
+        }
     }
 }

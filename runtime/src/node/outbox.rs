@@ -43,7 +43,7 @@ use crate::commit::Refusal;
 use crate::freshness;
 use crate::groups;
 use crate::inbound::Kind;
-use crate::outbox::{Queue, Refused, Scheduler};
+use crate::outbox::{Conflict, Queue, Refused, Scheduler};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
@@ -256,6 +256,7 @@ fn stop_code(stop: &Stop) -> &'static str {
         Stop::Transient => "transient",
         Stop::LeftMeanwhile => "left_meanwhile",
         Stop::ProposalPending => "proposal_pending",
+        Stop::Behind => "behind",
         Stop::Error(_) => "error",
     }
 }
@@ -278,6 +279,15 @@ impl<T: Transport + 'static, M: Timer + 'static> NodeQueue<'_, T, M> {
             .databases()
             .ok_or_else(|| StorageError::Backend("stopped".into()))?;
         databases.store().transaction(|tx| f(&*tx))
+    }
+
+    /// Whether `group_id` is active and in sync, as far as the store says.
+    fn in_sync(&self, group_id: &str) -> bool {
+        self.read(|tx| {
+            Ok(store::groups::get(tx, group_id)?
+                .is_some_and(|group| group.status == "active" && !group.out_of_sync))
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -322,13 +332,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
     /// Judged by the core's own state; a group the store or the core can't
     /// give, one out of sync or one that ended waits for no commit.
     fn awaits_commit(&self, group_id: &str) -> bool {
-        let in_sync = self.read(|tx| {
-            Ok(store::groups::get(tx, group_id)?
-                .is_some_and(|group| group.status == "active" && !group.out_of_sync))
-        });
-        in_sync.unwrap_or(false)
+        self.in_sync(group_id)
             && App::new(self.node)
                 .has_pending_proposals(group_id)
+                .unwrap_or(false)
+    }
+
+    /// Judged as [`Queue::awaits_commit`] is.
+    fn awaits_epoch(&self, group_id: &str, epoch: u64) -> bool {
+        self.in_sync(group_id)
+            && App::new(self.node)
+                .core(group_id, |_, g| {
+                    Ok(g.epoch() <= epoch && !g.has_pending_proposals())
+                })
                 .unwrap_or(false)
     }
 }
@@ -709,17 +725,34 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         &'a self,
         frame: Json,
         msg_id: &'a str,
-    ) -> BoxFuture<'a, Result<Result<(), String>, Stop>> {
+    ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>> {
         Box::pin(async move {
             if self.hit_any() {
                 return Err(Stop::Transient);
             }
-            Ok(self
-                .node
-                .outbox_request(&frame, msg_id)
-                .await?
-                .map_err(|refusal| refusal.code.to_string()))
+            self.node.outbox_request(&frame, msg_id).await
         })
+    }
+
+    /// While a leave waits for its commit the message waits for that one
+    /// instead, uncounted: the next look at it says so
+    /// ([`Stop::ProposalPending`]).
+    fn conflicted(
+        &self,
+        seq: i64,
+        payload: &Json,
+        group_id: &str,
+        sealed: u64,
+        late: bool,
+    ) -> Result<Conflict, Stop> {
+        self.update_outbox(seq, Some(payload), None)?;
+        let (at, leaving) =
+            self.core(group_id, |_, g| Ok((g.epoch(), g.has_pending_proposals())))?;
+        if leaving {
+            return Ok(Conflict::Again);
+        }
+        let now = self.node.now_f64();
+        Ok(lock(&self.node.outbox.sched).conflicted(seq, group_id, sealed, at, late, now))
     }
 
     fn refused(&self, seq: i64, code: &str) -> Refused {
@@ -1195,6 +1228,7 @@ pub(super) mod tests {
                 Stop::RateLimited,
                 Stop::Transient,
                 Stop::LeftMeanwhile,
+                Stop::Behind,
                 Stop::Error(String::new())
             ]
             .iter()
@@ -1205,6 +1239,7 @@ pub(super) mod tests {
                 "rate_limited",
                 "transient",
                 "left_meanwhile",
+                "behind",
                 "error"
             ]
         );
@@ -2618,6 +2653,136 @@ pub(super) mod tests {
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(sent[0]["kind"], "commit");
         assert_eq!(sent[1]["msg_id"], msg_id.as_str());
+    }
+
+    /// The group's next epoch, as a commit that came would lead to it.
+    fn next_epoch(node: &Memory, group: &str) {
+        App::new(node)
+            .core(group, |client, g| {
+                let msg_id = g.update(client)?.msg_id;
+                g.confirm_pending_commit(client, &msg_id)
+            })
+            .unwrap();
+    }
+
+    /// The outbox sends message `msg_id`, and the relay refuses it as of two
+    /// epochs before its own. The epoch it was sealed in.
+    async fn refused_two_behind(node: &Memory, peer: &mut Peer, msg_id: &str) -> u64 {
+        let relay = async {
+            let sent = next(peer).await;
+            assert_eq!(sent["env"]["msg_id"], msg_id);
+            let epoch = sent["env"]["epoch"].as_u64().unwrap();
+            say(
+                peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": epoch + 2}),
+            );
+            epoch
+        };
+        tokio::join!(step(node), relay).1
+    }
+
+    /// A message its sender is too far behind to send waits without its
+    /// envelope for the next epoch, the ones after it behind it, and is
+    /// sealed again in that one.
+    #[tokio::test]
+    async fn a_message_behind_its_group_is_sealed_again_in_the_next_epoch() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let ids = [queue(&node, &group), queue(&node, &group)];
+        let epoch = refused_two_behind(&node, &mut peer, &ids[0]).await;
+        assert_eq!(
+            row(&node, &ids[0]),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+            "no envelope kept"
+        );
+        assert_eq!(NodeSched { node: &node }.next_row().unwrap(), None);
+        next_epoch(&node, &group);
+        let sent = drained(&node, &mut peer).await;
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|e| (e["msg_id"].as_str().unwrap(), e["epoch"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            sent,
+            [(ids[0].as_str(), epoch + 1), (ids[1].as_str(), epoch + 1)]
+        );
+    }
+
+    /// The run that drops a refused envelope stops before it seals another:
+    /// the store has dropped it too.
+    #[tokio::test]
+    async fn a_refused_envelope_is_never_sent_again() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            next(&mut peer).await;
+            next_epoch(&node, &group);
+            write(
+                &node,
+                "CREATE TRIGGER no_seal BEFORE UPDATE ON outbox \
+                 WHEN json_extract(NEW.payload, '$.env') IS NOT NULL \
+                 BEGIN SELECT RAISE(ABORT, 'sealed'); END",
+            );
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": 9}),
+            );
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+            "no envelope kept"
+        );
+    }
+
+    /// The next epoch came before the relay's answer: the message doesn't
+    /// wait for another.
+    #[tokio::test]
+    async fn a_message_whose_group_moved_on_meanwhile_is_sealed_again_at_once() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            let first = next(&mut peer).await["env"]["epoch"].as_u64().unwrap();
+            next_epoch(&node, &group);
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": first + 2}),
+            );
+            assert_eq!(next(&mut peer).await["env"]["epoch"], first + 1);
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+    }
+
+    /// A leave that comes while the message waits: this instance may be the
+    /// one to commit it, so the message waits for that commit instead.
+    #[tokio::test]
+    async fn a_leaves_commit_goes_past_a_message_behind_its_group() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        refused_two_behind(&node, &mut peer, &msg_id).await;
+        peer_leaving(&node, &group);
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        // Its next look only finds the leave.
+        step(&node).await;
+        let sent = drained(&node, &mut peer).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["kind"], "commit");
+        assert_eq!(sent[1]["msg_id"], msg_id.as_str());
+    }
+
+    /// A group that goes out of sync ends the wait, and its message.
+    #[tokio::test]
+    async fn a_message_behind_its_group_fails_once_the_group_is_out_of_sync() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        refused_two_behind(&node, &mut peer, &msg_id).await;
+        node.out_of_sync(&group, "commit_rejected", None, Vec::new())
+            .unwrap();
+        step(&node).await;
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("failed".into()));
     }
 
     /// Another instance of this one's own identity is someone to send to:

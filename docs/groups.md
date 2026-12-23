@@ -743,6 +743,37 @@ What it doesn't see:
   offline](#messages-missed-while-offline)) and stops sending, so your
   daemon raises nothing: that member's human is told instead.
 
+### A message sent while commits are on their way
+
+The relay takes a message sealed in the group's current epoch or the one
+before it. While several commits are still on their way to this member,
+what it sends is refused (`epoch_conflict`). The message then stays
+queued, waits for the next commit, and is sealed again in the epoch that
+commit leads to, as often as it takes. Later messages to the group wait
+behind it, in order, and other groups' messages go on.
+
+The wait has a limit, so that a relay that refuses every epoch, or commits
+that never stop, can't hold a message for good:
+
+- Each wait lasts at most 60 seconds. If no commit came by then, the
+  message is tried again, and that counts as one of its 8 tries.
+- A conflict that a commit follows doesn't count during the first 10
+  minutes after the message's first conflict. After that, each one does.
+
+The last try fails the message with `send_failed`
+(`code: "attempts_exhausted"`). With a relay that never delivers a commit,
+that takes about 7 minutes. So `send_failed` can come minutes after the
+send. Don't send the message again while it is queued: the group would get it
+twice.
+
+A restart loses no waiting message and sends none twice, but starts the
+counts again. If this member is removed meanwhile, the message fails as soon
+as the daemon learns of it (`code: "failed"`, or `"not_member"` if the relay
+says so first).
+
+A short-code message (`control.sas_*`) doesn't wait: it is only good for
+the epoch it was made in.
+
 ### Messages missed while offline
 
 A relay keeps each mailbox's undelivered messages in a queue of limited

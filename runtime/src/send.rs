@@ -12,8 +12,9 @@
 //! may answer:
 //!
 //! - `epoch_conflict`: the group moved on, so the envelope is dropped and
-//!   the message sealed again in the new epoch, up to
-//!   [`MAX_COMMIT_ATTEMPTS`] times in one run;
+//!   the message sealed again in the new epoch: at once if the group is in
+//!   it here too, else once the next commit comes ([`Stop::Behind`]), until
+//!   the row's tries run out ([`crate::outbox::Scheduler::conflicted`]);
 //! - a "not now" code ([`crate::outbox::retryable`]): the same envelope
 //!   again after a backoff ([`Stop`]), until the row's tries run out;
 //! - anything else: the row fails, and the group hears of the refusal.
@@ -22,7 +23,8 @@
 //! the one it was made for, nor while a proposal waits for its commit.
 //!
 //! What it asks of the rest of the runtime is [`AppHost`]; this is their
-//! order, pinned by `testdata/runtime-send-app.json`.
+//! order, pinned by `testdata/runtime-send-app.json` but for the wait for a
+//! commit, which the Python runtime doesn't have.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -34,8 +36,9 @@ use agentconnect_core::clock::Clock;
 
 use serde_json::Value;
 
+use crate::commit::Refusal;
 use crate::limits::{MAX_KEYS, RateLimiter};
-use crate::outbox::{MAX_COMMIT_ATTEMPTS, Refused, retryable};
+use crate::outbox::{Conflict, Refused, retryable};
 use crate::platform::{StorageError, Tx};
 use crate::policy::{Budgeted, Decision, Hold, HoldRequest, Inbound, Outbound, Policy, Settings};
 use crate::pyjson::{self, Json};
@@ -66,6 +69,9 @@ pub enum Stop {
     /// message stays queued and the commit goes ahead of it
     /// (`ProposalPendingError`).
     ProposalPending,
+    /// The message's sender is behind the group: it stays queued until the
+    /// next commit comes ([`crate::outbox::Scheduler::conflicted`]).
+    Behind,
     /// Anything else: the row fails (code `failed`).
     Error(String),
 }
@@ -208,13 +214,31 @@ pub trait AppHost: Sync {
     /// Tell the event the floor gave (`Engine._notify`).
     fn notify(&self, event: Json) -> BoxFuture<'_, Result<(), Stop>>;
 
-    /// Send `frame` to the relay and wait for its answer: `Ok(Err(code))`
+    /// Send `frame` to the relay and wait for its answer: `Ok(Err(..))`
     /// is a refusal (`RelayError`).
     fn request<'a>(
         &'a self,
         frame: Json,
         msg_id: &'a str,
-    ) -> BoxFuture<'a, Result<Result<(), String>, Stop>>;
+    ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>>;
+
+    /// The relay refused row `seq`'s message, sealed in epoch `sealed`, with
+    /// an epoch conflict ([`crate::outbox::Scheduler::conflicted`]). `late`:
+    /// commits it took haven't come yet, and the message may wait for them.
+    /// The row is stored as `payload`, without that envelope, first: whatever
+    /// stops the run next, no later one sends it again.
+    ///
+    /// # Errors
+    ///
+    /// The store's or the core's.
+    fn conflicted(
+        &self,
+        seq: i64,
+        payload: &Json,
+        group_id: &str,
+        sealed: u64,
+        late: bool,
+    ) -> Result<Conflict, Stop>;
 
     /// The relay answered row `seq`'s own send "not now"
     /// ([`crate::outbox::Scheduler::refused`]).
@@ -494,7 +518,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
     }
     let mut payload = row.payload.clone();
     let mut dropped = false;
-    for _ in 0..MAX_COMMIT_ATTEMPTS {
+    loop {
         if payload.get("env").is_none() {
             let sas = payload.get("sas").filter(|s| **s != Json::Null).cloned();
             if sas.is_none() && host.update_due(&group) && !host.sas_defer(&group.group_id) {
@@ -570,19 +594,45 @@ pub async fn run_app<H: AppHost + ?Sized>(
             host.sas_on_sealed(sas.as_ref());
         }
         let env = payload.get("env").cloned().unwrap_or(Json::Null);
+        let sealed = match env.get("epoch") {
+            Some(Json::Number(n)) => n.as_u64().unwrap_or(0),
+            _ => 0,
+        };
         let frame = Json::Object(vec![
             ("t".into(), Json::String("send".into())),
             ("env".into(), env),
         ]);
         let msg_id = payload.get("msg_id").map_or_else(String::new, py_str);
         match host.request(frame, &msg_id).await? {
-            Ok(()) => {}
-            Err(code) if code == "epoch_conflict" => {
+            Ok(()) => {
+                host.bump_messages(&group.group_id)?;
+                if truthy(payload.get("floor")) {
+                    host.floor_confirmed(&group.group_id, &msg_id)?;
+                }
+                if truthy(payload.get("sas")) {
+                    host.sas_on_sent(payload.get("sas").unwrap_or(&Json::Null));
+                }
+                return Ok(Ran::Done);
+            }
+            Err(Refusal {
+                code,
+                current_epoch,
+            }) if code == "epoch_conflict" => {
                 pop(&mut payload, "env"); // too old an epoch: seal again
                 dropped = true;
-                continue;
+                // The relay takes the epoch before its own too, so one that
+                // names no later epoch than the next has nothing on the way.
+                // A ceremony message is dropped across an epoch change: no
+                // commit is worth its wait.
+                let late = current_epoch.is_none_or(|e| e > sealed.saturating_add(1))
+                    && !truthy(payload.get("sas"));
+                match host.conflicted(row.seq, &payload, &group.group_id, sealed, late)? {
+                    Conflict::Again => {}
+                    Conflict::Wait => return Err(Stop::Behind),
+                    Conflict::Fail => return Ok(Ran::Failed("attempts_exhausted".into())),
+                }
             }
-            Err(code) if retryable(&code) => {
+            Err(Refusal { code, .. }) if retryable(&code) => {
                 // Not now: the same envelope again after a backoff.
                 return match host.refused(row.seq, &code) {
                     Refused::Pause => Err(Stop::RateLimited),
@@ -590,21 +640,12 @@ pub async fn run_app<H: AppHost + ?Sized>(
                     Refused::Fail => Ok(Ran::Failed("attempts_exhausted".into())),
                 };
             }
-            Err(code) => {
+            Err(Refusal { code, .. }) => {
                 host.on_group_refused(&group.group_id, &code).await?;
-                return Ok(Ran::Failed(code));
+                return Ok(Ran::Failed(code.to_string()));
             }
         }
-        host.bump_messages(&group.group_id)?;
-        if truthy(payload.get("floor")) {
-            host.floor_confirmed(&group.group_id, &msg_id)?;
-        }
-        if truthy(payload.get("sas")) {
-            host.sas_on_sent(payload.get("sas").unwrap_or(&Json::Null));
-        }
-        return Ok(Ran::Done);
     }
-    Ok(Ran::Failed("attempts_exhausted".into()))
 }
 
 // -- queueing an application message (Engine.queue_message) ---------------------
