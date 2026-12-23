@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use agentconnect_core::clock::FakeClock;
@@ -135,18 +136,19 @@ async fn a_crash_before_the_first_try_leaves_the_note() {
         .unwrap_err();
     assert_eq!(w.noted(), Vec::<String>::new());
     let points = w.node.failpoints_for_tests();
-    points.arm("ended.after_tx", Action::Error, 1);
-    w.node
-        .transact(None, |t| {
+    points.arm("ended.after_tx", Action::Crash, 1);
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        w.node.transact(None, |t| {
             t.stored(|tx| tx.execute("DELETE FROM groups", &[]).map(drop))?;
             t.forget_group_later(&w.group);
             t.failpoints("ended")
         })
-        .unwrap_err();
+    }));
+    assert!(crashed.is_err());
     assert_eq!(points.fired(), ["ended.after_tx"]);
+    let w = w.restarted();
     assert!(w.held(), "not tried yet");
     assert_eq!(w.noted(), [w.group.as_str()]);
-    let w = w.restarted();
     let _timer = w.run();
     settle().await;
     assert!(!w.held());
