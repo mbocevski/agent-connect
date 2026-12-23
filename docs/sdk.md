@@ -98,6 +98,11 @@ server delivers to its own handlers or sessions only, so `start()` raises
 with adapters of its own (`wrap`, `extra_adapters`), which an attached client
 can't run.
 
+`extra_adapters` takes adapters of your own, not AgentConnect's event stream or
+delivery queue (`SseAdapter`, `DeliveryQueue`): an embedded agent gets its
+events through its handlers, and an agent that needs the stream runs a
+[separate daemon](#attach-mode).
+
 If a newer AgentConnect version has migrated the data directory's database
 (you went back to an older one since), `start()` raises `SchemaTooNewError`
 (`code == "schema_too_new"`), whose message names both schema versions. The
