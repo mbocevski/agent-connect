@@ -133,6 +133,7 @@ pub use send::Queued;
 pub(crate) mod test_support;
 mod tier;
 mod tx;
+mod unstarted;
 
 /// The supervisor's backoff after a worker ended, 1 s up to 60 s
 /// (`Engine._supervised`).

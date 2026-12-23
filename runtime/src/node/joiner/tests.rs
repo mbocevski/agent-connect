@@ -46,7 +46,7 @@ impl KeyStore for Lockable {
 }
 
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Arc<Native>,
     keys: Arc<Lockable>,
     clock: Arc<FakeClock>,
@@ -73,7 +73,7 @@ fn world() -> World {
     config.data_dir = dir.path().to_owned();
     node.start_knocker(&config);
     World {
-        _dir: dir,
+        dir,
         node,
         keys,
         clock,
@@ -957,6 +957,17 @@ async fn a_welcome_matching_none_at_the_bound_writes_only_its_row() {
 /// secret, and the Welcome matched no pending join.
 #[tokio::test(flavor = "current_thread")]
 async fn a_sweep_never_deletes_the_secret_of_a_join_being_started() {
+    sweep_while_a_join_starts(|node| node.forget_join_secrets().is_ok()).await;
+}
+
+/// The same for the sweep of the accepts that ended in no join: this one is
+/// noted, and its join isn't added yet.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sweep_of_the_unstarted_waits_for_a_join_being_started() {
+    sweep_while_a_join_starts(Native::forget_unstarted).await;
+}
+
+async fn sweep_while_a_join_starts(sweep: fn(&Native) -> bool) {
     use crate::invites::InviteApiHost as _;
 
     let w = world();
@@ -989,9 +1000,9 @@ async fn a_sweep_never_deletes_the_secret_of_a_join_being_started() {
     }));
     std::thread::scope(|s| {
         let node = &w.node;
-        let sweep = s.spawn(move || {
+        let sweeping = s.spawn(move || {
             start.recv().unwrap();
-            let swept = node.forget_join_secrets();
+            let swept = sweep(node);
             // Heard by the hook only when the sweep didn't wait.
             let _ = heard.send("swept");
             swept
@@ -1001,13 +1012,60 @@ async fn a_sweep_never_deletes_the_secret_of_a_join_being_started() {
             .start_join(&id, &invite.url(), &meta, "Bob")
             .unwrap();
         assert_eq!(tell.recv().unwrap(), "blocked", "the sweep waited");
-        sweep.join().unwrap().unwrap();
+        assert!(sweeping.join().unwrap());
     });
     assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
     assert!(
         w.keys.get(&format!("join/{id}")).unwrap().is_some(),
         "the fresh secret is kept"
     );
+    let wrapped = inviter.welcome(&w, &invite);
+    w.node
+        .route_env(&inviter.env("w-1", &wrapped))
+        .await
+        .unwrap();
+    assert_eq!(
+        join_of(&w, &invite),
+        [[text("joined"), text(&inviter.group_id())]]
+    );
+}
+
+/// A join pending at a restart still joins: the start deletes only secrets no
+/// join holds.
+#[tokio::test(flavor = "current_thread")]
+async fn a_join_pending_at_a_restart_still_joins() {
+    use crate::invites::InviteApiHost as _;
+    use crate::node::test_support::open_at_keys;
+    use crate::platform::NativeTransport;
+
+    let mut w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    let id = invite.secret().id_b64();
+    let meta = crate::pyjson::loads(
+        json!({"invite_id": id, "group_name": "Trip", "purpose": "Plan",
+            "inviter_name": "Ann", "protocol": 0})
+        .to_string()
+        .as_bytes(),
+        8,
+    )
+    .unwrap();
+    w.node
+        .invites_host()
+        .start_join(&id, &invite.url(), &meta, "Bob")
+        .unwrap();
+    drop(Arc::into_inner(w.node).expect("nothing else holds the node"));
+    let node = open_at_keys(
+        w.dir.path(),
+        Arc::clone(&w.clock),
+        Arc::new(TokioTimer),
+        Arc::clone(&w.keys) as Arc<dyn KeyStore>,
+        Arc::new(NativeTransport::new().unwrap()),
+        |_| {},
+    );
+    w.node = Arc::new(node.unwrap());
+    w.node.recover();
+    assert!(w.node.forget_unstarted());
     let wrapped = inviter.welcome(&w, &invite);
     w.node
         .route_env(&inviter.env("w-1", &wrapped))
