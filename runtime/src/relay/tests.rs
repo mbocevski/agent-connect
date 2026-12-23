@@ -890,6 +890,7 @@ fn a_relay_url_is_secure_unless_the_relay_is_this_machine() {
     for ok in [
         "wss://relay.example.org/v0/ws",
         "wss://relay.example.org:8443/v0/ws",
+        "wss://relay.example.org/a%20b/v0/ws",
         "ws://localhost:8080/v0/ws",
         "ws://127.0.0.1:8080/v0/ws",
         "ws://[::1]:8080/v0/ws",
@@ -906,6 +907,8 @@ fn a_relay_url_is_secure_unless_the_relay_is_this_machine() {
         "wss://user@relay.example.org:8443/v0/ws",
         "ws://user:pw@127.0.0.1:8080/v0/ws",
         "wss://user:12/pw@relay.example.org/v0/ws",
+        "wss://user%3Apw%40relay.example.org/v0/ws",
+        "wss://[fe80::1%25eth0]:8443/v0/ws",
         "relay.example.org",
     ] {
         assert_eq!(

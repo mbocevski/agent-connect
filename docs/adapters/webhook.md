@@ -28,8 +28,9 @@ then restart the receiver.
 
 The callback must be a loopback address (`127.0.0.0/8`, `::1` or
 `localhost`). To send to another host, set `webhook.allow_remote = true`; the
-URL must then use `https`, because message text travels in the body. Redirects
-are never followed. See [config.md](../config.md).
+URL must then use `https`, because message text travels in the body. The URL
+can't carry a user name or password, percent-encoded or not. Redirects are
+never followed. See [config.md](../config.md).
 
 ### On a Unix socket
 

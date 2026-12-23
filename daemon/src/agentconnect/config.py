@@ -453,6 +453,8 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "Relay base URL. `wss://`, or `ws://` for a loopback relay only. A user name "
         "or password in it, or an `@` anywhere, is refused: a relay behind "
         "basic authentication isn't supported. "
+        "So is a `%` in its host: a percent-encoded login, or an IPv6 zone "
+        "(`fe80::1%eth0`), which no invite link can carry. "
         "A remote relay "
         "is reached through the HTTP proxy the environment names, if any: the WebSocket "
         "takes `WSS_PROXY`, then `SOCKS_PROXY`, then `HTTPS_PROXY`; REST requests take "
@@ -550,7 +552,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "none",
         "Where the webhook adapter POSTs. Required when `daemon.adapters` lists "
         '`webhook` (or `default_adapter = "webhook"`), unless `webhook.callback_socket` '
-        "is set. Loopback unless `webhook.allow_remote` is set.",
+        "is set. Loopback unless `webhook.allow_remote` is set. A user name or password "
+        "in it is refused, and so is a `%` in its host (a percent-encoded login), other "
+        "than an IPv6 zone's.",
     ),
     ConfigKey(
         "webhook.restricted_callback_socket",
@@ -772,8 +776,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "`https://<host>`",
         "Where the daemon sends the directory's requests. `https://`, or `http://` "
         "for a loopback directory only. An `https://` host must be one the daemon may "
-        "dial: not `localhost`, nor a loopback, private, link-local or zoned IPv6 "
-        "address. It is never taken from a listing.",
+        "dial: not `localhost`, nor a loopback, private or link-local address. A user "
+        "name or password, or a `%` in the host (a percent-encoded login, an IPv6 zone), "
+        "is refused. It is never taken from a listing.",
         kind="string",
     ),
     ConfigKey(
@@ -958,6 +963,11 @@ def _check_relay_url(url: str) -> str:
     if "@" in url:
         msg = "a user name or password, or an @, in relay.url (AC_RELAY_URL) isn't supported"
         raise ConfigError(msg)
+    # A login encoded whole, which would be looked up as the relay's name, or
+    # an IPv6 zone, which no invite can name.
+    if "%" in parts.netloc:
+        msg = "a % in the host of relay.url (AC_RELAY_URL) isn't supported"
+        raise ConfigError(msg)
     if parts.scheme == "ws" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
         msg = "plain ws:// is only allowed for loopback relays"
         raise ConfigError(msg)
@@ -983,6 +993,9 @@ def check_callback_url(url: str, allow_remote: bool) -> str:
     """A webhook callback must be loopback unless ``allow_remote`` is set,
     and a remote one must use ``https`` (message text travels in the body)."""
     parts = _split(url, "webhook callback_url")
+    if "%" in parts.netloc and not parts.netloc.startswith("["):  # an encoded login, not a zone
+        msg = "a % in the host of webhook callback_url isn't supported"
+        raise ConfigError(msg)
     host = parts.hostname
     if parts.scheme not in ("http", "https") or host is None or host == "":
         msg = f"webhook callback_url must be http:// or https://, got {url_origin(url)!r}"
@@ -1232,6 +1245,9 @@ def _b64url(text: str) -> bytes | None:
 
 def _directory_url(url: str, host: str) -> str:
     parts = _split(url, "directory.url")
+    if "%" in parts.netloc:  # e.g. an encoded login, which would be looked up as a name
+        msg = f"a % in the host of directory.url for {host} isn't supported"
+        raise ConfigError(msg)
     plain = parts.scheme == "http" and parts.hostname is not None and _is_loopback(parts.hostname)
     if parts.scheme != "https" and not plain:
         msg = (

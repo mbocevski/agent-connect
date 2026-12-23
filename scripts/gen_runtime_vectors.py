@@ -2037,6 +2037,8 @@ def differential_cases() -> list[dict[str, Any]]:
     for u in [
         "wss://user:pw%40relay.example.org",
         "wss://user:pw%2540relay.example.org",
+        "wss://user%3Apw%40relay.example.org",
+        "wss://[fe80::1%25eth0]:8443",
         "wss://user:pw/x%40relay.example.org",
         "wss://user:pw#\uff20relay.example.org",
         "wss://user:pw/relay.example.org",
@@ -2047,18 +2049,32 @@ def differential_cases() -> list[dict[str, Any]]:
         "user:pw@relay.example.org",
         "relay.example.org/x?t=a",
         "user:pw%40relay.example.org",
+        "user%3Apw%40relay.example.org",
+        "[fe80::1%eth0]",
     ]:
         out.append(case(f"relay host, hidden: {u!r}", {"relay": {"host": u}}))
         out.append(case(f"directory host, hidden: {u!r}", {"directory": [{"host": u}]}))
     for u in ["ftp://user:pw@127.0.0.1/x?t=a", "http:///x?t=a"]:
         out.append(case(f"callback, hidden: {u!r}", {"webhook": {"callback_url": u}}))
     for u in [
+        "https://user%3Apw%40hook.example.org/",
+        "https://user:pw%40hook.example.org/",
+        "https://[fe80::1%25eth0]:8443/a%20b",
+    ]:
+        webhook = {"callback_url": u, "allow_remote": True}
+        out.append(case(f"callback, hidden: {u!r}", {"webhook": webhook}))
+    for u in [
         "ftp://user:pw@127.0.0.1/",
         "http://evil.example/?t=a",
         "http://127.0.0.1:99999/?t=a",
     ]:
         out.append(case(f"a2a, hidden: {u!r}", {"a2a": {"local_agent_url": u}}))
-    for u in ["http://user:pw@d.example.org", "https://user:pw@d.example.org\x01"]:
+    for u in [
+        "http://user:pw@d.example.org",
+        "https://user:pw@d.example.org\x01",
+        "https://user%3Apw%40d.example.org",
+        "https://user:pw%40d.example.org",
+    ]:
         entry = {"host": "d.example.org", "keys": [_key(1001)], "url": u}
         out.append(case(f"directory, hidden: {u!r}", {"directory": [entry]}))
     for i, u in enumerate(

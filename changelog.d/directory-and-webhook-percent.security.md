@@ -1,0 +1,1 @@
+- A `directory.url` or `webhook.callback_url` whose user name and password are percent-encoded as a whole (`https://user%3Apassword%40directory.example.org`) is refused at the start. Before, all of it was taken for the host name, so the password would go out in a DNS lookup. A `%` is now refused in the host of both; a callback URL may still name an IPv6 zone.

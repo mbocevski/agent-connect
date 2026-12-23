@@ -27,7 +27,7 @@ use crate::identity::{
 };
 
 /// Relay hosts for the canonical-form vector (none is a secret).
-const HOST_CASES: [&str; 12] = [
+const HOST_CASES: [&str; 15] = [
     "relay.test",
     "Relay.TEST",
     "RELAY.example.org:8443",
@@ -35,6 +35,9 @@ const HOST_CASES: [&str; 12] = [
     "[::1]:8080",
     "[FE80::1]",
     "user@relay.test",
+    "user%3Apw%40relay.test",
+    "relay%2Etest",
+    "[fe80::1%25eth0]:8080",
     "relay.test:0",
     "relay.test:08080",
     "relay.test:99999",
@@ -408,6 +411,8 @@ fn invite_url_vectors() {
     }));
     let bad = [
         format!("https://relay.example/i/{id}#v=1&s={sec}"),
+        format!("https://user%3Apw%40relay.example/i/{id}#v=0&s={sec}"),
+        format!("https://[fe80::1%25eth0]/i/{id}#v=0&s={sec}"),
         format!("https://relay.example/i/{id}#s={sec}"),
         format!("https://relay.example/i/{id}#v=0"),
         format!("https://relay.example/i/{id}"),

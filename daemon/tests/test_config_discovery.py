@@ -110,11 +110,12 @@ def test_a_directory_is_pinned_with_its_keys(tmp_path: Path, rng: random.Random)
                 "https://[::1]",
                 "https://[fd00::1]",
                 "https://169.254.169.254",
-                # A zoned IPv6 host: the core's address check refuses it,
-                # which must be a config error, not a crash.
-                "https://[fe80::1%25eth0]",
-                "https://[2a00:1450::1%25eth0]",
             )
+        ),
+        *(
+            # A zoned IPv6 host: no directory on a public address has one.
+            (f'[[directory]]\nhost = "d.example"\nkeys = ["{{a}}"]\nurl = "{url}"\n', "a % in")
+            for url in ("https://[fe80::1%25eth0]", "https://[2a00:1450::1%25eth0]")
         ),
         ("[listing]\ndoor_lifetime_secs = 604801\n", "7200..604800"),
         ("[listing]\ndoor_lifetime_secs = 7199\n", "7200..604800"),

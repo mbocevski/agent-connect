@@ -14,6 +14,7 @@ from agentconnect.cli import app
 from agentconnect.cli_support import EXIT_USAGE
 from agentconnect.config import (
     ConfigError,
+    check_callback_url,
     config_warnings,
     default_config_path,
     default_data_dir,
@@ -385,7 +386,6 @@ DIRECTORY = '[[directory]]\nhost = "directory.example.org"\nkeys = ["{key}"]\nur
         (RELAY, "wss://relay.test:0/{pw}", "relay.test:0"),
         ("[relay]\nhost = {url}", "u:{pw}@relay.test", "<redacted>"),
         ("[relay]\nhost = {url}", "u:{pw}%40relay.test", "<redacted>"),
-        (RELAY, "wss://u:{pw}%40relay.test", "<redacted>"),
         (RELAY, "wss://u:{pw}/x%40relay.test", "<redacted>"),
         (RELAY, "wss://u:{pw}?x%40relay.test", "<redacted>"),
         (RELAY, "wss://u:{pw}#\uff20relay.test", "<redacted>"),
@@ -436,16 +436,105 @@ def test_a_relay_url_with_a_login_is_refused(tmp_path: Path, source: str, login:
     assert pw not in "".join(traceback.format_exception(e.value))
 
 
+PERCENT = "a % in the host of relay.url (AC_RELAY_URL) isn't supported"
+
+
+@pytest.mark.parametrize("host", ["", '\nhost = "relay.example.org"'])
+@pytest.mark.parametrize(
+    "authority",
+    ["u%3A{pw}%40relay.example.org", "u:{pw}%40relay.example.org:8443", "[fe80::1%25{pw}]:8443"],
+)
+def test_a_relay_url_with_a_percent_in_its_host_is_refused(
+    tmp_path: Path, authority: str, host: str
+) -> None:
+    """A login encoded whole would be looked up as the relay's name; also
+    where relay.host names the host. An IPv6 zone goes with it."""
+    pw = secrets.token_hex(8)
+    url = f"wss://{authority.replace('{pw}', pw)}/v0"
+    with pytest.raises(ConfigError) as e:
+        load_config(write(tmp_path, RELAY.replace("{url}", json.dumps(url)) + host), environ={})
+    assert str(e.value) == PERCENT
+    assert pw not in "".join(traceback.format_exception(e.value))
+
+
+def test_a_percent_after_the_relays_host_is_no_login(tmp_path: Path) -> None:
+    url = "wss://relay.example.org/a%20b"
+    assert load_config(write(tmp_path, RELAY.replace("{url}", json.dumps(url)))).relay_url == url
+
+
+@pytest.mark.parametrize("key", ["relay", "directory"])
+def test_a_host_with_a_percent_is_refused(tmp_path: Path, key: str) -> None:
+    pw = secrets.token_hex(8)
+    text = f'[relay]\nurl = "wss://relay.example.org"\nhost = "u%3A{pw}%40relay.example.org"'
+    if key == "directory":
+        text = f'[[directory]]\nhost = "u%3A{pw}%40d.example.org"\nkeys = []'
+    with pytest.raises(ConfigError, match="host '<redacted>' is not a valid host") as e:
+        load_config(write(tmp_path, text), environ={})
+    assert pw not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://u%3A{pw}%40directory.example.org",
+        "https://u:{pw}%40directory.example.org:8443",
+        "http://u%3A{pw}%40localhost:8471",
+        "http://[::1%25{pw}]:8471",
+    ],
+)
+def test_a_directory_url_with_a_percent_in_its_host_is_refused(tmp_path: Path, url: str) -> None:
+    """As in relay.url: a login encoded whole would be looked up as the
+    directory's name."""
+    pw = secrets.token_hex(8)
+    key = base64.urlsafe_b64encode(ac.Identity.generate().public_key).rstrip(b"=").decode()
+    shown = json.dumps(url.replace("{pw}", pw))
+    text = DIRECTORY.replace("{key}", key).replace("{url}", shown)
+    with pytest.raises(ConfigError) as e:
+        load_config(write(tmp_path, text), environ={})
+    why = "a % in the host of directory.url for directory.example.org isn't supported"
+    assert str(e.value) == why
+    assert pw not in "".join(traceback.format_exception(e.value))
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("login", ["u%3A{pw}%40", "u:{pw}%40"])
+def test_a_callback_url_with_a_percent_in_its_host_is_refused(
+    tmp_path: Path, login: str, remote: bool
+) -> None:
+    pw = secrets.token_hex(8)
+    text = f"""[webhook]
+callback_url = "https://{login.replace("{pw}", pw)}hook.example.org/"
+allow_remote = {str(remote).lower()}
+"""
+    with pytest.raises(ConfigError) as e:
+        load_config(write(tmp_path, text), environ={})
+    assert str(e.value) == "a % in the host of webhook callback_url isn't supported"
+    assert pw not in "".join(traceback.format_exception(e.value))
+
+
+@pytest.mark.parametrize("url", ["https://[fe80::1%25eth0]:8443/", "https://h.example.org/a%20b"])
+def test_a_callback_url_may_carry_a_zone_or_an_encoded_path(url: str) -> None:
+    assert check_callback_url(url, allow_remote=True) == url
+
+
+@pytest.mark.parametrize(
+    ("login", "why"),
+    [("u:{pw}@", "or an @, in relay.url (AC_RELAY_URL) isn't supported"), ("u%3A{pw}%40", PERCENT)],
+)
 @pytest.mark.parametrize("command", [["daemon", "run"], ["mcp", "--agent", "bot"]])
-def test_the_commands_refuse_a_relay_url_with_a_login(tmp_path: Path, command: list[str]) -> None:
+def test_the_commands_refuse_a_relay_url_with_a_login(
+    tmp_path: Path, command: list[str], login: str, why: str
+) -> None:
     pw = secrets.token_hex(8)
     path = write(
-        tmp_path, f'[relay]\nurl = "wss://u:{pw}@relay.example.org"\n[daemon]\nkeystore = "file"\n'
+        tmp_path,
+        f'[relay]\nurl = "wss://{login.replace("{pw}", pw)}relay.example.org"\n'
+        '[daemon]\nkeystore = "file"\n',
     )
     env = {"XDG_DATA_HOME": str(tmp_path / "data"), "AC_RELAY_URL": "", "AC_DATA_DIR": ""}
     result = CliRunner().invoke(app, [*command, "--config", str(path)], env=env)
     assert result.exit_code == EXIT_USAGE
-    assert "or an @, in relay.url (AC_RELAY_URL) isn't supported" in result.output
+    assert why in result.output
     assert pw not in result.output
 
 
