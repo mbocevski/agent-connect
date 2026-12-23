@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -389,3 +390,42 @@ def test_the_binding_these_tests_import_was_built_from_this_checkout() -> None:
     problem = _root_conftest().core_py_build_problem
     assert problem(_native.__file__, _native._BUILT_FROM_FOR_TESTING) is None
     assert Path(_native._BUILT_FROM_FOR_TESTING).resolve() == ROOT / "core-py"
+
+
+def test_git_variables_of_a_hook_do_not_reach_the_tests(
+    project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A test's own `git init`, `config` and `commit` stay in its directory:
+    the repository GIT_DIR names is left as it was."""
+    decoy = tmp_path / "decoy"
+    subprocess.run(["git", "init", "-q", str(decoy)], check=True)
+    config = (decoy / ".git" / "config").read_text()
+    for name, value in (("DIR", ""), ("INDEX_FILE", "index")):
+        monkeypatch.setenv(f"GIT_{name}", str(decoy / ".git" / value))
+    project.makepyfile(
+        """
+        import subprocess
+
+        def test_git(tmp_path):
+            def git(*args):
+                subprocess.run(["git", "-C", str(tmp_path), *args], check=True)
+
+            git("init", "-q")
+            git("config", "user.name", "t")
+            git("config", "user.email", "t@example.test")
+            git("config", "commit.gpgsign", "false")
+            git("config", "core.hooksPath", "/dev/null")
+            (tmp_path / "f").write_text("f")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+        """
+    )
+    project.runpytest_subprocess().assert_outcomes(passed=1)
+    assert (decoy / ".git" / "config").read_text() == config
+    assert not (decoy / ".git" / "index").exists()
+    refs = subprocess.run(
+        ["git", f"--git-dir={decoy / '.git'}", "for-each-ref"],
+        check=True,
+        capture_output=True,
+    )
+    assert refs.stdout == b""
