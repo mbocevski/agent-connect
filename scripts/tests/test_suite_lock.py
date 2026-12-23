@@ -313,6 +313,30 @@ def test_a_run_that_is_waiting_has_not_taken_the_lock_from_the_first(tmp_path: P
     )
 
 
+def test_a_first_run_goes_ahead_of_all_but_the_run_next_in_line(tmp_path: Path) -> None:
+    log = tmp_path / "log"
+    holder = Holder(tmp_path)
+    head = _queued(tmp_path, "head", log)
+    behind = _queued(tmp_path, "behind", log)
+    first = _queued(tmp_path, "first", log, AC_SUITE_LOCK_FIRST="1")
+    later = _queued(tmp_path, "later", log, AC_SUITE_LOCK_FIRST="1")
+    holder.release()
+    for process in (head, behind, first, later):
+        process.communicate(timeout=8)
+        assert process.returncode == 0
+    order = log.read_text(encoding="utf-8").split()
+    # The head waits in the lock itself, so the kernel chooses between it and the
+    # first ones; those go by time, and the one behind the head goes after them.
+    assert order[-1] == "behind"
+    assert order.index("first") < order.index("later")
+    assert sorted(order[:3]) == ["first", "head", "later"]
+
+
+def test_the_merge_train_asks_for_the_front_of_the_line() -> None:
+    train = (REPO / "scripts" / "merge-train.sh").read_text(encoding="utf-8")
+    assert "\nexport AC_SUITE_LOCK_FIRST=1\n" in train
+
+
 def test_a_run_inside_a_run_doesnt_wait_for_itself(tmp_path: Path) -> None:
     """`just ci` under the lock runs `just test`, which a hook may wrap again."""
     result = _run(tmp_path, "bash", str(SCRIPT), "bash", str(SCRIPT), "echo", "innermost")

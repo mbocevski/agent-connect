@@ -94,6 +94,8 @@ set -euo pipefail
 
 # Hooks and wrappers export these; they would point git at the wrong repo.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+# Everyone waits for the train, so its test runs go to the front of the line.
+export AC_SUITE_LOCK_FIRST=1
 
 usage() { echo "usage: just merge-train [--batch] <pr-number> [<pr-number>...]" >&2; exit 2; }
 batch=0

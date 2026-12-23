@@ -19,6 +19,12 @@
 # died, and whoever finds it removes it. With no second free descriptor the run
 # waits in `flock` as it used to, unordered.
 #
+# A run with AC_SUITE_LOCK_FIRST=1 (the merge train, whose batch everyone waits
+# for) makes a ticket that sorts before the ordinary ones; several of them go by
+# time. Nothing is interrupted, and the run next in line is not overtaken: it
+# waits in `flock` already, and between it and a later first run the kernel
+# chooses. Everyone behind it goes after.
+#
 # The lock is a file, /tmp/ac-suite.lock, or the one AC_SUITE_LOCK names. A
 # command that is started inside the lock already (a run inside a run, or a
 # push someone wrapped in `flock` on the same file) doesn't wait for itself: it
@@ -121,6 +127,8 @@ if [[ "$have" == 0 ]]; then
             now="$(date +%s%N 2>/dev/null)"
             case "$now" in *[!0-9]* | "") now="$(date +%s)000000000" ;; esac
             candidate="$qdir/$(printf '%020d' "$now")-$$"
+            # Twenty zeros are less than any time: it sorts first.
+            [[ "${AC_SUITE_LOCK_FIRST:-}" != 1 ]] || candidate="$qdir/00000000000000000000-${candidate##*/}"
             if eval "exec $second>\"\$candidate\"" 2>/dev/null && flock -n "$second" 2>/dev/null; then
                 chmod 666 "$candidate" 2>/dev/null || true
                 # Not removed by someone who saw it before it was locked.
