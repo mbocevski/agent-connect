@@ -61,7 +61,7 @@ def _first_open(file_text: str, body: str) -> re.Match[str] | None:
     """Where ``body`` first opens a connection: a known constructor, or, in a
     file that uses sqlx's SQLite types, any ``connect`` call."""
     found = [m for m in (ANY_OPEN.search(body),) if m]
-    if SQLX_SQLITE.search(_code(file_text)):
+    if _uses_sqlx_sqlite(file_text):
         found += [m for m in (CONNECT.search(body),) if m]
     return min(found, key=lambda m: m.start()) if found else None
 
@@ -137,6 +137,11 @@ def test_init_sqlite_finishes_sqlcipher_initialisation_before_any_thread_opens()
 def _code(text: str) -> str:
     """The text without its comment lines: a call named in one makes no call."""
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+
+
+@functools.cache  # searched once per file, not once per function in it
+def _uses_sqlx_sqlite(file_text: str) -> bool:
+    return SQLX_SQLITE.search(_code(file_text)) is not None
 
 
 def test_every_path_that_opens_a_connection_sets_openssl_up_first() -> None:
