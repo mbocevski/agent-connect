@@ -32,6 +32,7 @@
 //! order, pinned by `testdata/runtime-send-commit.json`.
 
 use crate::envelope::journal_key;
+use crate::expire::JOIN_CLOSED_GRACE_SECS;
 use crate::json_object;
 use crate::outbox::{MAX_COMMIT_ATTEMPTS, PAUSE_RELAY_ERRORS, Refused, retryable};
 use crate::pyjson::Json;
@@ -450,11 +451,10 @@ pub trait CommitHost: Sync {
     ) -> Result<(), Stop>;
 }
 
-/// How long after an invite's expiry a joiner still waits for a Welcome
-/// in flight (`JOIN_CLOSED_GRACE_SECS`).
-pub const JOIN_CLOSED_GRACE_SECS: i64 = 600;
-/// How long before that the last Welcome goes (`WELCOME_MARGIN_SECS`).
-pub const WELCOME_MARGIN_SECS: i64 = 60;
+/// The last Welcome to a joiner goes this long before it stops waiting
+/// ([`JOIN_CLOSED_GRACE_SECS`] after its invite's expiry), so it still
+/// arrives (`WELCOME_MARGIN_SECS`).
+pub const WELCOME_MARGIN_SECS: i64 = 30;
 
 /// Retries of a Welcome: a "not now" answer, or the joiner's quota.
 fn retry_welcome(code: &str) -> bool {

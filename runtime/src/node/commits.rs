@@ -1498,23 +1498,18 @@ mod tests {
         );
     }
 
-    /// A Welcome the relay refuses for now goes again as it was, under the
-    /// same message id, which the row keeps between its runs: a relay that
-    /// took it and whose answer was lost sees a repeat, never a second
-    /// Welcome.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_welcome_refused_for_now_goes_again_under_its_id() {
-        let (_dir, node, group, mut peer) = connected().await;
+    /// A joiner's Add as it is once the relay took it: its commit sent, not
+    /// again, and its Welcome still to go. The row, and the joiner's invite
+    /// expires at `expires_at`.
+    fn added_joiner(node: &Memory, group: &str, expires_at: i64) -> i64 {
         let now = node.now_secs();
-        // As it is once the relay took the Add: its commit sent, not again.
         let payload = pyjson::loads(
             br#"{"intent": {"type": "add", "request_id": "r1"}, "env": {"msg_id": "c1"},
                 "confirmed": true, "welcome": "d2VsY29tZQ"}"#,
             16,
         )
         .unwrap();
-        let seq = node
-            .databases()
+        node.databases()
             .unwrap()
             .store()
             .transaction(|tx| {
@@ -1522,8 +1517,8 @@ mod tests {
                     tx,
                     &store::invites::NewInvite {
                         invite_id: "i1",
-                        group_id: &group,
-                        expires_at: now + 3600,
+                        group_id: group,
+                        expires_at,
                         max_uses: 1,
                         status: "open",
                         replica: false,
@@ -1539,7 +1534,7 @@ mod tests {
                     &store::invites::NewApproval {
                         request_id: "r1",
                         invite_id: "i1",
-                        group_id: &group,
+                        group_id: group,
                         request: "",
                         identity: "ac:v0:jo",
                         display_name: "Jo",
@@ -1550,9 +1545,19 @@ mod tests {
                     },
                 )?;
                 store::invites::set_approval_status(tx, "r1", "approving")?;
-                outbox::enqueue(tx, "commit", Some(&group), &payload, now)
+                outbox::enqueue(tx, "commit", Some(group), &payload, now)
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    /// A Welcome the relay refuses for now goes again as it was, under the
+    /// same message id, which the row keeps between its runs: a relay that
+    /// took it and whose answer was lost sees a repeat, never a second
+    /// Welcome.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_welcome_refused_for_now_goes_again_under_its_id() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = added_joiner(&node, &group, node.now_secs() + 3600);
         let mut sent = Vec::new();
         for (code, stop) in [
             ("internal", Stop::Transient),
@@ -1572,6 +1577,26 @@ mod tests {
             sent.iter().all(|f| f["env"] == sent[0]["env"]),
             "the same Welcome, the same id"
         );
+    }
+
+    /// A joiner waits for its Welcome until
+    /// [`JOIN_CLOSED_GRACE_SECS`](crate::expire::JOIN_CLOSED_GRACE_SECS)
+    /// after its invite's expiry. The last one goes 30 s before that; a later
+    /// one isn't sent, and the joiner is removed again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_welcome_the_joiner_no_longer_waits_for_isnt_sent() {
+        for (since_expiry, goes) in [(29, true), (30, false), (300, false)] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let seq = added_joiner(&node, &group, node.now_secs() - since_expiry);
+            let (ran, frames) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            let (end, sent) = if goes {
+                (Ran::Done, 1)
+            } else {
+                (Ran::Failed("welcome_not_sent".into()), 0)
+            };
+            assert_eq!(ran, Ok(end), "{since_expiry} s after the expiry");
+            assert_eq!(frames.len(), sent, "{since_expiry} s after the expiry");
+        }
     }
 
     /// An epoch conflict, answered to the first send; the second is taken.
