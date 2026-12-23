@@ -50,6 +50,11 @@ def test_the_valid_introduction_verifies() -> None:
     assert out["origin"] == "human"
 
 
+@pytest.mark.parametrize("case", VECTORS["valid_at_a_limit"], ids=lambda c: c["name"])
+def test_it_verifies_up_to_the_last_second(case: dict[str, Any]) -> None:
+    verify(case["introduction"], case["context"])
+
+
 def test_the_signature_is_ed25519_over_the_label_and_the_jcs() -> None:
     valid = VECTORS["valid"]
     obj = json.loads(valid["introduction"])

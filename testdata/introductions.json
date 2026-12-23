@@ -1,274 +1,302 @@
 {
-  "description": "ADR-007 Decision 5 introductions: the `introduction` object of a `control.introduction` inner message, JCS with exactly v, intro_id, group_id, introducer, instance_id, recipient, introduced, issued_at, expires_at, origin and sig; sig = Ed25519(SK_B, 'agentconnect/v0/introduction' || JCS(without sig)) by the introducer's instance key. `valid` verifies against its `context` (the group, the inner message's sender, instance_id and origin, this identity, the sender leaf's signature_key and now). Each `invalid` case fails checks 2 to 6 in that order with `error` and `kind`.",
+  "description": "ADR-007 Decision 5 introductions: the `introduction` object of a `control.introduction` inner message, JCS with exactly v, intro_id, group_id, introducer, instance_id, recipient, introduced, issued_at, expires_at, origin and sig; sig = Ed25519(SK_B, 'agentconnect/v0/introduction' || JCS(without sig)) by the introducer's instance key. `valid` verifies against its `context` (the group, the inner message's sender, instance_id and origin, this identity, the sender leaf's signature_key and now), and so does each `valid_at_a_limit`, a second before the check on the time fails. Each `invalid` case fails checks 2 to 6 in that order with `error` and `kind`.",
   "generator": "core/src/vectors.rs (just vectors)",
   "invalid": [
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: not canonical",
-      "introduction": "{ \"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{ \"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "not canonical"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: fields",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0,\"x\":1}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0,\"x\":1}",
       "kind": "malformed",
       "name": "an unknown field"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: fields",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "a missing field"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "unsupported protocol version",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":1}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":1}",
       "kind": "unsupported_version",
       "name": "another version"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: origin",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"system\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"system\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "an origin that isn't human or agent"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: lifetime",
-      "introduction": "{\"expires_at\":1735693201,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"el_Jdm6L3LsGO0g1Ko0PbQ5J1k8HSvzUaXZNmaDitV0FSLkpBLUtiMZ5rqAbVpS_RMPuH-rZYpi14_rTRA17DA\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693201,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"7EaT4FF_sHUo__VFsLOUP3L6c2o2Q1lI4zbxCu7ZY3V3OW1W2aMrpu_RoJ6vDT_qlR-rArExUz7o1XgRkZbcBA\",\"v\":0}",
       "kind": "malformed",
       "name": "a lifetime over an hour"
     },
     {
       "context": {
-        "group_id": "7tg3pXuQrVrrhLd-tQIvNA",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "xERHhcaJ7gbeQIwAyu_4Cg",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: group_id",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "another group"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: introducer",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "introducer isn't the sender"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
         "instance_id": "0000000000000000",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: instance_id",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "instance_id isn't the sending instance"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "agent",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: origin",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "origin isn't the inner message's"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: recipient",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "malformed",
       "name": "recipient isn't this identity"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: introduced",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"v-h-lPVCiYLqkR6sYaTgL56SzWQJvkjRT_JiDlrm9V2Z2cWYqJa5JG_2o3wPzi9LpucDXCW6gxgy_Uyx8FC0CQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"-oky_TO4q1oI585eTds2joHDbmaSU2wtVM1F8nlZkP5uALFB45bqZLZr6HSn8FSfNkzMfTwfdokRnzUNb1wiDw\",\"v\":0}",
       "kind": "malformed",
       "name": "introduced is the recipient"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: introduced",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ThG64NCTjkROjCq30UQv6McFVW4o1ixv_hFSmvgBHvHx5Qo4HoUcv1gDMBLBjGdHmtCh-fPkOhXfD9xBSfiNAw\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"F-aISBcRw-7huKSEz4T5XjBwV3BEshWAkRr7mAWgnrtWweD0pTU2MZR2xuZOvwmHACk65rvHEbHu-zNinYAQAg\",\"v\":0}",
       "kind": "malformed",
       "name": "introduced is the introducer"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: signature",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:RZLKWntK2TMMOnfViRQtUB1SUi7VjTOZrOZIe4DWVS4\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:zGYJaUSudSDHCqg4kqbVd_iI1_J97SYQ2Ow5rcyRlAE\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "signature",
       "name": "a field changed after signing"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689600,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "jG_IKkiouchRQMrF6Fbe_ipssifwOQbRyHsAScgwd3I"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "fSfFnAlojT69NiKaGHb-WfqaP6HNOIj56S_KrE18OU0"
       },
       "error": "invalid introduction: signature",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "signature",
       "name": "signed by another key"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735689299,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: issued_at is in the future",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "stale_timestamp",
       "name": "issued more than 300 s ahead"
     },
     {
       "context": {
-        "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-        "instance_id": "32a2ad9eabaac47a",
-        "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
         "now": 1735693200,
         "origin": "human",
-        "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-        "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
       },
       "error": "invalid introduction: expired",
-      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}",
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
       "kind": "expired",
       "name": "expired"
     }
   ],
-  "seed": "e72a9aedb8e02d5489c7b2e05e043e9c11041c1109a6da877385572dc1c1fd8d",
+  "seed": "979d04ef0e06d91d16e6dfe15682fa03eaa106d8eb074759ffd908d7fe901c26",
   "valid": {
     "context": {
-      "group_id": "ZrbYTtSi0wx_dxHMAzIq7g",
-      "instance_id": "32a2ad9eabaac47a",
-      "me": "ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk",
+      "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+      "instance_id": "d84e0050c84d4771",
+      "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
       "now": 1735689600,
       "origin": "human",
-      "sender": "ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48",
-      "sig_key": "dNHVQX0YUdw2YE-IzE51aXQ9hoMujklMx1YI7qimtok"
+      "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+      "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
     },
-    "introduction": "{\"expires_at\":1735693200,\"group_id\":\"ZrbYTtSi0wx_dxHMAzIq7g\",\"instance_id\":\"32a2ad9eabaac47a\",\"intro_id\":\"S8l1E1VG1jAX77lwcnz1bg\",\"introduced\":\"ac:v0:5dMFwkoInxrpWpoBwmWzGufRdMisiIhFglNrtkVaU9s\",\"introducer\":\"ac:v0:xmdrsupIU-PgLgaHwa4KVcSs0dUf_gEH0ZBhZFqLj48\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:7TuyHQz9D4cNHTgZQF7ryqji9YYkXwPGlWO5RU3BIhk\",\"sig\":\"ekoPjf6Pf4Sz_SU8oi60S2hHLiKj2PbYHohTIeEu8nspAh0oPFXTjY1JvkYdTGoKCc8CMAFDSth1Bk7diiraCQ\",\"v\":0}"
-  }
+    "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}"
+  },
+  "valid_at_a_limit": [
+    {
+      "context": {
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
+        "now": 1735689300,
+        "origin": "human",
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
+      },
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
+      "name": "issued exactly 300 s ahead"
+    },
+    {
+      "context": {
+        "group_id": "_cWxY-8JYcWF-t-BzYBNlQ",
+        "instance_id": "d84e0050c84d4771",
+        "me": "ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY",
+        "now": 1735693199,
+        "origin": "human",
+        "sender": "ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4",
+        "sig_key": "u6_0K_UiWCnah3-BN_z9rlqST0ydvvAojwJdIJ6yQyc"
+      },
+      "introduction": "{\"expires_at\":1735693200,\"group_id\":\"_cWxY-8JYcWF-t-BzYBNlQ\",\"instance_id\":\"d84e0050c84d4771\",\"intro_id\":\"kmOrkwA--qR2CMUM8AQupg\",\"introduced\":\"ac:v0:Sj1VLcBV_xkPyMxuGxBEEk9EQTX77mr2OydpMzfvNkM\",\"introducer\":\"ac:v0:IKoyMG-pRwOBFcIAm8JeLJSyXRu3WQrEEk1DIiloFq4\",\"issued_at\":1735689600,\"origin\":\"human\",\"recipient\":\"ac:v0:FzBRxxKzAuiI8vlJ9_wUvB3gnjtQ9jbXuKFlWIWSNkY\",\"sig\":\"qt4Xbtbq4Sqy8XuUJIwOXeM0rScrNqnxMF_UAl1AHbLgmFWDDsHDexuIgunwoXwaq20hnbac6r7vvWEBNzuJCg\",\"v\":0}",
+      "name": "in its last second"
+    }
+  ]
 }

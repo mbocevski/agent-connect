@@ -4873,6 +4873,11 @@ def _send_cases(world: _SendWorld) -> list[dict[str, Any]]:
                 {"op": "knocks", "at": now + 2_101},
             ],
         },
+        # A second before "stale": sent.
+        {
+            "name": "not_stale_yet",
+            "steps": [knock(), {"op": "send", "seq": 3, "at": now + 3_299}],
+        },
     ]
     return cases
 

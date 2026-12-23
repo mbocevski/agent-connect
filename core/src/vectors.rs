@@ -3180,11 +3180,23 @@ fn introduction_vectors() {
         )
     };
     let mut out = header(
-        "ADR-007 Decision 5 introductions: the `introduction` object of a `control.introduction` inner message, JCS with exactly v, intro_id, group_id, introducer, instance_id, recipient, introduced, issued_at, expires_at, origin and sig; sig = Ed25519(SK_B, 'agentconnect/v0/introduction' || JCS(without sig)) by the introducer's instance key. `valid` verifies against its `context` (the group, the inner message's sender, instance_id and origin, this identity, the sender leaf's signature_key and now). Each `invalid` case fails checks 2 to 6 in that order with `error` and `kind`.",
+        "ADR-007 Decision 5 introductions: the `introduction` object of a `control.introduction` inner message, JCS with exactly v, intro_id, group_id, introducer, instance_id, recipient, introduced, issued_at, expires_at, origin and sig; sig = Ed25519(SK_B, 'agentconnect/v0/introduction' || JCS(without sig)) by the introducer's instance key. `valid` verifies against its `context` (the group, the inner message's sender, instance_id and origin, this identity, the sender leaf's signature_key and now), and so does each `valid_at_a_limit`, a second before the check on the time fails. Each `invalid` case fails checks 2 to 6 in that order with `error` and `kind`.",
         &seed,
     );
     run(&json, &context).unwrap();
     out["valid"] = json!({"introduction": json, "context": context});
+    out["valid_at_a_limit"] = [
+        ("issued exactly 300 s ahead", now - 300),
+        ("in its last second", valid.expires_at - 1),
+    ]
+    .into_iter()
+    .map(|(name, now)| {
+        let c = with(json!({"now": now}));
+        run(&json, &c).expect(name);
+        json!({"name": name, "introduction": json, "context": c})
+    })
+    .collect::<Vec<_>>()
+    .into();
     out["invalid"] = cases
         .into_iter()
         .map(|(name, text, c)| {
