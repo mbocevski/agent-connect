@@ -17,7 +17,13 @@ import pytest
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.runtime.engine import DaemonError, new_msg_id
 from agentconnect.runtime.succession import KIND, LIFETIME_SECS, VOTES_PER_MINUTE
-from agentconnect_harness.cluster import Cluster, Node, converged, serve_api
+from agentconnect_harness.cluster import (
+    Cluster,
+    Node,
+    advance_until,
+    converged,
+    serve_api,
+)
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
@@ -149,8 +155,9 @@ async def test_the_voters_are_told_when_the_follow_up_runs_late(
     await b.wait(lambda: any(p in b.daemon.failpoints.fired for p in points))
     assert kept(b, gid) == []  # read in between: the votes are gone
     assert human(b, gid, "owner_succeeded") == []
-    await advance(300)
-    await b.wait(lambda: bool(human(b, gid, "owner_succeeded")))
+    # The retry may be planned, and the second point fire, only after a move
+    # of the clock: move it until the event is there.
+    await advance_until(advance, 300, lambda: bool(human(b, gid, "owner_succeeded")))
     (succeeded,) = human(b, gid, "owner_succeeded")
     assert succeeded["voters"] == sorted([a.me, b.me])
 
