@@ -1550,7 +1550,18 @@ impl Config {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{abspath_in, split};
+    use super::{abspath_in, py_repr, split};
+
+    #[test]
+    fn a_quoted_value_is_spelled_as_python_does() {
+        for (value, repr) in [
+            ("it's", "\"it's\""),
+            ("a'b\"c", "'a\\'b\"c'"),
+            ("\\\n\r\t\u{1}\u{7f}", "'\\\\\\n\\r\\t\\x01\\x7f'"),
+        ] {
+            assert_eq!(py_repr(value), repr);
+        }
+    }
 
     /// `os.path.abspath` of a relative path when the working directory can't
     /// be read: an error, as `os.getcwd()` raises, never the path left
