@@ -10,6 +10,8 @@
 use agentconnect_core::InviteLink;
 use agentconnect_core::identity::canonical_relay_host;
 use agentconnect_core::invite::Invite;
+use agentconnect_core::listing::is_one_line_text;
+use agentconnect_core::policy::{MAX_NAME_CHARS, MAX_PURPOSE_CHARS};
 use zeroize::Zeroizing;
 
 use crate::errors::{ApiError, status_for};
@@ -785,20 +787,74 @@ pub fn link<H: InviteApiHost + ?Sized>(host: &H, url: &str) -> Result<InviteLink
     Ok(link)
 }
 
+/// The most uses an invite may be registered with (SPEC §4.2).
+const MAX_INVITE_USES: i64 = 1000;
+
+/// The fields SPEC §4.2 gives an invite's public metadata, out of what the
+/// relay answered for `invite_id` (`_invite_meta`): nothing else gets to an
+/// agent, an app or a human. `None` if one is missing, has another type or is
+/// past the limit the relay registers it with; `member_count` may be missing.
+fn invite_fields(meta: &Json, invite_id: &str) -> Option<Json> {
+    let text = |key: &str, ok: &dyn Fn(&str) -> bool| match meta.get(key) {
+        Some(Json::String(s)) if ok(s) => Some(Json::String(s.clone())),
+        _ => None,
+    };
+    let number = |key: &str, low: i64, high: i64| match meta.get(key) {
+        Some(Json::Number(n)) if n.as_i64().is_some_and(|n| (low..=high).contains(&n)) => {
+            Some(Json::Number(n.clone()))
+        }
+        _ => None,
+    };
+    let name = |s: &str| is_one_line_text(s, MAX_NAME_CHARS);
+    let mut fields = vec![
+        ("invite_id", text("invite_id", &|s| s == invite_id)?),
+        ("group_name", text("group_name", &name)?),
+        ("inviter_name", text("inviter_name", &name)?),
+        (
+            "purpose",
+            text("purpose", &|s| {
+                s.is_empty() || is_one_line_text(s, MAX_PURPOSE_CHARS)
+            })?,
+        ),
+        ("expires_at", number("expires_at", 0, i64::MAX)?),
+        ("max_uses", number("max_uses", 1, MAX_INVITE_USES)?),
+        ("uses_left", number("uses_left", 0, MAX_INVITE_USES)?),
+    ];
+    if meta.get("member_count").is_some() {
+        fields.push((
+            "member_count",
+            number("member_count", 0, i64::from(u32::MAX))?,
+        ));
+    }
+    fields.push((
+        "status",
+        text("status", &|s| {
+            matches!(s, "open" | "exhausted" | "expired" | "revoked")
+        })?,
+    ));
+    fields.push(("protocol", number("protocol", 0, 0)?));
+    Some(Json::Object(
+        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    ))
+}
+
 /// The URL's invite and its public metadata (`inspect_invite`, SPEC §6.1),
 /// untrusted: `{"meta", "warning", "untrusted"}`.
 ///
 /// # Errors
 ///
 /// As [`link`]; `invite_not_open` when the relay says so, `relay` or
-/// `relay_unreachable` for any other refusal of it.
+/// `relay_unreachable` for any other refusal of it, and `relay` for metadata
+/// that isn't an invite's.
 pub async fn inspect_invite<H: InviteApiHost + ?Sized>(
     host: &H,
     url: &str,
 ) -> Result<Json, GroupError> {
     let link = link(host, url)?;
-    let meta = match host.invite_meta(&link.secret().id_b64()).await {
-        Ok(meta) => meta,
+    let invite_id = link.secret().id_b64();
+    let meta = match host.invite_meta(&invite_id).await {
+        Ok(answer) => invite_fields(&answer, &invite_id)
+            .ok_or_else(|| relay_refusal(&RelayError::unanswered(RelayCode::BAD_RESPONSE)))?,
         Err(RelayError::Refused { code, .. }) if code == "invite_not_open" => {
             return Err(refused("invite_not_open", INVITE_WARNING));
         }

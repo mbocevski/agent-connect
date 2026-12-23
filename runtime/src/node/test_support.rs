@@ -232,3 +232,19 @@ pub(crate) fn fail_core_store(dir: &Path, keys: &dyn KeyStore) {
             .unwrap();
     }
 }
+
+/// What the relay answers for the public metadata of the invite `made`, as
+/// creating it returned it (SPEC §4.2).
+pub(crate) fn invite_meta(made: &serde_json::Value, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "invite_id": made["invite_id"],
+        "group_name": "Fixture",
+        "inviter_name": "Me",
+        "purpose": "",
+        "expires_at": made["expires_at"],
+        "max_uses": 1,
+        "uses_left": u8::from(status == "open"),
+        "status": status,
+        "protocol": 0,
+    })
+}

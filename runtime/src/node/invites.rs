@@ -366,7 +366,7 @@ mod tests {
     use crate::invites::InviteApiHost as _;
     use crate::node::Node;
     use crate::node::api::Caller;
-    use crate::node::test_support::node_over;
+    use crate::node::test_support::{invite_meta, node_over};
     use crate::platform::{
         HttpRequest, HttpResponse, KeyStore as _, ManualTimer, MemoryConnection, MemoryKeyStore,
         MemoryTransport, SqlValue, Storage as _, Transport, TransportError,
@@ -831,11 +831,7 @@ mod tests {
         let w = world();
         let made = created(&w, &Caller::Agent, json!({})).await;
         let url = made["url"].as_str().unwrap().to_owned();
-        answer(
-            &w,
-            200,
-            json!({"status": "revoked", "group_name": "Fixture"}),
-        );
+        answer(&w, 200, invite_meta(&made, "revoked"));
         let shown = Value::from(
             &w.node
                 .inspect_invite(&Caller::Agent, &body(&json!({"url": url})))
@@ -881,11 +877,7 @@ mod tests {
         let made = created(&w, &Caller::Agent, json!({})).await;
         let url = made["url"].as_str().unwrap().to_owned();
         let invite_id = made["invite_id"].as_str().unwrap().to_owned();
-        answer(
-            &w,
-            200,
-            json!({"expires_at": made["expires_at"], "status": "open", "group_name": "Fixture"}),
-        );
+        answer(&w, 200, invite_meta(&made, "open"));
         let wakes = w.node.outbox_wakes();
         let accepted = Value::from(
             &w.node
@@ -944,11 +936,7 @@ mod tests {
             .unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (409, "not_rejoinable"));
         assert!(w.keys.get(&format!("join/{invite_id}")).unwrap().is_none());
-        answer(
-            &w,
-            200,
-            json!({"expires_at": made["expires_at"], "status": "open"}),
-        );
+        answer(&w, 200, invite_meta(&made, "open"));
         let accepted = Value::from(
             &w.node
                 .accept_invite(&human, &body(&json!({"url": url})))
@@ -993,11 +981,7 @@ mod tests {
             .unwrap();
         let digest = HumanDigest::for_tests("t");
         let human = Caller::Human(digest.admit("t").unwrap());
-        answer(
-            &w,
-            200,
-            json!({"status": "open", "expires_at": w.node.now_secs() + 600}),
-        );
+        answer(&w, 200, invite_meta(&made, "open"));
         let accepted = Value::from(
             &w.node
                 .accept_invite(&human, &body(&json!({"url": url, "rejoin": w.group})))
@@ -1025,7 +1009,7 @@ mod tests {
         let made = created(&w, &Caller::Agent, json!({})).await;
         let url = made["url"].as_str().unwrap().to_owned();
         let invite_id = made["invite_id"].as_str().unwrap().to_owned();
-        answer(&w, 200, json!({"status": "exhausted"}));
+        answer(&w, 200, invite_meta(&made, "exhausted"));
         let e = w
             .node
             .accept_invite(&Caller::Agent, &body(&json!({"url": url})))
@@ -1086,11 +1070,7 @@ mod tests {
                 let made = created(w, &Caller::Agent, json!({})).await;
                 let url = made["url"].as_str().unwrap().to_owned();
                 let invite_id = made["invite_id"].as_str().unwrap().to_owned();
-                answer(
-                    w,
-                    200,
-                    json!({"expires_at": made["expires_at"], "status": "open"}),
-                );
+                answer(w, 200, invite_meta(&made, "open"));
                 let answered = w
                     .node
                     .accept_invite(caller, &body(&json!({"url": url})))
@@ -1342,11 +1322,7 @@ mod tests {
         let secret = url.rsplit_once("s=").unwrap().1.to_owned();
         assert!(secret.len() >= 40, "{url}");
         let mut errors = Vec::new();
-        answer(
-            &w,
-            200,
-            json!({"expires_at": made["expires_at"], "status": "open"}),
-        );
+        answer(&w, 200, invite_meta(&made, "open"));
         w.node
             .inspect_invite(&Caller::Agent, &body(&json!({"url": url})))
             .await

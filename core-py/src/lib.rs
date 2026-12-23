@@ -2257,6 +2257,13 @@ fn is_mailbox_id(value: &str) -> bool {
     core::identity::is_mailbox_id(value)
 }
 
+/// Whether `value` is single-line text of 1 to `max` characters (SPEC
+/// §13.1.2), the rule the relay registers an invite's names with.
+#[pyfunction]
+fn is_one_line_text(value: &str, max: usize) -> bool {
+    core::listing::is_one_line_text(value, max)
+}
+
 /// Parses an introduction and runs checks 2 to 6 of ADR-007 Decision 5
 /// against what the recipient knows: its group, the inner message's
 /// `sender`, `instance_id` and `origin`, this identity `me`, the sender
@@ -2535,6 +2542,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(mailbox_id, m)?,
         wrap_pyfunction!(canonical_relay_host, m)?,
         wrap_pyfunction!(is_mailbox_id, m)?,
+        wrap_pyfunction!(is_one_line_text, m)?,
     ] {
         m.add_function(f)?;
     }

@@ -423,7 +423,7 @@ impl RelayError {
     }
 
     /// The client's: no usable answer.
-    fn unanswered(code: RelayCode) -> Self {
+    pub(crate) fn unanswered(code: RelayCode) -> Self {
         Self::Refused {
             code,
             why: None,

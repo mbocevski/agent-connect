@@ -216,12 +216,27 @@ async def test_an_invites_metadata_cant_drive_the_terminal(
     cluster.rest_url = link
     b = await cluster.node("b", serve_api=True)
     refusing.status = 200
-    refusing.answer = dict.fromkeys(
-        ("group_name", "purpose", "inviter_name", "member_count"), CODES["escapes"]
-    ) | {"status": "open"}
+    meta = {
+        "invite_id": invite["invite_id"],
+        "group_name": "Open",
+        "inviter_name": "a",
+        "purpose": "",
+        "expires_at": invite["expires_at"],
+        "max_uses": 1,
+        "uses_left": 1,
+        "member_count": 1,
+        "status": "open",
+        "protocol": 0,
+    }
+    refusing.answer = meta
     result = await asyncio.to_thread(cli, b, "accept", invite["url"])
     assert "Members" in result.output
-    assert not [c for c in result.output if c != "\n" and not c.isprintable()]
+    # One field that isn't an invite's, and the human is shown none of them.
+    for field in meta:
+        refusing.answer = {**meta, field: CODES["escapes"]}
+        result = await asyncio.to_thread(cli, b, "accept", invite["url"])
+        assert (result.exit_code, result.stdout) == (1, ""), field
+        assert result.stderr == "the relay's answer can't be read\n", field
 
 
 @pytest.mark.parametrize("lost", ["application", "commit"])

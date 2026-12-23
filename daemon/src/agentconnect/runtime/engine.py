@@ -120,6 +120,7 @@ from agentconnect.policy import (
     verification_holds,
 )
 from agentconnect.relay import (
+    BAD_RESPONSE,
     CAUGHT_UP,
     DRAIN_KEY,
     NotConnectedError,
@@ -492,6 +493,63 @@ INVITE_MAX_TTL_SECS = 7 * 86_400
 # expiry: an honest invite at the relay's ceiling, seen through a clock an hour
 # slow, is still taken.
 EXPIRY_CLOCK_SKEW_SECS = 3_600
+
+
+INVITE_STATUSES = frozenset({"open", "exhausted", "expired", "revoked"})
+MAX_INVITE_NAME_CHARS = 80
+MAX_INVITE_PURPOSE_CHARS = 500
+MAX_INVITE_USES = 1000
+
+
+INVITE_META_FIELDS = (
+    "invite_id",
+    "group_name",
+    "inviter_name",
+    "purpose",
+    "expires_at",
+    "max_uses",
+    "uses_left",
+    "member_count",
+    "status",
+    "protocol",
+)
+
+
+def _invite_meta(meta: dict[str, Any], invite_id: str) -> dict[str, Any] | None:
+    """The fields SPEC 4.2 gives an invite's public metadata, out of what the
+    relay answered for ``invite_id``: nothing else gets to an agent, an app
+    or a human. None if one is missing, has another type or is past the limit
+    the relay registers it with; ``member_count`` may be missing."""
+
+    def number(key: str, low: int, high: int) -> bool:
+        value = meta.get(key)
+        return type(value) is int and low <= value <= high
+
+    def text(key: str, high: int) -> bool:
+        value = meta.get(key)
+        if not isinstance(value, str):
+            return False
+        try:
+            return ac.is_one_line_text(value, high)
+        except UnicodeEncodeError:  # a lone surrogate
+            return False
+
+    status = meta.get("status")
+    if not (
+        meta.get("invite_id") == invite_id
+        and text("group_name", MAX_INVITE_NAME_CHARS)
+        and text("inviter_name", MAX_INVITE_NAME_CHARS)
+        and (meta.get("purpose") == "" or text("purpose", MAX_INVITE_PURPOSE_CHARS))
+        and number("expires_at", 0, 2**63 - 1)
+        and number("max_uses", 1, MAX_INVITE_USES)
+        and number("uses_left", 0, MAX_INVITE_USES)
+        and ("member_count" not in meta or number("member_count", 0, 2**32 - 1))
+        and isinstance(status, str)
+        and status in INVITE_STATUSES
+        and number("protocol", 0, 0)
+    ):
+        return None
+    return {key: meta[key] for key in INVITE_META_FIELDS if key in meta}
 
 
 def _expiry_ok(meta: dict[str, Any], now: int) -> bool:
@@ -7269,12 +7327,15 @@ class Engine:
         """Parse the URL locally and fetch the public metadata (§6.1)."""
         link = self._link(url)
         try:
-            meta = await self.rest.invite_meta(link.invite_id_b64)
+            answer = await self.rest.invite_meta(link.invite_id_b64)
         except RelayError as e:
             if e.code != "invite_not_open":
                 raise  # it says nothing of the invite: answered as the relay's
             raise DaemonError("invite_not_open", INVITE_WARNING) from None
-        warning = INVITE_WARNING if meta.get("status") in ("exhausted", "revoked") else None
+        meta = _invite_meta(answer, link.invite_id_b64)
+        if meta is None:
+            raise RelayError(BAD_RESPONSE)
+        warning = INVITE_WARNING if meta["status"] in ("exhausted", "revoked") else None
         return {"meta": meta, "warning": warning, "untrusted": True}
 
     async def accept_invite(
