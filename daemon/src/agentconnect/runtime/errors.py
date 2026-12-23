@@ -8,7 +8,6 @@ host it uses.
 from __future__ import annotations
 
 from agentconnect.relay import UNREACHABLE, RelayError
-from agentconnect.runtime.engine import DaemonError
 
 ERROR_STATUS = {
     "bad_request": 400,
@@ -27,6 +26,14 @@ ERROR_STATUS = {
     "rate_limited": 429,
     "relay": 502,
 }
+
+
+class DaemonError(Exception):
+    """A local operation failed; ``code`` is a short machine-readable reason."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ApiError(Exception):
