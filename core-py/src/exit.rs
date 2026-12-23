@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyWeakrefReference;
+use pyo3::types::{PyDict, PyTuple, PyWeakrefReference};
 use pyo3_async_runtimes::TaskLocals;
 use pyo3_async_runtimes::generic::{self, ContextExt, Runtime};
 use pyo3_async_runtimes::tokio::get_runtime;
@@ -421,6 +421,41 @@ impl ContextExt for Reporting {
     }
 }
 
+/// The host's event loop as an awaitable's report sees it.
+///
+/// A host may close its loop before the work it no longer waits for ends:
+/// nobody is left to have the result. The library would print the loop's
+/// refusal as an error.
+#[pyclass(frozen)]
+struct HostLoop(Py<PyAny>);
+
+#[pymethods]
+impl HostLoop {
+    fn create_future<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.0.bind(py).call_method0("create_future")
+    }
+
+    /// What the loop's own method does, but for a closed loop's refusal,
+    /// which is passed over. Any other is raised.
+    #[pyo3(signature = (*args, **kwargs))]
+    fn call_soon_threadsafe(
+        &self,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        let py = args.py();
+        let lp = self.0.bind(py);
+        let Err(e) = lp.call_method("call_soon_threadsafe", args, kwargs) else {
+            return Ok(());
+        };
+        let closed = || lp.call_method0("is_closed")?.is_truthy();
+        if e.is_instance_of::<PyRuntimeError>(py) && closed().unwrap_or(false) {
+            return Ok(());
+        }
+        Err(e)
+    }
+}
+
 /// `fut` as an awaitable of the running event loop, whose end is reported
 /// before the interpreter may exit. `RuntimeError` once it is exiting: the
 /// end could never be reported.
@@ -433,7 +468,9 @@ where
         return Err(PyRuntimeError::new_err("the interpreter is exiting"));
     }
     settle();
-    generic::future_into_py::<Reporting, _, T>(py, fut)
+    let host = HostLoop(pyo3_async_runtimes::get_running_loop(py)?.unbind());
+    let locals = TaskLocals::new(Bound::new(py, host)?.into_any());
+    generic::future_into_py_with_locals::<Reporting, _, T>(py, locals, fut)
 }
 
 #[cfg(test)]
