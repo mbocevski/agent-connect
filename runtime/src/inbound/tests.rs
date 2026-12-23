@@ -710,3 +710,19 @@ fn a_count_that_wasnt_stored_leaves_no_attempts_on_a_later_ask() {
         assert!(!attempts_left(&noted));
     }
 }
+
+/// An event carries a code; an error's own text, which could quote what it
+/// handled, becomes what failed.
+#[test]
+fn a_reported_reason_is_a_code_never_an_errors_text() {
+    for code in ["StorageError", "failure_unrecorded", "not_ported:holds"] {
+        assert_eq!(super::reported(code), code);
+    }
+    for text in ["core: Malformed", "core refused: Malformed"] {
+        assert_eq!(super::reported(text), "CoreError");
+    }
+    let long = "a".repeat(65);
+    for text in ["", "near \"x\": syntax error", "/data/dir", long.as_str()] {
+        assert_eq!(super::reported(text), "InternalError");
+    }
+}

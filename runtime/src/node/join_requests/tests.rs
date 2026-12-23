@@ -912,6 +912,10 @@ impl crate::platform::KeyStore for Locked {
     }
 }
 
+fn poll_once<F: Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    f.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
 /// A request whose invite secret is in a locked keystore waits for the
 /// human to unlock it, uncounted (`_waits_unbounded`): left unacked, with
 /// nothing recorded, and taken once the keystore unlocks.
@@ -943,9 +947,38 @@ async fn a_request_waits_for_a_locked_keystore() {
         crate::inbound::Kind::WaitsUnbounded,
         "{failed:?}"
     );
+    assert_eq!(failed.reason, "KeystoreError", "as the human reads it");
     assert_eq!(w.node.acks_sent(), acks, "left unacked");
     assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 0);
     assert_eq!(count(&w, "SELECT COUNT(*) FROM join_ledger"), 0);
+    // Through the worker: its tries are paced, then it is given up for now,
+    // which the human hears once, not once per try.
+    let timer = crate::platform::ManualTimer::new(Arc::clone(&w.clock));
+    let counter = crate::inbound::Counter::new(&w.node, w.clock.as_ref());
+    let backoff =
+        crate::backoff::Backoff::new(1.0, 1.0, 1.0, Rng::for_test("locked/backoff")).unwrap();
+    let mut worker =
+        crate::inbound::Inbound::new(&w.node, &counter, w.clock.as_ref(), &timer, backoff);
+    let frame = json!({"t": "deliver", "env": env});
+    {
+        let given_up = worker.process(&frame);
+        tokio::pin!(given_up);
+        let mut waits = 0;
+        while poll_once(given_up.as_mut()).is_pending() {
+            waits += 1;
+            assert!(waits < crate::inbound::MAX_TRANSIENT_RETRIES, "given up");
+            timer.advance(std::time::Duration::from_secs(1));
+        }
+        assert_eq!(waits, crate::inbound::MAX_TRANSIENT_RETRIES - 1);
+    }
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT json_extract(data, '$.reason') FROM events WHERE type = 'processing_failed'"
+        ),
+        [[SqlValue::Text("KeystoreError".into())]]
+    );
+    assert_eq!(w.node.acks_sent(), acks, "still unacked");
     keys.locked
         .store(false, std::sync::atomic::Ordering::SeqCst);
     w.node.route_env(&env).await.unwrap();

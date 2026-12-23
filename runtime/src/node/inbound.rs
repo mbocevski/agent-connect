@@ -503,7 +503,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
                 Cause::Exhausted => Failure {
                     kind: Kind::Fails,
                     group_id: None,
-                    reason: "exhausted".into(),
+                    reason: crate::inbound::RETRIES_EXHAUSTED.into(),
                 },
             };
             crate::inbound::fail_frame(self, frame, &failure, exhausted).await
@@ -528,6 +528,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             let group = crate::log::hid_str(failure.group_id.as_deref());
             tracing::warn!(group = %group, reason, "processing_failed");
             self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
+            // The human hears of each give-up, which a backoff paced. Not of
+            // what nothing serves: it is given up at its first try, so
+            // whoever can reach the mailbox could fill the events with it.
+            if !failure.not_served() {
+                let data = crate::json_object! { "reason": crate::inbound::reported(reason) };
+                let group_id = failure.group_id.as_deref();
+                if let Err(e) = self.emit_event(group_id, "processing_failed", None, &data) {
+                    tracing::warn!(reason = %e.reason, "processing_failed_unrecorded");
+                }
+            }
             // What nothing on the node serves (a path not ported yet, or a
             // service that didn't start) fails the same way on every
             // delivery: it waits for the next reconnect there is anyway.
@@ -834,6 +844,53 @@ mod tests {
         f.poll(&mut Context::from_waker(Waker::noop()))
     }
 
+    /// The `processing_failed` events: each one's group, reason and whether
+    /// the agent may see it.
+    fn given_up_events(
+        node: &crate::node::test_support::Native,
+    ) -> Vec<Vec<crate::platform::SqlValue>> {
+        crate::node::test_support::query(
+            node,
+            "SELECT group_id, json_extract(data, '$.reason'), agent_seq IS NOT NULL FROM events \
+             WHERE type = 'processing_failed' ORDER BY seq",
+        )
+    }
+
+    /// The human hears of each message given up for now, with its group if
+    /// it has one, and by a code: an error's own text stays in the log.
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_message_given_up_for_now_is_told_to_the_human_by_a_code() {
+        use crate::platform::SqlValue;
+
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (_dir, node, group) = node_on(clock, Arc::new(crate::platform::TokioTimer));
+        let failure = |group_id: Option<&String>, reason: &str| Failure {
+            kind: Kind::Transient,
+            group_id: group_id.cloned(),
+            reason: reason.into(),
+        };
+        Frames::gave_up(&node, &failure(None, "failure_unrecorded")).await;
+        Frames::gave_up(&node, &failure(Some(&group), "KeystoreError")).await;
+        Frames::gave_up(&node, &failure(Some(&group), "KeystoreError")).await;
+        Frames::gave_up(&node, &failure(None, "database: no such table x")).await;
+        let row = |group_id: Option<&String>, reason: &str| {
+            vec![
+                group_id.map_or(SqlValue::Null, |g| SqlValue::Text(g.clone())),
+                SqlValue::Text(reason.into()),
+                SqlValue::Integer(1),
+            ]
+        };
+        assert_eq!(
+            given_up_events(&node),
+            [
+                row(None, "failure_unrecorded"),
+                row(Some(&group), "KeystoreError"),
+                row(Some(&group), "KeystoreError"),
+                row(None, "InternalError"),
+            ]
+        );
+    }
+
     /// A frame that keeps failing the same way is given up again on every
     /// redelivery: the reconnects it asks for are paced by a backoff that
     /// doubles, so twenty give-ups a second apart make a handful of
@@ -1114,9 +1171,10 @@ mod tests {
             assert_eq!(
                 query(
                     &node,
-                    "SELECT COUNT(*) FROM events WHERE type = 'message_failed'"
+                    "SELECT json_extract(data, '$.reason') FROM events \
+                     WHERE type = 'message_failed'"
                 ),
-                [[SqlValue::Integer(1)]]
+                [[SqlValue::Text("RetriesExhausted".into())]]
             );
         }
     }
@@ -1504,6 +1562,7 @@ mod tests {
             assert_eq!(node.count(&key).unwrap(), 0, "{kind}: never counted");
         }
         assert_eq!(node.acks_sent(), 0, "none acked");
+        assert!(given_up_events(&node).is_empty(), "nor the human told");
         // A join request is served now: handled at once and acked, not
         // given up.
         let timer = ManualTimer::new(Arc::clone(&clock));
