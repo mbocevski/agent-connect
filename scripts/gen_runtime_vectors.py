@@ -1661,10 +1661,7 @@ def valid_cases() -> list[dict[str, Any]]:
     return [
         case("no file: every default", {}),
         case("a wss relay; the host from the URL", {"relay": {"url": "wss://Relay.Example.org"}}),
-        case(
-            "a relay URL with userinfo and a port: the host drops the userinfo",
-            {"relay": {"url": "wss://user@relay.example.org:8443/"}},
-        ),
+        case("a relay URL with a port", {"relay": {"url": "wss://relay.example.org:8443/"}}),
         case("a plain ws relay on loopback", {"relay": {"url": "ws://127.0.0.1:8080"}}),
         case("plain ws to ::1", {"relay": {"url": "ws://[::1]:9000"}}),
         case(
@@ -2013,6 +2010,57 @@ def differential_cases() -> list[dict[str, Any]]:
     ]
     for i, u in enumerate(urls):
         out.append(case(f"relay {i}: {u!r}", {"relay": {"url": u}}))
+    # What an error shows of a refused URL: its scheme, host and port.
+    hidden = [
+        "http://user:pw@relay.example.org:9/x",
+        "http://user:p@w@relay.example.org",
+        "http://user:p/w@relay.example.org",
+        "http://user:p?w@relay.example.org",
+        "http://user:p#w@relay.example.org",
+        "http://relay.example.org/x?t=a",
+        "http://relay.example.org/x#t",
+        "http://relay.example.org/",
+        "http://relay.example.org?",
+        "http://relay.example.org\\x",
+        "http://relay.example.org/x?t=a@b",
+        "http:/user:pw@relay.example.org",
+        "user:pw@relay.example.org",
+        "1http://user:pw@relay.example.org",
+        " wss://user:pw@relay.example.org",
+        "wss://user:pw@[relay.example.org",
+        "wss://user:pw@relay.example.org:0",
+        "wss://user:pw/x@relay.example.org",
+        "http://us\u00e9r:pw@relay.example.org/\u00e9",
+    ]
+    for u in hidden:
+        out.append(case(f"relay, hidden: {u!r}", {"relay": {"url": u}}))
+    for u in [
+        "wss://user:pw%40relay.example.org",
+        "wss://user:pw%2540relay.example.org",
+        "wss://user:pw/x%40relay.example.org",
+        "wss://user:pw#\uff20relay.example.org",
+        "wss://user:pw/relay.example.org",
+        "wss://relay.example.org:0/x%40y",
+    ]:
+        out.append(case(f"relay, hidden: {u!r}", {"relay": {"url": u}}))
+    for u in [
+        "user:pw@relay.example.org",
+        "relay.example.org/x?t=a",
+        "user:pw%40relay.example.org",
+    ]:
+        out.append(case(f"relay host, hidden: {u!r}", {"relay": {"host": u}}))
+        out.append(case(f"directory host, hidden: {u!r}", {"directory": [{"host": u}]}))
+    for u in ["ftp://user:pw@127.0.0.1/x?t=a", "http:///x?t=a"]:
+        out.append(case(f"callback, hidden: {u!r}", {"webhook": {"callback_url": u}}))
+    for u in [
+        "ftp://user:pw@127.0.0.1/",
+        "http://evil.example/?t=a",
+        "http://127.0.0.1:99999/?t=a",
+    ]:
+        out.append(case(f"a2a, hidden: {u!r}", {"a2a": {"local_agent_url": u}}))
+    for u in ["http://user:pw@d.example.org", "https://user:pw@d.example.org\x01"]:
+        entry = {"host": "d.example.org", "keys": [_key(1001)], "url": u}
+        out.append(case(f"directory, hidden: {u!r}", {"directory": [entry]}))
     for i, u in enumerate(
         [
             "http://127.0.0.1:8808/",

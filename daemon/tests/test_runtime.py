@@ -209,21 +209,16 @@ def test_the_embedded_config_reads_no_file_unless_asked(tmp_path: Path) -> None:
 async def test_the_status_shows_the_relay_by_its_origin(
     runtime_api: ModuleType, tmp_path: Path, rng: random.Random, fake_clock: FakeClock
 ) -> None:
-    """The status shows the relay as its scheme and host only: a password or a
-    token in the configured URL reaches neither the human nor the agent."""
+    """The status shows the relay as its scheme and host only: a token
+    in the configured URL reaches neither the human nor the agent."""
     secret = rng.randbytes(6).hex()
-    cases = (
-        (f"ws://agent:pw-{secret}@127.0.0.1:1/v0?token=tok-{secret}", "<redacted>"),
-        (f"ws://127.0.0.1:1/v0?token=tok-{secret}", "ws://127.0.0.1:1"),
-    )
-    for n, (url, shown) in enumerate(cases):
-        made = runtime(
-            runtime_api, tmp_path / str(n), rng, fake_clock, serve_api=False, relay_url=url
-        )
-        async with made as rt:
-            for status in (rt.status(), await rt.agent.status()):
-                assert status["relay"]["url"] == shown
-                assert secret not in json.dumps(status)
+    url = f"ws://127.0.0.1:1/v0?token=tok-{secret}"
+    async with runtime(
+        runtime_api, tmp_path, rng, fake_clock, serve_api=False, relay_url=url
+    ) as rt:
+        for status in (rt.status(), await rt.agent.status()):
+            assert status["relay"]["url"] == "ws://127.0.0.1:1"
+            assert secret not in json.dumps(status)
 
 
 async def test_a_runtime_starts_once_and_stops_idempotently(

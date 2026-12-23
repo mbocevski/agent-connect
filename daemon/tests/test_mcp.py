@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -494,6 +495,12 @@ def test_the_command_refuses_a_bad_setup(command: list[str], tmp_path: Path) -> 
     no_relay = CliRunner().invoke(app, ["mcp", "--data-dir", str(free)])
     assert no_relay.exit_code == 2
     assert "no relay is configured" in no_relay.stderr
+    password = secrets.token_hex(8)
+    login = f"wss://user:{password}@relay.example.org"
+    with_login = CliRunner().invoke(app, ["mcp", "--data-dir", str(free), "--relay", login])
+    assert with_login.exit_code == 2
+    assert "refusing to start: a user name or password, or an @, in relay.url" in with_login.stderr
+    assert password not in with_login.output
 
 
 # -- review regressions -------------------------------------------------------------------

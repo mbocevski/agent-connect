@@ -390,7 +390,8 @@ fn loopback(host: &str) -> bool {
 
 /// `url` is `secure://host…`, or `plain://host…` with a loopback host (as
 /// `agentconnect.config` requires of a relay URL): never plain text to a
-/// relay off this machine.
+/// relay off this machine. A URL with a user name or password is refused, as
+/// neither would be sent, and so is one with an `@` anywhere.
 ///
 /// # Errors
 ///
@@ -403,7 +404,15 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{host_port}")));
+    // An @ after the authority: a password with a / in it, cut in two. A %
+    // may encode an @, and a wide one may stand for it.
+    let shown =
+        if rest[authority.len()..].contains('@') || rest.contains(['%', '\u{fe6b}', '\u{ff20}']) {
+            "<redacted>"
+        } else {
+            host_port
+        };
+    let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{shown}")));
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => host_port.split(':').next().unwrap_or_default(),
@@ -412,6 +421,10 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
         return bad("no host");
     }
     if scheme == secure || (scheme == plain && loopback(host)) {
+        // Anywhere: a password with a `/` in it puts its @ after the host.
+        if url.contains('@') {
+            return bad("a user name or password, or an @, isn't supported");
+        }
         Ok(())
     } else if scheme == plain {
         bad(&format!(

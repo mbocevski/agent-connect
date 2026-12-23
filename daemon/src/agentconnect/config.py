@@ -450,7 +450,10 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "relay.url",
         "relay_url",
         "required",
-        "Relay base URL. `wss://`, or `ws://` for a loopback relay only. A remote relay "
+        "Relay base URL. `wss://`, or `ws://` for a loopback relay only. A user name "
+        "or password in it, or an `@` anywhere, is refused: a relay behind "
+        "basic authentication isn't supported. "
+        "A remote relay "
         "is reached through the HTTP proxy the environment names, if any: the WebSocket "
         "takes `WSS_PROXY`, then `SOCKS_PROXY`, then `HTTPS_PROXY`; REST requests take "
         "`HTTPS_PROXY`, then `ALL_PROXY`. `NO_PROXY` names hosts reached directly (each "
@@ -883,18 +886,55 @@ CONFIG_ENV_EXTRA: tuple[tuple[str, str], ...] = (("AC_CONFIG", "The path of the 
 CONFIG_FIELDS_WITHOUT_KEY = frozenset({"relay_rest_url", "config_root_owned"})
 
 
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
+_HOST_PORT = re.compile(r"(?:[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?")
+
+
+def url_origin(url: str) -> str:
+    """The scheme and host (with its port) of ``url``, only when it is well
+    formed and has no credentials; otherwise a placeholder. An ``@``
+    anywhere after the scheme redacts it: a password may hold ``/``,
+    ``?`` or ``#``, so the authority's end can't be known. The Rust
+    runtime's transport shows a URL the same way (``platform::url_origin``)."""
+    scheme, sep, rest = url.partition("://")
+    if not sep or not _SCHEME.fullmatch(scheme):
+        return "<not a URL>"
+    if "@" in rest:
+        return "<redacted>"
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return f"{scheme}://{authority}" if _HOST_PORT.fullmatch(authority) else "<redacted>"
+
+
+def _host_shown(host: str) -> str:
+    """``host`` as an error quotes it: a placeholder when it holds what only a
+    URL does, so perhaps a password or a token. A ``%`` may encode an ``@``."""
+    return "<redacted>" if re.search("[@%\ufe6b\uff20/\\\\?#]", host) else host
+
+
+def _url_host_shown(url: str, host: str) -> str:
+    """The ``host`` of ``url`` as an error quotes it: a placeholder unless it
+    looks like one, or when an encoded or a wide ``@`` may follow anywhere: then
+    ``host`` may be a user name and a password cut at its ``/``."""
+    if re.search("[%\ufe6b\uff20]", url) or not _HOST_PORT.fullmatch(host):
+        return "<redacted>"
+    return host
+
+
 def _split(url: str, what: str) -> SplitResult:
     """``url`` split, or a :class:`ConfigError` naming ``what``. urlsplit
     drops control characters and surrounding whitespace that the stored URL
     would keep, so a URL with any is refused; and one it can't split (an
     unbalanced ``[`` or ``]``) is refused too."""
     if url != url.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):  # noqa: PLR2004
-        msg = f"{what} must not have control characters or surrounding whitespace: {url!r}"
+        msg = (
+            f"{what} must not have control characters or surrounding whitespace: "
+            f"{url_origin(url)!r}"
+        )
         raise ConfigError(msg)
     try:
         return urlsplit(url)
     except ValueError:
-        msg = f"{what} is not a valid URL: {url!r}"
+        msg = f"{what} is not a valid URL: {url_origin(url)!r}"
         raise ConfigError(msg) from None
 
 
@@ -911,7 +951,11 @@ def _expand(raw: str, what: str) -> Path:
 def _check_relay_url(url: str) -> str:
     parts = _split(url, "relay url")
     if parts.scheme not in ("ws", "wss") or not parts.netloc:
-        msg = f"relay url must be ws:// or wss://, got {url!r}"
+        msg = f"relay url must be ws:// or wss://, got {url_origin(url)!r}"
+        raise ConfigError(msg)
+    # Anywhere: a password with a `/` in it puts its @ after the host.
+    if "@" in url:
+        msg = "a user name or password, or an @, in relay.url (AC_RELAY_URL) isn't supported"
         raise ConfigError(msg)
     if parts.scheme == "ws" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
         msg = "plain ws:// is only allowed for loopback relays"
@@ -940,7 +984,7 @@ def check_callback_url(url: str, allow_remote: bool) -> str:
     parts = _split(url, "webhook callback_url")
     host = parts.hostname
     if parts.scheme not in ("http", "https") or host is None or host == "":
-        msg = f"webhook callback_url must be http:// or https://, got {url!r}"
+        msg = f"webhook callback_url must be http:// or https://, got {url_origin(url)!r}"
         raise ConfigError(msg)
     if "@" in parts.netloc:
         msg = "webhook callback_url must not carry credentials"
@@ -1025,19 +1069,19 @@ def _a2a(data: Mapping[str, Any], base: Path | None) -> dict[str, Any]:
     if url is not None:
         parts = _split(url, "a2a.local_agent_url")
         if parts.scheme not in ("http", "https") or parts.hostname is None or parts.hostname == "":
-            msg = f"a2a.local_agent_url must be http:// or https://, got {url!r}"
+            msg = f"a2a.local_agent_url must be http:// or https://, got {url_origin(url)!r}"
             raise ConfigError(msg)
         if "@" in parts.netloc:
             msg = "a2a.local_agent_url must not carry credentials"
             raise ConfigError(msg)
         if not _is_loopback(parts.hostname):
             # The local agent gets every message and its token: this host only.
-            msg = f"a2a.local_agent_url must be loopback, got {url!r}"
+            msg = f"a2a.local_agent_url must be loopback, got {url_origin(url)!r}"
             raise ConfigError(msg)
         try:
             _ = parts.port
         except ValueError:
-            msg = f"a2a.local_agent_url has an invalid port: {url!r}"
+            msg = f"a2a.local_agent_url has an invalid port: {url_origin(url)!r}"
             raise ConfigError(msg) from None
     uds = _path(table, "local_agent_socket", base)
     if uds is not None and url is None:
@@ -1189,7 +1233,10 @@ def _directory_url(url: str, host: str) -> str:
     parts = _split(url, "directory.url")
     plain = parts.scheme == "http" and parts.hostname is not None and _is_loopback(parts.hostname)
     if parts.scheme != "https" and not plain:
-        msg = f"directory.url must be https:// (or http:// for a loopback directory), got {url!r}"
+        msg = (
+            "directory.url must be https:// (or http:// for a loopback directory), "
+            f"got {url_origin(url)!r}"
+        )
         raise ConfigError(msg)
     if parts.hostname in (None, "") or "@" in parts.netloc or parts.query or parts.fragment:
         msg = f"directory.url for {host} must be a plain base URL"
@@ -1234,7 +1281,7 @@ def _directories(data: Mapping[str, Any]) -> tuple[DirectoryConfig, ...]:
         try:
             host = ac.canonical_relay_host(host_raw)
         except ac.AgentConnectError:
-            msg = f"directory.host {host_raw!r} is not a valid host"
+            msg = f"directory.host {_host_shown(host_raw)!r} is not a valid host"
             raise ConfigError(msg) from None
         texts = _typed(table, "keys", list, [])
         if not 1 <= len(texts) <= MAX_DIRECTORY_KEYS or not all(isinstance(k, str) for k in texts):
@@ -1358,14 +1405,16 @@ def _resolve_relay(values: dict[str, Any]) -> None:
     relay is configured (``Config.require_relay`` rejects that where one is needed)."""
     if values["relay_url"]:
         values["relay_url"] = _check_relay_url(values["relay_url"])
+    shown = _host_shown(values["relay_host"])
     if not values["relay_host"]:
-        # The URL's authority without any userinfo (SPEC 8.1.1).
-        values["relay_host"] = urlsplit(values["relay_url"]).netloc.rpartition("@")[2]
+        # The URL's authority (SPEC 8.1.1): it has no userinfo.
+        values["relay_host"] = urlsplit(values["relay_url"]).netloc
+        shown = _url_host_shown(values["relay_url"], values["relay_host"])
     if values["relay_host"]:
         try:
             values["relay_host"] = ac.canonical_relay_host(values["relay_host"])
         except ac.AgentConnectError:
-            msg = f"relay host {values['relay_host']!r} is not a valid host[:port]"
+            msg = f"relay host {shown!r} is not a valid host[:port]"
             raise ConfigError(msg) from None
 
 

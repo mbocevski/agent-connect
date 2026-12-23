@@ -1,0 +1,1 @@
+- A relay URL with a user name or password (`wss://user:password@relay.example.org`), or an `@` anywhere, is refused at the start, wherever it comes from: `relay.url`, `AC_RELAY_URL`, `agentconnect mcp --relay` or the SDK's `relay`. A relay behind basic authentication isn't supported: before, the login was sent to the relay as an `Authorization` header.

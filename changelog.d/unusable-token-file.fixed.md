@@ -1,0 +1,1 @@
+- `agentconnect daemon run` says in one line why it can't use a token file or the card keys file, and exits with 2: a token file in the data directory that other users can read, another user's data directory, or an `a2a.local_agent_token_file` or `a2a.card_keys_file` that is missing or malformed. It used to end with a traceback.

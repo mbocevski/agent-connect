@@ -150,8 +150,8 @@ fn a_knock_groups_purpose_is_hidden() {
     hides(&format!("{decision:?}"));
 }
 
-/// A configured URL may carry a password, a token or a secret (the relay's
-/// userinfo or query, a callback's query): the configuration prints each
+/// A configured URL may carry a token or a secret (the relay's query, a
+/// callback's query): the configuration prints each
 /// URL as its origin only, and none of them.
 #[test]
 fn a_configured_urls_credentials_are_hidden() {
@@ -161,7 +161,7 @@ fn a_configured_urls_credentials_are_hidden() {
     let mut tables = serde_json::Map::new();
     tables.insert(
         "relay".into(),
-        json!({"url": format!("wss://user:{PLANTED}@relay.example.org/?token={PLANTED}")}),
+        json!({"url": format!("wss://relay.example.org/?token={PLANTED}")}),
     );
     tables.insert(
         "webhook".into(),

@@ -110,6 +110,10 @@ and both user IDs. An a2a-sdk agent on Starlette serves a socket with
 | `frame_text` | `true` | Put the SPEC §10.1 notice in front of the message as its first text part. The group's safety policy can also turn it off for one group (`frame_text` in [safety.md](../safety.md#settings)); the notice is added only when both are on. |
 | `reply_timeout` | `600` | Seconds a facade request waits for the first reply from the group. |
 
+The daemon refuses to start, and says why in one line, when it can't read the
+token file or the card keys file, or when their content isn't what it should be:
+UTF-8 text for the token, JSON for the keys.
+
 Peer messages can't change any of these, nor the token sent to the local
 agent.
 

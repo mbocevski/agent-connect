@@ -83,6 +83,7 @@ from agentconnect.adapter import (
     Sender,
 )
 from agentconnect.clock import Clock, unix_seconds
+from agentconnect.config import ConfigError
 from agentconnect.isolation import facade_uids, receiver_uids, resolve_gid, restricted_receiver_uids
 from agentconnect.sockets import PeerMismatchError, receiver_async_transport
 from agentconnect.tasks import cancel_and_wait
@@ -178,10 +179,8 @@ class A2AOptions:
 
     @staticmethod
     def from_config(config: Config) -> A2AOptions:
-        token = None
-        if config.a2a_local_agent_token_file is not None:
-            text = config.a2a_local_agent_token_file.read_text(encoding="utf-8").strip()
-            token = text or None
+        file = config.a2a_local_agent_token_file
+        token = None if file is None else _read_token(file)
         return A2AOptions(
             local_agent_url=config.a2a_local_agent_url,
             local_agent_socket=config.a2a_local_agent_socket,
@@ -973,6 +972,18 @@ def _endpoint(url: str) -> tuple[str, str, int | None] | None:
         return None
     default = {"http": 80, "https": 443}.get(parts.scheme)
     return parts.scheme, (parts.hostname or "").lower(), port or default
+
+
+def _read_token(file: Path) -> str | None:
+    """The local agent's token in ``file``, ``None`` if it's empty."""
+    try:
+        return file.read_text(encoding="utf-8").strip() or None
+    except OSError as e:
+        why = f"can't be read: {e.strerror}"
+    except UnicodeDecodeError:  # its text quotes the file
+        why = "isn't UTF-8 text"
+    msg = f"a2a.local_agent_token_file {file} {why}"
+    raise ConfigError(msg)
 
 
 def _origin(url: str) -> str:

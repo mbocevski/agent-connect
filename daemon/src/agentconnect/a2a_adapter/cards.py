@@ -34,6 +34,7 @@ from jwt import PyJWK
 from jwt.exceptions import PyJWKError, PyJWTError
 from jwt.utils import base64url_decode
 
+from agentconnect.config import ConfigError
 from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads
 from agentconnect.schemas import MAX_SIGNATURES
 
@@ -44,10 +45,16 @@ BEARER = "agentconnectBearer"
 
 
 def load_jwks(path: Path | None) -> dict[str, PyJWK]:
-    """The pinned card-signing keys, by ``kid``."""
+    """The pinned card-signing keys, by ``kid``. A file that doesn't load is
+    a :class:`ConfigError`, in the Rust node's words."""
     if path is None:
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        why = "it can't be read" if isinstance(e, OSError) else "it isn't JSON"
+        msg = f"the card keys file {path} didn't load: {why}"
+        raise ConfigError(msg) from None
     keys: dict[str, PyJWK] = {}
     for jwk in data.get("keys", []) if isinstance(data, dict) else []:
         if not isinstance(jwk, dict) or not isinstance(jwk.get("kid"), str):

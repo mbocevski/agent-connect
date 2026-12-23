@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import secrets
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast, override
@@ -124,6 +125,21 @@ def test_relay_display_name_and_an_explicit_config_file(tmp_path: Path) -> None:
     with pytest.raises(AgentConnectError, match="relay") as e:
         configure(relay="http://not-a-websocket")
     assert e.value.code == "bad_config"
+
+
+def test_a_refused_relay_is_shown_without_its_password() -> None:
+    pw = secrets.token_hex(8)
+    with pytest.raises(AgentConnectError, match="got '<redacted>'") as e:
+        configure(relay=f"http://u:{pw}@relay.example.org")
+    assert pw not in str(e.value)
+
+
+def test_a_relay_with_a_login_is_refused() -> None:
+    pw = secrets.token_hex(8)
+    with pytest.raises(AgentConnectError, match="isn't supported") as e:
+        configure(relay=f"wss://u:{pw}@relay.example.org")
+    assert e.value.code == "bad_config"
+    assert pw not in str(e.value)
 
 
 def test_a_relay_is_required() -> None:
