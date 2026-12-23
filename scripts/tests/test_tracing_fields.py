@@ -76,6 +76,8 @@ CODE_FIELDS = {
     "pid",
     "pinned",
     "port",
+    # Where in a file an entry is, counted from 1: a number.
+    "position",
     "problem",
     "r#type",
     "reason",

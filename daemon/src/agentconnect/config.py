@@ -635,7 +635,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "a2a.card_keys_file",
         "a2a_card_keys_file",
         "none",
-        "A JWKS file with the public keys you trust to sign Agent Cards.",
+        "A JWKS file with the public keys you trust to sign Agent Cards. On the Rust runtime"
+        " (ADR-011), a file without a usable key stops the start: remove the setting to pin no"
+        " keys. An entry it can't use next to a usable key is logged (`card_key_not_used`).",
     ),
     ConfigKey(
         "a2a.facade_port",

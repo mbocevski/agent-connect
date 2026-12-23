@@ -1815,7 +1815,8 @@ mod tests {
 
     /// A card signed with a pinned key (`a2a.card_keys_file`) is delivered;
     /// the same card changed after it was signed is dropped as
-    /// `bad_signature`, with its audit row; an unsigned one isn't checked.
+    /// `bad_signature`, with its audit row; an unsigned one isn't checked. The
+    /// file's entries that pin nothing don't change that, and each is logged.
     #[tokio::test]
     async fn a_card_signed_with_a_pinned_key_is_delivered_and_a_bad_one_dropped() {
         use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
@@ -1824,18 +1825,41 @@ mod tests {
             .unwrap();
         let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
         let b64 = agentconnect_core::encoding::b64;
-        let jwks = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1",
-            "x": b64(key.public_key().as_ref())}]});
+        let x = b64(key.public_key().as_ref());
+        let jwks = json!({"keys": [
+            {"kty": "OKP", "crv": "Ed25519", "x": x},
+            {"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": x},
+            "k1",
+        ]});
         let keys_dir = tempfile::tempdir().unwrap();
         let keys_file = keys_dir.path().join("card-keys.json");
         std::fs::write(&keys_file, jwks.to_string()).unwrap();
         let clock = Arc::new(crate::platform::FakeClock::new(
             std::time::Duration::from_hours(482_136),
         ));
+        let logged = crate::node::test_support::log_records();
         let (_dir, node, group) = crate::node::test_support::node_configured(
             clock,
             Arc::new(crate::platform::TokioTimer),
             |cfg| cfg.a2a_card_keys_file = Some(keys_file.clone()),
+        );
+        let warned: Vec<_> = logged
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.event == "card_key_not_used")
+            .map(|r| (r.level, r.fields.clone()))
+            .collect();
+        let entry = |n: u64, why: &str| {
+            let fields = vec![
+                ("position".to_owned(), json!(n)),
+                ("reason".to_owned(), json!(why)),
+            ];
+            (tracing::Level::WARN, fields)
+        };
+        assert_eq!(
+            warned,
+            [entry(1, "it has no `kid`"), entry(3, "it isn't an object"),]
         );
         let card = json!({"name": "Peer", "description": "d", "version": "1"});
         let canonical =

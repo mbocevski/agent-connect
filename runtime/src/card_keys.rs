@@ -9,6 +9,11 @@
 //! are left out; a later key of the same `kid` wins. What makes the Python's
 //! loader raise (and so its daemon not start) is an error here too.
 //!
+//! Deliberately stricter than the Python, which starts and checks no card's
+//! signature: a document that isn't an object with a `keys` list, or that
+//! gives no key this runtime can verify with, is an error. Next to a usable
+//! key, each entry that isn't used is logged ([`Unused`]).
+//!
 //! [`CardKeys::status`] is `cards.signature_status`: `unsigned`,
 //! `unverified` (no signature names a pinned key), `verified` (one checks
 //! out) or `invalid`. A signature is checked as a2a's verifier and `PyJWT`'s
@@ -19,8 +24,8 @@
 //!
 //! The keys verify with `aws-lc-rs`, which has no Ed448: a pinned Ed448 key
 //! is kept (so a card it signed is `invalid`, never `unverified`) but never
-//! verifies, and nor does an RSA key under 2048 bits or over 8192, which the
-//! Python accepts. A key file holding private key material (`d`) is refused.
+//! verifies, and nor does an RSA key under 2048 bits or over 8192, or with an
+//! exponent over 33 bits, which the Python accepts. A key file holding private key material (`d`) is refused.
 //! Those differences are deliberate, and each fails closed.
 
 use std::collections::BTreeMap;
@@ -41,6 +46,10 @@ pub const ALGORITHMS: [&str; 9] = [
     "ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "EdDSA",
 ];
 
+/// The longest RSA exponent `aws-lc` verifies with: it refuses a longer one,
+/// which would let a key make each check slow.
+const MAX_EXPONENT_BITS: usize = 33;
+
 /// `PyJWT`'s default algorithms (`get_default_algorithms`, with
 /// `cryptography`): a `PyJWK` names one of these, or isn't built.
 const PYJWT: [&str; 16] = [
@@ -48,19 +57,32 @@ const PYJWT: [&str; 16] = [
     "ES521", "ES512", "PS256", "PS384", "PS512", "EdDSA",
 ];
 
-/// Why the keys file can't be used: the Python's loader raises on it, and
-/// its daemon doesn't start.
+/// Why the keys file can't be used: the Python's loader raises on it, or
+/// would pin nothing with it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KeysError {
     /// The file can't be read, or isn't UTF-8.
-    #[error("the card keys file can't be read: {0}")]
+    #[error("it can't be read: {0}")]
     Unreadable(String),
     /// The file isn't JSON.
-    #[error("the card keys file isn't JSON")]
+    #[error("it isn't JSON")]
     NotJson,
-    /// Its `keys` isn't something the Python's loader can iterate.
-    #[error("the card keys file's `keys` isn't a list")]
+    /// The document isn't an object.
+    #[error("it isn't a JSON object with a `keys` list")]
+    NotAnObject,
+    /// It has no `keys`.
+    #[error("it has no `keys` list")]
+    NoKeys,
+    /// Its `keys` isn't a list.
+    #[error("its `keys` isn't a list")]
     NotAList,
+    /// Its `keys` has no entry.
+    #[error("its `keys` list is empty")]
+    Empty,
+    /// None of its entries is a key this runtime can verify with: the first
+    /// one, and why.
+    #[error("it holds no usable key ({0})")]
+    NoUsableKey(Unused),
     /// A key names an algorithm `PyJWT` can't build a key for at all.
     #[error("a card key's `alg` can't be used: {0}")]
     BadAlgorithm(String),
@@ -74,6 +96,17 @@ pub enum KeysError {
         /// The private member found.
         member: &'static str,
     },
+}
+
+/// An entry of the file that no card's signature is verified with. It says
+/// where it is and why, and nothing the entry holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("entry {entry}: {reason}")]
+pub struct Unused {
+    /// Its place in `keys`, counted from 1.
+    pub entry: usize,
+    /// Why it isn't used.
+    pub reason: &'static str,
 }
 
 /// A pinned key: the algorithm `PyJWK` bound it to, and, when this runtime
@@ -136,22 +169,26 @@ pub enum Status {
 #[derive(Debug, Default)]
 pub struct CardKeys {
     keys: BTreeMap<String, Pinned>,
+    unused: Vec<Unused>,
 }
 
 impl CardKeys {
-    /// The keys of the file at `path` (`cards.load_jwks`): none without one.
+    /// The keys of the file at `path` (`cards.load_jwks`). Each entry that
+    /// isn't used is logged.
     ///
     /// # Errors
     ///
-    /// [`KeysError`]: what makes the Python's loader raise, and a private key.
-    pub fn load(path: Option<&std::path::Path>) -> Result<Self, KeysError> {
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
+    /// [`KeysError`]: what makes the Python's loader raise, a private key, and
+    /// a file without a usable key.
+    pub fn load(path: &std::path::Path) -> Result<Self, KeysError> {
         let text = std::fs::read(path).map_err(|e| KeysError::Unreadable(e.kind().to_string()))?;
         let text =
             std::str::from_utf8(&text).map_err(|_| KeysError::Unreadable("not UTF-8".into()))?;
-        Self::parse(text)
+        let keys = Self::parse(text)?;
+        for Unused { entry, reason } in &keys.unused {
+            tracing::warn!(position = entry, reason, "card_key_not_used");
+        }
+        Ok(keys)
     }
 
     /// The keys of the JWKS document `text`.
@@ -161,19 +198,23 @@ impl CardKeys {
     /// [`KeysError`].
     pub fn parse(text: &str) -> Result<Self, KeysError> {
         let data: Value = serde_json::from_str(text).map_err(|_| KeysError::NotJson)?;
-        let mut keys = BTreeMap::new();
         let Value::Object(data) = data else {
-            return Ok(Self { keys });
+            return Err(KeysError::NotAnObject);
         };
-        // `for jwk in data.get("keys", [])`: a dict or a string iterates
-        // keys or characters, none of them a key; anything else raises.
-        let entries: &[Value] = match data.get("keys") {
+        let entries = match data.get("keys") {
             Some(Value::Array(items)) => items,
-            None | Some(Value::Object(_) | Value::String(_)) => &[],
+            None => return Err(KeysError::NoKeys),
             Some(_) => return Err(KeysError::NotAList),
         };
-        for jwk in entries {
-            let Value::Object(jwk) = jwk else { continue };
+        // Each `kid`'s key with the entry it came from.
+        let mut keys: BTreeMap<String, (usize, Pinned)> = BTreeMap::new();
+        let mut unused = Vec::new();
+        for (entry, jwk) in (1..).zip(entries) {
+            let mut skip = |entry, reason| unused.push(Unused { entry, reason });
+            let Value::Object(jwk) = jwk else {
+                skip(entry, "it isn't an object");
+                continue;
+            };
             // Before anything else: a file for verifying holds no private
             // key material, whatever the key (deliberately stricter than
             // the Python, which uses an EC or OKP key's public half).
@@ -185,16 +226,46 @@ impl CardKeys {
                 });
             }
             let Some(Value::String(kid)) = jwk.get("kid") else {
+                skip(entry, "it has no `kid`");
                 continue;
             };
             if jwk.get("kty").and_then(Value::as_str) == Some("oct") {
-                continue; // symmetric keys are refused, see ALGORITHMS
+                // Refused, see ALGORITHMS.
+                skip(entry, "it is a symmetric key");
+                continue;
             }
-            if let Some(pinned) = pyjwk(jwk)? {
-                keys.insert(kid.clone(), pinned);
+            let Some(pinned) = pyjwk(jwk)? else {
+                skip(entry, "it isn't a public key that can be read");
+                continue;
+            };
+            if let Some((earlier, _)) = keys.insert(kid.clone(), (entry, pinned)) {
+                skip(earlier, "a later entry has the same `kid`");
             }
         }
-        Ok(Self { keys })
+        // Kept all the same: a card one of these signed is refused, never
+        // taken for one signed with a key that isn't pinned.
+        unused.extend(
+            keys.values()
+                .filter(|(_, pinned)| pinned.verifier.is_none())
+                .map(|(entry, _)| Unused {
+                    entry: *entry,
+                    reason: "its algorithm or size isn't supported",
+                }),
+        );
+        unused.sort_by_key(|u| u.entry);
+        if keys.values().all(|(_, pinned)| pinned.verifier.is_none()) {
+            return Err(unused
+                .first()
+                .map_or(KeysError::Empty, |first| KeysError::NoUsableKey(*first)));
+        }
+        let keys = keys.into_iter().map(|(kid, (_, key))| (kid, key)).collect();
+        Ok(Self { keys, unused })
+    }
+
+    /// The entries no card's signature is verified with, in the file's order.
+    #[must_use]
+    pub fn unused(&self) -> &[Unused] {
+        &self.unused
     }
 
     /// Whether no key is pinned: then no card's signature is checked.
@@ -409,6 +480,9 @@ fn pyjwk(jwk: &serde_json::Map<String, Value>) -> Result<Option<Pinned>, KeysErr
                 return Ok(None);
             }
             match rsa(jwk) {
+                // PS512 isn't in the allowlist: no card's signature is
+                // checked with it.
+                Some(_) if !ALGORITHMS.contains(&alg.as_str()) => None,
                 Some(loaded) => loaded.verifier(),
                 None => return Ok(None),
             }
@@ -462,7 +536,8 @@ fn inferred(jwk: &serde_json::Map<String, Value>) -> Option<&'static str> {
 }
 
 /// An RSA public key as `cryptography` takes its numbers (`e` at least 3,
-/// below `n`, odd; `n` odd); usable here only from 2048 to 8192 bits.
+/// below `n`, odd; `n` odd); usable here only from 2048 to 8192 bits, with
+/// an exponent of at most [`MAX_EXPONENT_BITS`].
 /// `None` when `PyJWT` can't build it; `Some(None)` when it can but this
 /// runtime can't verify with it.
 fn rsa(jwk: &serde_json::Map<String, Value>) -> Option<Loaded> {
@@ -477,8 +552,8 @@ fn rsa(jwk: &serde_json::Map<String, Value>) -> Option<Loaded> {
     if less(&e, &[3]) || !less(&e, &n) || !odd(&e) || !odd(&n) {
         return None;
     }
-    let bits = n.len() * 8 - n.first().map_or(8, |b| b.leading_zeros() as usize);
-    if !(2048..=8192).contains(&bits) {
+    let bits = |v: &[u8]| v.len() * 8 - v.first().map_or(8, |b| b.leading_zeros() as usize);
+    if !(2048..=8192).contains(&bits(&n)) || bits(&e) > MAX_EXPONENT_BITS {
         return Some(Loaded::Unusable);
     }
     Some(Loaded::Usable(Verifier::Rsa { n, e }))
@@ -621,8 +696,7 @@ mod tests {
 
     /// Each key type with each of its private members is refused, naming
     /// its kid and the member, never the material; the same key without
-    /// them loads (or is left out, as the Python leaves out what it can't
-    /// build), never refused.
+    /// them isn't refused for that.
     #[test]
     fn a_key_with_private_members_is_refused_whatever_its_type() {
         let public: [(&str, Value); 4] = [
@@ -641,7 +715,13 @@ mod tests {
             let mut key = key.as_object().unwrap().clone();
             key.insert("kid".into(), json!(format!("{kty}-1")));
             let doc = |key: &serde_json::Map<String, Value>| json!({"keys": [key]}).to_string();
-            assert!(CardKeys::parse(&doc(&key)).is_ok(), "{kty}: public only");
+            assert!(
+                !matches!(
+                    CardKeys::parse(&doc(&key)),
+                    Err(KeysError::PrivateKey { .. })
+                ),
+                "{kty}: public only"
+            );
             let members: &[&'static str] = match kty {
                 "RSA" => &["d", "p", "q", "dp", "dq", "qi"],
                 "oct" => &["k"],
@@ -675,6 +755,75 @@ mod tests {
                 member: "d",
             }
         );
+    }
+
+    /// A file with a usable key says of each entry that isn't used where it
+    /// is and why, in the file's order: one replaced by a later key of its
+    /// `kid`, and one kept that this runtime can't verify with, too.
+    #[test]
+    fn each_entry_that_isnt_used_is_told_with_its_place_and_reason() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+        let key = |label: &str, kid: &str| {
+            let seed: [u8; 32] = agentconnect_core::Rng::for_test(label).array().unwrap();
+            let ed = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+            json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
+                "x": b64url(ed.public_key().as_ref())})
+        };
+        // Built by the Python, and too short to verify with here.
+        let short = |kid: &str| {
+            let n = b64url(&[&[0x81_u8][..], &[1; 31]].concat());
+            json!({"kty": "RSA", "kid": kid, "n": n, "e": "AQAB"})
+        };
+        let doc = json!({"keys": [
+            key("old", "twice"),
+            short("short"),
+            {"kty": "oct", "kid": "hs"},
+            key("new", "twice"),
+            {"kty": "XYZ", "kid": "unknown"},
+        ]});
+        let keys = CardKeys::parse(&doc.to_string()).unwrap();
+        let unused = [
+            (1, "a later entry has the same `kid`"),
+            (2, "its algorithm or size isn't supported"),
+            (3, "it is a symmetric key"),
+            (5, "it isn't a public key that can be read"),
+        ];
+        assert_eq!(
+            keys.unused,
+            unused.map(|(entry, reason)| Unused { entry, reason })
+        );
+        let pinned: Vec<_> = keys.algorithms().map(|(kid, _)| kid).collect();
+        assert_eq!(pinned, ["short", "twice"]);
+
+        // The last key of a `kid` counts: a usable one it replaced doesn't.
+        let doc = json!({"keys": [key("old", "twice"), short("twice")]});
+        assert_eq!(
+            CardKeys::parse(&doc.to_string()).unwrap_err(),
+            KeysError::NoUsableKey(Unused {
+                entry: 1,
+                reason: "a later entry has the same `kid`"
+            })
+        );
+    }
+
+    /// An RSA key bound to an algorithm outside the allowlist can't verify any
+    /// card, however good the key: alone in a file, it is no usable key. The
+    /// same key is one under each RSA algorithm of the allowlist.
+    #[test]
+    fn a_key_for_an_algorithm_no_card_may_use_isnt_usable() {
+        let n = b64url(&[&[0x81_u8][..], &[1; 255]].concat());
+        for alg in PYJWT.iter().filter(|a| a.starts_with(['R', 'P'])) {
+            let doc = json!({"keys": [
+                {"kty": "RSA", "kid": "k", "alg": alg, "n": n, "e": "AQAB"},
+            ]});
+            let refused = CardKeys::parse(&doc.to_string()).err();
+            let expected = (!ALGORITHMS.contains(alg)).then_some(KeysError::NoUsableKey(Unused {
+                entry: 1,
+                reason: "its algorithm or size isn't supported",
+            }));
+            assert_eq!(refused, expected, "{alg}");
+        }
+        assert!(!ALGORITHMS.contains(&"PS512"), "one of them is refused");
     }
 
     /// The keys' debug output names their algorithms, never their material.

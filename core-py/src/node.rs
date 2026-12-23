@@ -193,7 +193,11 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
             PyPermissionError::new_err(e.to_string())
         }
         NodeError::Tokens(e @ TokenError::Io(_)) => PyOSError::new_err(e.to_string()),
-        NodeError::CardKeys(e) => PyValueError::new_err(card_keys_reason(e)),
+        NodeError::CardKeys { path, reason } => PyValueError::new_err(format!(
+            "the card keys file {} didn't load: {}",
+            path.display(),
+            card_keys_reason(reason)
+        )),
         // The keystore's own words: its kind, never a key, a name or a path.
         NodeError::Keystore(e) => PyRuntimeError::new_err(e.to_string()),
     }
@@ -202,16 +206,20 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
 /// Why the card keys file didn't load, in our own words: what to fix, never
 /// anything read from the file (a key's `kid` among it).
 fn card_keys_reason(e: &KeysError) -> String {
-    let why = match e {
+    match e {
         KeysError::Unreadable(_) => "it can't be read".to_owned(),
-        KeysError::NotJson => "it isn't JSON".to_owned(),
-        KeysError::NotAList => "its `keys` isn't a list".to_owned(),
         KeysError::BadAlgorithm(_) => "a key's `alg` can't be used".to_owned(),
         KeysError::PrivateKey { member, .. } => {
             format!("a key holds private key material (`{member}`): pin public keys only")
         }
-    };
-    format!("the card keys file didn't load: {why}")
+        // An entry's place and what is wrong with it, nothing it holds.
+        KeysError::NotJson
+        | KeysError::NotAnObject
+        | KeysError::NoKeys
+        | KeysError::NotAList
+        | KeysError::Empty
+        | KeysError::NoUsableKey(_) => e.to_string(),
+    }
 }
 
 /// `text` with each of the config's URL values shown as the transport's

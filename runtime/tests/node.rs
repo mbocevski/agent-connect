@@ -638,7 +638,7 @@ async fn a_node_that_cant_open_releases_the_data_directory() {
 
 /// A pinned card keys file (`a2a.card_keys_file`) the Python runtime can't
 /// load stops the start here too, as does one holding a private key; the
-/// data directory is released. One with no usable key starts.
+/// data directory is released.
 #[tokio::test]
 async fn a_card_keys_file_that_cant_be_used_stops_the_start() {
     use agentconnect_runtime::card_keys::KeysError;
@@ -668,16 +668,66 @@ async fn a_card_keys_file_that_cant_be_used_stops_the_start() {
         let mut cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
         cfg.a2a_card_keys_file = Some(path.clone());
         match open(&cfg, &keys, &clock) {
-            Err(NodeError::CardKeys(e)) => assert!(expected(&e), "{path:?}: {e}"),
+            Err(NodeError::CardKeys { reason: e, .. }) => assert!(expected(&e), "{path:?}: {e}"),
             other => panic!("{path:?}: {other:?}"),
         }
         assert!(!DataDirLock::probe(dir.path()).unwrap().0, "released");
     }
+}
+
+/// A card keys file that pins nothing stops the start, where the Python
+/// runtime would start and check no card's signature: the error names the
+/// file and what is wrong with it. Without the setting, nothing is pinned and
+/// the node starts.
+#[tokio::test]
+async fn a_card_keys_file_without_a_usable_key_stops_the_start() {
+    let (dir, keys) = fixture();
+    let clock = clock();
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("card-keys.json");
     let mut cfg = config(dir.path(), Some("ws://127.0.0.1:9"));
-    cfg.a2a_card_keys_file = Some(file(
-        "empty.json",
-        br#"{"keys": [{"kty": "RSA", "kid": "no-modulus", "e": "AQAB"}]}"#,
-    ));
+    cfg.a2a_card_keys_file = Some(path.clone());
+    let short = r#"{"keys": [{"kty": "RSA", "kid": "hunter2", "n": "gQ", "e": "Aw"}]}"#;
+    for (text, why) in [
+        (r#"["keys"]"#, "it isn't a JSON object"),
+        (r#""keys""#, "it isn't a JSON object"),
+        (r#"{"kyes": []}"#, "it has no `keys` list"),
+        (r#"{"keys": {"hunter2": {}}}"#, "its `keys` isn't a list"),
+        (r#"{"keys": "hunter2"}"#, "its `keys` isn't a list"),
+        (r#"{"keys": null}"#, "its `keys` isn't a list"),
+        (r#"{"keys": []}"#, "its `keys` list is empty"),
+        (
+            r#"{"keys": ["hunter2"]}"#,
+            "no usable key (entry 1: it isn't an object)",
+        ),
+        (
+            r#"{"keys": [{"kty": "OKP"}, 1]}"#,
+            "no usable key (entry 1: it has no `kid`)",
+        ),
+        (
+            r#"{"keys": [{"kty": "oct", "kid": "hunter2"}]}"#,
+            "no usable key (entry 1: it is a symmetric key)",
+        ),
+        (
+            r#"{"keys": [{"kty": "RSA", "kid": "hunter2", "e": "AQAB"}]}"#,
+            "no usable key (entry 1: it isn't a public key that can be read)",
+        ),
+        (
+            short,
+            "no usable key (entry 1: its algorithm or size isn't supported)",
+        ),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let refused = match open(&cfg, &keys, &clock) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("{text}: the node opened"),
+        };
+        assert!(refused.contains(why), "{text}: {refused}");
+        assert!(refused.contains(&path.display().to_string()), "{refused}");
+        assert!(!refused.contains("hunter2"), "{refused}");
+        assert!(!DataDirLock::probe(dir.path()).unwrap().0, "released");
+    }
+    cfg.a2a_card_keys_file = None;
     open(&cfg, &keys, &clock).unwrap().stop().await;
 }
 
