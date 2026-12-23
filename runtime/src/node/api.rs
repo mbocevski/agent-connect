@@ -40,7 +40,7 @@ use crate::isolation::PeerGate;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::tokens::{Human, Presented};
 
-use super::{Node, lock};
+use super::Node;
 
 /// What the open's check found of the separate-OS-user mode
 /// (`PeerGate`): whether standing rules count (`RuleService.active`: the
@@ -222,23 +222,6 @@ fn refuse(status: u16, code: &str, message: &str) -> ApiError {
 fn internal(reason: &str) -> ApiError {
     tracing::warn!(reason, "api_internal");
     refuse(500, "internal", "internal error")
-}
-
-/// An adapter's own call among those the stop waits for, off the count
-/// however it ends.
-struct AdapterCall<'a>(&'a tokio::sync::watch::Sender<usize>);
-
-impl<'a> AdapterCall<'a> {
-    fn new(calls: &'a tokio::sync::watch::Sender<usize>) -> Self {
-        calls.send_modify(|n| *n += 1);
-        Self(calls)
-    }
-}
-
-impl Drop for AdapterCall<'_> {
-    fn drop(&mut self) {
-        self.0.send_modify(|n| *n -= 1);
-    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -433,15 +416,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         call: impl FnOnce() -> Result<R, ApiError>,
     ) -> Result<R, ApiError> {
         let stopped = || refuse(503, "busy", "the node is stopped");
-        let _counted = {
-            // Under the lock the stop takes the databases under: it either
-            // sees this call, or this call finds them gone.
-            let open = lock(&self.databases);
-            if open.is_none() {
-                return Err(stopped());
-            }
-            AdapterCall::new(&self.host_calls)
-        };
+        let _lent = self.lend().ok_or_else(stopped)?;
         call().map_err(|e| {
             // The stop took the databases before the call did.
             if e.code == "internal" && self.databases().is_none() {
