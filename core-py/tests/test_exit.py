@@ -59,6 +59,7 @@ class Loop(asyncio.SelectorEventLoop):
     armed = False
     kept = None  # a list once the loop comes round to nothing more
     closed = None  # an event once a thread's call only comes when it's closed
+    refuses = False  # whether a thread's call fails, with the loop open
 
     def close(self):
         super().close()
@@ -73,6 +74,8 @@ class Loop(asyncio.SelectorEventLoop):
         if self.closed is not None and threading.current_thread() is not threading.main_thread():
             kept.set()
             self.closed.wait()
+        if self.refuses and threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("refused")
         # The loop has the callback before the calling thread has returned.
         handle = super().call_soon_threadsafe(*args, **kwargs)
         if self.armed and threading.current_thread() is not threading.main_thread():
@@ -110,6 +113,19 @@ class Face:
 
     async def _close(self):
         pass
+
+
+class Said:  # tells when a refusal is written to it, and passes it on
+    def __init__(self, to):
+        self.to = to
+
+    def write(self, text):
+        self.to.write(text)
+        if "refused" in text:
+            kept.set()
+
+    def flush(self):
+        self.to.flush()
 
 
 logged = threading.Event()
@@ -159,7 +175,8 @@ async def main():
     # thread does: `release` has neither, so only the awaitable's end does.
     assert case == "release" or ac.forward_node_logs(sink)
     # A stop waits for an adapter's thread, which the case would hold.
-    adapters = [] if case in ("stopped", "release") else [Face()]
+    without = ("stopped", "release", "late stop", "late take", "refused")
+    adapters = [] if case in without else [Face()]
     await node.start_with_adapters(adapters, deliveries=True)
     if case in ("log", "stuck"):
         return log()
@@ -183,6 +200,18 @@ async def main():
         # The adapter's close comes to a loop that is closed by then.
         loop.closed = threading.Event()
         stopping = asyncio.ensure_future(node.stop(flush=0))
+        kept.wait()
+        return
+    if case in ("late stop", "late take"):
+        # The result comes to a loop that is closed by then.
+        loop.closed = threading.Event()
+        late = node.stop(flush=0) if case == "late stop" else node.delivery_queue().take()
+        kept.wait()
+        return
+    if case == "refused":
+        # The loop is open and doesn't take the result.
+        loop.refuses, sys.stderr = True, Said(sys.stderr)
+        late = node.stop(flush=0)
         kept.wait()
         return
     if case == "release":
@@ -301,6 +330,8 @@ def test_the_exit_waits_for_a_thread_that_is_inside_python(tmp_path: Path, case:
         ("cancelled", 0),
         ("unclosed", 0),
         ("closed", 0),
+        ("late stop", 0),
+        ("late take", 0),
         ("forked first", 3),
     ],
 )
@@ -313,6 +344,14 @@ def test_a_host_that_ends_without_stopping_its_node_leaves_it_stopped(
     # Its own end, and nothing else, on stderr.
     assert ("ValueError: the host failed" in done.stderr) == (case == "raises")
     assert case == "raises" or done.stderr == ""
+
+
+def test_a_result_an_open_loop_refuses_is_told(tmp_path: Path) -> None:
+    """Only a closed loop, which nobody waits on any more, is passed over in
+    silence."""
+    done = _run(tmp_path, "refused")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.splitlines()[-1] == "RuntimeError: refused"
 
 
 def test_a_process_forked_from_a_host_with_an_open_node_exits_at_once(tmp_path: Path) -> None:
