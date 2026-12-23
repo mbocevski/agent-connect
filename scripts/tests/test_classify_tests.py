@@ -97,6 +97,23 @@ def _classify(source: str) -> dict[str, tuple[str, str]]:
         ),
         (
             """
+            from agentconnect.runtime.errors import DaemonError
+            from agentconnect.tasks import cancel_and_wait
+            def test_a(): cancel_and_wait, DaemonError
+            """,
+            "host",
+            "",
+        ),
+        (
+            """
+            from agentconnect.runtime.errors import error_reply
+            def test_a(): error_reply
+            """,
+            "python_internal",
+            "uses error_reply from agentconnect.runtime.errors",
+        ),
+        (
+            """
             from agentconnect.webhook import WebhookAdapter
             def test_a(): WebhookAdapter()._client
             """,

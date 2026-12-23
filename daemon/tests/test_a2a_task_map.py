@@ -7,12 +7,14 @@ from __future__ import annotations
 import random
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from agentconnect.a2a_adapter.adapter import TASKS_PER_PEER, A2AAdapter, A2AOptions, TaskRef
-from agentconnect.clock import FakeClock, unix_seconds
+from agentconnect.a2a_adapter.context import NodeStore
 from agentconnect.store import Store
+from agentconnect_harness.node_store import NOW, node_store
 
 G = "g1"
 
@@ -49,18 +51,33 @@ def test_a_peer_cannot_push_another_peers_tasks_out(store: Store) -> None:
     assert store.a2a_task(f"t{4 * TASKS_PER_PEER - 1}") is not None
 
 
-def test_the_adapter_keeps_its_tasks_on_the_runtime_clock_across_a_restart(
-    store: Store, fake_clock: FakeClock
+class Stamps:
+    """The node's store, noting the time each task is stored with."""
+
+    def __init__(self, kept: NodeStore) -> None:
+        self._store = kept
+        self.at: list[int] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def a2a_task_put(self, task_id: str, *, now: int, **row: Any) -> None:
+        self.at.append(now)
+        self._store.a2a_task_put(task_id, now=now, **row)
+
+
+async def test_the_adapter_keeps_its_tasks_on_the_runtime_clock_across_a_restart(
+    tmp_path: Path, rng: random.Random
 ) -> None:
-    adapter = A2AAdapter(A2AOptions())
-    adapter.bind_store(store)
-    adapter.bind_clock(fake_clock)
-    ref = TaskRef(G, "ac:v0:alice", "a1", "m1")
-    adapter._keep_task("t1", ref)
-    ((at,),) = store._all("SELECT at FROM a2a_agent_tasks WHERE task_id = ?", "t1")
-    assert at == unix_seconds(fake_clock)
-    # A fresh adapter on the same database (a restart) still knows the task.
-    again = A2AAdapter(A2AOptions())
-    again.bind_store(store)
-    assert again._task("t1") == ref
-    assert again._task("t2") is None
+    data, ref = tmp_path / "data", TaskRef(G, "ac:v0:alice", "a1", "m1")
+    async with node_store(data, rng.getrandbits(63)) as kept:
+        adapter, stamps = A2AAdapter(A2AOptions()), Stamps(kept)
+        adapter.bind_node_store(cast("NodeStore", stamps))
+        adapter._keep_task("t1", ref)
+        assert stamps.at == [NOW]
+    # A fresh adapter on the same data directory (a restart) still knows the task.
+    async with node_store(data, rng.getrandbits(63)) as kept:
+        again = A2AAdapter(A2AOptions())
+        again.bind_node_store(kept)
+        assert again._task("t1") == ref
+        assert again._task("t2") is None

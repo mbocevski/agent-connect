@@ -50,7 +50,7 @@ from agentconnect.a2a_adapter import serve as serve_module
 from agentconnect.a2a_adapter.serve import LoopbackServer
 from agentconnect.adapter import Delivery, Event, GroupView, Sender
 from agentconnect.isolation import PeerCred
-from agentconnect.runtime.engine import DaemonError
+from agentconnect.runtime.errors import DaemonError
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
 
 GID = "Z3JvdXA"

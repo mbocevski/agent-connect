@@ -11,159 +11,6 @@
 # "testdata/<file>.json#<case name>".
 # candidates: the generator's suggestions, by shared words; check them.
 
-["test_a2a_adapter.py::test_a_cancel_an_agent_that_is_up_never_settles_is_given_up"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group",
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
-    "harness/tests/test_multi_adapter.py::test_an_adapter_that_never_returns_from_an_event_holds_up_nothing_else",
-]
-note = "Leans on the module-level Store import; pins that a cancel an agent never answers, or answers with try later each time, is given up after a fixed number of tries while its card still answers. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_around_the_adapters_start_reaches_the_agent"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_multi_adapter.py::test_no_human_event_reaches_an_adapter_whatever_crashes",
-    "harness/tests/test_multi_adapter.py::test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-]
-note = "Leans on the module-level Store import; pins that a cancel is acknowledged only once the local agent has it: retried before the adapter starts, and waiting for a client while the start fetches the card. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_cut_off_by_the_handler_timeout_counts_as_a_try"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_a_long_stream_is_not_cut_off_but_a_flood_is",
-    "harness/tests/test_commit_wedge.py::test_a_wait_spent_cut_off_from_the_relay_doesnt_count",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-]
-note = "Leans on the module-level Store import; pins that a cancel the handler timeout cut off counts as a try, so a short handler timeout can't make the adapter send it for ever. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_delivered_as_context_does_not_cancel"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_task_requests.py::test_a_state_delivered_as_context_is_not_used_up",
-    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
-]
-note = "Leans on the module-level Store import only; pins that an a2a.task_cancel not addressed to the agent is context and cancels nothing, while an addressed one cancels the task. Keep it as is, feeding Delivery objects through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_a_cancel_is_never_given_up_while_the_agent_is_down"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group",
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
-    "harness/tests/test_multi_adapter.py::test_an_adapter_that_never_returns_from_an_event_holds_up_nothing_else",
-]
-note = "Leans on the module-level Store import; pins that a cancel is retried without a limit while the agent refuses connections, or a gateway answers without its agent. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_is_retried_while_the_agent_is_down"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-]
-note = "Leans on the module-level Store import; pins that a cancel is retried while the local agent is down, before the adapter has its card and after. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_of_a_peer_dropped_while_the_card_loads_is_not_passed_on"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_safety_policy.py::test_a_signed_card_reaches_a_peer_unchanged_and_a_forged_one_is_dropped",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
-]
-note = "Leans on the module-level Store import; pins that a cancel no longer due after the wait for the card is acknowledged and not passed on. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_the_agent_answered_is_not_retried"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-]
-note = "Leans on the module-level Store import; pins that any answer to a cancel is final, an error or a reply the client can't read included. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_the_agent_could_not_take_yet_is_retried"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-]
-note = "Leans on the module-level Store import; pins that a cancel is retried after an HTTP status that says to try later. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_with_nothing_left_to_cancel_is_not_retried"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_sas_runs.py::test_a_restart_cancels_the_commitment_it_left",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
-]
-note = "Leans on the module-level Store import; pins that a cancel of a task the adapter does not know, or that has ended, is acknowledged. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_without_a_local_agent_is_not_retried"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-]
-note = "Leans on the module-level Store import; pins that a cancel is acknowledged when the config has no local agent, whatever tasks the store remembers. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_cancel_without_an_answer_is_retried"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-]
-note = "Leans on the module-level Store import; pins that a cancel is retried when the agent is gone or the adapter's own client is closed. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_card_naming_another_endpoint_is_refused"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
-    "core/tests/group.rs::a_request_from_another_mailbox_is_refused",
-    "runtime/tests/groups_vectors.rs::a_card_that_isnt_json_is_refused",
-]
-note = "Leans on the module-level Store import only; pins that a local card naming another endpoint is refused (retry, no card, nothing sent anywhere, a2a_card_endpoint_mismatch logged). Keep it, driving the adapter through deliver() with no Store import."
-
 ["test_a2a_adapter.py::test_a_card_over_the_signature_cap_is_invalid_unchecked"]
 area = "a2a_adapter"
 reaches = "uses MAX_SIGNATURES from agentconnect.schemas"
@@ -178,42 +25,6 @@ candidates = [
 ]
 note = "The card-signature vectors hold the same cases: 4 good signatures verified, 5 invalid although every one is good, 5 with no pinned key unchecked. They show none was accepted over the limit; only the Python test spies that no verification ran."
 
-["test_a2a_adapter.py::test_a_card_with_a_broken_url_is_refused_and_the_adapter_keeps_running"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_multi_adapter.py::test_an_upgrade_keeps_a_group_on_the_adapter_it_was_bound_to",
-    "harness/tests/test_multi_adapter.py::test_a_crash_after_one_adapter_heard_of_an_event",
-    "harness/tests/test_multi_adapter.py::test_a_crash_after_one_adapter_took_a_message",
-]
-note = "Leans on the module-level Store import only; pins that a local card with a malformed URL, over TCP or a socket, is refused as a retry and logged as an endpoint mismatch without stopping the adapter. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_a_card_without_json_rpc_is_refused_and_the_adapter_keeps_running"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/tests/groups_vectors.rs::a_card_that_isnt_json_is_refused",
-    "harness/tests/test_multi_adapter.py::test_an_upgrade_keeps_a_group_on_the_adapter_it_was_bound_to",
-    "harness/tests/test_daemon_failures.py::test_daemon_without_adapters",
-]
-note = "Leans on the module-level Store import only; pins that a card with no JSON-RPC interface is refused (retry, a2a_card_unusable with the configured origin and no card name). Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_a_connection_the_agent_closed_while_idle_is_no_failure"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-    "harness/tests/test_rule_group_close.py::test_a_group_the_human_rejoined_isnt_closed_for_a_connection_from_before",
-    "harness/tests/test_rules_auto.py::test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent",
-]
-note = "Leans on the module-level Store import only; pins that a pooled keep-alive connection the agent closed while idle does not turn the next delivery into a retry. Keep it through the adapter interface without the Store import."
-
 ["test_a2a_adapter.py::test_a_full_old_seen_file_imports_in_one_transaction_at_adapter_start"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
@@ -226,133 +37,18 @@ candidates = [
 ]
 note = "The one-time import of a plain seen file from daemons older than the encrypted store does not survive the cut-over: a daemon that ran any release with the encrypted store has already imported and deleted the file, and the upgrade to 0.2.0 starts from the last 0.1 release."
 
-["test_a2a_adapter.py::test_a_message_the_node_couldnt_record_goes_again_with_its_context"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "covered"
-covered_by = ["runtime/src/node/a2a.rs::a_told_that_fails_half_way_records_nothing"]
-candidates = [
-    "harness/tests/test_a2a_rust_host.py::test_context_goes_with_the_next_call_and_only_that_one",
-    "runtime/src/node/a2a.rs::a_told_agents_context_is_forgotten_with_its_message_seen",
-    "runtime/tests/a2a_context_vectors.rs::the_node_keeps_and_withdraws_the_context_as_the_python_adapter_does",
-]
-note = ""
-
-["test_a2a_adapter.py::test_a_msg_id_from_another_sender_is_not_a_redelivery"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/tests/send_app_vectors.rs::a_msg_id_of_another_type_is_sent_as_python_prints_it",
-    "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
-    "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
-]
-note = "Leans on the module-level Store import only; pins that the adapter's dedup key is (sender, msg_id), so another member reusing a msg_id neither hides a message nor yields a shared messageId. Keep it through the adapter interface with the in-memory seen set."
-
-["test_a2a_adapter.py::test_a_request_ends_by_its_own_timeout_when_the_calls_is_swallowed"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/node/a2a.rs::a_stopped_node_refuses_the_adapters_calls",
-    "harness/tests/test_a2a_facade.py::test_a_rejected_or_expired_held_send_ends_the_task",
-    "harness/tests/test_a2a_facade.py::test_cancelling_a_held_facade_request_withdraws_the_send",
-]
-note = "Leans on the module-level Store import; pins that a cancel or an Agent Card request that never gets an answer ends by the HTTP request's own timeout when the cancellation of the call's is swallowed. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_a_server_that_took_over_the_socket_gets_no_delivery"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_multi_adapter.py::test_a_crash_after_one_adapter_took_a_message",
-    "harness/tests/test_multi_adapter.py::test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery",
-]
-note = "Leans on the module-level Store import only; pins that a socket taken over by another user's server is refused by peer credential before any byte is written (retry, a2a_receiver_refused). Keep it through the adapter interface without the Store import."
-
 ["test_a2a_adapter.py::test_a_signed_card_survives_normalising_and_verifies"]
 area = "a2a_adapter"
 reaches = "uses normalize from agentconnect.schemas"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/agent_card_sig_vectors.rs::a_signed_card_verifies_after_it_was_normalised",
+]
 candidates = [
     "runtime/src/schemas/tests.rs::normalising_a_card_keeps_every_known_field_as_sent",
     "harness/tests/test_safety_policy.py::test_a_signed_card_reaches_a_peer_unchanged_and_a_forged_one_is_dropped",
 ]
-note = "Leans on normalize from agentconnect.schemas (runtime); pins that a signed rich card still verifies after normalising drops an unknown field. The normaliser half is pinned in Rust; rewrite the verify half by feeding a card normalised by the Rust normaliser (over the binding or a recorded vector) to cards.signature_status."
-
-["test_a2a_adapter.py::test_a_task_the_node_couldnt_keep_still_answers"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/tests/a2a_context_vectors.rs::the_node_keeps_and_withdraws_the_context_as_the_python_adapter_does",
-    "harness/tests/test_a2a_rust_host.py::test_a_local_agent_answers_a_group_through_the_rust_node",
-    "runtime/src/node/floor.rs::the_host_answers_for_the_node",
-]
-note = "The adapter's own handling of a store that fails: its stand-in for the node's store subclasses the Python Store."
-
-["test_a2a_adapter.py::test_a_withdrawn_senders_context_never_reaches_the_local_agent"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_rules_auto.py::test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent",
-    "harness/tests/test_safety_policy.py::test_content_under_control_or_card_kinds_never_reaches_the_agent",
-    "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
-]
-note = "Leans on the module-level Store import only; pins that withdraw() returns a sender's buffered context in order and the rest still reaches the agent as context_messages. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_one_is_answered"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_refuses_does_not_hold_up_the_group",
-    "harness/tests/test_a2a_inbound.py::test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group",
-    "runtime/src/node/guard/tests.rs::a_group_is_paused_once_until_a_resume",
-]
-note = "Leans on the module-level Store import; pins that after a given-up cancel the group's next ones are sent once each, that an agent that is down is still waited for, and that an answered cancel gives the next ones their tries back. Keep it, with a store of its own in place of the runtime's."
-
-["test_a2a_adapter.py::test_an_agent_answering_with_an_http_error_is_logged_with_its_status"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_multi_adapter.py::test_two_answering_adapters_reply_no_more_than_one",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-    "harness/tests/test_headless.py::test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams",
-]
-note = "Leans on the module-level Store import only; pins that an HTTP 503 from the agent is a retry logged as a2a_local_unreachable with cause HTTPStatusError and status 503. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_an_agent_socket_of_another_user_is_a_retry"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-    "harness/tests/test_isolation_api.py::test_an_agent_user_cant_crowd_out_the_human_user",
-]
-note = "Leans on the module-level Store import only; pins that an agent socket owned by an unlisted uid is refused before writing (retry, a2a_receiver_refused naming the uid). Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_an_exception_in_the_agents_app_shows_on_stderr"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-]
-note = "Leans on the module-level Store import only; pins that an exception in the harness agent's app is a retry with status 500 and shows on stderr. Keep it through the adapter interface without the Store import."
+note = "Every verified card of the vectors, with a member the schemas drop."
 
 ["test_a2a_adapter.py::test_an_old_plain_seen_file_moves_into_the_encrypted_database"]
 area = "a2a_adapter"
@@ -362,29 +58,6 @@ covered_by = []
 candidates = ["core/src/provider.rs::the_database_file_holds_no_plaintext"]
 note = "The one-time import of a plain seen file from daemons older than the encrypted store does not survive the cut-over: a daemon that ran any release with the encrypted store has already imported and deleted the file, and the upgrade to 0.2.0 starts from the last 0.1 release."
 
-["test_a2a_adapter.py::test_an_unreachable_agent_is_logged_with_what_failed_underneath"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/directory.rs::a_failed_request_is_unreachable",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-]
-note = "Leans on the module-level Store import only; pins that an unreachable agent is a retry logged with error A2AClientError and cause ConnectError, without the URL or port. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_an_unreachable_agent_is_retried"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-    "harness/tests/test_multi_adapter.py::test_an_event_handler_that_hangs_times_out_and_is_retried",
-    "runtime/src/inbound/tests.rs::which_failures_are_retried",
-]
-note = "Leans on the module-level Store import only; pins that an agent that never answered yields retry, no card and no outbound send. Keep it through the adapter interface without the Store import."
-
 ["test_a2a_adapter.py::test_an_unreadable_old_seen_file_is_deleted_all_the_same"]
 area = "a2a_adapter"
 reaches = "uses Store from agentconnect.store"
@@ -392,66 +65,6 @@ status = "obsolete"
 covered_by = []
 candidates = []
 note = "The one-time import of a plain seen file from daemons older than the encrypted store does not survive the cut-over: a daemon that ran any release with the encrypted store has already imported and deleted the file, and the upgrade to 0.2.0 starts from the last 0.1 release."
-
-["test_a2a_adapter.py::test_context_is_batched_and_bounded"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
-    "harness/tests/test_poison_messages.py::test_to_and_addressee_are_bounded",
-    "runtime/tests/journal_vectors.rs::a_context_leaves_the_ciphertext_out",
-]
-note = "Leans on the module-level Store import only; pins context batching (newest N, too-large entries omitted, handed over once) and reply addressing (to all, addressee and instance of the requester, reply_to). Keep it through the adapter interface with a fake outbound callback."
-
-["test_a2a_adapter.py::test_environment_proxies_are_ignored"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/log.rs::spans_are_ignored",
-    "harness/tests/test_loop_guard.py::test_an_agent_resume_is_ignored",
-    "harness/tests/test_scenarios.py::test_replayed_frames_are_ignored",
-]
-note = "Leans on the module-level Store import only; pins that the adapter's HTTP client ignores proxy environment variables. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_events_are_deduplicated_by_event_id"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_multi_adapter.py::test_a_crash_after_one_adapter_heard_of_an_event",
-    "harness/tests/test_multi_adapter.py::test_an_event_handler_that_hangs_times_out_and_is_retried",
-    "harness/tests/test_multi_adapter.py::test_no_human_event_reaches_an_adapter_whatever_crashes",
-]
-note = "Leans on the module-level Store import only; pins that the adapter drops a peer card on member_left and ignores a redelivered event with the same event_id. Keep it, feeding Event objects through on_event without the Store import."
-
-["test_a2a_adapter.py::test_invalid_peer_cards_are_not_used"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_safety_policy.py::test_a_signed_card_reaches_a_peer_unchanged_and_a_forged_one_is_dropped",
-    "runtime/src/backoff.rs::invalid_parameters",
-    "runtime/src/policy/tests.rs::invalid_changes",
-]
-note = "Leans on the module-level Store import only; pins that a forged or malformed peer card is not stored and a verified one is. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_lifecycle_edges"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_scenarios.py::test_one_to_one_lifecycle",
-    "harness/tests/test_api.py::test_api_drives_the_one_to_one_lifecycle",
-    "harness/tests/test_fail_alone_paths.py::test_followups_and_bookkeeping_edges",
-]
-note = "Leans on the module-level Store import only; pins adapter lifecycle edges: send before start fails, facade token without a data dir, an invalid local card is not offered, a removed event clears group info. Keep it through the adapter interface without the Store import."
 
 ["test_a2a_adapter.py::test_normalising_a_card_keeps_every_known_field_as_sent"]
 area = "a2a_adapter"
@@ -465,405 +78,6 @@ candidates = [
 ]
 note = ""
 
-["test_a2a_adapter.py::test_on_a_socket_the_cards_own_url_doesnt_matter"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/directory.rs::a_refusal_doesnt_echo_the_url",
-    "harness/tests/test_sdk_attach_fallback.py::test_an_agent_with_adapters_of_its_own_doesnt_attach",
-    "harness/tests/test_floor.py::test_a_receivers_own_rate_limit_doesnt_change_its_floor",
-]
-note = "Leans on the module-level Store import only; pins that over a socket the card's own URL is not pinned and the message still arrives. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_peer_metadata_cannot_override_the_framing"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_the_group_policy_sets_the_framing_of_the_a2a_call",
-    "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
-]
-note = "Leans on the module-level Store import only; pins that peer metadata is kept under peer_metadata and cannot override untrusted, sender or scope set by the adapter. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_redelivery_never_reaches_the_agent_twice"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_rules_auto.py::test_a_delivery_still_pending_when_a_connection_ends_never_reaches_the_agent",
-    "harness/tests/test_safety_policy.py::test_content_under_control_or_card_kinds_never_reaches_the_agent",
-    "harness/tests/test_beacons.py::test_a_beacon_never_reaches_the_adapter",
-]
-note = "Leans on Store bound into the adapter for the persistent seen set; pins that a redelivery, also after a restart, reaches the agent once, writes no plain seen file, and the agent's messageId is derived from sender and msg_id. Rewrite against the store hook the node gives the adapter (or a fake persisted across two adapter instances)."
-
-["test_a2a_adapter.py::test_refusal_is_acked_not_retried"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_multi_adapter.py::test_an_event_handler_that_hangs_times_out_and_is_retried",
-    "runtime/src/inbound/tests.rs::which_failures_are_retried",
-    "runtime/src/frame.rs::not_now_is_the_refusals_answer",
-]
-note = "Leans on the module-level Store import only; pins that a bad bearer token is a retry while an A2A protocol error from the agent is acked, not retried. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_replies_over_the_limits_are_dropped"]
-area = "a2a_adapter"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_join_replay.py::test_a_request_refused_by_the_use_limit_replayed_is_dropped",
-    "runtime/tests/directory_vectors.rs::the_limits_are_the_pythons",
-    "runtime/tests/expire_vectors.rs::the_limits_are_the_pythons",
-]
-note = "Leans on DaemonError from the Python engine as the outbound callback's error; pins that a reply refused as rate_limited is dropped after one try and the delivery is acked. Rewrite with a fake outbound callback raising the error type the adapter interface defines for a refused send."
-
-["test_a2a_adapter.py::test_seen_prunes_old_entries"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = ["core/tests/sas_emoji_vector.rs::table_has_64_entries"]
-note = "Leans on Store as the seen set's backing; pins that the seen set prunes to the newest LIMIT, keeps its counter across restarts, and stays in memory without a store. Rewrite against the store hook the node gives the adapter (or a fake of it)."
-
-["test_a2a_adapter.py::test_streaming_refused_falls_back_and_stream_errors_end_quietly"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_streaming_task_round_trip",
-    "harness/tests/test_a2a_inbound.py::test_a_long_stream_is_not_cut_off_but_a_flood_is",
-    "core/tests/review_t60.rs::a_message_from_two_epochs_back_is_refused",
-]
-note = "Leans on the module-level Store import only; pins that a refused stream falls back to SendMessage (status then artifact) and a stream broken mid-way ends without failing the delivery. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_task_memory_is_bounded_and_strangers_cannot_cancel"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_inbound.py::test_a_task_cancel_is_held_with_require_approval",
-    "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
-]
-note = "Leans on the module-level Store import only; pins that task memory is bounded and a cancel for a forgotten task, by another member or malformed, is ignored. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_the_agent_going_away_after_its_card_is_a_retry"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_daemon_flows.py::test_agent_cards_are_exchanged",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-    "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
-]
-note = "Leans on the module-level Store import only; pins that an agent that stops after its card was fetched turns the next delivery into a retry. Keep it through the adapter interface without the Store import."
-
-["test_a2a_adapter.py::test_the_agent_on_a_socket_gets_its_messages"]
-area = "a2a_adapter"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_instance_hint.py::test_two_instance_agent_gets_each_message_once_per_instance",
-    "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
-    "runtime/src/policy/tests.rs::outbound_approval_holds_agent_messages_only",
-]
-note = "Leans on the module-level Store import only; pins that an agent on a Unix socket owned by an allowed uid receives its messages. Keep it through the adapter interface without the Store import."
-
-["test_a2a_facade.py::test_a_cancel_names_the_bound_instance"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_task_requests.py::test_the_task_is_bound_to_the_instance_that_opened_it",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
-]
-note = "Pins that the facade's cancel goes to the instance its task is bound to. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_connection_whose_user_cant_be_read_is_closed_too"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/node/fresh.rs::what_cant_be_read_is_stale_and_held",
-    "harness/tests/test_inbox_retention.py::test_nothing_is_purged_when_the_journal_cant_be_read",
-    "harness/tests/test_isolation_api.py::test_an_agent_user_cant_crowd_out_the_human_user",
-]
-note = "Pins that the facade's Unix socket closes a connection whose peer credentials can't be read. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_decision_before_the_wait_is_kept"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_multi_adapter.py::test_a_second_handler_that_ignores_its_cancellation_waits_or_is_kept",
-    "runtime/src/policy/tests.rs::decision_helpers",
-    "runtime/src/send/safety_tests.rs::the_decision_is_the_one_of_the_policy",
-]
-note = "Pins the facade's hold tracking: a send_failed event or decision that arrives before the wait is kept and the first word wins. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_failed_push_logs_no_url"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = ["harness/tests/test_a2a_facade.py::test_facade_push_notifications"]
-note = "Pins that the facade's push sender logs a failed push with ids only, never the URL or its query secret. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_failed_send_fails_the_task"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_a_rejected_or_expired_held_send_ends_the_task",
-    "harness/tests/test_a2a_facade.py::test_an_approved_held_send_goes_out_and_its_reply_reaches_the_task",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-]
-note = "Pins that a refused send ends the facade's task as failed with the refusal code. Only the fake group sender leans on the runtime (it raises DaemonError from agentconnect.runtime.engine); keep it with a fake sender that raises the adapter interface's send error instead."
-
-["test_a2a_facade.py::test_a_group_request_to_one_member_takes_only_that_members_reply"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
-    "testdata/runtime-group-members.json",
-    "core/src/group/knock_tests.rs::an_approved_knock_becomes_a_two_member_group",
-]
-note = "Pins the facade's reply routing: a group request whose metadata.to names one member takes only that member's reply. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_member_addressed_request_takes_only_that_members_reply"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-    "harness/tests/test_a2a_facade.py::test_cancelling_a_held_facade_request_withdraws_the_send",
-]
-note = "Pins the facade's member path: a request on /m/<member>/ takes only that member's reply. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_member_path_request_names_its_member_as_the_addressee"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
-    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
-    "harness/tests/test_fail_alone.py::test_a_failure_before_the_sender_is_checked_names_no_member",
-]
-note = "Pins that a member-path request is sent with that member as its addressee. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_push_config_off_loopback_is_refused_when_it_is_set"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
-    "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
-    "harness/tests/test_a2a_inbound.py::test_a_long_stream_is_not_cut_off_but_a_flood_is",
-]
-note = "Pins that the facade refuses a push config whose URL is not literal loopback when it is set. Only the fake group sender leans on the runtime (it raises DaemonError from agentconnect.runtime.engine); keep it with a fake sender that raises the adapter interface's send error instead."
-
-["test_a2a_facade.py::test_a_request_to_several_members_names_no_addressee"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
-    "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
-    "harness/tests/test_fail_alone.py::test_a_failure_before_the_sender_is_checked_names_no_member",
-]
-note = "Pins that a request naming several members keeps the group's floor rules: no single addressee, any of them may answer. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_stored_push_url_off_loopback_is_refused_at_send_time"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
-    "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
-    "harness/tests/test_a2a_facade.py::test_a_held_send_is_reported_not_timed_out",
-]
-note = "Pins that a stored push URL off loopback is refused again when the notification is sent. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_a_task_is_bound_to_the_instance_that_answered"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_task_requests.py::test_the_task_is_bound_to_the_instance_that_opened_it",
-    "harness/tests/test_task_requests.py::test_only_the_task_bound_to_the_request_is_exempt",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-]
-note = "Pins that the facade binds a task to the replica instance that answered first and names it in follow-ups and cancel. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_another_members_reply_in_a_free_group_triggers_the_local_agent"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_group_facade_composite_and_member_paths",
-    "harness/tests/test_a2a_group.py::test_mention_mode_triggers_only_the_addressed_agent",
-    "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
-]
-note = "Pins that in a free group another member's reply is not taken as the answer but is handed on to the local agent. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_another_members_reply_to_a_member_request_is_context"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
-    "harness/tests/test_task_requests.py::test_a_request_that_asked_another_member_exempts_nothing",
-    "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
-]
-note = "Pins that another member's reply to a member-addressed request is context, not the task's answer. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_another_users_connection_is_closed_before_it_is_read"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_facade_refuses_another_context",
-    "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
-    "harness/tests/test_rule_group_close.py::test_a_group_the_human_rejoined_isnt_closed_for_a_connection_from_before",
-]
-note = "Pins that the facade's Unix socket closes another OS user's connection before reading it. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_cancel_before_any_reply_and_when_the_cancel_cannot_be_sent"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_facade.py::test_facade_input_required_and_cancel",
-    "harness/tests/test_a2a_inbound.py::test_a_task_cancel_is_held_with_require_approval",
-]
-note = "Pins the facade's cancel before any reply, and its answer when the cancel send is refused. Only the fake group sender leans on the runtime (it raises DaemonError from agentconnect.runtime.engine); keep it with a fake sender that raises the adapter interface's send error instead."
-
-["test_a2a_facade.py::test_facade_asgi_edges"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_one_to_one_facade",
-    "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
-    "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
-]
-note = "Pins the facade's ASGI edges: non-HTTP scopes ignored, a non-loopback client refused with 403, and the per-group apps capped at MAX_GROUPS. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_no_reply_in_time_fails_the_task"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_an_approved_held_send_goes_out_and_its_reply_reaches_the_task",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_inbound.py::test_streaming_task_round_trip",
-]
-note = "Pins that the facade fails a task when no reply comes within its timeout. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_replies_without_reply_to_are_not_routed"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_loop_guard.py::test_replies_name_what_they_reply_to",
-    "harness/tests/test_task_requests.py::test_a_task_update_without_reply_to_answers_its_request",
-    "harness/tests/test_a2a_facade.py::test_an_approved_held_send_goes_out_and_its_reply_reaches_the_task",
-]
-note = "Pins that a delivery without reply_to is not routed to any facade task. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_task_events_and_a_closing_message"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_a2a_inbound.py::test_streaming_task_round_trip",
-    "harness/tests/test_safety_policy.py::test_held_messages_expire_silently_with_an_event",
-]
-note = "Pins how the facade turns replies into A2A task, status and artifact events, ignores malformed and foreign ones, and closes on a message. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_the_early_decision_buffer_is_bounded"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_poison_messages.py::test_to_and_addressee_are_bounded",
-    "runtime/src/policy/tests.rs::decision_helpers",
-    "runtime/src/send/safety_tests.rs::the_decision_is_the_one_of_the_policy",
-]
-note = "Pins that the facade's buffer of early hold decisions keeps only the newest MAX_EARLY. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_the_early_decision_buffer_keeps_only_own_holds_for_a_while"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/limits/tests.rs::loads_keeps_the_edges_it_can_hold",
-    "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
-    "runtime/src/node/apply.rs::the_daemon_keeps_its_own_messages_by_kind",
-]
-note = "Pins that the early-decision buffer keeps only the facade's own holds and sweeps them after an hour. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_the_facade_on_a_socket_serves_its_own_user"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_one_to_one_facade",
-    "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
-    "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
-]
-note = "Pins that the facade on a Unix socket serves a client of its own OS user. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
-["test_a2a_facade.py::test_the_facade_socket_replaces_a_stale_one_only"]
-area = "a2a_facade"
-reaches = "uses DaemonError from agentconnect.runtime.engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_a2a_facade.py::test_one_to_one_facade",
-    "harness/tests/test_a2a_facade.py::test_facade_auth_and_loopback",
-    "harness/tests/test_a2a_facade.py::test_facade_push_notifications",
-]
-note = "Pins that the facade replaces a stale socket file but refuses a path that is not a socket. The runtime is reached only through the module-level DaemonError import for the fake group sender; drive the facade through the adapter interface with a fake sender."
-
 ["test_a2a_task_map.py::test_a_peer_cannot_push_another_peers_tasks_out"]
 area = "a2a_task_map"
 reaches = "uses Store from agentconnect.store"
@@ -875,18 +89,6 @@ candidates = [
     "testdata/runtime-tasks.json",
 ]
 note = "The node keeps the A2A task map (a2a_agent_tasks) behind methods the adapter binds; the adapter keeps only its protocol handling. Pin that each requesting instance keeps its newest TASKS_PER_PEER entries in a Rust test of the node's task map, and run the adapter's side over its bindable store, in memory by default."
-
-["test_a2a_task_map.py::test_the_adapter_keeps_its_tasks_on_the_runtime_clock_across_a_restart"]
-area = "a2a_task_map"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "testdata/runtime-tasks.json",
-    "harness/tests/test_a2a_inbound.py::test_only_the_requester_cancels_the_task",
-    "harness/tests/test_sdk_task_followup.py::test_which_replies_name_a_task",
-]
-note = "The node keeps the A2A task map and stamps it on its own clock: pin the stamp and the read-back after a restart in a Rust test of the node's task map methods."
 
 ["test_backoff.py::test_delays_grow_with_jitter_and_cap"]
 area = "backoff"
@@ -1065,14 +267,17 @@ note = "queue::add answers false for an event id queued already and keeps an ada
 ["test_cli_commands.py::test_a_relays_refusal_is_never_explained_as_our_own"]
 area = "cli_commands"
 reaches = "uses error_reply from agentconnect.runtime.errors"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/invites.rs::errors_map_to_one_answer",
+    "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
+]
 candidates = [
     "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
     "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
     "runtime/src/relay/tests.rs::a_refusal_holds_no_text_of_the_relays",
 ]
-note = ""
+note = "The harness scenario runs the CLI against the node with every code of the spec."
 
 ["test_control_words.py::test_a_control_word_is_kept"]
 area = "control_words"
@@ -2147,26 +1352,6 @@ candidates = [
 ]
 note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
 
-["test_human_only_routes.py::test_provisioning_a_replica_is_the_clis_alone"]
-area = "human_only_routes"
-reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
-candidates = ["harness/tests/test_scenarios.py::test_replicas_of_one_identity"]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
-
-["test_human_only_routes.py::test_rejoining_a_group_is_the_humans"]
-area = "human_only_routes"
-reaches = "uses ApiError from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
-    "harness/tests/test_freshness.py::test_the_human_confirms_an_introduction_into_a_stale_group",
-    "harness/tests/test_relay_limits.py::test_not_member_for_a_group_this_instance_is_in_tells_the_human",
-]
-note = "The accept route takes rejoin from the human token alone, and no agent method, SDK call or MCP tool passes it. The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
-
 ["test_human_only_routes.py::test_role_and_ownership_routes_need_the_human_token"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
@@ -2502,20 +1687,6 @@ candidates = [
     "runtime/tests/group_invite_api_vectors.rs::every_store_or_core_failure_fails_the_call",
 ]
 note = "The route vectors record -1, 0, 604801 and 2**63 refused with the bounds message for each token; the node test refuses them before the group is looked up."
-
-["test_isolation.py::test_daemon_run_refuses_a_newer_database_without_a_traceback"]
-area = "isolation"
-reaches = "uses SchemaTooNewError from agentconnect.store"
-status = "rewrite"
-covered_by = [
-    "runtime/tests/data_dir.rs::it_migrates_an_older_daemon_database_and_refuses_a_newer_one",
-]
-candidates = [
-    "runtime/tests/data_dir.rs::it_migrates_an_older_daemon_database_and_refuses_a_newer_one",
-    "harness/tests/test_daemon_failures.py::test_daemon_without_adapters",
-    "harness/tests/test_api.py::test_daemon_run_serves_until_signalled",
-]
-note = "It tests the CLI's one-line refusal and exit code, which stay in Python; it uses the Python store only for SchemaTooNewError. Rewrite it with the binding's refusal of a newer database (UnknownSchema, which data_dir.rs pins)."
 
 ["test_join_ledger.py::test_a_bad_signature_is_dropped_with_an_audit_row"]
 area = "join_ledger"
@@ -9727,18 +8898,6 @@ candidates = [
 ]
 note = "The byte share shrinks as a second sender waits."
 
-["test_policy_regressions.py::test_the_card_and_cancel_schemas_follow_a2a"]
-area = "policy_regressions"
-reaches = "uses CARD_FIELDS from agentconnect.schemas"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_safety_policy.py::test_a_card_a2a_can_not_parse_is_malformed",
-    "core/src/policy.rs::adds_and_removes_follow_policy",
-    "core/src/policy.rs::policy_changes_follow_roles",
-]
-note = "It pins the schemas' card and cancel field lists to the A2A SDK's JSON names, which only Python can read. Rewrite it to compare the Rust schemas' lists (from testdata/runtime-schemas.json or the binding) with the SDK's descriptors."
-
 ["test_policy_regressions.py::test_the_global_byte_cap_still_drops_a_first_message_without_a_violation"]
 area = "policy_regressions"
 reaches = "uses SafetyPolicy from agentconnect.policy"
@@ -9985,8 +9144,8 @@ note = ""
 ["test_relay_link.py::test_a_detail_is_read_for_its_meaning"]
 area = "relay_link"
 reaches = "uses Why from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/relay/tests.rs::a_detail_is_read_for_its_meaning"]
 candidates = [
     "runtime/src/relay/tests.rs::a_detail_is_read_for_its_meaning",
     "runtime/tests/relay_client.rs::the_native_transport_reads_the_response_headers",
@@ -10011,8 +9170,8 @@ note = ""
 ["test_relay_link.py::test_a_refusal_holds_no_text_of_the_relays"]
 area = "relay_link"
 reaches = "uses RelayError from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/relay/tests.rs::a_refusal_holds_no_text_of_the_relays"]
 candidates = [
     "runtime/src/relay/tests.rs::a_refusal_holds_no_text_of_the_relays",
     "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
@@ -10023,26 +9182,26 @@ note = ""
 ["test_relay_link.py::test_a_refusal_keeps_the_codes_of_the_spec"]
 area = "relay_link"
 reaches = "uses RELAY_CODES from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/relay/tests.rs::a_refusal_holds_no_text_of_the_relays"]
 candidates = [
     "harness/tests/test_relay_limits.py::test_other_refusals_leave_the_group_as_it_is",
     "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
     "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
 ]
-note = ""
+note = "It goes through every code of the spec too."
 
 ["test_relay_link.py::test_a_refusal_with_no_code_is_the_relays_failure"]
 area = "relay_link"
 reaches = "uses RelayError from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/relay/tests.rs::a_refusal_holds_no_text_of_the_relays"]
 candidates = [
     "harness/tests/test_relay_text.py::test_a_tool_answers_a_refusal_as_the_relays",
     "harness/tests/test_relay_text.py::test_no_refusal_of_the_relays_is_explained_as_the_nodes",
     "harness/tests/test_relay_text.py::test_a_code_the_node_uses_too_is_still_the_relays",
 ]
-note = ""
+note = "Its last part: a code that is no text."
 
 ["test_relay_link.py::test_a_send_on_a_closed_socket_takes_the_link_down"]
 area = "relay_link"
@@ -10119,8 +9278,8 @@ note = ""
 ["test_relay_link.py::test_reconnecting_doesnt_help_a_relay_fill_the_log"]
 area = "relay_link"
 reaches = "uses RelayLink from agentconnect.relay"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/relay/tests.rs::reconnecting_doesnt_help_a_relay_fill_the_log"]
 candidates = [
     "runtime/src/relay/tests.rs::reconnecting_doesnt_help_a_relay_fill_the_log",
     "testdata/relay-auth.json",
@@ -10560,18 +9719,6 @@ candidates = [
     "harness/tests/test_safety_policy.py::test_a_changed_card_waits_and_unknown_fields_never_reach_the_agent",
 ]
 note = ""
-
-["test_restricted_endpoints.py::test_the_restricted_a2a_agents_tasks_are_apart"]
-area = "restricted_endpoints"
-reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_sdk_task_followup.py::test_a_reply_to_input_required_continues_the_a2a_task",
-    "runtime/src/policy/tests.rs::task_helpers",
-    "testdata/a2a-parts.json",
-]
-note = "The A2A adapter stays in Python: a restricted A2A adapter's task ids are kept apart from the main one's in the adapters' store. Rewrite it over the binding's adapter store handle."
 
 ["test_restricted_endpoints.py::test_without_a_restricted_endpoint_a_tier_group_is_held"]
 area = "restricted_endpoints"
@@ -11323,8 +10470,8 @@ note = "The outbox dropped, a create answers 500 and leaves no core group and no
 ["test_runtime.py::test_an_ignored_frame_is_logged_without_the_relays_text"]
 area = "runtime"
 reaches = "reads private rt._engine._dispatch_frame"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/inbound.rs::an_ignored_frame_is_logged_without_the_relays_text"]
 candidates = [
     "runtime/src/node/inbound.rs::an_ignored_frame_is_logged_without_the_relays_text",
     "testdata/relay-frames.json",
@@ -12406,41 +11553,6 @@ candidates = [
 ]
 note = "The node's strict read: a transient core failure or a panic is the error, a refusal or a group the core doesn't hold reads 0."
 
-["test_tasks.py::test_a_task_that_stops_itself_with_others_is_skipped"]
-area = "tasks"
-reaches = "uses cancel_and_wait from agentconnect.tasks"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "testdata/runtime-tasks.json",
-    "harness/tests/test_sdk_task_followup.py::test_which_replies_name_a_task",
-    "harness/tests/test_task_requests.py::test_a_long_tasks_requester_can_still_cancel_it",
-]
-note = "cancel_and_wait is a helper of the Python adapters (an adapter's aclose called from its own handler), which stay in Python, and the test reaches no runtime. Keep it as a host test of agentconnect.tasks rather than port it."
-
-["test_tasks.py::test_finished_tasks_are_fine"]
-area = "tasks"
-reaches = "uses cancel_and_wait from agentconnect.tasks"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "testdata/runtime-tasks.json",
-    "harness/tests/test_sdk_task_followup.py::test_which_replies_name_a_task",
-    "harness/tests/test_task_requests.py::test_a_long_tasks_requester_can_still_cancel_it",
-]
-note = "cancel_and_wait is a helper of the Python adapters (webhook, SSE, A2A, callback), which stay in Python, and the test reaches no runtime. Keep it as a host test of agentconnect.tasks rather than port it."
-
-["test_tasks.py::test_ignored_exceptions_are_absorbed_and_others_raised"]
-area = "tasks"
-reaches = "uses cancel_and_wait from agentconnect.tasks"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_sas_runs.py::test_commitments_for_other_members_are_ignored",
-    "runtime/src/log.rs::spans_are_ignored",
-]
-note = "cancel_and_wait is a helper of the Python adapters (webhook, SSE, A2A, callback), which stay in Python, and the test reaches no runtime. Keep it as a host test of agentconnect.tasks rather than port it."
-
 ["test_tasks.py::test_sse_close_lets_the_caller_be_cancelled"]
 area = "tasks"
 reaches = "uses Store from agentconnect.store"
@@ -12451,26 +11563,6 @@ candidates = [
     "runtime/src/delivery/tests.rs::close_lets_a_handler_that_finishes_within_the_grace_finish",
 ]
 note = "The SSE adapter stays in Python: a stuck purger doesn't keep close's caller from being cancelled. It needs the Python Store only as the feed; rewrite it over a stand-in feed or the binding's store handle, as the webhook and A2A variants already run without a runtime."
-
-["test_tasks.py::test_the_callers_cancellation_propagates"]
-area = "tasks"
-reaches = "uses cancel_and_wait from agentconnect.tasks"
-status = "rewrite"
-covered_by = []
-candidates = []
-note = "cancel_and_wait is a helper of the Python adapters (webhook, SSE, A2A, callback), which stay in Python, and the test reaches no runtime. Keep it as a host test of agentconnect.tasks rather than port it; in Rust a dropped future can't be held by an inner task's cleanup."
-
-["test_tasks.py::test_the_tasks_own_cancellation_is_absorbed"]
-area = "tasks"
-reaches = "uses cancel_and_wait from agentconnect.tasks"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "testdata/runtime-tasks.json",
-    "harness/tests/test_sdk_task_followup.py::test_which_replies_name_a_task",
-    "harness/tests/test_task_requests.py::test_a_long_tasks_requester_can_still_cancel_it",
-]
-note = "cancel_and_wait is a helper of the Python adapters (webhook, SSE, A2A, callback), which stay in Python, and the test reaches no runtime. Keep it as a host test of agentconnect.tasks rather than port it; the Rust runtime cancels by dropping futures and has no such helper."
 
 ["test_trust_rules.py::test_a_bad_pin_is_refused"]
 area = "trust_rules"
@@ -12532,30 +11624,6 @@ candidates = [
     "core/src/group/group_mode_tests.rs::every_member_rejects_a_succession_commit_that_changes_more",
 ]
 note = ""
-
-["test_trust_rules.py::test_a_config_swapped_after_the_read_doesnt_turn_rules_on"]
-area = "trust_rules"
-reaches = "reads private rt._engine"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
-    "runtime/tests/node_api_trust.rs::a_disable_whose_listings_cant_be_read_after_says_the_rule_is_off",
-    "runtime/tests/trust_service_vectors.rs::a_stored_rule_the_python_cant_read_fails_the_route",
-]
-note = "The gate stays in the Python host (config.py, isolation.PeerGate), which then tells the node whether rules count (Node::set_isolation). Rewrite as a host test once the hosts run on the binding (the host switch): a config swapped for a link after the read leaves the node's rules inactive."
-
-["test_trust_rules.py::test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on"]
-area = "trust_rules"
-reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_rules_auto.py::test_a_second_rule_doesnt_take_over_an_identitys_connection_in_a_group",
-    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
-    "testdata/runtime-floor-rules.json",
-]
-note = "Host-side gate, as above: rewrite as a host test that a same-user config leaves the node's rules inactive and a preview answers 409 needs_isolation through the binding."
 
 ["test_trust_rules.py::test_a_failed_change_records_nothing"]
 area = "trust_rules"
@@ -12915,18 +11983,6 @@ candidates = [
 ]
 note = "Outside the mode a caps change and a widening change are 409 needs_isolation at preview and commit."
 
-["test_trust_rules.py::test_rules_count_with_the_mode_on_and_a_config_root_owns"]
-area = "trust_rules"
-reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "harness/tests/test_rules_inert.py::test_a_start_outside_the_mode_announces_inert_rules",
-    "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
-    "testdata/runtime-floor-rules.json",
-]
-note = "Host-side gate, as for the config tests above: rewrite as a host test that a root-owned config in the mode makes the node's rules active."
-
 ["test_trust_rules.py::test_rules_outside_the_mode_are_inert_and_said_so_once_per_start"]
 area = "trust_rules"
 reaches = "patches KINDS (uses KINDS from agentconnect.runtime.trust)"
@@ -13086,23 +12142,11 @@ note = ""
 ["test_trust_rules.py::test_the_runtimes_gate_decides_not_the_configs_bool"]
 area = "trust_rules"
 reaches = "reads private rt._engine"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = [
     "testdata/runtime-config.json",
     "runtime/tests/trust_evaluation_vectors.rs::the_rules_decide_as_the_pythons_do",
     "testdata/runtime-floor-rules.json",
 ]
-note = "Host-side gate: rewrite as a host test that a gate passed to the runtime, not the config's isolation bool, decides whether the node's rules are active."
-
-["test_trust_rules.py::test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint"]
-area = "trust_rules"
-reaches = "uses PINNED from agentconnect.runtime.trust"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/identity/tests.rs::an_identity_is_made_once_then_loaded",
-    "runtime/src/trust.rs::a_canonical_key_that_isnt_32_bytes_has_no_fingerprint",
-    "harness/tests/test_rule_group_close.py::test_revoking_the_only_peer_of_a_group_a_rule_made_closes_it",
-]
-note = "The CLI's own matching (cli._same_pin), which stays in Python; it imports the Python runtime's PINNED only to make pins. Rewrite it without the runtime (pins written as the rule stores them) so it stays a host test."
+note = "The node takes no gate from its host: it checks the mode itself, and whether rules count follows from the config alone (core-py/tests/test_node.py, test_whether_rules_count_is_the_configs_to_say)."

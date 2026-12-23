@@ -11,6 +11,8 @@ in test_rule_evaluation.py, test_knocks.py and test_join_ledger.py.
 from __future__ import annotations
 
 import ast
+import asyncio
+import base64
 import dataclasses
 import inspect
 import json
@@ -23,7 +25,8 @@ import tempfile
 import textwrap
 import types
 import typing
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,8 +40,9 @@ from hypothesis import strategies as st
 import agentconnect_core as ac
 import agentconnect_sdk
 from agentconnect import config as config_mod
+from agentconnect._node import open_node
 from agentconnect.clock import FakeClock
-from agentconnect.config import Config, ConfigError, load_config
+from agentconnect.config import Config, ConfigError, ConfigSource, load_config, load_source
 from agentconnect.identity import Seeded
 from agentconnect.isolation import PeerGate
 from agentconnect.keystore import FileKeystore
@@ -708,6 +712,56 @@ def _as_root(monkeypatch: pytest.MonkeyPatch, changed: dict[Path, tuple[int, int
     )
 
 
+type Post = Callable[[str, dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]]
+
+
+def _source(path: Path) -> tuple[Config, ConfigSource]:
+    return load_source(path, {"HOME": str(path.parent)})
+
+
+@asynccontextmanager
+async def _node_of(
+    config: Config, source: ConfigSource, rng: random.Random
+) -> AsyncGenerator[Post]:
+    """The Rust node as a host opens it on what it read of its config, and a
+    POST to its local API with the human token."""
+    clock = FakeClock(datetime.fromtimestamp(NOW, UTC))
+    options = Options(testing=Seeded(rng.getrandbits(63)))
+    node = open_node(config, source, clock, options, holder="daemon")
+    try:
+        node.start()
+        human = (config.data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
+
+        async def post(path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, answer = await asyncio.to_thread(
+                node.call,
+                "POST",
+                path,
+                token=human,
+                restricted_socket=False,
+                body=json.dumps(body).encode(),
+            )
+            return status, json.loads(answer)
+
+        yield post
+    finally:
+        await node.stop(flush=0)
+
+
+#: A rule the human makes: a preview, then the rule with the preview's hash.
+PARTNERS = {
+    "action": "create",
+    "name": "partners",
+    "kind": "owner_domain",
+    "fields": {"domains": ["example.org"]},
+}
+
+
+async def _rules_are_inactive(post: Post) -> None:
+    status, answer = await post(f"{RULES}/preview", PARTNERS)
+    assert (status, answer["code"]) == (409, "needs_isolation")
+
+
 def _isolated_runtime(config: Config, rng: random.Random, gate: PeerGate | None) -> Runtime:
     return Runtime(
         config,
@@ -721,37 +775,31 @@ def _isolated_runtime(config: Config, rng: random.Random, gate: PeerGate | None)
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
 async def test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on(
-    short_dir: Path, rng: random.Random, fake_kind: None
+    short_dir: Path, rng: random.Random
 ) -> None:
     """On a same-user install the agent can write config.toml too: the
     start-up check passes for one OS user, so it can't be what lets rules in."""
-    config = _load(_isolated_config(short_dir))
+    config, source = _source(_isolated_config(short_dir))
     assert config.config_root_owned is False
     assert PeerGate.from_config(config).enabled  # the start-up check passes
-    rt = _isolated_runtime(config, rng, None)
-    daemon = _daemon(rt, PeerGate())  # the API's peer check isn't what this is about
-    assert rt._engine.rules.active is False
-    body = {"action": "create", "name": "r1", "kind": "fake", "fields": {"entries": ["a"]}}
-    assert await daemon.refused("human", "POST", f"{RULES}/preview", body) == (
-        409,
-        "needs_isolation",
-    )
-    await rt.stop(flush=0)
+    async with _node_of(config, source, rng) as post:
+        await _rules_are_inactive(post)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
 async def test_rules_count_with_the_mode_on_and_a_config_root_owns(
-    short_dir: Path, rng: random.Random, fake_kind: None, monkeypatch: pytest.MonkeyPatch
+    short_dir: Path, rng: random.Random, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # As docs/isolation.md installs it: root:agentconnect 0640.
     path = _isolated_config(short_dir)
     _as_root(monkeypatch, {})
-    config = _load(path)
+    config, source = _source(path)
     assert config.config_root_owned is True
-    rt = _isolated_runtime(config, rng, PeerGate.from_config(config))
-    assert rt._engine.rules.active is True
-    await _daemon(rt, PeerGate()).create()
-    await rt.stop(flush=0)
+    async with _node_of(config, source, rng) as post:
+        status, preview = await post(f"{RULES}/preview", PARTNERS)
+        assert status == 200, preview
+        status, made = await post(RULES, {**PARTNERS, "hash": preview["hash"]})
+        assert status == 200, made
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the mode refuses to run as root")
@@ -762,7 +810,7 @@ async def test_a_config_swapped_after_the_read_doesnt_turn_rules_on(
     link to a root-owned file over its own config between the read and any
     later check by path: the check is made on what was read, and only then."""
     path = _isolated_config(short_dir)
-    config = _load(path)
+    config, source = _source(path)
     assert config.config_root_owned is False
     other = short_dir / "root-owned.toml"
     other.write_text("", encoding="utf-8")
@@ -771,9 +819,8 @@ async def test_a_config_swapped_after_the_read_doesnt_turn_rules_on(
     link.symlink_to(other)
     link.replace(path)
     _as_root(monkeypatch, {})  # what the swapped-in file would look like
-    rt = _isolated_runtime(config, rng, PeerGate.from_config(config))
-    assert rt._engine.rules.active is False
-    await rt.stop(flush=0)
+    async with _node_of(config, source, rng) as post:
+        await _rules_are_inactive(post)
     # A link as the config file never counts, even to root's file.
     assert _load(path).config_root_owned is False
 
@@ -1068,12 +1115,19 @@ def test_unpinning_by_identity_finds_a_pin_made_by_its_fingerprint(rng: random.R
     that identity, as the rule matches it, and the other way round."""
     from agentconnect import cli  # noqa: PLC0415 - the command's own matching
 
-    bob = _identity(rng)
-    by_fp = PINNED.validate({"entries": [{"fingerprint": _fingerprint(bob)}]})["entries"][0]
+    def pair() -> tuple[str, str]:
+        """An identity and its fingerprint, as `agentconnect status` prints them."""
+        key = rng.randbytes(32)
+        name = base64.urlsafe_b64encode(key).rstrip(b"=").decode("ascii")
+        return "ac:v0:" + name, str(ac.fingerprint(key))
+
+    (bob, bobs), (other, _) = pair(), pair()
+    # Pins as the rule keeps them.
+    by_fp: dict[str, Any] = {"fingerprint": bobs, "label": None}
     assert cli._same_pin(by_fp, cli._pin_entry(bob))
-    by_id = PINNED.validate({"entries": [{"identity": bob}]})["entries"][0]
-    assert cli._same_pin(by_id, cli._pin_entry(_fingerprint(bob)))
-    assert not cli._same_pin(by_fp, cli._pin_entry(_identity(rng)))
+    by_id: dict[str, Any] = {"identity": bob, "label": None}
+    assert cli._same_pin(by_id, cli._pin_entry(bobs))
+    assert not cli._same_pin(by_fp, cli._pin_entry(other))
 
 
 async def test_the_claim_is_set_and_cleared_with_the_human_token(daemon: Daemon) -> None:

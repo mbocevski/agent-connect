@@ -25,8 +25,8 @@ from agentconnect.keystore import FileKeystore
 from agentconnect.runtime import Options, Runtime
 from agentconnect.runtime.agent import AgentApi
 from agentconnect.runtime.engine import RESTRICTED_ENDPOINTS, DaemonError
-from agentconnect.store import Store
 from agentconnect.webhook import RESTRICTED_SECRET_FILE, WebhookAdapter
+from agentconnect_harness.node_store import node_store
 
 NOW = 1_800_000_000
 
@@ -339,16 +339,16 @@ async def test_each_adapter_sends_only_in_its_audiences_groups(
     assert await as_main(own, body)
 
 
-def test_the_restricted_a2a_agents_tasks_are_apart(tmp_path: Path, rng: random.Random) -> None:
+async def test_the_restricted_a2a_agents_tasks_are_apart(
+    tmp_path: Path, rng: random.Random
+) -> None:
     """A task id the restricted agent picks can't replace the main agent's
     task of that id, nor find it."""
-    store = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
-    try:
+    async with node_store(tmp_path / "data", rng.getrandbits(63)) as store:
         main = A2AAdapter(A2AOptions())
         tier = A2AAdapter(A2AOptions(), name="restricted-a2a", restricted=True)
         for a in (main, tier):
-            a.bind_store(store)
-            a.bind_clock(FakeClock())
+            a.bind_node_store(store)
         main._keep_task("t1", TaskRef("own", "ac:v0:a", "i", "m1"))
         tier._keep_task("t1", TaskRef("tier", "ac:v0:b", "i", "m2"))
         main._tasks.clear()
@@ -366,8 +366,6 @@ def test_the_restricted_a2a_agents_tasks_are_apart(tmp_path: Path, rng: random.R
         assert tier._task("t1") == TaskRef("tier", "ac:v0:b", "i", "m2")
         assert main._task(forged) is None
         assert tier._task("x\0y") is None
-    finally:
-        store.close()
 
 
 def test_every_adapter_the_daemon_builds_states_its_audience(tmp_path: Path) -> None:

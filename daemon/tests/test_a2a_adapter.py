@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import os
+import random
 import secrets
 import socket
 import threading
@@ -37,14 +38,13 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, cards, convert
 from agentconnect.a2a_adapter import adapter as adapter_module
 from agentconnect.a2a_adapter.adapter import CANCEL_TRIES, message_id
+from agentconnect.a2a_adapter.context import NodeStore
 from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
-from agentconnect.clock import FakeClock
 from agentconnect.isolation import PeerCred
-from agentconnect.runtime.engine import DaemonError
-from agentconnect.schemas import MAX_SIGNATURES, normalize
-from agentconnect.store import Store
+from agentconnect.runtime.errors import DaemonError
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, ScriptedExecutor
+from agentconnect_harness.node_store import node_store
 
 GID = "Z3JvdXA"
 PEER = "ac:v0:peer"
@@ -114,10 +114,17 @@ async def hello() -> AsyncIterator[AgentServer]:
     await agent.stop()
 
 
-async def started(options: A2AOptions, store: Store | None = None) -> tuple[A2AAdapter, Sent]:
+@pytest_asyncio.fixture
+async def kept(tmp_path: Path, rng: random.Random) -> AsyncIterator[NodeStore]:
+    """The store the Rust node gives the adapter."""
+    async with node_store(tmp_path / "data", rng.getrandbits(63)) as store:
+        yield store
+
+
+async def started(options: A2AOptions, store: NodeStore | None = None) -> tuple[A2AAdapter, Sent]:
     adapter = A2AAdapter(options)
     if store is not None:
-        adapter.bind_store(store)
+        adapter.bind_node_store(store)
     sent = Sent()
     await adapter.on_outbound(sent)
     return adapter, sent
@@ -129,22 +136,24 @@ def received(agent: AgentServer) -> list[Any]:
     return executor.received
 
 
-async def test_redelivery_never_reaches_the_agent_twice(hello: AgentServer, tmp_path: Path) -> None:
+async def test_redelivery_never_reaches_the_agent_twice(
+    hello: AgentServer, tmp_path: Path, rng: random.Random
+) -> None:
     options = A2AOptions(local_agent_url=hello.url, data_dir=tmp_path)
-    store = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
-    adapter, sent = await started(options, store)
-    d = delivery("m1", text("hi"))
-    assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
-    await sent.wait_for(1)
-    assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
-    await adapter.aclose()
-    # Still deduplicated after a restart: the record is in the daemon's
+    async with node_store(tmp_path / "data", rng.getrandbits(63)) as store:
+        adapter, sent = await started(options, store)
+        d = delivery("m1", text("hi"))
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+        await sent.wait_for(1)
+        assert await adapter.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+        await adapter.aclose()
+    # Still deduplicated after a restart: the record is in the node's
     # encrypted database, and no plain file is written (SPEC 12).
-    again, sent2 = await started(options, store)
-    assert await again.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
-    await again.aclose()
+    async with node_store(tmp_path / "data", rng.getrandbits(63)) as store:
+        again, sent2 = await started(options, store)
+        assert await again.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
+        await again.aclose()
     assert not (tmp_path / adapter_module.SEEN_FILE).exists()
-    store.close()
     assert len(received(hello)) == 1
     assert sent2.calls == []
     # The agent's messageId comes from the sender and msg_id, for its own dedup.
@@ -409,15 +418,18 @@ async def test_a_withdrawn_senders_context_never_reaches_the_local_agent(
     await adapter.aclose()
 
 
-class BusyNode(Store):
+class BusyNode:
     """The node's store over a real one, which can't take a task or tell of a
     message the agent took while ``busy``."""
 
     busy = False
 
-    def __init__(self, path: Path) -> None:
-        super().__init__(path, secrets.token_bytes(32))
+    def __init__(self, store: NodeStore) -> None:
+        self._store = store
         self.kept: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
 
     def now(self) -> int:
         return 1
@@ -437,20 +449,19 @@ class BusyNode(Store):
     def a2a_told(self, group_id: str, h: str, n: int) -> None:
         if self.busy:
             raise RuntimeError("the store is busy")
-        self.a2a_seen_add(h, n)
+        self._store.a2a_seen_add(h, n)
         self.a2a_context_forget(group_id)
 
-    @override
     def a2a_task_put(self, *_: Any, **__: Any) -> None:
         raise RuntimeError("the store is busy")
 
 
 async def test_a_message_the_node_couldnt_record_goes_again_with_its_context(
-    hello: AgentServer, tmp_path: Path
+    hello: AgentServer, kept: NodeStore
 ) -> None:
-    store = BusyNode(tmp_path / "daemon.db")
+    store = BusyNode(kept)
     adapter = A2AAdapter(A2AOptions(local_agent_url=hello.url))
-    adapter.bind_node_store(store)
+    adapter.bind_node_store(cast("NodeStore", store))
     sent = Sent()
     await adapter.on_outbound(sent)
     aside = delivery("c1", text("aside"), addressed=False)
@@ -472,12 +483,12 @@ async def test_a_message_the_node_couldnt_record_goes_again_with_its_context(
     await adapter.aclose()
 
 
-async def test_a_task_the_node_couldnt_keep_still_answers(tmp_path: Path) -> None:
+async def test_a_task_the_node_couldnt_keep_still_answers(kept: NodeStore) -> None:
     agent = AgentServer(ScriptedExecutor(), "scripted")
     await agent.start()
     try:
         adapter = A2AAdapter(A2AOptions(local_agent_url=agent.url))
-        adapter.bind_node_store(BusyNode(tmp_path / "daemon.db"))
+        adapter.bind_node_store(cast("NodeStore", BusyNode(kept)))
         sent = Sent()
         await adapter.on_outbound(sent)
         d = delivery("m1", text("stream"))
@@ -605,29 +616,29 @@ def test_parse_message_never_raises() -> None:
     assert convert.parse_card({"name": {"nested": True}}) is None
 
 
-def test_seen_prunes_old_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_seen_prunes_old_entries(
+    kept: NodeStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agentconnect.a2a_adapter import seen as seen_module  # noqa: PLC0415
 
     monkeypatch.setattr(seen_module, "LIMIT", 5)
     monkeypatch.setattr(seen_module, "PRUNE_EVERY", 5)
-    db = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
-    seen = Seen(db)
+    seen = Seen(kept)
     for i in range(10):
         seen.add("m", str(i))
     assert not seen.has("m", "0")
     assert seen.has("m", "9")
     # The count carries on after a restart, so pruning keeps the newest.
-    again = Seen(db)
+    again = Seen(kept)
     for i in range(10, 15):
         again.add("m", str(i))
     assert not again.has("m", "9")
     assert again.has("m", "14")
-    db.close()
-    # Without the daemon's database (unit use) it lives in memory only.
+    # Without the node's database (unit use) it lives in memory only.
     memory = Seen(None)
     memory.add("m", "x")
     assert memory.has("m", "x")
-    assert not list(tmp_path.glob("*seen*"))
+    assert not list(tmp_path.glob("*seen*"))  # noqa: ASYNC240 - a test's own directory
 
 
 def _legacy_seen(path: Path, n: int) -> None:
@@ -650,6 +661,8 @@ def test_a_full_old_seen_file_imports_in_one_transaction_at_adapter_start(
     bound, not row by row inside the first delivery: that stalled the event
     loop for minutes. The directory name has a `#`, which a raw `file:` URI
     would cut short."""
+    from agentconnect.store import Store  # noqa: PLC0415 - only the Python runtime has the import
+
     data = tmp_path / "data#dir"
     legacy = data / adapter_module.SEEN_FILE
     _legacy_seen(legacy, 50_000)
@@ -678,6 +691,7 @@ def test_an_unreadable_old_seen_file_is_deleted_all_the_same(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agentconnect.a2a_adapter import seen as seen_module  # noqa: PLC0415
+    from agentconnect.store import Store  # noqa: PLC0415 - only the Python runtime has the import
 
     legacy = tmp_path / adapter_module.SEEN_FILE
     legacy.write_bytes(b"not a database")
@@ -698,6 +712,8 @@ def test_an_old_plain_seen_file_moves_into_the_encrypted_database(tmp_path: Path
     """Older daemons kept the seen set in a plain SQLite file: its hashes
     move into the encrypted database and the file is deleted."""
     import sqlite3  # noqa: PLC0415
+
+    from agentconnect.store import Store  # noqa: PLC0415 - only the Python runtime has the import
 
     legacy = tmp_path / adapter_module.SEEN_FILE
     old = sqlite3.connect(legacy)
@@ -926,6 +942,8 @@ def test_jwks_loading(tmp_path: Path) -> None:
 def test_a_card_over_the_signature_cap_is_invalid_unchecked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agentconnect.schemas import MAX_SIGNATURES  # noqa: PLC0415 - only the Python runtime's schemas
+
     k1, public = _es256("k1")
     signer = create_agent_card_signer(k1, {"kid": "k1", "alg": "ES256", "jku": None, "typ": "JOSE"})
     card = _signed(k1, "k1")
@@ -989,34 +1007,32 @@ async def test_a_cancel_delivered_as_context_does_not_cancel(tmp_path: Path) -> 
 
 
 @pytest_asyncio.fixture
-async def waiting(tmp_path: Path) -> AsyncIterator[tuple[AgentServer, Store, str]]:
+async def waiting(
+    tmp_path: Path, kept: NodeStore
+) -> AsyncIterator[tuple[AgentServer, NodeStore, str]]:
     """An agent with a task that runs until it is canceled, started for a
-    peer by an adapter that has stopped since: the agent, the daemon's
+    peer by an adapter that has stopped since: the agent, the node's
     store, which remembers the task, and the task's id."""
     agent = AgentServer(ScriptedExecutor(), "tasks")
     await agent.start()
-    store = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
     try:
         before = A2AAdapter(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
-        before.bind_store(store)
-        before.bind_clock(FakeClock())
+        before.bind_node_store(kept)
         sent = Sent()
         await before.on_outbound(sent)
         d = delivery("m0", text("wait here"))
         await before.deliver(view(), d.sender, d.to, d)
         (*_, working) = await sent.wait_for(2)
         await before.aclose()
-        yield agent, store, str(working["body"]["taskId"])
+        yield agent, kept, str(working["body"]["taskId"])
     finally:
         await agent.stop()
-        store.close()
 
 
-def _restarted(agent: AgentServer, store: Store, data_dir: Path) -> A2AAdapter:
+def _restarted(agent: AgentServer, store: NodeStore, data_dir: Path) -> A2AAdapter:
     """The adapter of the daemon's next run, not started yet."""
     adapter = A2AAdapter(A2AOptions(local_agent_url=agent.url, data_dir=data_dir))
-    adapter.bind_store(store)
-    adapter.bind_clock(FakeClock())
+    adapter.bind_node_store(store)
     return adapter
 
 
@@ -1027,7 +1043,7 @@ async def _cancel(adapter: A2AAdapter, task: str, msg_id: str = "c1") -> Deliver
 
 @pytest.mark.parametrize("when", ["before", "during", "after"])
 async def test_a_cancel_around_the_adapters_start_reaches_the_agent(
-    waiting: tuple[AgentServer, Store, str],
+    waiting: tuple[AgentServer, NodeStore, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     when: str,
@@ -1066,7 +1082,7 @@ async def test_a_cancel_around_the_adapters_start_reaches_the_agent(
 
 @pytest.mark.parametrize("had_card", [False, True])
 async def test_a_cancel_is_retried_while_the_agent_is_down(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path, *, had_card: bool
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path, *, had_card: bool
 ) -> None:
     """The agent fails before the adapter has its card, or after."""
     agent, store, task = waiting
@@ -1112,7 +1128,7 @@ def _rpc_error(code: int, status: int = 200) -> JSONResponse:
     ],
 )
 async def test_a_cancel_the_agent_answered_is_not_retried(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path, answer: Response
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path, answer: Response
 ) -> None:
     """Any answer is final, also one the client can't read: a retry would
     hold up the group's later messages, which the agent does take."""
@@ -1127,7 +1143,7 @@ async def test_a_cancel_the_agent_answered_is_not_retried(
 
 @pytest.mark.parametrize("status", [408, 429, 502, 503, 504])
 async def test_a_cancel_the_agent_could_not_take_yet_is_retried(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path, status: int
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path, status: int
 ) -> None:
     agent, store, task = waiting
     adapter = _restarted(agent, store, tmp_path)
@@ -1139,7 +1155,7 @@ async def test_a_cancel_the_agent_could_not_take_yet_is_retried(
 
 @pytest.mark.parametrize("gone", ["agent", "client"])
 async def test_a_cancel_without_an_answer_is_retried(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path, gone: str
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path, gone: str
 ) -> None:
     """The agent stopped after the adapter had its card, or the adapter is
     closing its own client."""
@@ -1193,7 +1209,7 @@ class _Silent(Response):
 
 @pytest.mark.parametrize("answer", ["silent", "later"])
 async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
-    waiting: tuple[AgentServer, Store, str],
+    waiting: tuple[AgentServer, NodeStore, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1217,7 +1233,7 @@ async def test_a_cancel_an_agent_that_is_up_never_settles_is_given_up(
 
 @pytest.mark.parametrize("silent", ["cancel", "card"])
 async def test_a_request_ends_by_its_own_timeout_when_the_calls_is_swallowed(
-    waiting: tuple[AgentServer, Store, str],
+    waiting: tuple[AgentServer, NodeStore, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     silent: str,
@@ -1241,7 +1257,7 @@ async def test_a_request_ends_by_its_own_timeout_when_the_calls_is_swallowed(
 
 
 async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_one_is_answered(
-    waiting: tuple[AgentServer, Store, str],
+    waiting: tuple[AgentServer, NodeStore, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1274,7 +1290,7 @@ async def test_after_a_given_up_cancel_the_groups_next_ones_are_sent_once_until_
 
 
 async def test_a_cancel_cut_off_by_the_handler_timeout_counts_as_a_try(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path
 ) -> None:
     """A host may allow a handler less time than the cancel's own limit."""
     agent, store, task = waiting
@@ -1295,7 +1311,7 @@ async def test_a_cancel_cut_off_by_the_handler_timeout_counts_as_a_try(
 
 @pytest.mark.parametrize("gone", ["refuses connections", "gateway without its agent"])
 async def test_a_cancel_is_never_given_up_while_the_agent_is_down(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path, gone: str
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path, gone: str
 ) -> None:
     agent, store, task = waiting
     executor = agent.executor
@@ -1317,7 +1333,7 @@ async def test_a_cancel_is_never_given_up_while_the_agent_is_down(
 
 
 async def test_a_cancel_with_nothing_left_to_cancel_is_not_retried(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path
 ) -> None:
     """A task the adapter doesn't know is ignored even while the agent is
     down; one that ended is the agent's to refuse, and its answer is final."""
@@ -1332,7 +1348,7 @@ async def test_a_cancel_with_nothing_left_to_cancel_is_not_retried(
 
 
 async def test_a_cancel_of_a_peer_dropped_while_the_card_loads_is_not_passed_on(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path
 ) -> None:
     agent, store, task = waiting
     executor = agent.executor
@@ -1346,13 +1362,12 @@ async def test_a_cancel_of_a_peer_dropped_while_the_card_loads_is_not_passed_on(
 
 
 async def test_a_cancel_without_a_local_agent_is_not_retried(
-    waiting: tuple[AgentServer, Store, str], tmp_path: Path
+    waiting: tuple[AgentServer, NodeStore, str], tmp_path: Path
 ) -> None:
     """The store may remember a task of an agent the config no longer has."""
     _, store, task = waiting
     adapter = A2AAdapter(A2AOptions(data_dir=tmp_path))
-    adapter.bind_store(store)
-    adapter.bind_clock(FakeClock())
+    adapter.bind_node_store(store)
     await adapter.on_outbound(Sent())
     assert await _cancel(adapter, task) is DeliveryResult.ACK
     await adapter.aclose()
@@ -1384,6 +1399,8 @@ def _rich_card() -> AgentCard:
 
 
 def test_normalising_a_card_keeps_every_known_field_as_sent() -> None:
+    from agentconnect.schemas import normalize  # noqa: PLC0415 - only the Python runtime's schemas
+
     body = convert.to_json(_rich_card())
     shaped = normalize("a2a.agent_card", body | {"future": "x"})
     assert shaped == body, "known fields as sent, the unknown one left out"
@@ -1395,6 +1412,8 @@ def test_normalising_a_card_keeps_every_known_field_as_sent() -> None:
 
 
 def test_a_signed_card_survives_normalising_and_verifies() -> None:
+    from agentconnect.schemas import normalize  # noqa: PLC0415 - only the Python runtime's schemas
+
     private, public = _es256("k1")
     signer = create_agent_card_signer(
         private, {"kid": "k1", "alg": "ES256", "jku": None, "typ": "JOSE"}

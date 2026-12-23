@@ -1,5 +1,26 @@
 {
-"description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the kinds that carry no content: each kind's valid body, and bodies changed from it (fields set to values around their caps and types, removed, added, content members and nested parts). normalized is null for a malformed body, and content_problem is what limits.content_problem says of a message with it. The Rust runtime must answer the same (ADR-011). Written by scripts/gen_runtime_vectors.py.",
+"description": "What the Python runtime's schemas (agentconnect.schemas.normalize) make of the bodies of the kinds that carry no content: each kind's valid body, and bodies changed from it (fields set to values around their caps and types, removed, added, content members and nested parts). normalized is null for a malformed body, and content_problem is what limits.content_problem says of a message with it. card_fields and cancel_fields are the members kept of an Agent Card and a cancel. The Rust runtime must answer the same (ADR-011). Written by scripts/gen_runtime_vectors.py.",
+"card_fields": [
+"capabilities",
+"defaultInputModes",
+"defaultOutputModes",
+"description",
+"documentationUrl",
+"iconUrl",
+"name",
+"provider",
+"securityRequirements",
+"securitySchemes",
+"signatures",
+"skills",
+"supportedInterfaces",
+"version"
+],
+"cancel_fields": [
+"id",
+"metadata",
+"tenant"
+],
 "edges": [
 {"kind":"control.close","body":{"reason":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"normalized":{"reason":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"normalized_text":"{\"reason\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}","content_problem":null},
 {"kind":"control.close","body":{"reason":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"normalized":{"reason":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"normalized_text":"{\"reason\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}","content_problem":null},

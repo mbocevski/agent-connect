@@ -6,17 +6,18 @@ harness runs the routes against real daemons (``test_api_shapes.py``)."""
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import random
+from pathlib import Path
 from types import ModuleType
-from typing import Any, cast
 
-import pytest
-
+import agentconnect_core as ac
 import agentconnect_sdk
 from agentconnect.mcp.tools import TOOLS
-from agentconnect.runtime import AgentApi
-from agentconnect.runtime.api import ROUTE_SPECS, SCOPE, ApiError, ApiServer
+from agentconnect.runtime.api import ROUTE_SPECS
+from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_sdk import embedded
 
 GOVERNING = ("role", "owner", "transfer", "admin", "remove", "verify", "mismatch")
@@ -166,18 +167,22 @@ def test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator(
         assert not [n for n in names if "moderat" in n or n.startswith("set_floor")], obj
 
 
+#: The routes the node serves.
+NODE_ROUTES = Path(__file__).parents[2] / "runtime/src/api_server/routes.json"
 PROVISIONING = ("export", "import", "provision", "replica", "identity_key")
 
 
-def test_provisioning_a_replica_is_the_clis_alone() -> None:
+def test_provisioning_a_replica_is_the_clis_alone(runtime_api: ModuleType) -> None:
     """ADR-005: no route exports or imports the identity key, and no agent
     method, SDK call or MCP tool does either or creates a replica invite. A
     replica invite is `replica: true` on the invites route, which the human
     token alone may set (harness/tests/test_replica_provisioning.py)."""
-    assert not [s.path for s in ROUTE_SPECS if any(w in s.path for w in PROVISIONING)]
-    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
+    paths = [r["path"] for r in json.loads(NODE_ROUTES.read_text(encoding="utf-8"))]
+    assert "/v0/invites/accept" in paths
+    assert not [p for p in paths if any(w in p for w in PROVISIONING)]
+    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
     assert not [n for n in names if any(w in n for w in PROVISIONING)]
-    assert list(inspect.signature(AgentApi.create_invite).parameters) == [
+    assert list(inspect.signature(runtime_api.AgentApi.create_invite).parameters) == [
         "self",
         "group_id",
         "ttl_secs",
@@ -206,24 +211,45 @@ def test_which_adapters_a_group_delivers_to_is_the_humans(runtime_api: ModuleTyp
     assert not [t.name for t in TOOLS if "adapter" in t.name]
 
 
-class _NoCalls:
-    """An ApiServer's agent and daemon that fail the test if a call reaches
-    them."""
-
-    def __getattr__(self, name: str) -> Any:
-        raise AssertionError(f"reached {name}")
-
-
-async def test_rejoining_a_group_is_the_humans() -> None:
+async def test_rejoining_a_group_is_the_humans(
+    tmp_path: Path, rng: random.Random, runtime_api: ModuleType
+) -> None:
     """A rejoin replaces what the daemon holds of a group (SPEC 9.1): the
     accept route takes ``rejoin`` from the human token alone, and no agent
     method, SDK call or MCP tool passes it."""
-    server = cast("ApiServer", type("S", (), {"agent": _NoCalls(), "daemon": _NoCalls()})())
-    body = {"url": "https://relay.example.org/i#x", "rejoin": "Zw"}
-    with pytest.raises(ApiError) as refused:
-        await ApiServer._accept(server, {SCOPE: "agent"}, body)
-    assert (refused.value.status, refused.value.code) == (403, "human_only")
-    assert "rejoin" not in inspect.signature(AgentApi.accept_invite).parameters
+    data = tmp_path / "data"
+    tables = {
+        "relay": {"url": "ws://127.0.0.1:9", "host": "relay.example.org"},
+        "daemon": {"data_dir": str(data), "keystore": "file"},
+    }
+    node = ac.Node._open_for_testing(
+        json.dumps(tables),
+        config_path=tmp_path / "config.toml",
+        root_owned=False,
+        environ={},
+        seed=rng.getrandbits(63),
+        now_secs=1_800_000_000.0,
+    )
+    body = json.dumps({"url": "https://relay.example.org/i#x", "rejoin": "Zw"}).encode()
+    try:
+        node.start()
+        answers = {}
+        for scope, name in (("agent", API_TOKEN_FILE), ("human", HUMAN_TOKEN_FILE)):
+            status, answer = await asyncio.to_thread(
+                node.call,
+                "POST",
+                "/v0/invites/accept",
+                token=(data / name).read_text(encoding="ascii").strip(),
+                restricted_socket=False,
+                body=body,
+            )
+            answers[scope] = (status, json.loads(answer)["code"])
+    finally:
+        await node.stop(flush=0)
+    assert answers["agent"] == (403, "human_only")
+    # The human's gets past that check: this node has no such group.
+    assert answers["human"] == (409, "not_rejoinable")
+    assert "rejoin" not in inspect.signature(runtime_api.AgentApi.accept_invite).parameters
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     for obj in (*public, agentconnect_sdk.Group, embedded.EmbeddedHost):
         for n, member in inspect.getmembers(obj):

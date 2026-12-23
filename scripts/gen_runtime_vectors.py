@@ -67,7 +67,7 @@ from agentconnect.policy import (
     task_state,
 )
 from agentconnect.relay import b64, unb64
-from agentconnect.schemas import INTERFACE_FIELDS, normalize
+from agentconnect.schemas import CANCEL_FIELDS, CARD_FIELDS, INTERFACE_FIELDS, normalize
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -1242,9 +1242,12 @@ def schemas_vectors() -> dict[str, Any]:
             "changed from it (fields set to values around their caps and types, removed, "
             "added, content members and nested parts). normalized is null for a malformed "
             "body, and content_problem is what limits.content_problem says of a message with it. "
+            "card_fields and cancel_fields are the members kept of an Agent Card and a cancel. "
             "The Rust runtime must answer the same (ADR-011). Written by "
             "scripts/gen_runtime_vectors.py."
         ),
+        "card_fields": sorted(CARD_FIELDS),
+        "cancel_fields": sorted(CANCEL_FIELDS),
         "edges": schema_edges(),
         "normalize": schema_cases(rng),
     }
