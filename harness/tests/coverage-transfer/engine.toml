@@ -136,8 +136,10 @@ note = ""
 ["test_crash_consistency.py::test_a_commit_that_waits_too_long_for_earlier_frames_is_tried_again"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/commits.rs::a_confirmation_waits_for_the_frames_before_it_and_no_longer",
+]
 candidates = [
     "runtime/src/relay/tests.rs::long_frames_wait_within_the_byte_bound_and_all_arrive",
     "runtime/src/node/commits.rs::a_confirmation_waits_for_the_frames_before_it_and_no_longer",
@@ -162,48 +164,12 @@ note = "A node stopped while its own commit waits for earlier frames confirms it
 ["test_crash_consistency.py::test_a_failed_grant_is_taken_back_with_its_row_after_a_crash"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/outbox.rs::a_refused_grant_and_its_row_are_taken_back_together"]
 candidates = [
     "runtime/src/node/outbox.rs::a_refused_grant_is_taken_back",
     "runtime/src/introductions.rs::what_is_given_back_is_what_was_taken",
     "runtime/src/limits/tests.rs::a_count_given_back_is_the_one_taken_not_the_newest",
-]
-note = ""
-
-["test_crash_consistency.py::test_a_failed_registration_leaves_nothing"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::a_refused_registration_leaves_nothing_behind",
-    "runtime/src/isolation/tests.rs::a_missing_directory_to_copy_into_is_skipped_and_a_failed_copy_leaves_nothing",
-    "runtime/src/node/send.rs::a_failed_step_leaves_nothing_of_the_message_when_the_caller_commits",
-]
-note = ""
-
-["test_crash_consistency.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::an_invite_is_revoked_at_the_relay_then_forgotten",
-    "runtime/src/journal/tests.rs::an_entry_that_cant_be_failed_stays_counted",
-    "runtime/src/node/invites.rs::a_revoke_says_whether_the_relay_confirmed_it",
-]
-note = ""
-
-["test_crash_consistency.py::test_a_failing_adapter_hears_about_events_again"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/adapter_events.rs::an_adapters_queue_keeps_its_newest_events",
-    "runtime/src/node/notify.rs::a_held_groups_events_wait_for_its_adapters",
-    "runtime/src/node/notify.rs::recorded_events_reach_each_adapter_in_order",
 ]
 note = ""
 
@@ -220,30 +186,6 @@ candidates = [
     "core/tests/group.rs::own_commit_echo_confirms",
 ]
 note = "An own commit doesn't wait for an earlier frame whose handling failed."
-
-["test_crash_consistency.py::test_a_message_queued_while_offline_waits_for_the_drain_of_the_new_connection"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/send/tests.rs::the_answer_is_the_queued_messages",
-    "runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it",
-    "runtime/src/node/decide.rs::a_live_message_after_the_drain_is_limited_as_usual",
-]
-note = ""
-
-["test_crash_consistency.py::test_a_message_waiting_in_the_queue_is_read_before_an_own_commit_is_merged"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::only_the_own_commit_that_started_the_epoch_counts_as_merged",
-    "testdata/runtime-queue-message.json",
-    "core/tests/group.rs::own_commit_echo_confirms",
-]
-note = ""
 
 ["test_crash_consistency.py::test_a_pending_grant_whose_send_failed_is_taken_back_at_start"]
 area = "engine"
@@ -269,34 +211,6 @@ candidates = [
 ]
 note = "A journal entry of an earlier Python daemon: there is no upgrade path."
 
-["test_crash_consistency.py::test_a_removal_survives_a_crash_before_the_core_state_goes"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["runtime/tests/node.rs::a_group_message_goes_to_the_core_and_waits_for_its_effects"]
-note = ""
-
-["test_crash_consistency.py::test_a_security_alert_survives_a_crash_around_notifying"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = []
-note = ""
-
-["test_crash_consistency.py::test_a_welcome_joins_once"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/welcome/tests.rs::a_welcome_for_no_pending_join_reads_each_once",
-    "core/src/group/knock_tests.rs::a_forgotten_knocks_welcome_does_not_join",
-    "runtime/src/node/joiner/tests.rs::a_welcome_for_a_pending_join_joins_its_group",
-]
-note = ""
-
 ["test_crash_consistency.py::test_a_welcome_journalled_by_an_older_daemon_joins_once"]
 area = "engine"
 why = "not wired"
@@ -308,100 +222,6 @@ candidates = [
     "core/src/group/knock_tests.rs::a_forgotten_knocks_welcome_does_not_join",
 ]
 note = "A journal entry of an earlier Python daemon: there is no upgrade path."
-
-["test_crash_consistency.py::test_an_add_confirmed_by_its_copy_survives_a_crash_and_a_later_commit"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/src/group/group_mode_tests.rs::every_member_rejects_a_succession_commit_with_an_add",
-    "runtime/src/node/floor.rs::a_commit_that_joins_a_newcomer_queues_it_a_copy",
-    "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
-]
-note = ""
-
-["test_crash_consistency.py::test_an_application_message_is_delivered_exactly_once"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_sender_binding.py::test_a_relabelled_application_message_is_refused_and_the_real_one_delivered",
-    "runtime/src/node/deliveries/tests.rs::a_message_kept_unacked_is_acked_once_it_is_delivered",
-    "runtime/src/policy/tests.rs::a_message_for_this_member_is_delivered",
-]
-note = ""
-
-["test_crash_consistency.py::test_an_invite_whose_registration_crashed_is_revoked"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::an_invite_is_revoked_at_the_relay_then_forgotten",
-    "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
-    "runtime/src/node/group_timer.rs::a_gone_groups_invite_is_revoked_then_forgotten",
-]
-note = ""
-
-["test_crash_consistency.py::test_an_own_commit_is_confirmed_once"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::own_commit_echo_confirms",
-    "core/tests/group.rs::stale_own_commit_is_not_taken_for_the_pending_one",
-    "runtime/src/node/api/trust.rs::a_vote_that_completes_its_quorum_commits_at_once",
-]
-note = ""
-
-["test_crash_consistency.py::test_an_own_grant_survives_a_crash_after_the_relay_took_it"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/relay_proxy.rs::an_ipv6_relay_on_its_own_port_is_named_as_http_names_it",
-]
-note = ""
-
-["test_crash_consistency.py::test_another_members_commit_is_merged_and_recorded_once"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/src/group/tests.rs::member_removing_another_member_is_rejected",
-    "runtime/src/node/api/group_admin/tests.rs::a_member_is_removed_by_a_queued_commit",
-    "runtime/src/node/groups.rs::the_epoch_a_commit_enters_is_recorded",
-]
-note = ""
-
-["test_crash_consistency.py::test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_commit"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/group_admin/tests.rs::a_member_is_removed_by_a_queued_commit",
-    "harness/tests/test_queue_overflow.py::test_a_member_that_lost_only_application_messages_stays_in_step",
-    "runtime/src/node/api/send/tests.rs::the_answer_is_the_queued_messages",
-]
-note = ""
-
-["test_crash_consistency.py::test_the_floor_holder_survives_a_restart"]
-area = "engine"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/journal.rs::a_welcome_survives_a_failure_at_every_step_and_a_restart",
-    "core/tests/journal.rs::journalled_messages_survive_a_restart_and_are_purged_after_consumption",
-    "runtime/src/node/send.rs::a_moderated_floors_request_asks_only_its_moderator_and_holder",
-]
-note = ""
 
 ["test_daemon_failures.py::test_a_cadence_updates_refusals_count_toward_its_own_row"]
 area = "engine"

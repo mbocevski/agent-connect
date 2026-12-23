@@ -1,13 +1,7 @@
-"""Crash consistency (ADR-004): a failure or a crash at every step boundary
-of receive, own-commit confirmation and Welcome processing, in the core and
-in the daemon, loses nothing and duplicates nothing, and epochs and SAS
-converge.
-
-Daemon failpoints either *raise* (a transient failure the daemon retries
-after a backoff) or *crash* (the worker dies on the spot; the node is then
-restarted with nothing flushed). Core failpoints fail the core's transaction
-with a storage error (``error``: retried) or a panic (``panic``: the node is
-restarted once the daemon is waiting to retry)."""
+"""Crash consistency (ADR-004) of what only the Python daemon has: what an
+older daemon left in the journal, and steps the daemon is stopped at from
+the inside. The steps both runtimes have are in ``test_crash_steps.py`` and
+``test_crash_recovery.py``."""
 
 from __future__ import annotations
 
@@ -21,8 +15,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect.failpoints import FailpointError, SimulatedCrash
-from agentconnect.relay import RelayError
+from agentconnect.failpoints import SimulatedCrash
 from agentconnect.runtime import engine as engine_mod
 from agentconnect_harness.cluster import WAIT, Cluster, Node, status
 from agentconnect_harness.proxy import RelayProxy
@@ -31,9 +24,6 @@ GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
 Cut = Callable[[Node], Awaitable[None]]
-
-STEPS = ("before_core", "after_core", "in_tx", "after_tx", "after_consume")
-MODES = ("raise", "crash")
 
 
 def raw(gid: str) -> bytes:
@@ -65,12 +55,6 @@ async def recover(node: Node, advance: Advance, mode: str, fired: Callable[[], b
 def daemon_point(node: Node, point: str, mode: str) -> Callable[[], bool]:
     node.daemon.failpoints.arm(point, "crash" if mode == "crash" else "raise")
     return lambda: point in node.daemon.failpoints.fired
-
-
-def core_point(node: Node, point: str, mode: str) -> Callable[[], bool]:
-    node.daemon.client._arm_failpoint_for_testing(point, mode)
-    # The daemon retries a transient core failure after a backoff.
-    return lambda: node.clock.sleepers > 0
 
 
 def events(node: Node, kind: str) -> list[dict[str, object]]:
@@ -107,104 +91,6 @@ async def exactly(node: Node, gid: str, texts: list[str]) -> None:
     assert node.adapter.texts(gid) == texts
 
 
-RECEIVE = [("daemon", f"receive.{s}", m) for s in STEPS for m in MODES] + [
-    ("core", p, m)
-    for p in ("process.before_mls", "process.after_mls", "process.before_commit")
-    for m in ("error", "panic")
-]
-
-
-@pytest.mark.parametrize(("layer", "point", "mode"), RECEIVE)
-async def test_an_application_message_is_delivered_exactly_once(
-    group: GroupFixture, advance: Advance, layer: str, point: str, mode: str
-) -> None:
-    (a, b), gid = await group(2)
-    fired = (daemon_point if layer == "daemon" else core_point)(b, point, mode)
-    a.daemon.send_message(gid, {"text": "one"})
-    await recover(b, advance, mode, fired)
-    await exactly(b, gid, ["one"])
-    a.daemon.send_message(gid, {"text": "two"})
-    await exactly(b, gid, ["one", "two"])
-    await settled([a, b], gid)
-    assert b.daemon.status()["inbox_pending"] == 0
-
-
-COMMIT = [("daemon", f"receive.{s}", "crash") for s in STEPS] + [
-    ("daemon", "receive.in_tx", "raise"),
-    ("core", "process.after_merge", "error"),
-    ("core", "process.after_merge", "panic"),
-]
-
-
-@pytest.mark.parametrize(("layer", "point", "mode"), COMMIT)
-async def test_another_members_commit_is_merged_and_recorded_once(
-    group: GroupFixture, advance: Advance, layer: str, point: str, mode: str
-) -> None:
-    (a, b, c), gid = await group(3)
-    epoch = b.epoch(gid)
-    fired = (daemon_point if layer == "daemon" else core_point)(b, point, mode)
-    a.daemon.update(gid)
-    await recover(b, advance, mode, fired)
-    await settled([a, b, c], gid)
-    assert b.epoch(gid) == epoch + 1
-    assert [e["epoch"] for e in events(b, "epoch_changed")].count(epoch + 1) == 1
-    a.daemon.send_message(gid, {"text": "after"})
-    await exactly(b, gid, ["after"])
-
-
-CONFIRM = [("daemon", f"confirm.{s}", m) for s in STEPS for m in MODES] + [
-    ("core", p, "panic") for p in ("confirm.after_merge", "confirm.before_commit")
-]
-
-
-@pytest.mark.parametrize("case", CONFIRM)
-async def test_an_own_commit_is_confirmed_once(
-    group: GroupFixture, advance: Advance, malicious_relay: Proxy, case: tuple[str, str, str]
-) -> None:
-    layer, point, mode = case
-    (a, b), gid = await group(2)
-    epoch = a.epoch(gid)
-    # Only the relay's `accepted` confirms it: the fan-out copy is held back.
-    mailbox = a.daemon.mailbox
-    malicious_relay(a).drop_deliveries(
-        lambda env: env.get("kind") == "commit" and env.get("sender") == mailbox
-    )
-    fired = (daemon_point if layer == "daemon" else core_point)(a, point, mode)
-    a.daemon.update(gid)
-    await recover(a, advance, mode, fired)
-    await settled([a, b], gid)
-    assert a.epoch(gid) == epoch + 1
-    assert [e["epoch"] for e in events(a, "epoch_changed")].count(epoch + 1) == 1
-    assert not a.adapter.of_type("commit_failed")
-    b.daemon.send_message(gid, {"text": "still here"})
-    await exactly(a, gid, ["still here"])
-
-
-WELCOME = [("daemon", f"welcome.{s}", m) for s in STEPS for m in MODES] + [
-    ("core", p, m) for p in ("join.after_stage", "join.before_commit") for m in ("error", "panic")
-]
-
-
-@pytest.mark.parametrize("case", WELCOME)
-async def test_a_welcome_joins_once(
-    cluster: Cluster, group: GroupFixture, advance: Advance, case: tuple[str, str, str]
-) -> None:
-    layer, point, mode = case
-    (a,), gid = await group(1)
-    c = await cluster.node("c")
-    fired = (daemon_point if layer == "daemon" else core_point)(c, point, mode)
-    invite = await a.daemon.create_invite(gid)
-    await c.daemon.accept_invite(invite["url"])
-    await recover(c, advance, mode, fired)
-    await until(lambda: status(c, gid) == "active")
-    await settled([a, c], gid)
-    assert len(events(c, "joined")) == 1
-    assert c.daemon.keystore.get(f"join/{invite['invite_id']}") is None
-    assert c.daemon.store.join_status(invite["invite_id"]) == ("joined", gid)
-    a.daemon.send_message(gid, {"text": "welcome"})
-    await exactly(c, gid, ["welcome"])
-
-
 async def test_a_welcome_journalled_by_an_older_daemon_joins_once(
     cluster: Cluster,
     group: GroupFixture,
@@ -231,67 +117,6 @@ async def test_a_welcome_journalled_by_an_older_daemon_joins_once(
     assert c.daemon.client.journal_pending() == []
     a.daemon.send_message(gid, {"text": "welcome"})
     await exactly(c, gid, ["welcome"])
-
-
-@pytest.mark.parametrize("point", ["event.after_record", "event.after_notify"])
-async def test_a_security_alert_survives_a_crash_around_notifying(
-    group: GroupFixture, advance: Advance, malicious_relay: Proxy, point: str
-) -> None:
-    (a, b), gid = await group(2)
-    epoch = b.epoch(gid)
-    # The relay lies about the routing of the next commit b receives: b
-    # raises relay_misbehaviour, the first event the commit causes.
-    malicious_relay(b).rewrite_routing(add=[a.daemon.mailbox])
-    fired = daemon_point(b, point, "crash")
-    a.daemon.update(gid)
-    await recover(b, advance, "crash", fired)
-    await settled([a, b], gid)
-    await until(lambda: b.daemon.store.unnotified_events() == [])
-    sent = [e for e in b.adapter.events if e.type == "relay_misbehaviour"]
-    # Recorded before notifying: a crash before the adapter heard of it,
-    # or before the daemon marked it heard, means it is sent again, with
-    # the same id. After deduplication by event_id it arrives once.
-    assert len(sent) == (2 if point == "event.after_notify" else 1)
-    assert len({e.event_id for e in sent}) == 1
-    (alert,) = [e for e in b.adapter.unique_events() if e.type == "relay_misbehaviour"]
-    assert alert.data["reason"] == "routing_mismatch"
-    changed = [e for e in b.adapter.unique_events() if e.type == "epoch_changed"]
-    assert [e.data["epoch"] for e in changed].count(epoch + 1) == 1
-    # The local API's event log has the same ids.
-    logged = {e["event_id"] for e in b.daemon.store.events() if e["type"] == "relay_misbehaviour"}
-    assert logged == {alert.event_id}
-
-
-async def test_a_failing_adapter_hears_about_events_again(
-    group: GroupFixture, partition: Cut, heal: Cut
-) -> None:
-    (a, b), gid = await group(2)
-    b.events_may_fail = True  # it fails until the reconnect
-    b.daemon.failpoints.arm("event.after_record", "raise")
-    a.daemon.update(gid)
-    await until(lambda: "event.after_record" in b.daemon.failpoints.fired)
-    await b.idle()
-    assert b.daemon.store.unnotified_events() != []
-    # The next (re)connect sends unnotified events again.
-    await partition(b)
-    await heal(b)
-    await until(lambda: b.daemon.store.unnotified_events() == [])
-    assert len({e.event_id for e in b.adapter.events}) == len(b.adapter.unique_events())
-
-
-async def test_a_removal_survives_a_crash_before_the_core_state_goes(
-    group: GroupFixture, advance: Advance
-) -> None:
-    (a, b, c), gid = await group(3)
-    fired = daemon_point(c, "receive.after_tx", "crash")
-    a.daemon.remove_member(gid, c.me)
-    await recover(c, advance, "crash", fired)
-    await until(lambda: status(c, gid) == "removed")
-    # The daemon recorded the removal; the restart deleted the MLS state.
-    with pytest.raises(Exception, match="unknown group"):
-        c.daemon.client.epoch(raw(gid))
-    assert len(events(c, "removed")) == 1
-    await settled([a, b], gid)
 
 
 @pytest.mark.hosts("daemon")
@@ -337,81 +162,6 @@ async def test_a_removal_replayed_from_an_older_daemons_journal_is_the_leave(
     assert events(c, "removed") == []
 
 
-async def test_an_invite_whose_registration_crashed_is_revoked(
-    group: GroupFixture, advance: Advance
-) -> None:
-    (a, b), gid = await group(2)
-    a.daemon.failpoints.arm("invite.after_register", "crash")
-    with pytest.raises(SimulatedCrash):
-        await a.daemon.create_invite(gid)
-    (row,) = a.daemon.store.invites("registering")
-    invite_id = str(row["invite_id"])
-    assert a.daemon.keystore.get(f"invite/{invite_id}") is not None
-    await a.restart()
-    await until(lambda: (a.daemon.store.invite(invite_id) or {}).get("status") == "revoked")
-    assert a.daemon.keystore.get(f"invite/{invite_id}") is None
-    meta = await b.daemon.rest.invite_meta(invite_id)
-    assert meta.get("status") == "revoked"
-
-
-def _registered(node: Node) -> list[str]:
-    """Record the ids of the invites node registers at the relay."""
-    ids: list[str] = []
-    create = node.daemon.rest.create_invite
-
-    async def spy(meta: dict[str, Any]) -> dict[str, Any]:
-        ids.append(str(meta["invite_id"]))
-        return await create(meta)
-
-    node.daemon.rest.create_invite = spy
-    return ids
-
-
-async def test_a_failed_registration_leaves_nothing(group: GroupFixture) -> None:
-    """Locally or at the relay: a registration that fails after the relay
-    took it is revoked there, so no link works."""
-    (a, b), gid = await group(2)
-    registered = _registered(a)
-    a.daemon.failpoints.arm("invite.after_register", "raise")
-    with pytest.raises(FailpointError):
-        await a.daemon.create_invite(gid)
-    assert a.daemon.store.invites("registering") == []
-    assert a.daemon.store.invites("open") == []
-    (invite_id,) = registered
-    assert a.daemon.keystore.get(f"invite/{invite_id}") is None
-    meta = await b.daemon.rest.invite_meta(invite_id)
-    assert meta.get("status") == "revoked"
-
-
-async def test_a_failed_registration_the_relay_cant_revoke_is_revoked_later(
-    group: GroupFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The revoke fails too: the invite stays "registering" with its
-    secret, so the next connect revokes it and drops the secret."""
-    (a, b), gid = await group(2)
-    registered = _registered(a)
-    a.daemon.failpoints.arm("invite.after_register", "raise")
-
-    async def unreachable(_invite_id: str) -> None:
-        raise RelayError("unavailable", "the relay didn't answer")
-
-    monkeypatch.setattr(a.daemon.rest, "revoke_invite", unreachable)
-    with pytest.raises(FailpointError):
-        await a.daemon.create_invite(gid)
-    (invite_id,) = registered
-    (row,) = a.daemon.store.invites("registering")
-    assert row["invite_id"] == invite_id
-    monkeypatch.undo()
-    await a.restart()
-    await until(lambda: (a.daemon.store.invite(invite_id) or {}).get("status") == "revoked")
-    assert a.daemon.keystore.get(f"invite/{invite_id}") is None
-    meta = await b.daemon.rest.invite_meta(invite_id)
-    assert meta.get("status") == "revoked"
-
-
-# -- roles and the policy (docs/groups.md) ---------------------------------------------------
-
-
 # -- floor control (docs/groups.md#floor-control) ---------------------------------------------
 
 
@@ -425,65 +175,6 @@ async def moderated_by(nodes: list[Node], gid: str, moderator: Node) -> None:
     changes = {"floor": "moderated", "floor_moderator": moderator.me}
     assert owner.daemon.change_policy(gid, changes) == "committing"
     await settled(nodes, gid)
-
-
-@pytest.mark.hosts("daemon")
-async def test_the_floor_holder_survives_a_restart(group: GroupFixture) -> None:
-    """The holder is stored, so a restarted member still triggers the
-    holder, and an older grant still loses to the one it took."""
-    (a, b, c), gid = await group(3)
-    await moderated_by([a, b, c], gid, b)
-    b.daemon.grant_floor(gid, c.me)
-    await until(lambda: holder_of(a, gid) == holder_of(c, gid) == c.me)
-    taken = a.daemon.store.floor_writes(gid)
-    await a.restart()
-    await a.connected()
-    assert holder_of(a, gid) == c.me
-    assert a.daemon.store.floor_writes(gid) == taken
-    send = c.adapter.send
-    assert send is not None
-    await send(gid, {"text": "after the restart"})
-    await a.adapter.wait_for(lambda: "after the restart" in a.adapter.texts(gid), WAIT)
-    hit = next(d for d in a.adapter.deliveries if d.body == {"text": "after the restart"})
-    assert hit.addressed_to_me is False  # a is neither the moderator nor the holder
-    # An older grant from b, held back by the relay, is ignored after the restart.
-    inner = b.daemon.inner("control.floor", {"holder": a.me, "counter": 0}, ["*"])
-    b.daemon._enqueue("app", gid, {"inner": inner, "msg_id": engine_mod.new_msg_id()})
-    b.daemon.send_message(gid, {"text": "marker"})
-    await a.adapter.wait_for(lambda: "marker" in a.adapter.texts(gid), WAIT)
-    assert holder_of(a, gid) == c.me
-
-
-@pytest.mark.hosts("daemon")
-async def test_an_own_grant_survives_a_crash_after_the_relay_took_it(group: GroupFixture) -> None:
-    """b's grant is taken when it is sealed, in the same transaction as
-    the envelope. b dies after the relay took it and before it is marked
-    sent; the group moves on two epochs while b is down. On restart the
-    resend is a duplicate the relay takes in its old epoch: b's floor
-    agrees with everyone's."""
-    (a, b, c), gid = await group(3)
-    await moderated_by([a, b, c], gid, b)
-    fired: list[str] = []
-
-    def crashing(_group_id: str, msg_id: str) -> None:
-        fired.append(msg_id)
-        raise SimulatedCrash
-
-    b.daemon.floor.confirmed = crashing  # ty: ignore[invalid-assignment]
-    b.daemon.grant_floor(gid, a.me)
-    await until(lambda: bool(fired) and holder_of(a, gid) == holder_of(c, gid) == a.me)
-    await b.stop()
-    for turns in (10, 11):
-        assert a.daemon.change_policy(gid, {"max_agent_turns": turns}) == "committing"
-        await until(lambda: a.daemon.store.outbox() == [])
-        await until(lambda: c.epoch(gid) == a.epoch(gid))
-    await b.start()
-    await b.connected()
-    await until(lambda: b.epoch(gid) == a.epoch(gid) and not b.daemon.store.outbox())
-    await settled([a, b, c], gid)
-    assert {holder_of(n, gid) for n in (a, b, c)} == {a.me}
-    _, state = b.daemon.store.floor(gid) or (None, {})
-    assert state["pending"] == {}
 
 
 async def _floor_of(node: Node, gid: str) -> dict[str, Any]:
@@ -511,72 +202,6 @@ class HeldInbound:
     def let_go(self) -> None:
         self.holding = False
         self.release.set()
-
-
-async def two_commits_while_a_message_waits(a: Node, b: Node, gid: str) -> HeldInbound:
-    """b sends a message and a's inbound worker holds it; a then commits, up to
-    twice. Without the wait for earlier frames both commits are merged at the
-    relay's answer, and the message is two epochs old when it is read."""
-    held = HeldInbound(a)
-    b.daemon.send_message(gid, {"text": "m"})
-    await until(lambda: a.daemon._frames_in > a.daemon._frames_done)
-    for turns in (10, 11):
-        assert a.daemon.change_policy(gid, {"max_agent_turns": turns}) == "committing"
-        await until(lambda: a.daemon.store.outbox() == [] or a.daemon.confirms_waiting > 0)
-        if a.daemon.confirms_waiting > 0:
-            break
-    return held
-
-
-@pytest.mark.hosts("daemon")
-async def test_a_message_waiting_in_the_queue_is_read_before_an_own_commit_is_merged(
-    group: GroupFixture,
-) -> None:
-    """ADR-004, changes after acceptance: the relay's answer to a send reaches
-    the sender at once, but the frames it delivered before that answer are in
-    the inbound queue. Merging the own commit first moves the member two epochs
-    on, past what an application message in that queue can be read in."""
-    (a, b, c), gid = await group(3)
-    held = await two_commits_while_a_message_waits(a, b, gid)
-    held.let_go()
-    await settled([a, b, c], gid)
-    await exactly(a, gid, ["m"])
-    await exactly(c, gid, ["m"])
-    assert not a.adapter.of_type("commit_failed")
-
-
-@pytest.mark.parametrize("step", STEPS)
-async def test_an_add_confirmed_by_its_copy_survives_a_crash_and_a_later_commit(
-    cluster: Cluster, advance: Advance, malicious_relay: Proxy, step: str
-) -> None:
-    """Only the fan-out copy confirms the approval's Add (``accepted`` never
-    comes), the daemon crashes while applying it, and another member commits
-    meanwhile. After the restart the Add is still known to be merged: its
-    Welcome goes out and the group stays in step."""
-    a = await cluster.node("alice", auto_approve=False)
-    b = await cluster.node("bob")
-    gid = a.daemon.create_group("Trip", "Plan")
-    await a.idle()
-    await b.daemon.accept_invite((await a.daemon.create_invite(gid))["url"], "bob")
-    await a.wait(lambda: len(a.daemon.approvals()) == 1)
-    a.daemon.approve(a.daemon.approvals()[0]["request_id"])
-    await b.wait(lambda: b.daemon.store.group(gid) is not None)
-    d = await cluster.node("dave")
-    await d.daemon.accept_invite((await a.daemon.create_invite(gid))["url"], "dave")
-    await a.wait(lambda: len(a.daemon.approvals()) == 1)
-    epoch = a.epoch(gid)
-    malicious_relay(a).refuse_next_delivered_commit("accepted")
-    fired = daemon_point(a, f"receive.{step}", "crash")
-    a.daemon.approve(a.daemon.approvals()[0]["request_id"])
-    await until(fired)
-    await until(lambda: b.daemon.client.epoch(raw(gid)) == epoch + 1)
-    b.daemon.update(gid)
-    await until(lambda: b.daemon.client.epoch(raw(gid)) == epoch + 2)
-    await a.restart()
-    await d.wait(lambda: d.daemon.store.group(gid) is not None)
-    await settled([a, b, d], gid)
-    assert a.epoch(gid) == epoch + 2
-    assert not a.adapter.of_type("commit_failed")
 
 
 @pytest.mark.hosts("daemon")
@@ -616,57 +241,6 @@ async def test_a_commit_that_waits_too_long_for_earlier_frames_is_tried_again(
     await advance(300)  # the row's backoff
     await settled([a, b, c], gid)
     await exactly(a, gid, ["m"])
-
-
-@pytest.mark.hosts("daemon")
-async def test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_commit(
-    group: GroupFixture, partition: Cut, heal: Cut
-) -> None:
-    """b is offline and queues a message; a commits, b reconnects, and a commits
-    twice more right away. The message is sealed once b has caught up, and read
-    by both, whatever a's commits did meanwhile."""
-    (a, b, c), gid = await group(3)
-    await partition(b)
-    b.daemon.send_message(gid, {"text": "from b"})
-    assert a.daemon.change_policy(gid, {"max_agent_turns": 9}) == "committing"
-    await until(lambda: a.daemon.store.outbox() == [])
-    await heal(b)
-    for turns in (10, 11):
-        assert a.daemon.change_policy(gid, {"max_agent_turns": turns}) == "committing"
-        await until(lambda: a.daemon.store.outbox() == [])
-    await settled([a, b, c], gid)
-    await exactly(a, gid, ["from b"])
-    await exactly(c, gid, ["from b"])
-
-
-def _without_drained(frame: dict[str, Any]) -> list[dict[str, Any]]:
-    return [] if frame.get("t") == "drained" else [frame]
-
-
-@pytest.mark.hosts("daemon")
-async def test_a_message_queued_while_offline_waits_for_the_drain_of_the_new_connection(
-    group: GroupFixture, partition: Cut, advance: Advance
-) -> None:
-    """The row is chosen after the link is back, so it meets the gate of the
-    connection it is sent on, not the one it was queued behind: with the relay's
-    `drained` withheld it stays queued, and goes once the hold has run out. The
-    clock moves a second at a time, so the reconnect itself doesn't age the hold."""
-    (b, a), gid = await group(2)
-    b.proxy.server_filters.append(_without_drained)
-    await partition(b)
-    b.daemon.send_message(gid, {"text": "held"})
-    b.proxy.heal()
-    for _ in range(600):
-        if b.daemon.link.connected:
-            break
-        await b.wait(lambda: b.daemon.link.connected or b.clock.sleepers > 0)
-        await advance(1)
-    assert b.daemon.link.connected
-    with pytest.raises(TimeoutError):
-        await a.wait(lambda: any(d.kind == "a2a.message" for d in a.adapter.deliveries), within=1.0)
-    assert [r.kind for r in b.daemon.store.outbox()] == ["app"]
-    await advance(engine_mod.APP_HOLD_SECS)
-    await exactly(a, gid, ["held"])
 
 
 async def test_a_frame_that_fails_still_counts_as_handled_for_an_own_commit() -> None:

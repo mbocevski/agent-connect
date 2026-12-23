@@ -6,7 +6,7 @@ cluster's fake clock, which starts at the real time. A knock's lapse (an
 hour) is reached by moving the fake clock: the WebSocket and the knock's own
 checks follow it, and no signed REST request is made after that.
 
-The crash scenarios at the end follow ``test_crash_consistency.py``: a
+The crash scenarios at the end follow ``test_crash_steps.py``: a
 failure or a crash at every new step boundary, on the knocker and on the
 owner, loses nothing and duplicates nothing. At most one approval is made,
 one Welcome sent and one group joined, and the replay ledger keeps its

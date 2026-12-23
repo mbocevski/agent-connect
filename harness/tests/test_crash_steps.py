@@ -20,7 +20,15 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.failpoints import FailpointError, SimulatedCrash
 from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
+from agentconnect.runtime.engine import APP_HOLD_SECS
+from agentconnect_harness.cluster import (
+    WAIT,
+    Cluster,
+    Node,
+    advance_until,
+    converged,
+    status,
+)
 from agentconnect_harness.crash import (
     Advance,
     arm,
@@ -499,3 +507,31 @@ async def test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_c
     await converged([a, b, c], gid)
     await exactly(a, gid, ["from b"])
     await exactly(c, gid, ["from b"])
+
+
+async def test_a_message_queued_while_offline_waits_for_the_drain_of_the_new_connection(
+    cluster: Cluster, partition: Cut, advance: Advance
+) -> None:
+    """The message waits for the drain of the connection it is sent on: with
+    the relay's ``drained`` withheld it stays queued, and goes once the hold
+    has run out. The reconnect's backoff is let run a second at a time, so
+    it doesn't age the hold."""
+    (b, a), gid = await members(cluster, 2)
+    back: list[Frame] = []
+
+    def withhold(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "drained":
+            back.append(frame)
+            return []
+        return [frame]
+
+    b.proxy.server_filters.append(withhold)
+    await partition(b)
+    await b.send(gid, {"text": "held"})
+    b.proxy.heal()
+    await advance_until(advance, 1, lambda: bool(back))
+    with pytest.raises(TimeoutError):
+        await a.adapter.wait_for(lambda: bool(texts(a, gid)), 1.0)
+    assert b.outbox_queued == 1
+    await advance(APP_HOLD_SECS)
+    await exactly(a, gid, ["held"])
