@@ -14,9 +14,14 @@ from pathlib import Path
 import pytest
 
 import agentconnect.runtime
-import agentconnect_sdk.embedded
+from agentconnect.runtime import NodeRuntime
 from agentconnect_harness.cluster import Cluster
-from agentconnect_harness.python_nodes import HOST_SCENARIOS, PythonRuntime, on_shipped_hosts
+from agentconnect_harness.python_nodes import (
+    HOST_SCENARIOS,
+    PythonEmbeddedRuntime,
+    PythonRuntime,
+    on_shipped_hosts,
+)
 from agentconnect_harness.relay import RelayProcess
 
 pytest_plugins = ["pytester"]
@@ -40,13 +45,14 @@ async def test_a_switched_host_reaches_only_the_scenarios_about_it(  # noqa: PLR
     python_nodes: bool,
 ) -> None:
     monkeypatch.setattr(agentconnect.runtime, "Runtime", Switched)
-    monkeypatch.setattr(agentconnect_sdk.embedded, "Runtime", Switched)
     cluster = Cluster(relay, tmp_path, rng, host=host, python_nodes=python_nodes)
     try:
         node = await cluster.node("a")
-        assert type(node.runtime) is (PythonRuntime if python_nodes else Switched)
+        ships = NodeRuntime if host == "embedded" else Switched
+        python = PythonEmbeddedRuntime if host == "embedded" else PythonRuntime
+        assert type(node.runtime) is (python if python_nodes else ships)
         await node.restart()
-        assert type(node.runtime) is (PythonRuntime if python_nodes else Switched)
+        assert type(node.runtime) is (python if python_nodes else ships)
     finally:
         await cluster.close()
 

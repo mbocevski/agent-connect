@@ -39,6 +39,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
+use std::time::Duration;
 
 use agentconnect_core::provider::SqliteStore;
 use agentconnect_core::{Client, Identity, Instance, Rng};
@@ -1105,12 +1106,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// released, unless a caller of [`Node::databases`] still holds them;
     /// then both wait for it. Nothing queued is waited for: a host that
     /// stops gives its sends time with [`Node::flush`] first.
+    ///
+    /// Handlers still running get the adapters' cancel grace to finish.
+    /// [`Node::stop_within`] gives them another.
     pub async fn stop(&self) {
+        self.stop_within(None).await;
+    }
+
+    /// [`Node::stop`], giving the handlers still running `grace` to finish
+    /// before they are cancelled (`None`: the adapters' cancel grace): zero
+    /// for a host that has waited for its own already.
+    pub async fn stop_within(&self, grace: Option<Duration>) {
         self.stop.send_replace(true);
         self.link.stop();
         // Waiting takes answer now, empty.
         self.delivery_queue.close();
-        self.close_adapters().await;
+        self.close_adapters(grace).await;
         let mut running = self.running.subscribe();
         let _ = running.wait_for(|n| *n == 0).await;
         // Before anything takes the databases: an adapter may still use the

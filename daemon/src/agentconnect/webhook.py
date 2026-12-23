@@ -87,6 +87,9 @@ class WebhookAdapter:
     name = "webhook"
     # The restricted tier's endpoint (ADR-007 Decision 6): its groups only.
     restricted = False
+    #: Its ``timeout`` bounds a delivery (``webhook.timeout_secs``), not the
+    #: runtime's handler timeout.
+    times_deliveries = True
 
     def __init__(  # noqa: PLR0913
         self,

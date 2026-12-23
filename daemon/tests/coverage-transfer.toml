@@ -8449,6 +8449,30 @@ candidates = [
 ]
 note = "HUMAN_EVENTS is the Python's list, which holds knock_received, knock_approved, knock_rejected, knock_expired and knock_approval_failed."
 
+["test_node_runtime.py::test_a_database_newer_than_the_runtime_is_refused"]
+area = "node_runtime"
+reaches = "uses SchemaTooNewError from agentconnect.store"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "testdata/runtime-api.json",
+    "testdata/runtime-approvals.json",
+    "testdata/runtime-audit.json",
+]
+note = "Tests the Python face of the Rust node, which stays. Only SchemaTooNewError comes from the Python store's module: keep the test, with the error's class moved."
+
+["test_node_runtime.py::test_a_group_delivers_where_the_python_runtime_delivers"]
+area = "node_runtime"
+reaches = "uses Runtime from agentconnect.runtime.runtime"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "testdata/runtime-deliver.json",
+    "testdata/runtime-groups.json",
+    "testdata/runtime-group-events.json",
+]
+note = "Compares NodeRuntime, which stays, with the Python runtime: each case starts both and asks where a group goes. Keep the cases with the expected adapters written out, once the Python runtime goes."
+
 ["test_open_door.py::test_a_disables_withdrawal_that_is_cut_off_is_kept_and_finished"]
 area = "open_door"
 reaches = "uses OPEN_DOOR_SENTENCE from agentconnect.runtime.trust"

@@ -26,7 +26,8 @@ async def _held(cluster: Cluster, sockdir: Path, tmp_path: Path) -> tuple[Headle
     attached = await headless(cluster, "agent", sockdir, mode="sse")
     config = tmp_path / "config.toml"
     config.write_text(
-        f'[relay]\nurl = "{cluster.relay.ws_url}"\n\n[api]\nsocket = "{attached.socket}"\n',
+        f'[relay]\nurl = "{cluster.relay.ws_url}"\n\n[api]\nsocket = "{attached.socket}"\n'
+        '[daemon]\nkeystore = "file"\n',
         encoding="utf-8",
     )
     return attached, config
@@ -96,15 +97,18 @@ async def test_an_agent_with_adapters_of_its_own_doesnt_attach(
 
 
 async def test_an_embedded_agent_doesnt_attach_to_another_embedded_agent(
-    cluster: Cluster, sockdir: Path
+    cluster: Cluster, sockdir: Path, tmp_path: Path
 ) -> None:
     """Another embedded agent (or an MCP server) delivers to its own
     handlers only, so a second agent attached to it would get nothing: it
     refuses, naming what holds the directory."""
     owner = await cluster.node("agent", host="embedded", serve_api=True, data_dir=sockdir / "agent")
-    ac = AgentConnect.embedded(
-        data_dir=owner.config.data_dir, relay=owner.config.relay_url, on_locked="attach"
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[relay]\nurl = "{owner.config.relay_url}"\n[daemon]\nkeystore = "file"\n',
+        encoding="utf-8",
     )
+    ac = AgentConnect.embedded(data_dir=owner.config.data_dir, config=config, on_locked="attach")
     with pytest.raises(DataDirLockedError, match="an embedded agent, not a daemon") as e:
         await ac.start()
     assert e.value.holder == "embedded"

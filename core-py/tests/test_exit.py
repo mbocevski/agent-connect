@@ -149,9 +149,7 @@ async def main():
     assert ac.forward_node_logs(sink)
     # A stop waits for an adapter's thread, which the case would hold.
     adapters = [] if case == "stopped" else [Face()]
-    # Two flags came first in the start once.
-    once = "rules_active" in ac.Node.start_with_adapters.__text_signature__
-    await node.start_with_adapters(*[False] * 2 * once, adapters, deliveries=True)
+    await node.start_with_adapters(adapters, deliveries=True)
     if case in ("log", "stuck"):
         return log()
     if case == "raises":

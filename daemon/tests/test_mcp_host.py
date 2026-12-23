@@ -140,13 +140,15 @@ def _sockets(*under: Path) -> dict[str, int]:
     return {p: stat.S_IMODE(m) for p, m in modes.items() if stat.S_ISSOCK(m)}
 
 
-async def test_the_host_serves_the_one_socket_the_python_runtime_serves(
+async def test_the_host_serves_the_one_socket_the_runtime_serves(
     runtime_api: ModuleType, tmp_path: Path, short_dir: Path, options: Options
 ) -> None:
     """The same path and mode, no other socket, and gone after the close."""
 
     config, source = made(tmp_path, api={"socket": str(short_dir / "api.sock")})
-    runtime = runtime_api.Runtime(config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock())
+    runtime = runtime_api.Runtime(
+        config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock(), options=options
+    )
     await runtime.start()
     try:
         before, address = _sockets(config.data_dir, short_dir), runtime.api_address
@@ -190,7 +192,7 @@ async def _tcp_seen(port: int, data: Path) -> dict[str, Any]:
     return seen
 
 
-async def test_the_host_serves_the_tcp_port_as_the_python_runtime_does(
+async def test_the_host_serves_the_tcp_port_as_the_runtime_does(
     runtime_api: ModuleType, tmp_path: Path, options: Options
 ) -> None:
     """Loopback only, the same answer to each token and to a browser, no
@@ -200,7 +202,9 @@ async def test_the_host_serves_the_tcp_port_as_the_python_runtime_does(
         port = free.getsockname()[1]
 
     config, source = made(tmp_path, api={"tcp_port": port})
-    runtime = runtime_api.Runtime(config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock())
+    runtime = runtime_api.Runtime(
+        config, adapters=[DeliveryQueue(FakeClock())], clock=FakeClock(), options=options
+    )
     await runtime.start()
     try:
         before, address = await _tcp_seen(port, config.data_dir), runtime.api_address

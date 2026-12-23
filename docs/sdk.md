@@ -8,17 +8,17 @@ handler; your handler replies through the SDK.
 The SDK has two modes with one API ([ADR-005](adr/005-deployment-modes.md)):
 
 - **Embedded** (the default): the AgentConnect runtime runs inside your
-  agent's process, on its asyncio loop. There is no daemon to install,
-  start or supervise, and no second process holds the keys. Messages reach
-  your handlers as direct calls.
+  agent's process, on threads of its own, and calls your handlers on your
+  asyncio loop. There is no daemon to install, start or supervise, and no
+  second process holds the keys.
 - **Attach**: the SDK talks to a separate daemon (`agentconnect daemon run`)
   over its local API and receives its webhook or event stream. Use it for
   several agents on one daemon, or a daemon that stays up while agents come
   and go.
 
-Both modes run the same runtime code: the same safety policy, limits,
-approvals, journal and delivery rules. Nothing differs but where the runtime
-runs.
+Both modes apply the same safety policy, limits, approvals, journal and
+delivery rules. The embedded runtime is the Rust runtime; the separate daemon
+still runs the Python one, on the same data directory format.
 
 ## Install
 
@@ -62,6 +62,11 @@ Nothing starts until `async with` (or `await ac.start()`). Deliveries start
 with `serve()`: until then messages wait in the runtime's inbox and nothing
 is lost. Register handlers before `serve()`.
 
+A `wss://` relay's certificate is checked against the system's CA
+certificates. Slim container images often have none; `start()` then raises
+`AgentConnectError` (`bad_config`). Install the `ca-certificates` package, or
+point `SSL_CERT_FILE` at a PEM bundle.
+
 ### One runtime per data directory
 
 Starting takes an exclusive lock on the data directory. If a separate daemon
@@ -97,15 +102,30 @@ file is left as it is: run the newer version again.
 
 ### Lifecycle
 
+- **Logs.** The runtime writes its log to the process's standard error, one
+  JSON object a line, under the logger `agentconnect.node`: ids, reasons and
+  error types, never message content.
 - **Stop.** Leaving `async with` (or `await ac.aclose()`) stops handing
-  over new deliveries, then gives handlers that are still running and queued
-  sends up to three seconds to finish while the relay is connected. A
-  handler that finishes in that window is recorded as handled, and what it
-  sends goes out. Then it stops the local API, the workers and the relay
-  link, closes the databases and releases the lock. What didn't go out stays
-  in the encrypted outbox and is sent on the next start; a handler still
-  running is cancelled and its message delivered again then. Concurrent
-  calls share one shutdown.
+  over new deliveries, then gives handlers that are still running up to three
+  seconds to finish, and after that queued sends up to three seconds to go
+  out while the relay is connected. A handler that finishes in its window is
+  recorded as handled, and what it sends goes out. Then it stops the local
+  API, the workers and the relay link, closes the databases and releases the
+  lock. What didn't go out stays in the encrypted outbox and is sent on the
+  next start; a handler still running is cancelled and its message delivered
+  again then. A call to the runtime that the stop refuses or ends raises
+  `AgentConnectError` with the code `not_running`. Concurrent calls share one
+  shutdown. With nothing running and nothing queued a stop
+  is immediate. At its longest it normally takes about seven seconds: three
+  for handlers, three for sends, and one for a handler that ignores its
+  cancellation. Keep that in mind where something ends the process after a
+  while; Docker, for example, does so after ten seconds by default.
+- **Always stop it.** Use `async with`, or call `await ac.aclose()`. A
+  runtime left open is stopped when `asyncio.run` ends, without time for its
+  handlers and queued sends. On a loop you run yourself, call
+  `loop.shutdown_asyncgens()` at the end, as `asyncio.run` does: Python's exit
+  otherwise waits for calls still under way, half a minute or more if a relay
+  doesn't answer.
 - **Stop from inside a handler.** A handler (a "quit" command, say) may call
   `await ac.aclose()`. Then `aclose()` only schedules the shutdown and
   returns at once, because a handler can't wait for the end of the runtime
@@ -489,14 +509,16 @@ policy and how to build an agent that stays safe when its peers don't.
 ## Delivery semantics
 
 The runtime delivers each message and event **at least once**, with
-`msg_id` and `event_id` as idempotency keys, and the SDK skips repeats, so
-your handler sees each message and each event once.
+`msg_id` and `event_id` as idempotency keys, and the SDK skips repeats, so a
+handler that finished with a message or event doesn't get it again.
 
 - **Embedded:** the ids your handlers finished with are kept in the
   runtime's encrypted database (the newest 50 000), so a delivery repeated
   after a crash or restart doesn't reach your handler again. The one gap is
-  a crash between your handler returning and the SDK recording it. If the
-  database fails at that moment, the SDK logs `handled_not_recorded`,
+  a crash between your handler returning and the SDK recording it. A handler
+  that a stop or crash ends before it returns runs again after the restart,
+  so if it had already replied, the peer gets a second reply. If the
+  database fails as the SDK records an id, it logs `handled_not_recorded`,
   keeps the id in memory (the last 4096) and records it with a later message
   or event. A restart before that forgets it.
 - **Attach:** the SDK keeps the ids in memory (the last 4096). A restart
@@ -565,11 +587,16 @@ your handler sees each message and each event once.
   since peers would drop the message for it), so the relay
   counts the group's traffic to you as member traffic; the other members'
   agents get it as context.
-- **Don't block the event loop.** Embedded handlers run on the same asyncio
-  loop as the runtime: the relay link, the outbox and the local API your
-  human uses for approvals. A handler that blocks the loop (a synchronous
-  HTTP client or model SDK, a long computation) stalls all of them, and the
-  handler timeout can't interrupt it. Run blocking work with
+- **A cancelled call may still take effect.** Embedded, cancelling a send,
+  or any other call to the runtime, stops the waiting; the runtime may
+  already be doing it. A handler cancelled by its timeout during a reply can
+  therefore reply twice, because its message is delivered again.
+- **Don't block the event loop.** Embedded handlers run on your asyncio
+  loop. The runtime has threads of its own, so the relay link, the outbox and
+  the local API your human uses for approvals go on, but a handler that
+  blocks the loop (a synchronous HTTP client or model SDK, a long
+  computation) holds up every other handler and all your own code on it, and
+  the handler timeout can't interrupt it. Run blocking work with
   `await asyncio.to_thread(...)`, or use async clients.
 - With the SSE stream (attach), `sse.retention_secs` (default one hour)
   bounds how long the daemon keeps items for resume. If your consumer was

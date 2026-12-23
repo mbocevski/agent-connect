@@ -12,6 +12,7 @@ import signal
 import sys
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -46,7 +47,9 @@ class Agent:
 
 
 @contextlib.asynccontextmanager
-async def running(cluster: Cluster, home: Path, die: str, *invite: str) -> AsyncGenerator[Agent]:
+async def running(
+    cluster: Cluster, home: Path, die: str, *invite: str, stderr: int | None = None
+) -> AsyncGenerator[Agent]:
     config = home / "config.toml"
     config.write_text(
         f'[relay]\nurl = "{cluster.relay.ws_url}"\nhost = "{cluster.relay.host}"\n'
@@ -60,6 +63,7 @@ async def running(cluster: Cluster, home: Path, die: str, *invite: str) -> Async
         "agentconnect_harness.killed_agent",
         *args,
         stdout=asyncio.subprocess.PIPE,
+        stderr=stderr,
     )
     agent = Agent(process)
     reading = asyncio.ensure_future(agent.read())
@@ -113,3 +117,20 @@ async def test_a_kill_after_a_handler_hands_nothing_to_user_code_twice(
     runs = (first, second, third, fourth)
     assert [e for run in runs for e in run.of("event")].count(event) == 1
     assert [m for run in runs for m in run.of("message")].count(once) == 1
+
+
+async def test_the_runtime_logs_to_the_agents_stderr(cluster: Cluster, sockdir: Path) -> None:
+    """The node's log lines reach the agent's process, without any call of
+    the agent's own."""
+    async with running(cluster, sockdir, "never", stderr=asyncio.subprocess.PIPE) as agent:
+        err = agent.process.stderr
+        assert err is not None
+
+        async def started() -> dict[str, Any]:
+            async for line in err:
+                if line.startswith(b"{") and (got := json.loads(line))["event"] == "daemon_started":
+                    return got
+            raise EOFError
+
+        record = await asyncio.wait_for(started(), WAIT)
+    assert (record["logger"], record["level"]) == ("agentconnect.node", "info")

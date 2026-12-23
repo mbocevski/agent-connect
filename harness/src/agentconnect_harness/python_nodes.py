@@ -20,9 +20,15 @@ shipped hosts build theirs, and their names say ``[daemon]`` or
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, override
+from typing import Any, cast, override
 
-from agentconnect.runtime import CallbackAdapter, DataDirLockedError, SchemaTooNewError
+from agentconnect.runtime import (
+    STOP_FLUSH_SECS,
+    CallbackAdapter,
+    DataDirLockedError,
+    NodeRuntime,
+    SchemaTooNewError,
+)
 
 # Not the package's name for it, which is what the shipped hosts run.
 from agentconnect.runtime.runtime import Runtime as PythonRuntime
@@ -50,10 +56,14 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
     "examples": None,
     "headless": None,
     "readme": None,
-    "replica_provisioning": None,
+    "replica_provisioning": (
+        "test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed",
+    ),
     "sdk_attach_fallback": None,
     "sdk_modes": None,
     "sdk_task_followup": None,
+    "slow_agents": None,
+    "sdk_stop": None,
 }
 
 
@@ -71,6 +81,15 @@ def host_label(host: str, *, shipped: bool) -> str:
     """How a scenario's name gives its host: a node the harness builds on the
     Python runtime says so."""
     return host if shipped or host not in {"daemon", "embedded"} else f"python-{host}"
+
+
+class PythonEmbeddedRuntime(PythonRuntime):
+    """The Python runtime, stopped as the host stops the node."""
+
+    @override
+    async def stop(self, *, flush: float = STOP_FLUSH_SECS, grace: float | None = None) -> None:
+        """It gives no delivery a grace: it cancels them after the flush."""
+        await super().stop(flush=flush)
 
 
 class PythonEmbeddedHost(EmbeddedHost):
@@ -102,7 +121,7 @@ class PythonEmbeddedHost(EmbeddedHost):
             default_adapter=one if one in names else registered.name, adapters=()
         )
         try:
-            runtime = PythonRuntime(
+            runtime = PythonEmbeddedRuntime(
                 config,
                 adapters=[registered, *self._extra],
                 clock=self._clock,
@@ -115,5 +134,5 @@ class PythonEmbeddedHost(EmbeddedHost):
         except SchemaTooNewError as e:
             raise TooNewError(str(e)) from None
         await runtime.start()  # stops it again itself if this fails
-        self._runtime, self._adapter = runtime, adapter
+        self._runtime, self._adapter = cast(NodeRuntime, runtime), adapter
         self._stopped.clear()
