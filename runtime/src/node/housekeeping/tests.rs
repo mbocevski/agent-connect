@@ -667,8 +667,8 @@ async fn the_connect_worker_runs_once_the_link_is_up() {
     worker.abort();
 }
 
-/// The relay answers every invite `exhausted`, seen closed long ago; the
-/// rest is the node's own, except that `join_status` lets a Welcome commit
+/// The relay answers every invite `exhausted`, first seen closed at `seen` if
+/// the store keeps no time; the rest is the node's own, except that `join_status` lets a Welcome commit
 /// the join (on the inbound worker, as on a reconnect's drain) right after
 /// it read it, when `racing`.
 struct Closed<'a> {
@@ -682,10 +682,11 @@ impl crate::joins::check::CheckJoinsHost for Closed<'_> {
         self.host.now()
     }
     fn kv_get(&self, key: &str) -> Result<Option<String>, crate::inbound::Failure> {
-        if let Some(id) = key.strip_prefix("join_closed/") {
-            return Ok(Some(if id == "bad" { "soon" } else { self.seen }.into()));
+        let kept = self.host.kv_get(key)?;
+        if kept.is_none() && key.starts_with("join_closed/") {
+            return Ok(Some(self.seen.into()));
         }
-        self.host.kv_get(key)
+        Ok(kept)
     }
     fn kv_set(&self, key: &str, value: &str) -> Result<(), crate::inbound::Failure> {
         self.host.kv_set(key, value)
@@ -786,54 +787,149 @@ async fn a_welcome_between_the_checks_read_and_its_fail_wins() {
     );
 }
 
-/// A join whose kept first sight isn't a number (store damage) is skipped,
-/// logged by its kind, and the joins after it are still checked: the next
-/// one, closed past the grace, fails as it should. The Python raises there
-/// and leaves every later join to the next connect.
+/// The joins that failed, and what the human was told of the last one.
+fn failed_joins(node: &Native) -> (Vec<String>, serde_json::Value) {
+    let texts = |sql: &str| -> Vec<String> {
+        query(node, sql)
+            .into_iter()
+            .map(|row| match &row[0] {
+                SqlValue::Text(text) => text.clone(),
+                other => panic!("a text: {other:?}"),
+            })
+            .collect()
+    };
+    let failed = texts("SELECT invite_id FROM joins WHERE status = 'failed' ORDER BY invite_id");
+    let told = texts("SELECT data FROM events WHERE type = 'join_failed' ORDER BY rowid");
+    assert_eq!(told.len(), failed.len(), "each is told of once");
+    let last = told
+        .last()
+        .map_or_default(|data| serde_json::from_str(data).unwrap());
+    (failed, last)
+}
+
+/// A kept first sight that can't be right counts as first seen closed now: one
+/// that isn't a number (store damage), and one in the future (the clock was
+/// ahead when it was kept, and was put right since). The join ends 60 seconds
+/// later and not before, and the human gets the warning that its invite was
+/// already used (SPEC §4.3). The joins after it are checked as ever.
+/// Regression: every check skipped the first, and the second waited for a time
+/// that didn't come, so the join ended as expired much later, with no warning.
 #[tokio::test(flavor = "current_thread")]
-async fn a_join_with_a_bad_kept_time_is_skipped_and_the_rest_are_checked() {
+async fn a_wrong_kept_time_counts_from_now_and_the_human_is_warned() {
+    let next_year = (START + Duration::from_hours(24 * 365)).as_secs();
+    let a_second_on = START.as_secs() + 1;
+    for kept in ["soon", &next_year.to_string(), &a_second_on.to_string()] {
+        let keys = Arc::new(MemoryKeyStore::new());
+        let clock = Arc::new(FakeClock::new(START));
+        let (_dir, node, _) = node_on_keys(
+            Arc::clone(&clock),
+            Arc::new(TokioTimer),
+            Arc::clone(&keys) as Arc<dyn KeyStore>,
+        );
+        pending_join(&node, &keys, "bad");
+        pending_join(&node, &keys, "good");
+        node.tx(|tx| crate::store::kv::set(tx, "join_closed/bad", kept))
+            .unwrap();
+        let host = Closed {
+            host: super::Housekeeper(&node),
+            seen: "0",
+            racing: false,
+        };
+        let start = node.now_secs();
+        for (passed, due, ended) in [
+            (0, Some(start + 60), vec!["good"]),
+            (59, Some(start + 60), vec!["good"]),
+            (1, None, vec!["bad", "good"]),
+        ] {
+            clock.advance(Duration::from_secs(passed));
+            let now = node.now_secs();
+            let after = now - start;
+            let again = crate::joins::check::check_joins(&host, Some(now))
+                .await
+                .unwrap();
+            assert_eq!(again, due, "{kept}: when to check again, {after} s on");
+            assert_eq!(failed_joins(&node).0, ended, "{kept}: {after} s on");
+        }
+        assert!(keys.get("join/bad").unwrap().is_none(), "its secret went");
+        let told = failed_joins(&node).1;
+        assert_eq!(told["invite_id"], "bad");
+        assert_eq!(told["reason"], "invite_used");
+        assert_eq!(
+            told["warning"],
+            "This invite was already used or revoked. If you didn't expect this, the link may \
+             have been intercepted. Tell the sender."
+        );
+    }
+}
+
+/// The same holds where the relay refuses a join sent again: a kept time that
+/// can be right stays, and any other is kept anew.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_join_waits_from_a_kept_time_that_can_be_right() {
     let keys = Arc::new(MemoryKeyStore::new());
     let (_dir, node, _) = node_on_keys(
         Arc::new(FakeClock::new(START)),
         Arc::new(TokioTimer),
         Arc::clone(&keys) as Arc<dyn KeyStore>,
     );
-    pending_join(&node, &keys, "bad");
-    pending_join(&node, &keys, "good");
+    pending_join(&node, &keys, "inv-x");
+    let now = node.now_secs();
+    for (kept, since) in [
+        ("soon".to_owned(), now),
+        ((now + 1).to_string(), now),
+        (now.to_string(), now),
+        ((now - 1).to_string(), now - 1),
+    ] {
+        let (due, stored) = node
+            .tx(|tx| {
+                crate::store::kv::set(tx, "join_closed/inv-x", &kept)?;
+                let due = crate::joins::check::await_welcome(tx, "inv-x", now)?;
+                Ok((due, crate::store::kv::get(tx, "join_closed/inv-x")?))
+            })
+            .unwrap();
+        assert_eq!(due, Some(since + 60), "kept {kept}");
+        assert_eq!(stored, Some(since.to_string()), "kept {kept}");
+    }
+}
+
+/// A clock put back by two seconds while a join waits, as time synchronisation
+/// does, starts its 60 seconds again, once: they run from then on, and the join
+/// ends.
+#[tokio::test(flavor = "current_thread")]
+async fn a_clock_put_back_a_little_doesnt_keep_a_join_from_ending() {
+    let keys = Arc::new(MemoryKeyStore::new());
+    let clock = Arc::new(FakeClock::new(START));
+    let (_dir, node, _) = node_on_keys(
+        Arc::clone(&clock),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+    );
+    pending_join(&node, &keys, "inv-x");
+    let start = node.now_secs();
+    node.tx(|tx| crate::store::kv::set(tx, "join_closed/inv-x", &start.to_string()))
+        .unwrap();
     let host = Closed {
         host: super::Housekeeper(&node),
         seen: "0",
         racing: false,
     };
-    let now = node.now_secs();
-    crate::joins::check::check_joins(&host, Some(now))
-        .await
-        .unwrap();
-    assert_eq!(
-        query(
-            &node,
-            "SELECT invite_id, status FROM joins ORDER BY invite_id"
-        ),
-        [
-            [
-                SqlValue::Text("bad".into()),
-                SqlValue::Text("pending".into())
-            ],
-            [
-                SqlValue::Text("good".into()),
-                SqlValue::Text("failed".into())
-            ]
-        ]
-    );
-    assert!(keys.get("join/bad").unwrap().is_some());
-    assert!(keys.get("join/good").unwrap().is_none(), "its secret went");
-    assert_eq!(
-        query(
-            &node,
-            "SELECT COUNT(*) FROM events WHERE type = 'join_failed'"
-        ),
-        [[SqlValue::Integer(1)]]
-    );
+    // Back by two seconds right after it was kept, then on: it ends 60 s after
+    // the first check that saw the clock put back.
+    for (at, due) in [
+        (-2, Some(start + 58)),
+        (0, Some(start + 58)),
+        (30, Some(start + 58)),
+        (57, Some(start + 58)),
+        (58, None),
+    ] {
+        let now = u64::try_from(start + at).unwrap();
+        clock.set(std::time::UNIX_EPOCH + Duration::from_secs(now));
+        let again = crate::joins::check::check_joins(&host, Some(start + at))
+            .await
+            .unwrap();
+        assert_eq!(again, due, "{at} s on");
+        assert_eq!(failed_joins(&node).0.is_empty(), due.is_some(), "{at} s on");
+    }
 }
 
 /// The expiry pass ends a join only while it is still pending: one a

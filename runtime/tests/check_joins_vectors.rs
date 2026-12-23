@@ -1,8 +1,9 @@
 //! The joiner's reconnect check of its pending joins makes the Python
 //! engine's calls, in its order, and fails where it raises
-//! (`Engine.check_joins`), but for the cases marked `differs`: at a join whose
-//! kept first sight isn't a number the Python stops, and the Rust goes on. The
-//! file, recorded from the Python, is written by this suite now (`TESTING.md`).
+//! (`Engine.check_joins`), but for the cases in which a join's kept first sight
+//! can't be right: at one that isn't a number the Python stops, and for one in the
+//! future it waits, where the Rust counts from now. The file, recorded from the Python, is written by this suite now
+//! (`TESTING.md`).
 
 #[path = "common/replay.rs"]
 mod replay;
@@ -194,22 +195,6 @@ fn the_cases_reach_every_path() {
         assert!(calls.iter().any(|c| c[0] == op), "{op} is drawn");
     }
     assert!(cases.iter().any(|c| !c["raised"].is_null()), "a failure");
-}
-
-/// A case with a known difference: the Python stopped at a join whose kept first
-/// sight isn't a number. Up to it the calls are the same, and the Rust goes on.
-#[test]
-fn a_known_difference_makes_the_same_calls_until_the_python_stopped() {
-    let mut marked = 0;
-    for case in cases().iter().filter(|c| c.get(replay::DIFFERS).is_some()) {
-        let done = checked(case);
-        let calls = done["calls"].as_array().unwrap();
-        let until = case["calls"].as_array().unwrap();
-        assert!(calls.starts_with(until), "{}", case["name"]);
-        assert_eq!(done["raised"], Value::Null, "{}", case["name"]);
-        marked += 1;
-    }
-    assert!(marked > 0, "a bad first sight is in the file");
 }
 
 /// One pending join, whose invite the relay calls `status`.
