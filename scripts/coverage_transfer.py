@@ -42,7 +42,10 @@ the Rust node: ``harness/tests/coverage-transfer/<area>.toml``, one file per
 area (``HARNESS_AREAS``; a file in none is written to ``unsorted.toml``). A
 scenario runs on the node when its file is
 marked ``rust_wired``, its ``hosts`` mark (if any) names ``rust`` and it has
-no ``rust_pending`` mark; every other ``test_*`` function has an entry, with
+no ``rust_pending`` mark. So does one about a host itself, which the
+harness lists (``HOST_SCENARIOS`` in ``python_nodes.py``), when it starts a
+node, its ``hosts`` mark (if any) names ``daemon`` or ``embedded`` and it
+isn't pending: both run the Rust node. Every other ``test_*`` function has an entry, with
 ``why`` in place of ``reaches``. There, a harness scenario in ``covered_by``
 must be one that runs on the node.
 """
@@ -55,8 +58,9 @@ import math
 import re
 import sys
 import tomllib
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 #: One test's entry in the map.
 Entry = dict[str, Any]
@@ -67,6 +71,8 @@ OUT = ROOT / "daemon" / "tests" / "coverage-transfer.toml"
 #: Where Rust tests are looked for.
 RUST_ROOTS = ("runtime/src", "runtime/tests", "core/src", "core/tests", "core-py/src")
 HARNESS = "harness/tests"
+#: Where the harness lists the scenarios about a host itself.
+PYTHON_NODES = "harness/src/agentconnect_harness/python_nodes.py"
 TESTDATA = "testdata"
 HARNESS_OUT = ROOT / "harness" / "tests" / "coverage-transfer"
 #: The areas of the harness's map, each with its scenario files (without
@@ -254,6 +260,37 @@ def _module_marks(tree: ast.Module) -> tuple[Marks, dict[str, Marks]]:
     return module, aliases
 
 
+def host_scenarios(root: Path = ROOT) -> Mapping[str, tuple[str, ...] | None]:
+    """The harness's ``HOST_SCENARIOS``: each file's scenarios about a host
+    itself, ``None`` for all of them. Read from the source: this script runs
+    without the harness installed."""
+    tree = ast.parse((root / PYTHON_NODES).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "HOST_SCENARIOS"
+            and node.value is not None
+        ):
+            return cast("dict[str, tuple[str, ...] | None]", ast.literal_eval(node.value))
+    msg = f"no HOST_SCENARIOS in {PYTHON_NODES}"
+    raise ValueError(msg)
+
+
+def _starts_a_node(test: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether the test takes a cluster, the harness's or one its file makes
+    (``readme_cluster``), or a group made in it."""
+    return any(a.arg == "group" or a.arg.endswith("cluster") for a in test.args.args)
+
+
+def _shipped(module: Marks, own: Marks) -> bool:
+    """Whether a scenario about a host itself, with these marks, has a case
+    on the daemon or the SDK's embedded agent, which run the Rust node."""
+    hosts = next((args for name, args in [*own, *module] if name == "hosts"), None)
+    pending = any(name == "rust_pending" for name, _ in [*module, *own])
+    return not pending and (hosts is None or not {"daemon", "embedded"}.isdisjoint(hosts))
+
+
 def _why(module: Marks, own: Marks) -> str | None:
     """What keeps a test with these marks off the node, if anything does."""
     if not any(name == "rust_wired" for name, _ in module):
@@ -266,9 +303,12 @@ def _why(module: Marks, own: Marks) -> str | None:
     return None
 
 
-def off_node(source: str) -> dict[str, str]:
+def off_node(
+    source: str, about_a_host: Callable[[str], bool] = lambda _test: False
+) -> dict[str, str]:
     """The test functions of a scenario file that don't run on the Rust node,
-    each with why."""
+    each with why. ``about_a_host``: whether the harness lists the test in
+    its host scenarios."""
     tree = ast.parse(source)
     module, aliases = _module_marks(tree)
     out = {}
@@ -278,7 +318,10 @@ def off_node(source: str) -> dict[str, str]:
         if not node.name.startswith("test_"):
             continue
         parts = [*node.decorator_list, node.args]
-        why = _why(module, [mark for part in parts for mark in _marks(part, aliases)])
+        own = [mark for part in parts for mark in _marks(part, aliases)]
+        if about_a_host(node.name) and _starts_a_node(node) and _shipped(module, own):
+            continue
+        why = _why(module, own)
         if why is not None:
             out[node.name] = why
     return out
@@ -287,9 +330,15 @@ def off_node(source: str) -> dict[str, str]:
 def python_only_scenarios(root: Path = ROOT) -> dict[str, str]:
     """``test_<file>.py::<test>`` of every scenario that doesn't run on the
     Rust node, and why."""
+    listed = host_scenarios(root)
     out = {}
     for path in sorted((root / HARNESS).glob("test_*.py")):
-        for name, why in off_node(path.read_text(encoding="utf-8")).items():
+        tests = listed.get(path.stem.removeprefix("test_"), ())
+
+        def about_a_host(test: str, tests: tuple[str, ...] | None = tests) -> bool:
+            return tests is None or test in tests
+
+        for name, why in off_node(path.read_text(encoding="utf-8"), about_a_host).items():
             out[f"{path.name}::{name}"] = why
     return out
 
