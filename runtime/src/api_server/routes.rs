@@ -157,10 +157,7 @@ pub fn table() -> &'static [Entry] {
         routes
             .iter()
             .enumerate()
-            .map(|(n, r)| match entry(r) {
-                Ok(entry) => entry,
-                Err(why) => panic!("routes.json, route {n}: {why}"),
-            })
+            .map(|(n, r)| entry(r).unwrap_or_else(|why| panic!("routes.json, route {n}: {why}")))
             .collect()
     })
 }
