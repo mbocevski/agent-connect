@@ -65,8 +65,7 @@ impl Mismatches {
     }
 
     /// Whether `group_id`'s action is under way.
-    #[cfg(test)]
-    fn held(&self, group_id: &str) -> bool {
+    pub(super) fn held(&self, group_id: &str) -> bool {
         self.lock().contains(group_id)
     }
 }

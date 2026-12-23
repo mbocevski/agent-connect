@@ -8,8 +8,12 @@ use std::sync::PoisonError;
 use agentconnect_core::encoding::b64_decode;
 
 use super::Node;
+use super::apply::run_to_end;
+use super::groups::GroupsHost;
 use super::inbound::storage;
 use super::tx::InTx;
+use crate::groups::GroupError;
+use crate::groups::rejoin::rejoined_unread;
 use crate::inbound::Failure;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
@@ -57,12 +61,27 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// The group's view as `_refresh` takes it (members, roles, policy, the
+    /// floor row, the creator): a refresh that fails leaves nothing of
+    /// itself, and the group stays recorded.
+    fn refresh_joined(t: &InTx<'_, T, M>, group_id: &str) {
+        let refreshed = t.step(|| super::groups::refresh_view_in(t, group_id));
+        if refreshed.is_err() {
+            tracing::info!(
+                group = %crate::log::hid_str(Some(group_id)),
+                "joined_refresh_failed"
+            );
+        }
+    }
+
     /// The core joined `group_id` through a Welcome whose bookkeeping never
     /// succeeded (`_joined_out_of_sync`), in the failure's transaction. A
     /// group the store doesn't hold is recorded out of sync from what the
     /// core holds of it, its members, roles and policy as far as they can
     /// be read, and the human hears `out_of_sync`; one it holds is marked
-    /// out of sync. The join through `invite_id`, if any, is over.
+    /// out of sync, and is active again if it had ended: this instance is a
+    /// member, and the human can leave it. The join through `invite_id`, if
+    /// any, is over.
     ///
     /// # Errors
     ///
@@ -73,7 +92,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         group_id: &str,
         invite_id: Option<&str>,
     ) -> Result<(), Failure> {
-        if t.stored(|tx| groups::get(tx, group_id))?.is_some() {
+        if let Some(group) = t.stored(|tx| groups::get(tx, group_id))? {
+            if group.status != "active" {
+                let host = GroupsHost::new(t);
+                run_to_end(rejoined_unread(&host, group_id))
+                    .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
+                    .map_err(|e| host.failure(group_id, e))?;
+                Self::refresh_joined(t, group_id);
+            }
             Node::mark_out_of_sync(t, group_id, WELCOME_FAILED, None, Vec::new())?;
         } else {
             let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
@@ -94,16 +120,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     Some(WELCOME_FAILED),
                 )
             })?;
-            // The group's view as `_refresh` takes it (members, roles,
-            // policy, the floor row, the creator): a refresh that fails
-            // leaves nothing of itself, and the group stays recorded.
-            let refreshed = t.step(|| super::groups::refresh_view_in(t, group_id));
-            if refreshed.is_err() {
-                tracing::info!(
-                    group = %crate::log::hid_str(Some(group_id)),
-                    "joined_refresh_failed"
-                );
-            }
+            Self::refresh_joined(t, group_id);
             let data = Json::Object(vec![(
                 "reason".to_owned(),
                 Json::String(WELCOME_FAILED.to_owned()),

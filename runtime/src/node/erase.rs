@@ -118,7 +118,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// fails, as soon as it can be. Not from inside a store transaction
     /// ([`Erasing::soon`]).
     pub(crate) fn erase_group(&self, group_id: &str) {
-        if !self.try_erase(group_id, false) {
+        if !self.try_erase(group_id) {
             self.erasing.wake.notify_one();
         }
     }
@@ -130,15 +130,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.erase_group(group_id);
     }
 
-    /// One try; whether nothing is left to do for the group. `again`: a
-    /// later one, by when a leave after a mismatch may need the state. The
-    /// leave erases it at its end.
-    fn try_erase(&self, group_id: &str, again: bool) -> bool {
+    /// One try; whether nothing is left to do for the group. A state still
+    /// needed isn't erased, nor noted any more: whatever needs it notes it
+    /// again at its end ([`Self::still_needed`]).
+    fn try_erase(&self, group_id: &str) -> bool {
         let now = self.now_secs();
         let mut failed = None;
         let done = self.tx(|tx| {
             let over = groups::get(tx, group_id)?.is_none_or(|g| g.status != "active")
-                && !(again && mismatch_leave::keeps(tx, group_id, now)?);
+                && !self.still_needed(tx, group_id, now)?;
             let still = over
                 && match self.erase_in_core(group_id) {
                     // Joined again, and the store doesn't say so yet.
@@ -171,6 +171,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         done
     }
 
+    /// Whether a group that is over still needs its state: for the leave after
+    /// a mismatch, or for the hand-over before that leave. One a crash cut off
+    /// waits for nothing: the start ends it ([`Self::finish_mismatches`]).
+    fn still_needed(&self, tx: &dyn Tx, group_id: &str, now: i64) -> Result<bool, StorageError> {
+        Ok(mismatch_leave::keeps(tx, group_id, now)?
+            || self.sas_state.mismatches.held(group_id)
+                && kv::get(tx, &crate::groups::mismatch_key(group_id))?.is_some())
+    }
+
     /// Erase the group in the core, in a store transaction of the caller's.
     fn erase_in_core(&self, group_id: &str) -> Result<Left<()>, String> {
         if b64_decode(group_id, "group_id").is_err() {
@@ -193,7 +202,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         ids.extend(lock(&self.erasing.unnoted).iter().cloned());
         // Each is tried, whatever became of the one before.
-        let left = ids.iter().filter(|id| !self.try_erase(id, true)).count();
+        let left = ids.iter().filter(|id| !self.try_erase(id)).count();
         left == 0
     }
 

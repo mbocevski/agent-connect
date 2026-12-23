@@ -3045,7 +3045,7 @@ fn core_epoch<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> i64 {
 /// Where a mismatch waits for its hand-over in `kv`: the `sas_mismatch`
 /// event to raise once the wait is over, and when it was reported (`at`,
 /// which is no part of the event).
-fn mismatch_key(group_id: &str) -> String {
+pub(crate) fn mismatch_key(group_id: &str) -> String {
     format!("sas_mismatch/{group_id}")
 }
 

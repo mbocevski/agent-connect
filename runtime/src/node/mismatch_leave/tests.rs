@@ -425,6 +425,60 @@ async fn a_state_that_wasnt_erased_goes_unless_joined_again() {
     }
 }
 
+/// A first try leaves the state to a leave under way, as a later one does.
+#[tokio::test]
+async fn no_try_erases_the_state_of_a_leave_under_way() {
+    let w = World::reported().await;
+    w.node.erase_group(&w.id);
+    assert!(w.held());
+    w.node.end_leave(&w.id, State::TimedOut).unwrap();
+    assert!(!w.held(), "its end does");
+}
+
+/// A rejoin whose bookkeeping failed for good is a membership all the same:
+/// the group is active and out of sync, so nothing erases its keys, and what
+/// was left of the old membership's mismatch is over.
+#[tokio::test]
+async fn a_rejoin_that_couldnt_be_recorded_keeps_its_keys() {
+    let waiting = json!({"epoch": 1, "at": 5, "transfer": {"new_owner": "x", "confirmed": false}});
+    for (kept, told) in [(waiting.to_string(), 1), ("not json".to_owned(), 0)] {
+        let mut w = World::reported().await;
+        let out = w.theirs.remove(&w.them, &w.node.me()).unwrap();
+        w.commit(&out);
+        let id = w.id.clone();
+        w.node
+            .tx(|tx| {
+                crate::node::erase::note(tx, &id, true)?;
+                crate::store::kv::set(tx, &format!("sas_mismatch/{id}"), &kept)
+            })
+            .unwrap();
+        write(&w.node, "DELETE FROM events");
+        join(&w.node, &w.them, &mut w.theirs, "again");
+        let entry = w.core(|c, _| c.journal_pending().unwrap()).remove(0);
+        assert!(crate::journal::fail_entry_bare(&w.node, &entry).await);
+        assert_eq!(w.core(|c, _| c.journal_pending().unwrap().len()), 0);
+        assert!(w.node.erase_step());
+        w.node.recover();
+        assert!(w.held(), "the new membership's");
+        assert_eq!(
+            query(&w.node, "SELECT status, out_of_sync FROM groups"),
+            [[SqlValue::Text("active".into()), SqlValue::Integer(1)]]
+        );
+        let count = |sql: &str| query(&w.node, sql) != [[SqlValue::Integer(0)]];
+        assert!(!count(
+            "SELECT COUNT(*) FROM kv WHERE key LIKE '%mismatch%'"
+        ));
+        assert!(count("SELECT COUNT(*) FROM members"));
+        assert_eq!(
+            query(
+                &w.node,
+                "SELECT COUNT(*) FROM events WHERE type = 'sas_mismatch' AND data NOT LIKE '%\"at\"%'"
+            ),
+            [[SqlValue::Integer(told)]]
+        );
+    }
+}
+
 /// The limit counts from the report. A leave whose time passed while the
 /// node was stopped ends at the start, before anything is sent.
 #[tokio::test]
