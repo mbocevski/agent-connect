@@ -1806,7 +1806,13 @@ pub fn record_departures<H: MemberHost + ?Sized>(
             None => record.push((identity.clone(), epoch)),
         }
     }
-    let mut unknown = roles;
+    // Admins only: the owner may name a moderator that hasn't joined yet, and
+    // it isn't told from one whose role was left over.
+    let mut unknown: Vec<String> = admins_of(policy)
+        .unwrap_or_default()
+        .iter()
+        .map(py_str)
+        .collect();
     unknown.retain(|i| {
         present.contains(i) && !granted.contains(i) && !record.iter().any(|(k, _)| k == i)
     });

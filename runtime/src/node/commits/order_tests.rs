@@ -154,6 +154,30 @@ async fn an_admins_second_instance_changes_no_role() {
     assert_eq!(kept.unwrap_or_default(), "");
 }
 
+/// The owner may name a moderator before it joins: joining takes nothing from
+/// it. Regression: it was taken for one that came back with its old role.
+#[tokio::test]
+async fn a_moderator_named_before_it_joins_stays_the_moderator() {
+    let mut w = World::new().await;
+    let mut policy = w.theirs.policy().unwrap();
+    policy.owner = w.node.me();
+    policy.admins = vec![w.them.instance().identity().to_owned()];
+    policy.invite = InvitePermission::Admins;
+    let named = agentconnect_core::Identity::generate(&agentconnect_core::Rng::for_test(
+        "node/policy commit third",
+    ));
+    policy.floor_moderator = Some(named.unwrap().id());
+    let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+    w.theirs
+        .confirm_pending_commit(&w.them, &out.msg_id)
+        .unwrap();
+    follows(&w, &their_env(&w, &out), &applies(&w, &out)).await;
+    let (third, out) = w.their_add(1);
+    assert_eq!(policy.floor_moderator.as_ref(), Some(&third));
+    follows(&w, &their_env(&w, &out), &applies(&w, &out)).await;
+    assert_eq!(cleanups(&w), []);
+}
+
 /// A member that is made an admin right after it was added keeps the role,
 /// also when both commits were applied before the first was followed.
 #[tokio::test]
