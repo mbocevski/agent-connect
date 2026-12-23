@@ -890,10 +890,17 @@ fn worker_case_failing(
 /// The manager of the next start: over the store kept in `dir`, with the
 /// relay and the directory taking everything.
 fn restarted(dir: &tempfile::TempDir) -> ListingManager<Host> {
+    restarted_with(dir, |_| ())
+}
+
+/// [`restarted`], with the host changed by `change` first.
+fn restarted_with(dir: &tempfile::TempDir, change: impl FnOnce(&mut Host)) -> ListingManager<Host> {
     let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
     let case = json!({"doors_made": []});
-    let manager = ListingManager::new(host(&case, &v["context"], reopen(dir.path()), None));
+    let mut host = host(&case, &v["context"], reopen(dir.path()), None);
+    change(&mut host);
+    let manager = ListingManager::new(host);
     manager.load_doors().unwrap();
     manager
 }
@@ -1322,4 +1329,265 @@ async fn a_publish_wakes_the_worker() {
     }
     assert_eq!(pulses(&manager), 2);
     worker.abort();
+}
+
+/// A published listing whose renewal is due, with fresh doors made as they
+/// are asked for, the directory answering a publish with `answers` in order
+/// (and taking it after them) and the failpoint `fail` armed.
+fn renewal_due(
+    answers: Vec<Value>,
+    fail: Option<&'static str>,
+) -> (tempfile::TempDir, ListingManager<Host>) {
+    let (dir, manager) = worker_case_failing("step_renews", fail);
+    let host = manager.host();
+    host.doors.lock().unwrap().clear();
+    host.answers
+        .lock()
+        .unwrap()
+        .insert("publish".into(), answers);
+    (dir, manager)
+}
+
+fn now(m: &ListingManager<Host>) -> i64 {
+    m.host().now.load(Ordering::SeqCst)
+}
+
+/// A pass of the worker at `at`.
+async fn step_at(manager: &ListingManager<Host>, at: i64) {
+    manager.host().now.store(at, Ordering::SeqCst);
+    manager.step().await.unwrap();
+}
+
+/// How many calls of `method` were made.
+fn asked(m: &ListingManager<Host>, method: &str) -> usize {
+    methods(m).iter().filter(|c| *c == method).count()
+}
+
+/// The data of the events of type `kind`, oldest first.
+fn recorded(m: &ListingManager<Host>, kind: &str) -> Vec<Value> {
+    let kind = SqlValue::Text(kind.to_owned());
+    m.host()
+        .store
+        .transaction(|tx| {
+            tx.query(
+                "SELECT data FROM events WHERE type = ? ORDER BY rowid",
+                std::slice::from_ref(&kind),
+            )
+        })
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str(cell(&r[0]).as_str().unwrap()).unwrap())
+        .collect()
+}
+
+/// The doors kept: each one's id, state and expiry.
+fn doors(m: &ListingManager<Host>) -> Vec<(String, String, i64)> {
+    m.host()
+        .store
+        .transaction(|tx| {
+            tx.query(
+                "SELECT door_id, state, expires_at FROM doors ORDER BY created_at",
+                &[],
+            )
+        })
+        .unwrap()
+        .iter()
+        .map(|r| match (&r[0], &r[1], &r[2]) {
+            (SqlValue::Text(id), SqlValue::Text(state), SqlValue::Integer(at)) => {
+                (id.clone(), state.clone(), *at)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+
+/// One listing at a time: a runtime with a listing being published, listed,
+/// stale or on its way out publishes no other. One that was refused, that
+/// ended, or whose withdrawal was given up or forced blocks nothing.
+#[tokio::test]
+async fn only_a_listing_that_may_be_listed_blocks_another() {
+    let text = std::fs::read_to_string(testdata("runtime-listing-publish.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "publish_second_listing")
+        .unwrap();
+    for (state, blocks) in [
+        ("publishing", true),
+        ("published", true),
+        ("stale", true),
+        ("withdrawing", true),
+        ("refused", false),
+        ("expired", false),
+        ("withdrawn", false),
+        ("withdraw_failed", false),
+        ("withdrawn_locally", false),
+    ] {
+        let (_dir, store) = open();
+        store
+            .transaction(|tx| {
+                restore(tx, &case["before"]);
+                tx.execute(
+                    "UPDATE listings SET state = ?",
+                    &[SqlValue::Text(state.into())],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let manager = ListingManager::new(host(case, &v["context"], store, None));
+        let body = case["body"].as_object().unwrap();
+        // The preview the human reads first, and the publish itself.
+        let previewed = manager
+            .preview(body, async |_: &str| panic!("no owner domain is named"))
+            .await
+            .map(drop);
+        let published = manager.publish(body).await.map(drop);
+        for (step, got) in [("preview", previewed), ("publish", published)] {
+            match got {
+                Ok(()) => assert!(!blocks, "{state}: {step}"),
+                Err(ListingError::Api(e)) => {
+                    assert_eq!(
+                        (e.code.as_str(), blocks),
+                        ("listing_exists", true),
+                        "{state}"
+                    );
+                }
+                Err(e) => panic!("{state}: {step}: {e}"),
+            }
+        }
+        assert_eq!(methods(&manager).is_empty(), blocks, "{state}");
+    }
+}
+
+/// A listing whose directory was taken out of the config can't be renewed:
+/// it is reported stale and tried again, and renewed once the directory is
+/// back.
+#[tokio::test]
+async fn a_renewal_without_its_directory_is_reported_and_retried() {
+    let (dir, manager) = renewal_due(vec![], None);
+    let due = now(&manager);
+    drop(manager);
+    let manager = restarted_with(&dir, |host| host.directories.clear());
+    step_at(&manager, due).await;
+    let row = listing_row(&manager, "planner");
+    assert_eq!(row.state, "stale");
+    let stale = recorded(&manager, "listing_stale");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0]["code"], "unknown_directory");
+    assert_eq!(asked(&manager, "publish"), 0);
+    drop(manager);
+
+    let manager = restarted(&dir);
+    step_at(&manager, row.retry_at.expect("tried again")).await;
+    assert_eq!(listing_row(&manager, "planner").state, "published");
+}
+
+/// A renewal the directory refuses for a reason that doesn't end the
+/// listing, one this version doesn't know among them, is reported with its
+/// code and tried again with a new signature.
+#[tokio::test]
+async fn a_renewal_refused_for_another_reason_is_retried() {
+    for code in ["stale_ts", "bad_door", "wrong_relay", "directory"] {
+        let (_dir, manager) = renewal_due(vec![json!([code, 400, ""])], None);
+        let first = listing_row(&manager, "planner").max_signed_seq;
+        step_at(&manager, now(&manager)).await;
+        let row = listing_row(&manager, "planner");
+        assert!(row.next_renewal_at.is_some(), "{code}");
+        let stale = recorded(&manager, "listing_stale");
+        assert_eq!(stale.len(), 1, "{code}");
+        assert_eq!(
+            (&stale[0]["reason"], &stale[0]["code"]),
+            (&json!("publish_failed"), &json!(code))
+        );
+        step_at(&manager, row.retry_at.expect("tried again")).await;
+        let row = listing_row(&manager, "planner");
+        assert_eq!(row.state, "published", "{code}");
+        assert!(row.seq > first, "{code}");
+    }
+}
+
+/// A renewal cut off at any step of it is finished by the next start, with
+/// the door it had made and one event.
+#[tokio::test]
+async fn a_renewal_that_was_cut_off_is_finished() {
+    for fail in [
+        "door.after_register",
+        "listing.after_sign",
+        "listing.after_post",
+    ] {
+        let (dir, manager) = renewal_due(vec![], Some(fail));
+        let due = now(&manager);
+        let err = manager.step().await.unwrap_err();
+        assert!(matches!(err, ListingError::Failpoint(_)), "{fail}: {err}");
+        assert_eq!(recorded(&manager, "listing_renewed").len(), 0, "{fail}");
+        let made = doors(&manager);
+        assert_eq!(made.len(), 2, "{fail}: the listed door and the new one");
+        drop(manager);
+
+        let manager = restarted(&dir);
+        step_at(&manager, due).await;
+        assert_eq!(listing_row(&manager, "planner").state, "published");
+        assert_eq!(recorded(&manager, "listing_renewed").len(), 1, "{fail}");
+        let ids = |doors: &[(String, String, i64)]| -> Vec<String> {
+            doors.iter().map(|d| d.0.clone()).collect()
+        };
+        let after = doors(&manager);
+        assert_eq!(ids(&after), ids(&made), "{fail}: no third door");
+        assert_eq!(after[1].1, "current", "{fail}");
+    }
+}
+
+/// A runtime that was stopped for longer than a door lasts renews at once,
+/// with a door that is open, and forgets the one that expired and its key.
+#[tokio::test]
+async fn a_listing_is_caught_up_after_a_long_stop() {
+    let (dir, manager) = renewal_due(vec![], None);
+    let now = now(&manager) + 9 * DAY;
+    let before = (listing_row(&manager, "planner").seq, doors(&manager));
+    assert!(before.1[0].2 < now, "the door expired meanwhile");
+    drop(manager);
+    let manager = restarted(&dir);
+    step_at(&manager, now).await;
+    let row = listing_row(&manager, "planner");
+    assert_eq!(row.state, "published");
+    assert!(row.seq > before.0);
+    let after = doors(&manager);
+    assert_eq!(after.len(), 1);
+    assert_ne!(after[0].0, before.1[0].0);
+    assert_eq!(after[0].1, "current");
+    assert!(after[0].2 > now);
+    assert_eq!(manager.kept().unwrap(), [after[0].0.clone()]);
+}
+
+/// Renewals that fail for eight days, tried every hour, never hold more than
+/// three doors open at the relay, though a fresh one is made every few days.
+/// They say so once when the listing is stale and once when its door has
+/// expired, and end with the directory's return.
+#[tokio::test]
+async fn failing_renewals_keep_few_doors_and_are_reported_once() {
+    let (_dir, manager) = renewal_due(vec![json!(["unreachable", 0, ""]); 10_000], None);
+    let start = now(&manager);
+    for hour in 0..8 * 24 {
+        step_at(&manager, start + hour * HOUR).await;
+        // The door listed at the start, and those registered since.
+        let open = 1 + asked(&manager, "create_door") - asked(&manager, "close_door");
+        assert!(open <= 3, "hour {hour}: {open} doors");
+    }
+    let stale = recorded(&manager, "listing_stale");
+    let reasons: Vec<&Value> = stale.iter().map(|s| &s["reason"]).collect();
+    assert_eq!(reasons, ["publish_failed", "door_expired"]);
+    assert!(stale[0]["since"].as_i64().unwrap() >= start + HOUR);
+    let row = listing_row(&manager, "planner");
+    assert_eq!(row.state, "stale");
+
+    manager.host().answers.lock().unwrap().clear();
+    step_at(&manager, row.retry_at.expect("tried again")).await;
+    let row = listing_row(&manager, "planner");
+    assert_eq!((row.state.as_str(), row.stale_since), ("published", None));
+    assert_eq!(recorded(&manager, "listing_renewed").len(), 1);
 }

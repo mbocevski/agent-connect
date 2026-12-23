@@ -81,14 +81,16 @@ note = ""
 ["test_a2a_task_map.py::test_a_peer_cannot_push_another_peers_tasks_out"]
 area = "a2a_task_map"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/a2a_store_vectors.rs::the_a2a_task_map_and_seen_set_are_the_pythons_after_every_call",
+]
 candidates = [
     "harness/tests/test_a2a_inbound.py::test_a_follow_up_cannot_hijack_another_members_task",
     "harness/tests/test_task_requests.py::test_a_follow_up_after_the_peer_restarted_continues_its_task",
     "testdata/runtime-tasks.json",
 ]
-note = "The node keeps the A2A task map (a2a_agent_tasks) behind methods the adapter binds; the adapter keeps only its protocol handling. Pin that each requesting instance keeps its newest TASKS_PER_PEER entries in a Rust test of the node's task map, and run the adapter's side over its bindable store, in memory by default."
+note = ""
 
 ["test_backoff.py::test_delays_grow_with_jitter_and_cap"]
 area = "backoff"
@@ -345,165 +347,199 @@ note = ""
 ["test_deliveries.py::test_a_cancelled_take_leases_nothing"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::close_stop_and_a_dropped_take_lease_nothing",
+]
 candidates = [
     "harness/tests/test_deliveries_api.py::test_a_caller_that_leaves_leases_nothing",
     "harness/tests/test_mcp.py::test_a_cancelled_attached_wait_leases_nothing",
     "harness/tests/test_mcp.py::test_cancelling_a_wait_leases_nothing",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. A cancelled take leasing nothing is the queue's own."
+note = ""
 
 ["test_deliveries.py::test_a_repeat_is_queued_once_and_not_after_it_was_returned"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = ["harness/tests/test_deliveries_api.py::test_a_released_lease_is_queued_again"]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. The store side (a second add of the same key answers false, finish remembers the key as handled) is pinned by the queue vectors."
+note = ""
 
 ["test_deliveries.py::test_a_take_times_out_on_the_runtime_clock"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::a_take_waits_for_a_message_until_its_deadline",
+]
 candidates = [
     "runtime/tests/ownerfile_vectors.rs::a_fetch_or_a_request_that_takes_too_long_times_out",
     "core/src/clock.rs::system_clock_is_after_2025",
     "testdata/runtime-api.json",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. The capped wait on the runtime clock is the queue's own."
+note = ""
 
 ["test_deliveries.py::test_a_waiter_wakes_when_a_lease_runs_out"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::a_take_waits_for_a_message_until_its_deadline",
+]
 candidates = [
     "harness/tests/test_deliveries_api.py::test_a_caller_that_leaves_leases_nothing",
     "harness/tests/test_deliveries_api.py::test_a_released_lease_is_queued_again",
     "runtime/tests/listing_rounds_vectors.rs::a_wake_during_a_pass_runs_another",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. The waiter's wake at a lease's end is the queue's own."
+note = ""
 
 ["test_deliveries.py::test_addressed_only_waits_for_an_addressed_one_and_brings_context"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::an_addressed_take_waits_and_brings_the_context_in_order",
+]
 candidates = []
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. The addressed lookup it waits on (queue::rows with addressed) is pinned by the queue vectors."
+note = ""
 
 ["test_deliveries.py::test_an_addressed_message_among_the_oldest_comes_in_order"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::an_addressed_take_waits_and_brings_the_context_in_order",
+]
 candidates = [
     "core/src/group/tests.rs::own_messages_come_back_as_echoes",
     "harness/tests/test_headless.py::test_messages_queue_while_the_webhook_is_down_and_arrive_in_order",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Its pick reads queue::rows with addressed and before, which the queue vectors pin."
+note = ""
 
 ["test_deliveries.py::test_an_addressed_message_behind_a_flood_of_context_is_seen"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = [
     "runtime/src/policy/tests.rs::a_message_for_someone_else_is_context",
     "runtime/src/policy/tests.rs::past_the_loop_guard_a_message_is_context",
     "harness/tests/test_limits_e2e.py::test_messages_queued_during_an_outage_are_exempt_but_a_live_flood_is_not",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Its pick reads queue::rows with addressed and before, which the queue vectors pin."
+note = "The take of 2 addressed to the agent behind others (L6)."
 
 ["test_deliveries.py::test_an_unleased_message_cannot_be_acked"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::an_empty_lease_acks_nothing",
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = ["runtime/tests/node.rs::a_recorded_or_dropped_message_is_acked_by_its_state"]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Refusing an ack under a lease that doesn't hold the row is the queue's own."
+note = ""
 
 ["test_deliveries.py::test_closing_or_stopping_ends_a_wait"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::close_stop_and_a_dropped_take_lease_nothing",
+]
 candidates = ["harness/tests/test_deliveries_api.py::test_a_stopping_server_ends_waiting_polls"]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Ending a wait on close or a stop event is the queue's own."
+note = ""
 
 ["test_deliveries.py::test_content_is_queued_and_cards_and_controls_are_not"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = [
     "harness/tests/test_safety_policy.py::test_content_under_control_or_card_kinds_never_reaches_the_agent",
     "harness/tests/test_deliveries_api.py::test_a_released_lease_is_queued_again",
     "core/src/listing/card.rs::listing_content_is_the_card_text_alone",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Which kinds it queues and the payload framing are its own."
+note = "Every content kind, a2a.task_cancel among them, a card and a control."
 
 ["test_deliveries.py::test_events_are_not_queued_and_a_queue_without_store_refuses"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::a_queue_without_a_store_retries",
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_is_the_main_agents_mcp_adapter",
+]
 candidates = [
     "harness/tests/test_deliveries_api.py::test_without_a_queue_the_routes_say_so",
     "runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python",
     "runtime/tests/node.rs::the_node_records_its_events_in_the_store",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Dropping events and refusing content before a store is bound are the queue's own."
+note = ""
 
 ["test_deliveries.py::test_leases_hide_messages_until_they_run_out"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::a_lease_holds_until_it_ends_or_the_queue_closes",
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = [
     "harness/tests/test_deliveries_api.py::test_a_caller_that_leaves_leases_nothing",
     "harness/tests/test_deliveries_api.py::test_a_released_lease_is_queued_again",
     "harness/tests/test_deliveries_api.py::test_a_long_poll_returns_leases_and_acks",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Leases are held in the queue's memory; the rows' skip list it passes to queue::rows is pinned by the queue vectors."
+note = ""
 
 ["test_deliveries.py::test_limit_more_and_groups"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::a_takes_limit_is_clamped",
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = [
     "core/src/policy.rs::a_policy_of_exactly_the_limit_is_written_and_one_byte_more_is_not",
     "core/src/policy.rs::a_policy_with_more_admins_than_a_group_has_members_is_not_written_but_is_read",
     "runtime/src/policy/tests.rs::the_group_rate",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. The batch cap and `more` are the queue's; rows by group under a limit are pinned by the queue vectors."
+note = ""
 
 ["test_deliveries.py::test_the_key_names_the_sender"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = [
     "harness/tests/test_fail_alone.py::test_a_failure_before_the_sender_is_checked_names_no_member",
     "core/src/listing/name.rs::a_superseded_key_cannot_take_the_name_back",
     "core/src/provider.rs::a_failed_key_setup_names_the_result_code",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. delivery_key is the queue's own; the store keeps rows per key as the queue vectors pin."
+note = ""
 
 ["test_deliveries.py::test_the_last_holder_may_ack_after_its_lease_ran_out"]
 area = "deliveries"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/delivery_queue/tests.rs::the_queue_keeps_its_rows_as_the_python_queue_does",
+]
 candidates = [
     "harness/tests/test_deliveries_api.py::test_a_caller_that_leaves_leases_nothing",
     "harness/tests/test_deliveries_api.py::test_a_released_lease_is_queued_again",
     "harness/tests/test_deliveries_api.py::test_a_long_poll_returns_leases_and_acks",
 ]
-note = "DeliveryQueue (leases, waits, the dedup key) is the MCP host's adapter and stays in Python; rewrite it over the binding's store handle in place of the Python Store. Which lease may ack is the queue's own."
+note = "Until another take leases it, or an hour passed."
 
 ["test_directory_client.py::test_a_listing_is_fetched_as_its_exact_bytes"]
 area = "directory_client"
@@ -1343,26 +1379,32 @@ note = "With the kept list unreadable, an expired invite whose secret the keysto
 ["test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+]
 candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "testdata/runtime-held-routes.json",
     "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = "Every route the node binds, with each token."
 
 ["test_human_only_routes.py::test_role_and_ownership_routes_need_the_human_token"]
 area = "human_only_routes"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+]
 candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "testdata/runtime-held-routes.json",
     "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_identity.py::test_addressee_names_who_is_triggered"]
 area = "identity"
@@ -6144,14 +6186,17 @@ note = "A reset at a time keeps the 500 senders still in their window and, an ho
 ["test_limits.py::test_a_number_no_runtime_holds_exactly_is_malformed"]
 area = "limits"
 reaches = "uses unsound from agentconnect.limits"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/limits/tests.rs::loads_keeps_the_edges_it_can_hold",
+    "runtime/src/limits/tests.rs::loads_refuses_what_isnt_exact_json",
+]
 candidates = [
     "harness/tests/test_relay_limits.py::test_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "harness/tests/test_relay_limits.py::test_a_commit_to_a_group_the_relay_no_longer_holds_goes_out_of_sync",
     "testdata/runtime-api.json",
 ]
-note = "It checks a Python value an agent hands over (NaN, inf, -inf, 2^64, -2^63-1), which only the binding converts: rewrite it over the binding, showing such a body is refused malformed as a peer's would be, and 2^64-1, -2^63, 1.5 and true are kept. As text, loads already refuses them (the json vectors)."
+note = "An adapter hands its body over as JSON text, which the binding reads with this loads: core-py/tests/test_node_adapters.py sends each of these numbers."
 
 ["test_limits.py::test_a_surrogate_pair_is_a_character"]
 area = "limits"
@@ -6505,13 +6550,14 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/src/node/listing/scenarios.rs::a_directory_dropped_from_the_config_is_reported",
+    "runtime/tests/listing_rounds_vectors.rs::a_renewal_without_its_directory_is_reported_and_retried",
 ]
 candidates = [
     "runtime/tests/node.rs::a_dropped_node_releases_the_directory_after_its_databases",
     "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
     "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
 ]
-note = ""
+note = "The renewal runs again once the directory is back in the config."
 
 ["test_listing.py::test_a_directory_that_doesnt_answer_gets_the_same_bytes_again"]
 area = "listing"
@@ -6690,13 +6736,17 @@ note = ""
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
-covered_by = ["runtime/src/node/listing/scenarios.rs::a_refused_first_publish_closes_its_door"]
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::a_refused_first_publish_closes_its_door",
+    "runtime/tests/listing_rounds_vectors.rs::only_a_listing_that_may_be_listed_blocks_another",
+    "runtime/tests/listing_rounds_vectors.rs::the_human_publish_goes_as_the_pythons_goes",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_refused_publish_is_put_back_as_the_python_puts_it",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
 ]
-note = ""
+note = "The publish vectors' publish_refused closes the door; a refused row blocks no other listing."
 
 ["test_listing.py::test_a_refused_listing_that_was_signed_can_be_withdrawn"]
 area = "listing"
@@ -6791,13 +6841,14 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/src/node/listing/scenarios.rs::a_renewal_refused_for_another_reason_is_retried",
+    "runtime/tests/listing_rounds_vectors.rs::a_renewal_refused_for_another_reason_is_retried",
 ]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
     "core/tests/group.rs::a_request_from_another_mailbox_is_refused",
 ]
-note = ""
+note = "Four codes, one the runtime doesn't know among them."
 
 ["test_listing.py::test_a_republish_drops_a_renewal_still_waiting"]
 area = "listing"
@@ -6901,13 +6952,14 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/src/node/listing/scenarios.rs::a_transient_failure_while_renewing_is_retried",
+    "runtime/tests/listing_rounds_vectors.rs::a_renewal_that_was_cut_off_is_finished",
 ]
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_transient_failure_in_handling_is_retried",
     "runtime/src/inbound/tests.rs::which_failures_are_retried",
     "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
 ]
-note = ""
+note = "Cut off after the door, the signature and the post; the next start finishes it with the same door and one event."
 
 ["test_listing.py::test_a_withdraw_for_a_directory_no_longer_configured_says_so"]
 area = "listing"
@@ -6955,13 +7007,17 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/src/node/listing/scenarios.rs::a_withdrawal_that_is_never_taken_stops_blocking_and_can_be_forced",
+    "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
+    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_starts_from_the_row_the_python_picks",
+    "runtime/tests/listing_rounds_vectors.rs::only_a_listing_that_may_be_listed_blocks_another",
+    "runtime/tests/listing_rounds_vectors.rs::the_withdrawal_and_the_worker_go_as_the_pythons_go",
 ]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
     "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_event_fails_to_record_is_not_taken_as_done",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
 ]
-note = ""
+note = "The plans' vectors report it pending and give it up; the worker's withdraw_force and withdraw_force_agent end it, for the human only."
 
 ["test_listing.py::test_a_withdrawal_the_directory_refuses_is_done_locally"]
 area = "listing"
@@ -7088,9 +7144,12 @@ note = ""
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
-covered_by = ["runtime/src/node/listing/scenarios.rs::catch_up_after_a_long_stop"]
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::catch_up_after_a_long_stop",
+    "runtime/tests/listing_rounds_vectors.rs::a_listing_is_caught_up_after_a_long_stop",
+]
 candidates = ["runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it"]
-note = ""
+note = "Nine days, as there: a new current door, the old one and its key gone."
 
 ["test_listing.py::test_directory_codes_and_owner_states_are_never_passed_through"]
 area = "listing"
@@ -7130,25 +7189,31 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "runtime/src/node/listing/scenarios.rs::failing_renewals_keep_at_most_three_doors_and_report_stale_once",
+    "runtime/tests/listing_rounds_vectors.rs::failing_renewals_keep_few_doors_and_are_reported_once",
 ]
 candidates = [
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
 ]
-note = ""
+note = "Every hour for eight days, so that waiting doors are replaced more than once."
 
 ["test_listing.py::test_force_only_ends_a_withdrawal_and_says_so"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
-covered_by = ["runtime/src/node/listing/scenarios.rs::force_only_ends_a_withdrawal_and_says_so"]
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::force_only_ends_a_withdrawal_and_says_so",
+    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_starts_from_the_row_the_python_picks",
+    "runtime/tests/listing_rounds_vectors.rs::only_a_listing_that_may_be_listed_blocks_another",
+    "runtime/tests/listing_rounds_vectors.rs::the_withdrawal_and_the_worker_go_as_the_pythons_go",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
     "testdata/withdrawals.json",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
 ]
-note = ""
+note = "The worker's withdraw_force and withdraw_force_published; a withdrawn_locally row blocks no other listing."
 
 ["test_listing.py::test_no_renewal_with_less_than_two_hours_of_token"]
 area = "listing"
@@ -7583,50 +7648,67 @@ note = ""
 ["test_no_auto_approve.py::test_every_route_that_decides_needs_the_human_token"]
 area = "no_auto_approve"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+]
 candidates = [
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "harness/tests/test_rules_auto.py::test_a_member_re_added_by_the_human_is_heard_again",
     "harness/tests/test_rules_auto.py::test_a_pinned_identity_joins_a_pinned_only_invite_without_the_human",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_no_auto_approve.py::test_the_agent_token_cant_introduce_or_govern_introductions"]
 area = "no_auto_approve"
 reaches = "uses unb64 from agentconnect.relay"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/api/send/tests.rs::nobody_sends_a_raw_introduction",
+    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+    "runtime/tests/introductions_agent_limits.rs::an_introduction_the_human_stopped_meanwhile_isnt_queued",
+]
 candidates = [
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "harness/tests/test_headless.py::test_after_a_close_the_agent_token_cant_leave_until_the_human_answers",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_no_auto_approve.py::test_the_agent_token_cant_list_read_or_decide_knocks"]
 area = "no_auto_approve"
 reaches = "uses unb64 from agentconnect.relay"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+    "runtime/tests/emit_vectors.rs::events_are_recorded_as_the_python_records_them",
+]
 candidates = [
     "harness/tests/test_knocks.py::test_the_agent_token_cant_approve_or_see_knocks",
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
     "runtime/tests/knock_approve_vectors.rs::a_listing_that_cant_be_read_fails_the_approval",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = "The knock's event is the human's alone."
 
 ["test_no_auto_approve.py::test_the_agent_token_cant_touch_owner_domain_rules_or_the_claim"]
 area = "no_auto_approve"
 reaches = "uses unb64 from agentconnect.relay"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+    "runtime/tests/node_api_knocks.rs::only_the_human_reaches_the_claim_routes",
+    "runtime/tests/node_api_knocks.rs::the_agent_knocks_only_where_python_lets_it",
+]
 candidates = [
     "harness/tests/test_rejoin.py::test_the_agent_token_cant_rejoin",
     "core/src/knock.rs::an_owner_domain_claim_has_the_listing_form",
     "core/src/knock.rs::an_owner_domain_claim_is_signed_and_sealed",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_no_auto_approve.py::test_the_knock_policy_holds_or_drops_and_nothing_else"]
 area = "no_auto_approve"
@@ -10052,14 +10134,17 @@ note = ""
 ["test_restricted_tier.py::test_each_token_streams_its_own_feed"]
 area = "restricted_tier"
 reaches = "uses SseStream from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_restricted_tier.rs::a_stream_opens_only_for_its_own_token_and_groups",
+    "runtime/tests/api_restricted_tier.rs::each_audiences_stream_carries_only_its_own_groups",
+]
 candidates = [
     "runtime/src/send/safety_tests.rs::a_token_holds_for_its_own_delivery_only",
     "harness/tests/test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends",
     "testdata/listing-tokens.json",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_restricted_tier.py::test_outside_the_mode_the_restricted_token_is_refused"]
 area = "restricted_tier"
@@ -10534,44 +10619,47 @@ note = ""
 ["test_sse.py::test_a_message_handed_over_again_is_not_appended_twice"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = [
     "runtime/src/delivery/tests.rs::a_dropped_delivery_is_recorded_and_not_handed_over_again",
     "runtime/tests/node.rs::a_recorded_message_is_never_recorded_again_as_unchecked",
     "harness/tests/test_mcp.py::test_a_message_whose_ack_missed_the_owner_is_returned_again_after_the_takeover",
 ]
-note = "Pins that the SSE adapter publishes a re-delivered message once (keyed by msg_id). It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The store half, a second item under the same key refused, is pinned by the queue vectors (queue_vectors.rs)."
+note = ""
 
 ["test_sse.py::test_a_restricted_hub_reads_the_restricted_feed"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = []
-note = "Pins that a restricted SSE adapter reads only the restricted feed and refuses a store without one. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_a_resume_from_before_the_window_gets_a_gap_event"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = [
     "harness/tests/test_headless.py::test_sse_resume_past_the_retention_window_gets_a_gap_event",
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
     "testdata/runtime-events.json",
 ]
-note = "Pins the sse_gap event (missed_through, resumed_from, id moved past the hole) on a resume from before the retention window. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_a_slow_consumer_is_dropped_and_can_resume"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/sse/tests.rs::a_subscriber_waits_for_its_next_item_and_ends_once_it_overflowed",
+    "runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does",
+]
 candidates = [
     "harness/tests/test_rules_auto.py::test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connection_ended",
 ]
-note = "Pins back-pressure: a subscriber whose queue overflows is dropped, delivery goes back to RETRY, and it can resume from its last id. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_an_empty_feed_has_last_seq_zero"]
 area = "sse"
@@ -10584,57 +10672,60 @@ note = ""
 ["test_sse.py::test_events_are_published_with_their_event_id"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = [
     "harness/tests/test_event_retention.py::test_unread_human_events_outlive_their_retention",
     "harness/tests/test_headless.py::test_events_reach_the_sdk_once_with_their_ids",
     "runtime/tests/floor_rules_vectors.rs::the_events_are_the_pythons",
 ]
-note = "Pins event framing (id, event, data lines), event_id dedupe and that the adapter does not originate sends. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The store half, a second item under the same key refused, is pinned by the queue vectors (queue_vectors.rs)."
+note = ""
 
 ["test_sse.py::test_group_filter_applies_to_replay_and_live"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = [
     "harness/tests/test_group_acceptance.py::test_a_group_of_five_lives_through_every_change_and_converges",
     "harness/tests/test_headless.py::test_sse_filters_by_group_and_refuses_without_the_adapter",
     "harness/tests/test_headless.py::test_the_json_events_log_filters_by_group_and_carries_event_ids",
 ]
-note = "Pins that the stream's group filter applies to both the replay and live items. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_items_are_purged_after_the_retention_window"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = [
     "harness/tests/test_headless.py::test_sse_resume_past_the_retention_window_gets_a_gap_event",
     "testdata/runtime-retention.json",
 ]
-note = "Pins the SSE adapter's retention: purge after the window, already-queued items stay, and the purged payload is gone from the database after reopening. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The at-rest check needs the real encrypted store, so keep that part against the node's store."
+note = ""
 
 ["test_sse.py::test_malformed_resume_ids_start_live"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = []
-note = "Pins that a malformed Last-Event-ID starts the stream live, with no replay. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_no_listener_means_retry_so_the_daemon_keeps_the_message"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/sse/tests.rs::a_listener_on_another_group_takes_nothing",
+    "runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does",
+]
 candidates = [
     "runtime/src/node/apply.rs::the_daemon_keeps_its_own_messages_by_kind",
     "harness/tests/test_fail_alone.py::test_a_message_that_crashes_the_daemon_fails_alone_after_the_bound",
     "harness/tests/test_delivery_waits.py::test_a_retry_that_keeps_failing_moves_the_clock_at_most_the_horizon",
 ]
-note = "Pins that the SSE adapter answers RETRY for a group nobody listens to and ACK once a subscriber for that group exists. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_nothing_is_purged_from_an_empty_or_fresh_feed"]
 area = "sse"
@@ -10654,22 +10745,22 @@ note = ""
 ["test_sse.py::test_resume_replays_after_the_given_id"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_hubs_keep_their_feeds_as_the_python_hub_does"]
 candidates = ["core/src/ledger.rs::an_id_or_a_ref_seen_before_is_a_replay"]
-note = "Pins Last-Event-ID resumption: replay after the given id, then live items; no id means live only. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_resume_survives_a_new_hub_on_the_same_store"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["harness/tests/test_headless.py::test_sse_resume_survives_a_daemon_restart"]
 candidates = [
     "core/src/provider.rs::rekey_moves_the_store_to_the_new_key",
     "harness/tests/test_headless.py::test_sse_resume_survives_a_daemon_restart",
     "runtime/src/platform/keystore.rs::put_new_stores_only_where_nothing_is",
 ]
-note = "Pins that a new SSE adapter over the same feed resumes from an id the old one gave. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock. The fake host must persist across the two adapters."
+note = ""
 
 ["test_sse.py::test_the_feed_is_bounded"]
 area = "sse"
@@ -10686,14 +10777,14 @@ note = ""
 ["test_sse.py::test_the_purger_runs_on_the_clock"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/sse/tests.rs::the_served_hubs_feed_is_purged_on_a_timer"]
 candidates = [
     "core/src/clock.rs::system_clock_is_after_2025",
     "core/src/clock.rs::default_fake_clock_is_2025",
     "harness/tests/test_readme.py::test_readme_quickstart_runs",
 ]
-note = "Pins that the adapter's purger wakes on the clock and is stopped by close. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = ""
 
 ["test_sse.py::test_the_restricted_feed_is_its_own"]
 area = "sse"
@@ -10706,14 +10797,14 @@ note = ""
 ["test_sse.py::test_wait_listeners"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = [
     "harness/tests/test_daemon_flows.py::test_cards_wait_for_the_verification_gate",
     "harness/tests/test_knocks.py::test_one_identity_waits_once_on_a_listing",
     "harness/tests/test_mcp.py::test_cancelling_a_wait_leases_nothing",
 ]
-note = "Pins the SSE adapter's wait_listeners for a subscriber appearing and going. It runs over Store from agentconnect.store; keep it with a fake feed host (the store hook the node gives the adapter) and the fake clock."
+note = "A helper of the Python hub for its own tests; the node's hub has none, and its tests wait on what it answers."
 
 ["test_store.py::test_a_delivery_is_done_once_every_target_has_it"]
 area = "store"
@@ -11592,13 +11683,13 @@ note = "The node's strict read: a transient core failure or a panic is the error
 ["test_tasks.py::test_sse_close_lets_the_caller_be_cancelled"]
 area = "tasks"
 reaches = "uses Store from agentconnect.store"
-status = "rewrite"
+status = "obsolete"
 covered_by = []
 candidates = [
     "runtime/src/delivery/tests.rs::close_ends_a_worker_waiting_for_a_cancelled_handler",
     "runtime/src/delivery/tests.rs::close_lets_a_handler_that_finishes_within_the_grace_finish",
 ]
-note = "The SSE adapter stays in Python: a stuck purger doesn't keep close's caller from being cancelled. It needs the Python Store only as the feed; rewrite it over a stand-in feed or the binding's store handle, as the webhook and A2A variants already run without a runtime."
+note = "The Python hub's purger task: the node purges on its own timer, and its hub has no close to wait for."
 
 ["test_trust_rules.py::test_a_bad_pin_is_refused"]
 area = "trust_rules"
@@ -11912,14 +12003,17 @@ note = ""
 ["test_trust_rules.py::test_every_trust_route_needs_the_human_token"]
 area = "trust_rules"
 reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "rewrite"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
+    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
+]
 candidates = [
     "runtime/tests/node_api_trust.rs::the_trust_routes_answer_and_write_as_the_python_does",
     "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
     "testdata/runtime-trust-anchors.json",
 ]
-note = "The node serves the local API itself, from the same route table (runtime/src/api_server/routes.json), with its own sockets and tokens: rewrite it as Python-recorded route vectors replayed by runtime/tests/api_routes_vectors.rs, a Rust api_server test, or a harness scenario wired to the rust host, not over the Python HTTP layer."
+note = ""
 
 ["test_trust_rules.py::test_introduction_routes_check_their_bodies"]
 area = "trust_rules"

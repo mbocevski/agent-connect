@@ -165,6 +165,8 @@ def _steps() -> list[dict[str, Any]]:
         {"op": "withdraw", "group": G2, "identity": B, "instances": None},
         {"op": "release", "lease": "L8", "ids": "all"},
         {"op": "take"},
+        {"op": "deliver", "view": view(G1), "delivery": d(8, G1, A, "a1", kind="a2a.task_cancel")},
+        {"op": "take"},
     ]
 
 
