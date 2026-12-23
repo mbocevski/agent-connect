@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use agentconnect_runtime::platform::proxy::Env;
 use agentconnect_runtime::platform::{Connection, HttpRequest, NativeTransport, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,7 +40,7 @@ async fn upgraded(listener: &TcpListener) -> TcpStream {
 async fn a_pong_and_part_of_a_message_show_in_the_traffic() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let transport = NativeTransport::for_relay(&url).unwrap();
+    let transport = NativeTransport::for_relay(&url, Env::default()).unwrap();
     let (conn, mut server) = tokio::join!(transport.connect(&url), upgraded(&listener));
     let mut conn = conn.unwrap();
     let traffic = conn.traffic().expect("the native transport counts");
@@ -82,7 +83,7 @@ async fn a_pong_and_part_of_a_message_show_in_the_traffic() {
 async fn a_request_never_waits_on_an_earlier_ones_dead_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v0/invites/x", listener.local_addr().unwrap());
-    let transport = NativeTransport::for_relay(&url).unwrap();
+    let transport = NativeTransport::for_relay(&url, Env::default()).unwrap();
     let ask = || {
         transport.request(HttpRequest {
             method: "GET".into(),

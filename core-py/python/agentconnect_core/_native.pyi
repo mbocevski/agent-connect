@@ -266,7 +266,8 @@ class Node:
         """Its keys are in the keystore the config names (``daemon.keystore``),
         opened once the data directory's lock is held; a keystore that can't
         be opened raises ``RuntimeError``, and nothing else is opened in its
-        place."""
+        place. The relay's proxy is the one ``environ`` names, for as long as
+        the node is open."""
     @staticmethod
     def _open_for_testing(
         tables_json: str,

@@ -108,6 +108,11 @@ file is left as it is: run the newer version again.
 - **Logs.** The runtime writes its log to the process's standard error, one
   JSON object a line, under the logger `agentconnect.node`: ids, reasons and
   error types, never message content.
+- **Environment.** Set environment variables before you start the agent.
+  The runtime reads the proxy variables once, at its start
+  ([config.md](config.md)). On Linux with a glibc older than 2.41, a process
+  that sets a variable while other threads run may crash if one of them
+  reads the environment at that moment, as a DNS lookup does.
 - **Stop.** Leaving `async with` (or `await ac.aclose()`) stops handing
   over new deliveries, then gives handlers that are still running up to three
   seconds to finish, and after that queued sends up to three seconds to go

@@ -31,6 +31,8 @@
 //! - [`healthcheck`]: the relay's and the directory's `healthcheck` subcommand
 //! - [`build`]: the build version and revision the relay and the directory report
 #![warn(clippy::pedantic, missing_docs)]
+// No read of the process's environment outside the tests (clippy.toml).
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod build;
 pub mod clock;
