@@ -20,7 +20,7 @@ import agentconnect_core as ac
 #: exit has begun, and well into it: the loop count is many turns of the GIL,
 #: and the exit needs few to begin finalising. No clock is involved.
 _CHILD = """
-import asyncio, atexit, json, os, sys, threading, time, warnings, weakref
+import asyncio, atexit, faulthandler, json, os, sys, threading, time, warnings, weakref
 
 
 
@@ -141,6 +141,10 @@ if case == "forked first":
     if worker:
         os._exit(os.waitstatus_to_exitcode(os.waitpid(worker, 0)[1]))
 
+# Ends a child that hangs before the test's own limit does, with its stacks
+# on stderr: the test's failure would only show who waits for it.
+faulthandler.dump_traceback_later(8, exit=True)
+
 tables = {"relay": {"url": "ws://127.0.0.1:9", "host": "relay.test"},
           "daemon": {"data_dir": data, "keystore": "file"}}
 node = ac.Node.open(json.dumps(tables), config_path=data + "-config.toml",
@@ -151,9 +155,11 @@ async def main():
     loop = asyncio.get_running_loop()
     # The sink keeps this script's globals alive, and the node with them: it
     # isn't dropped at the exit, only stopped.
-    assert ac.forward_node_logs(sink)
+    # The log writer releases what the binding dropped, as an adapter's
+    # thread does: `release` has neither, so only the awaitable's end does.
+    assert case == "release" or ac.forward_node_logs(sink)
     # A stop waits for an adapter's thread, which the case would hold.
-    adapters = [] if case == "stopped" else [Face()]
+    adapters = [] if case in ("stopped", "release") else [Face()]
     await node.start_with_adapters(adapters, deliveries=True)
     if case in ("log", "stuck"):
         return log()
@@ -188,10 +194,12 @@ async def main():
         gone = weakref.ref(take, freed)
         await take
         del take
+        # The loop holds it until this yields. It lets go first: were this
+        # thread the last to, it would wait in `freed` for its own exit.
+        await asyncio.sleep(0)
         with open(late, "wb") as fifo:
             fifo.write(b"now")
-        while not logged.is_set():
-            await asyncio.sleep(0)  # the loop lets go of it too
+        logged.wait()
         return
     loop.armed = True
     if case == "stopped":
