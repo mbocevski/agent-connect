@@ -45,10 +45,12 @@ async def start_then_signalled(self):
     await start(self)
     asyncio.get_running_loop().call_soon(signal_now)
 
-async def stop_signalled(self):
-    signal_now()
-    await asyncio.sleep(0)
-    await stop(self)
+async def stop_signalled(self, **kw):
+    # Not again as the loop ends, which stops what a host left open.
+    if not self._stopped:
+        signal_now()
+        await asyncio.sleep(0)
+    await stop(self, **kw)
 
 NodeRuntime.start, NodeRuntime.stop = start_then_signalled, stop_signalled
 app()
