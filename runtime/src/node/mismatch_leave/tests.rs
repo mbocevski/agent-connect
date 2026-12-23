@@ -7,6 +7,7 @@
 use serde_json::{Value, json};
 
 use agentconnect_core::clock::FakeClock;
+use agentconnect_core::failpoint::Action;
 use agentconnect_core::rng::Rng;
 use agentconnect_core::{Identity, Invite, InviteMeta, MemoryStore};
 
@@ -47,7 +48,7 @@ impl Pause {
 
 /// The node in a group of another member's, which commits for the test.
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Memory,
     peer: Peer,
     them: Client<MemoryStore>,
@@ -92,7 +93,7 @@ impl World {
         );
         node.caught_up(node.link.connections());
         Self {
-            _dir: dir,
+            dir,
             node,
             peer,
             them,
@@ -166,6 +167,22 @@ impl World {
         let databases = self.node.databases().unwrap();
         let client = databases.client().lock().unwrap();
         f(&client, self.theirs.group_id())
+    }
+
+    /// Another connection to the core's database, to take a table away.
+    fn core_db(&self) -> rusqlite::Connection {
+        let key = self.node.keys().get(crate::data_dir::DB_KEY).unwrap();
+        agentconnect_core::provider::open_keyed(
+            &self.dir.path().join(crate::data_dir::MLS_DB),
+            &agentconnect_core::DbKey::from_bytes(&key.unwrap()).unwrap(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap()
+    }
+
+    fn view(&self) -> Value {
+        let v = self.node.tx(|tx| view(tx, &self.id)).unwrap();
+        Value::from(&v)
     }
 
     fn epoch(&self) -> u64 {
@@ -846,6 +863,21 @@ async fn an_owner_made_during_a_step_hands_over_first() {
     assert_eq!(kinds(&sent), ["application", "proposal"]);
 }
 
+/// Ownership is handed over once: made the owner again, the leave ends.
+#[tokio::test]
+async fn an_owner_made_again_after_the_hand_over_ends_the_leave() {
+    let mut w = World::reported().await;
+    made_owner(&mut w);
+    let (sent, _) = w.pass(&["accepted"]).await;
+    assert_eq!(kinds(&sent), ["commit"]);
+    let ct = b64_decode(sent[0]["ct"].as_str().unwrap(), "ct").unwrap();
+    w.theirs.process(&w.them, &ct).unwrap();
+    made_owner(&mut w);
+    let (sent, _) = w.pass(&[]).await;
+    assert_eq!(sent, Sent::new());
+    w.over("no_owner");
+}
+
 /// Nobody took over: the leave can't be committed, and ends.
 #[tokio::test]
 async fn an_owner_whose_hand_over_failed_ends_the_leave() {
@@ -876,6 +908,7 @@ async fn a_record_that_makes_no_sense_ends_the_leave_and_says_so() {
             &format!("UPDATE kv SET value = {value} WHERE key LIKE 'mismatch_leave/%'"),
         );
         assert!(!w.node.follows(&w.id).unwrap(), "{value}");
+        assert_eq!(w.view()["state"], "cannot_follow", "{value}");
         if i % 2 == 0 {
             w.node.recover();
             assert!(!w.held(), "{value}");
@@ -903,6 +936,122 @@ async fn a_store_that_cant_be_read_ends_nothing() {
     assert_eq!((w.state().as_str(), w.told()), ("pending", vec![]));
     let (sent, _) = w.pass(&["accepted", "accepted"]).await;
     assert_eq!(kinds(&sent), ["application", "proposal"]);
+    // Asked whether the group's state stays, it says yes rather than guess.
+    write(&w.node, "ALTER TABLE kv RENAME TO kv_away");
+    assert!(crate::settle::Settle::kept_for_leave(&w.node, &w.id));
+}
+
+/// A core database that can't be read sends nothing and ends nothing: the
+/// leave is tried again after a backoff.
+#[tokio::test]
+async fn a_core_that_cant_be_read_has_the_leave_tried_later() {
+    let mut w = World::reported().await;
+    let core = w.core_db();
+    core.execute_batch("ALTER TABLE openmls_group_data RENAME TO group_data_away")
+        .unwrap();
+    let (sent, due) = w.pass(&[]).await;
+    assert_eq!(sent, Sent::new());
+    let now = w.node.now_secs() as f64;
+    let until = w.record()["until"].as_i64().unwrap() as f64;
+    assert!(due.is_some_and(|at| now < at && at < until), "{due:?}");
+    core.execute_batch("ALTER TABLE group_data_away RENAME TO openmls_group_data")
+        .unwrap();
+    assert_eq!((w.state().as_str(), w.told()), ("pending", vec![]));
+    w.advance(10);
+    let (sent, _) = w.pass(&["accepted", "accepted"]).await;
+    assert_eq!(kinds(&sent), ["application", "proposal"]);
+}
+
+/// A commit followed during a backoff has what follows go out at once.
+#[tokio::test]
+async fn a_commit_followed_during_a_backoff_is_answered_at_once() {
+    let mut w = World::reported().await;
+    let (first, _) = w.pass(&["internal"]).await;
+    let (waiting, _) = w.pass(&[]).await;
+    assert_eq!(waiting, Sent::new(), "after a backoff");
+    let update = w.update();
+    w.follow(&update);
+    let (sent, _) = w.pass(&["accepted", "accepted"]).await;
+    assert_eq!(kinds(&sent), ["application", "proposal"]);
+    assert_ne!(sent[0]["epoch"], first[0]["epoch"]);
+}
+
+/// The core failing while it takes a commit, in a way that may pass: the
+/// commit is tried again and followed then.
+#[tokio::test]
+async fn a_commit_the_core_fails_on_for_now_is_tried_again() {
+    let mut w = World::reported().await;
+    let epoch = w.epoch();
+    let update = w.update();
+    w.core(|client, _| {
+        client
+            .failpoints()
+            .arm("process.before_mls", Action::Error, 1)
+            .unwrap();
+    });
+    let failed = w.node.follow_for_leave(&w.id, &update).unwrap_err();
+    assert_eq!(failed.kind, Kind::Transient);
+    assert_eq!((w.state().as_str(), w.epoch()), ("pending", epoch));
+    w.follow(&update);
+    assert_eq!(w.epoch(), epoch + 1);
+}
+
+/// The state that couldn't be erased when the leave ended is erased by the
+/// next start: the end is recorded and told first, and once.
+#[tokio::test]
+async fn a_state_that_couldnt_be_erased_goes_at_the_next_start() {
+    let w = World::reported().await;
+    let core = w.core_db();
+    w.advance(KEEP_SECS);
+    core.execute_batch("ALTER TABLE agentconnect_records RENAME TO records_away")
+        .unwrap();
+    w.node.expire_mismatch_leaves().unwrap();
+    assert_eq!((w.state().as_str(), w.told().len()), ("timed_out", 1));
+    core.execute_batch("ALTER TABLE records_away RENAME TO agentconnect_records")
+        .unwrap();
+    assert!(w.held(), "still there");
+    w.node.recover();
+    w.over("timed_out");
+}
+
+/// An end decided just before the group was joined again leaves the new
+/// membership's state alone.
+#[tokio::test]
+async fn an_end_never_erases_a_group_that_is_active_again() {
+    let w = World::reported().await;
+    write(&w.node, "UPDATE groups SET status = 'active'");
+    w.node.end_leave(&w.id, State::TimedOut).unwrap();
+    assert!(w.held());
+}
+
+/// The relay's answer to an own commit comes after the commit's own copy
+/// merged it: nothing is left to confirm, and the leave goes on.
+#[tokio::test]
+async fn an_answer_after_the_own_copy_of_a_commit_changes_nothing() {
+    let mut w = World::new().await;
+    let env = own_commit(&w, true);
+    w.report().await;
+    let epoch = w.epoch();
+    let (node, peer) = (&w.node, &mut w.peer);
+    let relay = async {
+        let frame = next(peer).await;
+        node.follow_for_leave(&w.id, &env).unwrap();
+        say(
+            peer,
+            &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+        );
+        for _ in 0..2 {
+            let frame = next(peer).await;
+            say(
+                peer,
+                &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+            );
+        }
+    };
+    let (step, ()) = tokio::join!(node.mismatch_leave_step(), relay);
+    step.unwrap();
+    assert_eq!(w.epoch(), epoch + 1);
+    assert_eq!(w.state(), "pending");
 }
 
 /// The state gone from the core before its end was recorded (a crash): the

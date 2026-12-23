@@ -295,3 +295,15 @@ async fn each_caller_reads_its_own_view_and_purge_mark() {
     assert_eq!(tiers, ["member_left"], "the tier's alone");
     assert_eq!(oldest, 11, "the tier's mark");
 }
+
+/// A human streams any group the node has; one it hasn't is 404 for them
+/// too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_human_streams_any_group_the_node_has() {
+    let (_dir, node, group) = node();
+    let digest = HumanDigest::for_tests("human token");
+    let human = Caller::Human(digest.admit("human token").unwrap());
+    node.stream_group(&human, &group).unwrap();
+    let unknown = node.stream_group(&human, "no-such-group").unwrap_err();
+    assert_eq!((unknown.status, unknown.code.as_str()), (404, "not_found"));
+}
