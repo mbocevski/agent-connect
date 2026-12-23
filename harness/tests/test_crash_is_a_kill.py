@@ -24,6 +24,7 @@ from agentconnect_harness.rust_node import RustNode
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon")]
 
 STEPS = ("before_core", "after_core", "in_tx", "after_tx", "after_consume")
+REPEATS = 5
 LEAVE_TIMEOUT = 3600  # the lowest groups.leave_timeout_secs
 
 
@@ -118,6 +119,44 @@ async def _a_commit_to_receive(cluster: Cluster) -> tuple[RustNode, str]:
     return c, gid
 
 
+def _answer_after_the_replay(c: RustNode, msg_id: str) -> None:
+    """Hold each ``accepted`` of the commit ``msg_id`` until ``c`` is through
+    with replaying its journal. It does that once more when its link connects,
+    at its own time: during the confirm it could finish the commit next to the
+    step under test, and no two runs would leave the same.
+
+    The worker that replays also handles what the relay delivers, one at a
+    time but in either order. So ``c`` gets a message it has handled before,
+    which changes nothing, and the next only once it acked the last: a replay
+    still due goes ahead, for want of another frame, long before that one."""
+    known = c.proxy.last_delivered("application")
+    acks: asyncio.Queue[str] = asyncio.Queue()
+    answers: set[asyncio.Task[None]] = set()
+
+    async def answer(accepted: dict[str, Any]) -> None:
+        for _ in range(REPEATS):
+            await c.proxy.replay(known)
+            while await acks.get() != known["env"]["msg_id"]:
+                pass
+        await c.proxy.inject(accepted)
+
+    def client(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack":
+            acks.put_nowait(frame["msg_id"])
+        return [frame]
+
+    def server(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") != "accepted" or frame.get("msg_id") != msg_id:
+            return [frame]
+        task = asyncio.create_task(answer(frame))
+        answers.add(task)
+        task.add_done_callback(answers.discard)
+        return []
+
+    c.proxy.client_filters.append(client)
+    c.proxy.server_filters.append(server)
+
+
 async def _a_commit_to_confirm(cluster: Cluster) -> tuple[RustNode, str]:
     """``c``, stopped, and its own commit, stored and not sent: both copies
     send the same one, and the relay accepts it from both."""
@@ -128,7 +167,7 @@ async def _a_commit_to_confirm(cluster: Cluster) -> tuple[RustNode, str]:
     await c.idle()
     await cluster.invite(c, b, gid)
     await _all_handled(c, b)
-    held: list[dict[str, object]] = []
+    held: list[dict[str, Any]] = []
 
     def hold(frame: dict[str, Any]) -> list[dict[str, Any]]:
         if frame.get("t") == "send" and (frame.get("env") or {}).get("kind") == "commit":
@@ -146,6 +185,7 @@ async def _a_commit_to_confirm(cluster: Cluster) -> tuple[RustNode, str]:
     await c.wait(lambda: bool(held))
     await _stopped(c)
     c.proxy.client_filters.remove(hold)
+    _answer_after_the_replay(c, held[0]["env"]["msg_id"])
     return c, gid
 
 
