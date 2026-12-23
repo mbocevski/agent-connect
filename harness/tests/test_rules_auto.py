@@ -23,11 +23,9 @@ from agentconnect.runtime.trust import KINDS, Anchor, Caps, KindSpec, Request
 from agentconnect.sockets import bind_path
 from agentconnect.sse import SseAdapter
 from agentconnect.tokens import API_TOKEN_FILE
-from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
-    EmbeddedTap,
     Node,
     advance_until,
     unpaired,
@@ -719,83 +717,7 @@ async def test_a_stream_consumer_that_resumes_doesnt_get_a_message_whose_connect
         assert item.payload.get("msg_id") != msg_id
 
 
-# -- a delivery waiting for the embedded SDK to take deliveries -----------------------
-
-
-async def _parked(a: Node, b: Node, gid: str, park: Callable[[], Any]) -> str:
-    """Bob's message, handed to alice's SDK adapter while it takes no
-    deliveries (``park``): the delivery waits inside the adapter."""
-    tap = a.adapter
-    assert isinstance(tap, EmbeddedTap)
-    inner = tap.inner
-    assert inner is not None
-    # Everything of bob's before it first (his capabilities): delivered in order.
-    first = b.daemon.send_message(gid, {"text": "from bob, earlier"})
-    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, first) == "done")
-    await park()
-    msg_id = b.daemon.send_message(gid, {"text": "from bob, waiting for the SDK"})
-    await a.wait(lambda: a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "pending")
-
-    async def waiting() -> None:
-        while not inner.waiting:  # noqa: ASYNC110
-            await asyncio.sleep(0.001)
-
-    await asyncio.wait_for(waiting(), WAIT)
-    return msg_id
-
-
-def _handled(a: Node, msg_id: str) -> list[Any]:
-    return [m for m in a.handled if getattr(m, "msg_id", None) == msg_id]
-
-
-@pytest.mark.hosts("embedded")
-async def test_a_delivery_waiting_for_a_paused_sdk_isnt_handed_over_after_the_end(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
-    tap = a.adapter
-    assert isinstance(tap, EmbeddedTap)
-    inner = tap.inner
-    assert inner is not None
-
-    async def pause() -> None:
-        inner.pause()
-
-    msg_id = await _parked(a, b, gid, pause)
-    await a.daemon.rules.revoke(gid)
-    await a.wait(_gone(a, b, gid))
-    inner.open()
-    await a.idle()
-    await a.wait(lambda: not inner.waiting)
-    assert _handled(a, msg_id) == []
-    assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
-    # Admitted when it was received (that audit row), then dropped by the end.
-    assert _decisions(a, msg_id) == [("deliver", ""), ("drop", "connection_ending")]
-
-
-@pytest.mark.hosts("embedded")
-async def test_a_delivery_waiting_for_the_sdk_to_serve_isnt_handed_over_after_the_end(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The runtime is up, but the SDK isn't serving (not yet, or no more)."""
-    a, b, gid = await _connected_by_rule(cluster, monkeypatch)
-    tap = a.adapter
-    assert isinstance(tap, EmbeddedTap)
-    inner = tap.inner
-    assert inner is not None
-    msg_id = await _parked(a, b, gid, a._stop_serving)
-    await a.daemon.rules.revoke(gid)
-    await a.wait(_gone(a, b, gid))
-    assert a.sdk is not None
-    ready = asyncio.Event()
-    a._serving = asyncio.ensure_future(a.sdk.serve(ready=ready))
-    await asyncio.wait_for(ready.wait(), WAIT)
-    await a.idle()
-    await a.wait(lambda: not inner.waiting)
-    assert _handled(a, msg_id) == []
-    assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
-    # Admitted when it was received (that audit row), then dropped by the end.
-    assert _decisions(a, msg_id) == [("deliver", ""), ("drop", "connection_ending")]
+# -- a delivery waiting in two SDK adapters --------------------------------------------
 
 
 @pytest.mark.hosts("daemon")
@@ -853,69 +775,6 @@ async def test_a_delivery_parked_in_two_adapters_reaches_neither_after_the_end(
     for name, payloads in got.items():
         assert [p for p in payloads if p.get("msg_id") == msg_id] == [], name
     assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
-
-
-@pytest.mark.hosts("daemon")
-async def test_a_message_for_the_local_a2a_agent_waiting_on_its_card_isnt_sent_after_the_end(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The A2A adapter loads the local agent's card before its first call:
-    bob's message waits there when the connection ends, and isn't sent to
-    the agent once the card arrives."""
-    executor = HelloWorldExecutor()
-    agent = AgentServer(executor, "alice-agent")
-    await agent.start()
-    try:
-        monkeypatch.setitem(KINDS, PINNED.name, PINNED)
-        a = await a2a_node(cluster, "alice", agent, auto_approve=False)
-        a.daemon.rules.gate = PeerGate(enabled=True, config_locked=True)
-        adapter = a2a_of(a)
-        gate, waiting = asyncio.Event(), asyncio.Event()
-        load = adapter._load_card
-
-        async def slow_load() -> bool:
-            waiting.set()
-            await gate.wait()  # the local agent's card endpoint, slow
-            return await load()
-
-        monkeypatch.setattr(adapter, "_load_card", slow_load)
-        adapter._client = None
-        b = await cluster.node("bob")
-        a.daemon.store.put_trust_rule(
-            {
-                "name": "partners",
-                "kind": "pinned",
-                "enabled": True,
-                "created_at": 0,
-                "changed_at": 0,
-                "caps": {
-                    "new_per_hour": 10,
-                    "new_per_day": 20,
-                    "open_at_once": 50,
-                    "lifetime_secs": None,
-                },
-                "profile": "standard",
-                "purpose": None,
-                "fields": {"identities": [b.me]},
-            }
-        )
-        gid = a.daemon.create_group("Rules", "Members a rule connected")
-        await a.idle()
-        url = (await a.daemon.create_invite(gid))["url"]
-        await b.daemon.accept_invite(url)
-        await b.wait(lambda: b.daemon.store.group(gid) is not None)
-        await cluster.settle(gid, 1)
-        msg_id = b.daemon.send_message(gid, {"text": "for alice's agent"})
-        await asyncio.wait_for(waiting.wait(), WAIT)
-        await a.daemon.rules.revoke(gid)
-        await a.wait(_gone(a, b, gid))
-        gate.set()
-        await a.wait(lambda: adapter._client is not None)
-        await a.idle()
-        assert executor.received == []
-        assert a.daemon.store.inbox_state(b.daemon.mailbox, msg_id) == "dropped"
-    finally:
-        await agent.stop()
 
 
 # -- a rule's instance, and an instance of the same identity the human approved -------

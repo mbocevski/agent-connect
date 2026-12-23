@@ -1123,7 +1123,13 @@ class Cluster:
                 not self.rust_wired
                 or options is not None
                 or {k for k in overrides if not k.startswith(("policy_", "groups_"))}
-                - {"directories", "sdk_handler_timeout", "api_tcp_port", "drive_api_clock"}
+                - {
+                    "directories",
+                    "sdk_handler_timeout",
+                    "api_tcp_port",
+                    "drive_api_clock",
+                    "separate_user",
+                }
             ):
                 # Not on the rust node yet: a file not wired to it, and
                 # Options seams and other config.
@@ -1208,11 +1214,13 @@ class Cluster:
         api_tcp_port: int = 0,
         drive_api_clock: bool = False,
         identity_of: Node | None = None,
+        separate_user: bool = False,
         **settings: Any,
     ) -> Node:
         """A started node on the Rust runtime. Scenarios hold it as a
         ``Node``: it offers the part of one that the wired scenarios use
-        (harness/CONTRACT.md)."""
+        (harness/CONTRACT.md). ``separate_user``: in the separate-OS-user
+        mode, where standing rules count."""
         proxy = RelayProxy(self.relay.ws_url)
         await proxy.start()
         data_dir = data_dir or self.tmp / name
@@ -1252,6 +1260,8 @@ class Cluster:
             # The config names an agent or it is refused. The adapter
             # ``make_adapters`` builds has its own options, not these.
             tables["a2a"] = {"local_agent_url": "http://127.0.0.1:1/"}
+            if separate_user:  # which takes an agent on a socket only
+                tables["a2a"]["local_agent_socket"] = str(data_dir / "agent.sock")
         node = RustNode(
             name,
             tables,
@@ -1262,6 +1272,7 @@ class Cluster:
             rest_url=self.rest_url or self.relay.http_url,
             api_tcp_port=api_tcp_port,
             drive_api_clock=drive_api_clock,
+            separate_user=separate_user,
             peers=self.nodes,
             recording=None if isinstance(python_adapter, bool) else python_adapter,
             python_adapter=python_adapter is not False,
