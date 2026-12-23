@@ -217,6 +217,48 @@ fn a_rejoin_fails_the_old_memberships_succession_commit() {
     assert_eq!(left, [json!(["commit", "failed"])]);
 }
 
+/// A rejoin that can't store when that commit is due again fails whole: the
+/// old membership's record and its queued commit stay.
+#[test]
+fn a_rejoin_that_cant_store_the_succession_changes_nothing() {
+    let (_dir, node, group) = node();
+    let intent = json!({"intent": {"type": "succession", "old_owner": "o", "new_owner": "n"}});
+    set_up(
+        &node,
+        &json!([
+            ["DELETE FROM outbox", []],
+            [
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', ?, ?, 0)",
+                [group, intent.to_string()]
+            ],
+            [
+                "CREATE TRIGGER due_fails BEFORE INSERT ON kv \
+                 WHEN NEW.key LIKE 'succession/due/%' \
+                 BEGIN SELECT RAISE(ABORT, 'the test fails it'); END",
+                []
+            ]
+        ]),
+    );
+    let record = || {
+        rows(
+            &node,
+            "SELECT g.name, o.kind, o.state FROM groups g JOIN outbox o USING (group_id)",
+            &[],
+        )
+    };
+    let before = record();
+    assert_eq!(before.len(), 1);
+    let failed = node.transact(None, |t| {
+        let host = GroupsHost::new(t);
+        run_to_end(rejoined(&host, &group, "Again", ""))
+            .unwrap()
+            .map_err(|e| host.failure(&group, e))
+    });
+    assert!(failed.is_err());
+    assert_eq!(record(), before);
+}
+
 /// Each case does to the group's record what the Python engine recorded.
 #[test]
 fn a_rejoin_does_what_the_python_records() {
