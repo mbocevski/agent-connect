@@ -33,7 +33,7 @@ from typing import Any
 
 import structlog
 
-from agentconnect.log_limit import Limit, kind_of
+from agentconnect.log_limit import LAST_LINE, Limit, kind_of
 
 EventDict = MutableMapping[str, Any]
 
@@ -192,6 +192,18 @@ _OWN_KEYS = frozenset({"event", "level", "logger", "timestamp"})
 _NODE_LEVELS = frozenset({"debug", "info", "warning", "error", "critical"})
 
 
+#: Set once the last line of a node that stopped is written.
+_node_stopped = threading.Event()
+
+
+def wait_for_last_line(timeout: float = 1.0) -> None:
+    """Wait until the log has the ``daemon_stopped`` of a node that stopped,
+    for ``timeout`` seconds at most. For a host whose process ends next: a
+    thread of its own writes the node's lines (:func:`forward_node_logs`),
+    and those it hasn't written by then would be lost."""
+    _node_stopped.wait(timeout)
+
+
 def forward_node_logs(name: str = "agentconnect.node") -> bool:
     """Write what a Rust node logs at info or above through this module's
     chain, under the logger ``name``: one line per record, with its level,
@@ -209,6 +221,10 @@ def forward_node_logs(name: str = "agentconnect.node") -> bool:
     def write(level: str, event: str, origin: str, fields_json: str) -> None:
         fields = {k: v for k, v in json.loads(fields_json).items() if k not in _OWN_KEYS}
         method = level if level in _NODE_LEVELS else "info"
-        getattr(logger, method)(event, source=origin, **fields)
+        try:
+            getattr(logger, method)(event, source=origin, **fields)
+        finally:  # a log that can't be written has nothing to wait for
+            if event == LAST_LINE:
+                _node_stopped.set()
 
     return agentconnect_core.forward_node_logs(write)

@@ -1344,6 +1344,7 @@
 "test_daemon_host.py::test_without_ca_certificates_only_a_relay_that_needs_them_is_refused" = ""
 "test_daemon_multiuser.py::test_a_rule_counts_in_this_mode_only_and_the_human_is_told" = ""
 "test_daemon_multiuser.py::test_each_user_gets_what_is_theirs" = ""
+"test_daemon_signals.py::test_a_log_that_cant_be_written_doesnt_hold_the_end" = ""
 "test_daemon_signals.py::test_a_signal_while_it_starts_stops_or_ends_leaves_a_clean_exit" = ""
 "test_entry.py::test_a_path_option_must_be_absolute_only_once_the_process_has_moved" = ""
 "test_entry.py::test_a_relative_path_from_the_environment_stops_the_command_after_the_move" = ""

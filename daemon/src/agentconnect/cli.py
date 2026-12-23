@@ -266,6 +266,7 @@ def daemon_run(
     with guard(False):
         try:
             asyncio.run(daemon_host.serve(cfg, last=True))
+            log.wait_for_last_line()
         except ConfigError as e:
             raise CliError("bad_config", f"refusing to start: {e}", EXIT_USAGE) from None
         except IsolationError as e:
