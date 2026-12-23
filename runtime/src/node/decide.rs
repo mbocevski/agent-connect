@@ -1706,6 +1706,46 @@ mod tests {
         assert_eq!(addressed(&node, "c-1"), false);
     }
 
+    /// A request grants one task to the member it asked, bound to the instance
+    /// that opened it (SPEC §9.3): an update of another task, from another
+    /// instance of the member or from a member not asked is context, and so is
+    /// any update after the task ended.
+    #[tokio::test]
+    async fn a_request_grants_one_task_to_the_instance_that_answers_it() {
+        let (_dir, node, group) = node();
+        let now = node.now_secs();
+        store(&node, |tx| {
+            tasks::record_request(tx, &group, "req-1", None, &[PEER], None, now)
+        });
+        let updates = [
+            ("u-1", PEER, "00", "t-1", "input-required", true),
+            ("u-2", PEER, "00", "t-2", "completed", false),
+            ("u-3", PEER, "01", "t-1", "completed", false),
+            ("u-4", PEER, "01", "t-3", "completed", false),
+            ("u-5", "ac:v0:other", "00", "t-1", "completed", false),
+            ("u-6", PEER, "00", "t-1", "completed", true),
+            ("u-7", PEER, "00", "t-1", "failed", false),
+        ];
+        for (msg_id, identity, instance, task, state, triggers) in updates {
+            let mut update = inner_of(
+                "a2a.task_status",
+                &json!({"taskId": task, "status": {"state": state}}),
+            );
+            update["reply_to"] = json!(["req-1"]);
+            update["sender"] = json!(identity);
+            update["instance_id"] = json!(instance);
+            let mut event = event_of(&update, false);
+            event["sender"]["identity"] = json!(identity);
+            event["sender"]["instance_id_hex"] = json!(instance);
+            receive(&node, &group, msg_id, &event, true).await.unwrap();
+            assert_eq!(
+                delivery_of(&node, msg_id)["addressed_to_me"],
+                triggers,
+                "{msg_id}"
+            );
+        }
+    }
+
     /// A message from an instance whose connection is ending is dropped,
     /// unless the hold is on other instances, or the connection ended and
     /// the instance is a member again.

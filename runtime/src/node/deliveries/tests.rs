@@ -14,7 +14,7 @@ use crate::platform::{
     ManualTimer, NativeTransport, Spawn, SqlValue, Storage as _, TokioSpawn, TokioTimer,
 };
 use crate::pyjson::{self, Json};
-use crate::store::{inbox, trust};
+use crate::store::{inbox, tasks, trust};
 
 use super::super::Node;
 use super::*;
@@ -960,6 +960,35 @@ async fn a_reply_triggers_the_adapter_that_sent_what_it_answers() {
     assert_eq!(addressed(&a), [false, true, true, true]);
     assert_eq!(addressed(&b), [true, false, false, false]);
     assert_eq!(c.calls.load(Ordering::SeqCst), 0, "not the group's");
+}
+
+/// A task update triggers the adapter whose request granted the task, not
+/// the one that sent another message it names first, which asked somebody
+/// else (SPEC 9.3).
+#[tokio::test(flavor = "current_thread")]
+async fn a_task_update_triggers_the_adapter_whose_request_granted_it() {
+    let (_dir, node, group, _timer) = opened();
+    sent_via(&node, &group, "out-a", "a");
+    sent_via(&node, &group, "out-b", "b");
+    node.tx(|tx| {
+        tasks::record_request(tx, &group, "out-a", None, &["ac:v0:other"], None, 0)?;
+        tasks::record_request(tx, &group, "out-b", None, &[PEER], None, 0)?;
+        tasks::grant_task(tx, &group, &["out-a", "out-b"], PEER, "00", "t-1", 0)
+    })
+    .unwrap();
+    received(
+        &node,
+        &group,
+        "u-1",
+        "a2a.task_status",
+        r#"{"taskId": "t-1", "status": {"state": "completed"}}"#,
+        &["out-a", "out-b"],
+    );
+    let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+    start(&node, &[&a, &b], &["a", "b"]);
+    settle().await;
+    assert_eq!(addressed(&a), [false]);
+    assert_eq!(addressed(&b), [true], "the adapter that asked");
 }
 
 /// An adapter's send records that adapter in the send's own transaction,
