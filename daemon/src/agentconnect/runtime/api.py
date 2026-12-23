@@ -303,6 +303,7 @@ _GROUP_INFO: dict[str, Any] = {
         "members": "int",
     },
     "leaving": Opt({"since": "int", "blocked": "bool"}),
+    "mismatch_leave": Opt({"state": "str", "until": "int"}),
     "policy_summary": {
         "invite": Opt("str"),
         "remove": Opt("str"),
@@ -491,7 +492,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "of a moderated group's floor ([groups.md](groups.md#floor-control)), and "
         "`pending_leaves` the instances whose leave waits for a commit. `leaving` is set "
         "while this instance leaves the group; `blocked` says the leave waits for an "
-        "ownership transfer ([groups.md](groups.md#leaving)).",
+        "ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once "
+        "you reported a short-code mismatch: whether the group took the leave "
+        "([groups.md](groups.md#after-a-short-code-mismatch)).",
         response=_GROUP_INFO,
         restricted=True,
     ),

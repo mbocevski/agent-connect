@@ -81,6 +81,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Lookups for Node<T, M> {
         Ok(self.group_row(group_id)?.map(|g| g.status))
     }
 
+    fn follows(&self, group_id: &str) -> Result<bool, Failure> {
+        Ok(self.keeps_for_leave(group_id)? && !self.joined_again(group_id))
+    }
+
     /// A join is pending or a knock waits (`_may_join`). Whatever can't
     /// say (a store that fails, a knocker that didn't start) answers that
     /// one may: a message for a group this node doesn't hold is then parked,
@@ -141,6 +145,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
     /// joined follow it. One nothing opened is recorded and acked.
     fn welcome<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move { self.on_welcome_env(env) })
+    }
+
+    /// A message of a group left after a mismatch
+    /// (`MismatchLeaves.follow`).
+    fn follow<'a>(
+        &'a self,
+        group_id: &'a str,
+        env: &'a Value,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let followed = self.follow_for_leave(group_id, env);
+        Box::pin(async move { followed })
     }
 
     /// Held for a Welcome that may come (`_park`), unacked; released when

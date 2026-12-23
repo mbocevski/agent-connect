@@ -1415,9 +1415,9 @@ impl Client {
     /// the event is journalled with `context` in the same transaction as
     /// the state change (ADR-004), and the dict has `replayed`: true when
     /// it is the journalled result of an earlier call under this key.
-    /// A journalled call also takes `sender`, the envelope's sender mailbox:
-    /// a message whose leaf is another member's is refused
-    /// (`sender_mismatch`, SPEC §7.1) with nothing processed or journalled.
+    /// `sender` is the envelope's sender mailbox: a message whose leaf is
+    /// another member's is refused (`sender_mismatch`, SPEC §7.1) with
+    /// nothing processed or journalled. A journalled call must take it.
     #[pyo3(signature = (group_id, message, key=None, context=None, sender=None))]
     fn process<'py>(
         &self,
@@ -1428,19 +1428,20 @@ impl Client {
         context: Option<&[u8]>,
         sender: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if key.is_some() != sender.is_some() {
+        if key.is_some() && sender.is_none() {
             return Err(PyValueError::new_err(
-                "key and sender go together: a journalled message is checked against its sender",
+                "a key needs a sender: a journalled message is checked against its sender",
             ));
         }
         let (e, replayed) = py.detach(|| {
             with_client!(self, |c, groups| {
                 let g = group(c, groups, group_id)?;
-                match key.zip(sender) {
-                    Some((k, from)) => g
+                match (key, sender) {
+                    (Some(k), Some(from)) => g
                         .process_journaled(c, k, from, context.unwrap_or_default(), message)
                         .map(|j| (j.value, Some(j.replayed))),
-                    None => g.process(c, message).map(|e| (e, None)),
+                    (_, Some(from)) => g.process_from(c, from, message).map(|e| (e, None)),
+                    (_, None) => g.process(c, message).map(|e| (e, None)),
                 }
             })
         })?;

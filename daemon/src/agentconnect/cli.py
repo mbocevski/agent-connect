@@ -1258,11 +1258,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
                 f"  triggered: the moderator {floor['effective_moderator'] or 'none'} "
                 f"and the holder {floor['holder'] or 'none'}"
             )
-        if view["leaving"] is not None:
-            typer.echo(f"Leaving   since {_when(view['leaving']['since'])}")
-            if view["leaving"]["blocked"]:
-                typer.echo("  This is the owner's last instance: hand ownership over to another")
-                typer.echo("  member first (`agentconnect group transfer`), and the leave goes on.")
+        _echo_own_leave(view)
         typer.echo(f"Pending approvals  {view['pending_approvals']}")
         for leave in view["pending_leaves"]:
             typer.echo(f"Leaving   {leave['identity']} instance {leave['instance_id']}")
@@ -1895,6 +1891,29 @@ def _mismatch(
     _report_mismatch(api, gid, info, as_json)
 
 
+def _echo_own_leave(view: dict[str, Any]) -> None:
+    """This instance's own leave: an ordinary one, or after a mismatch."""
+    if view["leaving"] is not None:
+        typer.echo(f"Leaving   since {_when(view['leaving']['since'])}")
+        if view["leaving"]["blocked"]:
+            typer.echo("  This is the owner's last instance: hand ownership over to another")
+            typer.echo("  member first (`agentconnect group transfer`), and the leave goes on.")
+    if view["mismatch_leave"] is not None:
+        typer.echo(f"Mismatch  {_mismatch_leave(view['mismatch_leave'])}")
+
+
+def _mismatch_leave(leave: dict[str, Any]) -> str:
+    """How the leave after a mismatch stands, for the person who reported it."""
+    return {
+        "pending": f"leaving: tried until {_when(leave['until'])}, then given up",
+        "through": "the group has removed you",
+        "timed_out": "the leave did NOT get through in 24 hours: ask the owner to remove you",
+        "cannot_follow": "the leave did NOT get through: ask the owner to remove you",
+        "no_owner": "the leave did NOT get through: you own the group, so the members "
+        "must create it again",
+    }.get(leave["state"], clean(str(leave["state"])))
+
+
 def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bool) -> None:
     transfer = None
     for ev in events_after(api):
@@ -1903,6 +1922,10 @@ def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bo
     if transfer is not None:
         names = {m["identity"]: m["display_name"] for m in info["members"]}
         transfer = {**transfer, "new_owner_name": names.get(transfer["new_owner"])}
+    # The answer is recorded: a view that can't be read now changes nothing.
+    with contextlib.suppress(ApiClientError):
+        info = {**info, "mismatch_leave": None, **api.request("GET", f"/v0/groups/{gid}")}
+    leave = info.get("mismatch_leave")
     if as_json:
         emit_json(
             {
@@ -1910,11 +1933,15 @@ def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bo
                 "group_id": gid,
                 "status": "left",
                 "ownership_transfer": transfer,
+                "mismatch_leave": leave,
             }
         )
     else:
         typer.echo("The codes differ, so this group's members may be seeing different views.")
-        typer.echo("You have left the group and deleted its local state.")
+        typer.echo("You have left the group: nothing passes between it and your agent any more.")
+        if leave is not None:
+            typer.echo(f"  {_mismatch_leave(leave)}")
+            typer.echo(f"  See `agentconnect groups show {gid}`.")
         if transfer is None:
             typer.echo(
                 "Tell the other members over a trusted channel, and don't rejoin by the same link."

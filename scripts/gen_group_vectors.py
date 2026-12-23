@@ -50,7 +50,7 @@ checked against them.
 
 * ``testdata/runtime-group-mismatch.json``: the SAS mismatch's group action
   (``GroupService.sas_mismatch``, ``transfer_ownership``,
-  ``_propose_own_leave``) over a recording stand-in engine
+  and the start of the leave) over a recording stand-in engine
   (``runtime/tests/group_members_vectors.rs``).
 
 ``daemon/tests/test_group_vectors.py`` recomputes every answer, so the files
@@ -2850,11 +2850,13 @@ def _mismatch_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - on
         "_is_last_owner_instance",
         "_next_owner",
         "transfer_ownership",
-        "_propose_own_leave",
         "gone",
         "_end_leave",
     ):
         setattr(service, name, types.MethodType(getattr(GroupService, name), service))
+    service.mismatch_leaves = types.SimpleNamespace(
+        begin=lambda g, since: rec.call(f"begin_leave:{g}:{since}")
+    )
 
     def fixed_msg_id() -> str:
         return "d1"

@@ -5,9 +5,10 @@
 //! - **A message found recorded** (a redelivery, or a replay after the
 //!   effects were recorded) has what follows its effects finished
 //!   ([`settle_recorded`]): its journal entry consumed, a join's secrets
-//!   forgotten, a group that is no longer active deleted in the core. All of
-//!   it is idempotent, and the core's failures are ignored: the next sight
-//!   of the message tries again.
+//!   forgotten, a group that is no longer active deleted in the core unless
+//!   a leave after a mismatch still needs its state. All of it is
+//!   idempotent, and the core's failures are ignored: the next sight of the
+//!   message tries again.
 //! - **A Welcome the core joined is never consumed while its group has no
 //!   row here.** It is settled through its journal entry instead
 //!   ([`journal::fail_entry_bare`]), which records the group out of sync,
@@ -39,6 +40,10 @@ pub trait Settle: Bare {
 
     /// The status of the group `group_id`, if this instance holds it.
     fn group_status(&self, group_id: &str) -> Option<String>;
+
+    /// Whether the group's core state stays for a leave after a mismatch
+    /// (`MismatchLeaves.keeps`), or that can't be told.
+    fn kept_for_leave(&self, group_id: &str) -> bool;
 
     /// Delete the group in the core.
     ///
@@ -120,6 +125,7 @@ pub async fn settle_recorded<S: Settle>(host: &S, env: &Value) {
         && host
             .group_status(group_id)
             .is_some_and(|status| status != "active")
+        && !host.kept_for_leave(group_id)
     {
         let _ = host.delete_group(&gid);
     }

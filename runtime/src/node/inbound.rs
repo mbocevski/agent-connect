@@ -704,6 +704,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
             .map(|g| g.status)
     }
 
+    fn kept_for_leave(&self, group_id: &str) -> bool {
+        self.keeps_for_leave(group_id).unwrap_or(true)
+    }
+
     fn delete_group(&self, group_id: &[u8]) -> Result<(), String> {
         let databases = self.databases().ok_or("stopped")?;
         let client = databases
@@ -762,6 +766,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
 
     fn wake_groups(&self) {
         Node::wake_groups(self);
+    }
+
+    fn wake_mismatch_leaves(&self) {
+        Node::wake_mismatch_leaves(self);
     }
 
     fn group_epoch(&self, group_id: &str) -> Option<u64> {

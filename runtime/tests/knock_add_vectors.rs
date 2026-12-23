@@ -685,6 +685,7 @@ fn stopped(s: Stop) -> Value {
         Stop::RateLimited => json!({"stop": "RateLimitedError"}),
         Stop::Transient => json!({"stop": "TransientError"}),
         Stop::NotConnected => json!({"stop": "NotConnectedError"}),
+        Stop::LeftMeanwhile => json!({"stop": "LeftMeanwhileError"}),
         Stop::Error(reason) => json!({"raised": reason}),
     }
 }

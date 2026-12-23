@@ -325,6 +325,11 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T, M> {
+    fn left_by_mismatch(&self, group_id: &str) -> Result<bool, Stop> {
+        let now = self.node.now_secs();
+        self.stored(|tx| super::mismatch_leave::keeps(tx, group_id, now))
+    }
+
     fn mailbox(&self) -> &str {
         &self.mailbox
     }

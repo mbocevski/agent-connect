@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, cast, override
 
 import agentconnect.runtime as shipped
+import agentconnect_core as ac
 from agentconnect.adapter import (
     Adapter,
     Delivery,
@@ -81,6 +82,29 @@ HANDOVER_TURNS = 100
 # HTTP when the group is joined: the wait is for the handover, not for a count
 # of loop turns, and ends when the daemon says an event was handed over.
 HANDOVER_GUARD = 5.0
+
+
+def core_of(node: Node | RustNode) -> ac.Client:
+    """The stopped ``node``'s core, opened from its files and keys."""
+    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    keys = FileKeystore(data_dir / "keys")
+    instance, db_key = keys.get("instance"), keys.get("db_key")
+    if instance is None or db_key is None:
+        msg = "the node has no keys yet"
+        raise ValueError(msg)
+    return ac.Client(str(data_dir / "mls.sqlite3"), instance, db_key)
+
+
+def on_the_store(node: Node | RustNode, sql: str, *params: str) -> None:
+    """Run ``sql`` on the stopped ``node``'s store."""
+    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    db_key = FileKeystore(data_dir / "keys").get("db_key")
+    if db_key is None:
+        msg = "the node has no keys yet"
+        raise ValueError(msg)
+    store = ac.Database(str(data_dir / "daemon.sqlite3"), db_key)
+    store.execute(sql, params)
+    store.close()
 
 
 async def advance_until(
@@ -331,7 +355,8 @@ class Node:
             return []
         return self.make_adapters(self.config, self.clock)
 
-    async def start(self) -> None:
+    async def start(self, *, offline: bool = False) -> None:
+        """Start; ``offline``: without waiting for the relay, which is cut."""
         await self._stop_serving()
         if self.host == "embedded":
             await self._start_embedded()
@@ -339,7 +364,8 @@ class Node:
             self.runtime = self._make()
             await self.runtime.start()
         self.daemon = self.runtime._engine
-        await self.connected()
+        if not offline:
+            await self.connected()
 
     async def _start_embedded(self) -> None:
         tap = self.adapter
@@ -583,8 +609,10 @@ class Node:
     async def create_invite(self, group_id: str, **kwargs: Any) -> dict[str, Any]:
         return await self.daemon.create_invite(group_id, **kwargs)
 
-    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
-        return await self.daemon.accept_invite(url, display_name)
+    async def accept_invite(
+        self, url: str, display_name: str | None = None, *, rejoin: str | None = None
+    ) -> dict[str, Any]:
+        return await self.daemon.accept_invite(url, display_name, rejoin=rejoin)
 
     async def send(self, group_id: str, body: dict[str, Any], to: list[str] | None = None) -> None:
         """Send ``body`` to the group as the agent."""

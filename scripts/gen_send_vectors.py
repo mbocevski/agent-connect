@@ -1294,6 +1294,9 @@ def _commit_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per 
         _join_withdrawn=join_withdrawn,
         _undo_join=undo_join,
         _welcome_failed=welcome_failed,
+        groups=types.SimpleNamespace(
+            mismatch_leaves=types.SimpleNamespace(keeps=lambda _g: bool(case.get("reported")))
+        ),
         failpoints=types.SimpleNamespace(hit=lambda _: None),
         _outbox_wake=types.SimpleNamespace(set=lambda: script.call("wake_outbox")),
         _fail_codes={},
@@ -1311,6 +1314,7 @@ def _commit_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per 
         "_recorded_own",
         "_own_commit_never_merged",
         "_confirm_own",
+        "_send_commit",
         "_build_commit",
         "_fail_intent",
         "_commit_followups",
@@ -1497,13 +1501,15 @@ def _scripted_commit(case: dict[str, Any], n: int) -> dict[str, Any]:
     if n == 3:
         # Exactly at the deadline: too late, not sent.
         return {**add, "invite_expires": START - 540}
-    if n == 4:
+    if n in (4, 5):
         # The relay refuses the Welcome for now: the send rate pauses the
-        # outbox, and the Welcome goes again until the deadline.
-        return {**add, "answers": ["ok", "rate_limited"]}
-    if n == 5:
-        # A full quota is retried too, after the row's own backoff.
-        return {**add, "answers": ["ok", "quota_exceeded"]}
+        # outbox, and the Welcome goes again until the deadline. A full quota
+        # is retried too, after the row's own backoff.
+        return {**add, "answers": ["ok", "rate_limited" if n == 4 else "quota_exceeded"]}
+    if n in (6, 7):
+        # A mismatch is reported while the answer is waited for: whatever it
+        # is, the row ends here and the leave settles the commit (SPEC 11.5).
+        return {**add, "answers": ["ok" if n == 6 else "epoch_conflict"], "reported": True}
     out_of_sync = {**active, "out_of_sync": True, "reason": "fork"}
     return {
         **case,
@@ -1516,7 +1522,7 @@ def send_commit_vectors() -> dict[str, Any]:
     """``Engine._run_commit`` over seeded cases, for ``testdata/runtime-send-commit.json``."""
     rng = random.Random(SEED + 4)  # noqa: S311 - test vectors, not secrets
     cases = []
-    for i in range(210 + 6):
+    for i in range(210 + 8):
         case = _commit_case(rng)
         if i >= 210:
             case = _scripted_commit(case, i - 210)

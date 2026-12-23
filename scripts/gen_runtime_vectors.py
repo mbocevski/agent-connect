@@ -2806,7 +2806,11 @@ def _entry_keys(text: str) -> list[str]:
 
 
 def _receive_calls(
-    env: dict[str, Any], inbox_state: str | None, group_status: str | None, may_join: bool
+    env: dict[str, Any],
+    inbox_state: str | None,
+    group_status: str | None,
+    may_join: bool,
+    follows: bool = False,
 ) -> list[str]:
     """The engine calls ``Engine._handle_env_inner`` makes for ``env``, in
     order, recorded by a stand-in engine answering the three lookups."""
@@ -2856,6 +2860,10 @@ def _receive_calls(
         _may_join=lambda: may_join,
         _park=lambda gid, _env: calls.append(f"park:{gid}"),
         _on_group_message=on_group,
+        groups=SimpleNamespace(
+            mismatch_leaves=SimpleNamespace(keeps=lambda _g: follows, follow=call("follow"))
+        ),
+        joined_again=lambda _g: False,
         store=SimpleNamespace(
             inbox_state=lambda s, _m: calls.append(f"inbox_state:{s}") or inbox_state,
             group=group,
@@ -4988,7 +4996,10 @@ def _dispatch_case(
         _gave_up=gave_up,
         _caught_up=0,
         _outbox_wake=SimpleNamespace(set=lambda: calls.append("outbox_wake")),
-        groups=SimpleNamespace(wake=lambda: calls.append("groups_wake")),
+        groups=SimpleNamespace(
+            wake=lambda: calls.append("groups_wake"),
+            mismatch_leaves=SimpleNamespace(wake=lambda: calls.append("mismatch_leaves_wake")),
+        ),
         store=SimpleNamespace(group=held),
         emit=emit,
         mark_out_of_sync=mark_out_of_sync,
@@ -5156,6 +5167,19 @@ def receive_vectors() -> dict[str, Any]:
                             "calls": calls,
                         }
                     )
+    # A group left after a mismatch, whose leave is still under way.
+    cases += [
+        {
+            "env": env,
+            "inbox_state": inbox_state,
+            "group_status": "left",
+            "may_join": False,
+            "follows": True,
+            "calls": _receive_calls(env, inbox_state, "left", may_join=False, follows=True),
+        }
+        for env in envs
+        for inbox_state in (None, "done")
+    ]
     before = before_core_vectors(rng)
     finishes = finish_vectors()
     return {
@@ -5165,7 +5189,8 @@ def receive_vectors() -> dict[str, Any]:
             "not, the group held active, held and ended or not held, and a join pending or "
             "not; calls is what the engine was asked to do, in order (malformed, settle and "
             "ack_recorded, knock, join_request then ack, welcome, park, group, or record_inbox "
-            "then ack). before_core: Engine._on_group_message's checks before the core, for "
+            "then ack; follow then ack for a group whose leave after a mismatch is under way, "
+            "`follows`). before_core: Engine._on_group_message's checks before the core, for "
             "each kind, ciphertexts that decode or don't, an MLS header that doesn't parse or "
             "names the group and epoch or not, and the core's epoch: the calls it made "
             "(malformed, rejected, record_inbox and ack and emit, or process then finish). "
@@ -5717,6 +5742,9 @@ class _SettleWorld(_World):
         self.acked: list[str] = []
         self.deleted: list[str] = []
         self.wakes = 0
+        #: Whether the leave after a mismatch is under way (it keeps the
+        #: group's core state).
+        self.leaving = False
 
     @override
     def fail(self, op: str) -> None:
@@ -5756,6 +5784,9 @@ def _settle_engine(world: _SettleWorld) -> Any:
     engine.client.journal_pending = pending
     engine.client.delete_group = delete
     engine._delivery_wake = types.SimpleNamespace(set=wake)
+    engine.groups = types.SimpleNamespace(
+        mismatch_leaves=types.SimpleNamespace(keeps=lambda _g: world.leaving)
+    )
     engine._ack = ack
     for name in ("_settle_recorded", "_unrecorded_join", "_journal_entry", "_fail_bare"):
         setattr(engine, name, types.MethodType(getattr(eng.Engine, name), engine))
@@ -5833,6 +5864,7 @@ def _settle_case(name: str, start: dict[str, Any], steps: list[dict[str, Any]]) 
         else {b64(SETTLE_GROUP): {"status": start["group"], "out_of_sync": None}}
     )
     world = _SettleWorld([], inbox, groups, [entry] if start["pending"] else [])
+    world.leaving = bool(start.get("leaving"))
     before = world.state()
     engine = _settle_engine(world)
     done = []
@@ -5916,6 +5948,9 @@ def settle_vectors() -> dict[str, Any]:
             [step("settle_recorded", "pending"), step("settle_recorded")],
         ),
     ]
+    # The leave after a mismatch is under way: the group's core state stays.
+    leaving = {**start("message", recorded=True, group="left"), "leaving": True}
+    cases.append(_settle_case("mismatch_leave_pending", leaving, [step("settle_recorded")]))
     messages = list(_settle_messages())
     for op in ops:
         for message in messages:

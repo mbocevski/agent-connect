@@ -161,7 +161,14 @@ def test_a_relabelled_message_is_refused_and_a_key_needs_its_sender(rng: random.
         b.process(gid, ct, key=f"{b.mailbox_id}/1", sender=b.mailbox_id)
     assert e.value.kind == "sender_mismatch"
     assert b.journal_pending() == []
-    with pytest.raises(ValueError, match="key and sender go together"):
+    with pytest.raises(ValueError, match="a key needs a sender"):
         b.process(gid, ct, key=f"{a.mailbox_id}/1")
+    # The same check without a journal entry.
+    with pytest.raises(ac.AgentConnectError) as unkept:
+        b.process(gid, ct, sender=b.mailbox_id)
+    assert unkept.value.kind == "sender_mismatch"
     got = b.process(gid, ct, key=f"{a.mailbox_id}/1", sender=a.mailbox_id)
     assert json.loads(got["plaintext"])["body"]["text"] == "hi"
+    second = b.process(gid, a.seal(gid, inner(a, "again")), sender=a.mailbox_id)
+    assert json.loads(second["plaintext"])["body"]["text"] == "again"
+    assert [e["key"] for e in b.journal_pending()] == [f"{a.mailbox_id}/1"]

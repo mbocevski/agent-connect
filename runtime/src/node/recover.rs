@@ -72,6 +72,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return;
         };
         for group in ended {
+            // A leave after a mismatch goes on, until its limit (SPEC 11.5).
+            // What can't be read is kept for the next start.
+            if self.keeps_for_leave(&group.group_id).unwrap_or(true) {
+                continue;
+            }
             if let Ok(gid) = b64_decode(&group.group_id, "group_id")
                 && !rejoined.contains(&gid)
                 && let Err(why) = Settle::delete_group(self, &gid)

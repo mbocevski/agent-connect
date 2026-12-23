@@ -2,12 +2,13 @@
 //! (`GroupService.run_proposal`, SPEC 9.1): built in the epoch it runs
 //! in, once per epoch, and only while the leave is under way and this
 //! instance isn't the owner's last one (SPEC 9.2). A proposal built in an
-//! epoch that ended is dropped and built again; one the relay refuses goes
-//! through the group's refusal (`Engine.on_group_refused`), and the next
-//! commit processed proposes again.
+//! epoch that ended is dropped and built again; one the relay refuses for now
+//! is sent again after a backoff; any other refusal goes through the group's
+//! (`Engine.on_group_refused`), and the next commit processed proposes again.
 
 use super::own_leaf;
 use crate::commit::Refusal;
+use crate::outbox::{Refused, retryable};
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::GroupRow;
@@ -65,7 +66,16 @@ pub trait ProposalHost {
     /// # Errors
     ///
     /// A failure of the core that may pass (`CoreError`), as a stop.
-    fn propose_leave(&self, group_id: &str) -> Result<Option<Vec<u8>>, Stop>;
+    fn propose_leave(&self, group_id: &str) -> Result<Option<(Vec<u8>, i64)>, Stop>;
+
+    /// Whether the core has left `epoch`. A commit may be followed on another
+    /// task between any two of these calls, which Python's one loop rules
+    /// out.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProposalHost::epoch`].
+    fn left_epoch(&self, group_id: &str, epoch: i64) -> Result<bool, Stop>;
 
     /// A new message id (`new_msg_id`).
     ///
@@ -89,6 +99,10 @@ pub trait ProposalHost {
         msg_id: &'a str,
     ) -> BoxFuture<'a, Result<Result<(), Refusal>, Stop>>;
 
+    /// The relay answered row `seq`'s send "not now" with `code`: whether
+    /// the row waits and is tried again (`_refused_for_now`).
+    fn refused(&self, seq: i64, code: &str) -> Refused;
+
     /// What the relay's refusal of a send does to the group
     /// (`Engine.on_group_refused`).
     fn on_group_refused<'a>(
@@ -108,59 +122,66 @@ fn epoch_of(env: &Json) -> Option<i64> {
 }
 
 /// Build this epoch's proposal into the row's payload `fields` and store
-/// them (row `seq`): the envelope, or what the row ends with instead.
+/// them (row `seq`): the envelope, or what the row ends with instead. A
+/// commit followed before they were stored found a row that would still
+/// propose in its epoch, and asked for no other: so the row does.
 async fn build<H: ProposalHost + ?Sized>(
     host: &H,
     seq: i64,
     group_id: &str,
     mut fields: Vec<(String, Json)>,
 ) -> Result<Result<Json, Ran>, Stop> {
-    if !host.leaving(group_id)? {
-        return Ok(Err(failed())); // the leave ended meanwhile
-    }
-    if host.owner_must_transfer(group_id)? {
-        host.blocked(group_id).await?;
-        return Ok(Err(failed()));
-    }
-    let own = own_leaf(&host.members(group_id)?, host.mailbox());
-    let pending = host.pending_leaves(group_id)?;
-    if own.is_some()
-        && pending
-            .iter()
-            .any(|m| m.get("leaf_index").and_then(super::py_int) == own)
-    {
-        return Ok(Err(Ran::Done)); // proposed in this epoch already: once is enough
-    }
-    let Some(proposal) = host.propose_leave(group_id)? else {
-        tracing::info!("leave_not_possible");
+    loop {
+        if !host.leaving(group_id)? {
+            return Ok(Err(failed())); // the leave ended meanwhile
+        }
         if host.owner_must_transfer(group_id)? {
             host.blocked(group_id).await?;
+            return Ok(Err(failed()));
         }
-        return Ok(Err(failed()));
-    };
-    let epoch = host.epoch(group_id)?;
-    let env = Json::Object(vec![
-        ("v".into(), Json::Number(0.into())),
-        ("kind".into(), Json::String("proposal".into())),
-        ("group_id".into(), Json::String(group_id.into())),
-        ("epoch".into(), Json::Number(epoch.into())),
-        ("msg_id".into(), Json::String(host.new_msg_id()?)),
-        ("sender".into(), Json::String(host.mailbox().into())),
-        (
-            "ct".into(),
-            Json::String(agentconnect_core::encoding::b64(&proposal)),
-        ),
-    ]);
-    fields.push(("env".into(), env.clone()));
-    host.update_outbox(seq, &Json::Object(fields))?;
-    Ok(Ok(env))
+        let own = own_leaf(&host.members(group_id)?, host.mailbox());
+        let pending = host.pending_leaves(group_id)?;
+        if own.is_some()
+            && pending
+                .iter()
+                .any(|m| m.get("leaf_index").and_then(super::py_int) == own)
+        {
+            return Ok(Err(Ran::Done)); // proposed in this epoch already: once is enough
+        }
+        let Some((proposal, epoch)) = host.propose_leave(group_id)? else {
+            tracing::info!("leave_not_possible");
+            if host.owner_must_transfer(group_id)? {
+                host.blocked(group_id).await?;
+            }
+            return Ok(Err(failed()));
+        };
+        let env = Json::Object(vec![
+            ("v".into(), Json::Number(0.into())),
+            ("kind".into(), Json::String("proposal".into())),
+            ("group_id".into(), Json::String(group_id.into())),
+            ("epoch".into(), Json::Number(epoch.into())),
+            ("msg_id".into(), Json::String(host.new_msg_id()?)),
+            ("sender".into(), Json::String(host.mailbox().into())),
+            (
+                "ct".into(),
+                Json::String(agentconnect_core::encoding::b64(&proposal)),
+            ),
+        ]);
+        fields.push(("env".into(), env.clone()));
+        host.update_outbox(seq, &Json::Object(fields.clone()))?;
+        if !host.left_epoch(group_id, epoch)? {
+            return Ok(Ok(env));
+        }
+        fields.pop();
+    }
 }
 
 /// Send this instance's leave proposal from its outbox row `row` of
 /// `group` (`GroupService.run_proposal`): `done` once the relay took it,
 /// or once this epoch already holds it; `failed` when the leave ended,
 /// this instance must hand ownership over first, the core refuses to
-/// propose, or the relay refuses the send.
+/// propose, or the relay refuses the send. A refusal that says "not now"
+/// keeps the row for another try, up to the outbox's bound.
 ///
 /// # Errors
 ///
@@ -204,6 +225,14 @@ pub async fn run_proposal<H: ProposalHost + ?Sized>(
         Err(refusal) => {
             // A stale proposal: the next commit processed proposes again.
             tracing::info!(code = refusal.code.known(), "proposal_failed");
+            if retryable(&refusal.code) {
+                // Not now: the same proposal again after a backoff.
+                match host.refused(row.seq, &refusal.code) {
+                    Refused::Pause => return Err(Stop::RateLimited),
+                    Refused::Postpone => return Err(Stop::Transient),
+                    Refused::Fail => {}
+                }
+            }
             host.on_group_refused(group_id, &refusal.code).await?;
             Ok(failed())
         }

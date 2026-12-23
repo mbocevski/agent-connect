@@ -1930,6 +1930,31 @@ impl Group {
         })
     }
 
+    /// [`Group::process`] for a message whose event isn't journalled, with
+    /// the sender check of [`Group::process_journaled`]: `sender` is the
+    /// envelope's, and must be the mailbox of the member whose leaf sent the
+    /// message (SPEC §7.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::process`]; [`Error::SenderMismatch`] for a message from
+    /// another member's leaf, with nothing changed.
+    pub fn process_from<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        sender: &str,
+        bytes: &[u8],
+    ) -> Result<Event> {
+        self.atomically_keeping(client, Self::lost, |g| {
+            let event = g.process_inner(client, bytes)?;
+            if sent_by(client, &event) != sender {
+                // Rolled back with everything process_inner did.
+                return Err(Error::SenderMismatch);
+            }
+            Ok(event)
+        })
+    }
+
     /// [`Group::process`], with the event journalled under `key` (the
     /// caller's id for the message, e.g. `sender/msg_id`) in the same
     /// transaction as the state change (ADR-004). Processing the same bytes

@@ -102,14 +102,14 @@ fn told(node: &Memory) -> Value {
     serde_json::from_str(data).unwrap()
 }
 
-/// The kinds of the frames queued for the relay: this instance's leave
-/// proposal among them, once it is queued.
-fn queued(node: &Memory) -> Vec<Vec<SqlValue>> {
-    query(
+/// Whether a leave is under way (`node::mismatch_leave`).
+fn leaving(node: &Memory) -> bool {
+    !query(
         node,
-        "SELECT json_extract(payload, '$.frame.env.kind') FROM outbox WHERE kind = 'frame' \
-         ORDER BY seq",
+        "SELECT 1 FROM kv WHERE key LIKE 'mismatch_leave/%' \
+         AND json_extract(value, '$.state') = 'pending'",
     )
+    .is_empty()
 }
 
 /// Whether the core still holds the group.
@@ -138,8 +138,8 @@ async fn once_waiting(node: &Memory, base: usize) {
 
 /// The owner's last instance hands ownership over to the other member and
 /// the relay takes it: merged, written to the store, and then this instance
-/// proposes its own leave and leaves, the group out of sync, the human told
-/// whom it went to.
+/// starts its own leave, the group left and out of sync, the human told whom
+/// it went to.
 #[tokio::test]
 async fn the_owners_last_instance_hands_over_then_leaves() {
     let (_dir, node, group, mut peer) = connected().await;
@@ -164,11 +164,8 @@ async fn the_owners_last_instance_hands_over_then_leaves() {
         told(&node),
         json!({"epoch": 1, "run": "r1", "transfer": {"new_owner": them, "confirmed": true}})
     );
-    assert_eq!(
-        queued(&node),
-        [[text("proposal")]],
-        "its own leave proposed"
-    );
+    assert!(leaving(&node), "its own leave is under way");
+    assert!(held_by_core(&node, &group), "its state is kept for it");
     assert!(!node.sas_state.mismatches.held(&group));
 }
 
@@ -206,11 +203,8 @@ async fn a_hand_over_the_relay_never_answers_is_given_up_at_its_timeout() {
         told(&node)["transfer"],
         json!({"new_owner": them, "confirmed": false})
     );
-    assert_eq!(
-        queued(&node),
-        Vec::<Vec<SqlValue>>::new(),
-        "no leave proposed"
-    );
+    assert!(!leaving(&node), "no leave started");
+    assert!(!held_by_core(&node, &group), "nothing is kept");
     assert_eq!(ended(&node), [[text("left"), text("sas_mismatch")]]);
 }
 
@@ -365,7 +359,7 @@ async fn an_end_leaves_a_group_joined_again_alone() {
         held_by_core(&node, &group),
         "the new membership's keys stay"
     );
-    assert_eq!(queued(&node), Vec::<Vec<SqlValue>>::new(), "no leave");
+    assert!(!leaving(&node), "no leave");
 }
 
 /// A sole member has no one to hand over to: it leaves at once, with

@@ -36,6 +36,10 @@ pub enum Route {
     Park(String),
     /// A message of an active group this instance holds.
     Group(String),
+    /// A message of a group this instance left after a mismatch, its leave
+    /// under way: for the core alone (SPEC §11.5), then acked with no inbox
+    /// row, as [`Route::Dropped`].
+    Follow(String),
     /// Acked, with no inbox row: nothing checked its sender, so the
     /// `(sender, msg_id)` key may be another message's (SPEC §7.1).
     Dropped,
@@ -59,6 +63,15 @@ pub trait Lookups {
 
     /// Whether a join this instance started may still complete.
     fn may_join(&self) -> bool;
+
+    /// Whether the group, no longer active, is still followed for the
+    /// leave after a mismatch (`MismatchLeaves.keeps`), and wasn't joined
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried.
+    fn follows(&self, group_id: &str) -> Result<bool, Failure>;
 }
 
 fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
@@ -89,6 +102,7 @@ pub fn route(env: &Value, lookups: &dyn Lookups) -> Result<Route, Failure> {
             match lookups.group_status(group_id)? {
                 Some(status) if status == "active" => Route::Group(group_id.to_owned()),
                 None if lookups.may_join() => Route::Park(group_id.to_owned()),
+                Some(_) if lookups.follows(group_id)? => Route::Follow(group_id.to_owned()),
                 _ => Route::Dropped,
             }
         }
@@ -141,18 +155,22 @@ pub enum BeforeCore {
     },
 }
 
+/// The envelope `kind` a message of this content type has.
+pub(crate) fn kind_name(content: MessageKind) -> &'static str {
+    match content {
+        MessageKind::Application => "application",
+        MessageKind::Proposal => "proposal",
+        MessageKind::Commit => "commit",
+    }
+}
+
 /// How a group envelope disagrees with its MLS header, or `None`
 /// (`_header_mismatch`).
 fn header_mismatch(env: &Value, group_id: &[u8], head: &MessageHeader) -> Option<&'static str> {
     if head.group_id != group_id {
         return Some("group_mismatch");
     }
-    let content = match head.content_type {
-        MessageKind::Application => "application",
-        MessageKind::Proposal => "proposal",
-        MessageKind::Commit => "commit",
-    };
-    if text(env, "kind") != Some(content) {
+    if text(env, "kind") != Some(kind_name(head.content_type)) {
         // The relay queues by kind (a handshake message may use its
         // reserve, SPEC §8.3) and can't see the content: they must agree.
         return Some("kind_mismatch");
@@ -316,6 +334,14 @@ pub trait Handling: Lookups + Sync {
     /// Keep a message for a group this runtime is joining (`_park`).
     fn park(&self, group_id: &str, env: &Value);
 
+    /// Follow a message of a group left after a mismatch, for the core
+    /// alone (`MismatchLeaves.follow`).
+    fn follow<'a>(
+        &'a self,
+        group_id: &'a str,
+        env: &'a Value,
+    ) -> BoxFuture<'a, Result<(), Failure>>;
+
     /// A message of an active group (`_on_group_message`, [`on_group_message`]).
     fn group_message<'a>(
         &'a self,
@@ -326,8 +352,9 @@ pub trait Handling: Lookups + Sync {
 
 /// Act on a delivered envelope as `Engine._handle_env_inner` does: route it
 /// ([`route`]), then malformed, recorded already (settled and acked again),
-/// a knock, a join request (then acked), a Welcome, parked, a group's, or
-/// dropped (acked, with no inbox row: nothing checked its sender).
+/// a knock, a join request (then acked), a Welcome, parked, a group's, one
+/// followed for a leave after a mismatch (then acked), or dropped (acked,
+/// with no inbox row: nothing checked its sender).
 ///
 /// # Errors
 ///
@@ -354,6 +381,11 @@ pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> 
             Ok(())
         }
         Route::Group(group_id) => h.group_message(&group_id, env).await,
+        Route::Follow(group_id) => {
+            h.follow(&group_id, env).await?;
+            h.ack(text(env, "msg_id").unwrap_or_default()).await;
+            Ok(())
+        }
         Route::Dropped => {
             h.ack(text(env, "msg_id").unwrap_or_default()).await;
             Ok(())
@@ -612,6 +644,9 @@ pub trait Dispatching: Sync {
     /// Wake the group timers (`groups.wake`).
     fn wake_groups(&self);
 
+    /// Wake the leaves after a mismatch (`mismatch_leaves.wake`).
+    fn wake_mismatch_leaves(&self);
+
     /// The epoch this instance holds for the group, if it holds it.
     fn group_epoch(&self, group_id: &str) -> Option<u64>;
 
@@ -640,7 +675,8 @@ pub trait Dispatching: Sync {
 /// Handle one of the relay's frames as `Engine._dispatch_frame` does: the
 /// journal replay (then the adapters are told again), a delivered envelope,
 /// the reconnect drain caught up (online now; caught up unless a frame of
-/// this connection was given up; the group timers woken), a queue overflow
+/// this connection was given up; the group timers and the leaves after a
+/// mismatch woken), a queue overflow
 /// (SPEC §8.3: application messages lost raise `application_gap` once per
 /// group and epoch, anything else puts the group out of sync; acked either
 /// way), and anything else ignored.
@@ -665,6 +701,7 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
                 d.caught_up(connection);
             }
             d.wake_groups();
+            d.wake_mismatch_leaves();
             Ok(())
         }
         Some("queue_overflow") => {
@@ -990,6 +1027,9 @@ mod tests {
         fn group_status(&self, _: &str) -> Result<Option<String>, Failure> {
             Ok(None)
         }
+        fn follows(&self, _: &str) -> Result<bool, Failure> {
+            Ok(false)
+        }
         fn may_join(&self) -> bool {
             false
         }
@@ -1004,6 +1044,9 @@ mod tests {
         }
         fn group_status(&self, _: &str) -> Result<Option<String>, Failure> {
             Ok(Some("active".into()))
+        }
+        fn follows(&self, _: &str) -> Result<bool, Failure> {
+            Ok(false)
         }
         fn may_join(&self) -> bool {
             true

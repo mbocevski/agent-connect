@@ -58,6 +58,10 @@ pub enum Stop {
     /// Not now: the row is postponed and runs again from what it recorded
     /// (`TransientFailure`).
     Transient,
+    /// A mismatch was reported in the row's group while its commit was
+    /// being sent: the row fails, and the leave settles the commit
+    /// (`LeftMeanwhileError`, SPEC §11.5).
+    LeftMeanwhile,
     /// Anything else: the row fails (code `failed`).
     Error(String),
 }

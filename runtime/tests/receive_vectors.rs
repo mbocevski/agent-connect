@@ -48,6 +48,10 @@ impl Lookups for Router<'_> {
     fn may_join(&self) -> bool {
         self.0["may_join"].as_bool().unwrap()
     }
+
+    fn follows(&self, _: &str) -> Result<bool, Failure> {
+        Ok(self.0["follows"].as_bool().unwrap_or(false))
+    }
 }
 
 impl Handling for Router<'_> {
@@ -85,6 +89,10 @@ impl Handling for Router<'_> {
 
     fn park(&self, group_id: &str, _: &Value) {
         self.push(format!("park:{group_id}"));
+    }
+
+    fn follow<'a>(&'a self, _: &'a str, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("follow".into())
     }
 
     fn group_message<'a>(
@@ -492,6 +500,10 @@ impl Dispatching for Frames<'_> {
 
     fn wake_groups(&self) {
         self.push("groups_wake".into());
+    }
+
+    fn wake_mismatch_leaves(&self) {
+        self.push("mismatch_leaves_wake".into());
     }
 
     fn group_epoch(&self, _: &str) -> Option<u64> {

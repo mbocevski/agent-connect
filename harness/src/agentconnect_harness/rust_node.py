@@ -283,7 +283,7 @@ class RustNode:
     def socket(self) -> Path:
         return self._sockdir / "api.sock"
 
-    async def start(self) -> None:
+    async def start(self, *, offline: bool = False) -> None:
         self._sockdir.mkdir(mode=0o700, exist_ok=True)  # a stop removes it
         api = {"tcp_port": self.api_tcp_port} if self.api_tcp_port else {"socket": str(self.socket)}
         tables = {**self.tables, "api": api}
@@ -312,7 +312,8 @@ class RustNode:
             self.native.serve()
             self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
         self.starts += 1
-        await self.connected()
+        if not offline:
+            await self.connected()
 
     async def restart(self) -> None:
         """Stop, and start again on the same data directory and keys."""
@@ -448,8 +449,12 @@ class RustNode:
     async def create_invite(self, group_id: str, **body: Any) -> dict[str, Any]:
         return await self.api("POST", f"/v0/groups/{group_id}/invites", body)
 
-    async def accept_invite(self, url: str, display_name: str | None = None) -> dict[str, Any]:
+    async def accept_invite(
+        self, url: str, display_name: str | None = None, *, rejoin: str | None = None
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {"url": url}
+        if rejoin is not None:
+            body["rejoin"] = rejoin
         if display_name is not None:
             body["display_name"] = display_name
         return await self.api("POST", "/v0/invites/accept", body)

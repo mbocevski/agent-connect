@@ -58,6 +58,31 @@ fn a_commit_under_another_mailbox_is_refused_unmerged() {
     assert_eq!(groups[2].epoch(), epoch + 1);
 }
 
+/// The same check for a message whose event isn't journalled.
+#[test]
+fn an_unjournalled_commit_under_another_mailbox_is_refused_unmerged() {
+    let clock = clock();
+    let (peers, mut groups) = group_of(3, &clock);
+    let (a, b, c) = (&peers[0].client, &peers[1].client, &peers[2].client);
+    let out = groups[1].update(b).unwrap();
+    groups[1].confirm_pending_commit(b, &out.msg_id).unwrap();
+    let epoch = groups[2].epoch();
+    let err = groups[2]
+        .process_from(c, &a.instance().mailbox_id(), &out.commit)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SenderMismatch);
+    assert_eq!(groups[2].epoch(), epoch, "not merged");
+    let got = groups[2]
+        .process_from(c, &b.instance().mailbox_id(), &out.commit)
+        .unwrap();
+    assert!(matches!(got, Event::Commit(_)));
+    assert_eq!(groups[2].epoch(), epoch + 1);
+    assert!(
+        c.journal_pending().unwrap().is_empty(),
+        "nothing journalled"
+    );
+}
+
 #[test]
 fn a_leave_proposal_under_another_mailbox_is_refused() {
     let clock = clock();

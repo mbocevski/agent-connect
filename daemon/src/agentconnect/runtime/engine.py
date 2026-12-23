@@ -257,6 +257,9 @@ HUMAN_EVENTS = (
             "held_expired",
             "held_set_aside",
             "repeated_violations",
+            # SPEC 11.5: how the leave after a mismatch went. The agent isn't
+            # told anything of the group after the report.
+            "mismatch_leave",
             # ADR-007 Decision 6: the restricted endpoint mustn't learn of it.
             "tier_budget_exhausted",
             "message_failed",
@@ -426,6 +429,10 @@ class TransientError(Exception):
     def __init__(self, group_id: str | None, reason: str) -> None:
         super().__init__(reason)
         self.group_id, self.reason = group_id, reason
+
+
+class LeftMeanwhileError(Exception):
+    """A mismatch was reported while a row of the group was being sent."""
 
 
 class RateLimitedError(TransientError):
@@ -1341,6 +1348,7 @@ class Engine:
         self.adapters.close()
         self._recover()
         await self.groups.finish_mismatches()
+        await self.groups.mismatch_leaves.expire()
         self._migrate_group_adapters()
         self._fail_unsigned_approvals()
         self.store.settle_unseen_events()
@@ -1360,6 +1368,7 @@ class Engine:
             "discovery": self.listings.run,
             "knock_timer": self.knocks.run,
             "group_timer": self.groups.run,
+            "mismatch_leave_timer": self.groups.mismatch_leaves.run,
             "sas_timer": self.sas.run,
             "freshness_timer": self.freshness.run,
             "relay_link": self.link.run,
@@ -1471,6 +1480,8 @@ class Engine:
             if group.status != "active":
                 if rejoined is None or gid in rejoined:
                     continue
+                if self.groups.mismatch_leaves.keeps(group.group_id):
+                    continue  # a leave goes on, until its limit (SPEC 11.5)
                 # Left or removed: the core state goes after the daemon's
                 # record of it, so a crash in between leaves it behind.
                 with contextlib.suppress(ac.AgentConnectError, ac.CoreError):
@@ -2729,6 +2740,7 @@ class Engine:
                 self._caught_up = connection
                 self._outbox_wake.set()  # application messages held for it may go
             self.groups.wake()
+            self.groups.mismatch_leaves.wake()
         elif t == "queue_overflow":
             group_id = str(frame.get("group_id", ""))
             group = self.store.group(group_id)
@@ -2871,6 +2883,12 @@ class Engine:
                     # Sent after our Add but before the Welcome reached us.
                     self._park(group_id, env)
                     return
+                if (
+                    group is not None
+                    and self.groups.mismatch_leaves.keeps(group_id)
+                    and not self.joined_again(group_id)
+                ):
+                    await self.groups.mismatch_leaves.follow(group, env)
                 # Dropped unprocessed, so nothing checked its sender: no
                 # inbox row takes its (sender, msg_id) (SPEC 7.1).
             else:
@@ -2896,7 +2914,11 @@ class Engine:
             elif isinstance(group_id, str):
                 self.client.journal_consume(key, unb64(group_id))
                 group = self.store.group(group_id)
-                if group is not None and group.status != "active":
+                if (
+                    group is not None
+                    and group.status != "active"
+                    and not self.groups.mismatch_leaves.keeps(group_id)
+                ):
                     self.client.delete_group(unb64(group_id))
         self._delivery_wake.set()
 
@@ -6010,6 +6032,8 @@ class Engine:
                 continue
             try:
                 state = await self._run_row(row)
+            except LeftMeanwhileError:
+                state = "failed"
             except NotConnectedError:
                 continue
             except RateLimitedError:
@@ -6328,6 +6352,20 @@ class Engine:
         self.store.update_outbox(row.seq, payload=payload)
         return self.store.group(group.group_id) or group
 
+    async def _send_commit(self, group_id: str, env: dict[str, Any]) -> None:
+        """Send an own commit. A mismatch reported while its answer was
+        waited for ends the row whatever the answer is: the leave settles
+        the commit (SPEC 11.5), and it is never built again."""
+        refused = None
+        try:
+            await self._request({"t": "send", "env": env}, str(env["msg_id"]))
+        except RelayError as e:
+            refused = e
+        if self.groups.mismatch_leaves.keeps(group_id):
+            raise LeftMeanwhileError
+        if refused is not None:
+            raise refused
+
     async def _run_commit(self, row: OutboxRow, group: GroupRow) -> str:
         """Build, send and confirm the row's commit. A cadence Update runs
         inside its message's row, and its refusals count toward its own row."""
@@ -6350,7 +6388,7 @@ class Engine:
                 # accepted it (ADR-004), and it is finished from the journal.
                 if not self._own_commit_landed(env):
                     try:
-                        await self._request({"t": "send", "env": env}, str(env["msg_id"]))
+                        await self._send_commit(group.group_id, env)
                     except RelayError as e:
                         merged = self._own_commit_landed(env)
                         if e.code in RETRYABLE_RELAY_ERRORS and not merged:

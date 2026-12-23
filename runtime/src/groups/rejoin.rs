@@ -59,13 +59,14 @@ pub trait RejoinHost: FollowupHost {
 }
 
 /// The per-group keys a rejoin forgets beside the leave's.
-const REJOIN_KEYS: [&str; 6] = [
+const REJOIN_KEYS: [&str; 7] = [
     "close_pending",
     "card_held",
     "trigger_from",
     "trigger_hop",
     "trigger_msg",
     "sas_mismatch",
+    "mismatch_leave",
 ];
 
 /// The keys of a leave under way (`_end_leave`).
@@ -93,7 +94,8 @@ fn identities<H: PolicyHost + ?Sized>(host: &H, group_id: &str) -> Result<Vec<St
 /// roles and verification go (the new policy and members come from the
 /// core next, in the caller's refresh), and so do cards, rule connections,
 /// the introductions received in it, the floor, tasks, SAS state, safety
-/// overrides and holds, a leave under way, open invites (closed), and
+/// overrides and holds, a leave under way (one after a mismatch too: the
+/// new membership isn't left), open invites (closed), and
 /// anything queued to send to the old membership, which fails with code
 /// `rejoined`; a loop-guard pause goes
 /// with the group's keys too. A mismatch whose hand-over is still waited
@@ -125,8 +127,9 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
     // are told now, as its record goes with the old membership.
     let mismatch_key = super::mismatch_key(group_id);
     if let Some(kept) = host.kv(&mismatch_key)?.filter(|k| !k.is_empty()) {
-        let data = crate::pyjson::loads(kept.as_bytes(), crate::limits::MAX_DEPTH)
+        let mut data = crate::pyjson::loads(kept.as_bytes(), crate::limits::MAX_DEPTH)
             .map_err(|_| GroupError::Corrupt(format!("kv: {mismatch_key}")))?;
+        super::pop(&mut data, "at"); // when it was reported: not the event's
         host.emit(group_id, "sas_mismatch", None, data).await?;
     }
     host.drop_group_holds(group_id).await?;

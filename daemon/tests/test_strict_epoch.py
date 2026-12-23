@@ -174,18 +174,22 @@ async def test_a_refused_commit_retries_rather_than_mark_the_group(engine: Engin
     assert group.out_of_sync_reason == "commit_rejected"
 
 
-async def test_a_leave_proposal_isnt_sent_under_epoch_0(engine: Engine) -> None:
-    """The SAS mismatch's own leave proposal carries the epoch the relay and
-    the members check it against: a read that may pass sends none, as a
-    proposal the core can't make sends none. The epoch is read first, so
-    the core makes no proposal that isn't sent."""
+async def test_a_leave_proposal_isnt_sent_under_epoch_0(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The leave proposal after a SAS mismatch carries the epoch the relay
+    and the members check it against: while the epoch can't be read, none is
+    made. The epoch is read first, so the core makes no proposal that isn't
+    sent, and the leave stays under way."""
     group = engine.store.group(GROUP)
     assert group is not None
-    frames = lambda: [  # noqa: E731
-        r for r in engine.store.outbox() if r.kind == "frame"
-    ]
-    before = len(frames())
+    leaves = engine.groups.mismatch_leaves
+    engine.store.update_group(GROUP, status="left")
+    leaves.begin(GROUP, engine.now())
+    monkeypatch.setattr(engine, "drained", lambda: True)
+    # Someone else owns the group: the leave needs no hand-over.
+    monkeypatch.setattr(engine.groups, "owner_must_transfer", lambda _gid: False)
     _read(engine, "transient")
-    engine.groups._propose_own_leave(group.group_id)
-    assert len(frames()) == before, "nothing sent under epoch 0"
+    await leaves.step()
     assert cast("Any", engine.client).proposed == [], "no proposal made"
+    assert leaves.keeps(GROUP), "tried again later"

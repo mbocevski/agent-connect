@@ -85,8 +85,8 @@ impl Drop for Claimed<'_> {
 
 /// The hand-over's wait on the node: the link, and the core under the
 /// client lock for each call alone.
-struct HandOverNode<'n, T: Transport + 'static, M: Timer + 'static> {
-    node: &'n Node<T, M>,
+pub(super) struct HandOverNode<'n, T: Transport + 'static, M: Timer + 'static> {
+    pub(super) node: &'n Node<T, M>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> HandOverNode<'_, T, M> {

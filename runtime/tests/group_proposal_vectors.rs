@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use agentconnect_runtime::commit::Refusal;
 use agentconnect_runtime::groups::proposal::{ProposalHost, run_proposal};
+use agentconnect_runtime::outbox::Refused;
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{BoxFuture, Ran, Stop};
 use agentconnect_runtime::store::GroupRow;
@@ -42,6 +43,7 @@ fn py_bool(b: bool) -> &'static str {
 struct Host<'a> {
     case: &'a Value,
     mailbox: String,
+    group_id: String,
     calls: Mutex<Vec<String>>,
     taken: Mutex<std::collections::BTreeMap<&'static str, usize>>,
 }
@@ -111,19 +113,26 @@ impl ProposalHost for Host<'_> {
             .collect())
     }
 
-    fn propose_leave(&self, group_id: &str) -> Result<Option<Vec<u8>>, Stop> {
+    fn propose_leave(&self, group_id: &str) -> Result<Option<(Vec<u8>, i64)>, Stop> {
         self.call(format!("propose_leave:{group_id}"));
         match self.case["propose"].as_str().unwrap() {
             "refused" => Ok(None),
             "transient" => Err(Stop::Transient),
-            _ => Ok(Some(
-                agentconnect_core::encoding::b64_decode(
+            _ => {
+                let proposal = agentconnect_core::encoding::b64_decode(
                     self.case["proposal"].as_str().unwrap(),
                     "proposal",
                 )
-                .unwrap(),
-            )),
+                .unwrap();
+                // The Python reads the epoch next, with nothing in between.
+                Ok(Some((proposal, self.epoch(group_id)?)))
+            }
         }
+    }
+
+    /// Never on the Python's one loop: `node/mismatch_leave/tests.rs` has it.
+    fn left_epoch(&self, _group_id: &str, _epoch: i64) -> Result<bool, Stop> {
+        Ok(false)
     }
 
     fn new_msg_id(&self) -> Result<String, Stop> {
@@ -157,6 +166,11 @@ impl ProposalHost for Host<'_> {
         Box::pin(async move { out })
     }
 
+    fn refused(&self, seq: i64, code: &str) -> Refused {
+        self.call(format!("refused_for_now:{seq}:{}:{code}", self.group_id));
+        Refused::Postpone
+    }
+
     fn on_group_refused<'a>(
         &'a self,
         group_id: &'a str,
@@ -173,7 +187,9 @@ fn outcome(ran: Result<Ran, Stop>) -> String {
         Ok(Ran::Done) => "done".into(),
         Ok(Ran::Failed(code)) => code,
         Err(Stop::NotConnected) => "raises:NotConnectedError".into(),
-        Err(Stop::Transient) => "raises:CoreError".into(),
+        // The core's `CoreError` and the relay's "not now"
+        // (`TransientError`) are one here.
+        Err(Stop::Transient) => "raises:transient".into(),
         Err(other) => format!("{other:?}"),
     }
 }
@@ -216,6 +232,7 @@ fn a_leave_proposal_runs_as_the_python_runs_it() {
         let host = Host {
             case: &case["case"],
             mailbox: v["mailbox"].as_str().unwrap().to_owned(),
+            group_id: group_id.into(),
             calls: Mutex::default(),
             taken: Mutex::default(),
         };
@@ -239,7 +256,11 @@ fn a_leave_proposal_runs_as_the_python_runs_it() {
             .map(|c| c.as_str().unwrap().to_owned())
             .collect();
         assert_eq!(*host.calls.lock().unwrap(), want, "{case}");
-        assert_eq!(outcome(ran), case["outcome"].as_str().unwrap(), "{case}");
+        let want = match case["outcome"].as_str().unwrap() {
+            "raises:CoreError" | "raises:TransientError" => "raises:transient",
+            other => other,
+        };
+        assert_eq!(outcome(ran), want, "{case}");
     }
 }
 
@@ -255,6 +276,7 @@ fn an_odd_stored_payload_is_read_as_the_python_reads_it() {
     let host = Host {
         case: &case,
         mailbox: "mbox".into(),
+        group_id: "g".into(),
         calls: Mutex::default(),
         taken: Mutex::default(),
     };

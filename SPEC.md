@@ -153,7 +153,9 @@ what it does not protect against.
   immediately before its next send. This renews post-quantum forward secrecy and
   post-compromise security. A ceremony message (§11.2) is not a send that
   triggers it. While the instance takes part in a SAS run it defers a due
-  Update, but for at most 600 s in total (§11.3).
+  Update, but for at most 600 s in total (§11.3). An instance that is leaving
+  after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
+  triggers none.
 
 ### 3.2 Extension codepoints
 
@@ -1481,6 +1483,13 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   the sender MUST resend the same bytes under the same `msg_id` rather than
   build a new commit: `msg_id` is idempotent, so a commit that was already
   accepted is not fanned out twice.
+  - *Exception, only for an instance leaving after a SAS mismatch (§11.5):*
+    when it sends its pending commit again because it never learned the first
+    answer, an `error` for that repeat doesn't discard the commit. The relay
+    forgets a `msg_id` in time, so it may refuse a commit it accepted. The
+    group's messages decide instead: the commit's own copy confirms it, and
+    another member's commit at that epoch replaces it. An `error` for a first
+    send discards the commit as above.
 
 - **On `epoch_conflict`,** the sender MUST discard its pending commit, process
   the winning commit from its queue, and then rebuild and resend its own
@@ -2073,7 +2082,7 @@ Notes on the table:
   member as `owner` ("Owner transfer" above), then leaves as a plain
   member. One of several instances of the owner's identity may leave
   freely. An owner leaving after a SAS mismatch (§11) transfers ownership
-  the same way before it deletes its state. A sole remaining member, owner
+  the same way before it leaves. A sole remaining member, owner
   or not, only deletes its local state, and SHOULD release the group at the
   relay (`group.delete`, §8.3).
 - **Deleting a group's state.** When an instance deletes a group's state
@@ -3090,26 +3099,51 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   persist across epochs anyway (trust states, below), and a fork that
   starts after e can split the two members but not put someone between
   them.
-- **Codes differ.** If the human answers that the codes differ, the
-  instance MUST leave the group and raise a `sas_mismatch` alert. A member
-  that isn't the owner's last instance sends a leave proposal (§9.2) and
-  deletes its local state. The owner's last instance, which may not
-  propose its own removal, MUST first attempt an ownership transfer (§9.2):
-  a commit whose GroupContextExtensions proposal carries the full extension
-  set with `owner` set to the lowest-index admin, or if there is none the
-  lowest-index other member. It sends that commit, waits a short bounded
-  time for the relay's confirmation (the reference daemon waits 10 s), and
-  then deletes its local state whatever the outcome, reporting in the alert
-  whether the transfer was confirmed. If it was, the former owner is a
-  plain member and its leaf is removed under the normal §9.2 rules (it
-  SHOULD send a leave proposal first). A sole member only deletes its
-  state. The mismatch action offered from a waiting run or at a warning
-  count of 2 leads here too.
+- **Codes differ.** If the human answers that the codes differ, the instance
+  MUST leave the group and raise a `sas_mismatch` alert. A member that isn't
+  the owner's last instance sends a leave proposal (§9.2) and keeps proposing
+  until its removal is committed (below). The owner's last instance, which
+  may not propose its own removal, MUST first attempt an ownership transfer
+  (§9.2): a commit whose GroupContextExtensions proposal carries the full
+  extension set with `owner` set to the lowest-index admin, or if there is
+  none the lowest-index other member. It sends that commit, waits a short
+  bounded time for the relay's confirmation (the reference daemon waits 10
+  s), and reports in the alert whether the transfer was confirmed. If it was,
+  the former owner is a plain member and leaves like one (below). If not, it
+  deletes its local state at once. A sole member only deletes its state. The
+  mismatch action offered from a waiting run or at a warning count of 2 leads
+  here too.
   The instance MUST record durably that it left before it waits for that
   confirmation. From then on it neither sends to the group nor passes on
   anything from it, and a stop or a crash during the wait undoes nothing:
   at the next start it deletes the group's state and raises the alert, with
   the transfer as not confirmed.
+- **Leaving after a mismatch.** A leave proposal ends with its epoch, and a
+  relay can refuse or lose it. So the instance keeps the group's MLS state,
+  and nothing else of the group, for the leave alone:
+  - Right before its first proposal it SHOULD send `control.leave` (§9.2),
+    which only informs the members. It sends nothing else but the proposal,
+    and before that a commit of its own from before the report whose answer
+    it never learned (§8.3).
+  - It proposes its removal once in an epoch, and again after each commit it
+    merges and after an answer that may pass or none.
+  - It processes the group's commits with every check of §7.1 and §9.2. It
+    opens no application message, and nothing it receives reaches the agent
+    (how the leave stands is part of the group's details in the local API,
+    which the agent can read). A
+    message of an epoch that has ended changes nothing.
+  - It MUST delete the state once its removal is committed, and at the latest
+    24 hours after the report by its own clock. Nothing extends this, a
+    restart included; an instance that starts after it deletes the state
+    before it connects.
+  - It MUST also delete the state when it can't follow the group: a commit of
+    its epoch that it rejects (one relabelled with another sender, §7.1,
+    only drops that copy), or one of a later epoch.
+  - If it becomes the owner's last instance meanwhile, it attempts one
+    ownership transfer as above, and deletes the state if that isn't
+    confirmed.
+  - It MUST tell its human how the leave ended. If the removal wasn't
+    committed, the other members may still count it as one of them.
 - A mismatch means the views may be forked. A transfer from a forked view
   only reaches that view: the real group then keeps the departed instance
   as its owner, no policy change or removal of it can pass, and its members
