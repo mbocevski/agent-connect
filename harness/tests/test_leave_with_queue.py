@@ -20,23 +20,33 @@ Cut = Callable[[Node], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
 
 
-async def queue_offline_and_leave(
-    group: GroupFixture, partition: Cut, heal: Cut, n: int
+async def queue_and_leave(
+    group: GroupFixture, malicious_relay: Proxy, n: int
 ) -> tuple[list[Node], str]:
-    """A group of ``n`` whose first member, the one to commit a leave, queues
-    two messages while it is cut off; the last member leaves meanwhile, so
-    the leave finds the messages queued once the first is back. Any member
-    between them stays cut off: it would commit the leave in the first one's
-    place once that one's time for it is over."""
+    """A group of ``n`` whose first member, the one to commit a leave, has
+    two messages queued when the last member's leave reaches it: they wait
+    behind an earlier one, whose ``accepted`` the relay holds back until the
+    leave is there. No time passes, so no other member commits the leave."""
     nodes, gid = await group(n)
     first, leaver = nodes[0], nodes[-1]
-    for node in nodes[:-1]:
-        await partition(node)
+    await first.idle()
+    held: list[Frame] = []
+
+    def hold(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "accepted" and not held:
+            held.append(frame)
+            return []
+        return [frame]
+
+    malicious_relay(first).server_filters.append(hold)
+    await first.send(gid, {"text": "zero"})
+    await first.wait(lambda: bool(held))
+    assert await leaver.wait_texts(gid, 1) == ["zero"]
     await first.send(gid, {"text": "one"})
     await first.send(gid, {"text": "two"})
     assert await leaver.leave(gid) == {"status": "leaving"}
-    await leaver.idle()
-    await heal(first)
+    await first.wait(lambda: bool((first.group_info(gid) or {})["pending_leaves"]))
+    await malicious_relay(first).inject(held[0])
     return nodes, gid
 
 
@@ -45,32 +55,30 @@ def left(node: Node, gid: str) -> bool:
 
 
 async def test_messages_queued_before_a_leave_arrive_after_it(
-    group: GroupFixture, partition: Cut, heal: Cut, cluster: Cluster
+    group: GroupFixture, malicious_relay: Proxy, cluster: Cluster
 ) -> None:
-    (a, b, c), gid = await queue_offline_and_leave(group, partition, heal, 3)
+    (a, b, c), gid = await queue_and_leave(group, malicious_relay, 3)
     await c.wait(lambda: left(c, gid))
-    await a.idle()
-    await heal(b)
-    assert await b.wait_texts(gid, 2) == ["one", "two"]
+    assert await b.wait_texts(gid, 3) == ["zero", "one", "two"]
     # The node goes on sending, and nothing came twice.
     await a.send(gid, {"text": "three"})
-    assert await b.wait_texts(gid, 3) == ["one", "two", "three"]
-    assert c.adapter.texts(gid) == [], "it had left"
+    assert await b.wait_texts(gid, 4) == ["zero", "one", "two", "three"]
+    assert c.adapter.texts(gid) == ["zero"], "it had left"
     assert a.human_events(gid, "send_failed") == []
     assert len((a.group_info(gid) or {})["members"]) == len(cluster.nodes) - 1
 
 
 async def test_messages_nobody_is_left_to_receive_fail_and_are_told(
-    group: GroupFixture, partition: Cut, heal: Cut
+    group: GroupFixture, malicious_relay: Proxy
 ) -> None:
-    (a, b), gid = await queue_offline_and_leave(group, partition, heal, 2)
+    (a, b), gid = await queue_and_leave(group, malicious_relay, 2)
     await b.wait(lambda: left(b, gid))
     await a.idle()
     await a.wait(lambda: len(a.human_events(gid, "send_failed")) == 2)
     failed = a.human_events(gid, "send_failed")
     assert [e["code"] for e in failed] == ["no_recipients"] * 2
     assert len({e["msg_id"] for e in failed}) == 2
-    assert b.adapter.texts(gid) == []
+    assert b.adapter.texts(gid) == ["zero"]
     assert (a.group_info(gid) or {})["status"] == "active"
 
 
