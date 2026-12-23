@@ -378,6 +378,37 @@ impl Sql {
     }
 }
 
+/// An injected failure of `SqlCipherStorage::checkpoint`, compiled into
+/// this crate's unit tests only (as `data_dir`'s `lock_faults`): the next
+/// call on this thread fails instead of reaching the database.
+#[cfg(all(test, feature = "native"))]
+pub(crate) mod checkpoint_fault {
+    use std::cell::Cell;
+
+    use super::StorageError;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail the next call on this thread.
+    pub(crate) fn arm() {
+        ARMED.set(true);
+    }
+
+    /// Whether the failure still waits for a call.
+    pub(crate) fn armed() -> bool {
+        ARMED.get()
+    }
+
+    pub(super) fn take() -> Result<(), StorageError> {
+        if ARMED.replace(false) {
+            return Err(StorageError::Backend("injected checkpoint failure".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Run `f` on `conn` with its busy timeout at 0, so it never waits for
 /// another connection, and the timeout as it was after: restored however
 /// `f` ends (an error, a panic). Left at 0, every write under contention
@@ -545,6 +576,8 @@ impl SqlCipherStorage {
     ///
     /// [`StorageError::Backend`] if SQLite fails.
     pub fn checkpoint(&self) -> Result<bool, StorageError> {
+        #[cfg(test)]
+        checkpoint_fault::take()?;
         let conn = match self.sql.conn.try_lock() {
             Ok(conn) => conn,
             // As `lock`: the transaction that panicked rolled back.

@@ -129,7 +129,7 @@ mod tests {
 
     use super::*;
     use crate::node::api::Caller;
-    use crate::node::holds::hold_inbound;
+    use crate::node::holds::{NodeHolds, hold_inbound};
     use crate::node::test_support::{Native, node_on, query};
     use crate::platform::{FakeClock, SqlValue, Storage as _, TokioTimer};
     use crate::store::{held as table, inbox, policy};
@@ -312,6 +312,83 @@ mod tests {
         assert_eq!(node.delivery_wakes(), wakes + 1, "woken once it committed");
         let again = node.approve_message(&human, &hid).unwrap_err();
         assert_eq!(again.status, 404, "{again:?}");
+    }
+
+    /// The size of the store's write-ahead log.
+    fn wal(dir: &tempfile::TempDir) -> u64 {
+        let log = format!("{}-wal", crate::data_dir::DAEMON_DB);
+        std::fs::metadata(dir.path().join(log)).unwrap().len()
+    }
+
+    /// A log of one page: its header, the page's and the page.
+    const ONE_PAGE: u64 = 32 + 24 + 4096;
+
+    /// A decided message's content leaves the write-ahead log at the
+    /// decision, whoever made it: nothing else may write, or run a
+    /// retention pass, for a long time. Only once its transaction has
+    /// committed, or the log would keep it.
+    #[tokio::test]
+    async fn every_decision_on_a_hold_empties_the_log() {
+        let (dir, node, group, clock) = fixture();
+        let node = Arc::new(node);
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+
+        let hid = hold(&node, &group, "m-1");
+        assert!(wal(&dir) > 0, "the hold is in the log");
+        node.approve_message(&human, &hid).unwrap();
+        assert_eq!(wal(&dir), 0, "approved");
+
+        let hid = hold(&node, &group, "m-2");
+        assert!(wal(&dir) > 0);
+        node.reject_message(&human, &hid).unwrap();
+        assert_eq!(wal(&dir), 0, "rejected");
+
+        hold_send(&node, &group);
+        assert!(wal(&dir) > 0);
+        node.withdraw_send("h-out").unwrap();
+        assert_eq!(wal(&dir), 0, "withdrawn");
+
+        hold(&node, &group, "m-3");
+        assert!(wal(&dir) > ONE_PAGE);
+        clock.advance(Duration::from_hours(1));
+        node.expire_held().unwrap();
+        // `held_expired`, metadata only, is marked handed on after that:
+        // one page.
+        assert!(wal(&dir) <= ONE_PAGE, "expired");
+
+        hold(&node, &group, "m-4");
+        node.transact(None, |t| {
+            crate::held::drop_group_holds(&NodeHolds::new(t), &group)?;
+            assert!(wal(&dir) > 0, "its transaction hasn't committed");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wal(&dir), 0, "the group ended");
+    }
+
+    /// Emptying the log is best effort: when it fails, the human's decision
+    /// stands and is answered as ever.
+    #[tokio::test]
+    async fn a_log_that_cant_be_emptied_never_undoes_the_decision() {
+        use crate::platform::storage::checkpoint_fault;
+        let (_dir, node, group, _) = fixture();
+        let hid = hold(&node, &group, "m-1");
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        checkpoint_fault::arm();
+        let approved = Value::from(&node.approve_message(&human, &hid).unwrap());
+        assert!(!checkpoint_fault::armed(), "the checkpoint failed");
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(
+            one(&node, "SELECT status FROM held WHERE msg_id = 'm-1'"),
+            SqlValue::Text("approved".into())
+        );
+        assert_eq!(
+            one(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+            SqlValue::Text("pending".into()),
+            "it goes to the adapters"
+        );
     }
 
     /// A rejected message is dropped: the peer isn't told, its inbox row is
