@@ -1843,17 +1843,16 @@ mod tests {
             Arc::new(crate::platform::TokioTimer),
             |cfg| cfg.a2a_card_keys_file = Some(keys_file.clone()),
         );
-        let file = keys_file.display().to_string();
         let warned: Vec<_> = logged
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.event == "card_key_not_used" && r.fields[0].1 == file)
-            .map(|r| (r.level, r.fields[1..].to_vec()))
+            .filter(|r| r.event == "card_key_not_used")
+            .map(|r| (r.level, r.fields.clone()))
             .collect();
         let entry = |n: u64, why: &str| {
             let fields = vec![
-                ("entry".to_owned(), json!(n)),
+                ("position".to_owned(), json!(n)),
                 ("reason".to_owned(), json!(why)),
             ];
             (tracing::Level::WARN, fields)

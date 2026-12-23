@@ -186,7 +186,7 @@ impl CardKeys {
             std::str::from_utf8(&text).map_err(|_| KeysError::Unreadable("not UTF-8".into()))?;
         let keys = Self::parse(text)?;
         for Unused { entry, reason } in &keys.unused {
-            tracing::warn!(file = %path.display(), entry, reason, "card_key_not_used");
+            tracing::warn!(position = entry, reason, "card_key_not_used");
         }
         Ok(keys)
     }
