@@ -33,6 +33,10 @@ use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::GroupRow;
 use crate::store::outbox::OutboxRow;
 
+/// Marks the row of a removal that takes a joiner out again whose join
+/// failed after its Add: beside the intent, which is the one of any removal.
+pub const UNDOES_JOIN: &str = "undoes_join";
+
 /// The scheduling state the worker drives ([`crate::outbox::Scheduler`]
 /// over the store).
 pub trait Sched {
@@ -143,6 +147,12 @@ pub trait WorkerHost: Sync {
     /// The store's.
     fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop>;
 
+    /// Whether an instance that the removal `intent` names is still in the
+    /// group; `None` if the host can't tell.
+    fn still_there(&self, _group_id: &str, _intent: &Json) -> Option<bool> {
+        None
+    }
+
     /// Emit an event about the group; `cause`, if any, names it (the
     /// Python's `emit(..., cause=...)`, from which its id comes), and is
     /// never part of its data.
@@ -231,6 +241,12 @@ pub trait RowFailedHost {
     /// The store's.
     fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Self::Error>;
 
+    /// Whether an instance that the removal `intent` names is still in the
+    /// group; `None` if the host can't tell.
+    fn still_there(&self, _group_id: &str, _intent: &Json) -> Option<bool> {
+        None
+    }
+
     /// Emit an event about the group, named by `cause` if any.
     fn emit<'a>(
         &'a self,
@@ -254,6 +270,10 @@ impl<H: WorkerHost + ?Sized> RowFailedHost for H {
 
     fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop> {
         WorkerHost::succession_failed(self, group_id, intent)
+    }
+
+    fn still_there(&self, group_id: &str, intent: &Json) -> Option<bool> {
+        WorkerHost::still_there(self, group_id, intent)
     }
 
     fn emit<'a>(
@@ -295,6 +315,12 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
     if row.kind == "commit" && code != BENIGN && !knock {
         let intent = intent.filter(|i| truthy(Some(i)));
         let kind = intent.and_then(|i| i.get("type"));
+        let undone = intent.filter(|_| truthy(row.payload.get(UNDOES_JOIN)));
+        let still_there = undone.and_then(|i| host.still_there(group_id, i));
+        if still_there == Some(false) {
+            // Whoever's join this was to undo is gone already: nothing failed.
+            return Ok(());
+        }
         if matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances") {
             // The removal that ends a rule's connection: the human hears.
             let identity = py_str(intent.and_then(|i| i.get("identity")));
@@ -310,7 +336,15 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         // Named by its row, as the Python names it (`cause=`): the event's
         // id comes from it, and it isn't part of the event.
         let cause = format!("outbox/{}", row.seq);
-        let data = json_object! {"intent": json_of(kind), "code": code};
+        let mut data = json_object! {"intent": json_of(kind), "code": code};
+        if still_there == Some(true)
+            && let Some(identity) = undone.and_then(|i| i.get("identity"))
+            && let Json::Object(members) = &mut data
+        {
+            // Nobody asked for this removal: the human hears whom it left in
+            // the group.
+            members.push(("still_member".into(), identity.clone()));
+        }
         host.emit(group_id, "commit_failed", Some(&cause), data)
             .await?;
     }

@@ -265,6 +265,28 @@ fn only_an_approving_request_with_its_invites_secret_builds() {
         .unwrap();
 }
 
+/// A revoke is stored before the invite's secret goes, and a crash can come
+/// between the two: the stored revoke alone keeps the Add from being built.
+#[test]
+fn an_approved_join_isnt_added_once_its_invite_is_revoked() {
+    for revoke in ["revoking", "revoked"] {
+        let (_dir, store) = open();
+        let host = Host {
+            secret: true,
+            ..Host::default()
+        };
+        store
+            .transaction(|tx| {
+                seed(tx, "approving", true)?;
+                invites::set_invite_status(tx, "inv1", revoke)?;
+                let e = build_add(&host, tx, GROUP, "r1").unwrap_err();
+                assert!(gone(&e), "{revoke}: {e:?}");
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_request_from_another_mailbox_expires_and_isnt_added() {
     let (_dir, store) = open();

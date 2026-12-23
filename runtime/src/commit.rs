@@ -239,7 +239,8 @@ pub trait CommitHost: Sync {
     /// The store's.
     fn approval(&self, request_id: &str) -> Result<Option<Approval>, Stop>;
 
-    /// When the invite `invite_id` expires, if it is kept.
+    /// When the invite `invite_id` expires; `None` once it is revoked,
+    /// confirmed by the relay or not, or no longer kept.
     ///
     /// # Errors
     ///
@@ -852,8 +853,9 @@ async fn commit_followups<H: CommitHost + ?Sized>(
             .invite_expires_at(&approval.invite_id)?
             .map_or(0, |e| e + JOIN_CLOSED_GRACE_SECS - WELCOME_MARGIN_SECS);
         if host.now() >= deadline {
-            // Checked before every try: a Welcome this late could reach a
-            // joiner that has stopped waiting.
+            // Checked before every try: a Welcome this late, or after the
+            // invite was revoked, could reach a joiner that has stopped
+            // waiting.
             host.welcome_failed(row.seq, group, intent, &approval)?;
             return Ok(Some(WELCOME_NOT_SENT));
         }

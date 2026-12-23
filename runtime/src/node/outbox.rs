@@ -548,6 +548,24 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         self.node.outbox_succession_failed(group_id, intent)
     }
 
+    /// As the core has the group now. A group this instance is no longer in
+    /// shows only who was there when it went.
+    fn still_there(&self, group_id: &str, intent: &Json) -> Option<bool> {
+        let Some(Json::Array(instances)) = intent.get("instances") else {
+            return None;
+        };
+        let members = App::new(self.node)
+            .core(group_id, |_, g| {
+                g.is_active().then(|| g.members()).transpose()
+            })
+            .ok()??;
+        Some(
+            members
+                .iter()
+                .any(|m| instances.contains(&Json::String(m.instance_id_hex()))),
+        )
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -1840,6 +1858,36 @@ pub(super) mod tests {
                 SqlValue::Integer(1),
                 SqlValue::Text("failed".into()),
             ]]
+        );
+    }
+
+    /// A removal that undoes a join fails in a group the core doesn't have:
+    /// the human hears of the failure, and not that the joiner is still there,
+    /// which nobody can tell.
+    #[tokio::test]
+    async fn a_failed_undo_claims_no_member_it_cant_see() {
+        let (_dir, node, _, _peer) = connected().await;
+        let gone = agentconnect_core::encoding::b64(b"a group the core never had");
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', '{gone}', '{}', 0)",
+                json!({
+                    "intent": {"type": "remove_instances", "identity": "joiner", "instances": ["jo-1"]},
+                    crate::worker::UNDOES_JOIN: true,
+                })
+            ),
+        );
+        step(&node).await;
+        assert_eq!(
+            query(
+                &node,
+                "SELECT data FROM events WHERE type = 'commit_failed'"
+            ),
+            [[SqlValue::Text(
+                r#"{"intent": "remove_instances", "code": "failed"}"#.into()
+            )]]
         );
     }
 

@@ -61,6 +61,7 @@ use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::invites::Approval;
 use crate::store::outbox::OutboxRow;
 use crate::store::{self, GroupRow, inbox, invites, membership, outbox};
+use crate::worker::UNDOES_JOIN;
 
 /// The intents a policy change commits (`POLICY_INTENTS`).
 const POLICY_INTENTS: [&str; 4] = ["policy", "owner", "role", "drop_roles"];
@@ -418,7 +419,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     }
 
     fn invite_expires_at(&self, invite_id: &str) -> Result<Option<i64>, Stop> {
-        self.stored(|tx| Ok(invites::invite(tx, invite_id)?.map(|i| i.expires_at)))
+        self.stored(|tx| {
+            let invite = invites::invite(tx, invite_id)?;
+            Ok(invite.filter(|i| !i.revoked()).map(|i| i.expires_at))
+        })
     }
 
     fn set_approval_status(&self, request_id: &str, status: &str) -> Result<(), Stop> {
@@ -985,17 +989,20 @@ fn fail_add(tx: &mut dyn Tx, request_id: &str) -> Result<(), StorageError> {
 
 /// The commit payload that removes `identity`'s `instance` again.
 fn removal(identity: &str, instance: &str) -> Json {
-    Json::Object(vec![(
-        "intent".into(),
-        Json::Object(vec![
-            ("type".into(), Json::String("remove_instances".into())),
-            ("identity".into(), Json::String(identity.to_owned())),
-            (
-                "instances".into(),
-                Json::Array(vec![Json::String(instance.to_owned())]),
-            ),
-        ]),
-    )])
+    Json::Object(vec![
+        (
+            "intent".into(),
+            Json::Object(vec![
+                ("type".into(), Json::String("remove_instances".into())),
+                ("identity".into(), Json::String(identity.to_owned())),
+                (
+                    "instances".into(),
+                    Json::Array(vec![Json::String(instance.to_owned())]),
+                ),
+            ]),
+        ),
+        (UNDOES_JOIN.into(), Json::Bool(true)),
+    ])
 }
 
 /// Whether that removal is queued already (`_undo_join`'s check, run again
@@ -1660,6 +1667,68 @@ mod tests {
             assert_eq!(ran, Ok(end), "{since_expiry} s after the expiry");
             assert_eq!(frames.len(), sent, "{since_expiry} s after the expiry");
         }
+    }
+
+    /// The approval `r1`'s status, and the instances whose removal waits.
+    fn approval_and_removals(node: &Memory) -> (String, Vec<String>) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                let status = store::invites::approval(tx, "r1")?.unwrap().status;
+                let removals = outbox::in_state(tx, "queued")?
+                    .iter()
+                    .filter_map(|row| row.payload.get("intent")?.get("instances"))
+                    .map(pyjson::dumps)
+                    .collect();
+                Ok((status, removals))
+            })
+            .unwrap()
+    }
+
+    /// A revoke ends the tries of a Welcome the relay refused for now, from
+    /// the moment it is stored, whether or not the relay confirmed it: the
+    /// approval fails and the instance the Add put in the group goes again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revoke_ends_the_tries_of_an_unsent_welcome() {
+        for revoke in ["revoking", "revoked"] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let seq = added_joiner(&node, &group, node.now_secs() + 3600);
+            write(&node, "UPDATE approvals SET instance_id = 'jo-1'");
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
+            assert_eq!((ran, sent.len()), (Err(Stop::Transient), 1), "{revoke}");
+            assert_eq!(
+                approval_and_removals(&node),
+                ("approving".into(), vec![]),
+                "{revoke}"
+            );
+            write(&node, &format!("UPDATE invites SET status = '{revoke}'"));
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            assert_eq!(ran, Ok(Ran::Failed("welcome_not_sent".into())), "{revoke}");
+            assert_eq!(sent, Vec::<Value>::new(), "{revoke}");
+            assert_eq!(
+                approval_and_removals(&node),
+                ("failed".into(), vec![r#"["jo-1"]"#.into()]),
+                "{revoke}"
+            );
+        }
+    }
+
+    /// A revoke doesn't touch a join whose Welcome the relay has taken: the
+    /// rest of its Add is done and the joiner stays.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revoke_leaves_a_join_whose_welcome_went() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = added_joiner(&node, &group, node.now_secs() + 3600);
+        write(&node, "UPDATE approvals SET instance_id = 'jo-1'");
+        write(&node, "UPDATE invites SET status = 'revoked'");
+        write(
+            &node,
+            "UPDATE outbox SET payload = json_set(payload, '$.welcome_sent', json('true'))",
+        );
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!((ran, sent), (Ok(Ran::Done), vec![]));
+        assert_eq!(approval_and_removals(&node), ("approved".into(), vec![]));
     }
 
     /// An epoch conflict, answered to the first send; the second is taken.
@@ -3021,7 +3090,13 @@ mod tests {
                 ),
             )
             .iter()
-            .map(|r| serde_json::from_str(cell(&r[0]).as_str().unwrap()).unwrap())
+            .map(|r| {
+                let mut row: Value = serde_json::from_str(cell(&r[0]).as_str().unwrap()).unwrap();
+                // The mark the Python runtime doesn't set: it only adds to
+                // what the human hears of a removal that fails.
+                row.as_object_mut().unwrap().remove(UNDOES_JOIN);
+                row
+            })
             .collect();
             assert_eq!(
                 Value::Array(commits),

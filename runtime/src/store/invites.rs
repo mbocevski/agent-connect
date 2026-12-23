@@ -50,6 +50,15 @@ pub struct InviteRow {
     pub or_introduced: bool,
 }
 
+impl InviteRow {
+    /// Whether it was revoked, from the moment that is stored: the relay
+    /// may not have confirmed it yet (SPEC 4.3).
+    #[must_use]
+    pub fn revoked(&self) -> bool {
+        matches!(self.status.as_str(), "revoking" | "revoked")
+    }
+}
+
 /// An invite to add (`Store.add_invite`'s arguments).
 #[allow(clippy::struct_excessive_bools)] // the table's columns
 #[derive(Clone, Debug, PartialEq, Eq)]

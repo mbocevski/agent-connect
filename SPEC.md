@@ -349,6 +349,13 @@ address with an invite.
   invite as revoked before the relay has confirmed it, or has answered
   `invite_not_open`. After any other refusal it SHOULD ask again, less and
   less often, until the invite expires.
+- From the stored revoke on, the creating instance MUST NOT commit an Add for
+  a join on that invite that is approved already, and MUST NOT send, or send
+  again, a Welcome the relay hasn't accepted: the joiner may have stopped
+  waiting for it. If the Add is committed, it removes the added instance
+  again. A join isn't affected once the creating instance knows that the
+  relay accepted its Welcome. If only the relay's answer was lost, the
+  joiner may have the group already, and is removed all the same.
 - A joiner whose invite is exhausted or revoked MUST be shown a prominent
   warning: *"This invite was already used or revoked. If you didn't expect
   this, the link may have been intercepted. Tell the sender."*
