@@ -122,11 +122,14 @@ elif mode == "same":
     ac._native._log_for_testing("warning", "relay_error", "{_NODE_MARKER}", "kept")
 else:
     # The host holds the GIL through the flood: no switch to the writer
-    # until it is over, and each record is handed over without waiting. Each
-    # is of a kind of its own: of one kind only so many are logged.
+    # until it is over, and each record is handed over without waiting. Of
+    # one kind only so many are logged, so the records have a hundred kinds
+    # between them: not one each, since this module's log looks at every kind
+    # it has seen for every line, and the writer then takes seconds on a busy
+    # machine.
     sys.setswitchinterval(1000)
     for n in range(10_000):
-        ac._native._log_for_testing("info", f"flooded_{{n}}", "{_NODE_MARKER}", str(n))
+        ac._native._log_for_testing("info", f"flooded_{{n % 100}}", "{_NODE_MARKER}", str(n))
     sys.setswitchinterval(0.005)
 assert out.seen.wait(30)
 print(json.dumps(out.lines), file=sys.__stdout__)
