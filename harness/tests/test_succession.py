@@ -135,6 +135,8 @@ async def forced(
         "owner": new_owner,
         "succession_round": before["succession_round"] + 1,
     }
+    # As a valid one does (SPEC 9.1): the votes alone decide.
+    after.pop("vote_seq", None)
     leaves = [m["leaf_index"] for m in core.members(raw(gid)) if m["identity"] == before["owner"]]
     assert leaves
     out = core._succession_commit_unchecked_for_testing(raw(gid), votes, leaves, canonical(after))
