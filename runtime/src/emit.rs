@@ -32,9 +32,15 @@ use sha2::{Digest, Sha256};
 
 use std::cell::RefCell;
 
+use crate::envelope::journal_key;
 use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
+
+#[cfg(feature = "native")]
+mod causing;
+#[cfg(feature = "native")]
+pub(crate) use causing::{causing, causing_in, with_causes};
 
 /// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
 /// safety policy's own, the rule set's shape, a knock until its group is
@@ -111,6 +117,43 @@ crate::redact::redacting_debug!(Event {
     hidden: [data],
 });
 
+/// What of a message is being handled.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    /// Its envelope, on the way to its effects.
+    Env,
+    /// Its effects, in their transaction.
+    Apply,
+    /// Its failure, recorded for good.
+    Failed,
+}
+
+/// What the events raised while a message is handled take their ids from:
+/// the message and the step. Nothing else can be one. An event whose id is
+/// recorded already is dropped as a repeat, so from a scope that comes back
+/// for something new, as a group's id does, events would be lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope(String);
+
+impl Scope {
+    /// The `step` of the message `msg_id` of `sender`, as the inbox keys it.
+    #[must_use]
+    pub fn new(sender: &str, msg_id: &str, step: Step) -> Self {
+        let step = match step {
+            Step::Env => "env",
+            Step::Apply => "apply",
+            Step::Failed => "failed",
+        };
+        Self(format!("{}/{step}", journal_key(sender, msg_id)))
+    }
+
+    /// The scope as an event's cause.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The message being handled, whose events take their ids from it in the
 /// order they are raised (`Engine._cause`, `Engine._causing`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,7 +163,8 @@ pub struct Causes {
 
 impl Causes {
     /// Events raised from now take their ids from `scope`, numbered from
-    /// zero. Returns what to [`Causes::restore`] after.
+    /// zero. Returns what to [`Causes::restore`] after. The runtime only
+    /// enters a [`Scope`].
     pub fn enter(&mut self, scope: &str) -> Option<(String, u64)> {
         self.current.replace((scope.to_owned(), 0))
     }

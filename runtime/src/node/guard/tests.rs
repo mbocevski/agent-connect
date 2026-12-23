@@ -85,7 +85,8 @@ fn group_row(node: &Native, group: &str) -> crate::store::GroupRow {
 /// Run one of the vectors' steps on the node, under a scope of its own, as
 /// each message's effects are: the events it raises take their ids from it.
 fn run(node: &Native, group: &str, max_turns: u64, step: &Value, at: &str) {
-    let scope = Some(at);
+    let scope = crate::emit::Scope::new("mb", at, crate::emit::Step::Apply);
+    let scope = Some(&scope);
     let text = |k: &str| step[k].as_str().unwrap().to_owned();
     match step["op"].as_str().unwrap() {
         "trip" => {

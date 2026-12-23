@@ -87,7 +87,7 @@ async fn a_refusal_does_what_the_python_records() {
                 "on_group_create_refused" => {
                     node.on_group_create_refused(gid, call["code"].as_str().unwrap())
                 }
-                _ => node.transact(Some(gid), |t| {
+                _ => node.transact(None, |t| {
                     let data = call["data"]
                         .as_object()
                         .unwrap()
@@ -141,4 +141,18 @@ async fn a_refusal_does_what_the_python_records() {
         assert_eq!(quota, recorded["relay_quota_until"], "{}", case["name"]);
         node.stop().await;
     }
+}
+
+/// A group the relay lost twice, rejoined in between: the human hears of it
+/// both times.
+#[tokio::test]
+async fn a_group_refused_again_after_a_rejoin_is_told_again() {
+    let (_dir, node, group) = node();
+    for _ in 0..2 {
+        write(&node, "UPDATE groups SET out_of_sync = 0", &[]);
+        node.on_group_refused(&group, "unknown_group").unwrap();
+    }
+    let told = "SELECT COUNT(*) FROM events WHERE type = 'out_of_sync'";
+    assert_eq!(query(&node, told), [[SqlValue::Integer(2)]]);
+    node.stop().await;
 }

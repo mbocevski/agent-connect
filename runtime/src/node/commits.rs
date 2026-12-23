@@ -994,7 +994,7 @@ mod tests {
     use super::super::test_support::open_at;
     use crate::platform::TokioTimer;
 
-    use super::super::outbox::tests::{Memory, connected, next, query, say};
+    use super::super::outbox::tests::{Memory, connected, next, query, say, write};
     use super::super::test_support::open_at_keys;
     use super::*;
     use crate::inbound::Kind;
@@ -1002,6 +1002,7 @@ mod tests {
         ManualTimer, MemoryKeyStore, MemoryTransport, Peer, TokioSpawn, TransportError,
     };
     use crate::platform::{SqlValue, Storage as _};
+    use crate::receive;
 
     /// Queue a commit row for `intent`; its seq.
     fn queue_commit(node: &Memory, group: &str, intent: &str) -> i64 {
@@ -1191,6 +1192,46 @@ mod tests {
         assert_eq!(c.journal_confirms(&key), Ok(true));
         let other = crate::envelope::journal_key(&node.mailbox(), "another");
         assert_eq!(c.journal_confirms(&other), Ok(false));
+        node.stop().await;
+    }
+
+    /// The outbox and the inbound worker both finish an own commit: the
+    /// relay's answer and the commit's fan-out copy, or after a crash the
+    /// commit sent again and the journal's replay. Its effects are recorded
+    /// once, even if both saw that nothing had recorded it.
+    #[tokio::test]
+    async fn a_commit_two_tasks_finish_at_once_has_its_effects_once() {
+        let (_dir, node, group, _peer) = connected().await;
+        let c = Committer::new(&node);
+        let out = c
+            .core(&group, |c, g| g.update(c))
+            .map_err(Call::core_error)
+            .unwrap();
+        let key = crate::envelope::journal_key(&node.mailbox(), &out.msg_id);
+        let env = json!({
+            "kind": "commit", "sender": node.mailbox(), "msg_id": out.msg_id, "group_id": group,
+        });
+        let summary = c
+            .confirm_pending_commit(&group, &out.msg_id, &key, &Json::from(&env))
+            .unwrap();
+        let mut event = value(&summary);
+        event["type"] = "own_commit_confirmed".into();
+        receive::finish(&node, &env, &event, false, "receive")
+            .await
+            .unwrap();
+        // Messages counted since then.
+        write(&node, "UPDATE groups SET msgs_since_commit = 3");
+        // The other task looked before that, and goes on to the effects.
+        let state = node.apply_effects("confirm", &env, &event, false);
+        assert_eq!(state.as_deref(), Ok("done"));
+        let told = query(
+            &node,
+            "SELECT count(*) FROM events WHERE type = 'epoch_changed'",
+        );
+        assert_eq!(told[0][0], SqlValue::Integer(1));
+        let since = query(&node, "SELECT msgs_since_commit FROM groups");
+        assert_eq!(since[0][0], SqlValue::Integer(3), "not started again");
+        assert_eq!(c.journal_confirms(&key), Ok(false), "consumed");
         node.stop().await;
     }
 

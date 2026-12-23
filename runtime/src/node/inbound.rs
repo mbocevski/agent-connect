@@ -1044,6 +1044,39 @@ mod tests {
             ),
             [vec![SqlValue::Integer(1)]]
         );
+        // Rejoined, it is told of the next overflow, whose id the relay may
+        // have used before.
+        let told = "SELECT COUNT(*) FROM events WHERE type = 'out_of_sync'";
+        node.tx(|tx| {
+            tx.execute(
+                "UPDATE groups SET out_of_sync = 0, out_of_sync_reason = NULL",
+                &[],
+            )
+        })
+        .unwrap();
+        assert_eq!(crate::receive::dispatch_frame(&node, &frame).await, Ok(()));
+        assert_eq!(query(&node, told), [[SqlValue::Integer(2)]]);
+    }
+
+    /// A relay that sends malformed commits and overflow markers in turn: a
+    /// group out of sync is told once, not each time the reason changes.
+    #[tokio::test]
+    async fn a_relay_cant_have_a_group_told_out_of_sync_in_turns() {
+        use crate::node::test_support::{node, query};
+        use crate::platform::SqlValue;
+
+        let (_dir, node, group) = node();
+        for i in 0..20 {
+            let bad = json!({"t": "deliver", "env": {"kind": "commit", "group_id": group,
+                "msg_id": format!("b-{i}")}});
+            let overflow = json!({"t": "queue_overflow", "group_id": group,
+                "msg_id": format!("m-{i}"), "epoch": i, "lost": "handshake"});
+            for frame in [&bad, &overflow] {
+                assert_eq!(crate::receive::dispatch_frame(&node, frame).await, Ok(()));
+            }
+        }
+        let told = "SELECT COUNT(*) FROM events WHERE type = 'out_of_sync'";
+        assert_eq!(query(&node, told), [[SqlValue::Integer(1)]]);
     }
 
     /// A message that fails alone is recorded as failed and the relay's copy

@@ -430,7 +430,7 @@ pub trait JoinerHost {
     /// `body`'s, or the store's.
     fn apply(
         &self,
-        scope: Option<&str>,
+        scope: Option<&emit::Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure>;
     /// Ack the relay's message (`_ack`).
@@ -693,14 +693,8 @@ pub fn finish_welcome<H: JoinerHost + ?Sized>(
     let sender = sender.map_or_else(|| envelope::inbox_sender(env), str::to_owned);
     let msg_id = envelope::msg_id(env);
     let group_id = b64(gid);
-    let applied = host
-        .store()
-        .transaction(|tx| inbox::state(tx, &sender, &msg_id))
-        .map_err(emit::stored)?;
     let key = envelope::journal_key(&sender, &msg_id);
-    if applied.is_none() {
-        join_once(host, invite_id, gid, &group_id, (&sender, &msg_id), &key)?;
-    }
+    join_once(host, invite_id, gid, &group_id, (&sender, &msg_id))?;
     host.journal_consume(&key);
     failpoint(host, "welcome.after_consume")?;
     host.ack(&msg_id);
@@ -708,18 +702,27 @@ pub fn finish_welcome<H: JoinerHost + ?Sized>(
     Ok(group_id)
 }
 
-/// The join's effects, in one transaction (`_finish_welcome`'s body).
+/// The join's effects, in one transaction (`_finish_welcome`'s body), unless
+/// the Welcome is recorded already.
 fn join_once<H: JoinerHost + ?Sized>(
     host: &H,
     invite_id: &str,
     gid: &[u8],
     group_id: &str,
     (sender, msg_id): (&str, &str),
-    key: &str,
 ) -> Result<(), Failure> {
     let core = |e: CoreError| failing(Kind::Transient, e.kind().as_str());
-    let meta = host.group_meta(gid).map_err(core)?;
-    host.apply(Some(&format!("{key}/apply")), &mut |t| {
+    let scope = emit::Scope::new(sender, msg_id, emit::Step::Apply);
+    host.apply(Some(&scope), &mut |t| {
+        let mut applied = false;
+        t.stored(&mut |tx| {
+            applied = inbox::state(tx, sender, msg_id)?.is_some();
+            Ok(())
+        })?;
+        if applied {
+            return Ok(());
+        }
+        let meta = host.group_meta(gid).map_err(core)?;
         let now = host.now();
         // The core joined only a group this join named as its rejoin, or
         // one this daemon had no record of (SPEC §9.1).

@@ -36,6 +36,7 @@ use super::introductions::IntroHost;
 use super::tx::InTx;
 use crate::commit::own_confirmed_key;
 use crate::effects::{self, Effects};
+use crate::emit::{Scope, Step};
 use crate::envelope;
 use crate::forkwatch::{self, ForkHost};
 use crate::freshness;
@@ -636,7 +637,8 @@ fn fork_failure(group_id: &str, e: &forkwatch::Error) -> Failure {
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `_apply` of a message's effects: `body` in one transaction, under
     /// the message's `/apply` scope; `None` from it (the effects would
-    /// suspend) rolls it back (`BodySuspendedError`).
+    /// suspend) rolls it back (`BodySuspendedError`). A message recorded
+    /// already keeps its state, and `body` doesn't run.
     fn apply(
         &self,
         path: &str,
@@ -649,8 +651,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             text(env, "sender"),
             text(env, "msg_id"),
         );
-        let scope = format!("{}/apply", envelope::journal_key(sender, msg_id));
+        let scope = Scope::new(sender, msg_id, Step::Apply);
         self.transact(Some(&scope), |t| {
+            // Recorded since the caller looked: the outbox and the inbound
+            // worker may both finish an own commit. Its effects are in.
+            if let Some(state) = t.stored(|tx| inbox::state(tx, sender, msg_id))? {
+                return Ok(state);
+            }
             let applying = Applying {
                 t,
                 env,
@@ -812,10 +819,7 @@ mod tests {
             "SELECT type, event_id FROM events WHERE type = 'relay_misbehaviour'",
         );
         let mut causes = emit::Causes::default();
-        causes.enter(&format!(
-            "{}/apply",
-            envelope::journal_key("mb-peer", "m-1")
-        ));
+        causes.enter(Scope::new("mb-peer", "m-1", Step::Apply).as_str());
         let reason = Json::Object(vec![("reason".into(), Json::String("r".into()))]);
         let id = emit::event_id(
             Some(&group),

@@ -17,15 +17,29 @@
 //!   quota counts as a rule's cap reached (`relay_quota_reached`).
 //!
 //! Each runs in one transaction of its own: the group's row and the events
-//! go together, or not at all. `runtime-group-refusals.json` pins them.
+//! go together, or not at all. None is a scope for the events' ids: a group
+//! can be refused again after a rejoin, and that is another event.
+//! `runtime-group-refusals.json` pins them.
 
 use super::Node;
 use super::api::hosts::ApiHost;
 use super::tx::InTx;
 use crate::inbound::Failure;
-use crate::platform::{Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::{groups, knocks, membership};
+
+/// The row of `group_id`, out of sync for `reason`.
+fn set_out_of_sync(tx: &mut dyn Tx, group_id: &str, reason: &str) -> Result<(), StorageError> {
+    membership::update(
+        tx,
+        group_id,
+        &[
+            ("out_of_sync", Json::Bool(true)),
+            ("out_of_sync_reason", Json::String(reason.to_owned())),
+        ],
+    )
+}
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Mark `group_id` out of sync for `reason` (`mark_out_of_sync`): its
@@ -42,16 +56,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         cause: Option<&str>,
         data: Vec<(String, Json)>,
     ) -> Result<(), Failure> {
-        t.stored(|tx| {
-            membership::update(
-                tx,
-                group_id,
-                &[
-                    ("out_of_sync", Json::Bool(true)),
-                    ("out_of_sync_reason", Json::String(reason.to_owned())),
-                ],
-            )
-        })?;
+        t.stored(|tx| set_out_of_sync(tx, group_id, reason))?;
         // Messages that waited for a commit fail now.
         t.wake_outbox();
         let mut fields = vec![("reason".to_owned(), Json::String(reason.to_owned()))];
@@ -61,7 +66,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// [`Self::mark_out_of_sync`] in a transaction of its own, for the hosts
     /// that mark a group outside one (the receive path's, the frames' and
-    /// the commits').
+    /// the commits'). The relay brings most of these about, as often as it
+    /// likes and in any order, so a group is told out of sync once until it is
+    /// rejoined: one that is already only takes the new reason. Without a
+    /// `cause` the event gets an id of this node's own, never one from `data`,
+    /// which the relay chose.
     ///
     /// # Errors
     ///
@@ -73,8 +82,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         cause: Option<&str>,
         data: Vec<(String, Json)>,
     ) -> Result<(), Failure> {
-        self.transact(Some(group_id), |t| {
-            Self::mark_out_of_sync(t, group_id, reason, cause, data)
+        self.transact(None, |t| {
+            let group = t.stored(|tx| groups::get(tx, group_id))?;
+            if group.is_some_and(|g| g.out_of_sync) {
+                return t.stored(|tx| set_out_of_sync(tx, group_id, reason));
+            }
+            let own = self.try_new_msg_id().map(|id| format!("{reason}/{id}"));
+            Self::mark_out_of_sync(t, group_id, reason, cause.or(own.as_deref()), data)
         })
     }
 
@@ -85,7 +99,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The store's.
     pub(super) fn on_group_refused(&self, group_id: &str, code: &str) -> Result<(), Failure> {
-        self.transact(Some(group_id), |t| {
+        self.transact(None, |t| {
             let Some(group) = t.stored(|tx| groups::get(tx, group_id))? else {
                 return Ok(());
             };
@@ -123,7 +137,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         group_id: &str,
         code: &str,
     ) -> Result<(), Failure> {
-        self.transact(Some(group_id), |t| {
+        self.transact(None, |t| {
             let Some(group) = t.stored(|tx| groups::get(tx, group_id))? else {
                 return Ok(());
             };

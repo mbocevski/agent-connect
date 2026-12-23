@@ -319,7 +319,7 @@ where
     /// told once it commits. A node that stopped runs nothing.
     fn apply(
         &self,
-        scope: Option<&str>,
+        scope: Option<&emit::Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         let node = self.node.get().ok_or_else(super::inbound::stopped)?;
@@ -793,13 +793,14 @@ mod tests {
             )
         };
         let before = capabilities();
-        let failed = host.apply(Some("k/apply"), &mut |t| {
+        let scope = crate::emit::Scope::new("mb", "k", crate::emit::Step::Apply);
+        let failed = host.apply(Some(&scope), &mut |t| {
             t.send_capabilities(&group)?;
             Err(super::super::inbound::stopped())
         });
         assert!(failed.is_err());
         assert_eq!(capabilities(), before, "a body that fails keeps nothing");
-        host.apply(Some("k/apply"), &mut |t| {
+        host.apply(Some(&scope), &mut |t| {
             t.refresh(&group)?;
             t.send_capabilities(&group)?;
             t.send_card(&group, &["ac:v0:owner"])

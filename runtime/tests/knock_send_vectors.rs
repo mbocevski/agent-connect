@@ -424,7 +424,7 @@ impl KnockSender for Host {
     }
     fn apply(
         &self,
-        _: Option<&str>,
+        _: Option<&agentconnect_runtime::emit::Scope>,
         _: &mut dyn FnMut(&dyn agentconnect_runtime::welcome::JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         unreachable!("no Welcome comes here")
