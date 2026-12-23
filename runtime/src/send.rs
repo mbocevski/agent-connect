@@ -502,8 +502,9 @@ fn check_sealable<H: AppHost + ?Sized>(
     Ok(None)
 }
 
-/// How many commits in a row may merge just before a message is sealed until
-/// its run puts it off.
+/// How many commits may merge just before a message is sealed, in one run,
+/// until the run puts it off. They aren't tries of the message: they never
+/// fail it.
 const MAX_OVERTAKEN: u32 = 8;
 
 /// Seal and send an application message's row (`_run_app`).

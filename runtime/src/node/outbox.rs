@@ -1274,6 +1274,37 @@ pub(super) mod tests {
         assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
     }
 
+    /// Such commits aren't tries: a message the relay refused once, which as
+    /// many of them as a run takes then overtake, is still sent.
+    #[tokio::test]
+    async fn commits_before_the_seal_dont_use_up_a_refused_messages_tries() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        let mut sealed_in = Vec::new();
+        {
+            let run = step(&node);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    () = &mut run => break,
+                    frame = next(&mut peer) => {
+                        let epoch = frame["env"]["epoch"].as_u64().unwrap();
+                        sealed_in.push(epoch);
+                        if sealed_in.len() == 1 {
+                            commit_after_each_epoch_read(&node, &group, 7);
+                            say(&peer, &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": epoch + 1}));
+                        } else {
+                            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        assert_eq!(sealed_in, [sealed_in[0], sealed_in[0] + 7]);
+    }
+
     /// Commits that merge before every seal don't keep the run going for
     /// good: the message is put off after a while, not failed.
     #[tokio::test]
