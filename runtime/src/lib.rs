@@ -50,6 +50,8 @@
 //! (`agentconnect_core::db::init_sqlite`).
 
 #![warn(clippy::pedantic, missing_docs)]
+// No read of the process's environment outside the tests (clippy.toml).
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 // The config's JSON form (config::Config::to_json) is one json! literal.
 #![recursion_limit = "256"]
 

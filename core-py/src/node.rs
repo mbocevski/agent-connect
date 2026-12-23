@@ -33,6 +33,7 @@ use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::identity::IdentityError;
 use agentconnect_runtime::node::{Node as RustNode, NodeError, Options, STOP_FLUSH};
+use agentconnect_runtime::platform::proxy::Env;
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
     url_origin,
@@ -406,9 +407,11 @@ impl Opening<'_> {
             keystore_kind: "volatile",
             backoff_rng: None,
         };
+        let proxy_env = Env::of(self.environ);
         let opened = py.detach(|| {
             let _entered = rt().enter();
-            let transport = NativeTransport::for_relay(&config.relay_url).map_err(Err)?;
+            let transport =
+                NativeTransport::for_relay(&config.relay_url, proxy_env).map_err(Err)?;
             let (timer, transport) = (Arc::new(timer), Arc::new(transport));
             match keys {
                 Some(keys) => RustNode::open(&config, keys, clock, timer, transport, options),
@@ -513,7 +516,9 @@ impl Node {
     /// root-owned file gave them (`root_owned`). The host vouches for
     /// `root_owned`, which standing rules need: it is a fact of the file as
     /// the host read it, and the node has only the tables. A later look at
-    /// `config_path` could find another file put there since.
+    /// `config_path` could find another file put there since. The relay's
+    /// proxy is the one `environ` names too, for as long as the node is open:
+    /// the process's own environment isn't read for it.
     ///
     /// Its keys are in the keystore the config names (`daemon.keystore`),
     /// opened once the data directory's lock is held, which is taken only

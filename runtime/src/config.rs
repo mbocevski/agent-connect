@@ -578,6 +578,10 @@ fn abspath_in(path: &Path, cwd: impl FnOnce() -> std::io::Result<PathBuf>) -> Re
     Ok(out)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the config is read on the host's own thread, before the node has any"
+)]
 fn home(environ: &Environ) -> String {
     environ
         .get("HOME")

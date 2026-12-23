@@ -1,5 +1,6 @@
-//! Which proxy, if any, the relay's two clients take from the environment,
-//! as the Python runtime's do (`runtime-relay-proxy.json`).
+//! Which proxy, if any, the relay's two clients take from the environment
+//! the host opened the node with, as the Python runtime's do
+//! (`runtime-relay-proxy.json`).
 //!
 //! The Python runtime has two relay clients with rules of their own. The
 //! WebSocket ([`ws_proxy`]) is `websockets`' `proxy=True`: `get_proxy`
@@ -25,7 +26,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use base64::Engine as _;
 use zeroize::Zeroizing;
 
-/// The environment a choice is made from: its variables, in order.
+/// The environment a choice is made from: those of its variables a choice
+/// reads, in order.
 #[derive(Clone, Default)]
 pub struct Env {
     vars: Vec<(String, String)>,
@@ -41,24 +43,18 @@ impl fmt::Debug for Env {
 }
 
 impl Env {
-    /// An environment of `vars`, in order.
+    /// The environment of `vars`, in order. It keeps the proxy variables and
+    /// `REQUEST_METHOD` only: a node holds it while it runs, and a host's
+    /// other variables may be secrets.
     #[must_use]
     pub fn of<N: Into<String>, V: Into<String>>(vars: impl IntoIterator<Item = (N, V)>) -> Self {
         Self {
             vars: vars
                 .into_iter()
                 .map(|(n, v)| (n.into(), v.into()))
-                .collect(),
-        }
-    }
-
-    /// The process's environment now: the variables that are Unicode (the
-    /// Python reads the others as text it can't match a proxy name with).
-    #[must_use]
-    pub fn current() -> Self {
-        Self {
-            vars: std::env::vars_os()
-                .filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)))
+                .filter(|(name, _): &(String, String)| {
+                    name == "REQUEST_METHOD" || name.to_lowercase().ends_with("_proxy")
+                })
                 .collect(),
         }
     }
@@ -946,13 +942,20 @@ mod tests {
         }
     }
 
-    /// The process's environment is read as it is now.
+    /// Only what a choice reads is kept: a host's environment holds other
+    /// secrets.
     #[test]
-    fn the_current_environment_is_read() {
-        let env = Env::current();
+    fn only_the_proxy_variables_are_kept() {
+        let env = Env::of([
+            ("PATH", "/usr/bin"),
+            ("HTTPS_PROXY", "http://proxy.example.org"),
+            ("API_TOKEN", "x"),
+            ("no_proxy", "localhost"),
+            ("REQUEST_METHOD", "GET"),
+        ]);
         assert_eq!(
-            format!("{env:?}").contains("PATH"),
-            std::env::var_os("PATH").is_some()
+            format!("{env:?}"),
+            r#"["HTTPS_PROXY", "no_proxy", "REQUEST_METHOD"]"#
         );
     }
 }

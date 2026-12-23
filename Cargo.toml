@@ -115,6 +115,9 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+# Reads of the process's environment (clippy.toml): denied in the crates of
+# the node, by their lib.rs.
+disallowed_methods = "allow"
 
 # The test suites run in the dev and test profiles, and the crypto they spend
 # their time in (ML-KEM-768, X25519, Ed25519, hashing) is in the dependencies:

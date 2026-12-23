@@ -64,27 +64,12 @@ pub struct NativeTransport {
     /// passes, and a TLS connection is refused before it is dialled, with the
     /// reason.
     has_roots: bool,
-    /// Where the proxy variables are read from, at each connection.
-    proxy_env: ProxyEnv,
-}
-
-/// The environment the proxy variables come from.
-#[derive(Debug, Clone)]
-enum ProxyEnv {
-    /// The process's, read at each connection, as the Python reads it.
-    Process,
-    /// A fixed one, for a test.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
-    Fixed(Env),
-}
-
-impl ProxyEnv {
-    fn now(&self) -> Env {
-        match self {
-            Self::Process => Env::current(),
-            Self::Fixed(env) => env.clone(),
-        }
-    }
+    /// The proxy variables, as they were when the transport was made. Never
+    /// the process's at the time of a connection: this runs on threads of
+    /// its own, and while another thread sets a variable (a Python host's
+    /// `os.environ[…] = …`) the C library may move the array of them. glibc
+    /// before 2.41 frees the old one, and a reader still in it crashes.
+    proxy_env: Env,
 }
 
 /// The TLS configuration every connection starts from: on the aws-lc-rs
@@ -168,12 +153,10 @@ impl NativeTransport {
         Arc::clone(&self.tls)
     }
 
-    /// The same transport with its proxy variables taken from `env`, not
-    /// the process's.
-    #[cfg(feature = "testing")]
+    /// The same transport with its proxy variables taken from `env`.
     #[must_use]
     pub fn with_proxy_env(mut self, env: Env) -> Self {
-        self.proxy_env = ProxyEnv::Fixed(env);
+        self.proxy_env = env;
         self
     }
 
@@ -192,8 +175,8 @@ impl NativeTransport {
         Self::of(Arc::new(tls), has_roots)
     }
 
-    /// The transport of a node whose relay is `relay_url`: [`Self::new`],
-    /// but a system without root certificates is refused only when the relay
+    /// The transport of a node whose relay is `relay_url`, reached through
+    /// the proxy `env` names, if any: [`Self::new`], but a system without root certificates is refused only when the relay
     /// needs them. With a plain `ws://` relay (loopback only,
     /// [`crate::relay::check_relay_url`]) the transport makes no TLS
     /// connection there: each one asked of it fails with
@@ -202,14 +185,15 @@ impl NativeTransport {
     /// # Errors
     ///
     /// [`TransportError::NoRoots`].
-    pub fn for_relay(relay_url: &str) -> Result<Self, TransportError> {
-        match Self::new() {
+    pub fn for_relay(relay_url: &str, env: Env) -> Result<Self, TransportError> {
+        let made = match Self::new() {
             Err(TransportError::NoRoots) if !needs_tls(relay_url) => {
                 tracing::warn!("no_ca_certificates");
                 Ok(Self::trusting(rustls::RootCertStore::empty()))
             }
             made => made,
-        }
+        };
+        made.map(|transport| transport.with_proxy_env(env))
     }
 
     /// Refuse `url` when it needs TLS and there is no root to trust.
@@ -221,7 +205,8 @@ impl NativeTransport {
         }
     }
 
-    /// A transport with the OS's root certificates.
+    /// A transport with the OS's root certificates, which uses no proxy
+    /// ([`Self::with_proxy_env`]).
     ///
     /// # Errors
     ///
@@ -254,7 +239,7 @@ impl NativeTransport {
                 .build(https),
             tls,
             has_roots,
-            proxy_env: ProxyEnv::Process,
+            proxy_env: Env::default(),
         }
     }
 }
@@ -433,7 +418,7 @@ impl Transport for NativeTransport {
         let url = url.to_owned();
         let tls = Arc::clone(&self.tls);
         let trust = self.check_trust(&url);
-        let choice = proxy::ws_proxy(&self.proxy_env.now(), &url);
+        let choice = proxy::ws_proxy(&self.proxy_env, &url);
         async move {
             trust?;
             let config = WebSocketConfig::default()
@@ -494,7 +479,7 @@ impl Transport for NativeTransport {
         let http = self.http.clone();
         let tls = Arc::clone(&self.tls);
         let trust = self.check_trust(&request.url);
-        let choice = proxy::rest_proxy(&self.proxy_env.now(), &request.url);
+        let choice = proxy::rest_proxy(&self.proxy_env, &request.url);
         async move {
             trust?;
             let response = match choice {

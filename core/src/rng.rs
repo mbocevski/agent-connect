@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 /// The per-run test seed: `AC_TEST_SEED` if set (an integer), otherwise
 /// random, fixed for the life of the process (TESTING.md). **Tests only.**
 #[must_use]
+#[allow(clippy::disallowed_methods, reason = "tests only")]
 pub fn test_seed() -> u64 {
     static SEED: OnceLock<u64> = OnceLock::new();
     *SEED.get_or_init(|| {

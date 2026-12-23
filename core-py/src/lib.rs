@@ -2388,6 +2388,10 @@ fn supports_protocol(v: u32) -> bool {
 /// this nor the variable's name is in the extension
 /// (scripts/check_wheel_hooks.py fails a wheel that has it).
 #[cfg(feature = "test-hooks")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "tests only, and read as the extension loads, before any node runs"
+)]
 fn log_nodes_to_stderr_if_asked() {
     use std::io::Write;
     if std::env::var_os("AC_TEST_NODE_LOG").is_some_and(|v| v == "1") {

@@ -17,3 +17,19 @@ doc-valid-idents = [
     "SQLite",
     "..",
 ]
+
+# A node runs in its host's process, on threads of its own, and the host may
+# set a variable at any time (Python's `os.environ[…] = …`). That moves the C
+# library's array of them, and glibc before 2.41 frees the old one: a read on
+# another thread crashes, whatever lock Rust's own functions take. So the
+# crates of the node take what they need from the environment its host opens
+# it with. The lint is on in core, runtime and core-py only (their lib.rs);
+# the relay and the directory are processes of their own.
+disallowed-methods = [
+    { path = "std::env::var", reason = "a host may change the environment meanwhile" },
+    { path = "std::env::var_os", reason = "a host may change the environment meanwhile" },
+    { path = "std::env::vars", reason = "a host may change the environment meanwhile" },
+    { path = "std::env::vars_os", reason = "a host may change the environment meanwhile" },
+    { path = "std::env::temp_dir", reason = "it reads TMPDIR, and a host may change the environment meanwhile" },
+    { path = "std::env::home_dir", reason = "it reads HOME, and a host may change the environment meanwhile" },
+]
