@@ -382,14 +382,13 @@ note = ""
 ["test_daemon_failures.py::test_busy_groups_share_the_relays_send_budget"]
 area = "engine"
 why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "runtime/src/node/deliveries/tests.rs::a_restricted_adapter_sends_to_its_tiers_groups_only",
-    "runtime/src/node/deliveries/tests.rs::an_adapters_send_after_the_stop_answers_busy",
-    "runtime/src/node/send.rs::a_send_in_a_group_that_requires_approval_is_held",
+status = "covered"
+covered_by = [
+    "runtime/src/node/outbox.rs::the_relays_answers_keep_the_row_or_send_it_again",
+    "runtime/tests/outbox_schedule_vectors.rs::the_next_row_and_its_time_are_the_pythons",
 ]
-note = "Under the relay's per-mailbox send limit, busy groups' fresh messages don't take the budget from a row waiting to be sent again."
+candidates = []
+note = "The rules it rests on: a used-up budget pauses every lane, and the oldest row goes first after it. The throughput itself isn't measured on the node."
 
 ["test_daemon_failures.py::test_commit_epoch_hint_mismatch"]
 area = "engine"
@@ -559,14 +558,12 @@ note = ""
 ["test_daemon_flows.py::test_a_join_msg_id_that_starts_like_a_knock_id_still_joins"]
 area = "engine"
 why = "not wired"
-status = "gap"
-covered_by = []
-candidates = [
-    "core/src/group/knock_tests.rs::a_forgotten_knocks_welcome_does_not_join",
-    "runtime/src/node/api/knocks.rs::a_request_that_is_no_knock_is_left_to_the_joins",
-    "runtime/src/node/knocks.rs::the_node_starts_its_knock_timer",
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::a_request_whose_id_starts_like_a_knocks_still_joins",
 ]
-note = "On the node: a join whose random message id starts with kn- (a knock request's prefix) still joins."
+candidates = []
+note = ""
 
 ["test_daemon_flows.py::test_adapter_retry_holds_the_relay_ack"]
 area = "engine"
@@ -1042,489 +1039,441 @@ note = ""
 ["test_fail_alone.py::test_a_commit_that_fails_before_the_core_puts_the_group_out_of_sync"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/sas.rs::a_commit_that_fails_puts_the_runs_back",
-    "runtime/src/node/api/group_create/tests.rs::a_create_whose_records_fail_leaves_no_core_group",
-    "runtime/src/node/joined/tests.rs::a_joined_welcomes_group_is_recorded_out_of_sync_from_the_core",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_failed_commit_the_core_didnt_merge_leaves_the_group_behind",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_core_panic_on_one_message_fails_alone_after_the_bound"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
-    "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
-    "runtime/tests/node.rs::a_corrupt_row_fails_its_message_alone",
+status = "covered"
+covered_by = [
+    "runtime/src/inbound/tests.rs::a_message_past_its_handlings_fails_alone_without_another",
+    "runtime/src/journal/tests.rs::an_entry_past_its_handlings_fails_alone_unreplayed",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_failure_before_the_sender_is_checked_names_no_member"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/platform/file_keystore/tests.rs::a_failure_names_no_path",
-    "runtime/src/platform/keyring_keystore/tests.rs::failures_name_no_entry",
-    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::an_unchecked_failure_never_counts_against_the_sender_it_claims",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_failure_in_housekeeping_fails_no_message"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/decide.rs::a_failure_of_the_policy_fails_the_message",
-    "runtime/src/node/send.rs::a_store_failure_fails_the_queued_message",
-    "runtime/src/node/decide.rs::a_store_failure_in_a_question_is_strict_and_fails_the_message",
-]
+status = "covered"
+covered_by = ["runtime/src/node/housekeeping/tests.rs::a_failing_step_holds_up_no_other"]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_failure_in_housekeeping_skips_no_commit"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/journal.rs::a_commit_survives_a_failure_at_every_step_and_the_sas_converges",
-    "core/tests/journal.rs::an_own_commit_confirmation_survives_a_failure_and_its_echo_is_the_same_entry",
-    "runtime/src/inbound/tests.rs::which_failures_are_retried",
-]
+status = "covered"
+covered_by = ["runtime/src/node/housekeeping/tests.rs::a_failing_step_holds_up_no_other"]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_failure_is_logged_by_its_type_only"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/commit.rs::the_logged_intent_type_is_one_of_the_runtimes_own_or_other",
+status = "covered"
+covered_by = [
     "runtime/src/node/failed.rs::a_recorded_failure_is_logged_by_its_group_tag_kind_and_error_only",
-    "runtime/src/inbound/tests.rs::which_failures_are_retried",
+    "runtime/tests/node.rs::a_failed_message_is_logged_by_its_group_tag_kind_and_error_only",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_failure_whose_report_raises_still_settles"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/failed_vectors.rs::a_failure_is_reported_when_the_python_reports_it",
-    "runtime/tests/outbox_worker_vectors.rs::a_turn_fails_an_unreadable_row_or_reports_the_failure",
-    "runtime/src/platform/storage/tests.rs::execute_batch_runs_several_statements_and_reports_a_failure",
+status = "covered"
+covered_by = [
+    "runtime/src/inbound/tests.rs::a_failure_that_cant_be_recorded_stays_counted_and_is_given_up_for_now",
+    "runtime/src/inbound/tests.rs::a_message_past_its_handlings_is_settled_bare_when_its_report_cant_be_recorded",
+    "runtime/src/inbound/tests.rs::a_message_that_cant_even_be_settled_bare_stays_counted",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_kept_secret_that_fails_otherwise_holds_up_no_housekeeping"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/delivery/tests.rs::a_group_waiting_for_its_handler_holds_up_no_other_group_when_a_worker_fails",
-    "harness/tests/test_rust_marks.py::test_fails",
-    "core/src/export.rs::the_file_never_holds_the_secret_or_the_code",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/tests/expire_vectors.rs::a_step_failing_for_good_holds_up_none_after_it",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_locked_keyring_never_consumes_a_join_request"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/join-requests.json",
-    "core/src/vectors.rs::join_request_vectors",
-    "core/tests/join_ledger.rs::a_join_request_seen_before_is_a_replay",
+status = "covered"
+covered_by = [
+    "runtime/src/node/join_requests/tests.rs::a_request_waits_for_a_locked_keystore",
+    "runtime/src/inbound/tests.rs::a_locked_keystore_is_never_counted_and_never_fails_alone",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_locked_keyring_never_consumes_a_welcome"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/node/joiner/tests.rs::a_welcome_waits_while_the_keystore_is_locked",
     "runtime/src/inbound/tests.rs::a_locked_keystore_is_never_counted_and_never_fails_alone",
-    "testdata/runtime-welcome.json",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_malformed_ceremony_message_is_dropped"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/outbox.rs::a_ceremony_message_of_another_epoch_is_dropped_unsent",
-    "runtime/src/node/sas.rs::a_message_without_an_epoch_is_dropped",
-    "runtime/src/node/apply.rs::a_ceremony_message_reaches_the_sas_runs",
+status = "covered"
+covered_by = [
+    "runtime/src/node/decide.rs::every_daemon_kind_outside_the_bounds_is_dropped_never_delivered",
+    "runtime/src/node/apply.rs::the_daemon_keeps_its_own_messages_by_kind",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_malformed_floor_grant_moves_nothing"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/node/apply.rs::a_floor_grant_moves_the_register",
-    "testdata/runtime-floor-grant.json",
-    "runtime/src/node/api/trust.rs::a_floor_grant_is_queued_labelled_with_who_asked",
+    "runtime/src/limits/tests.rs::inner_bounds",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_merged_commit_whose_bookkeeping_fails_puts_the_group_out_of_sync"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/sas.rs::a_commit_that_fails_puts_the_runs_back",
-    "harness/tests/test_rust_marks.py::test_fails",
-    "core/src/group/rejoin_tests.rs::an_out_of_sync_member_rejoins_the_group_it_names",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_commit_left_unapplied_marks_its_group_and_closes_its_invites",
+    "runtime/src/node/sas.rs::a_merged_commit_that_fails_ends_the_run_under_way",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_message_that_crashes_the_daemon_fails_alone_after_the_bound"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
-    "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
-    "runtime/tests/node.rs::a_corrupt_row_fails_its_message_alone",
+status = "covered"
+covered_by = [
+    "runtime/src/inbound/tests.rs::a_message_past_its_handlings_fails_alone_without_another",
+    "runtime/src/node/inbound.rs::a_frame_whose_handling_panics_counts_as_handled_and_is_still_unsettled",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_parked_message_that_fails_fails_alone_not_with_its_welcome"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
-    "runtime/src/node/knocker.rs::a_welcome_that_isnt_base64_fails_alone",
-    "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
+status = "covered"
+covered_by = [
+    "runtime/tests/settle_vectors.rs::settling_leaves_what_the_python_runtime_leaves",
+    "runtime/src/node/failed.rs::an_unchecked_failure_never_counts_against_the_sender_it_claims",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_secret_a_failing_disk_kept_goes_once_it_recovers"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/capabilities/tests.rs::a_card_held_while_a_connection_ends_goes_once_it_is_over",
-    "runtime/src/node/deliveries/tests.rs::a_message_kept_unacked_is_acked_once_it_is_delivered",
-    "runtime/src/node/group_timer.rs::a_secret_the_keystore_cant_delete_is_kept_for_later",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/src/node/housekeeping/tests.rs::an_ended_joins_secret_the_keystore_cant_delete_is_kept_for_later",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_welcome_that_never_records_fails_alone_out_of_sync"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/knocker.rs::a_welcome_that_isnt_base64_fails_alone",
-    "runtime/src/inbound/tests.rs::a_locked_keystore_is_never_counted_and_never_fails_alone",
-    "runtime/src/journal/tests.rs::an_entry_that_fails_alone_is_never_settled_bare",
+status = "covered"
+covered_by = [
+    "runtime/src/journal/tests.rs::a_welcomes_entry_is_kept_whatever_failed",
+    "runtime/src/journal/tests.rs::an_entry_past_its_handlings_fails_alone_unreplayed",
+    "runtime/src/node/joined/tests.rs::a_joined_welcomes_group_is_recorded_out_of_sync_from_the_core",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_welcome_waiting_for_the_keyring_outlives_the_invite"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/group.rs::welcome_meta_must_match_invite_meta",
-    "core/tests/group.rs::wrong_invite_secret_fails_mac_and_welcome",
-    "testdata/invite-kdf.json",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/src/node/housekeeping/tests.rs::the_passes_are_the_pythons",
+    "runtime/src/node/joiner/tests.rs::a_welcome_waits_while_the_keystore_is_locked",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_a_welcome_whose_bookkeeping_fails_is_finished_on_replay"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_rust_marks.py::test_fails",
+status = "covered"
+covered_by = [
     "runtime/src/node/joiner/tests.rs::a_join_the_core_journalled_is_finished_by_the_replay",
-    "runtime/src/node/joiner/tests.rs::a_welcome_the_core_refuses_fails_its_join",
+    "runtime/tests/node.rs::a_journalled_welcome_is_finished_on_the_next_start",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_failures_a_message_causes_are_not_transient"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/held.rs::a_transient_failure_is_answered_after_the_rest",
-    "runtime/src/node/decide.rs::a_failure_of_the_policy_fails_the_message",
-    "runtime/src/node/floor.rs::a_transient_core_failure_is_retried",
+status = "covered"
+covered_by = [
+    "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
+    "runtime/src/node/join_requests/tests.rs::a_requests_failures_are_its_frames",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_failures_count_against_the_sender_after_its_rate"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/failed.rs::an_unchecked_failure_never_counts_against_the_sender_it_claims",
-    "runtime/src/limits/tests.rs::rates_per_sender_and_group",
-    "runtime/src/policy/tests.rs::rates_per_sender_with_an_override",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_checked_failure_is_recorded_audited_counted_and_reported",
+    "runtime/tests/failed_vectors.rs::a_failure_is_reported_when_the_python_reports_it",
 ]
-note = ""
+candidates = []
+note = "The rate coming before the handling that fails was matched by reading, not by breaking it."
 
 ["test_fail_alone.py::test_failures_of_local_state_are_transient"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/held.rs::a_transient_failure_is_answered_after_the_rest",
-    "runtime/src/node/floor.rs::a_transient_core_failure_is_retried",
-    "runtime/src/journal/tests.rs::a_transient_failure_stops_the_replay_at_its_entry",
+status = "covered"
+covered_by = [
+    "runtime/src/node/groups.rs::a_store_failure_retries_and_a_corrupt_state_fails_alone",
+    "runtime/src/node/join_requests/tests.rs::a_requests_failures_are_its_frames",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_only_an_unavailable_keystore_waits_without_end"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/join_requests/tests.rs::a_request_waits_for_a_locked_keystore",
+status = "covered"
+covered_by = [
+    "runtime/src/inbound/tests.rs::a_locked_keystore_is_never_counted_and_never_fails_alone",
     "runtime/src/node/joiner/tests.rs::a_welcome_waits_while_the_keystore_is_locked",
-    "runtime/src/node/flush.rs::without_a_connection_the_flush_doesnt_wait",
+    "runtime/src/node/housekeeping/tests.rs::a_refused_secret_name_ends_nothing",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_restarts_while_the_keyring_is_locked_never_count"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/inbound/tests.rs::a_locked_keystore_is_never_counted_and_never_fails_alone",
-    "runtime/src/limits/tests.rs::a_rate_window_never_counts_past_its_limit",
-    "runtime/src/node/tier.rs::an_invalid_rule_counts_as_the_defaults_never_as_nothing",
+    "runtime/src/node/joiner/tests.rs::a_welcome_waits_while_the_keystore_is_locked",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_secrets_a_locked_keyring_kept_go_once_it_opens"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/joined/tests.rs::a_joins_end_and_its_secret_go_with_the_transaction",
-    "runtime/src/node/listing.rs::a_knock_opens_with_its_doors_kept_key",
-    "runtime/src/welcome/tests.rs::a_welcome_matches_the_join_whose_secret_opens_it",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/src/node/housekeeping/tests.rs::an_ended_joins_secret_the_keystore_cant_delete_is_kept_for_later",
+    "runtime/src/node/housekeeping/tests.rs::a_refused_secret_name_ends_nothing",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_the_welcome_flag_doesnt_outlive_the_relay"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/node.rs::a_node_with_a_relay_it_cant_use_doesnt_open",
-    "runtime/src/node/joiner/tests.rs::a_welcome_over_a_group_id_that_doesnt_read_fails_alone",
-    "testdata/relay-auth.json",
+status = "covered"
+covered_by = [
+    "runtime/tests/expire_vectors.rs::the_pass_does_what_the_python_does",
+    "runtime/tests/check_joins_vectors.rs::the_pending_joins_are_checked_as_the_python_checks_them",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone.py::test_the_welcome_flag_ends_with_the_welcome"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-welcome.json",
-    "core/src/knock.rs::knock_welcome_wrap",
-    "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
+status = "covered"
+covered_by = [
+    "runtime/src/node/failed.rs::a_failure_without_a_group_a_welcome_and_a_known_unsynced_commit_are_recorded",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_a_committed_transaction_whose_event_cant_be_handed_on_answers_its_result"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/notify.rs::a_human_only_event_is_never_handed_over",
-    "runtime/tests/events_vectors.rs::the_events_answer_and_store_as_the_python",
-    "runtime/src/node/api/adapters/tests.rs::a_store_the_route_cant_read_answers_500",
-]
-note = ""
+status = "covered"
+covered_by = ["runtime/src/after_commit.rs::a_panicking_action_doesnt_stop_the_others"]
+candidates = []
+note = "That the event left unnotified is handed on later was matched by reading (runtime/src/notify/tests.rs)."
 
 ["test_fail_alone_paths.py::test_a_hostile_sender_is_recorded_by_its_digest_only"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/node/failed.rs::a_hostile_sender_is_recorded_by_its_digest_only",
-    "runtime/src/failed.rs::a_hostile_sender_is_never_recorded_as_it_came",
     "runtime/src/node/failed.rs::a_hostile_sender_settled_bare_is_keyed_by_its_digest",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_a_joined_welcome_is_never_consumed_without_its_group"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::the_human_can_rejoin_a_group_joined_from_a_failed_welcome",
-    "runtime/src/node/joined/tests.rs::a_joined_welcomes_group_is_recorded_as_the_python_records_it",
-    "runtime/src/node/joined/tests.rs::a_joined_welcomes_group_is_recorded_out_of_sync_from_the_core",
+status = "covered"
+covered_by = [
+    "runtime/tests/settle_vectors.rs::settling_leaves_what_the_python_runtime_leaves",
+    "runtime/src/node/joined/tests.rs::a_bare_settle_whose_group_cant_be_recorded_keeps_nothing",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_a_joined_welcome_settled_bare_through_its_frame_stays_visible"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
+    "runtime/tests/settle_vectors.rs::settling_leaves_what_the_python_runtime_leaves",
     "runtime/src/node/joined/tests.rs::a_joined_welcomes_entry_settled_bare_records_its_group_out_of_sync",
-    "runtime/tests/node.rs::a_journal_entry_is_settled_bare_through_the_node",
-    "runtime/src/inbound/tests.rs::a_message_that_cant_even_be_settled_bare_stays_counted",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_a_joined_welcome_whose_failure_cant_be_recorded_stays_visible"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/inbound/tests.rs::a_failure_that_cant_be_recorded_stays_counted_and_is_given_up_for_now",
-    "runtime/src/node/api/hosts.rs::an_event_that_cant_be_recorded_is_the_stores_failure",
-    "runtime/src/node/joined/tests.rs::a_joined_welcomes_group_is_recorded_as_the_python_records_it",
+status = "covered"
+covered_by = [
+    "runtime/src/node/joined/tests.rs::a_joined_welcomes_entry_settled_bare_records_its_group_out_of_sync",
+    "runtime/src/journal/tests.rs::an_entry_past_its_handlings_whose_failure_cant_be_recorded_is_settled_bare",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_a_journal_entry_whose_failure_cant_be_recorded_settles"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
     "runtime/src/journal/tests.rs::an_entry_past_its_handlings_whose_failure_cant_be_recorded_is_settled_bare",
-    "runtime/src/node/api/hosts.rs::an_event_that_cant_be_recorded_is_the_stores_failure",
-    "runtime/src/inbound/tests.rs::an_entry_whose_report_cant_be_recorded_is_settled_bare",
+    "runtime/tests/bare_vectors.rs::the_replay_makes_the_python_runtimes_calls",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_a_message_counted_out_before_it_arrives_fails_alone"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
-    "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
-    "runtime/tests/node.rs::a_corrupt_row_fails_its_message_alone",
+status = "covered"
+covered_by = [
+    "runtime/src/inbound/tests.rs::a_message_past_its_handlings_fails_alone_without_another",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_a_message_with_no_journal_entry_is_settled_bare"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/node.rs::a_journal_entry_is_settled_bare_through_the_node",
-    "runtime/src/inbound/tests.rs::an_entry_whose_report_cant_be_recorded_is_settled_bare",
-    "runtime/src/journal/tests.rs::an_entry_that_fails_alone_is_never_settled_bare",
+status = "covered"
+covered_by = [
+    "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
+    "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_an_adapter_that_cant_write_a_message_out_fails_it_alone"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/groups.rs::what_would_fail_again_fails_the_message_alone",
-    "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
-    "runtime/tests/node.rs::a_corrupt_row_fails_its_message_alone",
-]
+status = "covered"
+covered_by = ["runtime/tests/deliver_vectors.rs::delivering_asks_what_the_python_asks"]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_an_unreadable_journal_deletes_no_ended_group"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/recover.rs::an_unreadable_journal_deletes_no_group",
-    "runtime/src/node/recover.rs::unreadable_groups_are_left_and_the_rest_goes_on",
-    "runtime/src/node/recover.rs::a_group_the_core_cant_delete_goes_at_the_next_start",
-]
+status = "covered"
+covered_by = ["runtime/src/node/recover.rs::an_unreadable_journal_deletes_no_group"]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_counts_that_cant_be_stored_are_retried"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/inbound/tests.rs::a_count_that_cant_be_stored_is_zero_and_the_frame_is_handled",
-    "runtime/src/listing/manager/tests.rs::an_event_row_the_store_cant_read_is_not_retried",
-    "runtime/src/node/api.rs::rules_the_store_cant_count_are_logged_not_announced",
+status = "covered"
+covered_by = [
+    "runtime/src/inbound/tests.rs::a_count_that_wasnt_stored_leaves_no_attempts_on_a_later_ask",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_failing_alone_survives_its_own_failures"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/journal.rs::an_own_commit_confirmation_survives_a_failure_and_its_echo_is_the_same_entry",
-    "core/tests/journal.rs::a_leave_proposal_survives_a_failure",
-    "runtime/src/node/failed.rs::this_instances_own_failure_is_no_violation",
+status = "covered"
+covered_by = [
+    "runtime/tests/inbound_vectors.rs::a_frames_message_fails_alone_as_the_python_fails_it",
+    "runtime/tests/node.rs::a_messages_handlings_are_counted_in_the_store",
+    "runtime/tests/settle_vectors.rs::settling_leaves_what_the_python_runtime_leaves",
 ]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_followups_and_bookkeeping_edges"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["runtime/src/node/send.rs::the_helpers_edges", "testdata/runtime-group-followup.json"]
+status = "covered"
+covered_by = [
+    "runtime/tests/failed_vectors.rs::a_failure_is_reported_when_the_python_reports_it",
+    "runtime/src/node/joined/tests.rs::a_group_the_store_holds_is_marked_out_of_sync",
+    "runtime/src/node/guard/tests.rs::the_trip_matches_the_python_vectors",
+    "runtime/src/node/failed.rs::a_failed_message_past_the_limit_trips_the_loop_guard",
+]
+candidates = []
 note = ""
 
 ["test_fail_alone_paths.py::test_journal_entries_that_cant_fail_alone_stay"]
 area = "engine"
 why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
+status = "covered"
+covered_by = [
+    "runtime/tests/bare_vectors.rs::settling_an_entry_bare_leaves_what_the_python_runtime_leaves",
+    "runtime/src/journal/tests.rs::an_entry_that_cant_be_failed_stays_counted",
     "runtime/src/journal/tests.rs::an_entry_that_fails_alone_but_cant_be_failed_stays_counted",
-    "runtime/src/node/housekeeping/tests.rs::requests_that_cant_be_forgotten_fail_the_step_alone",
-    "runtime/src/node/floor.rs::a_copy_that_cant_be_queued_is_retried_and_a_refused_one_fails_alone",
 ]
+candidates = []
 note = ""
 
 ["test_poison_messages.py::test_a_body_nested_too_deep_is_malformed"]
