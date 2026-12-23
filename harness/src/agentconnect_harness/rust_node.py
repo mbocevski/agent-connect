@@ -444,6 +444,25 @@ class RustNode:
         """The human rejects a request; a refusal raises :class:`ApiCallError`."""
         return await self.api("POST", f"/v0/approvals/{request_id}/reject")
 
+    async def set_adapters(self, group_id: str, names: list[str]) -> None:
+        """The human chooses the adapters the group delivers to; a refusal
+        raises :class:`ApiCallError`."""
+        await self.api("PUT", f"/v0/groups/{group_id}/adapters", {"adapters": names})
+
+    def held_messages(self) -> list[dict[str, Any]]:
+        """The messages held for this node's human, metadata only."""
+        return list((self.api_now("GET", "/v0/approvals") or {})["messages"])
+
+    async def approve_message(self, hold_id: str) -> None:
+        """The human approves a held message; a refusal raises
+        :class:`ApiCallError`."""
+        await self.api("POST", f"/v0/approvals/messages/{hold_id}/approve", {})
+
+    async def reject_message(self, hold_id: str) -> None:
+        """The human rejects a held message; a refusal raises
+        :class:`ApiCallError`."""
+        await self.api("POST", f"/v0/approvals/messages/{hold_id}/reject", {})
+
     async def create_group(
         self, name: str, purpose: str = "", policy: dict[str, Any] | None = None
     ) -> str:

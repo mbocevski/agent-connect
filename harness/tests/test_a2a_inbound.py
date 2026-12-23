@@ -17,6 +17,7 @@ from agentconnect.a2a_adapter import convert
 from agentconnect.a2a_adapter.adapter import CANCEL_TRIES
 from agentconnect.adapter import Delivery
 from agentconnect.limits import SENDER_PER_MINUTE
+from agentconnect.runtime import ApiError
 from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.a2a_agents import (
     AgentServer,
@@ -26,6 +27,8 @@ from agentconnect_harness.a2a_agents import (
     a2a_of,
 )
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+
+pytestmark = pytest.mark.rust_wired
 
 
 def body(
@@ -63,9 +66,9 @@ async def scripted() -> AsyncIterator[AgentServer]:
 
 async def one_to_one(cluster: Cluster, agent: AgentServer) -> tuple[Node, Node, str]:
     """``a`` (a recording adapter, the requester) and ``b`` (the A2A agent)."""
-    a = await cluster.node("a")
+    a = await cluster.node("a", python_adapter=True)
     b = await a2a_node(cluster, "b", agent)
-    gid = a.daemon.create_group("Pair", "Exercise the A2A adapter")
+    gid = await a.create_group("Pair", "Exercise the A2A adapter")
     await a.idle()
     await cluster.invite(a, b, gid)
     return a, b, gid
@@ -177,7 +180,7 @@ async def test_a_long_stream_is_not_cut_off_but_a_flood_is(
         for i in range(SENDER_PER_MINUTE + 1):
             await send(gid, body(f"flood {i}", gid))
             sent += 1
-    except DaemonError as e:
+    except (ApiError, DaemonError) as e:  # the Rust node's, the daemon's
         code = e.code
     assert code == "rate_limited"
     # a's own messages so far this minute: the request, then the flood.
@@ -238,7 +241,7 @@ async def test_only_the_requester_cancels_the_task(cluster: Cluster) -> None:
     await agent.start()
     try:
         a, b, gid = await one_to_one(cluster, agent)
-        c = await cluster.node("c")
+        c = await cluster.node("c", python_adapter=True)
         await cluster.invite(a, c, gid)
         send, send_c = a.adapter.send, c.adapter.send
         assert send is not None
@@ -291,7 +294,7 @@ async def test_a_cancel_the_agent_refuses_does_not_hold_up_the_group(
     cluster: Cluster, scripted: AgentServer
 ) -> None:
     a, b, gid = await one_to_one(cluster, scripted)
-    c = await cluster.node("c")
+    c = await cluster.node("c", python_adapter=True)
     await cluster.invite(a, c, gid)
     send_a, send_c = a.adapter.send, c.adapter.send
     assert send_a is not None
@@ -334,9 +337,11 @@ async def test_a_cancel_the_agent_never_settles_does_not_hold_up_the_group(
     nobody hears that the task was canceled. More cancels ahead of it get no
     tries of their own: each is sent once."""
     answer, cancels = unsettled
-    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.05)
+    # Real time, spent on each silent cancel: long enough to reach the agent
+    # on a busy machine, short enough for 14 of them within WAIT.
+    monkeypatch.setattr("agentconnect.a2a_adapter.adapter.CANCEL_TIMEOUT", 0.2)
     a, b, gid = await one_to_one(cluster, scripted)
-    c = await cluster.node("c")
+    c = await cluster.node("c", python_adapter=True)
     await cluster.invite(a, c, gid)
     send_a, send_c = a.adapter.send, c.adapter.send
     assert send_a is not None
@@ -364,7 +369,7 @@ async def test_a_follow_up_cannot_hijack_another_members_task(
     cluster: Cluster, scripted: AgentServer
 ) -> None:
     a, b, gid = await one_to_one(cluster, scripted)
-    c = await cluster.node("c")
+    c = await cluster.node("c", python_adapter=True)
     await cluster.invite(a, c, gid)
     send_a, send_c = a.adapter.send, c.adapter.send
     assert send_a is not None
@@ -408,7 +413,7 @@ async def test_the_group_policy_sets_the_framing_of_the_a2a_call(cluster: Cluste
         assert [p.text for p in first.message.parts] == [notice, "framed"]
         # b's human turns framing off for this group: the scope and the
         # notice stay in metadata, the parts are the peer's alone.
-        b.daemon.update_safety(gid, {"frame_text": False})
+        await b.set_safety(gid, {"frame_text": False})
         await send(gid, body("plain", gid))
         second = (await executor.wait_for(2))[1]
         meta = convert.to_json(second.message)["metadata"]
@@ -429,12 +434,12 @@ async def test_a_task_cancel_is_held_with_require_approval(cluster: Cluster) -> 
     await agent.start()
     try:
         a, b, gid = await one_to_one(cluster, agent)
-        b.daemon.update_safety(gid, {"require_approval": "inbound"})
-        sent = a.daemon.send_message(gid, convert.cancel_body("t1"), kind="a2a.task_cancel")
+        await b.set_safety(gid, {"require_approval": "inbound"})
+        sent = await a.post(gid, body=convert.cancel_body("t1"), kind="a2a.task_cancel")
         await a.idle()
-        await b.wait(lambda: any(m["msg_id"] == sent for m in b.daemon.held_messages()))
-        (held,) = b.daemon.held_messages()
+        await b.wait(lambda: any(m["msg_id"] == sent for m in b.held_messages()))
+        (held,) = b.held_messages()
         assert held["kind"] == "a2a.task_cancel"
-        assert b.daemon.store.inbox_state(a.daemon.mailbox, sent) == "held"
+        assert b.inbox_state(a.mailbox, sent) == "held"
     finally:
         await agent.stop()

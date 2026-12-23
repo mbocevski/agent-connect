@@ -217,7 +217,9 @@ compare both kinds through the group view. `state`, the view's fingerprint
 (the epoch authenticator), reads through another `test-hooks` hook
 (`Node._state_fingerprint_for_testing`).
 The human's decisions on join requests go through `approvals`, `approve` and
-`reject`. What no route shows (the join ledger, a failed approval), `stored`
+`reject`, those on held messages through `held_messages`, `approve_message`
+and `reject_message`, and the choice of a group's adapters through
+`set_adapters`. What no route shows (the join ledger, a failed approval), `stored`
 in `twin.py` reads from a node's database, which it stops the node for;
 `kept_until` does so until the node has written what is expected.
 `identity_of` makes a node a replica on every host: it starts with a copy of

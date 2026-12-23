@@ -36,7 +36,6 @@ from starlette.routing import Route
 
 from agentconnect.a2a_adapter import A2AAdapter
 from agentconnect.a2a_adapter.serve import LoopbackServer
-from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.a2a_agents import (
     AgentServer,
     HelloWorldExecutor,
@@ -45,6 +44,9 @@ from agentconnect_harness.a2a_agents import (
     a2a_of,
 )
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.rust_node import ApiCallError
+
+pytestmark = pytest.mark.rust_wired
 
 
 def adapter_of(node: Node) -> A2AAdapter:
@@ -118,7 +120,7 @@ async def pair(
 ) -> tuple[Node, Node, str]:
     a = await a2a_node(cluster, "a", facade=True, facade_socket=facade_socket)
     b = await a2a_node(cluster, "b", agent)
-    gid = a.daemon.create_group("Pair", "Ask the other agent")
+    gid = await a.create_group("Pair", "Ask the other agent")
     await a.idle()
     await cluster.invite(a, b, gid)
     await a.wait(lambda: b.me in adapter_of(a).peer_cards(gid))
@@ -313,7 +315,7 @@ async def test_group_facade_composite_and_member_paths(
 
 async def test_facade_auth_and_loopback(cluster: Cluster) -> None:
     a = await a2a_node(cluster, "a", facade=True)
-    gid = a.daemon.create_group("Solo", "Nobody else")
+    gid = await a.create_group("Solo", "Nobody else")
     adapter = adapter_of(a)
     assert adapter.facade is not None
     url = adapter.facade.url(gid) + ".well-known/agent-card.json"
@@ -342,7 +344,7 @@ async def test_a_held_send_is_reported_not_timed_out(
     cluster: Cluster, scripted: AgentServer
 ) -> None:
     a, _b, gid = await pair(cluster, scripted)
-    a.daemon.update_safety(gid, {"require_approval": "outbound"})
+    await a.set_safety(gid, {"require_approval": "outbound"})
     f = await open_facade(a, gid)
     try:
         # The stream says so at once (and stays open until the human decides).
@@ -353,7 +355,7 @@ async def test_a_held_send_is_reported_not_timed_out(
                 break
         note = events[-1].status_update.status.message.parts[0].text
         assert "approval" in note
-        (held,) = a.daemon.held_messages()
+        (held,) = a.held_messages()
         assert held["direction"] == "out"
     finally:
         await f.http.aclose()
@@ -382,14 +384,14 @@ async def test_an_approved_held_send_goes_out_and_its_reply_reaches_the_task(
     cluster: Cluster, scripted: AgentServer
 ) -> None:
     a, _b, gid = await pair(cluster, scripted)
-    a.daemon.update_safety(gid, {"require_approval": "outbound"})
+    await a.set_safety(gid, {"require_approval": "outbound"})
     f = await open_facade(a, gid)
     try:
         (first,) = await collect(f.plain.send_message(user("echo held")))
         task_id = first.task.id
         assert first.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-        (held,) = a.daemon.held_messages()
-        a.daemon.approve_message(held["hold_id"])
+        (held,) = a.held_messages()
+        await a.approve_message(held["hold_id"])
         task = await poll_task(f, task_id, TaskState.TASK_STATE_COMPLETED)
         replies = [p.text for m in task.history for p in m.parts]
         assert any(t.endswith("echo held") for t in replies), replies
@@ -404,13 +406,13 @@ async def test_a_rejected_or_expired_held_send_ends_the_task(
     cluster: Cluster, scripted: AgentServer, decide: str, state: str
 ) -> None:
     a, _b, gid = await pair(cluster, scripted)
-    a.daemon.update_safety(gid, {"require_approval": "outbound", "approval_ttl_secs": 60})
+    await a.set_safety(gid, {"require_approval": "outbound", "approval_ttl_secs": 60})
     f = await open_facade(a, gid)
     try:
         (first,) = await collect(f.plain.send_message(user("echo never")))
-        (held,) = a.daemon.held_messages()
+        (held,) = a.held_messages()
         if decide == "reject":
-            await a.daemon.reject_message(held["hold_id"])
+            await a.reject_message(held["hold_id"])
         else:
             await cluster.advance(61)
         await poll_task(f, first.task.id, getattr(TaskState, f"TASK_STATE_{state}"))
@@ -423,25 +425,21 @@ async def test_cancelling_a_held_facade_request_withdraws_the_send(
     cluster: Cluster, scripted: AgentServer
 ) -> None:
     a, _b, gid = await pair(cluster, scripted)
-    a.daemon.update_safety(gid, {"require_approval": "outbound"})
+    await a.set_safety(gid, {"require_approval": "outbound"})
     f = await open_facade(a, gid)
     facade = adapter_of(a).facade
     assert facade is not None
     try:
         (first,) = await collect(f.plain.send_message(user("echo cancel me")))
-        (held,) = a.daemon.held_messages()
+        (held,) = a.held_messages()
         await f.plain.cancel_task(CancelTaskRequest(id=first.task.id))
-        await a.wait(lambda: a.daemon.held_messages() == [])
+        await a.wait(lambda: a.held_messages() == [])
         await a.wait(lambda: not facade.waiters)
-        failed = [
-            e["data"] for e in a.daemon.store.events(limit=10_000) if e["type"] == "send_failed"
-        ]
+        failed = a.human_events(gid, "send_failed")
         assert [(e["msg_id"], e["code"]) for e in failed] == [(held["msg_id"], "cancelled")]
-        decisions = [
-            r["decision"] for r in a.daemon.store.audit(gid) if r["msg_id"] == held["msg_id"]
-        ]
+        decisions = [r["decision"] for r in a.audit() if r["msg_id"] == held["msg_id"]]
         assert decisions == ["hold_for_approval", "cancelled"]
-        with pytest.raises(DaemonError):
-            a.daemon.approve_message(held["hold_id"])
+        with pytest.raises(ApiCallError):
+            await a.approve_message(held["hold_id"])
     finally:
         await f.http.aclose()

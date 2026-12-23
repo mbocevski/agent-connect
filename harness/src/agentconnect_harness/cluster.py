@@ -518,6 +518,34 @@ class Node:
         except Exception as e:
             raise _api_call_error(e) from e
 
+    async def set_adapters(self, group_id: str, names: list[str]) -> None:
+        """The human chooses the adapters the group delivers to; a refusal
+        raises :class:`ApiCallError`."""
+        try:
+            self.daemon.set_adapters(group_id, names)
+        except Exception as e:
+            raise _api_call_error(e) from e
+
+    def held_messages(self) -> list[dict[str, Any]]:
+        """The messages held for this node's human, metadata only."""
+        return self.daemon.held_messages()
+
+    async def approve_message(self, hold_id: str) -> None:
+        """The human approves a held message; a refusal raises
+        :class:`ApiCallError`."""
+        try:
+            self.daemon.approve_message(hold_id)
+        except Exception as e:
+            raise _api_call_error(e) from e
+
+    async def reject_message(self, hold_id: str) -> None:
+        """The human rejects a held message; a refusal raises
+        :class:`ApiCallError`."""
+        try:
+            await self.daemon.reject_message(hold_id)
+        except Exception as e:
+            raise _api_call_error(e) from e
+
     async def remove_instances(
         self, group_id: str, identity: str, instances: list[str]
     ) -> dict[str, Any]:
