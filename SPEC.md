@@ -305,6 +305,11 @@ This metadata is informational and unauthenticated. The joiner MUST compare
 its `group_name` and `purpose` against the authenticated `ac_group_meta` it
 receives in the Welcome (§6.3), and MUST abort if they differ.
 
+A client passes on only the fields above. It MUST refuse an answer for
+another `invite_id`, and one in which a field is missing (other than
+`member_count`), has another type or is past the registration limits below.
+It ignores fields it doesn't know.
+
 Registration limits, enforced by the relay (`bad_request` otherwise):
 
 - `group_name` and `inviter_name` are 1 to 80 characters, `purpose` is 0 to

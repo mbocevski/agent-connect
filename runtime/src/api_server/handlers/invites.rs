@@ -85,7 +85,7 @@ mod tests {
     use crate::api_server::head::{end_of_head, parse};
     use crate::api_server::router::Router;
     use crate::api_server::{Conn, Routes, Watch};
-    use crate::node::test_support::node_over;
+    use crate::node::test_support::{invite_meta, node_over};
     use crate::platform::{
         HttpRequest, HttpResponse, ManualTimer, MemoryKeyStore, MemoryTransport,
     };
@@ -173,7 +173,7 @@ mod tests {
 
         answers.lock().unwrap().push((
             200,
-            json!({"status": "open", "group_name": "Fixture", "expires_at": made["expires_at"]}),
+            invite_meta(&made, "open"),
         ));
         let (status, shown) = call(
             &router,
@@ -192,7 +192,7 @@ mod tests {
 
         answers.lock().unwrap().push((
             200,
-            json!({"status": "open", "group_name": "Fixture", "expires_at": made["expires_at"]}),
+            invite_meta(&made, "open"),
         ));
         let (status, accepted) = call(
             &router,

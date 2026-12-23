@@ -1501,6 +1501,52 @@ def _invite_url(rng: random.Random, kind: str) -> str:
     return f"https://{host}/i/{invite_id}#v={version}&s={secret}"
 
 
+def _relay_meta(url: str, *without: str, **changes: Any) -> dict[str, Any]:
+    """What the relay answers for the invite of ``url`` (SPEC 4.2), with
+    ``changes`` made and the fields ``without`` left out."""
+    meta = {
+        "invite_id": url.partition("/i/")[2].partition("#")[0],
+        "group_name": "Ops",
+        "inviter_name": "Ann",
+        "purpose": "",
+        "expires_at": START + 600,
+        "max_uses": 3,
+        "uses_left": 2,
+        "status": "open",
+        "protocol": 0,
+        **changes,
+    }
+    return {k: v for k, v in meta.items() if k not in without}
+
+
+def _odd_metas(url: str) -> list[dict[str, Any]]:
+    """Answers with a key no invite has, a field left out, of another type,
+    or at and past its limit."""
+    fields = list(_relay_meta(url, member_count=2))
+    values: dict[str, list[Any]] = {
+        "invite_id": [_b64(bytes(16)), "\u202e"],
+        "group_name": ["", "x" * 80, "x" * 81, "a\nb", "a\x1b[2J", "a\x85", "a\u202eb", "e\u0301"],
+        "inviter_name": ["", "\u00e9" * 80, "x" * 81, "a\u200bb", "a\u2028b"],
+        "purpose": ["x" * 500, "x" * 501, "a\tb", "a\u2066b"],
+        "expires_at": [0, -1, 2**63 - 1, 2**63],
+        "max_uses": [0, 1, 1000, 1001],
+        "uses_left": [-1, 0, 1000, 1001],
+        "member_count": [-1, 0, 2**32 - 1, 2**32],
+        "status": ["", "expired", "Open", "open\x1b"],
+        "protocol": [1, -1],
+    }
+    return [
+        _relay_meta(url, member_count=2),
+        _relay_meta(url, member_count=2, note="x" * 5000, admin=True),
+        *(_relay_meta(url, f, member_count=2) for f in fields),
+        *(
+            _relay_meta(url, **{f: value})
+            for f in fields
+            for value in (*values[f], None, True, 1.5, "7", ["x"], {"x": 1})
+        ),
+    ]
+
+
 def _new_invite(rng: random.Random) -> dict[str, Any]:
     """``create_invite``'s arguments: mostly a plain invite, its flags rare."""
     replica = rng.random() < 0.12
@@ -1554,7 +1600,8 @@ def _invite_api_case(rng: random.Random) -> dict[str, Any]:
         case["exists"] = rng.random() < 0.85
     if op in ("inspect", "accept"):
         case["url"] = _invite_url(rng, rng.choice(["ok"] * 8 + ["wrong", "bad", "v1"]))
-        case["meta_status"] = rng.choice(["open"] * 6 + ["exhausted", "revoked"])
+        status = rng.choice(["open"] * 6 + ["exhausted", "revoked"])
+        case["relay_meta"] = _relay_meta(case["url"], status=status)
     if op == "accept":
         case |= {
             "join_request": rng.choice(["ok"] * 8 + ["display name too long"]),
@@ -1669,13 +1716,7 @@ def _invite_api_run(case: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915 - 
             raise error
         if name != "invite_meta":
             return {}
-        meta = {"status": case["meta_status"], "group_name": "Ops"}
-        # As the relay inspects an invite: always with its expiry, unless the
-        # case leaves it out.
-        expires = case.get("meta_expires", START + 600)
-        if expires != "missing":
-            meta["expires_at"] = expires
-        return meta
+        return dict(case["relay_meta"])
 
     async def register(meta: dict[str, Any]) -> Any:
         return await rest_call("register_invite", json.dumps(meta))
@@ -1890,14 +1931,15 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
         {**base, "new": {**plain, "pinned_only": True, "no_fallback": True, "or_introduced": True}},
         # An invite the relay says is used up, or in a state it has no
         # warning for.
-        *({**accept, "meta_status": status} for status in ("exhausted", "expired")),
+        *(
+            {**accept, "relay_meta": _relay_meta(accept["url"], status=status)}
+            for status in ("exhausted", "expired")
+        ),
         # An open invite whose expiry is a time the relay could have set is
         # accepted, the latest one included (now + 7 days + 1 hour of clock
-        # skew); a missing expiry, one that is no time (a string, null,
-        # negative, a bool, a fraction) or later than that is refused,
-        # nothing kept.
+        # skew); one that is later is refused, nothing kept.
         *(
-            {**accept, "meta_status": "open", "meta_expires": expires}
+            {**accept, "relay_meta": _relay_meta(accept["url"], expires_at=expires)}
             for expires in (
                 START + 600,
                 0,
@@ -1905,15 +1947,16 @@ def _scripted_invite_api() -> list[dict[str, Any]]:
                 START + 7 * 86_400 + 3_601,
                 START + 8 * 86_400,
                 2**63 - 1,
-                2**63,
-                "missing",
-                "600",
-                None,
-                -1,
-                True,
-                1.5,
             )
         ),
+        # Only what SPEC 4.2 gives an invite is passed on; an answer that
+        # isn't an invite's is the relay's failure.
+        *(
+            {"op": "inspect", "answers": ["ok"], "url": accept["url"], "relay_meta": meta}
+            for meta in _odd_metas(accept["url"])
+        ),
+        {**accept, "relay_meta": _relay_meta(accept["url"], "purpose")},
+        {**accept, "relay_meta": _relay_meta(accept["url"], note="x")},
     ]
 
 

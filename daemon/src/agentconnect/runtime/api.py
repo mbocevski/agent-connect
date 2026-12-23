@@ -547,7 +547,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "relay. The request carries the `invite_id` and isn't signed; the link's "
         "secret isn't sent. The metadata is what the relay answers: the inviter's "
         "claims and the relay's own status, signed by nobody, so it is marked "
-        "`untrusted`. An invite whose relay host is not this daemon's "
+        "`untrusted`. `meta` holds the fields of SPEC 4.2 only, each within its "
+        "limits; an answer that isn't an invite's is `502 relay`. "
+        "An invite whose relay host is not this daemon's "
         "relay is refused with `400 wrong_relay` before anything is fetched "
         "(SPEC 4.4).",
         request={"url": "str"},
@@ -1648,8 +1650,8 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     (
         409,
         "bad_invite",
-        "The relay's metadata for the invite gives no expiry an invite can have: none, "
-        "one that isn't a time, or one later than 7 days ahead.",
+        "The relay's metadata for the invite gives an expiry later than an invite can "
+        "have, 7 days ahead.",
     ),
     (
         409,

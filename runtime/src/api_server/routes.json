@@ -245,7 +245,7 @@
     "method": "POST",
     "path": "/v0/invites/inspect",
     "handler": "_inspect",
-    "summary": "Parse an invite URL locally and fetch the invite's public metadata from the relay. The request carries the `invite_id` and isn't signed; the link's secret isn't sent. The metadata is what the relay answers: the inviter's claims and the relay's own status, signed by nobody, so it is marked `untrusted`. An invite whose relay host is not this daemon's relay is refused with `400 wrong_relay` before anything is fetched (SPEC 4.4).",
+    "summary": "Parse an invite URL locally and fetch the invite's public metadata from the relay. The request carries the `invite_id` and isn't signed; the link's secret isn't sent. The metadata is what the relay answers: the inviter's claims and the relay's own status, signed by nobody, so it is marked `untrusted`. `meta` holds the fields of SPEC 4.2 only, each within its limits; an answer that isn't an invite's is `502 relay`. An invite whose relay host is not this daemon's relay is refused with `400 wrong_relay` before anything is fetched (SPEC 4.4).",
     "request": {
       "url": "str"
     },
