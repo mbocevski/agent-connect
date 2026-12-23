@@ -492,13 +492,15 @@ answer, and then the connection is closed. The rest is dropped if:
 - the agent was still working on its first answer to the member when somebody
   removed it;
 - the agent has taken 60 seconds, all told, for its first answers to what the
-  member had left behind.
+  member had left behind. Its time before the member went doesn't count, and
+  after a restart the 60 seconds begin again.
 
 The same goes for all messages of a group that this agent left or was removed
 from, as if everybody in it had gone: what it had received before may still
 reach the agent, though no answer can go out. The rest is dropped if a message
 of the group was waiting at a limit, if you left while the agent was still
-working on a first answer, or after 60 seconds.
+working on a first answer, or after 60 seconds (after a restart, 60 seconds for
+each sender).
 
 The log says `a2a_message_dropped` for each message dropped. The audit log has
 it as delivered all the same: it records what the policy let through to the

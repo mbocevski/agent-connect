@@ -646,8 +646,12 @@ class A2AAdapter:
     async def _trigger(self, group: GroupView, d: Delivery) -> DeliveryResult:
         if not await self._ensure_client() or self._client is None or self._plain is None:
             return DeliveryResult.RETRY  # the local agent is unreachable for now
+        if self._store is not None:
+            gone = self._store.sender_gone(d.group_id, d.sender.identity)
+            self._open.sender(d.group_id, d.sender.identity, gone=gone)
         turn = self._open.turn(d.group_id, d.sender.identity)
-        patience = asyncio.timeout(self._open.patience(d.group_id, d.sender.identity))
+        allowed = self._open.patience(d.group_id, d.sender.identity)
+        patience = asyncio.timeout(allowed)
         began = asyncio.get_running_loop().time()
         try:
             if not await turn.begin():
@@ -669,8 +673,9 @@ class A2AAdapter:
             # The agent has it already: it doesn't get it twice.
             return DeliveryResult.ACK
         finally:
-            took = asyncio.get_running_loop().time() - began
-            self._open.spent(d.group_id, d.sender.identity, took)
+            if allowed is not None:  # a member's time doesn't count, if it goes meanwhile
+                took = asyncio.get_running_loop().time() - began
+                self._open.spent(d.group_id, d.sender.identity, took)
             turn.sent()
 
     @staticmethod

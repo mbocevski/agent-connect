@@ -163,6 +163,14 @@ impl A2AStore {
         })
     }
 
+    /// Whether `identity` is no member of `group_id` any more, or this node
+    /// isn't.
+    fn sender_gone(&self, py: Python<'_>, group_id: &str, identity: &str) -> PyResult<bool> {
+        on_node(py, &self.node, |node| {
+            node.a2a_sender_gone(group_id, identity)
+        })
+    }
+
     fn __repr__(&self) -> &'static str {
         "A2AStore"
     }

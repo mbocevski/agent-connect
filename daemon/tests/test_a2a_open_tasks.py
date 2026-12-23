@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -27,6 +28,7 @@ from agentconnect.a2a_adapter.open_tasks import (
     Turn,
 )
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
+from agentconnect.store import GroupRow, Store
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor
 
 #: More than the connections an HTTP client opens to one agent by default.
@@ -291,9 +293,39 @@ async def test_what_a_member_sent_before_it_left_by_itself_still_arrives(
     await host.adapter.on_event(None, _gone("one", "member_left", peer))
     # The agent has that one: it doesn't come again.
     assert await asyncio.wait_for(thinks, SOON) is DeliveryResult.ACK
+    # Nor does its time count: the sender was a member.
+    assert host.adapter._open.patience("one", peer) == GONE_SECS
     before = len(host.executor.received)
     await host.greeted(peer, "one")
     assert len(host.executor.received) == before + 1
+
+
+async def test_the_runtime_knows_who_is_gone_when_no_event_said_so(
+    host: Host, tmp_path: Path
+) -> None:
+    """After a restart no event tells of a member that went before it, and a
+    returned member's message may be handed over before its return is told."""
+    store = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
+    store.add_group(GroupRow("one", "n", "p", {}, "rec", "active", False, None, 0, 1, 1, 0))
+    store.set_members("one", {"ac:v0:c": ("member", [])})
+    host.adapter.bind_store(store)
+    peer = "ac:v0:busy"
+    try:
+        # Its tasks don't stay open: more of them than a member's come through.
+        await asyncio.wait_for(host.queue("one", peer, PER_PEER + 1), SOON)
+        await _until(lambda: not host.adapter._open._counted)
+        # The other way round: the event that this node and the member are
+        # back is still to come.
+        back = "ac:v0:c"
+        await host.adapter.on_event(None, _gone("one", "member_left", back))
+        await host.adapter.on_event(None, _gone("one", "left"))
+        queue = host.queue("one", back, PER_PEER + 2)
+        await host.full()
+        assert len(host.adapter._open._counted) == PER_PEER
+        await cancelled(queue)
+    finally:
+        await host.adapter.aclose()
+        store.close()
 
 
 @pytest.mark.parametrize("event", ["member_removed", "member_left"])
@@ -517,6 +549,23 @@ async def test_a_gone_members_time_ends_until_it_is_back() -> None:
     tasks.spent("a", "p", 1)
     assert tasks.gone("a", "p")
     tasks.back("a", "p")
+    assert (tasks.gone("a", "p"), tasks.patience("a", "p")) == (False, None)
+
+
+async def test_what_the_runtime_says_of_a_sender_counts_until_it_says_otherwise() -> None:
+    tasks = OpenTasks()
+    tasks.sender("a", "p", gone=False)
+    assert tasks.patience("a", "p") is None
+    tasks.sender("a", "p", gone=True)
+    tasks.spent("a", "p", GONE_SECS - 1)
+    tasks.sender("a", "p", gone=True)  # with its next message
+    assert tasks.patience("a", "p") == 1
+    tasks.spent("a", "p", 1)
+    assert tasks.gone("a", "p")
+    assert not tasks.departed("a", "q")
+    tasks.sender("a", "q", gone=False)  # another member says nothing about it
+    assert tasks.gone("a", "p")
+    tasks.sender("a", "p", gone=False)
     assert (tasks.gone("a", "p"), tasks.patience("a", "p")) == (False, None)
 
 

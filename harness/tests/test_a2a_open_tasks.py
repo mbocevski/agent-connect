@@ -10,6 +10,7 @@ import pytest
 from a2a.types import Message, Part, Role
 
 from agentconnect.a2a_adapter import convert
+from agentconnect.a2a_adapter import open_tasks as open_tasks_module
 from agentconnect.a2a_adapter.open_tasks import PER_PEER
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import WAIT, Cluster
@@ -157,6 +158,47 @@ async def test_a_members_last_message_arrives_though_it_is_gone(
         )
     finally:
         go.set()
+        await agent.stop()
+
+
+async def test_a_member_that_went_before_a_restart_holds_nobody_up_after_it(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor, stop = ScriptedExecutor(), asyncio.Event()
+    answers = executor.execute
+
+    async def never(context: Any, queue: Any) -> None:
+        if context.message.parts[-1].text.startswith("never"):
+            executor.record(context)
+            await stop.wait()
+        await answers(context, queue)
+
+    monkeypatch.setattr(executor, "execute", never)
+    agent = AgentServer(executor, "tasks")
+    await agent.start()
+    try:
+        a = await cluster.node("a", host="daemon")
+        c = await cluster.node("c", host="daemon")
+        b = await a2a_node(cluster, "b", agent)
+        gid = await b.create_group("Group", "Gone before a restart")
+        await b.idle()
+        await cluster.invite(b, a, gid)
+        await cluster.invite(b, c, gid)
+        for i in range(3):
+            await c.send(gid, body(f"never {i}"), to=[b.me])
+        await cluster.until_passing(lambda: bool(executor.received), WAIT)
+        await c.idle()
+        await c.leave(gid)
+        await cluster.until_passing(lambda: a2a_of(b)._open.departed(gid, c.me), WAIT)
+        await b.stop()
+        monkeypatch.setattr(open_tasks_module, "GONE_SECS", 0.2)
+        await b.start()
+        await a.send(gid, body("hello"), to=[b.me])
+        await cluster.until_passing(
+            lambda: executor.received[-1].message.parts[-1].text == "hello", WAIT
+        )
+    finally:
+        stop.set()
         await agent.stop()
 
 

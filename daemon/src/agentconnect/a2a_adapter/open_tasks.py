@@ -167,6 +167,17 @@ class OpenTasks:
         for turn in turns:
             turn.drop()
 
+    def sender(self, group_id: str, peer: str, *, gone: bool) -> None:
+        """What the runtime knows about ``peer`` as a message of its comes up:
+        an event may still be on its way, and none tells of a departure from
+        before a restart."""
+        if gone:
+            self._departed.setdefault(self._key(group_id, peer), GONE_SECS)
+            return
+        if (group_id, None) in self._departed:
+            self.back(group_id)
+        self.back(group_id, peer)
+
     def _key(self, group_id: str, peer: str) -> tuple[str, str | None]:
         """Whose departure counts for ``peer``: the whole group's, if it
         ended."""

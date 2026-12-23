@@ -86,6 +86,18 @@ def test_inbox_deduplicates_and_forgets_delivered_plaintext(tmp_path: Path, open
     assert s.pending_deliveries()[0].delivery == {"y": 2}
 
 
+def test_a_sender_is_gone_with_its_membership_or_this_nodes(tmp_path: Path, opened: Opener) -> None:
+    s = opened(tmp_path / "daemon.db")
+    s.add_group(GroupRow("g", "n", "p", {}, "rec", "active", False, None, 0, 1, 1, 0))
+    s.set_members("g", {"ac:v0:a": ("member", [])})
+    assert not s.sender_gone("g", "ac:v0:a")
+    assert s.sender_gone("g", "ac:v0:b")
+    assert not s.sender_gone("another", "ac:v0:b")
+    for status, ended in (("left", True), ("active", False), ("removed", True)):
+        s.update_group("g", status=status)
+        assert s.sender_gone("g", "ac:v0:a") is ended, status
+
+
 def test_groups_members_and_cards(tmp_path: Path, opened: Opener) -> None:
     s = opened(tmp_path / "d.sqlite3")
     s.add_group(group())

@@ -130,6 +130,8 @@ class NodeStore(Protocol):
 
     def request_asks(self, group_id: str, msg_id: str, identity: str, instance: str) -> bool: ...
 
+    def sender_gone(self, group_id: str, identity: str) -> bool: ...
+
 
 class NodeContext:
     """In the Rust node's store."""
