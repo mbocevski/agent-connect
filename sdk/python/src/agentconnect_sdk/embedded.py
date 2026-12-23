@@ -19,6 +19,7 @@ shell or file access as this OS user, can reach the data directory.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
@@ -404,6 +405,9 @@ class EmbeddedHost:
             if self._runtime is None:
                 return
             window = self._flush if flush is None else flush
+            if not window < math.inf:  # NaN isn't either
+                msg = "flush must be a number of seconds"
+                raise ValueError(msg)
             self._stopping = asyncio.ensure_future(self._shutdown(window))
         shutdown = self._stopping
         if adapter is not None and adapter.in_handler():

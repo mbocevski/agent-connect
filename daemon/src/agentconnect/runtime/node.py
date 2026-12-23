@@ -86,6 +86,9 @@ class AgentApi:
         """In a thread, as the call blocks until the node answers. A caller that
         is cancelled stops waiting; the node may still do what it asked."""
         if not self._node.is_open:  # and the threads may be gone
+            # The loop's turn first: a caller that tries again at once would
+            # keep it from everything else, its own cancellation included.
+            await asyncio.sleep(0)
             return self._call(method, path, body)  # which the node refuses at once
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._threads, self._call, method, path, body)
@@ -413,12 +416,14 @@ class Runtime:
         still running after the flush get ``grace`` seconds to finish
         (``None``: the node's own 5) before they are cancelled. Idempotent.
         It stops even if the caller is cancelled meanwhile; that cancellation
-        propagates once the lock is released."""
+        propagates once the lock is released. A time that is no number of
+        seconds is a ``ValueError``, and the runtime goes on."""
         if self._stopped:
             return
+        ended = self._node.stop(flush=flush, grace=grace)  # refuses it first
         self._stopped = True
         try:
-            await to_its_end(self._node.stop(flush=flush, grace=grace))
+            await to_its_end(ended)
         finally:
             self._address = None
             if not self._node.is_open:

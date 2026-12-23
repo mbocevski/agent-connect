@@ -5,10 +5,11 @@ is in harness/tests/test_embedded.py and every harness scenario."""
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, Literal, cast, override
 
 import pytest
 
@@ -188,6 +189,25 @@ async def test_a_stop_that_fails_says_so(tmp_path: Path, monkeypatch: pytest.Mon
     ends = await asyncio.gather(ac.aclose(), ac.aclose(), return_exceptions=True)
     assert [str(e) for e in ends] == ["the disk is gone"] * 2
     await ac.aclose()  # stopped all the same
+
+
+@pytest.mark.parametrize("flush", [math.inf, math.nan])
+async def test_a_stop_with_no_length_of_time_changes_nothing(tmp_path: Path, flush: float) -> None:
+    config = tmp_path / "c.toml"
+    config.write_text(f'[daemon]\nkeystore = "file"\n[relay]\nurl = "{RELAY}"\n')
+    host = EmbeddedHost(configure(config=config, data_dir=tmp_path / "bot"), serve_api=False)
+
+    async def handled(_: Any) -> Literal["handled"]:
+        return "handled"
+
+    await host.start(handled)
+    assert host._adapter is not None
+    host._adapter.open()  # as while it serves
+    with pytest.raises(ValueError, match=r"^flush must be a number of seconds$"):
+        await host.stop(flush=flush)
+    assert host._adapter.is_open
+    await host.stop()
+    assert host._runtime is None
 
 
 async def test_an_unstarted_embedded_client(tmp_path: Path) -> None:
