@@ -161,30 +161,36 @@ pub fn part_kind(part: &Value) -> PartKind {
     let Some(part) = part.as_object() else {
         return PartKind::Invalid;
     };
-    let present: Vec<&str> = PART_FIELDS
-        .iter()
-        .copied()
-        .filter(|f| part.contains_key(*f))
-        .collect();
-    let [member] = present[..] else {
+    let keys: Vec<&str> = part.keys().map(String::as_str).collect();
+    part_kind_of(
+        &keys,
+        part.get("text").is_some_and(Value::is_string),
+        // A `kind` that is no string names nothing.
+        part.get("kind").map(|k| k.as_str().unwrap_or_default()),
+    )
+}
+
+/// [`part_kind`] of a part held as something else than a [`Value`]: its
+/// `keys`, whether its `text` is a string, and its `kind`, if it has one
+/// (the empty string for one that isn't a string).
+#[must_use]
+pub fn part_kind_of(keys: &[&str], text_is_string: bool, kind: Option<&str>) -> PartKind {
+    let mut present = PART_FIELDS.iter().filter(|f| keys.contains(f));
+    let (Some(member), None) = (present.next(), present.next()) else {
         return PartKind::Invalid;
     };
-    if !part
-        .keys()
-        .all(|k| k == member || PART_EXTRAS.contains(&k.as_str()))
-    {
+    if !keys.iter().all(|k| k == member || PART_EXTRAS.contains(k)) {
         return PartKind::Invalid;
     }
-    let (found, name) = match member {
-        "text" if part["text"].is_string() => (PartKind::Text, "text"),
+    let found = match *member {
+        "text" if text_is_string => PartKind::Text,
         "text" => return PartKind::Invalid,
-        "data" => (PartKind::Data, "data"),
-        _ => (PartKind::File, "file"),
+        "data" => PartKind::Data,
+        _ => PartKind::File,
     };
-    match part.get("kind") {
-        None => found,
-        Some(kind) if kind.as_str() == Some(name) => found,
-        Some(_) => PartKind::Invalid,
+    match kind {
+        Some(kind) if kind != found.as_str() => PartKind::Invalid,
+        _ => found,
     }
 }
 

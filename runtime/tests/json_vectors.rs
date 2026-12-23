@@ -4,7 +4,7 @@
 //! `-0`, lone surrogates; SPEC §7.2, ADR-011). The Python side is
 //! `daemon/tests/test_runtime_vectors.py`.
 
-use agentconnect_runtime::limits::{MAX_DEPTH, loads, parse_inner};
+use agentconnect_runtime::limits::{LoadError, MAX_DEPTH, loads, parse_inner};
 use agentconnect_runtime::pyjson;
 use serde_json::Value;
 
@@ -33,5 +33,31 @@ fn loads_answers_as_the_python() {
         if let Some(inner) = case.get("inner").and_then(Value::as_bool) {
             assert_eq!(parse_inner(text.as_bytes()).is_some(), inner, "{text}");
         }
+    }
+    let cases = v["bytes"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let hex = case["hex"].as_str().unwrap();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let got = loads(&bytes, MAX_DEPTH);
+        assert_eq!(got.ok().as_ref(), case.get("value"), "{hex}");
+    }
+    let cases = v["nested"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let levels = usize::try_from(case["levels"].as_u64().unwrap()).unwrap();
+        let limit = usize::try_from(case["limit"].as_u64().unwrap()).unwrap();
+        let text = case["open"].as_str().unwrap().repeat(levels)
+            + "1"
+            + &case["close"].as_str().unwrap().repeat(levels);
+        let refused = match loads(text.as_bytes(), limit) {
+            Ok(_) => false,
+            Err(LoadError::TooDeep) => true,
+            Err(e) => panic!("{case}: {e}"),
+        };
+        assert_eq!(refused, case["refused"], "{case}");
     }
 }
