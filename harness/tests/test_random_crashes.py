@@ -15,6 +15,7 @@ import base64
 import collections
 import os
 import random
+import warnings
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
@@ -66,7 +67,7 @@ class Run:
         self.rng = rng
         self.log: list[str] = []
         self.crashes = 0
-        self.accepts = 0
+        self.crashed: set[str] = set()
         self.sent: list[tuple[Node, str]] = []
 
     async def start(self) -> None:
@@ -86,7 +87,9 @@ class Run:
 
     async def revive(self, node: Node, *, forced: bool = False) -> None:
         async with self.locks[node.name]:
-            if not forced and not self.dead(node):
+            if self.dead(node):
+                self.crashed.add(node.name)
+            elif not forced:
                 return
             self.crashes += 1
             await node.stop()
@@ -183,8 +186,7 @@ class Run:
         if state is not None:
             body["rejoin"] = gid
         call = d.api("POST", "/v0/invites/accept", body)
-        if await self.attempt(f"d accepts, was {state}", d, call):
-            self.accepts += 1
+        await self.attempt(f"d accepts, was {state}", d, call)
 
     def _progress(self) -> tuple[bool, str]:
         core, gid = self.core, self.gid
@@ -243,16 +245,24 @@ class Run:
             rows[node.name] = [r for r in left if r["state"] != "done"][:4]
         return rows
 
-    def known_fault(self, d_state: str | None, listed: bool) -> bool:
-        """The one fault these runs may show: an instance that accepted two
-        invites and left stays listed, as the Welcome it refused is not heard
-        of by the inviter. Remove this with the fix for it."""
-        if not listed or d_state in ("active", "leaving"):
-            return False
+    def joins_seen(self) -> list[tuple[str, str | None]]:
         assert isinstance(self.d, RustNode)
         events = (self.d.api_now("GET", "/v0/events?after=0") or {})["events"]
-        types = {e["type"] for e in events}
-        return self.accepts >= 2 and {"left", "join_failed"} <= types
+        return [
+            (e["type"], e["data"].get("reason") or e["data"].get("code"))
+            for e in events
+            if e["type"] in ("join_failed", "joined", "left", "removed", "group_rejoined")
+        ]
+
+    def known_fault(self, d_state: str | None, listed: bool) -> bool:
+        """The one fault these runs tolerate: an instance that left or was
+        removed refuses a Welcome from an earlier accept, and stays listed, as
+        the inviter does not hear of the refusal. Only where that instance
+        crashed in the run. Remove this with the fix for it."""
+        if not listed or d_state not in ("left", "removed") or self.d.name not in self.crashed:
+            return False
+        refused = ("join_failed", "a Welcome for a group id already in use")
+        return refused in self.joins_seen()
 
     def faults(self) -> list[str]:
         """What is wrong once the run has settled, the nodes still up."""
@@ -264,15 +274,14 @@ class Run:
         info = self.a.group_info(gid)
         assert info is not None
         listed = d.me in {m["identity"] for m in info["members"]}
-        if listed != (d_state in ("active", "leaving")) and not self.known_fault(d_state, listed):
-            assert isinstance(d, RustNode)
-            events = (d.api_now("GET", "/v0/events?after=0") or {})["events"]
-            joins = [
-                (e["type"], e["data"].get("reason") or e["data"].get("code"))
-                for e in events
-                if e["type"] in ("join_failed", "joined", "left", "removed", "group_rejoined")
-            ]
-            bad.append(f"d is listed: {listed}, itself says {d_state}; it saw {joins}")
+        if listed != (d_state in ("active", "leaving")):
+            if self.known_fault(d_state, listed):
+                warnings.warn(
+                    "known fault: a refused Welcome left the instance listed", stacklevel=1
+                )
+            else:
+                seen = self.joins_seen()
+                bad.append(f"d is listed: {listed}, itself says {d_state}; it saw {seen}")
         for node in self.core:
             ids: dict[str, set[str]] = collections.defaultdict(set)
             for x in node.adapter.deliveries:
