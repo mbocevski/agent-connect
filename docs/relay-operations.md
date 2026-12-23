@@ -336,6 +336,13 @@ yet written, waits up to `AC_RELAY_SHUTDOWN_GRACE_SECS` for requests in
 flight, then writes a clean-shutdown marker next to the database
 (`<database>.clean-shutdown`). Daemons reconnect on their own.
 
+After it reconnects, a daemon first handles what the relay queued for it and
+only then sends its own waiting messages. It waits for that at most 60
+seconds. If the connection drops before the queue is handled, the wait after
+the next connection is half as long, and so on down to one second, so a line
+that keeps dropping doesn't hold messages for good. Handling the queue once resets the wait to 60
+seconds.
+
 The marker matters for signed REST requests (registering and revoking
 invites, opening and closing doors). The relay remembers which signed
 requests it has served only in memory. After a clean shutdown the marker

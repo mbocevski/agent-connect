@@ -43,6 +43,9 @@ use crate::store::outbox::OutboxRow;
 
 /// How long application messages wait for the reconnect drain at most.
 pub const APP_HOLD_SECS: f64 = 60.0;
+/// The least of that wait, however many connections in a row ended before
+/// their drain was handled: a drain that works is still read first.
+pub const APP_HOLD_MIN_SECS: f64 = 1.0;
 /// How often the outbox asks again whether a group still waits for the
 /// commit that takes in a leave, should nothing have woken it.
 pub const COMMIT_RECHECK_SECS: f64 = 60.0;
@@ -195,6 +198,8 @@ pub struct Scheduler {
     throttle: Delays,
     app_gate: (u64, f64),
     app_gate_ends: f64,
+    /// The last connection whose drain was handled.
+    drained: u64,
     /// The groups whose messages wait for the commit that takes in a leave,
     /// and when each is asked about again.
     awaiting: BTreeMap<String, f64>,
@@ -212,6 +217,7 @@ impl std::fmt::Debug for Scheduler {
             .field("throttled_until", &self.throttled_until)
             .field("app_gate", &self.app_gate)
             .field("app_gate_ends", &self.app_gate_ends)
+            .field("drained", &self.drained)
             .field("awaiting", &self.awaiting)
             .finish_non_exhaustive()
     }
@@ -248,6 +254,7 @@ impl Scheduler {
             throttle: Delays::default(),
             app_gate: (0, 0.0),
             app_gate_ends: 0.0,
+            drained: 0,
             awaiting: BTreeMap::new(),
             unit,
         }
@@ -269,8 +276,12 @@ impl Scheduler {
     /// Whether queued application messages wait now: after a (re)connect,
     /// until the drain of `connections` is handled (`caught_up` is the
     /// connection whose drain was), at most [`APP_HOLD_SECS`]
-    /// (`_app_messages_held`).
+    /// (`_app_messages_held`). Each further connection in a row without a
+    /// handled drain gives half the wait of the one before, down to
+    /// [`APP_HOLD_MIN_SECS`], so a line that keeps dropping doesn't hold them
+    /// for ever. Only a handled drain gives the whole wait again.
     pub fn app_messages_held(&mut self, now: f64, connections: u64, caught_up: u64) -> bool {
+        self.drained = self.drained.max(caught_up);
         if caught_up == connections {
             self.app_gate_ends = 0.0;
             return false;
@@ -278,7 +289,14 @@ impl Scheduler {
         if self.app_gate.0 != connections {
             self.app_gate = (connections, now);
         }
-        now - self.app_gate.1 < APP_HOLD_SECS
+        now < self.app_hold_ends()
+    }
+
+    /// When the wait for the drain of the gate's connection ends.
+    fn app_hold_ends(&self) -> f64 {
+        let undrained = self.app_gate.0.saturating_sub(self.drained);
+        let halvings = i32::try_from(undrained.saturating_sub(1)).unwrap_or(i32::MAX);
+        self.app_gate.1 + (APP_HOLD_SECS * 0.5f64.powi(halvings)).max(APP_HOLD_MIN_SECS)
     }
 
     /// The first queued row that may run now (`_next_row`), or `None`.
@@ -355,7 +373,7 @@ impl Scheduler {
             };
             if held && row.as_ref().is_some_and(|r| r.kind == "app") {
                 // Its lane waits behind it until the drain is handled.
-                self.app_gate_ends = self.app_gate.1 + APP_HOLD_SECS;
+                self.app_gate_ends = self.app_hold_ends();
                 continue;
             }
             return Ok(row);
@@ -597,6 +615,34 @@ mod tests {
         assert_eq!(sched.due(1.0), None);
         // In a later epoch already: nothing to wait for.
         assert_eq!(sched.conflicted(1, "g", 5, 6, true, 1.0), Conflict::Again);
+    }
+
+    /// Each connection in a row whose drain isn't handled gives half the wait
+    /// of the one before, never less than [`APP_HOLD_MIN_SECS`]; only a
+    /// handled drain gives the whole wait again, not a message that went.
+    #[test]
+    fn the_wait_for_the_drain_halves_until_one_is_handled() {
+        let mut sched = scheduler();
+        let mut now = 0.0;
+        let mut waits = |sched: &mut Scheduler, connection: u64, caught_up: u64| {
+            now += 1000.0;
+            assert!(sched.app_messages_held(now, connection, caught_up));
+            let wait = sched.app_hold_ends() - now;
+            assert!(sched.app_messages_held(now + wait - 0.01, connection, caught_up));
+            assert!(!sched.app_messages_held(now + wait, connection, caught_up));
+            sched.finished(1, true);
+            wait
+        };
+        let halved = [60.0, 30.0, 15.0, 7.5, 3.75, 1.875, 1.0, 1.0];
+        for (connection, want) in (1..).zip(halved) {
+            assert!((waits(&mut sched, connection, 0) - want).abs() < 1e-6);
+        }
+        // Connection 9's drain is handled, and 10 breaks before its own.
+        assert!(!sched.app_messages_held(9000.0, 9, 9));
+        for (connection, want) in (10..).zip([60.0, 30.0]) {
+            assert!((waits(&mut sched, connection, 9) - want).abs() < 1e-6);
+        }
+        assert!((waits(&mut sched, u64::MAX, 9) - APP_HOLD_MIN_SECS).abs() < 1e-6);
     }
 
     /// No commit comes: each wait ends after a while and counts, and so does
