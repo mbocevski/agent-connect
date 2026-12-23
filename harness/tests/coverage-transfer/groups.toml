@@ -314,18 +314,6 @@ candidates = [
 ]
 note = "Fails when pending, held or unacked rows are purged."
 
-["test_instance_hint.py::test_an_sdk_reply_triggers_only_the_instance_that_asked"]
-area = "groups"
-why = "hosts embedded"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "testdata/instance-cert.json",
-    "runtime/src/node/api/held.rs::a_release_triggers_only_what_addressed_this_instance",
-    "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
-]
-note = "The SDK stays: run it on the Rust node once the SDK opens one."
-
 ["test_introductions.py::test_the_agent_introduces_four_a_day_where_its_human_allowed_it"]
 area = "groups"
 why = "rust_pending"

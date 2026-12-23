@@ -55,6 +55,7 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
     "embedded_lifecycle": None,
     "examples": None,
     "headless": None,
+    "instance_hint": ("test_an_sdk_reply_triggers_only_the_instance_that_asked",),
     "readme": None,
     "replica_provisioning": (
         "test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed",
