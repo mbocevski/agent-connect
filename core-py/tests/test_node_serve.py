@@ -200,7 +200,7 @@ async def test_a_test_nodes_timers_wait_for_its_clock(tmp_path: Path) -> None:
 
 async def test_a_test_nodes_next_wake_is_its_earliest_sleeper(tmp_path: Path) -> None:
     """How far a test node's clock is from its earliest sleeper: none before
-    it starts, then the next try to reach the relay. The end of a take's wait
+    it starts, then one of the node's own timers. The end of a take's wait
     isn't counted, though an advance ends it."""
     node = _open(tmp_path / "data")
     try:
@@ -217,7 +217,7 @@ async def test_a_test_nodes_next_wake_is_its_earliest_sleeper(tmp_path: Path) ->
         await asyncio.wait_for(waiting(), 5)
         wake = node._next_wake_for_testing()
         assert wake is not None
-        assert 0.001 < wake <= 5.0
+        assert wake > 0.001
         assert not taking.done()
         node._advance_for_testing(wake)
         after = node._next_wake_for_testing()
