@@ -405,12 +405,13 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     // An @ after the authority: a password with a / in it, cut in two. A %
-    // in it may encode an @.
-    let shown = if rest[authority.len()..].contains('@') || authority.contains('%') {
-        "<redacted>"
-    } else {
-        host_port
-    };
+    // may encode an @, and a wide one may stand for it.
+    let shown =
+        if rest[authority.len()..].contains('@') || rest.contains(['%', '\u{fe6b}', '\u{ff20}']) {
+            "<redacted>"
+        } else {
+            host_port
+        };
     let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{shown}")));
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),

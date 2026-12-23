@@ -911,6 +911,15 @@ def _host_shown(host: str) -> str:
     return "<redacted>" if re.search("[@%\ufe6b\uff20/\\\\?#]", host) else host
 
 
+def _url_host_shown(url: str, host: str) -> str:
+    """The ``host`` of ``url`` as an error quotes it: a placeholder unless it
+    looks like one, or when an encoded or a wide ``@`` may follow anywhere: then
+    ``host`` may be a user name and a password cut at its ``/``."""
+    if re.search("[%\ufe6b\uff20]", url) or not _HOST_PORT.fullmatch(host):
+        return "<redacted>"
+    return host
+
+
 def _split(url: str, what: str) -> SplitResult:
     """``url`` split, or a :class:`ConfigError` naming ``what``. urlsplit
     drops control characters and surrounding whitespace that the stored URL
@@ -1396,14 +1405,15 @@ def _resolve_relay(values: dict[str, Any]) -> None:
     relay is configured (``Config.require_relay`` rejects that where one is needed)."""
     if values["relay_url"]:
         values["relay_url"] = _check_relay_url(values["relay_url"])
+    shown = _host_shown(values["relay_host"])
     if not values["relay_host"]:
         # The URL's authority (SPEC 8.1.1): it has no userinfo.
         values["relay_host"] = urlsplit(values["relay_url"]).netloc
+        shown = _url_host_shown(values["relay_url"], values["relay_host"])
     if values["relay_host"]:
         try:
             values["relay_host"] = ac.canonical_relay_host(values["relay_host"])
         except ac.AgentConnectError:
-            shown = _host_shown(values["relay_host"])
             msg = f"relay host {shown!r} is not a valid host[:port]"
             raise ConfigError(msg) from None
 

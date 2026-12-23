@@ -342,6 +342,18 @@ fn host_shown(host: &str) -> String {
     }
 }
 
+/// The `host` of `url` as an error quotes it: a placeholder unless it looks
+/// like one, or when an encoded or a wide `@` may follow anywhere: then `host`
+/// may be a user name and a password cut at its `/`.
+fn url_host_shown(url: &str, host: &str) -> String {
+    let origin = crate::platform::url_origin(url);
+    if url.contains(['%', '\u{fe6b}', '\u{ff20}']) || !origin.ends_with(&format!("://{host}")) {
+        py_repr("<redacted>")
+    } else {
+        py_repr(host)
+    }
+}
+
 /// A tuple of strings as Python writes it: `('a', 'b')`.
 fn py_tuple(items: &[&str]) -> String {
     let inner: Vec<String> = items.iter().map(|s| py_repr(s)).collect();
@@ -1191,21 +1203,19 @@ fn resolve_relay(url: &str, host: &str) -> Result<String> {
     if !url.is_empty() {
         check_relay_url(url)?;
     }
-    let host = if host.is_empty() {
+    let (host, shown) = if host.is_empty() {
         // The URL's authority (SPEC 8.1.1): it has no userinfo.
-        urlsplit(url).netloc.to_owned()
+        let host = urlsplit(url).netloc.to_owned();
+        let shown = url_host_shown(url, &host);
+        (host, shown)
     } else {
-        host.to_owned()
+        (host.to_owned(), host_shown(host))
     };
     if host.is_empty() {
         return Ok(host);
     }
-    agentconnect_core::identity::canonical_relay_host(&host).or_else(|_| {
-        refuse(format!(
-            "relay host {} is not a valid host[:port]",
-            host_shown(&host)
-        ))
-    })
+    agentconnect_core::identity::canonical_relay_host(&host)
+        .or_else(|_| refuse(format!("relay host {shown} is not a valid host[:port]")))
 }
 
 impl Config {

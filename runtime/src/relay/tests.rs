@@ -1314,11 +1314,18 @@ fn a_refused_relay_url_shows_no_userinfo_path_or_query() {
         .unwrap_err()
         .to_string();
     assert!(err.ends_with(": ws://<redacted>"), "{err}");
-    // The @ written as %40, as when a login is encoded whole.
-    let err = check_relay_url("ws://user:pw%40relay.example.org", "wss", "ws")
-        .unwrap_err()
-        .to_string();
-    assert!(err.ends_with(": ws://<redacted>"), "{err}");
+    // The @ written as %40, as when a login is encoded whole, or as a wide
+    // one; also behind a password cut in two.
+    for url in [
+        "ws://user:pw%40relay.example.org",
+        "ws://user:pw/1%40relay.example.org",
+        "ws://user:pw?1%40relay.example.org",
+        "ws://user:pw\u{ff20}relay.example.org",
+        "ws://user:pw/1\u{fe6b}relay.example.org",
+    ] {
+        let err = check_relay_url(url, "wss", "ws").unwrap_err().to_string();
+        assert!(err.ends_with(": ws://<redacted>"), "{err}");
+    }
     let err = check_relay_url("user:pw@relay.example.org", "wss", "ws").unwrap_err();
     assert_eq!(err.to_string(), "bad_relay_url: not a URL");
 }
