@@ -133,7 +133,6 @@ pub fn policy_changes(fields: &Json) -> Result<Json, ApiError> {
         .filter(|k| !POLICY_FIELDS.contains(k))
         .collect();
     unknown.sort_unstable();
-    unknown.dedup();
     if !unknown.is_empty() {
         return Err(refused(
             "bad_request",
@@ -1464,6 +1463,15 @@ pub trait MemberHost: PolicyHost + InviteHost {
     /// The core's.
     fn leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError>;
 
+    /// The stored members ([`PolicyHost::members`]) as a commit's follow-up
+    /// left them, for the check the Python runtime doesn't have: whether the
+    /// commit brought a member back with a role.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn members_followed(&self, group_id: &str) -> Result<Vec<crate::store::MemberRow>, GroupError>;
+
     /// Replace the stored member set, `(identity, role, instances)` in
     /// order (`Store.set_members`): the identities that joined and that are
     /// gone, each sorted.
@@ -1742,6 +1750,12 @@ fn drop_queued<H: MemberHost + ?Sized>(
 /// recorded with the commit's epoch; one that holds no role any more, or
 /// was granted one again in this commit, is forgotten.
 ///
+/// One this commit brought back with a role is recorded too
+/// (`brought_back`): the commit that removed it may be followed only now
+/// or later, and finds it in the group again. The answer is those of them
+/// whose role a later commit, merged but not followed yet, may have granted:
+/// they aren't cleaned up now, and that commit's follow-up tells.
+///
 /// # Errors
 ///
 /// The store's, or a previous policy in the summary that isn't JSON.
@@ -1750,7 +1764,7 @@ pub fn record_departures<H: MemberHost + ?Sized>(
     group_id: &str,
     summary: &Json,
     policy: &Json,
-) -> Result<(), GroupError> {
+) -> Result<Vec<String>, GroupError> {
     let roles = role_holders(policy);
     let present = host.identities(group_id)?;
     let removed: Vec<String> = list(summary, "removed")
@@ -1792,6 +1806,17 @@ pub fn record_departures<H: MemberHost + ?Sized>(
             None => record.push((identity.clone(), epoch)),
         }
     }
+    let mut unknown = roles;
+    unknown.retain(|i| {
+        present.contains(i) && !granted.contains(i) && !record.iter().any(|(k, _)| k == i)
+    });
+    let back = brought_back(host, group_id, summary, unknown)?;
+    let unsure = if back.is_empty() || host.epoch(group_id)? == summary_epoch(summary)? {
+        Vec::new()
+    } else {
+        back.iter().map(|(identity, _)| identity.clone()).collect()
+    };
+    record.extend(back);
     // Read again, as the Python compares with a fresh `_departed`.
     let now = departed(host, group_id)?;
     let same = record.len() == now.len() && record.iter().all(|r| now.contains(r));
@@ -1809,7 +1834,46 @@ pub fn record_departures<H: MemberHost + ?Sized>(
         };
         host.kv_set(&format!("departed_roles/{group_id}"), &text)?;
     }
-    Ok(())
+    Ok(unsure)
+}
+
+/// Those of `holders`, members with a role this commit didn't grant, that had
+/// no instance in the group before it added them: each with an epoch before
+/// its first, so that it counts as [`returned`]. Told from the commit that
+/// added them alone, whatever was recorded of the one that removed them.
+fn brought_back<H: MemberHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    summary: &Json,
+    mut holders: Vec<String>,
+) -> Result<Vec<(String, i64)>, GroupError> {
+    let added = list(summary, "added");
+    let removed = list(summary, "removed");
+    let names = |all: &[Json], key: &str, value: &str| all.iter().any(|m| text_of(m, key) == value);
+    // One whose instance this commit replaced was there all along.
+    holders.retain(|i| names(added, "identity", i) && !names(removed, "identity", i));
+    if holders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let epoch = summary_epoch(summary)?;
+    let mut back = Vec::new();
+    for member in host.members_followed(group_id)? {
+        if !holders.contains(&member.identity) {
+            continue;
+        }
+        let mut first = epoch;
+        let mut there_before = false;
+        for i in &member.instances {
+            let joined = joined_epoch_of(i)?;
+            first = first.min(joined);
+            there_before |=
+                joined < epoch && !names(added, "mailbox_id", &instance_text(i, "mailbox_id"));
+        }
+        if !there_before {
+            back.push((member.identity, first - 1));
+        }
+    }
+    Ok(back)
 }
 
 /// Whether this instance is leaving the group (`leaving`).
@@ -1843,7 +1907,7 @@ pub fn follow_policy<H: MemberHost + ?Sized>(
     if !host.cleanup_departed_roles() || leaving(host, group_id)? || out_of_sync {
         return Ok(());
     }
-    record_departures(host, group_id, summary, &policy)?;
+    let unsure = record_departures(host, group_id, summary, &policy)?;
     let leaves = host.leaves(group_id)?;
     let owner = policy.get("owner");
     let mut owner_leaves: Vec<i64> = leaves
@@ -1867,6 +1931,7 @@ pub fn follow_policy<H: MemberHost + ?Sized>(
         .cloned()
         .collect();
     gone.extend(returned(host, group_id, &departed_ids)?);
+    gone.retain(|i| !unsure.contains(i));
     gone.sort();
     gone.dedup();
     if !gone.is_empty() && !drop_queued(host, group_id, &gone)? {

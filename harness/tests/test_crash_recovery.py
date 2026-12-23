@@ -190,6 +190,64 @@ async def test_departed_roles_are_dropped_once_after_a_crash(cluster: Cluster, s
     await nothing_left(a)
 
 
+async def removes_an_admin(cluster: Cluster, point: str, mode: str) -> tuple[list[Node], str]:
+    """The owner a removes the admin c, and is cut off or fails at ``point``,
+    around recording what follows from that; b is an admin too."""
+    (a, b, c), gid = await members(cluster, 3)
+    assert await a.change_policy(gid, {"invite": "admins", "remove": "admins"}) == "committing"
+    await converged([a, b, c], gid)
+    for who in (b, c):
+        assert await a.set_role(gid, who.me, "admin") == "committing"
+        await converged([a, b, c], gid)
+    confirmed_by_the_answer_only(a)
+    arm(a, point, mode)
+    await a.remove_member(gid, c.me)
+    await until(lambda: fired(a, point))
+    return [a, b, c], gid
+
+
+async def comes_back(cluster: Cluster, by: Node, gone: Node, gid: str) -> Node:
+    await gone.wait(lambda: status(gone, gid) == "removed")
+    back = await cluster.node(identity_of=gone)
+    await cluster.invite(by, back, gid, approve=False)
+    await back.wait(lambda: back.has_group(gid))
+    return back
+
+
+@pytest.mark.parametrize("step", ["after_core", "in_tx", "after_tx"])
+async def test_an_admin_added_back_while_the_owner_is_down_loses_the_role(
+    cluster: Cluster, step: str
+) -> None:
+    """The owner crashes before it recorded an admin's removal. Another admin
+    adds the removed one again, and the Add waits at the relay for the
+    restart: the removal is recorded first, so the role goes."""
+    (a, b, c), gid = await removes_an_admin(cluster, f"confirm.{step}", "crash")
+    await a.stop()  # nothing of it runs any more
+    back = await comes_back(cluster, b, c, gid)
+    await a.start()
+    await b.wait(lambda: c.me not in info(b, gid)["policy"]["admins"])
+    await converged([a, b, back], gid)
+    assert info(back, gid)["policy"]["admins"] == [b.me]
+    await nothing_left(a)
+
+
+# The Python runtime reads the departure from the group as it is by then, and
+# keeps the role.
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("step", ["after_core", "in_tx", "after_tx"])
+async def test_an_admin_added_back_before_the_removal_is_tried_again_loses_the_role(
+    cluster: Cluster, advance: Advance, step: str
+) -> None:
+    """Recording an admin's removal fails, and the Add that brings it back
+    comes before the next try: the role goes all the same."""
+    (a, b, c), gid = await removes_an_admin(cluster, f"confirm.{step}", "raise")
+    back = await comes_back(cluster, b, c, gid)
+    await retried(a, advance, lambda: c.me not in info(a, gid)["policy"]["admins"])
+    await converged([a, b, back], gid)
+    assert info(back, gid)["policy"]["admins"] == [b.me]
+    await nothing_left(a)
+
+
 @pytest.mark.parametrize("step", ["after_core", "in_tx", "after_tx", "after_consume"])
 @pytest.mark.parametrize("mode", ["raise", "crash"])
 async def test_a_floor_grant_is_taken_once_after_a_crash(

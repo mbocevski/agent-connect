@@ -101,7 +101,10 @@ those roles (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits),
 "Departed roles"). Every member reports `role_changed` from `admin` to
 `member` for it. An identity that came back before the owner built that
 change (every instance of it newer than the departure) loses the role all
-the same; only a role granted again after the departure stays. Granting
+the same; only a role granted again after the departure stays. Until the
+owner's change is in, the identity holds the role for every member: if it
+comes back while the owner is offline, that lasts until the owner's daemon
+runs again. Granting
 admin to such an identity before the cleanup landed (`group role … admin`)
 commits two changes, the drop and the grant, so the grant is one every
 member sees and the role stays. The change

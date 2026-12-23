@@ -232,7 +232,13 @@ impl World {
         self.commit(&out)
     }
 
-    fn forwarded(&self, kind: &str, epoch: u64, msg_id: &str, ct: &[u8]) -> Value {
+    pub(in crate::node) fn forwarded(
+        &self,
+        kind: &str,
+        epoch: u64,
+        msg_id: &str,
+        ct: &[u8],
+    ) -> Value {
         json!({
             "v": 0, "kind": kind, "group_id": self.id, "epoch": epoch, "msg_id": msg_id,
             "sender": self.them.instance().mailbox_id(), "ct": b64(ct),

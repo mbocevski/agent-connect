@@ -246,6 +246,13 @@ impl MemberHost for Host<'_> {
             .collect())
     }
 
+    /// No call: the Python runtime has no such read.
+    fn members_followed(&self, group_id: &str) -> Result<Vec<MemberRow>, GroupError> {
+        let members = PolicyHost::members(self, group_id);
+        self.calls.lock().unwrap().pop();
+        members
+    }
+
     fn set_members(
         &self,
         group_id: &str,
@@ -871,4 +878,83 @@ fn a_mismatch_over_admins_that_dont_read_changes_nothing() {
         calls.iter().all(|c| reads.iter().any(|r| c.starts_with(r))),
         "{calls:?}"
     );
+}
+
+/// An admin that the commit of epoch 3 brought back, and whose removal this
+/// node hasn't recorded, is cleaned up as a departed one. An admin that was in
+/// the group before, or that the commit itself made one, keeps the role.
+#[test]
+fn an_admin_a_commit_brought_back_is_cleaned_up() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-members.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut base = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|c| &c["case"])
+        .find(|c| c["op"] == "follow" && c["cleanup"] == true && c["out_of_sync"] == false)
+        .unwrap()
+        .clone();
+    let group = base["group_id"].as_str().unwrap().to_owned();
+    let dave = json!({"identity": "ac:v0:dave", "instance_id_hex": "02", "mailbox_id": "m2",
+        "leaf_index": 1});
+    base["policy"] = json!(json!({"owner": ME, "admins": ["ac:v0:dave"]}).to_string());
+    base["leaves"] = json!([{"identity": ME, "instance_id_hex": "00", "mailbox_id": MAILBOX,
+        "leaf_index": 0}, dave]);
+    base["kv"] = json!({});
+    base["outbox"] = json!([]);
+    let instance = |mailbox: &str, joined: i64| json!({"instance_id": "02", "mailbox_id": mailbox, "joined_epoch": joined});
+    let gone = json!({"identity": "ac:v0:dave", "instance_id_hex": "09", "mailbox_id": "m9",
+        "leaf_index": 1});
+    let before = json!({"owner": ME, "admins": []}).to_string();
+    let new = instance("m2", 3);
+    for (what, instances, more, recorded) in [
+        ("new", json!([new]), json!({}), Some(2)),
+        // The store never saw it leave.
+        (
+            "the same instance",
+            json!([instance("m2", 1)]),
+            json!({}),
+            Some(0),
+        ),
+        (
+            "one more since",
+            json!([new, instance("m3", 4)]),
+            json!({}),
+            Some(2),
+        ),
+        (
+            "another before",
+            json!([new, instance("m3", 2)]),
+            json!({}),
+            None,
+        ),
+        ("replaced", json!([new]), json!({"removed": [gone]}), None),
+        (
+            "granted",
+            json!([new]),
+            json!({"previous_policy": before}),
+            None,
+        ),
+    ] {
+        let mut case = base.clone();
+        case["stored"] =
+            json!([{"identity": "ac:v0:dave", "verified": false, "instances": instances}]);
+        let mut summary = json!({"epoch": 3, "added": [dave], "removed": []});
+        for (key, value) in more.as_object().unwrap() {
+            summary[key] = value.clone();
+        }
+        let host = host_for(&case);
+        follow_policy(&host, &group, &load(&summary)).unwrap();
+        let calls = host.calls.lock().unwrap().clone();
+        let queued = calls.iter().any(|c| c.contains("drop_roles"));
+        let kept = host.kv(&format!("departed_roles/{group}")).unwrap();
+        let expected = recorded.map(|since| format!("{{\"ac:v0:dave\": {since}}}"));
+        assert_eq!(
+            (kept, queued),
+            (expected.clone(), expected.is_some()),
+            "{what}"
+        );
+    }
 }

@@ -1012,6 +1012,8 @@ thread_local! {
 }
 
 #[cfg(test)]
+mod order_tests;
+#[cfg(test)]
 mod policy_tests;
 
 #[cfg(test)]
