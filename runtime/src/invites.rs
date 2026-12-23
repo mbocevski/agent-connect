@@ -55,7 +55,7 @@ fn relay_refusal(e: &RelayError) -> GroupError {
             } else {
                 "relay"
             },
-            code.told(),
+            e.to_string(),
         )),
         other => GroupError::Failed(other.to_string()),
     }
@@ -512,9 +512,9 @@ async fn register_invite<H: InviteApiHost + ?Sized>(
             .await;
             match (cleaned, failure) {
                 (Err(e), _) | (Ok(()), Failure::Group(e)) => Err(e),
-                (Ok(()), Failure::Relay(RelayError::Refused { code, .. })) => Err(refused(
+                (Ok(()), Failure::Relay(e @ RelayError::Refused { .. })) => Err(refused(
                     "relay",
-                    format!("the relay didn't register the invite ({code})"),
+                    e.failing("the relay didn't register the invite"),
                 )),
                 (Ok(()), Failure::Relay(other)) => Err(GroupError::Failed(other.to_string())),
             }

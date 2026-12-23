@@ -1480,7 +1480,9 @@ For code 4 the message is: *This invite was already used or revoked. If you
 didn't expect this, the link may have been intercepted. Tell the sender.*
 
 Any other refusal by the relay, or a relay that can't be reached, says nothing
-about the invite: it fails with `relay` or `relay_unreachable` (exit 1). An error
+about the invite: it fails with `relay` or `relay_unreachable` (exit 1). When the
+relay's certificate was refused, the `relay_unreachable` message says so and why
+([relay-operations.md](relay-operations.md#a-certificate-of-your-own)). An error
 message is printed without control characters, whatever it quotes.
 
 ## JSON output

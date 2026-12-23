@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use agentconnect_runtime::platform::proxy::Env;
 use agentconnect_runtime::platform::{
-    Connection as _, HttpRequest, NativeTransport, PinnedTransport as _, Transport as _,
+    CertificateRefusal, Connection as _, HttpRequest, NativeTransport, PinnedTransport as _,
+    Transport as _, TransportError,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -403,6 +404,24 @@ async fn a_proxy_that_is_down_fails_the_connection() {
         .unwrap_err()
         .to_string();
     assert!(e.contains(&format!("proxy http://127.0.0.1:{port}")), "{e}");
+}
+
+/// A relay's certificate that is refused inside the tunnel is told as one,
+/// and not as the proxy's failure.
+#[tokio::test]
+async fn a_relays_certificate_refused_through_a_proxy_is_told() {
+    let (relay_tls, _) = identity(&[RELAY]);
+    let relay = relay(relay_tls).await;
+    let proxy = proxy(Answer::Tunnel, relay.port, None).await;
+    let (_, other_roots) = identity(&["other.example.org"]);
+    let transport = NativeTransport::with_roots(other_roots).with_proxy_env(Env::of([(
+        "HTTPS_PROXY",
+        format!("http://127.0.0.1:{}", proxy.port),
+    )]));
+    let refused = TransportError::Certificate(CertificateRefusal::UnknownIssuer);
+    let ws = transport.connect(&format!("wss://{RELAY}")).await;
+    assert_eq!(ws.unwrap_err(), refused);
+    assert_eq!(transport.request(get("/v0/x")).await.unwrap_err(), refused);
 }
 
 /// A SOCKS proxy, or one the client's parser refuses, fails the connection

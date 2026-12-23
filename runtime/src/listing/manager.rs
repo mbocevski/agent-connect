@@ -883,10 +883,8 @@ impl<H: ListingHost> ListingManager<H> {
             self.closing(&door_id)?;
         }
         self.restore(row, e.code())?;
-        let message = format!(
-            "the relay didn't register the door ({}); nothing was published",
-            e.code()
-        );
+        let failing = e.failing("the relay didn't register the door");
+        let message = format!("{failing}; nothing was published");
         Err(ApiError::new(502, "relay", message).into())
     }
 
