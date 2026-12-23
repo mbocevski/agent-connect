@@ -14,9 +14,16 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.relay import b64, unb64
-from agentconnect.runtime.engine import UPDATE_AFTER_SECS, canonical, new_msg_id
-from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of, on_the_store
+from agentconnect.relay import unb64
+from agentconnect.runtime.engine import UPDATE_AFTER_SECS, canonical
+from agentconnect_harness.cluster import (
+    Cluster,
+    Node,
+    advance_until,
+    core_of,
+    on_the_store,
+    send_as,
+)
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 pytestmark = pytest.mark.rust_wired
@@ -494,34 +501,18 @@ async def test_a_relabelled_commit_isnt_followed_and_the_real_one_is(
     await c.wait(lambda: _told(c, gid) == ["through"])
 
 
-def _sends_as(m: Node, group_id: str, kind: str, ct: bytes, epoch: int) -> str:
-    """The member ``m`` sends ``ct`` to the group in an envelope of ``kind``;
-    its message id."""
-    msg_id = new_msg_id()
-    env = {
-        "v": 0,
-        "kind": kind,
-        "group_id": group_id,
-        "epoch": epoch,
-        "msg_id": msg_id,
-        "sender": m.mailbox,
-        "ct": b64(ct),
-    }
-    m.daemon._enqueue("frame", None, {"frame": {"t": "send", "env": env}, "msg_id": msg_id})
-    return msg_id
-
-
 async def _with_a_member_of_its_own_mind(cluster: Cluster) -> tuple[Node, Node, Node, str]:
-    """The owner, a member whose core the test drives, the leaver, whose
-    proposals are lost for now, and their group."""
+    """The owner, a member that is stopped and whose core the test drives,
+    the leaver, whose proposals are lost for now, and their group."""
     a = await cluster.node()
     gid = await a.create_group("Harness", "Exercise the daemon")
     await a.idle()
-    m = await cluster.node(host=cluster.python_host)
+    m = await cluster.node()
     c = await cluster.node()
     await cluster.invite(a, m, gid)
     await cluster.invite(a, c, gid)
     await cluster.settle(gid, a.epoch(gid))
+    await m.stop()
     c.proxy.client_filters.append(
         lambda f: [] if (f.get("env") or {}).get("kind") == "proposal" else [f]
     )
@@ -535,8 +526,7 @@ async def test_a_commit_under_another_label_isnt_followed(cluster: Cluster, brok
     relay passes it on outside its order and every member drops it. The
     leaver does too, and its leave goes through."""
     a, m, c, gid = await _with_a_member_of_its_own_mind(cluster)
-    epoch = m.epoch(gid)
-    out = m.daemon.client._commit_unchecked_for_testing(unb64(gid), [], [], None, None)
+    out = core_of(m)._commit_unchecked_for_testing(unb64(gid), [], [], None, None)
     ct = bytearray(out["commit"])
     if broken:
         ct[-1] ^= 1
@@ -548,7 +538,7 @@ async def test_a_commit_under_another_label_isnt_followed(cluster: Cluster, brok
         return [frame]
 
     c.proxy.client_filters.append(acked)
-    msg_id = _sends_as(m, gid, "application", bytes(ct), epoch)
+    msg_id = await send_as(cluster, m, gid, bytes(ct), kind="application", epoch=out["epoch"])
     await c.wait(lambda: any(msg_id in ack for ack in acks))
     assert _leave_state(c, gid) == "pending"
     c.proxy.client_filters.clear()
@@ -560,8 +550,9 @@ async def test_other_content_labelled_a_commit_ends_the_leave(cluster: Cluster) 
     """The relay took it as the epoch's commit, and nobody can merge it: the
     leaver is told now, not after a day."""
     _a, m, c, gid = await _with_a_member_of_its_own_mind(cluster)
-    epoch = m.epoch(gid)
-    _sends_as(m, gid, "commit", m.daemon.client.propose_leave(unb64(gid)), epoch)
+    core = core_of(m)
+    proposal = core.propose_leave(unb64(gid))
+    await send_as(cluster, m, gid, proposal, kind="commit", epoch=core.epoch(unb64(gid)))
     await c.wait(lambda: _told(c, gid) == ["cannot_follow"])
 
 
@@ -618,20 +609,11 @@ async def test_a_commit_the_policy_forbids_isnt_followed(cluster: Cluster) -> No
     makes itself the owner. The commit isn't merged, and since the relay
     ordered it, the leaver can't follow the group past it: the leave ends
     and the human is told."""
-    a = await cluster.node()
-    gid = await a.create_group("Harness", "Exercise the daemon")
-    await a.idle()
-    m = await cluster.node(host=cluster.python_host)
-    c = await cluster.node()
-    await cluster.invite(a, m, gid)
-    await cluster.invite(a, c, gid)
-    c.proxy.client_filters.append(
-        lambda f: [] if (f.get("env") or {}).get("kind") == "proposal" else [f]
-    )
-    await _leave(c, gid, "mismatch")
-    client = m.daemon.client
-    policy = {**json.loads(client.policy(unb64(gid))), "owner": m.me}
-    m.unchecked_commit(gid, policy=canonical(policy), meta=client.meta(unb64(gid)))
+    _a, m, c, gid = await _with_a_member_of_its_own_mind(cluster)
+    core, raw = core_of(m), unb64(gid)
+    policy = {**json.loads(core.policy(raw)), "owner": core.identity}
+    out = core._commit_unchecked_for_testing(raw, [], [], canonical(policy), core.meta(raw))
+    await send_as(cluster, m, gid, out["commit"], kind="commit", epoch=out["epoch"])
     await c.wait(lambda: _told(c, gid) == ["cannot_follow"])
     assert not c.adapter.of_type("unauthorized_commit"), "nothing reaches the agent"
     await c.stop()

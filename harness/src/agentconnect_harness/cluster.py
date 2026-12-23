@@ -49,7 +49,7 @@ from agentconnect.clock import Clock, FakeClock
 from agentconnect.config import Config, ConfigSource, DirectoryConfig, config_from_tables
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
-from agentconnect.relay import RelayError, b64, unb64
+from agentconnect.relay import b64, unb64
 from agentconnect.runtime.agent import a2a_text
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
@@ -62,6 +62,7 @@ from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.python_nodes import PythonEmbeddedHost, PythonRuntime
 from agentconnect_harness.relay import RelayProcess, on_free_port
+from agentconnect_harness.relay_link import relay_request
 from agentconnect_harness.rust_node import POLL as RUST_POLL
 from agentconnect_harness.rust_node import ApiCallError, RustNode, socket_request
 from agentconnect_sdk import AgentConnect, Group, Message
@@ -94,6 +95,39 @@ def core_of(node: Node | RustNode) -> ac.Client:
         msg = "the node has no keys yet"
         raise ValueError(msg)
     return ac.Client(str(data_dir / "mls.sqlite3"), instance, db_key)
+
+
+def instance_of(node: Node | RustNode) -> ac.Instance:
+    """The stopped ``node``'s instance, read from its keys."""
+    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    instance = FileKeystore(data_dir / "keys").get("instance")
+    if instance is None:
+        msg = "the node has no keys yet"
+        raise ValueError(msg)
+    return ac.Instance.from_secret_bytes(instance)
+
+
+async def send_as(  # noqa: PLR0913
+    cluster: Cluster, node: Node, group_id: str, ct: bytes, *, kind: str, epoch: int
+) -> str:
+    """Send ``ct`` to the group as the stopped ``node``, in an envelope of
+    ``kind`` for ``epoch``: what a member with a changed runtime could send.
+    The message id, once the relay took it."""
+    instance = instance_of(node)
+    env = {
+        "v": 0,
+        "kind": kind,
+        "group_id": group_id,
+        "epoch": epoch,
+        "msg_id": new_msg_id(),
+        "sender": instance.mailbox_id,
+        "ct": b64(ct),
+    }
+    answer = await relay_request(cluster.relay, instance, {"t": "send", "env": env})
+    if answer["t"] != "accepted":
+        msg = f"the relay refused it: {answer['code']}"
+        raise RuntimeError(msg)
+    return str(env["msg_id"])
 
 
 def on_the_store(node: Node | RustNode, sql: str, *params: str) -> None:
@@ -894,19 +928,20 @@ def recorder(host: str, card: dict[str, Any] | None = None) -> RecordingAdapter:
     return EmbeddedTap(card=card) if host == "embedded" else RecordingAdapter(card=card)
 
 
-async def released(node: Node, group_id: str) -> bool:
-    """Whether the relay holds no group ``group_id`` any more: ``node``
-    registers the id afresh, which the relay refuses (``bad_request``)
-    while the group exists (SPEC §8.3)."""
-    msg_id = new_msg_id()
-    frame = {"t": "group.create", "group_id": group_id, "epoch": 0, "msg_id": msg_id}
-    try:
-        await node.daemon.link.request(frame, msg_id)
-    except RelayError as e:
-        if e.code != "bad_request":
-            raise
-        return False
-    return True
+async def released(cluster: Cluster, group_id: str) -> bool:
+    """Whether the relay holds no group ``group_id`` any more: a mailbox of
+    no node registers the id afresh, which the relay refuses
+    (``bad_request``) while the group exists (SPEC §8.3)."""
+    stranger = ac.Identity._generate_for_testing(cluster.rng.getrandbits(63))
+    instance = stranger._create_instance_for_testing(
+        cluster.rng.getrandbits(63), int(cluster.clock.now().timestamp())
+    )
+    frame = {"t": "group.create", "group_id": group_id, "epoch": 0, "msg_id": new_msg_id()}
+    answer = await relay_request(cluster.relay, instance, frame)
+    if answer["t"] == "error" and answer["code"] != "bad_request":
+        msg = f"the relay answered {answer['code']}"
+        raise RuntimeError(msg)
+    return bool(answer["t"] == "accepted")
 
 
 def status(node: Node, group_id: str) -> str | None:

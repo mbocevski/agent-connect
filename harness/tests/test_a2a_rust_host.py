@@ -63,8 +63,9 @@ async def states(node: Node, sender: Node, state: str) -> list[Delivery]:
 
 
 async def with_agent(cluster: Cluster, agent: AgentServer) -> tuple[Node, Node, str]:
-    """``a``, on a Python host, and ``b``, whose Rust node serves ``agent``."""
-    a = await cluster.node("a", host="daemon")
+    """``a``, and ``b``, whose node serves ``agent``. ``a`` records through an
+    adapter: a delivery queue is given no agent cards."""
+    a = await cluster.node("a", python_adapter=True)
     b = await a2a_node(cluster, "b", agent)
     assert isinstance(b, RustNode)
     gid = await a.create_group("Pair", "Exercise the A2A adapter")
@@ -99,7 +100,7 @@ async def test_context_goes_with_the_next_call_and_only_that_one(cluster: Cluste
     await agent.start()
     try:
         a, b, gid = await with_agent(cluster, agent)
-        c = await cluster.node("c", host="daemon")
+        c = await cluster.node("c")
         await cluster.invite(a, c, gid)
         await a.send(gid, body("for c only"), to=[c.me])
         await a.send(gid, body("echo one"), to=[b.me])
@@ -116,7 +117,7 @@ async def test_context_goes_with_the_next_call_and_only_that_one(cluster: Cluste
 async def test_an_adapter_reads_only_the_context_it_kept(cluster: Cluster) -> None:
     """Two A2A adapters on one node, as with a restricted tier: the group's
     messages are kept for the one it delivers to, and the other reads none."""
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node(
         "b",
         default_adapter="a2a",
@@ -125,7 +126,7 @@ async def test_an_adapter_reads_only_the_context_it_kept(cluster: Cluster) -> No
             for name in ("a2a", "other-a2a")
         ],
     )
-    c = await cluster.node("c", host="daemon")
+    c = await cluster.node("c")
     gid = await a.create_group("Trio", "Exercise the A2A adapter")
     await a.idle()
     await cluster.invite(a, b, gid)
@@ -149,7 +150,7 @@ async def test_a_card_loaded_after_the_start_reaches_the_peers(
     # On a socket: its address is the same before it runs.
     agent = AgentServer(HelloWorldExecutor(), "late", uds=sockdir / "agent.sock")
     agent.url = "http://localhost/"
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await a2a_node(cluster, "b", agent)
     assert a2a_of(b).capabilities().agent_card is None
     await agent.start()
@@ -158,7 +159,7 @@ async def test_a_card_loaded_after_the_start_reaches_the_peers(
         await a.idle()
         await cluster.invite(a, b, gid)
         await b.wait(lambda: a2a_of(b).capabilities().agent_card is not None)
-        c = await cluster.node("c", host="daemon")
+        c = await cluster.node("c", python_adapter=True)
         await cluster.invite(a, c, gid)
         (card,) = await wait_kind(c, b, "a2a.agent_card")
         assert card.body["name"] == "late"
@@ -182,7 +183,9 @@ async def test_the_requester_cancels_a_task_after_the_node_started_again(cluster
         await b.start()
         assert a2a_of(b) is not before
         cancel = convert.cancel_body(task_id)
-        a.daemon.send_message(gid, cancel, to=[b.me], kind="a2a.task_cancel")
+        assert isinstance(a, RustNode)
+        ask = {"body": cancel, "to": [b.me], "kind": "a2a.task_cancel"}
+        await a.api("POST", f"/v0/groups/{gid}/messages", ask, scope="agent")
         await b.wait(lambda: executor.canceled == [task_id])
     finally:
         await agent.stop()
@@ -194,7 +197,7 @@ async def test_a_local_client_asks_a_group_through_the_rust_node(cluster: Cluste
     agent = AgentServer(ScriptedExecutor(), "scripted")
     await agent.start()
     try:
-        b = await a2a_node(cluster, "b", agent, host="daemon")
+        b = await a2a_node(cluster, "b", agent)
         a = await a2a_node(cluster, "a", facade=True)
         gid = await b.create_group("Pair", "Ask the other agent")
         await b.idle()
@@ -260,7 +263,7 @@ async def test_a_slow_a2a_agent_gets_a_message_once_unless_stopped(cluster: Clus
     agent = AgentServer(executor, "slow")
     await agent.start()
     try:
-        a = await cluster.node("a", host="daemon")
+        a = await cluster.node("a")
         b = await a2a_node(cluster, "b", agent, sdk_handler_timeout=LIMIT)
         gid = await a.create_group("Trip", "Plan the offsite")
         await a.idle()
