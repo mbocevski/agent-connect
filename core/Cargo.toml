@@ -37,12 +37,28 @@ openssl-sys = { workspace = true, optional = true }
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 sqlite-wasm-rs = { workspace = true, optional = true }
 
+# Here for its feature only, which no code names: it builds SQLCipher's OpenSSL
+# without the means to load a shared library (`no-dso`). OpenSSL's config file
+# could otherwise name a module for it to load, and whoever can write that file
+# would have their code run in this process (ADR-002). A build dependency, as
+# openssl-sys's own is, so that the two are one build. Cargo reads this `cfg`
+# for the host, so a browser build has the crate too, and builds nothing with
+# it.
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.build-dependencies]
+openssl-src = { workspace = true, optional = true }
+
 [features]
 default = ["sqlite"]
 # SqliteStore and EncryptedDb, the SQLCipher storage (ADR-002, ADR-003):
 # native hosts. Off for the browser build (ADR-011), which has no SQLCipher
 # yet.
-sqlite = ["dep:openmls_sqlite_storage", "dep:openssl-sys", "dep:rusqlite", "dep:sqlite-wasm-rs"]
+sqlite = [
+    "dep:openmls_sqlite_storage",
+    "dep:openssl-src",
+    "dep:openssl-sys",
+    "dep:rusqlite",
+    "dep:sqlite-wasm-rs",
+]
 # Hooks only tests use (Group::add_knocker_unchecked, Group::commit_unchecked,
 # policy::authorize_facts_for_testing). Off by default: release builds, and
 # the agentconnect-core wheel, never contain them.
@@ -55,8 +71,8 @@ tempfile.workspace = true
 [package.metadata.cargo-shear]
 # Here for its features only, which no code names: in the browser it is
 # rusqlite's SQLite, and `sqlcipher` and `wasm-bindgen` make that SQLCipher
-# with the browser's randomness and clock.
-ignored = ["sqlite-wasm-rs"]
+# with the browser's randomness and clock. `openssl-src` turns `no-dso` on.
+ignored = ["openssl-src", "sqlite-wasm-rs"]
 
 [lints]
 workspace = true

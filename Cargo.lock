@@ -50,6 +50,7 @@ dependencies = [
  "openmls_memory_storage",
  "openmls_sqlite_storage",
  "openmls_traits",
+ "openssl-src",
  "openssl-sys",
  "proptest",
  "rand_chacha 0.10.0",
