@@ -396,6 +396,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         event: &'a Value,
         own: bool,
     ) -> BoxFuture<'a, Result<(), Failure>> {
+        // Messages that waited for this commit may go.
+        self.t.wake_outbox();
         let env = self.relay_env();
         ready(self.groups(|host| {
             run_to_end(groups::after_commit(
@@ -412,6 +414,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// older daemon journalled may lack `left`
     /// ([`journal::older_daemon`]).
     fn removed<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        // Messages that waited for a commit end with the group.
+        self.t.wake_outbox();
         let legacy = self.older_daemon();
         ready(legacy.and_then(|legacy| {
             self.groups(|host| {

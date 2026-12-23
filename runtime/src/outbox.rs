@@ -17,6 +17,10 @@
 //! - **Stale groups** (SPEC §9.5). A stale group's content waits, in order,
 //!   and its beacons, commits and the human's controls go past it: a held
 //!   row is skipped without closing its lane.
+//! - **A leave waiting for its commit** (SPEC §9.2). MLS seals nothing in
+//!   the group until a commit takes the leave in, so messages not sealed yet
+//!   wait, in order ([`Scheduler::await_commit`]), and that commit, queued
+//!   behind them, goes past.
 //! - **After a (re)connect.** Application messages wait until the inbound
 //!   worker has handled the relay's drain, at most [`APP_HOLD_SECS`]: one
 //!   sealed before that is sealed in an epoch the group may have left
@@ -30,10 +34,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::platform::StorageError;
+use crate::pyjson::Json;
 use crate::store::outbox::OutboxRow;
 
 /// How long application messages wait for the reconnect drain at most.
 pub const APP_HOLD_SECS: f64 = 60.0;
+/// How often the outbox asks again whether a group still waits for the
+/// commit that takes in a leave, should nothing have woken it.
+pub const COMMIT_RECHECK_SECS: f64 = 60.0;
 /// The relay's rate window: a pause is never shorter.
 pub const RATE_WINDOW_SECS: f64 = 1.0;
 /// How many "not now" answers a row's own sends get before it fails.
@@ -87,6 +95,20 @@ pub trait Queue {
     /// `freshness::holds` (a store failure, a corrupt policy) to `true`,
     /// never `false`: a row whose group's freshness can't be read is held.
     fn holds(&self, row: &OutboxRow, group_id: &str) -> bool;
+
+    /// Whether `group_id` still waits for the commit that takes in a leave.
+    /// An implementation answers `false` when it can't tell, and for a group
+    /// that is out of sync or gone: its rows then run, and each ends as such
+    /// a row does.
+    fn awaits_commit(&self, group_id: &str) -> bool;
+}
+
+/// Whether `row` can't go while a leave waits for its commit: an application
+/// message not sealed yet. A ceremony message isn't held, it has its own rule
+/// (SPEC §11.3).
+fn unsealed(row: &OutboxRow) -> bool {
+    let absent = |key| row.payload.get(key).is_none_or(|v| *v == Json::Null);
+    row.kind == "app" && row.payload.get("env").is_none() && absent("sas")
 }
 
 /// Delays `1 s * 2^n` up to 60 s with equal jitter, as
@@ -134,6 +156,9 @@ pub struct Scheduler {
     throttle: Delays,
     app_gate: (u64, f64),
     app_gate_ends: f64,
+    /// The groups whose messages wait for the commit that takes in a leave,
+    /// and when each is asked about again.
+    awaiting: BTreeMap<String, f64>,
     /// Uniform draws in `[0, 1)` for the jitter, shared by every delay as
     /// the Python runtime shares its `backoff_rng`.
     unit: Box<dyn FnMut() -> f64 + Send>,
@@ -147,6 +172,7 @@ impl std::fmt::Debug for Scheduler {
             .field("throttled_until", &self.throttled_until)
             .field("app_gate", &self.app_gate)
             .field("app_gate_ends", &self.app_gate_ends)
+            .field("awaiting", &self.awaiting)
             .finish_non_exhaustive()
     }
 }
@@ -165,6 +191,9 @@ pub struct State {
     pub app_gate: (u64, f64),
     /// When the wait for the drain ends, while an application message waits.
     pub app_gate_ends: f64,
+    /// Each group whose messages wait for the commit that takes in a leave,
+    /// and when it is asked about again.
+    pub awaiting: Vec<(String, f64)>,
 }
 
 impl Scheduler {
@@ -178,6 +207,7 @@ impl Scheduler {
             throttle: Delays::default(),
             app_gate: (0, 0.0),
             app_gate_ends: 0.0,
+            awaiting: BTreeMap::new(),
             unit,
         }
     }
@@ -191,6 +221,7 @@ impl Scheduler {
             throttled_until: self.throttled_until,
             app_gate: self.app_gate,
             app_gate_ends: self.app_gate_ends,
+            awaiting: self.awaiting.iter().map(|(g, t)| (g.clone(), *t)).collect(),
         }
     }
 
@@ -225,8 +256,13 @@ impl Scheduler {
             return Ok(None);
         }
         let held = self.app_messages_held(now, connections, caught_up);
+        self.awaiting
+            .retain(|group_id, _| queue.awaits_commit(group_id));
+        for again in self.awaiting.values_mut().filter(|t| **t <= now) {
+            *again = now + COMMIT_RECHECK_SECS;
+        }
         let stale = queue.stale()?;
-        if self.postponed.is_empty() && !held && stale.is_empty() {
+        if self.postponed.is_empty() && !held && stale.is_empty() && self.awaiting.is_empty() {
             return queue.next();
         }
         let lanes = queue.lanes()?;
@@ -240,12 +276,22 @@ impl Scheduler {
                 continue;
             }
             let mut row = None;
-            if let Some(group_id) = lane.filter(|g| stale.contains(*g)) {
-                // SPEC 9.5: a stale group's content waits, in order; its
-                // beacons, commits and the human's controls go past it.
-                row = queue.row(*seq)?;
-                if row.as_ref().is_some_and(|r| queue.holds(r, group_id)) {
-                    continue;
+            if let Some(group_id) = lane {
+                let (stale, awaiting) = (
+                    stale.contains(group_id),
+                    self.awaiting.contains_key(group_id),
+                );
+                if stale || awaiting {
+                    // SPEC 9.5: a stale group's content waits, in order; its
+                    // beacons, commits and the human's controls go past it.
+                    // While a leave waits for its commit, that commit goes
+                    // past the messages not sealed yet.
+                    row = queue.row(*seq)?;
+                    if row.as_ref().is_some_and(|r| {
+                        (awaiting && unsealed(r)) || (stale && queue.holds(r, group_id))
+                    }) {
+                        continue;
+                    }
                 }
             }
             seen.insert(lane);
@@ -286,6 +332,15 @@ impl Scheduler {
             delays: Delays::default(),
         });
         wait.at = now + wait.delays.next(unit);
+    }
+
+    /// A leave in `group_id` waits for its commit (`_await_commit`): its
+    /// messages not sealed yet stay queued, in order and uncounted, until a
+    /// commit, this instance's or another member's, takes the leave in.
+    /// Everything else of the group goes past them.
+    pub fn await_commit(&mut self, group_id: &str, now: f64) {
+        self.awaiting
+            .insert(group_id.to_owned(), now + COMMIT_RECHECK_SECS);
     }
 
     /// The relay answered row `seq`'s own send with `code`, which says
@@ -337,21 +392,20 @@ impl Scheduler {
     }
 
     /// When the outbox looks again with nothing new queued: the end of a
-    /// pause, else the first postponed row's time or the end of the wait
-    /// for the drain; `None` waits for a new row (`_outbox_idle`).
+    /// pause, else the first of a postponed row's time, the end of the wait
+    /// for the drain and the next look at a group that waits for a commit;
+    /// `None` waits for a new row (`_outbox_idle`).
     #[must_use]
     pub fn due(&self, now: f64) -> Option<f64> {
         if now < self.throttled_until {
             return Some(self.throttled_until);
-        }
-        if self.postponed.is_empty() && self.app_gate_ends == 0.0 {
-            return None;
         }
         let gate = (self.app_gate_ends != 0.0).then_some(self.app_gate_ends);
         self.postponed
             .values()
             .map(|w| w.at)
             .chain(gate)
+            .chain(self.awaiting.values().copied())
             .reduce(f64::min)
     }
 }

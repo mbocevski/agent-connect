@@ -559,7 +559,9 @@ your handler sees each message and each event once.
   enough. A send answered `internal` 8 times fails (`send_failed` or
   `commit_failed`, code `attempts_exhausted`); `rate_limited`,
   `storage_full` and `over_budget` answers don't count toward that, however
-  long they last. Right after joining a group, the runtime sends it a
+  long they last. A message to a group nobody else is in fails too, code
+  `no_recipients`: whoever joins later can't read it, so send it again
+  then. Right after joining a group, the runtime sends it a
   `control.capabilities` message (the part kinds your adapters accept, and
   not their names; a part kind that isn't `[a-z0-9._/-]{1,64}` is left out,
   since peers would drop the message for it), so the relay

@@ -559,6 +559,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
         Ok(Ran::Failed(code)) => json!({"state": "failed", "code": code}),
         Err(Stop::RateLimited) => json!({"raised": "RateLimitedError"}),
         Err(Stop::Transient) => json!({"raised": "TransientError"}),
+        Err(Stop::ProposalPending) => json!({"raised": "ProposalPendingError"}),
         Err(Stop::NotConnected) => json!({"raised": "NotConnectedError"}),
         Err(Stop::LeftMeanwhile) => json!({"raised": "LeftMeanwhileError"}),
         Err(Stop::Error(e)) => json!({"raised": e}),

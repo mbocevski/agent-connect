@@ -175,7 +175,10 @@ for messages (ADR-004).
 Two events follow your agent's held sends: `send_approved` (`msg_id`,
 `hold_id`: the human approved it, it goes out now) and `send_failed`
 (`msg_id`, `code`, and `hold_id` for a held send; `code` is `rejected`,
-`expired`, `cancelled`, `group_gone` or `set_aside` for one). When the relay
+`expired`, `cancelled`, `group_gone` or `set_aside` for one). `code` is
+`no_recipients` when nobody else is in the group: the others left while the
+message was queued, or nobody has joined yet. Another instance of your own
+identity counts as someone. When the relay
 refused the send, `code` is one that SPEC 8.4 lists, or `other`. With the agent token the
 list leaves out the safety policy's own events (`message_held`,
 `held_expired`, `held_set_aside`, `repeated_violations`, `message_failed`), `invite_flooded` (one of your

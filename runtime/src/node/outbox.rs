@@ -241,6 +241,7 @@ fn stop_code(stop: &Stop) -> &'static str {
         Stop::RateLimited => "rate_limited",
         Stop::Transient => "transient",
         Stop::LeftMeanwhile => "left_meanwhile",
+        Stop::ProposalPending => "proposal_pending",
         Stop::Error(_) => "error",
     }
 }
@@ -303,6 +304,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
         })
         .unwrap_or(true)
     }
+
+    /// Judged by the core's own state; a group the store or the core can't
+    /// give, one out of sync or one that ended waits for no commit.
+    fn awaits_commit(&self, group_id: &str) -> bool {
+        let in_sync = self.read(|tx| {
+            Ok(store::groups::get(tx, group_id)?
+                .is_some_and(|group| group.status == "active" && !group.out_of_sync))
+        });
+        in_sync.unwrap_or(false)
+            && App::new(self.node)
+                .has_pending_proposals(group_id)
+                .unwrap_or(false)
+    }
 }
 
 /// The worker's scheduling over the node's [`Scheduler`].
@@ -321,6 +335,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Sched for NodeSched<'_, T, M> {
     fn postpone(&mut self, seq: i64) {
         let now = self.node.now_f64();
         lock(&self.node.outbox.sched).postpone(seq, now);
+    }
+
+    fn await_commit(&mut self, group_id: &str) {
+        let now = self.node.now_f64();
+        lock(&self.node.outbox.sched).await_commit(group_id, now);
     }
 
     fn pause(&mut self) {
@@ -602,6 +621,10 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         self.core(group_id, |_, g| Ok(g.has_pending_proposals()))
     }
 
+    fn alone(&self, group_id: &str) -> Result<bool, Stop> {
+        self.core(group_id, |_, g| Ok(g.members()?.len() == 1))
+    }
+
     /// A message was sealed (`Sas.on_sealed`), right after the seal's
     /// transaction committed, as the Python calls it: in one of its own.
     /// One that fails postpones the row before it is sent.
@@ -812,6 +835,7 @@ pub(super) mod tests {
     use crate::json_object;
     use crate::node::Queued;
     use crate::node::api::Caller;
+    use crate::node::group_timer::tests::{core_instance, core_peer, peer_leaving};
     use crate::node::test_support::node_with;
     use crate::platform::{
         FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError,
@@ -846,9 +870,18 @@ pub(super) mod tests {
 
     /// A node over the data-directory fixture whose relay link is up (the
     /// handshake answered), past the wait for the reconnect's drain, its
-    /// group's cadence Update not due; the relay's end.
+    /// group's cadence Update not due; the relay's end. Nobody else is in the
+    /// group, so it sends no message of the agent's ([`connected_to_peer`]
+    /// does).
     pub(in crate::node) async fn connected() -> (tempfile::TempDir, Memory, String, Peer) {
         connected_holding(false).await
+    }
+
+    /// [`connected`], with another member in the group to send to.
+    pub(in crate::node) async fn connected_to_peer() -> (tempfile::TempDir, Memory, String, Peer) {
+        let (dir, node, group, peer) = connected().await;
+        core_peer(&node, &group);
+        (dir, node, group, peer)
     }
 
     /// The node's link run and its handshake answered; the relay's end.
@@ -947,7 +980,7 @@ pub(super) mod tests {
     /// once the relay took it, done and counted toward the cadence.
     #[tokio::test]
     async fn an_agents_message_is_sealed_stored_sent_and_done() {
-        let (_dir, node, group, mut peer) = connected().await;
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
         let msg_id = queue(&node, &group);
         let relay = async {
             let frame = next(&mut peer).await;
@@ -987,7 +1020,7 @@ pub(super) mod tests {
     /// sent after it, in the epoch the Update made.
     #[tokio::test]
     async fn a_due_cadence_update_goes_before_the_message() {
-        let (_dir, node, group, mut peer) = connected().await;
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
         write(&node, "UPDATE groups SET last_own_commit_at = 0");
         let msg_id = queue(&node, &group);
         let relay = async {
@@ -1023,7 +1056,7 @@ pub(super) mod tests {
     /// epoch the run began in, and no commit is sent.
     #[tokio::test]
     async fn a_sas_run_defers_the_cadence_update() {
-        let (_dir, node, group, mut peer) = connected().await;
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
         start_run(&node, &group);
         write(&node, "UPDATE groups SET last_own_commit_at = 0");
         let msg_id = queue(&node, &group);
@@ -1073,7 +1106,7 @@ pub(super) mod tests {
                 Some("unknown_group"),
             ),
         ] {
-            let (_dir, node, group, mut peer) = connected().await;
+            let (_dir, node, group, mut peer) = connected_to_peer().await;
             let msg_id = queue(&node, &group);
             let relay = async {
                 let frame = next(&mut peer).await;
@@ -1109,7 +1142,7 @@ pub(super) mod tests {
                 "{code}: the group"
             );
         }
-        let (_dir, node, group, mut peer) = connected().await;
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
         let msg_id = queue(&node, &group);
         let relay = async {
             let first = next(&mut peer).await;
@@ -1630,7 +1663,7 @@ pub(super) mod tests {
     /// message, queued after it, goes out past it.
     #[tokio::test]
     async fn a_group_whose_freshness_cant_be_judged_holds_only_its_own_rows() {
-        let (_dir, node, group, mut peer) = connected().await;
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
         write(
             &node,
             "INSERT INTO groups (group_id, name, purpose, policy, adapter, created_at, \
@@ -2191,6 +2224,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_held_message_goes_once_the_drain_is_handled() {
         let (_dir, node, group, mut peer) = connected_holding(true).await;
+        core_peer(&node, &group);
         let worker = node.outbox_worker();
         let body = async {
             let msg_id = queue(&node, &group);
@@ -2256,7 +2290,7 @@ pub(super) mod tests {
                 vec![refused("other")],
             ),
         ] {
-            let (_dir, node, group, mut peer) = connected().await;
+            let (_dir, node, group, mut peer) = connected_to_peer().await;
             let msg_id = queue(&node, &group);
             let relay = async {
                 next(&mut peer).await;
@@ -2295,7 +2329,7 @@ pub(super) mod tests {
     /// kind, never the error's text.
     #[tokio::test]
     async fn an_item_that_fails_on_an_error_is_logged_by_its_kind() {
-        let (_dir, node, group, _peer) = connected().await;
+        let (_dir, node, group, _peer) = connected_to_peer().await;
         queue(&node, &group);
         write(
             &node,
@@ -2314,5 +2348,174 @@ pub(super) mod tests {
         assert_eq!(seen[0].event, "outbox_failed");
         assert_eq!(seen[0].level, tracing::Level::ERROR);
         assert_eq!(seen[0].fields, [("kind".to_owned(), json!("app"))]);
+    }
+
+    /// The kinds and ids of the queued rows, in order.
+    fn queued_rows(node: &Memory) -> Vec<String> {
+        query(
+            node,
+            "SELECT kind || ':' || COALESCE(json_extract(payload, '$.msg_id'), '') \
+             FROM outbox WHERE state = 'queued' ORDER BY seq",
+        )
+        .into_iter()
+        .map(|r| match &r[0] {
+            SqlValue::Text(t) => t.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+    }
+
+    /// Turns of the outbox until nothing is queued, the relay taking every
+    /// frame: the envelopes sent, in order.
+    async fn drained(node: &Memory, peer: &mut Peer) -> Vec<Value> {
+        let mut sent = Vec::new();
+        for _ in 0..12 {
+            let queued = queued_rows(node);
+            if queued.is_empty() {
+                return sent;
+            }
+            let runs = NodeSched { node }.next_row().unwrap().is_some();
+            assert!(runs, "the outbox waits with {queued:?} queued");
+            let run = step(node);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    () = &mut run => break,
+                    frame = next(peer) => {
+                        say(peer, &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}));
+                        sent.push(frame["env"].clone());
+                    }
+                }
+            }
+        }
+        panic!("still queued: {:?}", queued_rows(node));
+    }
+
+    /// Another member's leave arrives while messages are queued: the
+    /// commit that takes the leave in goes ahead of them, though it was
+    /// queued behind them, and then they go, each once, in order and in the
+    /// new epoch.
+    #[tokio::test]
+    async fn a_leaves_commit_goes_ahead_of_the_messages_queued_before_it() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let (first, second) = (queue(&node, &group), queue(&node, &group));
+        peer_leaving(&node, &group);
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        let rows = queued_rows(&node);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[2].starts_with("commit:"), "{rows:?}");
+        let sent = drained(&node, &mut peer).await;
+        let ids: Vec<&Value> = sent.iter().skip(1).map(|e| &e["msg_id"]).collect();
+        assert_eq!(sent[0]["kind"], "commit", "{sent:?}");
+        assert_eq!(ids, [&json!(first), &json!(second)]);
+        let epoch = sent[0]["epoch"].as_u64().unwrap();
+        for env in &sent[1..] {
+            assert_eq!(env["epoch"].as_u64().unwrap(), epoch + 1, "the new epoch");
+        }
+        for id in [&first, &second] {
+            assert_eq!(row(&node, id)[0], SqlValue::Text("done".into()));
+        }
+    }
+
+    /// The other member of a group of two leaves while a message is queued:
+    /// the leave is committed, and the message, which nobody is left to
+    /// receive, isn't sent but fails, and the agent and the human hear it.
+    #[tokio::test]
+    async fn a_message_nobody_is_left_to_receive_fails_and_is_told() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let msg_id = queue(&node, &group);
+        peer_leaving(&node, &group);
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        let sent = drained(&node, &mut peer).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["kind"], "commit");
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("failed".into()));
+        let told = query(&node, "SELECT data FROM events WHERE type = 'send_failed'");
+        let SqlValue::Text(data) = &told[0][0] else {
+            panic!("{told:?}")
+        };
+        assert_eq!(told.len(), 1, "once: {told:?}");
+        let data: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(
+            (&data["msg_id"], &data["code"]),
+            (&json!(msg_id), &json!("no_recipients"))
+        );
+    }
+
+    /// A message that waits for a leave's commit is looked at again after a
+    /// while, is still queued and uncounted then, and fails at once when the
+    /// group goes out of sync: no commit is coming.
+    #[tokio::test]
+    async fn a_message_waiting_for_a_commit_fails_once_the_group_is_out_of_sync() {
+        let (_dir, node, group, _peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        peer_leaving(&node, &group);
+        step(&node).await;
+        let mut sched = NodeSched { node: &node };
+        assert_eq!(sched.next_row().unwrap(), None);
+        assert_eq!(
+            sched.due(),
+            Some(node.now_f64() + crate::outbox::COMMIT_RECHECK_SECS)
+        );
+        node.timer.advance(Duration::from_secs(60));
+        assert_eq!(sched.next_row().unwrap(), None);
+        assert_eq!(
+            sched.due(),
+            Some(node.now_f64() + crate::outbox::COMMIT_RECHECK_SECS)
+        );
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("queued".into()));
+        assert_eq!(lock(&node.outbox.sched).state().refusals, []);
+        let wakes = node.outbox_wakes();
+        node.out_of_sync(&group, "commit_rejected", None, Vec::new())
+            .unwrap();
+        assert!(node.outbox_wakes() > wakes, "woken");
+        step(&node).await;
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("failed".into()));
+    }
+
+    /// An envelope the relay refuses as of an old epoch, while a leave waits
+    /// for its commit: the message waits as one that was never sealed, so the
+    /// commit goes past it, and is sealed again in the new epoch.
+    #[tokio::test]
+    async fn a_message_sealed_too_early_waits_for_the_commit_too() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            next(&mut peer).await;
+            peer_leaving(&node, &group);
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": 9}),
+            );
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+            "no envelope kept"
+        );
+        assert_eq!(NodeSched { node: &node }.next_row().unwrap(), None);
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        let sent = drained(&node, &mut peer).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["kind"], "commit");
+        assert_eq!(sent[1]["msg_id"], msg_id.as_str());
+    }
+
+    /// Another instance of this one's own identity is someone to send to:
+    /// only a group this instance is alone in has nobody.
+    #[tokio::test]
+    async fn another_instance_of_the_same_identity_receives_messages() {
+        let (_dir, node, group, mut peer) = connected().await;
+        assert_eq!(App::new(&node).alone(&group), Ok(true));
+        assert_eq!(core_instance(&node, &group, &node.identity), node.me());
+        assert_eq!(App::new(&node).alone(&group), Ok(false));
+        let msg_id = queue(&node, &group);
+        let sent = drained(&node, &mut peer).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
     }
 }
