@@ -46,6 +46,8 @@ fn open() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
 struct Host<'a> {
     store: &'a Store<SqlCipherStorage>,
     stale: BTreeSet<String>,
+    /// The groups whose core holds a leave no commit has taken in.
+    leaves: BTreeSet<String>,
 }
 
 impl Queue for Host<'_> {
@@ -66,18 +68,27 @@ impl Queue for Host<'_> {
     }
 
     fn holds(&self, row: &OutboxRow, _group_id: &str) -> bool {
-        row.kind == "app" && row.payload.get("sas").is_none()
+        // A missing `sas` and a null one are the same to the Python side.
+        row.kind == "app" && row.payload.get("sas").is_none_or(|s| *s == Json::Null)
+    }
+
+    fn awaits_commit(&self, group_id: &str) -> bool {
+        self.leaves.contains(group_id)
     }
 }
 
 fn state_json(s: &State) -> Value {
-    json!({
+    let mut state = json!({
         "postponed": s.postponed.iter().map(|(seq, at)| json!([seq, at])).collect::<Vec<_>>(),
         "refusals": s.refusals.iter().map(|(seq, n)| json!([seq, n])).collect::<Vec<_>>(),
         "throttled_until": s.throttled_until,
         "app_gate": [s.app_gate.0, s.app_gate.1],
         "app_gate_ends": s.app_gate_ends,
-    })
+    });
+    if !s.awaiting.is_empty() {
+        state["awaiting"] = json!(s.awaiting);
+    }
+    state
 }
 
 fn steps() -> Vec<Value> {
@@ -110,6 +121,7 @@ fn the_next_row_and_its_time_are_the_pythons() {
     let mut host = Host {
         store: &store,
         stale: BTreeSet::new(),
+        leaves: BTreeSet::new(),
     };
     let (mut millis, mut connections, mut caught_up) = (1_735_689_600_000_i64, 0_u64, 0_u64);
     let steps = steps();
@@ -190,6 +202,19 @@ fn the_next_row_and_its_time_are_the_pythons() {
                     .collect();
                 Value::Null
             }
+            "leaves" => {
+                host.leaves = a["groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|g| g.as_str().unwrap().to_owned())
+                    .collect();
+                Value::Null
+            }
+            "await" => {
+                scheduler.await_commit(a["group_id"].as_str().unwrap(), now);
+                Value::Null
+            }
             "pause" => {
                 scheduler.pause(now);
                 Value::Null
@@ -240,6 +265,10 @@ fn the_vectors_reach_every_answer() {
             .iter()
             .any(|s| !s["stale"].as_array().unwrap().is_empty())
     );
+    // A leave waits for its commit, and a row goes on meanwhile.
+    assert!(steps.iter().any(|s| {
+        s["op"] == "next" && s["result"].is_i64() && s["state"].get("awaiting").is_some()
+    }));
     assert!(steps.iter().any(|s| {
         s["state"]["throttled_until"].as_f64().unwrap() * 1000.0 > s["now_millis"].as_f64().unwrap()
     }));
@@ -251,6 +280,7 @@ fn the_outbox_constants_and_not_now_codes_are_the_pythons() {
     let v: Value = serde_json::from_str(&text).unwrap();
     let c = &v["constants"];
     assert_eq!(json!(sched::APP_HOLD_SECS), c["app_hold_secs"]);
+    assert_eq!(json!(sched::COMMIT_RECHECK_SECS), c["commit_recheck_secs"]);
     assert_eq!(json!(sched::RATE_WINDOW_SECS), c["rate_window_secs"]);
     assert_eq!(json!(sched::MAX_COMMIT_ATTEMPTS), c["max_commit_attempts"]);
     assert_eq!(json!(sched::PAUSE_RELAY_ERRORS), c["pause"]);

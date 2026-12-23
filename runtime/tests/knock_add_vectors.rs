@@ -684,6 +684,7 @@ fn stopped(s: Stop) -> Value {
     match s {
         Stop::RateLimited => json!({"stop": "RateLimitedError"}),
         Stop::Transient => json!({"stop": "TransientError"}),
+        Stop::ProposalPending => json!({"stop": "ProposalPendingError"}),
         Stop::NotConnected => json!({"stop": "NotConnectedError"}),
         Stop::LeftMeanwhile => json!({"stop": "LeftMeanwhileError"}),
         Stop::Error(reason) => json!({"raised": reason}),

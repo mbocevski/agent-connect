@@ -52,6 +52,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 ],
             )
         })?;
+        // Messages that waited for a commit fail now.
+        t.wake_outbox();
         let mut fields = vec![("reason".to_owned(), Json::String(reason.to_owned()))];
         fields.extend(data);
         t.emit(Some(group_id), "out_of_sync", cause, &Json::Object(fields))

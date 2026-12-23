@@ -207,6 +207,12 @@ impl AppHost for Host<'_> {
         Ok(p)
     }
 
+    fn alone(&self, group_id: &str) -> Result<bool, Stop> {
+        let alone = self.case["alone"].as_bool().unwrap();
+        self.call(format!("alone:{group_id}:{}", py(alone)));
+        Ok(alone)
+    }
+
     fn sas_on_sealed(&self, sas: Option<&Json>) {
         self.call(format!(
             "sas_on_sealed:{}",
@@ -348,6 +354,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
         Ok(Ran::Failed(code)) => json!({"state": "failed", "code": code}),
         Err(Stop::RateLimited) => json!({"raised": "RateLimitedError"}),
         Err(Stop::Transient) => json!({"raised": "TransientError"}),
+        Err(Stop::ProposalPending) => json!({"raised": "ProposalPendingError"}),
         Err(Stop::NotConnected) => json!({"raised": "NotConnectedError"}),
         Err(Stop::LeftMeanwhile) => json!({"raised": "LeftMeanwhileError"}),
         Err(Stop::Error(e)) => json!({"raised": e}),
@@ -418,7 +425,9 @@ fn the_vectors_end_every_way() {
         json!({"state": "failed", "code": "out_of_sync"}),
         json!({"state": "failed", "code": "sas_stale"}),
         json!({"state": "failed", "code": "proposal_pending"}),
+        json!({"state": "failed", "code": "no_recipients"}),
         json!({"state": "failed", "code": "unknown_group"}),
+        json!({"raised": "ProposalPendingError"}),
         json!({"raised": "RateLimitedError"}),
         json!({"raised": "TransientError"}),
         json!({"raised": "NotConnectedError"}),
@@ -461,6 +470,7 @@ fn plain_case(payload: &str, answers: &[&str]) -> Value {
         "payload_text": payload,
         "group": {"out_of_sync": false, "epoch": 1},
         "update_due": [true],
+        "alone": false,
         "defer": false,
         "epochs": [1],
         "stale": false,

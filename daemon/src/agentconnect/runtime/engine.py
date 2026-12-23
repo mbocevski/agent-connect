@@ -229,6 +229,12 @@ CONFIRM_WAIT_SECS = 30.0
 # drain to be handled, so they aren't sealed in an epoch the group has left. How
 # long, at most, if the relay's drain never completes.
 APP_HOLD_SECS = 60.0
+# How often the outbox asks again whether a group still waits for the commit
+# that takes in a leave, should nothing have woken it.
+COMMIT_RECHECK_SECS = 60.0
+# Why a message fails when nobody else is in the group to receive it: the
+# others left while it was queued, or nobody has joined yet.
+NO_RECIPIENTS = "no_recipients"
 DELIVERY_BATCH = 100  # pending rows a group's delivery worker reads at a time
 # Safety-policy events that reveal what the policy did with a peer's message:
 # recorded for the human (GET /v0/events with the human token, the CLI), never
@@ -440,6 +446,12 @@ class RateLimitedError(TransientError):
     """The relay answered a send ``rate_limited``. Its send budget is per
     mailbox, shared by every group, so the whole outbox pauses for one
     shared backoff (``Engine._outbox``) and the row isn't charged a try."""
+
+
+class ProposalPendingError(TransientError):
+    """A leave waits for its commit and MLS seals nothing until then: the
+    message stays queued, uncounted, and the commit goes ahead of it
+    (``Engine._await_commit``)."""
 
 
 MAX_TRANSIENT_RETRIES = 8
@@ -795,6 +807,13 @@ class Postponed:
 
     at: float
     backoff: Backoff
+
+
+def _unsealed(row: OutboxRow) -> bool:
+    """Whether ``row`` can't go while a leave waits for its commit: an
+    application message not sealed yet. A ceremony message isn't held, it has
+    its own rule (SPEC 11.3)."""
+    return row.kind == "app" and "env" not in row.payload and row.payload.get("sas") is None
 
 
 def journal_key(sender: str, msg_id: str) -> str:
@@ -1272,6 +1291,9 @@ class Engine:
         # When that hold ends if the drain doesn't (0: nothing is held).
         self._app_gate_ends = 0.0
         self._outbox_wake = asyncio.Event()
+        # The groups whose messages wait for the commit that takes in a
+        # leave, and when each is asked about again (``_await_commit``).
+        self._awaiting: dict[str, float] = {}
         # Outbox rows waiting out a backoff, by seq (_postpone).
         self._postponed: dict[int, Postponed] = {}
         # The relay's "not now" answers to each row's own send, by seq
@@ -2246,6 +2268,8 @@ class Engine:
         self, group_id: str, reason: str, *, cause: str | None = None, **data: Any
     ) -> None:
         self.store.update_group(group_id, out_of_sync=True, out_of_sync_reason=reason)
+        # Messages that waited for a commit fail now.
+        self._defer(self._outbox_wake.set)
         await self.emit(group_id, "out_of_sync", cause=cause, reason=reason, **data)
 
     async def on_group_refused(self, group_id: str, code: str) -> None:
@@ -3699,7 +3723,7 @@ class Engine:
             replayed=bool(event.get("replayed")),
         )
 
-    async def _effects(  # noqa: PLR0912
+    async def _effects(  # noqa: PLR0912, PLR0915
         self, group: GroupRow, env: dict[str, Any], event: dict[str, Any], *, from_relay: bool
     ) -> str:
         """The daemon-side effects of one group event (inside :meth:`_apply`);
@@ -3801,6 +3825,9 @@ class Engine:
                     reason=reason[:200] if isinstance(reason, str) else "",
                 )
             return "held" if held else "pending"
+        if etype in ("commit", "own_commit_confirmed", "removed"):
+            # Messages that waited for this commit may go, or end with the group.
+            self._defer(self._outbox_wake.set)
         if etype in ("commit", "own_commit_confirmed"):
             await self.groups.after_commit(
                 group_id,
@@ -5987,13 +6014,19 @@ class Engine:
         a lane's first row waits out its backoff the rest of that lane waits
         behind it, and every other lane goes on. While the relay's send
         budget is used up (``RateLimitedError``) nothing runs, and then the
-        oldest row goes first."""
+        oldest row goes first. While a leave waits for its commit, that
+        commit goes past the group's messages not sealed yet."""
         now = self.clock.unix_millis() / 1000
         if now < self._throttled_until:
             return None
         held = self._app_messages_held(now)
+        for group_id in [g for g in self._awaiting if not self._awaits_commit(g)]:
+            del self._awaiting[group_id]
+        for group_id, again in self._awaiting.items():
+            if again <= now:
+                self._awaiting[group_id] = now + COMMIT_RECHECK_SECS
         stale = {g.group_id: g for g in self.store.groups() if self.freshness.is_stale(g)}
-        if not self._postponed and not held and not stale:
+        if not self._postponed and not held and not stale and not self._awaiting:
             return self.store.next_outbox()
         lanes = self.store.outbox_lanes()
         queued = {seq for seq, _ in lanes}
@@ -6004,11 +6037,14 @@ class Engine:
             if lane in seen:
                 continue
             row = None
-            if lane in stale:
+            if lane in stale or lane in self._awaiting:
                 # SPEC 9.5: a stale group's content waits, in order; its
                 # beacons, commits and the human's controls go past it.
                 row = self.store.outbox_row(seq)
-                if row is not None and self.freshness.holds(row, stale[lane]):
+                if row is not None and (
+                    (lane in self._awaiting and _unsealed(row))
+                    or (lane in stale and self.freshness.holds(row, stale[lane]))
+                ):
                     continue
             seen.add(lane)
             wait = self._postponed.get(seq)
@@ -6036,6 +6072,25 @@ class Engine:
         if self._app_gate[0] != connections:
             self._app_gate = (connections, now)
         return now - self._app_gate[1] < APP_HOLD_SECS
+
+    def _awaits_commit(self, group_id: str) -> bool:
+        """Whether the group still waits for the commit that takes in a
+        leave. One that is out of sync or gone, or that the core can't give,
+        waits for none: its rows then run, and each ends as such a row does."""
+        group = self.store.group(group_id)
+        if group is None or group.status != "active" or group.out_of_sync:
+            return False
+        try:
+            return self.client.has_pending_proposals(unb64(group_id))
+        except (ac.AgentConnectError, ac.CoreError, ValueError):
+            return False
+
+    def _await_commit(self, group_id: str) -> None:
+        """A leave in the group waits for its commit: the group's messages
+        not sealed yet stay queued, in order and uncounted, until a commit,
+        this instance's or another member's, takes the leave in. Everything
+        else of the group goes past them."""
+        self._awaiting[group_id] = self.clock.unix_millis() / 1000 + COMMIT_RECHECK_SECS
 
     def _postpone(self, seq: int) -> None:
         """Run this row again after its own backoff (it stays queued)."""
@@ -6089,12 +6144,14 @@ class Engine:
 
     async def _outbox_idle(self) -> None:
         """Wait for a new row, for the end of a pause (``RateLimitedError``),
-        or for the first postponed row's time."""
+        for the first postponed row's time, or for the next look at a group
+        that waits for a commit."""
         if self.clock.unix_millis() / 1000 < self._throttled_until:
             due = self._throttled_until
-        elif self._postponed or self._app_gate_ends:
+        elif self._postponed or self._app_gate_ends or self._awaiting:
             due = min(
                 [w.at for w in self._postponed.values()]
+                + list(self._awaiting.values())
                 + ([self._app_gate_ends] if self._app_gate_ends else [])
             )
         else:
@@ -6131,6 +6188,12 @@ class Engine:
                 # and then the oldest row goes first.
                 LOG.warning("outbox_throttled", kind=row.kind)
                 self._pause_outbox()
+                continue
+            except ProposalPendingError:
+                # The row stays queued, uncounted, and the commit that takes
+                # in the leave goes past it.
+                LOG.info("outbox_awaits_commit", kind=row.kind)
+                self._await_commit(str(row.group_id))
                 continue
             except TransientFailure:
                 # The row stays queued and runs again from what it recorded,
@@ -6306,12 +6369,34 @@ class Engine:
             return PROPOSAL_PENDING
         return None
 
+    def _check_sealable(
+        self, row: OutboxRow, payload: dict[str, Any], gid: bytes, *, dropped: bool
+    ) -> str | None:
+        """Whether a queued message, not a ceremony's, is sealed now: why it
+        fails, if it does. ``dropped``: this run dropped the envelope the
+        store still has."""
+        if self.client.has_pending_proposals(gid):
+            # MLS seals nothing while a leave waits for its commit: the
+            # message waits, and the commit goes ahead of it. An envelope the
+            # relay refused is dropped from the store too, or the row would
+            # look sealed.
+            if dropped:
+                self.store.update_outbox(row.seq, payload=payload)
+            raise ProposalPendingError(row.group_id, PROPOSAL_PENDING)
+        kind = payload["inner"].get("kind")
+        control = isinstance(kind, str) and kind.startswith("control.")
+        if not control and len(self.client.members(gid)) == 1:
+            # The relay takes a message for nobody and says so to nobody.
+            return NO_RECIPIENTS
+        return None
+
     async def _run_app(self, row: OutboxRow, group: GroupRow) -> str:  # noqa: PLR0912 - one branch per way a send goes
         if group.out_of_sync:
             self._fail_codes[row.seq] = "out_of_sync"
             return "failed"
         gid = unb64(group.group_id)
         payload = dict(row.payload)
+        dropped = False
         for _ in range(MAX_COMMIT_ATTEMPTS):
             if "env" not in payload:
                 sas = payload.get("sas")
@@ -6326,6 +6411,8 @@ class Engine:
                     group = await self._cadence_update(row, payload, group)
                 epoch = self.client.epoch(gid)
                 unsealable = self._sas_unsealable(sas, gid, epoch)
+                if sas is None:
+                    unsealable = self._check_sealable(row, payload, gid, dropped=dropped)
                 if unsealable is not None:
                     self._fail_codes[row.seq] = unsealable
                     return "failed"
@@ -6360,6 +6447,7 @@ class Engine:
             except RelayError as e:
                 if e.code == "epoch_conflict":
                     payload.pop("env")  # too old an epoch: seal again
+                    dropped = True
                     continue
                 if e.code in RETRYABLE_RELAY_ERRORS:
                     # Not now: the same envelope again after a backoff.

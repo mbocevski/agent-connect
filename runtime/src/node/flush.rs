@@ -85,7 +85,7 @@ mod tests {
 
     use super::*;
     use crate::node::outbox::tests::{
-        Memory, connected, incoming_peer, next, query, queue, say, write,
+        Memory, connected, connected_to_peer, incoming_peer, next, query, queue, say, write,
     };
     use crate::node::test_support;
     use crate::platform::{
@@ -121,7 +121,7 @@ mod tests {
     /// A connected node with its outbox worker running and one message
     /// queued and written to the relay, which hasn't answered; its id.
     async fn sending() -> (tempfile::TempDir, Arc<Memory>, Peer, String) {
-        let (dir, node, group, mut peer) = connected().await;
+        let (dir, node, group, mut peer) = connected_to_peer().await;
         let node = Arc::new(node);
         let msg_id = queue(&node, &group);
         run_outbox(&node);

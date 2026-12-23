@@ -62,6 +62,10 @@ pub enum Stop {
     /// being sent: the row fails, and the leave settles the commit
     /// (`LeftMeanwhileError`, SPEC §11.5).
     LeftMeanwhile,
+    /// A leave waits for its commit and MLS seals nothing until then: the
+    /// message stays queued and the commit goes ahead of it
+    /// (`ProposalPendingError`).
+    ProposalPending,
     /// Anything else: the row fails (code `failed`).
     Error(String),
 }
@@ -96,6 +100,10 @@ pub enum Ran {
     /// It failed for good, and why (`Engine._fail_codes`).
     Failed(String),
 }
+
+/// Why a message fails when nobody else is in the group to receive it: the
+/// others left while it was queued, or nobody has joined yet.
+pub const NO_RECIPIENTS: &str = "no_recipients";
 
 /// The steps of the transaction that seals a message and stores its
 /// envelope.
@@ -169,6 +177,13 @@ pub trait AppHost: Sync {
     ///
     /// The core's.
     fn has_pending_proposals(&self, group_id: &str) -> Result<bool, Stop>;
+
+    /// Whether this instance is the group's only member.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn alone(&self, group_id: &str) -> Result<bool, Stop>;
 
     /// A message was sealed (`Sas.on_sealed`, with its ceremony metadata).
     fn sas_on_sealed(&self, sas: Option<&Json>);
@@ -433,6 +448,35 @@ fn sas_unsealable<H: AppHost + ?Sized>(
     Ok(None)
 }
 
+/// Whether a queued message, not a ceremony's, is sealed now
+/// (`_check_sealable`): why it fails, if it does. `dropped`: this run
+/// dropped the envelope the store still has.
+fn check_sealable<H: AppHost + ?Sized>(
+    host: &H,
+    seq: i64,
+    payload: &Json,
+    dropped: bool,
+    group_id: &str,
+) -> Result<Option<&'static str>, Stop> {
+    if host.has_pending_proposals(group_id)? {
+        // MLS seals nothing while a leave waits for its commit: the message
+        // waits, and the commit goes ahead of it. An envelope the relay
+        // refused is dropped from the store too, or the row would look
+        // sealed.
+        if dropped {
+            host.update_outbox(seq, Some(payload), None)?;
+        }
+        return Err(Stop::ProposalPending);
+    }
+    let kind = payload.get("inner").and_then(|inner| inner.get("kind"));
+    let control = matches!(kind, Some(Json::String(k)) if k.starts_with("control."));
+    if !control && host.alone(group_id)? {
+        // The relay takes a message for nobody and says so to nobody.
+        return Ok(Some(NO_RECIPIENTS));
+    }
+    Ok(None)
+}
+
 /// Seal and send an application message's row (`_run_app`).
 ///
 /// # Errors
@@ -449,6 +493,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
         return Ok(Ran::Failed("out_of_sync".into()));
     }
     let mut payload = row.payload.clone();
+    let mut dropped = false;
     for _ in 0..MAX_COMMIT_ATTEMPTS {
         if payload.get("env").is_none() {
             let sas = payload.get("sas").filter(|s| **s != Json::Null).cloned();
@@ -460,6 +505,12 @@ pub async fn run_app<H: AppHost + ?Sized>(
             }
             let epoch = host.epoch(&group.group_id)?;
             if let Some(code) = sas_unsealable(host, sas.as_ref(), &group.group_id, epoch)? {
+                return Ok(Ran::Failed(code.into()));
+            }
+            if sas.is_none()
+                && let Some(code) =
+                    check_sealable(host, row.seq, &payload, dropped, &group.group_id)?
+            {
                 return Ok(Ran::Failed(code.into()));
             }
             let (group_id, mailbox) = (group.group_id.clone(), host.mailbox().to_owned());
@@ -528,6 +579,7 @@ pub async fn run_app<H: AppHost + ?Sized>(
             Ok(()) => {}
             Err(code) if code == "epoch_conflict" => {
                 pop(&mut payload, "env"); // too old an epoch: seal again
+                dropped = true;
                 continue;
             }
             Err(code) if retryable(&code) => {
