@@ -10,7 +10,6 @@ use agentconnect_core::encoding::b64_decode;
 use super::Node;
 use crate::commit::CommitHost as _;
 use crate::platform::{Timer, Transport};
-use crate::settle::Settle;
 use crate::store::{GroupRow, groups, outbox};
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -58,30 +57,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// Delete the core's state of each group left or removed from: it goes
     /// after the record of the end, so a crash in between leaves it, epoch
-    /// secrets and all.
-    ///
-    /// Not one the core has joined again since: its record is still the
-    /// ended one, and the journal's Welcome entry, which the replay
-    /// finishes, is all that says so. A journal that can't be read tells
-    /// nothing of that, so then none is deleted.
+    /// secrets and all. One that can't be deleted now, or that the core may
+    /// have joined again, is for [`Node::erase_timer`].
     fn delete_ended_groups(&self, ended: &[GroupRow]) {
-        if ended.is_empty() {
-            return;
-        }
-        let Some(rejoined) = self.joined_unrecorded() else {
-            return;
-        };
         for group in ended {
             // A leave after a mismatch goes on, until its limit (SPEC 11.5).
             // What can't be read is kept for the next start.
-            if self.keeps_for_leave(&group.group_id).unwrap_or(true) {
-                continue;
-            }
-            if let Ok(gid) = b64_decode(&group.group_id, "group_id")
-                && !rejoined.contains(&gid)
-                && let Err(why) = Settle::delete_group(self, &gid)
-            {
-                tracing::warn!(%why, "group_delete_failed");
+            if !self.keeps_for_leave(&group.group_id).unwrap_or(true) {
+                self.erase_group(&group.group_id);
             }
         }
     }

@@ -141,6 +141,17 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
             .push((group_id.to_owned(), Forget::Group));
     }
 
+    /// Note the core state of each group forgotten as still to erase, in
+    /// this transaction ([`super::erase`]).
+    fn note_forgotten(&self) -> Result<(), Failure> {
+        for (group_id, what) in self.forget.borrow().iter() {
+            if matches!(what, Forget::Group) {
+                self.stored(|tx| super::erase::note(tx, group_id, true))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Forget `group_id`'s safety state once it commits
     /// ([`Node::forget_safety`]), its core state kept.
     pub(super) fn forget_safety_later(&self, group_id: &str) {
@@ -562,7 +573,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 // the store is still this transaction's: no other one sees them
                 // ahead of the store, or has its own changes undone.
                 let settling = self.sas_settling(&t.sas_mark);
-                let outcome = body(&t);
+                let outcome = body(&t).and_then(|done| {
+                    t.note_forgotten()?;
+                    Ok(done)
+                });
                 if outcome.is_ok() {
                     kept.replace(settling.keep());
                 }
@@ -868,7 +882,7 @@ pub(super) mod step_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::node::test_support::{Native, node, query};
+    use crate::node::test_support::{Native, end_groups, node, query};
     use crate::platform::{NativeTransport, SqlValue, TokioTimer};
 
     fn raise(
@@ -1077,6 +1091,7 @@ pub(super) mod step_tests {
     #[test]
     fn a_failed_steps_forget_group_is_dropped() {
         let (_dir, node, group) = node();
+        end_groups(&node);
         let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
         let in_core = |node: &Native| {
             node.databases()

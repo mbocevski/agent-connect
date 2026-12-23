@@ -72,6 +72,7 @@ mod crash;
 mod decide;
 mod deliveries;
 mod delivery_queue;
+mod erase;
 mod event;
 mod events;
 mod failed;
@@ -345,6 +346,8 @@ pub struct Node<T: Transport, M: Timer> {
     group_wake: Arc<tokio::sync::Notify>,
     /// The leaves after a mismatch (`MismatchLeaves`).
     mismatch_leaves: mismatch_leave::Leaves,
+    /// The groups whose state in the core is still to erase.
+    erasing: Arc<erase::Erasing>,
     /// The received succession votes' rates (`Succession`).
     succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
@@ -695,6 +698,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             introductions: Arc::new(Mutex::new(crate::introductions::Introductions::new())),
             group_wake: Arc::new(tokio::sync::Notify::new()),
             mismatch_leaves: mismatch_leave::Leaves::default(),
+            erasing: Arc::default(),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
             card_keys,
@@ -809,14 +813,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// Forget a group that is gone, once its transaction committed
     /// (`gone`'s `forget`): its rate windows and violation counters, then
-    /// the core's state of it, whose failure leaves nothing to undo.
+    /// the core's state of it.
     pub(crate) fn forget_group(&self, group_id: &str) {
         self.forget_safety(group_id);
-        if let Ok(gid) = agentconnect_core::encoding::b64_decode(group_id, "group_id")
-            && let Err(why) = crate::settle::Settle::delete_group(self, &gid)
-        {
-            tracing::warn!(%why, "group_delete_failed");
-        }
+        self.erase_group(group_id);
     }
 
     /// Forget a group's rate windows and violation counters
@@ -973,6 +973,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.spawn_worker(spawn, "mismatch_leave_timer", move || {
             let node = Arc::clone(&node);
             Box::pin(async move { node.mismatch_leave_timer().await })
+        });
+        // What couldn't be erased, tried until it is gone.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "erase_timer", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.erase_timer().await })
         });
         // SPEC 11.8's notices for the human: rules that count for nothing
         // here (`announce_inert`), read from what the open's check found.

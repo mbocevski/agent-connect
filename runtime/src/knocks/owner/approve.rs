@@ -245,7 +245,7 @@ fn fail<H: KnockOwnerHost + ?Sized>(
     event(host, tx, &mut batch, "knock_approval_failed", &cause, &data).map_err(aborted)?;
     // Only once the failure is kept: the core's delete can't be undone.
     if let Some(gid) = gone {
-        host.delete_group_soon(&gid);
+        host.delete_group_soon(tx, &gid)?;
     }
     host.notify_soon(batch);
     tracing::info!(code, "knock_approval_failed");

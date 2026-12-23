@@ -15,6 +15,7 @@ use crate::commit::Refusal;
 use crate::groups::proposal::{ProposalHost, run_proposal};
 use crate::node::outbox::tests::{Memory, connected, next, query, say, write};
 use crate::node::proposals::Proposer;
+use crate::node::test_support::{let_core_delete, refuse_core_delete};
 use crate::outbox::Refused;
 use crate::platform::{ManualTimer, MemoryTransport, Peer, SqlValue, Storage as _};
 use crate::receive::{Dispatching as _, Lookups as _};
@@ -47,7 +48,7 @@ impl Pause {
 
 /// The node in a group of another member's, which commits for the test.
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Memory,
     peer: Peer,
     them: Client<MemoryStore>,
@@ -92,7 +93,7 @@ impl World {
         );
         node.caught_up(node.link.connections());
         Self {
-            _dir: dir,
+            dir,
             node,
             peer,
             them,
@@ -396,6 +397,32 @@ async fn nothing_is_sent_behind_or_in_a_new_membership() {
     assert!(matches!(next, Next::Nothing));
     w.node.end_leave(&w.id, State::TimedOut).unwrap();
     assert!(w.held(), "the new membership's state stays");
+}
+
+/// The state that couldn't be erased at a leave's end is erased later, but
+/// not once the core has joined the group again, recorded or not yet.
+#[tokio::test]
+async fn a_state_that_wasnt_erased_goes_unless_joined_again() {
+    for rejoined in [false, true] {
+        let mut w = World::reported().await;
+        let out = w.theirs.remove(&w.them, &w.node.me()).unwrap();
+        w.commit(&out);
+        refuse_core_delete(w.dir.path(), &*w.node.keys);
+        w.node.end_leave(&w.id, State::TimedOut).unwrap();
+        assert_eq!(w.told(), ["timed_out"]);
+        assert!(!w.node.erase_step());
+        assert!(w.held());
+        let_core_delete(w.dir.path(), &*w.node.keys);
+        if rejoined {
+            join(&w.node, &w.them, &mut w.theirs, "again");
+            assert!(!w.node.erase_step(), "the Welcome isn't recorded yet");
+            assert!(w.held());
+            write(&w.node, "UPDATE groups SET status = 'active'");
+            w.core(|client, _| client.journal_consume(None, "again").unwrap());
+        }
+        assert!(w.node.erase_step());
+        assert_eq!(w.held(), rejoined);
+    }
 }
 
 /// The limit counts from the report. A leave whose time passed while the

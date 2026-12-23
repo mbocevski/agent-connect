@@ -281,7 +281,7 @@ enum Answer {
 }
 
 /// The group in the core, as [`Node::in_left_group`] found it.
-enum Left<R> {
+pub(super) enum Left<R> {
     /// The core joined it again, or that can't be told: nothing was done.
     JoinedAgain,
     /// The core holds no such group.
@@ -320,7 +320,7 @@ fn core_failure(group_id: &str, e: &agentconnect_core::Error) -> Failure {
             Kind::Fails
         },
         group_id: Some(group_id.to_owned()),
-        reason: format!("core: {}", e.kind().as_str()),
+        reason: format!("core: {}", super::erase::core_error(e)),
     }
 }
 
@@ -333,7 +333,7 @@ fn removed(group: &Group, mailbox: &str) -> bool {
 }
 
 /// A unix time in seconds as the timer's deadline.
-fn unix(at: f64) -> SystemTime {
+pub(super) fn unix(at: f64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs_f64(at.max(0.0))
 }
 
@@ -361,7 +361,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// leave in the transaction that records it, before its journal entry
     /// goes, so one of the two always shows it. A panic in the core is a
     /// failure that may pass.
-    fn in_left_group<R>(
+    pub(super) fn in_left_group<R>(
         &self,
         group_id: &str,
         f: impl FnOnce(&Client<SqliteStore>, &mut Group) -> agentconnect_core::Result<R>,
@@ -417,6 +417,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             let over = Leave::new(outcome, until);
             t.stored(|tx| save(tx, group_id, &over))?;
+            t.stored(|tx| super::erase::note(tx, group_id, true))?;
             let cause = format!("{KEY}/{group_id}/{until}");
             let data = json_object! {"outcome": outcome.as_str()};
             t.emit(Some(group_id), KEY, Some(&cause), &data)?;
@@ -424,33 +425,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })?;
         self.mismatch_leaves.forget(group_id);
         if ended {
-            // After the record, so a crash in between leaves the state for
-            // the next start, which erases it (`Node::recover`).
-            if let Err(failure) = self.erase_left(group_id) {
-                tracing::warn!(reason = %failure.reason, "group_delete_failed");
-            }
+            // After the record, which notes it: a crash in between leaves the
+            // state for the next start.
+            self.erase_group(group_id);
             let group = crate::log::hid_str(Some(group_id));
             let reason = outcome.as_str();
             tracing::info!(group = %group, reason, "mismatch_leave_ended");
         }
         Ok(())
-    }
-
-    /// Erase the core's state of the group, unless it was joined again.
-    fn erase_left(&self, group_id: &str) -> Result<(), Failure> {
-        self.transact(None, |t| {
-            let row = t.stored(|tx| crate::store::groups::get(tx, group_id))?;
-            if row.is_some_and(|g| g.status == "active") {
-                return Ok(());
-            }
-            self.in_left_group(group_id, |client, group| {
-                // `delete` takes the group: another handle on the same state.
-                client
-                    .load_group(group.group_id())?
-                    .map_or(Ok(()), |g| g.delete(client))
-            })
-            .map(drop)
-        })
     }
 
     /// End every leave whose time is over, or whose record makes no sense
@@ -616,7 +598,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(times.into_iter().reduce(f64::min))
     }
 
-    fn leave_backoff(&self) -> Backoff {
+    pub(super) fn leave_backoff(&self) -> Backoff {
         Backoff::new(
             BASE_SECS,
             CAP_SECS,

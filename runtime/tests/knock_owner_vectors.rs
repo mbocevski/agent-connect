@@ -464,7 +464,7 @@ impl KnockOwnerHost for Host {
     fn delete_group(&self, _: &[u8]) {
         unreachable!("no knock is approved here")
     }
-    fn delete_group_soon(&self, _: &[u8]) {
+    fn delete_group_soon(&self, _: &mut dyn Tx, _: &[u8]) -> Result<(), StorageError> {
         unreachable!("no knock is approved here")
     }
     fn refresh(&self, _: &mut dyn Tx, _: &str) -> Result<(), StorageError> {

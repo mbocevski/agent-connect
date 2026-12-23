@@ -446,8 +446,13 @@ pub trait KnockOwnerHost: Send + Sync {
     /// (`client.delete_group`): its rows were never kept.
     fn delete_group(&self, group_id: &[u8]);
     /// [`Self::delete_group`] once the transaction under way commits; never
-    /// on a rollback (`store.after_commit`).
-    fn delete_group_soon(&self, group_id: &[u8]);
+    /// on a rollback (`store.after_commit`). `tx`, that transaction, records
+    /// that it has to go.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn delete_group_soon(&self, tx: &mut dyn Tx, group_id: &[u8]) -> Result<(), StorageError>;
     /// Re-read a new group's members, roles, policy and epoch from the core
     /// into `tx`, and keep its creator (`_refresh`).
     ///

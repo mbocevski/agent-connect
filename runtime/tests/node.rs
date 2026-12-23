@@ -1136,7 +1136,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     assert_eq!(node.group_epoch(&group), expected()["epoch"].as_u64());
     assert!(Settle::pending(&node).unwrap().is_empty());
     node.consume("no-such-key", Some(&gid)).unwrap();
-    node.delete_group(b"no-such-group").unwrap();
+    node.delete_group(b"no-such-group");
     assert!(node.followup().is_none());
 
     // The caught-up gate and the give-up.
@@ -2007,7 +2007,14 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     );
 
     // Settling a group that ended deletes it from the core.
-    agentconnect_runtime::settle::Settle::delete_group(&node, &gid).unwrap();
+    databases
+        .store()
+        .transaction(|tx| {
+            tx.execute("UPDATE groups SET status = 'left'", &[])
+                .map(drop)
+        })
+        .unwrap();
+    agentconnect_runtime::settle::Settle::delete_group(&node, &gid);
     assert!(
         databases
             .client()
