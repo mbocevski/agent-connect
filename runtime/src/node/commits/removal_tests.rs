@@ -76,6 +76,35 @@ async fn a_removal_takes_the_roles_with_it() {
     }
 }
 
+/// A crash right after the core built the commit, before the row kept it: the
+/// start discards it. Neither the member nor a role has gone by then, and the
+/// commit built again takes both, also if the member went meanwhile.
+#[tokio::test]
+async fn a_removal_built_and_never_stored_leaves_both_for_the_next_try() {
+    for gone in [false, true] {
+        let (mut w, third) = owned().await;
+        let intent = &intents(&third, &[])[0];
+        let _lost = builds(&w, intent);
+        let held = |w: &World| {
+            let policy = in_core(w, |_, g| g.policy());
+            (
+                !instances(w, &third).is_empty(),
+                policy.admins.contains(&third),
+                policy.floor_moderator.as_ref() == Some(&third),
+            )
+        };
+        assert_eq!(held(&w), (true, true, true));
+        Committer::new(&w.node).discard_pending_commit(&w.id);
+        assert_eq!(held(&w), (true, true, true));
+        if gone {
+            let out = w.theirs.remove(&w.them, &third).unwrap();
+            lands(&mut w, &out).await;
+        }
+        let built = builds(&w, intent);
+        assert_eq!(seen(&mut w, &built, &third), (false, false, false));
+    }
+}
+
 /// Another admin's removal landed first. Regression: the owner's had nobody
 /// left to remove, so it failed and the roles stayed.
 #[tokio::test]
