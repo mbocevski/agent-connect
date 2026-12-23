@@ -1035,9 +1035,11 @@ async def _arrive_together(
                     await until(lambda: clock.sleepers >= MAX_PENDING)
                 api.waited()  # once: more would run into the time for a request's headers
         if slowly and over == "unix" and api.server is None:
-            # Connected isn't accepted yet: the later ones are in once the
-            # first of all has given way, before any request can save it.
-            await until(lambda: bool(select.select([socks[0]], [], [], 0)[0]))
+            # Connected isn't accepted yet: the later ones are in once as many
+            # have given way, before any request can save one. Which ones is
+            # open: the server counts those that arrive together in any order.
+            late = len(socks) - MAX_PENDING
+            await until(lambda: len(select.select(socks, [], [], 0)[0]) >= late)
         for s in socks:  # blocking: all of them are in before the loop runs
             with contextlib.suppress(BrokenPipeError):  # closed already: its answer says why
                 s.sendall(whole_request(host, token))
