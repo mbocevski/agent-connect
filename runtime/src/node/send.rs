@@ -1112,6 +1112,68 @@ mod tests {
         );
     }
 
+    /// A restricted agent whose connection has used up its daily sends is told
+    /// so, and when to try again, not that its message is malformed. The next
+    /// UTC day takes the same message.
+    #[tokio::test]
+    async fn a_used_up_daily_budget_says_when_it_starts_again() {
+        use crate::budget::DAY_SECS;
+        use crate::store::budgets::{self, Item};
+
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let send = || {
+            node.queue_message(&agents(&group, "a2a.message", &text()))
+                .unwrap()
+        };
+        let sql = |sql: &str| {
+            node.databases()
+                .unwrap()
+                .store()
+                .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        };
+        sql("UPDATE groups SET tier = 1");
+        let limit = crate::tier::restricted_limits(None).unwrap()["endpoint_sends_per_day"];
+        let day = node.now_secs().div_euclid(DAY_SECS);
+        let spent = Item {
+            key: format!("sends/{group}"),
+            amount: limit - 1,
+            limit,
+        };
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| budgets::take(tx, &[spent], day).map(drop))
+            .unwrap();
+        assert!(
+            matches!(send(), Queued::Done(_, "queued")),
+            "the day's last"
+        );
+
+        // 90 seconds before the day ends.
+        let end = (day + 1) * DAY_SECS;
+        let wait = u64::try_from(end - 90 - node.now_secs()).unwrap();
+        node.timer.advance(std::time::Duration::from_secs(wait));
+        let Queued::Refused(refused) = send() else {
+            panic!("over the budget");
+        };
+        assert_eq!(
+            (
+                refused.status,
+                refused.code.as_str(),
+                refused.message.as_str()
+            ),
+            (
+                429,
+                "rate_limited",
+                "the connection's daily budget is used up; it starts again at 00:00 UTC, \
+                 in 2 minutes"
+            )
+        );
+        node.timer.advance(std::time::Duration::from_secs(90));
+        assert!(matches!(send(), Queued::Done(_, "queued")), "a new day");
+    }
+
     /// A message to a group that requires the human's approval of what this
     /// instance sends is held (`_hold_outbound`): its held item keeps the
     /// payload, `message_held` is recorded with the message's transaction,
