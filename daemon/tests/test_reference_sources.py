@@ -128,15 +128,6 @@ NEVER_ANSWERED = {
 }
 
 
-# Answered by both runtimes and missing from the reference.
-UNDOCUMENTED = {
-    (409, "no_sse_adapter"),
-    (409, "not_permitted"),
-    (409, "tier_group"),
-    (429, "busy"),
-}
-
-
 def rust_error_codes(text: str) -> set[str]:
     """The error codes the production code of one Rust source builds, through the helpers
     above. Everything from a `#[cfg(test)] mod` to the end of the file is test code."""
@@ -162,7 +153,7 @@ def documented_errors() -> set[tuple[int, str]]:
 
 
 def test_every_error_code_the_rust_routes_answer_is_documented() -> None:
-    documented = {code for _, code in documented_errors() | UNDOCUMENTED}
+    documented = {code for _, code in documented_errors()}
     missing = rust_route_codes() - documented - set(NEVER_ANSWERED)
     assert not missing, (
         f"{sorted(missing)} are answered by the Rust routes and not in errors.json: "
@@ -178,8 +169,7 @@ def test_every_refusal_the_routes_recorded_is_documented_with_its_status() -> No
             answer = case["answer"]
             if case["kind"] == "same" and answer and answer["status"] >= 400:
                 recorded.add((answer["status"], json.loads(answer["body"])["code"]))
-    assert recorded - documented_errors() - UNDOCUMENTED == set()
-    assert not UNDOCUMENTED & documented_errors(), "documented now: remove it"
+    assert recorded - documented_errors() == set()
 
 
 def test_the_never_answered_list_holds_only_codes_that_are_built_and_not_documented() -> None:

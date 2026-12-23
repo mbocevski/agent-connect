@@ -587,7 +587,8 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "`freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored "
         "group: `400 bad_request` for an anchor that is this group or itself anchored, and "
         "a `warning` when the group would be stale here) or `null` to turn it off "
-        "([groups.md](groups.md#freshness)).",
+        "([groups.md](groups.md#freshness)). `succession` takes `{quorum}` or `null` to turn it "
+        "off ([groups.md](groups.md#owner-succession)).",
         request={
             "require_verified?": "bool",
             "invite?": "str",
@@ -598,6 +599,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "floor_moderator?": Opt("str"),
             "max_agent_turns?": "int",
             "freshness?": Opt("object"),
+            "succession?": Opt({"quorum": "int"}),
         },
         response={"status": "str", "warning?": "str"},
     ),
@@ -1073,6 +1075,9 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "the `hash` that commits it. Changes nothing. A change that widens a rule answers "
         "`409 needs_isolation` outside the separate-OS-user mode, or when the daemon read its "
         "config from a file root doesn't own ([isolation.md](isolation.md#standing-rules)). "
+        "`moves` are the connections other rules made that the `pinned` rule takes over, with "
+        "when each ends now and the lifetime it gets, and whether its group becomes visible "
+        "to the main agent (`reveals_group`). "
         "`notes` says what the human should know beyond the fields (for `owner_domain`: what "
         "each listed domain sees, and how long a revocation can take to count). A rule with "
         "the restricted profile may change that profile's values in `caps.restricted`, "
@@ -1086,6 +1091,16 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
             "widens": "bool",
             "hash": "str",
             "notes": ["str"],
+            "moves": [
+                {
+                    "group_id": "str",
+                    "identity": "str",
+                    "rule": "str",
+                    "ends_before": Opt("int"),
+                    "lifetime_after_secs": Opt("int"),
+                    "reveals_group": "bool",
+                }
+            ],
         },
         human=True,
     ),
@@ -1646,6 +1661,11 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     ),
     (
         409,
+        "no_sse_adapter",
+        "Event stream: this runtime has no event feed (`daemon.adapters` has no `sse`).",
+    ),
+    (
+        409,
         "expired",
         "The invite or request has expired (a knock lapses an hour after it was sent).",
     ),
@@ -1675,6 +1695,12 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "the rejoin against (a group it lost before it kept one).",
     ),
     (409, "not_moderated", "Floor grant: the group's floor isn't `moderated`."),
+    (
+        409,
+        "not_permitted",
+        "Succession: it is off in this group, the owner isn't who the call takes it to be, or "
+        "the core refuses the vote (SPEC 7.3). Nothing was sent.",
+    ),
     (
         409,
         "human_decides",
@@ -1775,6 +1801,11 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "Rule: no restricted endpoint is configured; set `isolation.restricted_users` "
         "(docs/isolation.md).",
     ),
+    (
+        409,
+        "tier_group",
+        "Adapters: a restricted tier's group delivers to the restricted endpoints only.",
+    ),
     (409, "not_a_pair", "Introduce: introductions are made in a group of exactly two identities."),
     (
         409,
@@ -1845,6 +1876,7 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "rate_limited",
         "Too many requests (knocks: one per door in 10 minutes, `knock.per_hour`).",
     ),
+    (429, "busy", "Deliveries: 4 polls of the token wait already."),
     (500, "internal", "An unexpected failure; the daemon logs it."),
     (
         502,
@@ -1871,8 +1903,7 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
         "room for a newer one (past 32 such connections, 8 per OS user in the "
         "separate-OS-user mode), too many requests with one token are in progress (48 "
         "with the agent token, 16 with the human token), or too many event streams are "
-        "open (4 with one token, 2 of one OS user in the separate-OS-user mode). "
-        "Deliveries: `429` when 4 polls of the token wait already.",
+        "open (4 with one token, 2 of one OS user in the separate-OS-user mode).",
     ),
     (
         503,

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 import pytest
 
 from agentconnect.runtime.api import API_ERRORS, ROUTE_SPECS
-from agentconnect.shapes import Opt
+from agentconnect.shapes import Opt, conforms
 
 _spec = importlib.util.spec_from_file_location(
     "gen_reference_tables", Path(__file__).resolve().parents[1] / "gen_reference.py"
@@ -46,3 +47,32 @@ def test_a_table_is_laid_out_one_way(path: Path) -> None:
 def test_an_optional_value_in_a_shape_reads_back() -> None:
     shape: dict[str, Any] = {"a": {"$opt": ["str"]}, "b?": [{"c": {"$opt": "int"}}]}
     assert ref._shape(shape) == {"a": Opt(["str"]), "b?": [{"c": Opt("int")}]}
+
+
+# Rows the fixtures write straight into the database, with less in them than the
+# runtime writes: a member's instance without its leaf, a rule with two caps.
+SPARSE = {
+    *(f"group_info/{who}" for who in ("agent", "human", "restricted")),
+    *("rules/human", "rules/after_commit", "rules/after_remove", "rule/human", "rule/domains"),
+}
+
+
+def test_every_answer_the_routes_recorded_has_its_declared_shape() -> None:
+    """The answers in the route vectors, which the Rust routes repeat."""
+    patterns = [
+        (r, re.compile(re.sub(r"{\w+}", r"[A-Za-z0-9_:.-]+", r.path))) for r in ref.routes()
+    ]
+    checked = set()
+    for path in sorted((ref.REPO / "testdata").glob("runtime-api-routes-*.json")):
+        for case in json.loads(path.read_text(encoding="utf-8"))["cases"]:
+            answer = case["answer"]
+            if not answer or answer["status"] != 200 or case["name"] in SPARSE:
+                continue
+            target = case["target"].partition("?")[0]
+            (route,) = (
+                r for r, p in patterns if r.method == case["method"] and p.fullmatch(target)
+            )
+            body = json.loads(answer["body"])
+            assert conforms(body, route.response), (path.name, case["name"])
+            checked.add(route.handler)
+    assert "_rule_preview" in checked

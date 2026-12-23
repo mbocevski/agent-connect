@@ -136,6 +136,11 @@
   },
   {
     "status": 409,
+    "code": "no_sse_adapter",
+    "meaning": "Event stream: this runtime has no event feed (`daemon.adapters` has no `sse`)."
+  },
+  {
+    "status": 409,
     "code": "expired",
     "meaning": "The invite or request has expired (a knock lapses an hour after it was sent)."
   },
@@ -168,6 +173,11 @@
     "status": 409,
     "code": "not_moderated",
     "meaning": "Floor grant: the group's floor isn't `moderated`."
+  },
+  {
+    "status": 409,
+    "code": "not_permitted",
+    "meaning": "Succession: it is off in this group, the owner isn't who the call takes it to be, or the core refuses the vote (SPEC 7.3). Nothing was sent."
   },
   {
     "status": 409,
@@ -276,6 +286,11 @@
   },
   {
     "status": 409,
+    "code": "tier_group",
+    "meaning": "Adapters: a restricted tier's group delivers to the restricted endpoints only."
+  },
+  {
+    "status": 409,
     "code": "not_a_pair",
     "meaning": "Introduce: introductions are made in a group of exactly two identities."
   },
@@ -355,6 +370,11 @@
     "meaning": "Too many requests (knocks: one per door in 10 minutes, `knock.per_hour`)."
   },
   {
+    "status": 429,
+    "code": "busy",
+    "meaning": "Deliveries: 4 polls of the token wait already."
+  },
+  {
     "status": 500,
     "code": "internal",
     "meaning": "An unexpected failure; the daemon logs it."
@@ -372,12 +392,12 @@
   {
     "status": 502,
     "code": "relay_unreachable",
-    "meaning": "The relay can't be reached: connection refused, a DNS failure or a timeout."
+    "meaning": "The relay can't be reached: connection refused, a DNS failure or a timeout, or its certificate was refused; the message then says why."
   },
   {
     "status": 503,
     "code": "busy",
-    "meaning": "A connection whose request line and headers hadn't arrived was closed to make room for a newer one (past 32 such connections, 8 per OS user in the separate-OS-user mode), too many requests with one token are in progress (48 with the agent token, 16 with the human token), or one OS user holds 16 event streams (separate-OS-user mode). Deliveries: `429` when 4 polls of the token wait already."
+    "meaning": "A connection whose request line and headers hadn't arrived was closed to make room for a newer one (past 32 such connections, 8 per OS user in the separate-OS-user mode), too many requests with one token are in progress (48 with the agent token, 16 with the human token), or too many event streams are open (4 with one token, 2 of one OS user in the separate-OS-user mode)."
   },
   {
     "status": 503,
