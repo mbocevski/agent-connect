@@ -26,6 +26,7 @@
 //! order, pinned by `testdata/runtime-send-app.json` but for the wait for a
 //! commit, which the Python runtime doesn't have.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -36,6 +37,7 @@ use agentconnect_core::clock::Clock;
 
 use serde_json::Value;
 
+use crate::budget::DAY_SECS;
 use crate::commit::Refusal;
 use crate::limits::{MAX_KEYS, RateLimiter};
 use crate::outbox::{Conflict, Refused, retryable};
@@ -696,10 +698,34 @@ fn refused(code: &str, message: &str) -> QueueError {
 }
 
 /// What the safety policy refused, as the caller hears it
-/// (`OUTBOUND_PROBLEMS`); `bad_request`/`malformed` for any other reason.
+/// (`OUTBOUND_PROBLEMS`), at `now` in unix seconds; `bad_request`/`malformed`
+/// for a reason without an answer, which is logged.
 #[must_use]
-pub fn outbound_problem(reason: &str) -> (&'static str, &'static str) {
-    match reason {
+pub fn outbound_problem(reason: &str, now: i64) -> (&'static str, Cow<'static, str>) {
+    outbound_answer(reason, now).unwrap_or_else(|| {
+        tracing::error!(reason, "outbound_refusal_without_answer");
+        ("bad_request", "malformed".into())
+    })
+}
+
+/// The answer to the policy's `reason`, if it has one.
+fn outbound_answer(reason: &str, now: i64) -> Option<(&'static str, Cow<'static, str>)> {
+    let (code, text) = match reason {
+        "tier_budget" => {
+            // The budgets' day is a UTC day ([`crate::budget`]).
+            let left = DAY_SECS - now.rem_euclid(DAY_SECS);
+            let minutes = (left + 59) / 60;
+            let s = if minutes == 1 { "" } else { "s" };
+            return Some((
+                "rate_limited",
+                format!(
+                    "the connection's daily budget is used up; it starts again at 00:00 UTC, \
+                     in {minutes} minute{s}"
+                )
+                .into(),
+            ));
+        }
+        "malformed" => ("bad_request", "malformed"),
         "unknown_kind" => ("bad_request", "unknown message kind"),
         "too_large" => (
             "too_large",
@@ -729,8 +755,9 @@ pub fn outbound_problem(reason: &str) -> (&'static str, &'static str) {
             "forbidden",
             "control messages and Agent Cards come from the daemon or the human, not the agent",
         ),
-        _ => ("bad_request", "malformed"),
-    }
+        _ => return None,
+    };
+    Some((code, text.into()))
 }
 
 /// Who may queue a message of `kind` as `origin` (SPEC 7.3, `_check_kind`).
@@ -1577,8 +1604,8 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     let decision = cleared.decision();
     if decision.verdict == crate::policy::Verdict::Drop {
         host.audit_refused(&group.group_id, &m.kind, size, decision)?;
-        let (code, text) = outbound_problem(&decision.reason);
-        return Err(refused(code, text));
+        let (code, text) = outbound_problem(&decision.reason, host.now());
+        return Err(refused(code, &text));
     }
     let msg_id = host.new_msg_id();
     let mut payload = Json::Object(vec![
@@ -1626,6 +1653,73 @@ mod tests {
 
     fn json(text: &str) -> Json {
         pyjson::loads(text.as_bytes(), 64).unwrap()
+    }
+
+    /// The reasons in `source`: each string literal between `before` and `"`.
+    fn literals<'a>(source: &'a str, before: &str) -> Vec<&'a str> {
+        source
+            .split(before)
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect()
+    }
+
+    /// The function that starts with `signature`, up to its closing brace.
+    fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source.find(signature).expect(signature);
+        let line = source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let end = format!("\n{}}}\n", &source[line..start]);
+        let rest = &source[start..];
+        &rest[..rest.find(&end).expect("its end")]
+    }
+
+    /// Every reason the safety policy can refuse a message of this instance's
+    /// for has an answer of its own: a new one without would tell the agent
+    /// that its message is malformed. The reasons are read from the code that
+    /// gives them, so a new one can't be left out here.
+    #[test]
+    fn every_outbound_refusal_has_its_own_answer() {
+        let policy = body(include_str!("policy.rs"), "pub fn outbound(&mut self");
+        let content = body(include_str!("limits.rs"), "pub fn content_problem(");
+        let held = body(include_str!("held.rs"), "pub fn hold_for_approval(");
+        let drops = |source| literals(source, "Decision::drop(\"");
+        let mut reasons = [drops(policy), drops(held), literals(content, "Some(\"")].concat();
+        // Those not given as a literal: `outbound` passes on the content's
+        // problem, and the hold names one of these two.
+        assert_eq!(
+            policy.matches("Decision::drop(").count(),
+            drops(policy).len() + 1
+        );
+        assert_eq!(
+            held.matches("Decision::drop(").count(),
+            drops(held).len() + 1
+        );
+        reasons.extend(["hold_overflow", "hold_queue_full"]);
+        assert!(reasons.contains(&"tier_budget"), "{reasons:?}");
+        assert!(reasons.contains(&"file_too_large"), "{reasons:?}");
+        assert!(reasons.contains(&"task_rejected"), "{reasons:?}");
+        for reason in reasons {
+            assert!(outbound_answer(reason, 0).is_some(), "{reason}");
+        }
+        assert_eq!(outbound_answer("no such reason", 0), None);
+        assert_eq!(
+            outbound_problem("no such reason", 0),
+            ("bad_request", "malformed".into())
+        );
+    }
+
+    /// The minutes until the next UTC day, never none left.
+    #[test]
+    fn a_used_up_budget_names_the_minutes_left() {
+        for (now, minutes) in [
+            (0, "in 1440 minutes"),
+            (59, "in 1440 minutes"),
+            (60, "in 1439 minutes"),
+            (86_399, "in 1 minute"),
+        ] {
+            let (_, text) = outbound_problem("tier_budget", now);
+            assert!(text.ends_with(minutes), "{now}: {text}");
+        }
     }
 
     /// A store failure in the outbox postpones its row, except what no

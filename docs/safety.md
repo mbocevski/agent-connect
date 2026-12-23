@@ -1050,6 +1050,10 @@ profile until the daemon has a restricted tier to connect into.
 - A message past a budget is dropped. Nothing tells the sender, it isn't a
   violation of its, and the human hears `tier_budget_exhausted` (`data`:
   `rule`) once per rule and day.
+- The endpoint's own agent is told: a send past `endpoint_sends_per_day`
+  answers `429 rate_limited`, "the connection's daily budget is used up; it
+  starts again at 00:00 UTC, in N minutes". The message is fine; send it
+  again then.
 - A connection in a tier group lasts no longer than the profile's lifetime,
   whatever rule made it, nor the rule's own if that is shorter.
 
