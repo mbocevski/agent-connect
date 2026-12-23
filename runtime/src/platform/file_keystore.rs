@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 use super::keystore::{KeyStore, KeyStoreError, check_name};
+use crate::leftovers;
 
 /// What a key file that isn't private is refused with: what to fix, never
 /// which key it is. A 0.1.x daemon read such a file; this one doesn't.
@@ -69,22 +70,14 @@ fn discard(tmp: &Path, e: std::io::Error) -> KeyStoreError {
 /// Python that imports an identity does (`keystore.write_private`, which
 /// `tempfile.mkstemp` gives the name), `.<key file>.<8 of a-z0-9_>.tmp`.
 fn is_temporary(file: &str) -> bool {
-    let parts = file
-        .strip_prefix('.')
-        .and_then(|f| f.strip_suffix(".tmp"))
-        .and_then(|f| f.rsplit_once('.'));
-    let Some((key, run)) = parts else {
+    let Some((key, run)) = leftovers::parts(file) else {
         return false;
     };
-    let numbered = run.split_once('-').is_some_and(|(pid, n)| {
-        pid.parse::<u32>().is_ok_and(|p| p.to_string() == pid)
-            && n.parse::<u64>().is_ok_and(|p| p.to_string() == n)
-    });
     let random = run.len() == 8
         && run
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'));
-    (numbered || random) && check_name(&key.replacen("__", "/", 1)).is_ok()
+    (leftovers::is_numbered(run) || random) && check_name(&key.replacen("__", "/", 1)).is_ok()
 }
 
 /// [`KeyStore`] over a directory of key files, as the Python keeps them.
@@ -140,26 +133,10 @@ impl FileKeyStore {
     /// Call it holding the data directory's lock, before anything is
     /// written: a file being written looks the same.
     pub(crate) fn remove_leftovers(&self) {
-        let failed = |e: &std::io::Error| {
+        leftovers::remove(&self.dir, is_temporary, |e| {
             // Never the name: it says whose secret it is.
             tracing::warn!(error = ?e.kind(), "key_leftovers_not_removed");
-        };
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(e) => return failed(&e),
-        };
-        for entry in entries {
-            let removed = entry.and_then(|entry| {
-                let ours = entry.file_name().to_str().is_some_and(is_temporary);
-                if ours && entry.file_type()?.is_file() {
-                    fs::remove_file(entry.path())?;
-                }
-                Ok(())
-            });
-            if let Err(e) = removed {
-                failed(&e);
-            }
-        }
+        });
     }
 
     /// The directory's entries, kept across a power cut: until then a key

@@ -280,6 +280,34 @@ fn load_token(
     }
 }
 
+/// Remove from the data directory `dir` what a crash left while
+/// [`write_private`] wrote a token or a file of the local API's certificate:
+/// its temporary files, whatever process id they are named after. What can't
+/// be removed is logged by its kind and tried again at the next start.
+///
+/// Call it holding the data directory's lock, before anything is written.
+#[cfg(feature = "native")]
+pub(crate) fn remove_leftovers(dir: &std::path::Path) {
+    use crate::api_server::tls::{CERT_FILE, FINGERPRINT_FILE, KEY_FILE};
+    use crate::leftovers;
+
+    const WRITTEN: [&str; 6] = [
+        API_TOKEN_FILE,
+        HUMAN_TOKEN_FILE,
+        RESTRICTED_TOKEN_FILE,
+        CERT_FILE,
+        KEY_FILE,
+        FINGERPRINT_FILE,
+    ];
+    let ours = |file: &str| {
+        leftovers::parts(file)
+            .is_some_and(|(name, run)| WRITTEN.contains(&name) && leftovers::is_pid(run))
+    };
+    leftovers::remove(dir, ours, |e| {
+        tracing::warn!(error = ?e.kind(), "token_leftovers_not_removed");
+    });
+}
+
 /// Write `data` to `path` atomically, mode 0600: a fresh file beside it,
 /// synced, then renamed into place (`keystore.write_private`).
 #[cfg(feature = "native")]
@@ -510,6 +538,70 @@ mod tests {
             assert_eq!(made.len(), 43, "{name}");
             assert!(std::fs::symlink_metadata(tmp(name)).is_err(), "{name}");
         }
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
+    }
+
+    /// The names in `dir`.
+    #[cfg(feature = "native")]
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Only what this module makes goes: not a name that differs from the
+    /// pattern in anything, nor a symlink, what it points to, or a directory
+    /// at a name that matches.
+    #[cfg(feature = "native")]
+    #[test]
+    fn only_the_token_and_certificate_files_own_temporary_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let others = [
+            "api-token",
+            "api-token.12.tmp",
+            ".api-token.12",
+            ".api-token.12.tmp.bak",
+            ".api-token.tmp",
+            ".api-token..tmp",
+            ".api-token.012.tmp",
+            ".api-token.+12.tmp",
+            ".api-token.-12.tmp",
+            ".api-token.12-0.tmp",
+            ".api-token.4294967296.tmp",
+            ".api-token.a1b2c3d4.tmp",
+            ".Api-token.12.tmp",
+            ".api-token.old.12.tmp",
+            ".api-token2.12.tmp",
+            ".notes.12.tmp",
+            ".12.tmp",
+            "..12.tmp",
+        ];
+        for name in others {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(".api-token.1.tmp")).unwrap();
+        std::fs::create_dir(dir.path().join(".api-token.2.tmp")).unwrap();
+        let kept = names(dir.path());
+        let all = [
+            ".api-token.3.tmp",
+            ".api-token.4294967295.tmp",
+            ".human-token.3.tmp",
+            ".restricted-token.3.tmp",
+            ".api-tls.crt.3.tmp",
+            ".api-tls.key.3.tmp",
+            ".api-tls.sha256.3.tmp",
+        ];
+        for name in all {
+            std::fs::write(dir.path().join(name), b"left by a crash").unwrap();
+        }
+
+        remove_leftovers(dir.path());
+        assert_eq!(names(dir.path()), kept);
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
     }
 

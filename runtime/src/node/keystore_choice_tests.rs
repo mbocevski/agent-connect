@@ -15,7 +15,7 @@ use crate::platform::{
     Clock, FakeClock, KeyStore, KeyStoreError, MemoryKeyStore, NativeTransport, TokioTimer,
 };
 
-type Native = Node<NativeTransport, TokioTimer>;
+pub(super) type Native = Node<NativeTransport, TokioTimer>;
 
 fn config(dir: &Path, keystore: &str) -> Config {
     let mut cfg = Config::from_tables(
@@ -34,7 +34,7 @@ fn config(dir: &Path, keystore: &str) -> Config {
 
 /// Open the node on `dir` with `keystore` configured, a keyring usable or
 /// not, and `keyring` standing in for the OS keyring.
-fn open(
+pub(super) fn open(
     dir: &Path,
     keystore: &str,
     usable: bool,
