@@ -365,6 +365,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
             kind: Some("transient".into()),
             detail: None,
         };
+        self.failpoint("receive", "before_core")
+            .map_err(|_| transient())?;
         let databases = self.databases().ok_or_else(transient)?;
         let key = envelope::journal_key(sender, &envelope::msg_id(env));
         let context = journal::context(env, true, None, None);
@@ -383,7 +385,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
     }
 
     fn finish<'a>(&'a self, env: &'a Value, event: Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async move { receive::finish(self, env, &event, true, "receive").await })
+        Box::pin(async move {
+            self.failpoint("receive", "after_core")?;
+            receive::finish(self, env, &event, true, "receive").await
+        })
     }
 }
 
@@ -465,6 +470,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
     ) -> BoxFuture<'a, Result<String, Failure>> {
         let failed = Node::fail_message(self, env, &failure, Some(event), None, true);
         Box::pin(async move { failed })
+    }
+
+    fn consumed(&self, path: &str) -> Result<(), Failure> {
+        self.failpoint(path, "after_consume")
     }
 
     fn consume(&self, env: &Value) -> Result<(), Failure> {

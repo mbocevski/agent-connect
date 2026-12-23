@@ -667,6 +667,26 @@ impl Node {
         Ok(self.api_test_clock(py)?.waiting())
     }
 
+    /// **Tests only** (the `test-hooks` build): make the node's next pass of
+    /// the failpoint `name` fail (`"raise"`), cut the node off there
+    /// (`"crash"`) or kill this process (`"kill"`).
+    #[cfg(feature = "test-hooks")]
+    fn _arm_node_failpoint_for_testing(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        action: &str,
+    ) -> PyResult<()> {
+        testing::arm(&*self.running(py)?, name, action)
+    }
+
+    /// **Tests only** (the `test-hooks` build): the node's failpoints that
+    /// fired, in order.
+    #[cfg(feature = "test-hooks")]
+    fn _node_failpoints_fired_for_testing(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        Ok(self.running(py)?.failpoints_for_tests().fired())
+    }
+
     /// **Tests only** (the `test-hooks` build): the state of the inbox row
     /// recorded under `(sender, msg_id)`, or `None`. A read only, with the
     /// GIL released while it waits for the node's store.

@@ -466,6 +466,14 @@ class RustNode:
             request["to"] = to
         await self.api("POST", f"/v0/groups/{group_id}/messages", request, scope="agent")
 
+    async def grant_floor(
+        self, group_id: str, holder: str | None, *, scope: str = "agent"
+    ) -> dict[str, Any]:
+        """Grant the floor, or release it, as the agent or the human; a
+        refusal raises :class:`ApiCallError`."""
+        path = f"/v0/groups/{group_id}/floor"
+        return await self.api("POST", path, {"holder": holder}, scope=scope)
+
     def group_info(self, group_id: str) -> dict[str, Any] | None:
         """The group as this node holds it, or ``None``."""
         return self.api_now("GET", f"/v0/groups/{group_id}")
@@ -611,11 +619,19 @@ class RustNode:
     @property
     def mailbox(self) -> str:
         """This instance's mailbox id, as the daemon's status gives it."""
+        return str(self._status_now()["mailbox_id"])
+
+    @property
+    def instance_id(self) -> str:
+        """This instance's id, as the daemon's status gives it."""
+        return str(self._status_now()["instance_id"])
+
+    def _status_now(self) -> dict[str, Any]:
         status = self.api_now("GET", "/v0/status")
         if status is None:
             msg = "the node answered no status"
             raise RuntimeError(msg)
-        return str(status["mailbox_id"])
+        return status
 
     def epoch(self, group_id: str) -> int:
         info = self.group_info(group_id)

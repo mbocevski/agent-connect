@@ -1,14 +1,14 @@
 //! **Tests only** (the `test-hooks` build): reads of the node's own state
 //! that no public surface gives, for the harness's scenarios on the `rust`
-//! host (each changes nothing the node holds), and the clock a test gives
-//! the API server.
+//! host (each changes nothing the node holds), the clock a test gives the
+//! API server, and the node's failpoints.
 
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use agentconnect_core::clock::FakeClock;
 use agentconnect_core::encoding::b64_decode;
-use agentconnect_runtime::platform::ManualTimer;
+use agentconnect_runtime::platform::{Action, ManualTimer};
 use agentconnect_runtime::receive::Lookups as _;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -66,4 +66,21 @@ pub(super) fn api_clock(now_secs: f64) -> PyResult<Arc<ManualTimer>> {
     let start = Duration::try_from_secs_f64(now_secs)
         .map_err(|_| PyValueError::new_err("now_secs is a time after the Unix epoch"))?;
     Ok(Arc::new(ManualTimer::new(Arc::new(FakeClock::new(start)))))
+}
+
+/// Arm the node's failpoint `name` for one pass ([`Action`]).
+///
+/// # Errors
+///
+/// `ValueError` for an action that isn't one.
+pub(super) fn arm(node: &Native, name: &str, action: &str) -> PyResult<()> {
+    let action = match action {
+        "raise" => Action::Error,
+        "crash" => Action::Crash,
+        #[cfg(unix)]
+        "kill" => Action::Kill,
+        _ => return Err(PyValueError::new_err("an action is raise, crash or kill")),
+    };
+    node.failpoints_for_tests().arm(name, action, 1);
+    Ok(())
 }

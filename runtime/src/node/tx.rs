@@ -63,6 +63,10 @@ pub(super) struct InTx<'a, T: Transport + 'static, M: Timer + 'static> {
     secrets: RefCell<Vec<String>>,
     /// Whether to wake the outbox once it commits.
     outbox: Cell<bool>,
+    /// The path whose `after_tx` failpoint is passed once it commits
+    /// ([`InTx::failpoints`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) after_tx: RefCell<Option<String>>,
     /// For each open step ([`InTx::step`]), innermost last, where the SAS
     /// runs were when it first changed them ([`Node::with_runs`]): `None`
     /// until it does.
@@ -181,6 +185,8 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> InTx<'a, T, M> {
             sas_mark: RefCell::new(None),
             forget: RefCell::new(Vec::new()),
             secrets: RefCell::new(Vec::new()),
+            #[cfg(any(test, feature = "testing"))]
+            after_tx: RefCell::new(None),
             step_runs: RefCell::new(Vec::new()),
         }
     }
@@ -314,6 +320,8 @@ impl Deferred {
             forget,
             secrets,
             outbox,
+            #[cfg(any(test, feature = "testing"))]
+                after_tx: _, // the body's end sets it, past every step
             step_runs: _, // the step's own slot: given back by `give_back`
         } = t;
         Self {
@@ -529,6 +537,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let rewind = RefCell::new(Vec::new());
         let forget = RefCell::new(Vec::new());
         let secrets = RefCell::new(Vec::new());
+        #[cfg(any(test, feature = "testing"))]
+        let after_tx = RefCell::new(None);
         let saved = scope.map(|scope| self.enter_scope(scope));
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
@@ -544,6 +554,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     forget: RefCell::new(Vec::new()),
                     secrets: RefCell::new(Vec::new()),
                     outbox: Cell::new(false),
+                    #[cfg(any(test, feature = "testing"))]
+                    after_tx: RefCell::new(None),
                     step_runs: RefCell::new(Vec::new()),
                 };
                 // The SAS runs go back with a body that fails or panics, while
@@ -560,6 +572,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 forget.replace(t.forget.take());
                 secrets.replace(t.secrets.take());
                 outbox.set(t.outbox.get());
+                #[cfg(any(test, feature = "testing"))]
+                after_tx.replace(t.after_tx.take());
                 outcome.map_err(|failure| {
                     failed.set(Some(failure));
                     StorageError::Backend("rolled back".into())
@@ -576,6 +590,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.leave_scope(saved);
         }
         let done = done.map_err(|e| failed.take().unwrap_or_else(|| storage(e)))?;
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(path) = after_tx.take() {
+            self.failpoint(&path, "after_tx")?;
+        }
         // Committed: the groups found gone are forgotten, then the adapters
         // hear about its events, then the delivery workers and the outbox
         // wake, in that order, and each step runs whatever an earlier one
