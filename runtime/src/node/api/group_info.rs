@@ -633,7 +633,16 @@ mod tests {
     /// being read as something it isn't, and so does the store's failure.
     #[tokio::test]
     async fn a_row_the_store_wouldnt_write_fails_the_view() {
-        let cases: [(&str, &str); 9] = [
+        let cases: [(&str, &str); 12] = [
+            ("identity blob", "UPDATE members SET identity = X'00'"),
+            (
+                "verified, instances no list",
+                "UPDATE members SET verified = 1, verified_epoch = 0, instances = '{}'",
+            ),
+            (
+                "listed owner blob",
+                "INSERT INTO listed_peers VALUES ('G', 'i', 'd', 'n', X'00', 's', 'h', 0)",
+            ),
             ("policy", "UPDATE groups SET policy = X'00'"),
             ("origin", "UPDATE groups SET origin = X'00'"),
             ("instances blob", "UPDATE members SET instances = X'00'"),
@@ -694,10 +703,36 @@ mod tests {
         removed_in_the_core_only_at(key, std::time::Duration::ZERO)
     }
 
+    /// A node whose group has a member that asked to leave, its proposal
+    /// processed and not yet committed.
+    fn with_a_pending_leave() -> (
+        tempfile::TempDir,
+        std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
+        std::sync::Arc<crate::platform::ManualTimer>,
+        String,
+    ) {
+        setup("", std::time::Duration::ZERO, true)
+    }
+
     /// [`removed_in_the_core_only`], the node's clock `behind` its timer's.
     fn removed_in_the_core_only_at(
         key: &str,
         behind: std::time::Duration,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
+        std::sync::Arc<crate::platform::ManualTimer>,
+        String,
+    ) {
+        setup(key, behind, false)
+    }
+
+    /// The node's group joined by a peer in the core, which then removes
+    /// this instance, or, if `peer_leaves`, asks to leave itself.
+    fn setup(
+        key: &str,
+        behind: std::time::Duration,
+        peer_leaves: bool,
     ) -> (
         tempfile::TempDir,
         std::sync::Arc<Node<crate::platform::NativeTransport, crate::platform::ManualTimer>>,
@@ -766,29 +801,56 @@ mod tests {
                     out.welcome.as_ref().unwrap(),
                 )
                 .unwrap();
-            // The owner can't leave: the peer is the owner first.
-            let mut policy = g.policy().unwrap();
-            policy.owner = peer.instance().identity().to_owned();
-            policy.admins = Vec::new();
-            let handed = g.set_policy(&client, &policy).unwrap();
-            g.confirm_pending_commit(&client, &handed.msg_id).unwrap();
-            theirs.process(&peer, &handed.commit).unwrap();
-            let leave = g.propose_leave(&client).unwrap();
-            theirs.process(&peer, &leave).unwrap();
-            let commit = theirs.commit_pending_proposals(&peer).unwrap();
-            g.process_journaled(
-                &client,
-                key,
-                &peer.instance().mailbox_id(),
-                b"{}",
-                &commit.commit,
-            )
-            .unwrap();
-            let left = client.load_group(&gid).unwrap().unwrap();
-            assert!(!left.is_active());
-            assert!(left.pending_leaves().is_err());
+            let asked_at = if peer_leaves {
+                let leave = theirs.propose_leave(&peer).unwrap();
+                g.process(&client, &leave).unwrap();
+                Some(g.epoch())
+            } else {
+                // The owner can't leave: the peer is the owner first.
+                let mut policy = g.policy().unwrap();
+                policy.owner = peer.instance().identity().to_owned();
+                policy.admins = Vec::new();
+                let handed = g.set_policy(&client, &policy).unwrap();
+                g.confirm_pending_commit(&client, &handed.msg_id).unwrap();
+                theirs.process(&peer, &handed.commit).unwrap();
+                let leave = g.propose_leave(&client).unwrap();
+                theirs.process(&peer, &leave).unwrap();
+                let commit = theirs.commit_pending_proposals(&peer).unwrap();
+                g.process_journaled(
+                    &client,
+                    key,
+                    &peer.instance().mailbox_id(),
+                    b"{}",
+                    &commit.commit,
+                )
+                .unwrap();
+                let left = client.load_group(&gid).unwrap().unwrap();
+                assert!(!left.is_active());
+                assert!(left.pending_leaves().is_err());
+                None
+            };
+            drop(client);
+            if let Some(epoch) = asked_at {
+                let sql = format!("UPDATE groups SET epoch = {epoch}");
+                node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+            }
         }
         (dir, node, timer, group)
+    }
+
+    /// A member's leave that isn't committed yet shows in the view, by its
+    /// identity and instance.
+    #[tokio::test]
+    async fn a_leave_not_yet_committed_shows_in_the_view() {
+        let (_dir, node, _timer, group) = with_a_pending_leave();
+        let info = node.group_info(&Caller::Agent, &group).await.unwrap();
+        let info = Value::from(&info);
+        let [leaving] = info["pending_leaves"].as_array().unwrap().as_slice() else {
+            panic!("{info}")
+        };
+        assert_ne!(leaving["identity"], node.me().as_str(), "{info}");
+        assert!(leaving["identity"].is_string(), "{info}");
+        assert!(leaving["instance_id"].is_string(), "{info}");
     }
 
     /// Whether `view` is still waiting.

@@ -451,6 +451,36 @@ async fn the_served_hubs_feed_is_purged_on_a_timer() {
         tokio::task::yield_now().await;
     }
     assert_eq!(feed(&node), 0, "purged on the timer");
+
+    // A purge the store fails is tried at the next interval: the timer
+    // goes on.
+    let rename = |from: &str, to: &str| {
+        in_store(&node, &mut |tx| {
+            tx.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), &[])
+                .map(drop)
+        })
+        .unwrap();
+    };
+    let next = Event {
+        event_id: "e2".into(),
+        ..event
+    };
+    assert_eq!(hub.on_event(None, &next).outcome.await, Outcome::Ack);
+    rename("feed", "feed_away");
+    timer.advance(Duration::from_mins(61));
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    rename("feed_away", "feed");
+    assert_eq!(feed(&node), 1, "the failed purge removed nothing");
+    timer.advance(Duration::from_mins(61));
+    for _ in 0..200 {
+        if feed(&node) == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(feed(&node), 0, "purged at a later interval");
     node.stop().await;
 }
 
