@@ -2234,7 +2234,8 @@ def members_vectors() -> dict[str, Any]:
 
 def _scripted_members(base: dict[str, Any]) -> list[dict[str, Any]]:
     """The owner's first instance cleaning up a departed role: the commit
-    queued, or not again while one waits."""
+    queued, or not again while one that names it waits; one that names
+    somebody else, or nobody, may end with nothing to drop."""
     cleanup = base | {
         "op": "follow",
         "cleanup": True,
@@ -2249,8 +2250,18 @@ def _scripted_members(base: dict[str, Any]) -> list[dict[str, Any]]:
         "outbox": [],
         "invites": [],
     }
-    queued = {"kind": "commit", "group_id": GROUP, "payload": {"intent": {"type": "drop_roles"}}}
-    return [cleanup, cleanup | {"outbox": [queued]}]
+
+    def queued(**named: list[str]) -> dict[str, Any]:
+        intent = {"type": "drop_roles", **named}
+        return {"kind": "commit", "group_id": GROUP, "payload": {"intent": intent}}
+
+    waiting = [
+        [],
+        [queued(identities=["ac:v0:carol", "ac:v0:dave"])],
+        [queued(identities=["ac:v0:carol"])],
+        [queued()],
+    ]
+    return [cleanup | {"outbox": rows} for rows in waiting]
 
 
 # -- after a merged commit, and leaving (GroupService) ---------------------------

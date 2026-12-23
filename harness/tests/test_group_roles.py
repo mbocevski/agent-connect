@@ -669,6 +669,49 @@ async def test_a_departed_admin_back_before_the_owner_saw_it_go_loses_the_role(
     assert c.me in policy(b, gid)["admins"]
 
 
+async def test_a_returned_admin_loses_the_role_after_a_cleanup_with_nothing_to_drop(
+    cluster: Cluster, partition: Cut, heal: Cut
+) -> None:
+    """Two admins were removed and added again while the owner's first
+    instance was offline, and its second one made the first of them a plain
+    member. The cleanup for that one finds nothing left to drop. The other
+    one's role goes all the same: it isn't taken for a part of that cleanup."""
+    a = await cluster.node()
+    gid = a.daemon.create_group("Roles", "Two back before the owner looked")
+    await a.idle()
+    b, c, d = [await cluster.node() for _ in range(3)]
+    for joiner in (b, c, d):
+        await cluster.invite(a, joiner, gid)
+    a2 = await cluster.node(identity_of=a)
+    await cluster.invite(a, a2, gid)
+    assert a.daemon.change_policy(gid, {"invite": "admins", "remove": "admins"}) == "committing"
+    await converged([a, a2, b, c, d], gid)
+    for who in (b, c, d):
+        assert a.daemon.set_role(gid, who.me, "admin") == "committing"
+        await converged([a, a2, b, c, d], gid)
+    await partition(a)
+
+    async def back(gone: Node, others: list[Node]) -> Node:
+        b.daemon.remove_member(gid, gone.me)
+        await gone.wait(lambda: status(gone, gid) == "removed")
+        again = await cluster.node(identity_of=gone)
+        await cluster.invite(b, again, gid, approve=False)
+        await again.wait(lambda: again.daemon.store.group(gid) is not None)
+        await converged([a2, b, again, *others], gid)
+        return again
+
+    d2 = await back(d, [c])
+    assert a2.daemon.set_role(gid, d.me, "member") == "committing"
+    await converged([a2, b, c, d2], gid)
+    c2 = await back(c, [d2])
+    assert policy(b, gid)["admins"] == [b.me, c.me]
+    await heal(a)
+    await a.wait(lambda: c.me not in policy(a, gid)["admins"])
+    await converged([a, a2, b, c2, d2], gid)
+    assert policy(c2, gid)["admins"] == [b.me]
+    assert data(a, "commit_failed") == []
+
+
 async def test_a_role_for_a_member_gone_before_the_build_is_not_given(
     group: GroupFixture, partition: Cut, heal: Cut, advance: Callable[[float], Awaitable[None]]
 ) -> None:
@@ -812,6 +855,27 @@ async def test_a_grant_to_a_departed_admin_that_came_back_sticks(group: GroupFix
     assert changes == [("member", "admin"), ("admin", "member"), ("member", "admin")]
     # Without a departure record, the same grant is just unchanged.
     assert a.daemon.set_role(gid, c.me, "admin") == "unchanged"
+
+
+# It sets a Python node's store back by hand; a node's build is held by
+# runtime/src/node/commits.rs, in a test of the same name.
+@pytest.mark.hosts("daemon", "embedded")
+async def test_a_departed_admin_the_store_doesnt_show_back_yet_loses_the_role(
+    group: GroupFixture,
+) -> None:
+    """The core merged the commit that brought a departed admin back, and
+    the store hasn't recorded it yet: a cleanup built in between drops the
+    role all the same."""
+    (a, b, c), gid = await group(3)
+    assert a.daemon.set_role(gid, c.me, "admin") == "committing"
+    await converged([a, b, c], gid)
+    store = a.daemon.store
+    store.kv_set(f"departed_roles/{gid}", json.dumps({c.me: 0}))
+    store._db.execute("DELETE FROM members WHERE group_id = ? AND identity = ?", (gid, c.me))
+    a.daemon._enqueue("commit", gid, {"intent": {"type": "drop_roles", "identities": [c.me]}})
+    await b.wait(lambda: policy(b, gid)["admins"] == [])
+    await converged([a, b, c], gid)
+    assert data(a, "commit_failed") == []
 
 
 async def test_only_the_owner_queues_a_close(cluster: Cluster) -> None:

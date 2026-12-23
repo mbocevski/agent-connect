@@ -1859,50 +1859,92 @@ mod tests {
         assert_eq!(epoch(&node, &group), before, "nothing committed");
     }
 
+    /// A peer joins the group in the core alone, which the store hasn't
+    /// recorded yet, and `change` sets the policy; the peer's identity.
+    fn with_peer(
+        node: &Memory,
+        group: &str,
+        change: impl FnOnce(&mut agentconnect_core::GroupPolicy, String),
+    ) -> String {
+        use agentconnect_core::group::Client;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+
+        let gid = b64_decode(group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let rng = Rng::for_test("node-commit-policy-owner");
+        let id = Identity::generate(&rng).unwrap();
+        let joiner = Client::new(
+            MemoryStore::new(),
+            Rng::for_test("node-commit-policy-owner-client"),
+            id.create_instance(&rng, client.clock()).unwrap(),
+            std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
+                std::time::Duration::from_hours(482_136),
+            )),
+        )
+        .unwrap();
+        let invite = Invite::create(
+            client.rng(),
+            client.clock(),
+            "relay.example.org",
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = client
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let mut g = client.load_group(&gid).unwrap().unwrap();
+        let out = g.add_member(&client, &verified, &invite, true).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        let peer = joiner.instance().identity().to_owned();
+        let mut policy = g.policy().unwrap();
+        change(&mut policy, peer.clone());
+        let out = g.set_policy(&client, &policy).unwrap();
+        g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        peer
+    }
+
+    /// An admin that departed is back in the core, and the store hasn't
+    /// recorded that commit yet: its `drop_roles`, built in between, drops
+    /// the role all the same. Regression: the build saw it present and not
+    /// returned, so it had nothing to drop and ended, and what follows the
+    /// commit queued no other, as this one was still queued.
+    #[tokio::test]
+    async fn a_departed_admin_the_store_doesnt_show_back_yet_loses_the_role() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let back = with_peer(&node, &group, |policy, peer| policy.admins = vec![peer]);
+        let admins = || {
+            let gid = b64_decode(&group, "group_id").unwrap();
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let g = client.load_group(&gid).unwrap().unwrap();
+            g.policy().unwrap().admins
+        };
+        assert_eq!(admins(), std::slice::from_ref(&back));
+        node.stored(|tx| {
+            let departed = serde_json::json!({ &back: 0 }).to_string();
+            store::kv::set(tx, &format!("departed_roles/{group}"), &departed)
+        })
+        .unwrap();
+        let intent = serde_json::json!({"type": "drop_roles", "identities": [back]});
+        let seq = queue_commit(&node, &group, &intent.to_string());
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(admins(), [] as [String; 0]);
+    }
+
     /// A policy change by a member who may not make it (a peer owns the
     /// group and this instance is no admin): the core refuses it, and its
     /// row ends refused (`not_permitted`), nothing sent or committed.
     #[tokio::test]
     async fn a_policy_change_this_member_may_not_make_is_refused() {
-        use agentconnect_core::group::Client;
-        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
-
         let (_dir, node, group, mut peer) = connected().await;
-        let gid = b64_decode(&group, "group_id").unwrap();
-        {
-            let databases = node.databases().unwrap();
-            let client = databases.client().lock().unwrap();
-            let rng = Rng::for_test("node-commit-policy-owner");
-            let id = Identity::generate(&rng).unwrap();
-            let joiner = Client::new(
-                MemoryStore::new(),
-                Rng::for_test("node-commit-policy-owner-client"),
-                id.create_instance(&rng, client.clock()).unwrap(),
-                std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(
-                    std::time::Duration::from_hours(482_136),
-                )),
-            )
-            .unwrap();
-            let invite = Invite::create(
-                client.rng(),
-                client.clock(),
-                "relay.example.org",
-                std::time::Duration::from_secs(60),
-            )
-            .unwrap();
-            let request = joiner.create_join_request(invite.secret(), "j").unwrap();
-            let verified = client
-                .verify_join_request(&request, &invite, &request.mailbox_id)
-                .unwrap();
-            let mut g = client.load_group(&gid).unwrap().unwrap();
-            let out = g.add_member(&client, &verified, &invite, true).unwrap();
-            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
-            let mut policy = g.policy().unwrap();
-            policy.owner = joiner.instance().identity().to_owned();
+        with_peer(&node, &group, |policy, peer| {
+            policy.owner = peer;
             policy.admins = Vec::new();
-            let out = g.set_policy(&client, &policy).unwrap();
-            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
-        }
+        });
         let before = epoch(&node, &group);
         let seq = queue_commit(
             &node,
