@@ -14,6 +14,7 @@ use crate::delivery::conformance::{Takeable, check_withdraw_in};
 use crate::delivery::{Adapter, Outcome};
 use crate::delivery_queue::{
     ADAPTER_NAME, Ask, Batch, HOLDER_KEEP_SECS, LEASE_SECS, MAX_BATCH, MAX_WAIT_SECS, QUEUE_KEEP,
+    Taken,
 };
 use crate::node::test_support::node_on;
 use crate::platform::{FakeClock, ManualTimer, NativeTransport, SqlValue};
@@ -705,6 +706,62 @@ async fn a_wait_that_isnt_a_number_of_seconds_answers_as_pythons_does() {
         0,
         "and answers empty"
     );
+}
+
+/// A take of what is addressed to the agent waits while only other messages
+/// are queued. The one that ends the wait comes with those, oldest first.
+#[tokio::test(flavor = "current_thread")]
+async fn an_addressed_take_waits_and_brings_the_context_in_order() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    let deliver = async |n: u32, addressed: bool| {
+        let mut delivery = Value::from(&message(n, GROUP, "ac:v0:peer", "p1"));
+        delivery["addressed_to_me"] = json!(addressed);
+        let delivery = Json::from(&delivery);
+        pending_row(&node, &delivery);
+        let outcome = queue.deliver(&view(GROUP), &delivery).outcome.await;
+        assert_eq!(outcome, Outcome::Ack);
+    };
+    let ids = |batch: &Batch| -> Vec<String> {
+        let id = |t: &Taken| {
+            Value::from(&t.payload)["msg_id"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        batch.items.iter().filter_map(id).collect()
+    };
+    for n in 1..=3 {
+        deliver(n, false).await;
+    }
+    let ask = Ask {
+        addressed_only: true,
+        wait_secs: 60.0,
+        limit: MAX_BATCH,
+        ..Ask::default()
+    };
+    let (q, waits) = (Arc::clone(&queue), ask.clone());
+    let waiting = tokio::spawn(async move { q.take(&waits, std::future::pending()).await });
+    while queue.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    deliver(4, false).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished(), "nothing addressed to it yet");
+    deliver(5, true).await;
+    let batch = waiting.await.unwrap().unwrap();
+    let want = ["msg-1", "msg-2", "msg-3", "msg-4", "msg-5"];
+    assert_eq!(ids(&batch), want);
+    assert_eq!(queue.waiting(), 0);
+    let all: Vec<i64> = batch.items.iter().map(|t| t.delivery_id).collect();
+    assert_eq!(queue.ack(&batch.lease, &all).unwrap(), all);
+
+    // With others queued between and after them, the order stays.
+    for (n, addressed) in [(6, false), (7, true), (8, false), (9, true)] {
+        deliver(n, addressed).await;
+    }
+    let batch = queue.take(&ask, std::future::pending()).await.unwrap();
+    assert_eq!(ids(&batch), ["msg-6", "msg-7", "msg-8", "msg-9"]);
 }
 
 /// A limit of 0 takes one, and one past `MAX_BATCH` takes `MAX_BATCH`.

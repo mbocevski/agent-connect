@@ -873,6 +873,30 @@ async def test_an_adapters_send_goes_out_as_the_agents(tmp_path: Path) -> None:
     assert stopped.value.code == "busy"
 
 
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), -float("inf"), 2**64, -(2**63) - 1],
+    ids=["nan", "inf", "-inf", "2^64", "-2^63-1"],
+)
+async def test_a_number_a_peer_would_refuse_is_never_sent(tmp_path: Path, value: float) -> None:
+    """What an adapter hands over is checked as what a peer sends: a number
+    no runtime holds exactly is refused, and nothing is queued. The largest
+    and smallest that are held go out."""
+
+    def body(*numbers: float) -> str:
+        return json.dumps({"body": {"parts": [{"data": {"n": list(numbers)}}]}})
+
+    face = Face()
+    node, data, gid = await _in_a_group(tmp_path, face)
+    queued = _call(node, data, "GET", "/v0/status")["outbox_queued"]
+    with pytest.raises(ac.AdapterSendError) as refused:
+        face.send(gid, body(value))
+    assert refused.value.code == "bad_request"
+    assert _call(node, data, "GET", "/v0/status")["outbox_queued"] == queued
+    assert face.send(gid, body(2**64 - 1, -(2**63), 1.5)).msg_id
+    await node.stop()
+
+
 async def test_a_send_is_bound_to_its_adapter_and_tier(tmp_path: Path) -> None:
     """The send takes neither the adapter's name nor its tier, and a
     restricted adapter reaches its tier's groups only, whatever its face

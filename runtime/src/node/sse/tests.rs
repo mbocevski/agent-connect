@@ -170,8 +170,8 @@ fn event(e: &Value) -> Event {
 /// listener, events, repeats, subscriptions and their resumes, reads, a
 /// subscriber too slow, the clock past the retention, purges, and
 /// withdrawals, on both audiences' hubs.
-#[tokio::test(flavor = "current_thread")]
 #[allow(clippy::too_many_lines)] // one arm per recorded op
+#[tokio::test(flavor = "current_thread")]
 async fn the_hubs_keep_their_feeds_as_the_python_hub_does() {
     let file = load();
     let constants = &file["constants"];
@@ -518,6 +518,24 @@ async fn the_served_hubs_feed_is_purged_on_a_timer() {
     }
     assert_eq!(feed(&node), 0, "purged at a later interval");
     node.stop().await;
+}
+
+/// A listener on another group doesn't take a group's message: it is handed
+/// over again until somebody listens to that group or to all of them.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listener_on_another_group_takes_nothing() {
+    let (_dir, node, _clock, _timer) = node_at(1_735_689_600);
+    let hub = node.sse_hub(false);
+    let elsewhere = hub.subscribe(Some("g2"), None).unwrap();
+    let delivery = message(1, GROUP, "ac:v0:peer", "p1");
+    pending_row(&node, &delivery);
+    let outcome = hub.deliver(&view(GROUP), &delivery).outcome.await;
+    assert_eq!(outcome, Outcome::Retry);
+    let here = hub.subscribe(Some(GROUP), None).unwrap();
+    let outcome = hub.deliver(&view(GROUP), &delivery).outcome.await;
+    assert_eq!(outcome, Outcome::Ack);
+    assert_eq!(here.unread().len(), 1);
+    assert_eq!(elsewhere.unread().len(), 0);
 }
 
 /// A feed the store can't write acknowledges nothing: a message and an
