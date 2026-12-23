@@ -38,7 +38,9 @@ jobs:
   macos:
     name: macos (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A cold release build of the binding takes 25 to 40 minutes on an Intel
+    # runner, and the checks a quarter of an hour after it.
+    timeout-minutes: 75
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
