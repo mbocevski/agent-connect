@@ -241,43 +241,62 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
     }
 
     /// A policy intent's commit (`_build`, `groups.build_policy_commit`):
-    /// the policy it sets against the one in force, read in a node
-    /// transaction through the groups' host (the present identities, a
-    /// departed role's return), then set by the core.
+    /// the policy it sets against the one in force, then set by the core. A
+    /// commit applied between the two makes the plan stale: set, it would
+    /// undo that commit's change. So it is planned again.
     fn build_policy(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt> {
+        loop {
+            let (epoch, policy) = self.plan_policy(group_id, intent)?;
+            #[cfg(test)]
+            if let Some(meanwhile) = PLANNED.take() {
+                meanwhile();
+            }
+            // A policy the core refuses to read is refused as malformed, as
+            // the Python's set_policy's from_json does: not built.
+            let set = self.core(group_id, |c, g| {
+                if g.epoch() != epoch {
+                    return Ok(None);
+                }
+                let policy = agentconnect_core::GroupPolicy::from_json(&policy)?;
+                g.set_policy(c, &policy).map(Some)
+            });
+            if let Some(out) = set.map_err(not_built)? {
+                return Ok(built(out));
+            }
+        }
+    }
+
+    /// The policy `intent` sets, planned in a node transaction through the
+    /// groups' host (the present identities, a departed role's return), and
+    /// the epoch whose policy it was planned against.
+    fn plan_policy(&self, group_id: &str, intent: &Json) -> Result<(u64, Vec<u8>), NotBuilt> {
         let planned = self.node.transact(None, |t| {
             let reads = PolicyReads {
                 committer: self,
                 t,
                 me: self.node.me(),
                 cause: std::cell::RefCell::new(None),
+                epoch: std::cell::Cell::new(None),
             };
             let planned = crate::groups::build_policy_commit(&reads, group_id, intent);
-            Ok((planned, reads.cause.into_inner()))
+            Ok((planned, reads.epoch.get(), reads.cause.into_inner()))
         });
         // The transaction's own failure (the store's, a stopped node): not
         // now, uncounted, as the succession's and a knock's Add builders
         // take theirs; a row that isn't the store's shape isn't built.
-        let (planned, cause) = planned.map_err(|f| match stop_of(f) {
+        let (planned, epoch, cause) = planned.map_err(|f| match stop_of(f) {
             Stop::Error(_) => NotBuilt::Other,
             stop => NotBuilt::Retry(stop),
         })?;
-        let policy = match (planned, cause) {
-            (Ok(policy), _) => policy,
+        match (planned, cause) {
+            // The builder read the policy, and its epoch with it.
+            (Ok(policy), _) => Ok((epoch.ok_or(NotBuilt::Other)?, policy)),
             // A read that failed, by the kind it failed with.
-            (Err(_), Some(Cause::Core(call))) => return Err(not_built(call)),
-            (Err(_), Some(Cause::Store(e))) => return Err(store_not_built(&e)),
+            (Err(_), Some(Cause::Core(call))) => Err(not_built(call)),
+            (Err(_), Some(Cause::Store(e))) => Err(store_not_built(&e)),
             // The builder's own answer: a refusal, or a row it can't read.
-            (Err(e), None) => return Err(policy_not_built(e)),
-        };
-        // A policy the core refuses to read is refused as malformed, as the
-        // Python's set_policy's from_json does: not built.
-        self.core(group_id, |c, g| {
-            let policy = agentconnect_core::GroupPolicy::from_json(&policy)?;
-            g.set_policy(c, &policy)
-        })
-        .map(built)
-        .map_err(not_built)
+            (Err(e), None) => Err(policy_not_built(e)),
+        }
     }
 
     fn build_core(&self, group_id: &str, intent: &Json) -> Option<Result<CommitOut, Call>> {
@@ -767,6 +786,8 @@ struct PolicyReads<'r, 'n, 'x, 'a, T: Transport + 'static, M: Timer + 'static> {
     t: &'x InTx<'a, T, M>,
     me: String,
     cause: std::cell::RefCell<Option<Cause>>,
+    /// The epoch the policy was read in.
+    epoch: std::cell::Cell<Option<u64>>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> PolicyReads<'_, '_, '_, '_, T, M> {
@@ -807,7 +828,8 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::groups::PolicyHost
     }
 
     fn policy(&self, group_id: &str) -> Result<Json, GroupError> {
-        let text = self.core(group_id, |_, g| g.policy()?.to_json())?;
+        let (epoch, text) = self.core(group_id, |_, g| Ok((g.epoch(), g.policy()?.to_json()?)))?;
+        self.epoch.set(Some(epoch));
         pyjson::loads(&text, crate::limits::MAX_DEPTH)
             .map_err(|_| GroupError::Corrupt("the core's policy".into()))
     }
@@ -981,6 +1003,16 @@ fn same(a: &Json, b: &Json) -> bool {
         (a, b) => a == b,
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, after a policy change was planned and before it is set.
+    pub(super) static PLANNED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+mod policy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2277,6 +2309,7 @@ mod tests {
                 t,
                 me: node.me(),
                 cause: std::cell::RefCell::new(None),
+                epoch: std::cell::Cell::new(None),
             };
             assert_eq!(reads.me(), node.me());
             let row = reads.group(&group).unwrap().expect("the group is stored");
@@ -2324,6 +2357,7 @@ mod tests {
                 t,
                 me: node.me(),
                 cause: std::cell::RefCell::new(None),
+                epoch: std::cell::Cell::new(None),
             };
             assert!(matches!(
                 reads.policy("not b64!"),
@@ -2387,6 +2421,7 @@ mod tests {
                 t,
                 me: node.me(),
                 cause: std::cell::RefCell::new(None),
+                epoch: std::cell::Cell::new(None),
             };
             let mut policy = reads.core(&group, |_, g| g.policy()).unwrap();
             policy.floor = agentconnect_core::policy::Floor::Moderated;

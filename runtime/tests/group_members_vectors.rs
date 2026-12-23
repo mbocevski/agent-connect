@@ -540,7 +540,12 @@ impl MismatchHost for Host<'_> {
         false
     }
 
-    fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
+    fn set_policy(
+        &self,
+        group_id: &str,
+        _over: &Json,
+        policy: &[u8],
+    ) -> Result<Option<PolicyCommit>, CoreRefusal> {
         self.call(format!(
             "set_policy:{group_id}:{}",
             String::from_utf8_lossy(policy)
@@ -551,12 +556,12 @@ impl MismatchHost for Host<'_> {
                 message: "scripted set_policy".into(),
             });
         }
-        Ok(PolicyCommit {
+        Ok(Some(PolicyCommit {
             epoch: self.case["epoch"].as_i64().unwrap() + 1,
             msg_id: "c1".into(),
             routing: load(&json!({"add": [], "remove": ["m2"]})),
             commit: b"commit".to_vec(),
-        })
+        }))
     }
 
     fn begin_leave(&self, group_id: &str, since: i64) -> Result<(), GroupError> {

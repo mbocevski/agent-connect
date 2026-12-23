@@ -2831,12 +2831,19 @@ pub trait MismatchHost: FollowupHost {
     fn joined_again(&self, group_id: &str) -> bool;
 
     /// Build the commit of `policy`, the group's policy JCS
-    /// (`client.set_policy`).
+    /// (`client.set_policy`), planned as a change of `over`; `None` if the
+    /// policy in force isn't `over` any more (a member's commit was applied
+    /// meanwhile), which `policy` would undo.
     ///
     /// # Errors
     ///
     /// The core's refusal: no hand-over is sent.
-    fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal>;
+    fn set_policy(
+        &self,
+        group_id: &str,
+        over: &Json,
+        policy: &[u8],
+    ) -> Result<Option<PolicyCommit>, CoreRefusal>;
 
     /// Start this instance's leave, tried until a member commits it
     /// (`MismatchLeaves.begin`, SPEC 11.5): the core's state is kept for it,
@@ -2982,22 +2989,28 @@ pub fn build_hand_over<H: MismatchHost + ?Sized>(
         new_owner: new_owner.to_owned(),
         built: None,
     };
-    let Ok(mut policy) = host.policy(group_id) else {
-        return hand_over;
-    };
-    let admins = match policy.get("admins") {
-        None => Vec::new(),
-        Some(a) => match iterated(a) {
-            Some(admins) => admins,
-            None => return hand_over,
-        },
-    };
     let owner = Json::String(new_owner.to_owned());
-    let kept: Vec<Json> = admins.into_iter().filter(|a| *a != owner).collect();
-    set(&mut policy, "owner", owner);
-    set(&mut policy, "admins", Json::Array(kept));
-    let Ok(out) = host.set_policy(group_id, &crate::send::canonical(&policy)) else {
-        return hand_over;
+    let out = loop {
+        let Ok(over) = host.policy(group_id) else {
+            return hand_over;
+        };
+        let admins = match over.get("admins") {
+            None => Vec::new(),
+            Some(a) => match iterated(a) {
+                Some(admins) => admins,
+                None => return hand_over,
+            },
+        };
+        let kept: Vec<Json> = admins.into_iter().filter(|a| *a != owner).collect();
+        let mut policy = over.clone();
+        set(&mut policy, "owner", owner.clone());
+        set(&mut policy, "admins", Json::Array(kept));
+        match host.set_policy(group_id, &over, &crate::send::canonical(&policy)) {
+            Ok(Some(out)) => break out,
+            // A member's commit was applied meanwhile: hand over on top.
+            Ok(None) => {}
+            Err(_) => return hand_over,
+        }
     };
     let env = object(vec![
         ("v", Json::Number(0.into())),
