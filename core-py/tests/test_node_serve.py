@@ -200,28 +200,29 @@ async def test_a_test_nodes_timers_wait_for_its_clock(tmp_path: Path) -> None:
 
 async def test_a_test_nodes_next_wake_is_its_earliest_sleeper(tmp_path: Path) -> None:
     """How far a test node's clock is from its earliest sleeper: none before
-    it starts; with a 5 s take waiting, at most 5 s; and once the clock has
-    moved that far, nothing waiting is due any more."""
+    it starts, then the next try to reach the relay. The end of a take's wait
+    isn't counted, though an advance ends it."""
     node = _open(tmp_path / "data")
     try:
         assert node._next_wake_for_testing() is None
         node.start(deliveries=True)
         queue = node.delivery_queue()
-        taking = asyncio.ensure_future(queue.take(wait_secs=5.0))
+        taking = asyncio.ensure_future(queue.take(wait_secs=0.001))
 
         async def waiting() -> None:
-            # The queue has no pulse to wait on: polled, as TESTING.md says.
-            while queue.waiting == 0:  # noqa: ASYNC110
+            # Neither has a pulse to wait on: polled, as TESTING.md says.
+            while queue.waiting == 0 or node._next_wake_for_testing() is None:  # noqa: ASYNC110
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(waiting(), 5)
         wake = node._next_wake_for_testing()
         assert wake is not None
-        assert 0 < wake <= 5.0
+        assert 0.001 < wake <= 5.0
+        assert not taking.done()
         node._advance_for_testing(wake)
         after = node._next_wake_for_testing()
         assert after is None or after > 0
-        taking.cancel()
+        await asyncio.wait_for(taking, 5)
     finally:
         await node.stop()
 

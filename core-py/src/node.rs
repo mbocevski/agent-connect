@@ -800,7 +800,7 @@ impl Node {
             .ok_or_else(|| PyRuntimeError::new_err("the node runs on the system clock"))?;
         // The timer's lock, without the GIL, as an advance takes it.
         let due = py.detach(|| {
-            manual.next_due().map(|at| {
+            manual.next_wake().map(|at| {
                 at.duration_since(agentconnect_runtime::platform::Timer::now(&**manual))
                     .unwrap_or_default()
             })
