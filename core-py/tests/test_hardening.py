@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import random
+import subprocess
+import sys
 
 import pytest
 
@@ -33,20 +35,37 @@ def test_a_panic_is_a_core_error_and_the_client_recovers(rng: random.Random) -> 
     assert client.create_group("h", "p") != gid
 
 
-def test_a_panic_is_reported_without_its_message(
-    rng: random.Random, capfd: pytest.CaptureFixture[str]
-) -> None:
+_PANIC = """
+import sys
+import agentconnect_core as ac
+
+seed = int(sys.argv[1])
+instance = ac.Identity._generate_for_testing(seed)._create_instance_for_testing(seed=seed + 1)
+client = ac.Client._seeded_for_testing(None, instance.to_secret_bytes(), seed + 2)
+try:
+    client._panic_for_testing()
+except ac.CoreError:
+    print("caught")
+"""
+
+
+def test_a_panic_is_reported_without_its_message(rng: random.Random) -> None:
     """The bindings install a panic hook that reports the fact, its thread and
-    its location on stderr, never the message, which can carry data."""
-    client = make_client(rng)
-    with pytest.raises(ac.CoreError):
-        client._panic_for_testing()
-    err = capfd.readouterr().err
-    assert "panic requested by a test" not in err
-    records = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
-    panics = [r for r in records if r.get("event") == "panic"]
-    assert len(panics) == 1
-    (record,) = panics
+    its location on stderr, never the message, which can carry data. In a
+    process of its own: threads of other tests' nodes write to this one's
+    stderr, at times in the middle of a line."""
+    done = subprocess.run(
+        [sys.executable, "-c", _PANIC, str(rng.getrandbits(32))],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "caught"), done.stderr
+    assert "panic requested by a test" not in done.stdout + done.stderr
+    (line,) = done.stderr.splitlines()
+    record = json.loads(line)
+    assert record["event"] == "panic"
     assert set(record) == {"event", "level", "thread", "file", "line"}
     assert record["level"] == "error"
     assert record["file"].endswith("lib.rs")

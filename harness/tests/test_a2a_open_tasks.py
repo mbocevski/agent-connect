@@ -13,7 +13,7 @@ from agentconnect.a2a_adapter import convert
 from agentconnect.a2a_adapter import open_tasks as open_tasks_module
 from agentconnect.a2a_adapter.open_tasks import PER_PEER
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor, a2a_node, a2a_of
-from agentconnect_harness.cluster import WAIT, Cluster
+from agentconnect_harness.cluster import WAIT, Cluster, advance_until
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "rust")]
 
@@ -51,15 +51,18 @@ async def test_a_peers_unfinished_tasks_dont_keep_the_agent_from_another_group(
             await cluster.advance(APART)
         # One waits, or with no limit the agent has all a client connects for.
         waiting = a2a_of(b)._open._waiting
-        await cluster.until_passing(
-            lambda: bool(waiting) or len(executor.received) >= MANY - 1, WAIT
+        # The relay counts its limit in real time, so it may throttle the burst.
+        # Each refusal in a row doubles the sender's pause, on the clock, and
+        # the steps above bring them close together: only long steps end it.
+        await advance_until(
+            cluster.advance, APART, lambda: bool(waiting) or len(executor.received) >= MANY - 1
         )
 
         def texts() -> list[str]:
             return [s.message.parts[-1].text for s in executor.received]
 
         await c.send(other, body("hello"), to=[b.me])
-        await cluster.until_passing(lambda: "hello" in texts(), WAIT)
+        await advance_until(cluster.advance, APART, lambda: "hello" in texts())
         assert texts() == [*(f"wait {i}" for i in range(PER_PEER)), "hello"]
         await asyncio.wait_for(b.stop(), STOP)
     finally:
