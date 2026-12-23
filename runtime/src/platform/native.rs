@@ -43,8 +43,8 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use super::pinned::PinnedTransport;
 use super::proxy::{self, Choice, Env, Proxy};
 use super::transport::{
-    Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Traffic, Transport,
-    TransportError,
+    CertificateRefusal, Connection, HttpRequest, HttpResponse, MAX_BODY, MAX_WS_MESSAGE, Traffic,
+    Transport, TransportError,
 };
 use super::tunnel::{self, Stream};
 /// How long a TCP connection may take to open.
@@ -113,6 +113,50 @@ fn chain(e: &(dyn std::error::Error + 'static)) -> String {
         source = cause.source();
     }
     text
+}
+
+/// Why the server's certificate was refused, if `e` or an error under it says
+/// that it was.
+fn refused_certificate(e: &(dyn std::error::Error + 'static)) -> Option<CertificateRefusal> {
+    if let Some(rustls::Error::InvalidCertificate(why)) = e.downcast_ref() {
+        return Some(refusal(why));
+    }
+    // An I/O error's source is what is under the error it wraps, not that
+    // error, and rustls' is the one it wraps.
+    let wrapped = e.downcast_ref::<io::Error>().and_then(io::Error::get_ref);
+    match wrapped {
+        Some(inner) => refused_certificate(inner),
+        None => refused_certificate(e.source()?),
+    }
+}
+
+fn refusal(why: &rustls::CertificateError) -> CertificateRefusal {
+    use rustls::CertificateError as E;
+
+    match why {
+        // A bad signature: the trusted issuer of that name has another key, as
+        // after a private CA was made again.
+        E::UnknownIssuer | E::BadSignature => CertificateRefusal::UnknownIssuer,
+        E::Expired | E::ExpiredContext { .. } => CertificateRefusal::Expired,
+        E::NotValidYet | E::NotValidYetContext { .. } => CertificateRefusal::NotValidYet,
+        E::NotValidForName | E::NotValidForNameContext { .. } => CertificateRefusal::WrongHost,
+        // rustls has no name of its own for it and passes the verifier's
+        // error on: its type is of a crate this one doesn't depend on, so it
+        // is told by its variant's name (tests/relay_certificate.rs has one).
+        E::Other(e) if format!("{:?}", e.0) == "CaUsedAsEndEntity" => {
+            CertificateRefusal::CaAsServer
+        }
+        _ => CertificateRefusal::Other,
+    }
+}
+
+/// A TLS connection to the relay that failed: over its certificate, or as
+/// `other` words it.
+fn relay_failed(
+    e: &(dyn std::error::Error + 'static),
+    other: fn(String) -> TransportError,
+) -> TransportError {
+    refused_certificate(e).map_or_else(|| other(chain(e)), TransportError::Certificate)
 }
 
 impl NativeTransport {
@@ -419,7 +463,7 @@ impl Transport for NativeTransport {
                         Some(connector),
                     )
                     .await
-                    .map_err(|e| TransportError::Connection(chain(&e)))?;
+                    .map_err(|e| relay_failed(&e, TransportError::Connection))?;
                     Ws::Direct(ws)
                 }
                 Choice::Refused(raised) => return Err(unusable(raised)),
@@ -435,7 +479,7 @@ impl Transport for NativeTransport {
                         Some(connector),
                     )
                     .await
-                    .map_err(|e| TransportError::Connection(chain(&e)))?;
+                    .map_err(|e| relay_failed(&e, TransportError::Connection))?;
                     Ws::Proxied(ws)
                 }
             };
@@ -457,7 +501,7 @@ impl Transport for NativeTransport {
                 Choice::Direct => http
                     .request(hyper_request(request)?)
                     .await
-                    .map_err(|e| failed(&e))?,
+                    .map_err(|e| relay_failed(&e, TransportError::Request))?,
                 Choice::Refused(raised) => return Err(unusable(raised)),
                 Choice::Proxy(proxy) => proxied(&proxy, &tls, request).await?,
             };
@@ -498,7 +542,7 @@ async fn proxied(
     let stream = tokio_rustls::TlsConnector::from(Arc::clone(tls))
         .connect(name, stream)
         .await
-        .map_err(|e| failed(&e))?;
+        .map_err(|e| relay_failed(&e, TransportError::Request))?;
     // `Host`: the host, and the port unless it is https's; never userinfo.
     let bracketed = if host.contains(':') {
         format!("[{host}]")
@@ -667,7 +711,7 @@ fn header_text(value: &[u8]) -> String {
 mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 
-    use super::{Counted, Traffic, target};
+    use super::{Counted, Traffic, TransportError, refusal, target};
 
     /// The counting stream is its inner one in all but the counts: it writes
     /// several buffers at once where that does, and its end is the other
@@ -688,6 +732,18 @@ mod tests {
         other.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"last");
         assert_eq!((traffic.written(), traffic.received()), (4, 0));
+    }
+
+    /// A certificate refused in a way of its own has no reason beyond that:
+    /// nothing of what the check said is passed on.
+    #[test]
+    fn any_other_refusal_of_a_certificate_is_only_that() {
+        let other = refusal(&rustls::CertificateError::BadEncoding);
+        assert_eq!(other.reason(), "other");
+        assert_eq!(
+            TransportError::Certificate(other).to_string(),
+            "the server's certificate was refused: it failed the check"
+        );
     }
 
     /// A URL's host and port, the scheme's default when it names none; an

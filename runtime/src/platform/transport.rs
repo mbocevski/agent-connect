@@ -29,6 +29,53 @@ pub const MAX_BODY: usize = 4 << 20;
 /// delivered, not what a hostile relay can make the page hold.
 pub const MAX_WS_MESSAGE: usize = 8 << 20;
 
+/// Why a server's certificate was refused. Only words of the runtime's own:
+/// nothing the certificate says is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateRefusal {
+    /// No trusted certificate issued it.
+    UnknownIssuer,
+    /// Its time is over.
+    Expired,
+    /// Its time hasn't come.
+    NotValidYet,
+    /// It names other hosts.
+    WrongHost,
+    /// It is a CA's certificate, shown as the server's own. `openssl req
+    /// -x509` makes one like that unless told otherwise.
+    CaAsServer,
+    /// Anything else.
+    Other,
+}
+
+impl CertificateRefusal {
+    /// The reason, as it is logged.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::UnknownIssuer => "unknown_issuer",
+            Self::Expired => "expired",
+            Self::NotValidYet => "not_valid_yet",
+            Self::WrongHost => "wrong_host",
+            Self::CaAsServer => "ca_as_server",
+            Self::Other => "other",
+        }
+    }
+
+    /// The reason, as a person is told it of the relay's certificate.
+    #[must_use]
+    pub const fn told(self) -> &'static str {
+        match self {
+            Self::UnknownIssuer => "its issuer isn't trusted on this machine",
+            Self::Expired => "it has expired",
+            Self::NotValidYet => "it isn't valid yet (check this machine's clock)",
+            Self::WrongHost => "it isn't for the relay's host name",
+            Self::CaAsServer => "it is a CA's certificate, which can't be a server's own",
+            Self::Other => "it failed the check",
+        }
+    }
+}
+
 /// A transport failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
@@ -44,6 +91,9 @@ pub enum TransportError {
     /// The system has no root certificates to check a server's against.
     #[error("no CA certificates found: install ca-certificates or set SSL_CERT_FILE")]
     NoRoots,
+    /// The server's certificate was refused, and nothing was sent to it.
+    #[error("the server's certificate was refused: {}", .0.told())]
+    Certificate(CertificateRefusal),
 }
 
 /// One HTTP request.

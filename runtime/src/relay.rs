@@ -35,7 +35,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::backoff::Backoff;
 use crate::limits::{MAX_PAYLOAD_DEPTH, loads};
-use crate::platform::{Connection, HttpRequest, Timer, Traffic, Transport};
+use crate::platform::{
+    CertificateRefusal, Connection, HttpRequest, Timer, Traffic, Transport, TransportError,
+};
 
 /// The longest JSON text a relay takes in one frame (SPEC §8.3, 2 MiB). It fits
 /// the largest padded application message (the 1 MiB bucket, about 1.4 MiB once
@@ -230,11 +232,12 @@ pub enum RelayError {
     BadUrl(String),
     /// The relay's `error` frame, or a REST error (SPEC §8.4). It holds no
     /// text of the relay's.
-    #[error("{}", .code.told())]
+    #[error("{}", told(*.code, *.why))]
     Refused {
         /// The error code.
         code: RelayCode,
-        /// What the relay's detail meant, where the runtime acts on it.
+        /// What the relay's detail meant, where the runtime acts on it, or
+        /// why the relay couldn't be asked.
         why: Option<Why>,
         /// The group's epoch now, on an epoch conflict.
         current_epoch: Option<u64>,
@@ -367,6 +370,41 @@ pub enum Why {
     AlreadyExists,
     /// `bad_request`: the expiry isn't one the relay takes.
     Expiry,
+    /// `relay_unreachable`: the relay's certificate was refused. The code
+    /// stays that of a relay that gave no answer: what is tried again after
+    /// one is tried again after the other.
+    Certificate(CertificateRefusal),
+}
+
+/// What a person or an agent is told of a refusal.
+fn told(code: RelayCode, why: Option<Why>) -> String {
+    match why {
+        Some(Why::Certificate(refusal)) => {
+            format!("the relay's certificate was refused: {}", refusal.told())
+        }
+        _ => code.told(),
+    }
+}
+
+/// Logs why the relay's certificate was refused: once for each reason until
+/// a connection gets past it, however often one is tried.
+#[derive(Debug, Default)]
+struct CertificateLog(Mutex<Option<CertificateRefusal>>);
+
+impl CertificateLog {
+    /// A try on `connection` ended in `failure`, or got through.
+    fn tried(&self, connection: &'static str, failure: Option<&TransportError>) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match failure {
+            None => *last = None,
+            Some(TransportError::Certificate(refusal)) if *last != Some(*refusal) => {
+                *last = Some(*refusal);
+                let reason = refusal.reason();
+                tracing::warn!(connection, reason, "relay_certificate_refused");
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 impl Why {
@@ -442,6 +480,18 @@ impl RelayError {
             why: None,
             current_epoch: None,
             retry_after: None,
+        }
+    }
+
+    /// `what` failed, and why: by the code, or by what was wrong with the
+    /// relay's certificate.
+    pub(crate) fn failing(&self, what: &str) -> String {
+        match self {
+            Self::Refused {
+                why: Some(Why::Certificate(_)),
+                ..
+            } => format!("{what}: {self}"),
+            _ => format!("{what} ({})", self.code()),
         }
     }
 
@@ -558,6 +608,8 @@ enum Down {
     Kicked,
     /// No connection was made.
     ConnectFailed,
+    /// The relay's certificate was refused.
+    CertificateRefused,
     ConnectTimeout,
     /// The relay didn't take the signed answer, or gave none (SPEC §8.2).
     HandshakeFailed,
@@ -578,6 +630,7 @@ impl Down {
             Self::Stopped => None,
             Self::Kicked => Some("kicked"),
             Self::ConnectFailed => Some("connect_failed"),
+            Self::CertificateRefused => Some("certificate_refused"),
             Self::ConnectTimeout => Some("connect_timeout"),
             Self::HandshakeFailed => Some("handshake_failed"),
             Self::Closed => Some("closed"),
@@ -680,6 +733,7 @@ pub struct RelayLink<T: Transport, M: Timer> {
     connected: watch::Sender<bool>,
     stop: watch::Sender<bool>,
     kick: watch::Sender<u64>,
+    certificate: CertificateLog,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for RelayLink<T, M> {
@@ -724,6 +778,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             connected: watch::Sender::new(false),
             stop: watch::Sender::new(false),
             kick: watch::Sender::new(0),
+            certificate: CertificateLog::default(),
         })
     }
 
@@ -796,8 +851,11 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             () = after(self.timer.as_ref(), self.clock.as_ref(), OPEN_TIMEOUT) => return Down::ConnectTimeout,
             () = until_stopped(&mut stopped) => return Down::Stopped,
         };
-        let Ok(mut conn) = opened else {
-            return Down::ConnectFailed;
+        self.certificate.tried("websocket", opened.as_ref().err());
+        let mut conn = match opened {
+            Ok(conn) => conn,
+            Err(TransportError::Certificate(_)) => return Down::CertificateRefused,
+            Err(_) => return Down::ConnectFailed,
         };
         let authed = tokio::select! {
             r = self.authenticate(&mut conn) => r,
@@ -1234,6 +1292,7 @@ pub struct RelayRest<T: Transport, M: Timer> {
     transport: Arc<T>,
     last_ts: Mutex<u64>,
     on_ts: Option<Box<OnTs>>,
+    certificate: CertificateLog,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for RelayRest<T, M> {
@@ -1274,6 +1333,7 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
             transport,
             last_ts: Mutex::new(last_ts),
             on_ts,
+            certificate: CertificateLog::default(),
         })
     }
 
@@ -1390,14 +1450,24 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
             body: body.to_vec(),
         };
         let started = self.clock.unix_millis();
-        let response = tokio::select! {
+        let answer = tokio::select! {
             r = self.transport.request(request) => r,
             () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => {
                 return Err(RelayError::unanswered(RelayCode::UNREACHABLE));
             }
-        }
-        // Connection refused, DNS, timeouts: all "relay unreachable".
-        .map_err(|_| RelayError::unanswered(RelayCode::UNREACHABLE))?;
+        };
+        self.certificate.tried("rest", answer.as_ref().err());
+        // Connection refused, DNS, timeouts, a refused certificate: all
+        // "relay unreachable", the last with its reason.
+        let response = answer.map_err(|e| RelayError::Refused {
+            code: RelayCode::UNREACHABLE,
+            why: match e {
+                TransportError::Certificate(refusal) => Some(Why::Certificate(refusal)),
+                _ => None,
+            },
+            current_epoch: None,
+            retry_after: None,
+        })?;
         // Never the path: an invite's or a door's id is in it.
         let (status, ms) = (
             response.status,

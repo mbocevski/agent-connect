@@ -1666,6 +1666,50 @@ fn a_detail_is_read_for_its_meaning() {
     assert_eq!(why("quota_exceeded", "door already exists"), None);
 }
 
+/// A step that failed over the relay's certificate says why; any other names
+/// the code, as the Python runtime does.
+#[test]
+fn a_failed_step_names_the_code_or_the_certificate() {
+    let refused = |why| RelayError::Refused {
+        code: RelayCode::UNREACHABLE,
+        why,
+        current_epoch: None,
+        retry_after: None,
+    };
+    assert_eq!(refused(None).failing("no"), "no (relay_unreachable)");
+    assert_eq!(
+        refused(Some(Why::Certificate(CertificateRefusal::Expired))).failing("no"),
+        "no: the relay's certificate was refused: it has expired"
+    );
+}
+
+/// A refused certificate is logged once for each reason, and again only
+/// after a connection got past it: a try that failed otherwise says nothing
+/// of the certificate.
+#[test]
+fn a_refused_certificate_is_logged_once_until_one_is_accepted() {
+    let (_guard, logged) = logging();
+    let log = CertificateLog::default();
+    let expired = TransportError::Certificate(CertificateRefusal::Expired);
+    let other = TransportError::Certificate(CertificateRefusal::Other);
+    for failure in [
+        Some(&expired),
+        Some(&expired),
+        Some(&TransportError::TimedOut),
+        Some(&expired),
+        Some(&other),
+        None,
+        Some(&other),
+    ] {
+        log.tried("rest", failure);
+    }
+    let reasons: Vec<Value> = logged()
+        .into_iter()
+        .map(|r| r.2["reason"].clone())
+        .collect();
+    assert_eq!(reasons, ["expired", "other", "other"]);
+}
+
 /// What this test's thread logs, from here until the guard goes.
 fn logging() -> (
     tracing::subscriber::DefaultGuard,

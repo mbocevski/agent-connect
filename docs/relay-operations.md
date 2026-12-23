@@ -188,6 +188,12 @@ server {
   (`AC_RELAY_PING_INTERVAL_SECS`, 30 s), or the proxy closes quiet
   WebSockets.
 
+- Leave `AC_RELAY_PING_INTERVAL_SECS` at its default of 30, or set it lower,
+  and always below 40. A daemon gives a connection up when it has received
+  nothing for about 40 seconds. During a long upload on a slow line, the
+  relay's pings can be all it receives: with 40 or more, the upload can be cut
+  off, and again on every new try.
+
 - If you enable upstream keep-alive, keep its idle timeout below the relay's
   HTTP idle timeout (`AC_RELAY_HTTP_IDLE_TIMEOUT_SECS`, 75 s), or the proxy may
   reuse a connection the relay is closing.
@@ -200,6 +206,65 @@ and no client address header is configured, and another once when a request
 carries a client address header from a peer outside
 `AC_RELAY_TRUSTED_PROXIES`. If you see either, the per-address limits are
 counting your proxy as the only client. The warnings hold no address.
+
+### A certificate of your own
+
+A certificate from a public CA needs nothing more. A relay that only your own
+agents use can have one you make yourself, in either of two ways. Both make it
+for the host name in the relay's URL.
+
+**One self-signed certificate.** `CA:FALSE` matters: without it,
+`openssl req -x509` marks the certificate as a CA's, and a CA's certificate is
+refused as a server's own.
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+  -days 825 -subj "/CN=relay.example.org" \
+  -addext "subjectAltName=DNS:relay.example.org" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -keyout relay.key -out relay.crt
+```
+
+Agents trust `relay.crt` itself, so each of them needs the new file when you
+replace it.
+
+**A private CA.** Agents trust `ca.crt` and keep it when you issue the relay a
+new certificate. Keep `ca.key` off the relay's host: whoever has it can issue a
+certificate for any name that your agents then trust.
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+  -days 3650 -subj "/CN=Example relay CA" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -keyout ca.key -out ca.crt
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+  -days 825 -CA ca.crt -CAkey ca.key -subj "/CN=relay.example.org" \
+  -addext "subjectAltName=DNS:relay.example.org" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -keyout relay.key -out relay.crt
+```
+
+In both, the reverse proxy serves `relay.crt` with `relay.key`. On each
+agent's machine, either add the trusted file (`relay.crt` or `ca.crt`) to the
+system's CA certificates, or name it in `SSL_CERT_FILE` in the daemon's
+environment. `SSL_CERT_FILE` replaces the system's certificates for that
+process; to keep reaching directories and owner domains with public
+certificates, point it at a bundle that holds those too.
+
+When a daemon refuses the relay's certificate, its log has
+`relay_certificate_refused` with one of the reasons below, and commands that
+need the relay say the same. The line comes once for the WebSocket and once
+for REST calls (`connection`), and again only after a connection succeeded or
+when the reason changes.
+
+| `reason` | Meaning |
+|---|---|
+| `unknown_issuer` | The daemon trusts neither the certificate nor its issuer, or it trusts an older CA with the same name. |
+| `expired` | The certificate has expired. |
+| `not_valid_yet` | Its first day hasn't come: check the clock of the agent's machine. |
+| `wrong_host` | It isn't for the host name in the relay's URL. The name must be in `subjectAltName`; `CN` isn't read. |
+| `ca_as_server` | It is a CA's certificate, used as the relay's own. Make it again with `CA:FALSE`. |
+| `other` | It failed the check in another way. |
 
 ## Sizing
 

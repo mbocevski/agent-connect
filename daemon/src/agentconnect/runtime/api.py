@@ -1861,7 +1861,8 @@ API_ERRORS: tuple[tuple[int, str, str], ...] = (
     (
         502,
         "relay_unreachable",
-        "The relay can't be reached: connection refused, a DNS failure or a timeout.",
+        "The relay can't be reached: connection refused, a DNS failure or a timeout, or its "
+        "certificate was refused; the message then says why.",
     ),
     (
         503,
