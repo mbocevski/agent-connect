@@ -142,7 +142,10 @@ async def test_the_next_member_commits_a_leave_after_the_grace_period(
     (a, b, c), gid = await group(3)
     await partition(a)  # the member that would commit it
     await c.leave(gid)
-    await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
+    # Told with the transaction that starts b's wait: the pending leave shows
+    # earlier, and a clock that moves in between moves that start too.
+    await b.wait(lambda: len(data(b, "member_leaving")) == 1)
+    assert len(info(b, gid)["pending_leaves"]) == 1
     await b.idle()
     assert status(c, gid) == "active"
     await advance(LEAVE_COMMIT_GRACE_SECS)
