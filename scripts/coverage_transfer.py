@@ -129,7 +129,9 @@ STOP = frozenset(_STOP_WORDS.split())
 STEM_FROM = 5
 
 RUST_TEST = re.compile(
-    r"#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"
+    # Attributes and line comments may stand between the test's and its ``fn``.
+    r"#\[(?:tokio::)?test\b[^\]]*\]\s*(?:(?:#\[[^\]]*\]|//[^\n]*\n)\s*)*"
+    r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"
 )
 PY_TEST = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)", re.MULTILINE)
 

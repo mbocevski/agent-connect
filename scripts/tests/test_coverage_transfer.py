@@ -63,6 +63,21 @@ def test_the_pools_find_rust_tests_scenarios_and_vector_files(tmp_path: Path) ->
     assert list(cm.vector_files(tmp_path)) == ["testdata/knock-doors.json"]
 
 
+def test_a_rust_test_is_found_with_comments_among_its_attributes(tmp_path: Path) -> None:
+    source = tmp_path / "runtime" / "src" / "a.rs"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "#[test]\n#[allow(clippy::too_many_lines)] // why\nfn commented_after() {}\n"
+        "#[tokio::test]\n// why\nasync fn commented_between() {}\n"
+        "#[test] // why\nfn commented_first() {}\n"
+    )
+    assert sorted(cm.rust_tests(tmp_path)) == [
+        "runtime/src/a.rs::commented_after",
+        "runtime/src/a.rs::commented_between",
+        "runtime/src/a.rs::commented_first",
+    ]
+
+
 def test_candidates_rank_by_shared_words_and_the_module(tmp_path: Path) -> None:
     _tree(tmp_path)
     pool = cm.rust_tests(tmp_path) | cm.harness_tests(tmp_path)
