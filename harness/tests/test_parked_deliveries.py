@@ -11,8 +11,15 @@ from typing import Any
 
 import pytest
 
+from agentconnect.a2a_adapter import A2AAdapter, convert
 from agentconnect.callback import CallbackAdapter
-from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node, a2a_of
+from agentconnect_harness.a2a_agents import (
+    AgentServer,
+    HelloWorldExecutor,
+    ScriptedExecutor,
+    a2a_node,
+    a2a_of,
+)
 from agentconnect_harness.cluster import WAIT, Cluster, EmbeddedTap, Node
 
 pytestmark = [
@@ -46,8 +53,12 @@ async def _joined_by_pin(cluster: Cluster, a: Node) -> tuple[Node, str]:
 
 async def _say(node: Node, gid: str, text: str) -> str:
     """The node's agent sends ``text``: its ``msg_id``."""
-    path = f"/v0/groups/{gid}/messages"
-    sent = await node.api("POST", path, {"body": {"text": text}}, scope="agent")
+    return await _post(node, gid, body={"text": text})
+
+
+async def _post(node: Node, gid: str, **fields: Any) -> str:
+    """The node's agent sends a message of these fields: its ``msg_id``."""
+    sent = await node.api("POST", f"/v0/groups/{gid}/messages", fields, scope="agent")
     return str(sent["msg_id"])
 
 
@@ -60,6 +71,24 @@ async def _revoke(a: Node, b: Node, gid: str) -> None:
         return info is not None and b.me not in {m["identity"] for m in info["members"]}
 
     await a.wait(gone)
+
+
+def _slow_card(
+    monkeypatch: pytest.MonkeyPatch, adapter: A2AAdapter
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """The adapter loads the local agent's card again, from an endpoint that
+    answers once the first event is set; the second says it is asked."""
+    gate, waiting = asyncio.Event(), asyncio.Event()
+    load = adapter._load_card
+
+    async def slow_load() -> bool:
+        waiting.set()
+        await gate.wait()
+        return await load()
+
+    monkeypatch.setattr(adapter, "_load_card", slow_load)
+    adapter._client = None
+    return gate, waiting
 
 
 def _dropped_by_the_end(a: Node, b: Node, msg_id: str) -> None:
@@ -120,16 +149,7 @@ async def test_a_message_waiting_on_the_local_agents_card_isnt_sent_after_the_en
         a = await a2a_node(cluster, "alice", agent, auto_approve=False, separate_user=True)
         b, gid = await _joined_by_pin(cluster, a)
         adapter = a2a_of(a)
-        gate, waiting = asyncio.Event(), asyncio.Event()
-        load = adapter._load_card
-
-        async def slow_load() -> bool:
-            waiting.set()
-            await gate.wait()  # the local agent's card endpoint, slow
-            return await load()
-
-        monkeypatch.setattr(adapter, "_load_card", slow_load)
-        adapter._client = None
+        gate, waiting = _slow_card(monkeypatch, adapter)
         msg_id = await _say(b, gid, "for alice's agent")
         await asyncio.wait_for(waiting.wait(), WAIT)
         if ends:
@@ -142,5 +162,45 @@ async def test_a_message_waiting_on_the_local_agents_card_isnt_sent_after_the_en
             _dropped_by_the_end(a, b, msg_id)
         else:
             await executor.wait_for(1)
+    finally:
+        await agent.stop()
+
+
+@pytest.mark.parametrize("ends", [True, False], ids=["ended", "kept"])
+async def test_a_cancel_waiting_on_the_local_agents_card_isnt_sent_after_the_end(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, ends: bool
+) -> None:
+    """Bob asks for a task and then to cancel it. The cancel waits for the
+    local agent's card as a message does: once his connection has ended he
+    stops nothing of alice's agent any more."""
+    executor = ScriptedExecutor()
+    agent = AgentServer(executor, "alice-agent")
+    await agent.start()
+    try:
+        a = await a2a_node(cluster, "alice", agent, auto_approve=False, separate_user=True)
+        b, gid = await _joined_by_pin(cluster, a)
+        await _say(b, gid, "wait for it")
+
+        def tasks() -> set[str]:
+            return {d.body["taskId"] for d in b.adapter.deliveries if d.kind == "a2a.task_status"}
+
+        await b.wait(lambda: bool(tasks()))
+        (task_id,) = tasks()
+        adapter = a2a_of(a)
+        gate, waiting = _slow_card(monkeypatch, adapter)
+        msg_id = await _post(
+            b, gid, body=convert.cancel_body(task_id), to=[a.me], kind="a2a.task_cancel"
+        )
+        await asyncio.wait_for(waiting.wait(), WAIT)
+        if ends:
+            await _revoke(a, b, gid)
+        gate.set()
+        await a.wait(lambda: adapter._client is not None)
+        if ends:
+            await a.idle()
+            assert executor.canceled == []
+            _dropped_by_the_end(a, b, msg_id)
+        else:
+            await a.wait(lambda: executor.canceled == [task_id])
     finally:
         await agent.stop()
