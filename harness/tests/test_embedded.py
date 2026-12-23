@@ -22,12 +22,12 @@ import pytest
 
 from agentconnect import daemon as daemon_host
 from agentconnect.adapter import OutboundSend, RecordingAdapter
-from agentconnect.failpoints import SimulatedCrash
 from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.keystore import DataDirLockedError as RuntimeLockedError
-from agentconnect.runtime import AgentApi, ApiError, Options, Runtime
-from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE, TokenDigest
+from agentconnect.runtime import ApiError, NodeAgentApi, NodeRuntime, Options
+from agentconnect.runtime.runtime import STOP_FLUSH_SECS
+from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.proxy import RelayProxy
@@ -35,11 +35,11 @@ from agentconnect_sdk import (
     AgentConnect,
     AgentConnectError,
     DataDirLockedError,
-    Event,
     Group,
     Message,
 )
-from agentconnect_sdk.embedded import EmbeddedHost
+from agentconnect_sdk.embedded import EmbeddedHost, HandledIds
+from agentconnect_sdk.models import idempotency_key
 
 # The peers; the agent here is always embedded.
 pytestmark = pytest.mark.hosts("daemon")
@@ -143,7 +143,7 @@ async def test_agent_code_has_no_way_to_the_human_operations(
     await cluster.invite(agent, peer, gid)
 
     # No SDK or runtime surface names a human operation.
-    for surface in (AgentConnect, Group, AgentApi, EmbeddedHost, Runtime):
+    for surface in (AgentConnect, Group, NodeAgentApi, EmbeddedHost, NodeRuntime):
         public = [n for n, _ in inspect.getmembers(surface) if not n.startswith("_")]
         assert not [n for n in public if any(w in n for w in HUMAN_ONLY)], surface
 
@@ -171,20 +171,20 @@ async def test_agent_code_has_no_way_to_the_human_operations(
         )
         assert resp.json()["code"] == "human_only"
 
-    # The runtime holds the human token's hash only, never its value.
+    # Nothing the agent's code can reach through the runtime has the human token.
     human = (data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
     assert human not in repr([*vars(agent.runtime).values()])
-    server = agent.runtime._api
-    assert server is not None
-    assert human not in repr([*vars(server).values()])
-    assert all(isinstance(d, TokenDigest) for d in server._tokens.values())
-    assert human not in repr(server._tokens)
+    assert human not in repr([*vars(agent.runtime.agent).values()])
 
 
-async def test_one_runtime_per_data_directory(cluster: Cluster) -> None:
+async def test_one_runtime_per_data_directory(cluster: Cluster, tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text('[daemon]\nkeystore = "file"\n', encoding="utf-8")
     daemon = await cluster.node("d")
     # An embedded agent can't take a running daemon's directory.
-    second = AgentConnect.embedded(data_dir=daemon.config.data_dir, relay=daemon.config.relay_url)
+    second = AgentConnect.embedded(
+        data_dir=daemon.config.data_dir, relay=daemon.config.relay_url, config=config
+    )
     with pytest.raises(DataDirLockedError, match=r"a daemon, pid \d+"):
         await second.start()
     await second.aclose()
@@ -192,7 +192,9 @@ async def test_one_runtime_per_data_directory(cluster: Cluster) -> None:
 
     # Nor a second embedded agent an embedded one's.
     first = await cluster.node("e", host="embedded")
-    again = AgentConnect.embedded(data_dir=first.config.data_dir, relay=first.config.relay_url)
+    again = AgentConnect.embedded(
+        data_dir=first.config.data_dir, relay=first.config.relay_url, config=config
+    )
     with pytest.raises(DataDirLockedError, match=r"an embedded agent, pid \d+") as e:
         await again.start()
     assert e.value.code == "locked"
@@ -319,6 +321,57 @@ async def test_cancelling_during_shutdown_still_releases_the_lock(
     await peer.wait_texts(gid, 1)
 
 
+@pytest.mark.parametrize(("serving", "waits"), [(True, STOP_FLUSH_SECS), (False, 0.0)])
+async def test_a_stop_waits_for_handlers_no_longer_than_the_sdk_says(
+    cluster: Cluster, sockdir: Path, *, serving: bool, waits: float
+) -> None:
+    """On the system's clock, as a host runs it: a test's clock is moved on
+    while the node stops, which hides how long that takes. A handler that
+    doesn't end gets the time docs/sdk.md names. A message that only waits
+    for ``serve()`` holds up nothing. The node's own 5 s don't come on top."""
+
+    def agent(name: str) -> AgentConnect:
+        config = sockdir / f"{name}.toml"
+        config.write_text(
+            f'[daemon]\nkeystore = "file"\n[relay]\nurl = "{cluster.relay.ws_url}"\n'
+            "[policy]\nauto_approve = true\n"
+        )
+        return AgentConnect.embedded(data_dir=sockdir / name, config=config, display_name=name)
+
+    peer, slow = agent("peer"), agent("slow")
+    cancelled: list[str] = []
+    began = asyncio.Event()
+
+    @slow.on_message
+    async def handle(msg: Message, _group: Group) -> None:
+        began.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(msg.raw_text)
+            raise
+
+    async with peer, slow:
+        group = await peer.create_group(purpose="plan")
+        await slow.accept(await group.invite())
+        serve = asyncio.ensure_future(slow.serve()) if serving else None
+        host = slow._host
+        assert host is not None
+        async with asyncio.timeout(WAIT):
+            while not [g for g in await slow.groups() if g["group_id"] == group.id]:  # noqa: ASYNC110
+                await asyncio.sleep(0.02)
+            await group.send("take your time")
+            adapter = host._adapter
+            assert adapter is not None
+            while not (began.is_set() if serving else adapter.waiting):  # noqa: ASYNC110
+                await asyncio.sleep(0.02)
+        async with asyncio.timeout(waits + 4):  # less than the node's own 5 s
+            await slow.aclose()
+        if serve is not None:
+            await serve
+    assert cancelled == (["take your time"] if serving else [])
+
+
 async def until_approvals(agent: Node, n: int) -> None:
     """Until ``n`` requests wait for the human, as the human's route lists
     them (polled: the route is the only place on every runtime)."""
@@ -337,44 +390,64 @@ async def pair(cluster: Cluster) -> tuple[Node, Node, str]:
     return a, b, gid
 
 
-async def test_a_restart_hands_nothing_to_user_code_twice(cluster: Cluster) -> None:
+class FailingWrites:
+    """The runtime's handled ids, whose writes fail while ``down``."""
+
+    down = False
+
+    def __init__(self, ids: HandledIds) -> None:
+        self._ids = ids
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._ids
+
+    def add(self, key: str) -> None:
+        if FailingWrites.down:
+            msg = "the database is busy"
+            raise RuntimeError(msg)
+        self._ids.add(key)
+
+
+async def test_a_message_not_recorded_as_handled_is_recorded_with_the_next(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's database fails just as a handler finishes: the message
+    holds up nothing after it, and once the database works again it is
+    recorded there, for the next run of the agent."""
     a, b, gid = await pair(cluster)
+    sdk = sdk_of(b)
+    real = NodeRuntime.handled.fget
+    assert real is not None
+    monkeypatch.setattr(NodeRuntime, "handled", property(lambda rt: FailingWrites(real(rt))))
+    monkeypatch.setattr(FailingWrites, "down", False)
+    calls: list[Message] = []
 
-    # A crash after the handler ran but before the inbox recorded it: the
-    # runtime hands the message over again, the SDK doesn't run the handler.
-    b.daemon.failpoints.arm("delivery.after_adapter", "crash")
-    msg_id = a.daemon.send_message(gid, {"text": "once"})
-    await b.adapter.wait_for(lambda: len(b.adapter.deliveries) == 1, WAIT)
+    @sdk.on_message
+    async def handle(msg: Message, _group: Group) -> None:
+        calls.append(msg)
+        FailingWrites.down = msg.raw_text == "one"
+
+    def recorded() -> list[bool]:
+        keys = [
+            idempotency_key(
+                {
+                    "msg_id": m.msg_id,
+                    "group": {"id": gid},
+                    "sender": {"identity": m.sender.identity},
+                }
+            )
+            for m in calls
+        ]
+        return [key in b.runtime.handled for key in keys]
+
+    await a.send(gid, {"text": "one"})
+    await b.wait(lambda: len(calls) == 1)
+    await a.send(gid, {"text": "two"})
+    await advance_until(cluster.advance, 300, lambda: len(calls) == 2)
+    await b.wait(lambda: recorded() == [True, True])
     await b.restart()
-    await b.adapter.wait_for(lambda: len(b.adapter.deliveries) == 2, WAIT)
-    await b.wait(lambda: b.daemon.status()["inbox_pending"] == 0)
-    handled = [m for m in b.handled if isinstance(m, Message)]
-    assert [m.msg_id for m in handled] == [msg_id]
-
-    # A crash after the adapter heard of an event, before it was marked:
-    # the event is sent again after the restart, the handler sees it once.
-    b.daemon.failpoints.arm("event.after_notify", "crash")
-    a.daemon.update(gid)
-    await b.adapter.wait_for(lambda: bool(b.adapter.of_type("epoch_changed")), WAIT)
-    (first,) = b.adapter.of_type("epoch_changed")
-    await b.restart()
-    await b.adapter.wait_for(
-        lambda: len([e for e in b.adapter.events if e.event_id == first.event_id]) == 2, WAIT
-    )
-    await b.wait(lambda: any(getattr(e, "event_id", None) == first.event_id for e in b.handled))
-    for _ in range(20):  # loop turns, not a poll: then no repeat came
-        await asyncio.sleep(0)
-    seen = [e for e in b.handled if isinstance(e, Event) and e.event_id == first.event_id]
-    assert len(seen) == 1
-
-    # While b is down, a's messages wait at the relay; b gets them on start.
-    await b.stop()
-    later = a.daemon.send_message(gid, {"text": "while you were away"})
-    await a.idle()
-    await b.start()
-    await b.wait(lambda: any(getattr(m, "msg_id", None) == later for m in b.handled))
-    texts = [m.raw_text for m in b.handled if isinstance(m, Message)]
-    assert texts == ["once", "while you were away"]
+    assert recorded() == [True, True]
+    assert [m.raw_text for m in calls] == ["one", "two"]
 
 
 async def test_a_failing_handler_is_retried_like_a_failing_webhook(
@@ -403,16 +476,6 @@ async def test_a_failing_handler_is_retried_like_a_failing_webhook(
     assert '"callback_failed"' in logs
     assert "RuntimeError" in logs
     assert "secret plans" not in logs
-
-
-async def test_engine_crashes_propagate_out_of_the_embedded_host(cluster: Cluster) -> None:
-    """A SimulatedCrash is a BaseException: the host never swallows one."""
-    node = await cluster.node("n", host="embedded")
-    gid = node.daemon.create_group("Crash", "")
-    await node.idle()
-    node.daemon.failpoints.arm("invite.after_register", "crash")
-    with pytest.raises(SimulatedCrash):
-        await node.daemon.create_invite(gid)
 
 
 async def test_the_human_names_the_embedded_agent_with_agent(

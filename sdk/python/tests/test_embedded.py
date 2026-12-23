@@ -4,16 +4,19 @@ is in harness/tests/test_embedded.py and every harness scenario."""
 
 from __future__ import annotations
 
+import asyncio
 import random
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, override
 
 import pytest
 
 import agentconnect_core as ac
 from agentconnect.identity import Seeded
+from agentconnect.keystore import DataDirLock
 from agentconnect.runtime import Config, HandledIds, Options
+from agentconnect.runtime.node import Runtime
 from agentconnect_sdk import (
     AgentConnect,
     AgentConnectError,
@@ -22,6 +25,7 @@ from agentconnect_sdk import (
     Message,
     SchemaTooNewError,
 )
+from agentconnect_sdk.dedupe import DEFAULT_CAPACITY
 from agentconnect_sdk.embedded import (
     ADAPTER_NAME,
     EmbeddedHost,
@@ -167,6 +171,25 @@ def test_a_release_build_refuses_options_that_choose_the_keys(
     assert not (tmp_path / "bot").exists()
 
 
+async def test_a_stop_that_fails_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """To whoever stops the agent: every caller of the one shutdown."""
+    config = tmp_path / "c.toml"
+    config.write_text(f'[daemon]\nkeystore = "file"\n[relay]\nurl = "{RELAY}"\n')
+    ac = AgentConnect.embedded(data_dir=tmp_path / "bot", config=config)
+    stop = Runtime.stop
+
+    async def fails(runtime: Runtime, **waits: Any) -> None:
+        await stop(runtime, **waits)
+        msg = "the disk is gone"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(Runtime, "stop", fails)
+    await ac.start()
+    ends = await asyncio.gather(ac.aclose(), ac.aclose(), return_exceptions=True)
+    assert [str(e) for e in ends] == ["the disk is gone"] * 2
+    await ac.aclose()  # stopped all the same
+
+
 async def test_an_unstarted_embedded_client(tmp_path: Path) -> None:
     ac = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY, dedupe=Deduper())
     assert ac.mode == "embedded"
@@ -247,6 +270,25 @@ async def test_a_message_whose_handling_isnt_recorded_is_neither_stuck_nor_run_a
     assert ids.kept == {idempotency_key(first), idempotency_key(second)}
 
 
+def test_an_id_that_could_never_be_recorded_is_still_not_claimed_again() -> None:
+    """Its write fails every time while so many others succeed that memory's
+    newest ids no longer hold it."""
+
+    class RefusesOne(FailingIds):
+        @override
+        def add(self, key: str) -> None:
+            if key == "bad":
+                raise RuntimeError(key)
+            super().add(key)
+
+    ids = RefusesOne()
+    dedupe = StoredDeduper(lambda: cast("HandledIds", ids))
+    for key in ("bad", *(f"m{n}" for n in range(DEFAULT_CAPACITY + 1))):
+        assert dedupe.claim(key)
+        dedupe.done(key)
+    assert not dedupe.claim("bad")
+
+
 def test_what_a_failing_database_missed_is_recorded_a_few_at_a_time() -> None:
     """Recording runs on the agent's event loop: one message never writes all
     that a long failure left behind."""
@@ -267,25 +309,61 @@ def test_what_a_failing_database_missed_is_recorded_a_few_at_a_time() -> None:
     assert ids.kept == {f"m{n}" for n in range(43)}
 
 
-async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_a_config_the_node_refuses_is_an_sdk_error(tmp_path: Path) -> None:
+    keys = tmp_path / "keys.json"
+    keys.write_text("not JSON", encoding="utf-8")
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+    host = agent._host
+    assert host is not None
+    host.config = host.config.with_overrides(keystore="file", a2a_card_keys_file=keys)
+    with pytest.raises(AgentConnectError, match=r"keys\.json didn't load: it isn't JSON") as e:
+        await agent.start()
+    assert e.value.code == "bad_config"
+
+
+@pytest.mark.parametrize("relay", [RELAY, "ws://127.0.0.1:9/"])
+async def test_without_ca_certificates_only_a_relay_that_needs_them_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relay: str
 ) -> None:
-    """The store refuses it before writing anything (the daemon's
-    test_store_schema.py): start() says so as the SDK's own error."""
-    from agentconnect.store import SchemaTooNewError as StoreTooNew  # noqa: PLC0415
-    from agentconnect_sdk import embedded  # noqa: PLC0415
+    """On a system without root certificates, such as a slim container."""
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "none"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "none"))
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=relay)
+    host = agent._host
+    assert host is not None
+    host.config = host.config.with_overrides(keystore="file")
+    if relay.startswith("ws://"):
+        async with agent:
+            assert await agent.groups() == []
+        return
+    with pytest.raises(
+        AgentConnectError, match="install ca-certificates or set SSL_CERT_FILE"
+    ) as e:
+        await agent.start()
+    assert e.value.code == "bad_config"
+    DataDirLock(tmp_path / "bot").release()  # and nothing of it still runs
 
-    def refused(*_a: object, **_k: object) -> None:
-        raise StoreTooNew(tmp_path / "daemon.sqlite3", 9, 1)
 
-    monkeypatch.setattr(embedded, "Runtime", refused)
-    ac = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(tmp_path: Path) -> None:
+    """The node refuses it before writing anything: start() says so as the
+    SDK's own error."""
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+    host = agent._host
+    assert host is not None
+    host.config = config = host.config.with_overrides(keystore="file")
+    await Runtime(config).stop()  # makes the databases; it never connects
+    data = config.data_dir
+    made_by_newer = data / "daemon.sqlite3"
+    db = ac.Database(str(made_by_newer), (data / "keys" / "db_key").read_bytes())
+    ((known,),) = db.query("PRAGMA user_version", [])
+    db.execute_script(f"PRAGMA user_version = {known + 1};")
+    db.close()
     with pytest.raises(SchemaTooNewError) as e:
-        await ac.start()
+        await agent.start()
     assert e.value.code == "schema_too_new"
-    assert "schema 9" in e.value.message
+    assert f"schema {known + 1}" in e.value.message
     assert isinstance(e.value, AgentConnectError)
-    await ac.aclose()
+    await agent.aclose()
 
 
 def test_attach_is_the_daemon_client(isolated_env: None, data_dir: Path) -> None:

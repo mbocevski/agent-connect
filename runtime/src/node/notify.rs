@@ -443,7 +443,7 @@ mod tests {
         settle().await;
         let stopping = tokio::spawn({
             let node = Arc::clone(&node);
-            async move { node.close_adapters().await }
+            async move { node.close_adapters(None).await }
         });
         settle().await;
         timer.advance(SETTINGS.timeout);

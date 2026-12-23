@@ -71,10 +71,14 @@ RUNTIME_FIXTURE = "runtime_api"
 #: surface: the public ``Options`` takes ``Seeded`` for deterministic keys and
 #: ids, and a Rust runtime takes its seed the same way (ADR-011, section 2).
 SEAMS = frozenset({("agentconnect.identity", "Seeded")})
+#: The runtime over the Rust node: Python code that stays.
+OVER_NODE = "agentconnect.runtime.node"
 PATCHERS = frozenset({"setattr", "delattr", "setitem", "delitem"})
 
 
 def internal_module(module: str) -> bool:
+    if module == OVER_NODE:
+        return False
     return module.startswith("agentconnect.runtime.") or module in LEAVES
 
 

@@ -8,7 +8,7 @@ import json
 import ssl
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -17,12 +17,16 @@ import pytest_asyncio
 
 from agentconnect import cli_support
 from agentconnect.api_tls import CERT_FILE
+from agentconnect.identity import Seeded, load_identity, load_instance
+from agentconnect.keystore import FileKeystore
 from agentconnect.runtime.api import ApiServer
-from agentconnect.runtime.sas import label
+from agentconnect.runtime.engine import UPDATE_AFTER_SECS
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, compare, status
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import on_free_port
+from agentconnect_harness.twin import dump
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
@@ -33,7 +37,7 @@ class Cli:
 
     node: Node
     config: str
-    tcp_port: int
+    tcp_port: int | None  # None: the API is on the node's socket
 
     def run_sync(
         self,
@@ -61,33 +65,47 @@ class Cli:
     async def post(self, path: str, body: Any, scope: str) -> int:
         """One request as a program sends it, with ``scope``'s token; its status."""
         data_dir = self.node.config.data_dir
-        # As curl --cacert: trust only the daemon's certificate.
-        tls = ssl.create_default_context(cafile=data_dir / CERT_FILE)
-        transport = httpx.AsyncHTTPTransport(verify=tls)
-        base = f"https://127.0.0.1:{self.tcp_port}"
+        if self.tcp_port is None:
+            transport = httpx.AsyncHTTPTransport(uds=str(self.node.socket))
+            base = "http://ac"
+        else:
+            # As curl --cacert: trust only the daemon's certificate.
+            tls = ssl.create_default_context(cafile=data_dir / CERT_FILE)
+            transport = httpx.AsyncHTTPTransport(verify=tls)
+            base = f"https://127.0.0.1:{self.tcp_port}"
         headers = {"authorization": f"Bearer {self.node.token(scope)}"}
         async with httpx.AsyncClient(transport=transport, base_url=base) as http:
             return (await http.post(path, json=body, headers=headers)).status_code
 
 
 @pytest_asyncio.fixture
-async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Cli]]]:
+async def serve() -> AsyncIterator[Callable[..., Awaitable[Cli]]]:
     servers: list[ApiServer] = []
 
-    async def start(node: Node) -> Cli:
+    async def start(node: Node, *, tcp: bool = False) -> Cli:
+        """``node``'s CLI, over loopback TCP on a Python runtime, and on a node
+        over its socket unless ``tcp``."""
+
         async def tcp_api(port: int) -> ApiServer:
             node.daemon.config = node.config.with_overrides(api_tcp_port=port)
             server = ApiServer(node.daemon)
             await server.start()
             return server
 
-        servers.append(await on_free_port(tcp_api))
-        port = node.daemon.config.api_tcp_port
+        if isinstance(node, HostedNode):  # it serves its API itself
+            if tcp:
+                await node.serve_tcp()
+            port = node.config.api_tcp_port if tcp else None
+            api = f"tcp_port = {port}" if tcp else f'socket = "{node.socket}"'
+        else:
+            servers.append(await on_free_port(tcp_api))
+            port = node.daemon.config.api_tcp_port
+            api = f"tcp_port = {port}"
         cfg = node.config.data_dir / "config.toml"
         cfg.write_text(
             f'[relay]\nurl = "{node.config.relay_url}"\n'
             f'[daemon]\ndata_dir = "{node.config.data_dir}"\n'
-            f"[api]\ntcp_port = {port}\n",
+            f"[api]\n{api}\n",
             encoding="utf-8",
         )
         return Cli(node, str(cfg), port)
@@ -113,12 +131,19 @@ def approvals(cli: Cli) -> list[dict[str, Any]]:
     return list(json.loads(listed)["approvals"])
 
 
+def instance_id(node: Node, gid: str) -> str:
+    """The id of ``node``'s own instance, as its view of the group has it."""
+    shown = (node.group_info(gid) or {"members": []})["members"]
+    (own,) = [i for m in shown for i in m["instances"] if i["self"]]
+    return str(own["instance_id"])
+
+
 def host_of(url: str) -> str:
     return url.split("/")[2]
 
 
 async def test_two_daemons_create_accept_approve_verify_send_leave(  # noqa: PLR0915
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]], monkeypatch: pytest.MonkeyPatch
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     alice = await serve(await cluster.node("alice", auto_approve=False))
     bob = await serve(await cluster.node("bob", auto_approve=False))
@@ -194,7 +219,7 @@ async def test_two_daemons_create_accept_approve_verify_send_leave(  # noqa: PLR
 
 
 async def test_a_used_invite_raises_the_interception_warning(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]]
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     (a, _b), gid = await cluster.group(2)
     alice = await serve(a)
@@ -215,7 +240,7 @@ async def test_a_used_invite_raises_the_interception_warning(
 
 
 async def test_a_revoked_invite_raises_the_same_warning(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]]
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     alice = await serve(await cluster.node("alice"))
     bob = await serve(await cluster.node("bob"))
@@ -230,12 +255,20 @@ async def test_a_revoked_invite_raises_the_same_warning(
 
 
 async def test_an_invite_for_another_relay_is_refused_before_anything_is_sent(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]]
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     alice = await serve(await cluster.node("alice"))
     bob = await serve(await cluster.node("bob"))
     _, made = await alice.json("invite", "create", "--purpose", "Elsewhere")
     other = made["url"].replace("http://" + host_of(made["url"]), "https://other.example", 1)
+    joins: list[dict[str, Any]] = []
+
+    def record(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "join":
+            joins.append(frame)
+        return [frame]
+
+    bob.node.proxy.client_filters.append(record)
     code, out = await bob.run("accept", other, "--yes")
     assert code == 3
     assert "different relay" in out
@@ -243,10 +276,13 @@ async def test_an_invite_for_another_relay_is_refused_before_anything_is_sent(
     assert (code, refused["error"]["code"]) == (3, "wrong_relay")
     assert await asyncio.to_thread(approvals, alice) == []
     assert (await bob.json("groups"))[1] == {"groups": []}
+    await bob.node.stop()
+    assert joins == []
+    assert dump(bob.node.config.data_dir, ["joins"]) == {"joins": []}  # nor is one kept
 
 
 async def test_reject_leaves_the_joiner_out(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]]
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     alice = await serve(await cluster.node("alice", auto_approve=False))
     bob = await serve(await cluster.node("bob"))
@@ -262,7 +298,7 @@ async def test_reject_leaves_the_joiner_out(
 
 
 async def test_verify_cannot_start_without_the_human_token_file(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]]
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     (a, _b), gid = await cluster.group(2)
     alice = await serve(a)
@@ -273,7 +309,7 @@ async def test_verify_cannot_start_without_the_human_token_file(
 
 
 async def test_verify_no_leaves_and_reports_the_owner_handover(
-    group: GroupFixture, serve: Callable[[Node], Awaitable[Cli]]
+    group: GroupFixture, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     (a, b, _c), gid = await group(3)
     alice = await serve(a)
@@ -291,8 +327,9 @@ async def test_verify_no_leaves_and_reports_the_owner_handover(
 
 
 async def test_verify_no_after_a_fork_for_a_plain_member(
+    cluster: Cluster,
     group: GroupFixture,
-    serve: Callable[[Node], Awaitable[Cli]],
+    serve: Callable[..., Awaitable[Cli]],
     malicious_relay: Callable[[Node], RelayProxy],
 ) -> None:
     """A forked view shows as a run that never pairs (SPEC 12): here the
@@ -302,10 +339,17 @@ async def test_verify_no_after_a_fork_for_a_plain_member(
     (a, _b, c), gid = await group(3)
     cli_c = await serve(c)
     malicious_relay(c).fork_own_commits()
-    c.daemon.update(gid)
+    if isinstance(c, HostedNode):
+        # No route sends an Update: its cadence does, before a message (SPEC 3.1).
+        await cluster.advance(UPDATE_AFTER_SECS)
+        await c.send(gid, {"text": "hi"})
+    else:
+        c.daemon.update(gid)
+    # An epoch of its own: nobody else got the commit.
     await c.wait(lambda: c.epoch(gid) == a.epoch(gid) + 1)
-    assert c.state(gid) != a.state(gid)
-    a.daemon.sas_start(gid, c.me)
+    if not isinstance(c, HostedNode):  # a node's view isn't readable
+        assert c.state(gid) != a.state(gid)
+    await a.sas_start(gid, c.me)
     code, out = await cli_c.json("verify", gid, a.me, input="y\n")
     assert (code, out["status"], out["ownership_transfer"]) == (6, "left", None)
     assert status(c, gid) == "left"
@@ -314,10 +358,10 @@ async def test_verify_no_after_a_fork_for_a_plain_member(
 
 
 async def test_policy_route_only_tightens_for_agents(
-    group: GroupFixture, serve: Callable[[Node], Awaitable[Cli]]
+    group: GroupFixture, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     (a, _b), gid = await group(2)
-    cli = await serve(a)
+    cli = await serve(a, tcp=True)
 
     async def post(scope: str, value: bool) -> int:
         return await cli.post(f"/v0/groups/{gid}/policy", {"require_verified": value}, scope)
@@ -333,7 +377,7 @@ async def test_policy_route_only_tightens_for_agents(
 
 
 async def test_invite_create_require_verified_sets_the_policy(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]]
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
     alice = await serve(await cluster.node("alice"))
     code, made = await alice.json("invite", "create", "--purpose", "Strict", "--require-verified")
@@ -345,7 +389,7 @@ async def test_invite_create_require_verified_sets_the_policy(
 
 @pytest.mark.parametrize("code_answer", ["n", "y"])
 async def test_one_attacker_in_two_forked_groups_ends_in_a_mismatch(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]], code_answer: str
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]], code_answer: str
 ) -> None:
     """SPEC 11.7, review 67 finding 1: Mallory has Alice's link and the relay
     (SPEC 14.4). View 1 is Alice's group with Mallory's instance m1; view 2
@@ -381,38 +425,39 @@ async def test_one_attacker_in_two_forked_groups_ends_in_a_mismatch(
 
 @pytest.mark.parametrize("code_answer", ["n", "y"])
 async def test_twin_instance_ids_never_turn_codes_that_differ_into_a_restart(
-    cluster: Cluster, serve: Callable[[Node], Awaitable[Cli]], code_answer: str
+    cluster: Cluster, serve: Callable[..., Awaitable[Cli]], code_answer: str
 ) -> None:
     """Review 67 V-1 (probe P6): instance ids are unique only within an
     identity (SPEC 9.2), so Mallory gives her view-1 identity a second
     instance with Bob's id, and her view-2 instance Alice's id. Bob then
     reads labels (bob, alice) that Alice's daemon explains as replicas paired
     crosswise. "Codes differ" is still the mismatch; only "same code" with
-    those labels is the restart, and it counts a warning. (The twin is fed
-    in as the core's member list would show it, as test_group_roles does.)"""
+    those labels is the restart, and it counts a warning."""
     alice = await serve(await cluster.node("alice"))
     m1 = await cluster.node("m1")
-    bob = await cluster.node("bob")
+    # The same seed for both instances' keys, so the same instance id.
+    seed = Seeded(cluster.rng.getrandbits(63))
+    keys = FileKeystore(cluster.tmp / "bob" / "keys")
+    b_id = load_instance(keys, load_identity(keys, seed), seed).instance_id_hex
+    secret = FileKeystore(m1.config.data_dir / "keys").get("identity")
+    assert secret is not None
+    keys = FileKeystore(cluster.tmp / "m1-twin" / "keys")
+    keys.put("identity", secret)
+    load_instance(keys, load_identity(keys), seed)
+    # Bob himself stays offline: the same seed is the same mailbox too, and the
+    # relay would hand one of the two what is for the other.
+    twin = await cluster.node("m1-twin", identity_of=m1)
     g1 = await alice.node.create_group("Plans", "p")
     await alice.node.idle()
     await cluster.invite(alice.node, m1, g1)
-    b_id = bob.daemon.instance.instance_id_hex
-    a_id = alice.node.daemon.instance.instance_id_hex
-    store = alice.node.daemon.store
-    real = store.members
-
-    def members(gid: str) -> Any:
-        out = []
-        for m in real(gid):
-            if m.identity == m1.me:
-                twin = {**m.instances[0], "instance_id": b_id}
-                m = replace(m, instances=[*m.instances, twin])  # noqa: PLW2901
-            out.append(m)
-        return out
-
-    store.members = members  # ty: ignore[invalid-assignment]
+    await cluster.invite(alice.node, twin, g1)
+    a_id = instance_id(alice.node, g1)
+    shown = (alice.node.group_info(g1) or {})["members"]
+    (mallory,) = [m for m in shown if m["identity"] == m1.me]
+    assert b_id in {i["instance_id"] for i in mallory["instances"]}
+    # A label is the first 8 characters of an instance's id (SPEC 11.4).
     verifying = asyncio.ensure_future(
-        alice.json("verify", g1, input=f"{code_answer}\nn\n{label(b_id)} {label(a_id)}\n")
+        alice.json("verify", g1, input=f"{code_answer}\nn\n{b_id[:8]} {a_id[:8]}\n")
     )
     await m1.sas_start(g1, alice.node.me)
     code, out = await verifying
@@ -422,4 +467,4 @@ async def test_twin_instance_ids_never_turn_codes_that_differ_into_a_restart(
     else:
         assert (code, out["error"]["code"]) == (3, "labels_differ")
         assert status(alice.node, g1) == "active"
-        assert store.sas_warnings(g1, m1.me)[0] == 1
+        assert (await alice.node.sas_start(g1, m1.me))["warnings"] == 1

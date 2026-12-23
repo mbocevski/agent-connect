@@ -20,23 +20,23 @@ from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.cli_json import SCHEMAS
 from agentconnect.config import load_config
 from agentconnect.runtime.api import ApiServer
-from agentconnect.runtime.engine import DaemonError
 from agentconnect.shapes import conforms
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.relay import on_free_port
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
 
-def config_for(data_dir: Path, relay_url: str, tcp_port: int = 0) -> Path:
+def config_for(data_dir: Path, relay_url: str, api: str = "") -> Path:
     """A config.toml for the CLI on ``data_dir`` (file keystore, as the harness)."""
     data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = data_dir.parent / f"{data_dir.name}.toml"
     path.write_text(
         f'[relay]\nurl = "{relay_url}"\n'
         f'[daemon]\ndata_dir = "{data_dir}"\nkeystore = "file"\n'
-        f"[api]\ntcp_port = {tcp_port}\n",
+        f"[api]\n{api}\n",
         encoding="utf-8",
     )
     return path
@@ -54,6 +54,12 @@ def data(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e.data for e in node.adapter.unique_events() if e.type == kind]
 
 
+async def instance(node: Node) -> str:
+    if isinstance(node, HostedNode):
+        return str((await node.status())["instance_id"])
+    return instance_of(node)
+
+
 def instance_of(node: Node) -> str:
     return node.daemon.instance.instance_id_hex
 
@@ -64,6 +70,11 @@ async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Path]]]:
     servers: list[ApiServer] = []
 
     async def start(node: Node) -> Path:
+        if isinstance(node, HostedNode):  # it serves its API itself
+            return config_for(
+                node.config.data_dir, node.config.relay_url, f'socket = "{node.socket}"'
+            )
+
         async def tcp_api(port: int) -> ApiServer:
             node.daemon.config = node.config.with_overrides(api_tcp_port=port)
             server = ApiServer(node.daemon)
@@ -73,7 +84,7 @@ async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Path]]]:
         server = await on_free_port(tcp_api)
         servers.append(server)
         port = node.daemon.config.api_tcp_port
-        return config_for(node.config.data_dir, node.config.relay_url, port)
+        return config_for(node.config.data_dir, node.config.relay_url, f"tcp_port = {port}")
 
     yield start
     for s in servers:
@@ -93,8 +104,6 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     token, and X2 joins: every member reports `instance_joined`. X then
     removes X2 with `remove --instance`: `instance_removed`."""
     (a, x, c), gid = await group(3)
-    with pytest.raises(DaemonError, match="does not let this identity invite"):
-        await x.daemon.create_invite(gid)
     source = config_for(x.config.data_dir, x.config.relay_url)
     export = cluster.tmp / "x.export"
 
@@ -103,11 +112,12 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     assert (code, out["error"]["code"]) == (2, "runtime_running")
     assert not export.exists()
 
+    me = x.me
     await stopped(x)
     code, made = await asyncio.to_thread(cli, source, "identity", "export", "--out", str(export))
     assert code == 0, made
     assert conforms(made, SCHEMAS["identity export"])
-    assert (made["identity"], made["file"]) == (x.me, str(export))
+    assert (made["identity"], made["file"]) == (me, str(export))
     assert export.stat().st_mode & 0o777 == 0o600
     assert made["code"] not in export.read_text(encoding="utf-8")
     # A copied data directory is not a replica: the import refuses it.
@@ -128,11 +138,14 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     assert code == 0, imported
     assert conforms(imported, SCHEMAS["identity import"])
     assert imported["identity"] == x.me
-    assert imported["instance_id"] != instance_of(x)
+    assert imported["instance_id"] != await instance(x)
     x2 = await cluster.node("x2", data_dir=target)
-    assert (x2.me, instance_of(x2)) == (x.me, imported["instance_id"])
+    assert (x2.me, await instance(x2)) == (x.me, imported["instance_id"])
 
     x_cli = await serve(x)
+    code, out = await asyncio.to_thread(cli, x_cli, "invite", "create", "--group", gid)
+    assert code != 0
+    assert "does not let this identity invite" in out["error"]["message"]
     agent = ApiClient(load_config(x_cli), human=False)
     with pytest.raises(ApiClientError) as refused:
         await asyncio.to_thread(
@@ -157,26 +170,23 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
     assert code == 0, invite
     assert conforms(invite, SCHEMAS["invite create"])
     assert (invite["replica"], invite["instance"]) == (True, imported["instance_id"])
-    assert x.daemon.store.invite(invite["invite_id"])["replica"] is True  # ty: ignore[not-subscriptable]
 
-    await x2.daemon.accept_invite(invite["url"])
+    await x2.accept_invite(invite["url"])
     await converged([a, x, c, x2], gid)
-    for n in (a, x, c):
-        assert data(n, "instance_joined") == [
-            {"identity": x.me, "instance_id": instance_of(x2), "by": x.me}
-        ]
+    joined = [{"identity": x.me, "instance_id": imported["instance_id"], "by": x.me}]
+    for n in (a, x, c):  # told once the change is in, so after the group agrees
+        await n.wait(lambda n=n: data(n, "instance_joined") == joined)
         assert [d["identity"] for d in data(n, "member_joined")].count(x.me) <= 1
 
     code, removed = await asyncio.to_thread(
-        cli, x_cli, "remove", gid, x.me, "--instance", instance_of(x2), "--yes"
+        cli, x_cli, "remove", gid, x.me, "--instance", imported["instance_id"], "--yes"
     )
     assert code == 0, removed
     await x2.wait(lambda: status(x2, gid) == "removed")
     await converged([a, x, c], gid)
+    gone = [{"identity": x.me, "instance_id": imported["instance_id"], "by": x.me}]
     for n in (a, x, c):
-        assert data(n, "instance_removed") == [
-            {"identity": x.me, "instance_id": instance_of(x2), "by": x.me}
-        ]
+        await n.wait(lambda n=n: data(n, "instance_removed") == gone)
         assert data(n, "member_removed") == []
 
 

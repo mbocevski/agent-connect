@@ -56,6 +56,7 @@ from agentconnect.runtime.errors import error_reply
 from agentconnect.sockets import bind_path
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.python_nodes import PythonEmbeddedHost, PythonRuntime
@@ -64,7 +65,6 @@ from agentconnect_harness.rust_node import POLL as RUST_POLL
 from agentconnect_harness.rust_node import ApiCallError, RustNode, socket_request
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk import Event as SdkEvent
-from agentconnect_sdk.embedded import EmbeddedHost
 
 WAIT = 8.0  # real-time guard for every wait; nothing sleeps
 # How far a wait for a delivery lets the shared clock run to a retry the
@@ -372,8 +372,7 @@ class Node:
         if not isinstance(tap, EmbeddedTap):
             msg = "an embedded node records through an EmbeddedTap"
             raise TypeError(msg)
-        embedded = PythonEmbeddedHost if self.on_python else EmbeddedHost
-        host = embedded(
+        host = PythonEmbeddedHost(
             self.config,
             extra_adapters=self._extra_adapters(),
             wrap=tap.attach,
@@ -394,7 +393,7 @@ class Node:
         if host.runtime is None:  # pragma: no cover - start sets it
             msg = "the embedded runtime did not start"
             raise RuntimeError(msg)
-        self.sdk, self.runtime = sdk, host.runtime
+        self.sdk, self.runtime = sdk, cast("shipped.Runtime", host.runtime)
         ready = asyncio.Event()
         self._serving = asyncio.ensure_future(sdk.serve(ready=ready))
         await asyncio.wait_for(ready.wait(), WAIT)
@@ -1001,7 +1000,7 @@ class Cluster:
         await proxy.start()
         data_dir = data_dir or self.tmp / name
         if identity_of is not None:
-            secret = identity_of.daemon.keystore.get("identity")
+            secret = FileKeystore(identity_of.config.data_dir / "keys").get("identity")
             if secret is None:
                 msg = "the original node has no identity"
                 raise RuntimeError(msg)
@@ -1018,6 +1017,25 @@ class Cluster:
             **overrides,
         )
         chosen = host or self.host
+        if chosen == "embedded" and not self.python_nodes:
+            hosted = HostedNode(
+                name,
+                {},
+                data_dir,
+                proxy,
+                self.clock,
+                self.rng.getrandbits(63),
+                host=chosen,
+                peers=self.nodes,
+                recording=recorder(chosen),
+                python_adapter=True,
+                config=config,
+                make_adapters=make_adapters,
+                options=options or {},
+            )
+            await hosted.start()
+            self.nodes.append(cast("Node", hosted))
+            return cast("Node", hosted)
         node = Node(
             name,
             config,

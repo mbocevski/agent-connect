@@ -973,19 +973,24 @@ impl Node {
     /// the flush short cancels its stop, then awaits another. Cancelling
     /// one that only waits changes nothing for the stop under way.
     ///
-    /// Raises `ValueError` for a `flush` that is no length of time; none is
-    /// waited for at 0 or below.
-    #[pyo3(signature = (*, flush=STOP_FLUSH.as_secs_f64()))]
-    fn stop<'py>(&self, py: Python<'py>, flush: f64) -> PyResult<Bound<'py, PyAny>> {
+    /// The Python adapters' calls still running after that get `grace`
+    /// seconds to finish before they are cancelled (`None`: the node's own
+    /// 5 s): 0 for a host that has waited for its handlers itself.
+    ///
+    /// Raises `ValueError` for a `flush` or `grace` that is no length of
+    /// time; none is waited for at 0 or below.
+    #[pyo3(signature = (*, flush=STOP_FLUSH.as_secs_f64(), grace=None))]
+    fn stop<'py>(
+        &self,
+        py: Python<'py>,
+        flush: f64,
+        grace: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         // Refused before anything is taken: the node goes on.
-        let flush = if flush <= 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::try_from_secs_f64(flush)
-                .map_err(|_| PyValueError::new_err("flush must be a number of seconds"))?
-        };
+        let flush = seconds("flush", flush)?;
+        let grace = grace.map(|g| seconds("grace", g)).transpose()?;
         let (waiting, cancelled) = oneshot::channel::<()>();
-        let ended = self.begin_stop(py, flush, cancelled);
+        let ended = self.begin_stop(py, flush, grace, cancelled);
         crate::exit::future_into_py(py, async move {
             let _waiting = waiting; // dropped with this future: cancelled
             stop_ended(ended).await
@@ -1146,6 +1151,7 @@ impl Node {
         &self,
         py: Python<'_>,
         flush: Duration,
+        grace: Option<Duration>,
         cancelled: oneshot::Receiver<()>,
     ) -> watch::Receiver<bool> {
         // Both taken under the server's lock, as `serve` reads them.
@@ -1196,9 +1202,9 @@ impl Node {
             }
             if let Some(node) = node {
                 #[cfg(feature = "test-hooks")]
-                stop_test_node(node, manual).await;
+                stop_test_node(node, manual, grace).await;
                 #[cfg(not(feature = "test-hooks"))]
-                stopped(node).await;
+                stopped(node, grace).await;
             }
             // Its handlers have stopped, or were given up on by the gate's
             // deadlines: the dispatcher's thread ends and is joined, off the
@@ -1220,7 +1226,7 @@ impl Node {
             boundary.leave();
         }
         let (_, cancelled) = oneshot::channel();
-        self.begin_stop(py, Duration::ZERO, cancelled);
+        self.begin_stop(py, Duration::ZERO, None, cancelled);
     }
 
     /// Start the node, for `start` and `start_with_adapters`: with
@@ -1407,10 +1413,19 @@ fn stopped_error() -> PyErr {
     PyRuntimeError::new_err("the node is stopped")
 }
 
+/// A length of time a host gives in seconds; none at 0 or below.
+fn seconds(name: &str, given: f64) -> PyResult<Duration> {
+    if given <= 0.0 {
+        return Ok(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(given)
+        .map_err(|_| PyValueError::new_err(format!("{name} must be a number of seconds")))
+}
+
 /// Stop `node` and wait until nothing holds it: its databases close and the
 /// lock goes with the last reference.
-async fn stopped(node: Arc<Native>) {
-    node.stop().await;
+async fn stopped(node: Arc<Native>, grace: Option<Duration>) {
+    node.stop_within(grace).await;
     drop(node);
 }
 
@@ -1447,10 +1462,11 @@ async fn flush_test_node(
 async fn stop_test_node(
     node: Arc<Native>,
     manual: Option<Arc<agentconnect_runtime::platform::ManualTimer>>,
+    grace: Option<Duration>,
 ) {
     match manual {
-        Some(manual) => manual.drive(stopped(node), DRIVE_TICK).await,
-        None => stopped(node).await,
+        Some(manual) => manual.drive(stopped(node, grace), DRIVE_TICK).await,
+        None => stopped(node, grace).await,
     }
 }
 
@@ -1478,9 +1494,9 @@ impl Drop for Node {
                     #[cfg(feature = "test-hooks")]
                     drop_gate::wait();
                     #[cfg(feature = "test-hooks")]
-                    rt().block_on(stop_test_node(node, manual));
+                    rt().block_on(stop_test_node(node, manual, None));
                     #[cfg(not(feature = "test-hooks"))]
-                    rt().block_on(stopped(node));
+                    rt().block_on(stopped(node, None));
                 });
             });
         }

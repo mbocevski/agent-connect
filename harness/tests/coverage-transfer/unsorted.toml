@@ -19,3 +19,87 @@ status = "unreviewed"
 covered_by = []
 candidates = []
 note = ""
+
+["test_embedded_killed.py::test_the_runtime_logs_to_the_agents_stderr"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "testdata/runtime-agent-card.json",
+    "testdata/runtime-agent-card-sig.json",
+    "runtime/src/isolation/tests.rs::the_main_socket_admits_the_runtime_the_agents_and_the_humans_only",
+]
+note = ""
+
+["test_python_nodes.py::test_a_scenarios_name_says_which_runtime_its_nodes_run"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/data_dir_lock.rs::the_lock_is_one_runtimes_and_says_whose",
+    "harness/tests/test_rust_marks.py::test_scenario",
+    "runtime/src/node.rs::the_node_reads_the_keystore_it_opened_with",
+]
+note = ""
+
+["test_python_nodes.py::test_a_switched_host_reaches_only_the_scenarios_about_it"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_rust_marks.py::test_scenario",
+    "runtime/tests/node_api_knocks.rs::only_the_human_reaches_the_claim_routes",
+    "harness/tests/test_runtime_over_node.py::test_a_message_and_its_events_reach_the_hosts_adapter",
+]
+note = ""
+
+["test_python_nodes.py::test_every_scenario_about_a_host_is_there"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_rust_marks.py::test_scenario",
+    "harness/tests/test_runtime_over_node.py::test_a_message_and_its_events_reach_the_hosts_adapter",
+    "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
+]
+note = ""
+
+["test_python_nodes.py::test_no_scenario_about_a_host_runs_on_the_harness_own_nodes"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/tests/node.rs::a_started_node_runs_its_inbound_worker",
+    "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
+    "runtime/src/node/floor.rs::the_host_answers_for_the_node",
+]
+note = ""
+
+["test_sdk_stop.py::test_a_handler_that_answered_but_didnt_finish_answers_again"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "runtime/src/node/api/listing/tests.rs::a_withdrawal_is_answered_as_the_python_answers_it",
+    "runtime/src/node/deliveries/tests.rs::a_handler_the_stop_waits_for_can_still_send_its_answer",
+    "runtime/src/node/deliveries/tests.rs::a_driven_stop_ends_with_a_handler_that_never_answers",
+]
+note = ""
+
+["test_sdk_stop.py::test_an_answer_refused_while_the_node_stops_comes_once_after_the_next_start"]
+area = "unsorted"
+why = "not wired"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_rust_host.py::test_an_answer_given_while_the_node_stops_goes_out_once_after_the_next_start",
+    "runtime/src/node/listing.rs::the_listings_start_once_with_the_node",
+    "runtime/src/node/recover.rs::a_restarted_node_has_recovered_once_it_starts",
+]
+note = ""

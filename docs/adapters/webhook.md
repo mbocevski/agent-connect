@@ -221,9 +221,13 @@ one can arrive again, so a receiver must do its work once per id.
   takes longer to answer than that, the daemon sends the message again while
   the first call is still running. The SDK answers `503` to such a repeat and
   runs your handler once.
+  `sdk.handler_timeout_secs` doesn't shorten a message's request. An event's
+  request ends at whichever of the two limits is shorter.
 - **Shutdown.** Stopping the daemon cancels a request in flight. The
   message stays unacknowledged and is sent again after the restart, and the
   daemon stops even if it is interrupted again while the adapters close.
+  The local API stops with the daemon, so your agent may not reach it with
+  an answer then. Send the answer again once the daemon runs.
 
 ## Send
 

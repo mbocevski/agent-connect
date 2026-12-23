@@ -100,7 +100,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 pytest.mark.xfail(strict=True, reason=f"rust: {_pending_reason(item, pending)}")
             )
         elif (
-            _host_of(item) == "rust" and item.get_closest_marker("rust_wired") is None
+            _host_of(item) == "rust"
+            and not _is_contract_test(item)  # its Rust runtime is there
+            and item.get_closest_marker("rust_wired") is None
         ) or item.get_closest_marker("differential") is not None:
             # A file not wired to the rust node yet: expected to fail, and
             # only for the missing runtime: another failure, or a pass, shows.
@@ -131,6 +133,11 @@ def _pending_reason(item: pytest.Item, marker: pytest.Mark) -> str:
         msg = "rust_pending needs one reason: the difference or port it waits on"
         raise pytest.UsageError(msg)
     return str(marker.args[0])
+
+
+def _is_contract_test(item: pytest.Item) -> bool:
+    callspec = getattr(item, "callspec", None)
+    return callspec is not None and "runtime_api" in callspec.params
 
 
 def _host_of(item: pytest.Item) -> str | None:
@@ -206,13 +213,11 @@ RUNTIMES = ("python", "rust")
 @pytest.fixture(params=RUNTIMES)
 def runtime_api(request: pytest.FixtureRequest) -> ModuleType:
     """The public surface of the runtime under test (``agentconnect.runtime``
-    for the Python runtime), for a contract test in daemon/tests: it reads
-    ``Runtime``, ``AgentApi`` and the rest from here, never from the Python
-    runtime's modules. ``rust`` is expected to fail until ADR-011 ports the
-    runtime."""
-    if request.param == "rust":
-        raise RustRuntimeMissingError
-    return importlib.import_module("agentconnect.runtime")
+    for the Python runtime, ``agentconnect.runtime.node`` for the Rust one),
+    for a contract test in daemon/tests: it reads ``Runtime``, ``AgentApi``
+    and the rest from here, never from the Python runtime's modules."""
+    module = "agentconnect.runtime.node" if request.param == "rust" else "agentconnect.runtime"
+    return importlib.import_module(module)
 
 
 @pytest.fixture

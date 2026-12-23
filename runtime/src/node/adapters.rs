@@ -445,11 +445,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(())
     }
 
-    /// Close the runners, if they run: the hand-overs under way get the
-    /// grace to finish, then are cancelled. Whether every handler stopped.
-    pub(super) async fn close_adapters(&self) -> bool {
+    /// Close the runners, if they run: the hand-overs under way get `grace`
+    /// (`None`: the cancel grace) to finish, then are cancelled. Whether
+    /// every handler stopped.
+    pub(super) async fn close_adapters(&self, grace: Option<Duration>) -> bool {
         match self.adapters.running.get() {
-            Some(running) => running.gate.close(running.grace, &running.handlers).await,
+            Some(running) => {
+                let grace = grace.unwrap_or(running.grace);
+                running.gate.close(grace, &running.handlers).await
+            }
             None => true,
         }
     }

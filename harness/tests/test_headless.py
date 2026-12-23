@@ -7,6 +7,8 @@ stream consumer. Replies go back through the local API with the agent token.
 from __future__ import annotations
 
 import asyncio
+import json
+import random
 import secrets
 from pathlib import Path
 from typing import Any
@@ -16,9 +18,14 @@ import pytest
 
 from agentconnect.adapter import Delivery
 from agentconnect.adapter import Event as AdapterEvent
+from agentconnect.relay import b64, unb64
 from agentconnect.sse import SseAdapter
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.headless import Headless, headless
+from agentconnect_harness.hosted_node import HostedNode
+from agentconnect_harness.rust_node import socket_request
+from agentconnect_harness.twin import dump
 from agentconnect_sdk import AgentConnect, AgentConnectError, Event, Group, Message, TaskState
 
 
@@ -217,7 +224,10 @@ async def test_sse_streams_resume_after_a_disconnect(
 
     # Nobody listens: the daemon keeps m3 in its queue and retries.
     await say(alice, gid, "m3")
-    await bob.node.wait(lambda: bob.node.runtime.status()["inbox_pending"] == 1)
+    if not isinstance(
+        bob.node, HostedNode
+    ):  # there it may still go to the closed stream, for the resume
+        await bob.node.wait(lambda: bob.node.runtime.status()["inbox_pending"] == 1)
     stream = asyncio.create_task(bob.sdk.stream())  # resumes with Last-Event-ID
     await bob.listening(1)
     await advance_until(cluster.advance, 300, lambda: len(handled) == 3)
@@ -382,6 +392,10 @@ async def test_a_wrong_token_is_refused(cluster: Cluster, sockdir: Path) -> None
     await bob.close()
 
 
+# It publishes on the Python stream hub itself. On the node, Rust tests cover it: the
+# hub in a_subscriber_waits_for_its_next_item_and_ends_once_it_overflowed, the
+# connection in a_client_that_stops_reading_loses_its_stream_at_the_write_deadline.
+@pytest.mark.hosts("daemon")
 async def test_a_stream_too_slow_to_keep_up_is_ended_for_a_resume(
     cluster: Cluster, sockdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -456,10 +470,16 @@ async def test_nothing_is_written_to_the_feed_without_the_sse_adapter(
 
     await say(alice, gid, "hello")
     await asyncio.wait_for(handled.wait(), WAIT)
-    assert bob.node.daemon.store.feed_since(0) == []
-    assert bob.node.daemon.store.feed_last() == 0
-    assert alice.daemon.store.feed_last() == 0
     await bob.close()
+    # Read once both have stopped: every audience's feed, and the ids it ever gave.
+    for node in (bob.node, alice):
+        await node.stop()
+        kept = dump(node.config.data_dir, ["feed", "feed_restricted", "sqlite_sequence"])
+        assert kept["feed"] == kept["feed_restricted"] == []
+        assert not {r["name"] for r in kept["sqlite_sequence"]} & {
+            "feed",
+            "feed_restricted",
+        }
 
 
 async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
@@ -529,20 +549,99 @@ async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
     await bob.close()
 
 
+CARD: dict[str, Any] = {
+    "name": "Release planner",
+    "description": "Plans release trains.",
+    "version": "1.0.0",
+    "defaultInputModes": ["text/plain"],
+    "defaultOutputModes": ["text/plain"],
+    "skills": [{"id": "plan", "name": "Planning", "description": "Plans.", "tags": ["planning"]}],
+}
+
+
+async def ask(h: Headless, method: str, path: str, body: Any = None) -> dict[str, Any]:
+    """``h``'s human calls its local API."""
+    status, answer = await socket_request(h.socket, method, path, body, token=h.node.token())
+    assert status == 200, (path, answer)
+    return answer
+
+
+def keep_commits(h: Headless) -> list[dict[str, Any]]:
+    """The relay keeps ``h``'s commits and answers none: the frames kept."""
+    kept: list[dict[str, Any]] = []
+
+    def client(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "send" and (frame.get("env") or {}).get("kind") == "commit":
+            kept.append(frame)
+            return []
+        return [frame]
+
+    h.node.proxy.client_filters.append(client)
+    return kept
+
+
+def from_ahead(env: dict[str, Any], rng: random.Random) -> dict[str, Any]:
+    """An application message a malicious relay makes up from this commit's
+    envelope: sealed, its MLS header says, in the epoch after the group's."""
+    ct = bytearray(unb64(env["ct"]))
+    # RFC 9420 section 6: version, wire format (2: a private message), the
+    # group id with its length, the epoch, the content type (1: application).
+    assert ct[2:4] == b"\x00\x02"
+    at = 5 + ct[4]
+    epoch = int.from_bytes(ct[at : at + 8], "big") + 1
+    ct[at : at + 9] = epoch.to_bytes(8, "big") + b"\x01"
+    return {
+        **env,
+        "kind": "application",
+        "epoch": epoch,
+        "sender": b64(rng.randbytes(16)),
+        "msg_id": b64(rng.randbytes(16)),
+        "ct": b64(bytes(ct)),
+    }
+
+
+async def approved_knock(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, h: Headless, sockdir: Path
+) -> str:
+    """Another node knocks on ``h``'s listing and ``h``'s human approves it:
+    the new group's id. The group is hidden from the agent until the knocker
+    is in, so for good when the relay keeps the commit that adds it."""
+    name = f"h{rng.getrandbits(48):012x}"
+    token = json.loads(directory.token(name, h.node.me, int(cluster.clock.now().timestamp())))
+    request = {"directory": directory.host, "card": CARD, "token": token}
+    shown = await ask(h, "POST", "/v0/listing/preview", request)
+    request["content_sha256"] = shown["content_sha256"]
+    published = await ask(h, "POST", "/v0/listing/publish", request)
+    assert published["state"] == "published"
+    k = await cluster.node(
+        "knocker", serve_api=True, data_dir=sockdir / "knocker", directories=(directory.config,)
+    )
+    await k.api("POST", "/v0/knocks", {"listing": f"{directory.host}/a/{name}"}, scope="agent")
+    async with asyncio.timeout(WAIT):
+        while not (waiting := (await ask(h, "GET", "/v0/approvals"))["approvals"]):  # noqa: ASYNC110 - only the human's route says it
+            await asyncio.sleep(0.02)
+    approved = await ask(h, "POST", f"/v0/approvals/{waiting[0]['request_id']}/approve", {})
+    return str(approved["group_id"])
+
+
 async def test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams(
-    cluster: Cluster, sockdir: Path
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, sockdir: Path
 ) -> None:
     """SR-32: an approved knock's group is hidden from the agent until the
     knocker is in (docs/discovery.md). The agent's status doesn't count it
     or list it as out of sync, and an event stream for it is `404
     not_found`, as for a group that doesn't exist. The human sees it."""
-    h = await headless(cluster, "hide", sockdir, mode="sse")
-    gid = h.node.daemon.create_group("Knocked", "")
-    await h.node.idle()
-    h.node.daemon.store.update_group(gid, hidden=True, out_of_sync=True)
+    h = await headless(cluster, "hide", sockdir, mode="sse", directories=(directory.config,))
+    commits = keep_commits(h)
+    gid = await approved_knock(cluster, directory, rng, h, sockdir)
+    await h.node.wait(lambda: bool(commits))
+    await h.node.proxy.inject({"t": "deliver", "env": from_ahead(commits[0]["env"], rng)})
+    async with asyncio.timeout(WAIT):
+        while not (await ask(h, "GET", "/v0/status"))["out_of_sync"]:  # noqa: ASYNC110 - only the human's route says it
+            await asyncio.sleep(0.02)
     agent = await h.sdk.status()
     assert (agent["groups"], agent["out_of_sync"]) == (0, [])
-    human = h.node.daemon.status()
+    human = await ask(h, "GET", "/v0/status")
     assert (human["groups"], human["out_of_sync"]) == (1, [gid])
     token = h.node.token("agent")
 
@@ -564,17 +663,18 @@ async def test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams(
 
 
 async def test_every_agent_route_answers_a_hidden_group_as_an_unknown_one(
-    cluster: Cluster, sockdir: Path
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, sockdir: Path
 ) -> None:
     """SR-32: every agent-token route that takes a group answers a group
     hidden from the agent byte for byte as it answers one that doesn't
     exist, so the agent can't tell an approved knock's group is there."""
     from agentconnect.runtime.api import ROUTE_SPECS  # noqa: PLC0415
 
-    h = await headless(cluster, "hide3", sockdir, mode="sse")
-    gid = h.node.daemon.create_group("Knocked", "")
-    await h.node.idle()
-    h.node.daemon.store.update_group(gid, hidden=True)
+    h = await headless(cluster, "hide3", sockdir, mode="sse", directories=(directory.config,))
+    keep_commits(h)
+    gid = await approved_knock(cluster, directory, rng, h, sockdir)
+    shown = await ask(h, "GET", f"/v0/groups/{gid}")  # it is there, for the human
+    assert shown["status"] == "active"
     unknown = "Z3JvdXAtdW5rbm93bi14eXo"
     token = h.node.token("agent")
 
@@ -600,11 +700,26 @@ async def test_every_agent_route_answers_a_hidden_group_as_an_unknown_one(
     ]
     routes += [("GET", "/v0/events?group={gid}", b""), ("GET", "/v0/deliveries?group={gid}", b"")]
     assert len(routes) > 20
+    # These refuse the empty body before they look at the group: asked again
+    # with one they take, the group is what they refuse.
+    takes: dict[str, Any] = {
+        "messages": {"body": {"text": "hi"}},
+        "floor": {"holder": None},
+        "introductions": {"identity": h.node.me},
+        "policy": {"require_verified": True},
+    }
+    for name, request in takes.items():
+        path, body = f"/v0/groups/{{gid}}/{name}", json.dumps(request).encode()
+        routes.append(("POST", path, body))
+        assert (await answer("POST", path.format(gid=unknown), body)).startswith(b"HTTP/1.1 404")
     for method, path, body in routes:
         fill = {"identity": "ac:v0:x", "run": "r1"}
         hidden = await answer(method, path.format(gid=gid, **fill), body)
         absent = await answer(method, path.format(gid=unknown, **fill), body)
         assert hidden == absent, f"{method} {path}: {hidden!r} != {absent!r}"
+    # Still hidden at the end, so every route was asked about a hidden group.
+    assert (await h.sdk.status())["groups"] == 0
+    assert (await ask(h, "GET", "/v0/status"))["groups"] == 1
     await h.close()
 
 

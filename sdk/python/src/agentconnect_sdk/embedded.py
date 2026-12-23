@@ -1,11 +1,12 @@
 """The embedded host: the AgentConnect runtime inside the agent's process.
 
 :meth:`AgentConnect.embedded <agentconnect_sdk.AgentConnect.embedded>` builds
-an :class:`EmbeddedHost`. It runs one :class:`agentconnect.runtime.Runtime`
-on the agent's asyncio loop, with an in-process callback adapter in place
-of a webhook, and answers the SDK's operations through the runtime's
-agent-scope :class:`~agentconnect.runtime.AgentApi`. Every check, limit and
-approval path is the runtime's own, the same code the separate daemon runs.
+an :class:`EmbeddedHost`. It runs one
+:class:`agentconnect.runtime.NodeRuntime`, the Rust runtime on threads of its
+own, with an in-process callback adapter in place of a webhook, whose handlers
+run on the agent's asyncio loop, and answers the SDK's operations through the
+runtime's agent-scope :class:`~agentconnect.runtime.NodeAgentApi`. Every check,
+limit and approval path is the runtime's own.
 
 What agent code gets here is the agent scope only. The runtime also serves
 the local API socket with the agent/human token split, so the human runs
@@ -23,21 +24,21 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
 from itertools import islice
 from pathlib import Path
-from typing import Any, Literal, override
+from typing import Any, Literal, Protocol, override
 
+from agentconnect import log
 from agentconnect.config import named_data_dir
 from agentconnect.runtime import (
     STOP_FLUSH_SECS,
     Adapter,
-    AgentApi,
     CallbackAdapter,
     Clock,
     Config,
     ConfigError,
     DataDirLockedError,
-    HandledIds,
+    NodeAgentApi,
+    NodeRuntime,
     Options,
-    Runtime,
     SchemaTooNewError,
     SystemClock,
     error_reply,
@@ -72,6 +73,14 @@ class _BusyError(Exception):
     """The same id is being handled now: hand it over again later."""
 
 
+class HandledIds(Protocol):
+    """The ids the handlers finished with, in the runtime's database. Either
+    call raises when the runtime can't answer."""
+
+    def __contains__(self, key: object, /) -> bool: ...
+    def add(self, key: str) -> None: ...
+
+
 class StoredDeduper(Deduper):
     """A :class:`Deduper` whose finished ids live in the runtime's encrypted
     database, so a delivery repeated after a crash or restart doesn't reach
@@ -90,7 +99,7 @@ class StoredDeduper(Deduper):
     @override
     def claim(self, key: str) -> bool:
         store = self._handled()
-        if key in store or not super().claim(key):
+        if key in store or key in self._unrecorded or not super().claim(key):
             return False
         self._claims[key] = store
         return True
@@ -126,17 +135,23 @@ class StoredDeduper(Deduper):
 
 class _Operations:
     """The SDK's operations over the runtime's :class:`AgentApi`, with its
-    errors turned into :class:`AgentConnectError` as the local API would."""
+    errors turned into :class:`AgentConnectError` as the local API would. A
+    call the runtime's stop refuses or ends is ``not_running``."""
 
     def __init__(self, host: EmbeddedHost) -> None:
         self._host = host
 
-    async def _call(self, call: Callable[[AgentApi], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-        agent = self._host.agent()
+    async def _call(
+        self, call: Callable[[NodeAgentApi], Awaitable[dict[str, Any]]]
+    ) -> dict[str, Any]:
+        runtime = self._host.running()
         try:
-            return await call(agent)
+            return await call(runtime.agent)
         except Exception as e:
             reply = error_reply(e)
+            if reply is None and isinstance(e, RuntimeError) and not runtime.running:
+                # Its text says whether the call may have taken effect.
+                raise AgentConnectError("not_running", str(e)) from None
             if reply is None:
                 raise
             status, code, message = reply
@@ -213,7 +228,7 @@ class EmbeddedHost:
         self._clock = clock or SystemClock()
         self._serve_api, self._flush = serve_api, flush
         self._options = replace(host_options(options), lock_owner="embedded")
-        self._runtime: Runtime | None = None
+        self._runtime: NodeRuntime | None = None
         self._adapter: CallbackAdapter | None = None
         self._stopped = asyncio.Event()
         self._starting = asyncio.Lock()  # one start at a time
@@ -288,20 +303,18 @@ class EmbeddedHost:
     def operations(self) -> _Operations:
         return _Operations(self)
 
-    def _running(self) -> Runtime:
+    def running(self) -> NodeRuntime:
+        """The runtime, or ``not_running`` before the start and after the stop."""
         if self._runtime is None:
             msg = "the embedded runtime isn't running: use async with, or await start()"
             raise AgentConnectError("not_running", msg)
         return self._runtime
 
     def _handled(self) -> HandledIds:
-        return self._running().handled
-
-    def agent(self) -> AgentApi:
-        return self._running().agent
+        return self.running().handled
 
     @property
-    def runtime(self) -> Runtime | None:
+    def runtime(self) -> NodeRuntime | None:
         """The running runtime, for the host's own use (tests, status)."""
         return self._runtime
 
@@ -340,8 +353,10 @@ class EmbeddedHost:
         config = self.config.with_overrides(
             default_adapter=one if one in names else registered.name, adapters=()
         )
+        # The process's first agent sets it; False when the records go elsewhere already.
+        log.forward_node_logs()
         try:
-            runtime = Runtime(
+            runtime = NodeRuntime(
                 config,
                 adapters=[registered, *self._extra],
                 clock=self._clock,
@@ -353,13 +368,15 @@ class EmbeddedHost:
             raise LockedError(msg, e.holder) from None
         except SchemaTooNewError as e:
             raise TooNewError(str(e)) from None
+        except ConfigError as e:
+            raise AgentConnectError("bad_config", str(e)) from None
         await runtime.start()  # stops it again itself if this fails
         self._runtime, self._adapter = runtime, adapter
         self._stopped.clear()
 
     async def serve(self, ready: asyncio.Event | None = None) -> None:
         """Hand deliveries to the handlers until cancelled or stopped."""
-        self._running()
+        self.running()
         adapter = self._adapter
         if adapter is None:  # pragma: no cover - set together with the runtime
             return
@@ -402,6 +419,8 @@ class EmbeddedHost:
             shutdown.cancel()
             await asyncio.wait({shutdown})
             raise
+        if not shutdown.cancelled():
+            shutdown.result()  # a stop that failed says so to every caller
 
     async def _shutdown(self, window: float) -> None:
         """Pause, drain, flush, stop. Cancelled, it skips what is left of the
@@ -416,10 +435,12 @@ class EmbeddedHost:
                     await adapter.drain(window)
             except asyncio.CancelledError:
                 if runtime is not None:
-                    await runtime.stop(flush=0)  # hurried: no flush, but stopped
+                    # Hurried: no flush, but stopped.
+                    await runtime.stop(flush=0, grace=0)
                 raise
             if runtime is not None:
-                await runtime.stop(flush=window)
+                # No grace: the handlers have had theirs, the drain.
+                await runtime.stop(flush=window, grace=0)
         finally:
             self._stopping = None
             if runtime is None or not runtime.running:

@@ -666,7 +666,7 @@ async fn the_nodes_stop_closes_the_delivery_workers() {
     assert_eq!(stuck.calls.load(Ordering::SeqCst), 1);
     let stopping = tokio::spawn({
         let node = Arc::clone(&node);
-        async move { node.close_adapters().await }
+        async move { node.close_adapters(None).await }
     });
     settle().await;
     timer.advance(SETTINGS.timeout);
@@ -1169,6 +1169,40 @@ async fn a_handler_the_stop_waits_for_can_still_send_its_answer() {
         .tx(|tx| tx.query("SELECT state FROM inbox WHERE msg_id = 'm-0'", &[]))
         .unwrap();
     assert_ne!(handled, [[text("pending")]], "and the message is done");
+}
+
+/// A stop told to give no grace cancels a handler still running at once,
+/// where one that isn't told waits for the clock. The message isn't done: it
+/// comes again after the next start.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_without_a_grace_cancels_a_running_handler_at_once() {
+    for (grace, at_once) in [(Some(Duration::ZERO), true), (None, false)] {
+        let (dir, node, group, _timer) = opened();
+        let agent = Recorder::new("a", Mode::Ack);
+        agent.go.send_replace(false);
+        start(&node, &[&agent], &["a"]);
+        receive(&node, &group, "m-0", "a2a.message", "{}");
+        settle().await;
+        assert_eq!(agent.msg_ids(), ["m-0"], "the handler has it");
+        let stopping = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.stop_within(grace).await }
+        });
+        settle().await; // the clock stands still
+        assert_eq!(stopping.is_finished(), at_once, "{grace:?}");
+        if !at_once {
+            stopping.abort();
+            continue;
+        }
+        stopping.await.unwrap();
+        drop(node);
+        let clock = Arc::new(FakeClock::default());
+        let again = open_at(dir.path(), clock, Arc::new(TokioTimer)).unwrap();
+        let kept = again
+            .tx(|tx| tx.query("SELECT state FROM inbox WHERE msg_id = 'm-0'", &[]))
+            .unwrap();
+        assert_eq!(kept, [[text("pending")]], "it comes again");
+    }
 }
 
 /// Once the node has stopped, an adapter's send and withdrawal answer busy
