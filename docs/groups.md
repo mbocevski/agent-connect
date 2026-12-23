@@ -271,6 +271,10 @@ N − 1 others.
   names the member whose commit ended it. After two warnings with one
   member, `verify` stops and offers the mismatch action; the daemon never
   leaves on its own, because a relay that drops messages causes the same.
+- When the other human gives a run up, `verify` ends and says so. Let them
+  stop any run still open on their side and start again before you do: a
+  run they started again at once can hang, and ends as a warning when you
+  start first.
 - One run per pair of identities at a time: a second one, also from
   another instance of your identity, answers `409 conflict`.
 - `Ctrl-C` while `verify` waits gives the run up: before your daemon

@@ -59,6 +59,9 @@ the mismatch action; it leaves only on your yes.
 [groups.md](groups.md#comparing-short-codes) covers what `verify` says while
 it waits, after an abort, and after two warnings.
 
+If the other human gives the comparison up, let them start again before you
+do, and stop any comparison still running on their side first.
+
 ### Against an embedded agent
 
 An agent that embeds the runtime through the SDK ([sdk.md](sdk.md)) serves

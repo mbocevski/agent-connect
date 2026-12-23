@@ -1216,6 +1216,7 @@
 "test_cli_commands.py::test_verify_no_unconfirmed_handover_and_non_owner" = ""
 "test_cli_commands.py::test_verify_runs_a_comparison_and_marks_the_member" = ""
 "test_cli_commands.py::test_verify_says_it_doesnt_widen_a_connection_a_rule_made" = ""
+"test_cli_commands.py::test_verify_says_who_starts_first_after_the_other_side_gave_up" = ""
 "test_cli_commands.py::test_verify_without_a_person_never_verifies" = ""
 "test_cli_commands.py::test_withdraw_ends_a_rules_approvals_in_flight" = ""
 "test_cli_commands.py::test_wrong_relay_comes_from_the_error_code_not_its_message" = ""
