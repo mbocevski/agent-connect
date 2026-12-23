@@ -788,7 +788,8 @@ impl Node {
     /// **Tests only** (the `test-hooks` build): how many seconds the clock
     /// of a node opened with [`Node::_open_for_testing`] is from its
     /// earliest waiting sleeper, or `None` when nothing waits: `0` when one
-    /// is due now. A test advances by it to run what waits next.
+    /// is due now. A test advances by it to run what waits next. A guard
+    /// isn't counted: the look at the connection, the end of a take's wait.
     ///
     /// Raises `RuntimeError` for a node on the system clock.
     #[cfg(feature = "test-hooks")]

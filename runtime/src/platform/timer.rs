@@ -18,6 +18,13 @@ pub trait Timer: Send + Sync {
 
     /// Resolve once the clock reads `at` or later.
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send;
+
+    /// [`Timer::sleep_until`] for a time that only bounds a wait for something
+    /// else, or for a check that comes round whatever happens. A test's timer
+    /// doesn't count it as the next thing due ([`ManualTimer::next_due`]).
+    fn guard_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
+        self.sleep_until(at)
+    }
 }
 
 /// The native timer: `tokio`'s sleep, against the system clock.
@@ -39,7 +46,16 @@ impl Timer for TokioTimer {
     }
 }
 
-type Sleepers = Vec<(SystemTime, oneshot::Sender<()>)>;
+/// A wait on a [`ManualTimer`].
+#[derive(Debug)]
+struct Sleeper {
+    at: SystemTime,
+    /// Whether it is a guard ([`Timer::guard_until`]).
+    guard: bool,
+    wake: oneshot::Sender<()>,
+}
+
+type Sleepers = Vec<Sleeper>;
 
 /// A timer for tests on a [`FakeClock`]: time moves only through
 /// [`ManualTimer::advance`], which wakes every sleeper that is due.
@@ -71,17 +87,18 @@ impl ManualTimer {
     pub fn waiting(&self) -> usize {
         self.sleepers()
             .iter()
-            .filter(|(_, tx)| !tx.is_closed())
+            .filter(|s| !s.wake.is_closed())
             .count()
     }
 
-    /// The earliest time a waiting sleeper is due, if any waits.
+    /// The earliest time a waiting sleeper is due, if any waits: a guard
+    /// ([`Timer::guard_until`]) isn't one.
     #[must_use]
     pub fn next_due(&self) -> Option<SystemTime> {
         self.sleepers()
             .iter()
-            .filter(|(_, tx)| !tx.is_closed())
-            .map(|(at, _)| *at)
+            .filter(|s| !s.guard && !s.wake.is_closed())
+            .map(|s| s.at)
             .min()
     }
 
@@ -109,11 +126,23 @@ impl ManualTimer {
         self.clock.advance(by);
         let now = self.clock.now();
         let mut sleepers = self.sleepers();
-        let (due, later): (Sleepers, Sleepers) = sleepers.drain(..).partition(|(at, _)| *at <= now);
+        let (due, later): (Sleepers, Sleepers) = sleepers.drain(..).partition(|s| s.at <= now);
         *sleepers = later;
         drop(sleepers);
-        for (_, tx) in due {
-            let _ = tx.send(());
+        for sleeper in due {
+            let _ = sleeper.wake.send(());
+        }
+    }
+
+    fn wait(&self, at: SystemTime, guard: bool) -> impl Future<Output = ()> + Send + use<> {
+        let (wake, woken) = oneshot::channel();
+        if at <= self.clock.now() {
+            let _ = wake.send(());
+        } else {
+            self.sleepers().push(Sleeper { at, guard, wake });
+        }
+        async move {
+            let _ = woken.await;
         }
     }
 }
@@ -126,6 +155,10 @@ impl<T: Timer> Timer for Arc<T> {
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
         (**self).sleep_until(at)
     }
+
+    fn guard_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
+        (**self).guard_until(at)
+    }
 }
 
 impl Timer for ManualTimer {
@@ -134,15 +167,11 @@ impl Timer for ManualTimer {
     }
 
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
-        let (tx, rx) = oneshot::channel();
-        if at <= self.clock.now() {
-            let _ = tx.send(());
-        } else {
-            self.sleepers().push((at, tx));
-        }
-        async move {
-            let _ = rx.await;
-        }
+        self.wait(at, false)
+    }
+
+    fn guard_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
+        self.wait(at, true)
     }
 }
 
@@ -173,6 +202,26 @@ mod tests {
         spawn.run_until_stalled();
         assert!(woke.load(Ordering::SeqCst));
         assert_eq!(timer.waiting(), 0);
+    }
+
+    /// A guard wakes when the clock reaches it, and is never what is due next:
+    /// a test that moves the clock to that leaves it out.
+    #[test]
+    fn a_guard_wakes_on_time_and_is_not_what_is_due_next() {
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = Arc::new(ManualTimer::new(clock.clone()));
+        let after = |secs| clock.now() + Duration::from_secs(secs);
+        let mut guard = std::pin::pin!(timer.guard_until(after(5)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(guard.as_mut().poll(&mut cx).is_pending());
+        assert_eq!((timer.waiting(), timer.next_due()), (1, None));
+        let due = after(9);
+        let sleep = timer.sleep_until(due);
+        assert_eq!(timer.next_due(), Some(due));
+        timer.advance(Duration::from_secs(5));
+        assert!(guard.as_mut().poll(&mut cx).is_ready());
+        drop(sleep);
+        assert_eq!(timer.next_due(), None);
     }
 
     #[test]
