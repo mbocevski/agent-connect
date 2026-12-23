@@ -220,7 +220,8 @@ def test_without_ca_certificates_only_a_relay_that_needs_them_is_refused(
         assert "Traceback" not in done.stderr
 
 
-def test_busy_exits_repeat_cleanly(run: Run, config: Path) -> None:
+@pytest.mark.parametrize("nth", range(3))
+def test_busy_exits_repeat_cleanly(run: Run, config: Path, nth: int) -> None:
     """Stopped again and again with an event stream open, a delivery poll
     waiting and sends in flight: it exits with 0 each time, killed by no
     signal, and frees the directory for the next start."""
@@ -230,9 +231,9 @@ def test_busy_exits_repeat_cleanly(run: Run, config: Path) -> None:
         with contextlib.suppress(Exception):  # cut off by the stop
             ApiClient(cfg).request(method, path, body)
 
-    for _ in range(5):
+    for _ in range(2):
         proc, _ = run("from agentconnect.cli import app; app()")
-        gid = ApiClient(cfg).request("POST", "/v0/groups", {"name": "Busy"})["group_id"]
+        gid = ApiClient(cfg).request("POST", "/v0/groups", {"name": f"Busy {nth}"})["group_id"]
         token = (cfg.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
         transport = httpx.HTTPTransport(uds=str(cfg.socket_path))
         with (
