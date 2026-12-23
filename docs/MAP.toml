@@ -170,6 +170,11 @@ code = ["daemon/src/agentconnect/isolation.py"]
 docs = ["docs/isolation.md"]
 
 [[rule]]
+name = "core-dumps"
+code = ["daemon/src/agentconnect/coredump.py"]
+docs = ["docs/isolation.md", "docs/adapters/mcp.md", "docs/sdk.md"]
+
+[[rule]]
 name = "local-secrets"
 # Where the keys and the local API tokens live, and who can read them.
 code = ["daemon/src/agentconnect/keystore.py", "daemon/src/agentconnect/tokens.py"]

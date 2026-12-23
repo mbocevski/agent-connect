@@ -365,6 +365,25 @@ for a separate daemon only: an embedded runtime runs as the agent's own
 user, and the SDK refuses `isolation.enabled`. If the agent needs a shell,
 run a separate daemon under its own user and attach to it.
 
+**Core dumps are your program's choice.** An embedded runtime keeps its keys
+and messages in your process's memory, and a crash can make the system write
+that memory to disk. The daemon turns this off for itself
+([isolation.md](isolation.md#core-dumps)). The SDK doesn't, because the
+process is yours. To do the same, call this before you start the agent:
+
+```python
+import ctypes
+import resource
+import sys
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+if sys.platform == "linux":
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
+```
+
+On Linux the second call also keeps debuggers and profilers of your own user
+from attaching to the process.
+
 ## API
 
 | | |
