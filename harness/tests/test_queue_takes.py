@@ -23,7 +23,7 @@ pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 async def queue_of(cluster: Cluster) -> tuple[RustNode, ac.DeliveryQueue, Node, str]:
     """A Rust node in a group, one message sent to it, and its queue, which
     nothing but the scenario takes from."""
-    peer = await cluster.node("peer", host="daemon")
+    peer = await cluster.node("peer")
     node = cast("RustNode", await cluster.node("node"))
     gid = await peer.create_group("Trip", "Plan the offsite")
     await peer.idle()

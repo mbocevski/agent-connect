@@ -19,28 +19,19 @@ def _queued(node: Node) -> int:
     return len(node.daemon.store.outbox())
 
 
-async def _probe(cluster: Cluster) -> Node:
-    """A node that asks the relay whether it still holds a group
-    (:func:`released`): it registers the id over its own relay link, which
-    only a Python node gives, so it is one on every host."""
-    return await cluster.node("probe", host="daemon")
-
-
 async def test_a_sole_members_leave_releases_the_group_at_once(cluster: Cluster) -> None:
     a = await cluster.node("a")
-    probe = await _probe(cluster)
     gid = await a.create_group("Alone", "Nobody else")
     await a.idle()
-    assert not await released(probe, gid), "the relay has the group"
+    assert not await released(cluster, gid), "the relay has the group"
     assert await a.leave(gid) == {"status": "left"}
     await a.idle()
-    assert await released(probe, gid)
+    assert await released(cluster, gid)
 
 
 async def test_a_leave_that_leaves_others_keeps_the_group(cluster: Cluster) -> None:
     a = await cluster.node("a")
     b = await cluster.node("b")
-    probe = await _probe(cluster)
     gid = await a.create_group("Pair", "Two of us")
     await a.idle()
     await cluster.invite(a, b, gid)
@@ -49,7 +40,7 @@ async def test_a_leave_that_leaves_others_keeps_the_group(cluster: Cluster) -> N
     await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] == "left")
     await a.idle()
     await b.idle()
-    assert not await released(probe, gid), "a is still in it"
+    assert not await released(cluster, gid), "a is still in it"
     await a.send(gid, {"text": "still here"})
     await a.idle()
 
@@ -81,7 +72,7 @@ async def test_the_relays_answers_to_a_release(cluster: Cluster) -> None:
     await a.idle()
     assert await a.daemon.leave(alone) == "left"
     await a.idle()
-    assert await released(c, alone)
+    assert await released(cluster, alone)
     assert _releases(a, alone) == []
     a.daemon.groups.release(alone)  # again, and c has it now: not_member
     await a.idle()
@@ -97,7 +88,7 @@ async def test_the_relays_answers_to_a_release(cluster: Cluster) -> None:
     a.daemon.groups.release(pair)  # bad_request: b is in it
     await a.idle()
     assert _releases(a, pair) == []
-    assert not await released(c, pair)
+    assert not await released(cluster, pair)
 
 
 # The Python runtime's failpoints, which go with it.
@@ -109,7 +100,6 @@ async def test_a_crash_in_a_sole_members_leave_releases_with_the_leave(
     """The release is queued in the leave's transaction: a crash in it keeps
     the group and the relay's, a crash after it releases on the restart."""
     a = await cluster.node("a")
-    b = await cluster.node("b")
     gid = a.daemon.create_group("Alone", "Nobody else")
     await a.idle()
     a.daemon.failpoints.arm(point, "crash")
@@ -120,18 +110,17 @@ async def test_a_crash_in_a_sole_members_leave_releases_with_the_leave(
     await a.idle()
     left = (g := a.daemon.store.group(gid)) is not None and g.status == "left"
     assert left is (point == "leave.after_tx")
-    assert await released(b, gid) is left
+    assert await released(cluster, gid) is left
 
 
 async def test_a_release_the_relay_cant_take_now_is_tried_again(cluster: Cluster) -> None:
     a = await cluster.node("a")
-    probe = await _probe(cluster)
     gid = await a.create_group("Alone", "Nobody else")
     await a.idle()
     a.proxy.fail_next("group.delete", "internal")
     assert await a.leave(gid) == {"status": "left"}
-    assert not await released(probe, gid)
+    assert not await released(cluster, gid)
     # Its backoff runs on the test clock: a minute at a time, until the
     # release is tried again and leaves the outbox, taken by the relay.
     await advance_until(cluster.advance, 60, lambda: _queued(a) == 0)
-    assert await released(probe, gid)
+    assert await released(cluster, gid)

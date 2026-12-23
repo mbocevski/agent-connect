@@ -35,7 +35,7 @@ def _status(node: Node, group_id: str) -> str | None:
 async def test_a_commit_built_and_never_recorded_blocks_nothing_after_a_restart(
     cluster: Cluster,
 ) -> None:
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
@@ -52,7 +52,7 @@ async def test_a_commit_built_and_never_recorded_blocks_nothing_after_a_restart(
     assert await a.wait_texts(gid, 1) == ["after the crash"]
     # And the group's commits go on: b takes a's.
     epoch = a.epoch(gid)
-    a.daemon.update(gid)
+    assert await a.change_policy(gid, {"max_members": 5}) == "committing"
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
     await a.send(gid, {"text": "still here"}, to=[b.me])
     assert (await b.wait_texts(gid, 1))[-1] == "still here"
@@ -97,12 +97,12 @@ async def test_a_rejoin_cut_off_before_its_record_is_finished_after_a_restart(
     record of the group, still ``removed``, says so. The restart finishes
     the rejoin: it doesn't take the group for one that ended. Nor does the
     end of a mismatch the stop cut off, which still tells the human."""
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await cluster.invite(a, b, gid)
-    a.daemon.remove_member(gid, b.me)
+    await a.remove_member(gid, b.me)
     await b.wait(lambda: _status(b, gid) == "removed")
     await b.idle()
     await b.stop()
@@ -114,11 +114,8 @@ async def test_a_rejoin_cut_off_before_its_record_is_finished_after_a_restart(
             "WHEN NEW.status = 'active' BEGIN SELECT RAISE(ABORT, 'cut off'); END",
         )
     await b.start()
-    url = (await a.daemon.create_invite(gid))["url"]
-    if isinstance(b, RustNode):
-        await b.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid})
-    else:
-        await b.daemon.accept_invite(url, rejoin=gid)
+    url = (await a.create_invite(gid))["url"]
+    await b.accept_invite(url, rejoin=gid)
     # The join request's answer is recorded before the node goes down: sent
     # again after the restart, it would find the single-use invite used up.
     await b.idle()

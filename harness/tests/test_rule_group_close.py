@@ -113,7 +113,7 @@ async def test_revoking_the_only_peer_of_a_group_a_rule_made_closes_it(
     with pytest.raises(ac.AgentConnectError):
         owner.daemon.client.members(unb64(gid))
     await owner.idle()
-    assert await released(k, gid)
+    assert await released(cluster, gid)
     # The agent hears the group closed the way any closed group does.
     (left,) = owner.adapter.of_type("left")
     assert left.group_id == gid
@@ -218,7 +218,7 @@ async def test_a_crash_while_closing_closes_it_once_after_the_restart(
     point: str,
 ) -> None:
     monkeypatch.setitem(KINDS, PINNED.name, PINNED)
-    owner, k, gid = await _knocked_by_rule(cluster, directory, rng)
+    owner, _k, gid = await _knocked_by_rule(cluster, directory, rng)
     # The removal's own commit is the next one the owner confirms; the close
     # and its release at the relay are in its transaction. The relay writes the
     # fan-out copy of an own commit before the answer (SPEC 8.3), but the node
@@ -247,7 +247,7 @@ async def test_a_crash_while_closing_closes_it_once_after_the_restart(
     lefts = [e for e in owner.daemon.store.events(limit=1000) if e["type"] == "left"]
     assert len(lefts) == 1
     await owner.idle()
-    assert await released(k, gid)
+    assert await released(cluster, gid)
 
 
 async def _slow_registration(owner: Node, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:

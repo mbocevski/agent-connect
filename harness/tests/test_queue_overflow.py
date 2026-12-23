@@ -46,16 +46,16 @@ def relay(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RelayProcess]:
 async def test_a_member_that_lost_only_application_messages_stays_in_step(
     cluster: Cluster, partition: Cut, heal: Cut, advance: Advance
 ) -> None:
-    (a, b), gid = await cluster.group(2, first_host=cluster.python_host)
+    (a, b), gid = await cluster.group(2)
     await partition(b)
     epoch = a.epoch(gid)
     # Within the sender's own rate (SPEC 10.2: 30 a minute).
     for batch in range(2):
         for i in range(20):
-            a.daemon.send_message(gid, {"text": f"while away {batch}.{i}"})
+            await a.send(gid, {"text": f"while away {batch}.{i}"})
         await a.idle()
         await advance(61)
-    a.daemon.update(gid)
+    assert await a.change_policy(gid, {"max_members": 5}) == "committing"
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
     await heal(b)
     # The commit was kept, after the messages that fit.
@@ -69,18 +69,18 @@ async def test_a_member_that_lost_only_application_messages_stays_in_step(
     missed = await b.wait_texts(gid, 1)
     assert len(missed) < 40
     # It reads what comes next, in the new epoch.
-    a.daemon.send_message(gid, {"text": "after the gap"})
+    await a.send(gid, {"text": "after the gap"})
     await b.adapter.wait_for(lambda: "after the gap" in b.adapter.texts(gid))
 
 
 async def test_a_relay_claiming_only_application_messages_while_withholding_a_commit(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
-    (a, b), gid = await cluster.group(2, first_host=cluster.python_host)
+    (a, b), gid = await cluster.group(2)
     proxy = malicious_relay(b)
     proxy.drop_deliveries(lambda env: env.get("kind") == "commit")
     epoch = b.epoch(gid)
-    a.daemon.update(gid)
+    assert await a.change_policy(gid, {"max_members": 5}) == "committing"
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
     await proxy.inject(
         {
@@ -95,7 +95,7 @@ async def test_a_relay_claiming_only_application_messages_while_withholding_a_co
     assert not held(b, gid)["out_of_sync"]
     # The next message is sealed in an epoch b never reached: it missed a
     # commit, whatever the relay said.
-    a.daemon.send_message(gid, {"text": "in the new epoch"})
+    await a.send(gid, {"text": "in the new epoch"})
     await b.wait(lambda: held(b, gid)["out_of_sync"])
     assert held(b, gid)["out_of_sync_reason"] == "epoch_ahead"
     assert b.adapter.texts(gid) == []
