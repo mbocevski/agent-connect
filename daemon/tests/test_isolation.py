@@ -637,7 +637,7 @@ def test_daemon_run_refuses_a_newer_database_without_a_traceback(
     from agentconnect import daemon as daemon_host  # noqa: PLC0415 - patched here only
     from agentconnect.store import SchemaTooNewError  # noqa: PLC0415
 
-    async def serve(_cfg: object) -> None:
+    async def serve(_cfg: object, **_kw: object) -> None:
         raise SchemaTooNewError(tmp_path / "daemon.sqlite3", 9, 1)
 
     monkeypatch.setattr(daemon_host, "serve", serve)
