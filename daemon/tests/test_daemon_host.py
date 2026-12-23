@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -150,11 +151,8 @@ def test_it_logs_a_panic_without_its_text_and_its_listing_manager_runs(
     assert {r["logger"] for r in records if r not in panics} == {"agentconnect.node"}
 
 
-def test_a_config_the_node_refuses_is_one_line_and_exit_2(config: Path, tmp_path: Path) -> None:
-    keys = tmp_path / "keys.json"
-    keys.write_text("not JSON", encoding="utf-8")
-    text = config.read_text(encoding="utf-8")
-    config.write_text(f'{text}[a2a]\ncard_keys_file = "{keys}"\n', encoding="utf-8")
+def refused(config: Path) -> str:
+    """What ``daemon run`` says on stderr as it refuses to start."""
     done = subprocess.run(
         [
             sys.executable,
@@ -172,9 +170,59 @@ def test_a_config_the_node_refuses_is_one_line_and_exit_2(config: Path, tmp_path
         check=False,
     )
     assert done.returncode == 2, done.stderr
-    refused = done.stderr.splitlines()[-1]
-    assert "refusing to start: the card keys file" in refused
-    assert "didn't load: it isn't JSON" in refused
+    # One line besides the log's.
+    (said,) = [line for line in done.stderr.splitlines() if not line.startswith("{")]
+    assert "refusing to start: " in said
+    return said
+
+
+def test_a_config_the_node_refuses_is_one_line_and_exit_2(config: Path, tmp_path: Path) -> None:
+    keys = tmp_path / "keys.json"
+    keys.write_text("not JSON", encoding="utf-8")
+    text = config.read_text(encoding="utf-8")
+    config.write_text(f'{text}[a2a]\ncard_keys_file = "{keys}"\n', encoding="utf-8")
+    said = refused(config)
+    assert "the card keys file" in said
+    assert "didn't load: it isn't JSON" in said
+
+
+@pytest.mark.parametrize("name", ["api-token", "human-token"])
+def test_a_token_file_others_can_read_is_one_line_and_exit_2(
+    config: Path, tmp_path: Path, name: str
+) -> None:
+    data = load_config(config, environ={}).data_dir
+    data.mkdir(mode=0o700)
+    token = secrets.token_hex(8)
+    (data / name).write_text(token, encoding="ascii")
+    (data / name).chmod(0o644)
+    said = refused(config)
+    assert f"{name} must be owned by this user with mode 0600" in said
+    assert token not in said
+
+
+@pytest.mark.parametrize(
+    ("key", "content", "why"),
+    [
+        ("local_agent_token_file", None, "can't be read: No such file or directory"),
+        ("local_agent_token_file", b"\xe9", "isn't UTF-8 text"),
+        ("card_keys_file", None, "didn't load: it can't be read"),
+        ("card_keys_file", b"", "didn't load: it isn't JSON"),
+        ("card_keys_file", b"\xe9", "didn't load: it isn't JSON"),
+    ],
+)
+def test_a_local_agents_file_that_cant_be_used_is_one_line_and_exit_2(
+    config: Path, tmp_path: Path, key: str, content: bytes | None, why: str
+) -> None:
+    file, inside = tmp_path / "file", secrets.token_hex(8)
+    if content is not None:
+        file.write_bytes(inside.encode("ascii") + content)
+    text = config.read_text(encoding="utf-8")
+    a2a = f'[a2a]\nlocal_agent_url = "http://127.0.0.1:9/"\n{key} = "{file}"\n'
+    config.write_text(text + a2a, encoding="utf-8")
+    said = refused(config)
+    assert str(file) in said
+    assert why in said
+    assert inside not in said
 
 
 #: ``agentconnect daemon run`` that stops as soon as it runs.
