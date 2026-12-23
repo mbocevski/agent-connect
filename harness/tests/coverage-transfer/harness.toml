@@ -12,6 +12,38 @@
 # candidates: the generator's suggestions, by shared words; check them.
 # why: what keeps the scenario off the node.
 
+["test_limits_of_the_runtime.py::test_a_limit_is_the_runtimes"]
+area = "harness"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "It stays as it is: it checks the harness's own limits against the Rust source and starts no runtime."
+
+["test_limits_of_the_runtime.py::test_base64url_and_canonical_json"]
+area = "harness"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "It stays as it is: it checks the harness's own encodings and starts no runtime."
+
+["test_limits_of_the_runtime.py::test_every_limit_is_checked"]
+area = "harness"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "It stays as it is: it checks the harness's own limits against the Rust source and starts no runtime."
+
+["test_limits_of_the_runtime.py::test_only_canonical_base64url_is_read"]
+area = "harness"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = []
+note = "It stays as it is: it checks the harness's own encodings and starts no runtime."
+
 ["test_rust_marks.py::test_a_file_not_wired_expects_the_missing_runtime"]
 area = "harness"
 why = "not wired"
