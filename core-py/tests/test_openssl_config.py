@@ -47,7 +47,7 @@ import random, sys
 import agentconnect_core as ac
 rng = random.Random(7)
 instance = ac.Identity._generate_for_testing(1)._create_instance_for_testing(seed=2)
-ac.Client._for_testing(sys.argv[1], instance.to_secret_bytes(), 3, rng.randbytes(32))
+ac.Client._seeded_for_testing(sys.argv[1], instance.to_secret_bytes(), 3, rng.randbytes(32))
 """
 
 PYTHONS = """
