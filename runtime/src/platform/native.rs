@@ -665,7 +665,30 @@ fn header_text(value: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::target;
+    use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
+
+    use super::{Counted, Traffic, target};
+
+    /// The counting stream is its inner one in all but the counts: it writes
+    /// several buffers at once where that does, and its end is the other
+    /// side's end.
+    #[tokio::test]
+    async fn a_counted_stream_passes_on_what_it_isnt_there_to_count() {
+        let (io, mut other) = tokio::io::duplex(64);
+        assert!(io.is_write_vectored());
+        let traffic = Traffic::default();
+        let mut counted = Counted {
+            io,
+            traffic: traffic.clone(),
+        };
+        assert!(counted.is_write_vectored());
+        counted.write_all(b"last").await.unwrap();
+        counted.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        other.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"last");
+        assert_eq!((traffic.written(), traffic.received()), (4, 0));
+    }
 
     /// A URL's host and port, the scheme's default when it names none; an
     /// IPv6 literal without brackets; no host, a refusal.

@@ -2347,6 +2347,75 @@ async fn a_connection_that_died_while_the_engine_was_full_is_noticed() {
     assert!(!link.connected());
 }
 
+/// A ping the connection can't send any more ends it at once, without the
+/// time a silent one is given.
+#[tokio::test]
+async fn a_ping_that_cant_be_sent_ends_the_connection() {
+    let w = world("relay-ping-lost");
+    let (link, mut incoming, _frames) = pinging(&w, FRAME_QUEUE);
+    let mut broken = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    broken.pings.close();
+    looks(&w, PING_AFTER - 1).await;
+    assert!(link.connected());
+    looks(&w, 1).await;
+    assert!(!link.connected(), "the failed ping changed nothing");
+    link.stop();
+}
+
+/// A connection whose pings never go out.
+struct StuckPings(crate::platform::MemoryConnection);
+
+impl Connection for StuckPings {
+    async fn send(&mut self, frame: String) -> Result<(), TransportError> {
+        self.0.send(frame).await
+    }
+
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        self.0.recv().await
+    }
+
+    fn traffic(&self) -> Option<Traffic> {
+        self.0.traffic()
+    }
+
+    async fn ping(&mut self) -> Result<(), TransportError> {
+        std::future::pending().await
+    }
+}
+
+struct StuckPingsTransport(MemoryTransport);
+
+impl Transport for StuckPingsTransport {
+    type Conn = StuckPings;
+
+    async fn connect(&self, url: &str) -> Result<StuckPings, TransportError> {
+        self.0.connect(url).await.map(StuckPings)
+    }
+
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.0.request(request).await
+    }
+}
+
+/// A kick doesn't wait for a ping that is stuck behind a full network.
+#[tokio::test]
+async fn a_stuck_ping_doesnt_hold_up_a_kick() {
+    let w = world("relay-ping-stuck");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let transport = StuckPingsTransport(transport.with_pings());
+    let (link, _frames) = running_on(&w, transport, FRAME_QUEUE);
+    let _peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    looks(&w, PING_AFTER).await;
+    assert!(link.connected(), "waiting for the ping to go out");
+    link.kick();
+    settle().await;
+    assert!(!link.connected());
+    link.stop();
+}
+
 /// A stop and a kick don't wait for a write that is stuck.
 #[tokio::test]
 async fn a_stuck_write_holds_up_neither_a_kick_nor_a_stop() {
