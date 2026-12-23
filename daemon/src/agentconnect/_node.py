@@ -10,6 +10,7 @@ from collections.abc import Awaitable
 from typing import TYPE_CHECKING
 
 import agentconnect_core as ac
+from agentconnect import log
 from agentconnect.clock import Clock
 from agentconnect.config import Config, ConfigSource
 from agentconnect.keystore import DataDirAccessError, DataDirLockedError
@@ -45,11 +46,13 @@ def open_node(
     user's directory, or an ``OSError`` that says what is wrong with the lock
     file. A config the node refuses is a ``ValueError``."""
     try:
-        return _open_once(config, source, clock, options, holder)
+        node = _open_once(config, source, clock, options, holder)
     except ac.DataDirLockedError as e:
         raise DataDirLockedError(str(e), e.holder) from None
     except ac.DataDirAccessError as e:
         raise DataDirAccessError(str(e)) from None
+    log.node_opened()
+    return node
 
 
 def _open_once(

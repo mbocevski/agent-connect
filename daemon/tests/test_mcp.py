@@ -486,6 +486,51 @@ def test_a_relay_that_cant_be_reached_is_on_stderr(tmp_path: Path) -> None:
     assert delay > 0
 
 
+#: ``agentconnect mcp`` whose log is still behind when its node has stopped.
+SLOW_LOG = """
+import time
+from agentconnect import log
+from agentconnect.cli import app
+
+get = log.get
+
+class Slow:
+    def __init__(self, logger):
+        self._logger = logger
+
+    def __getattr__(self, level):
+        def write(event, **fields):
+            if event == "daemon_started":
+                time.sleep(0.3)
+            getattr(self._logger, level)(event, **fields)
+        return write
+
+log.get = lambda name: Slow(get(name)) if name == "agentconnect.node" else get(name)
+app()
+"""
+
+
+def test_the_log_of_a_session_that_ends_has_its_nodes_last_line(tmp_path: Path) -> None:
+    toml = tmp_path / "mcp.toml"
+    toml.write_text(
+        '[relay]\nurl = "ws://127.0.0.1:9/"\n[daemon]\nkeystore = "file"\n', encoding="utf-8"
+    )
+    argv = [sys.executable, "-c", SLOW_LOG, "mcp"]
+    done = subprocess.run(
+        [*argv, "--data-dir", str(tmp_path / "data"), "--config", str(toml)],
+        env={k: v for k, v in os.environ.items() if not k.startswith("AC_")},
+        input="",  # and its end: the client has gone
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    logged = [json.loads(line)["event"] for line in done.stderr.splitlines()]
+    assert "daemon_started" in logged
+    assert logged[-1] == "daemon_stopped"
+
+
 def test_the_command_refuses_a_bad_setup(command: list[str], tmp_path: Path) -> None:
     bad = CliRunner().invoke(app, [*command, "--agent", "../x"])
     assert bad.exit_code == 2

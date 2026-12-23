@@ -192,16 +192,48 @@ _OWN_KEYS = frozenset({"event", "level", "logger", "timestamp"})
 _NODE_LEVELS = frozenset({"debug", "info", "warning", "error", "critical"})
 
 
-#: Set once the last line of a node that stopped is written.
-_node_stopped = threading.Event()
+class _NodeLines:
+    """The nodes opened in this process whose last line isn't written yet,
+    counted once their lines come here (:func:`forward_node_logs`)."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._forwarded = False
+        self._open = 0
+
+    def forwarded(self) -> None:
+        with self._changed:
+            self._forwarded = True
+
+    def opened(self) -> None:
+        with self._changed:
+            self._open += self._forwarded
+
+    def ended(self) -> None:
+        with self._changed:
+            self._open = max(0, self._open - 1)
+            self._changed.notify_all()
+
+    def wait(self, timeout: float) -> bool:
+        with self._changed:
+            return self._changed.wait_for(lambda: not self._open, timeout)
 
 
-def wait_for_last_line(timeout: float = 1.0) -> None:
-    """Wait until the log has the ``daemon_stopped`` of a node that stopped,
-    for ``timeout`` seconds at most. For a host whose process ends next: a
-    thread of its own writes the node's lines (:func:`forward_node_logs`),
+_node_lines = _NodeLines()
+
+
+def node_opened() -> None:
+    """A node was opened in this process: its last line is still to come."""
+    _node_lines.opened()
+
+
+def wait_for_last_line(timeout: float = 1.0) -> bool:
+    """Wait until the log has the ``daemon_stopped`` of every node of this
+    process, for ``timeout`` seconds at most, and say whether it has. Without
+    a node there is nothing to wait for. For a host whose process ends next:
+    a thread of its own writes the nodes' lines (:func:`forward_node_logs`),
     and those it hasn't written by then would be lost."""
-    _node_stopped.wait(timeout)
+    return _node_lines.wait(timeout)
 
 
 def forward_node_logs(name: str = "agentconnect.node") -> bool:
@@ -225,6 +257,9 @@ def forward_node_logs(name: str = "agentconnect.node") -> bool:
             getattr(logger, method)(event, source=origin, **fields)
         finally:  # a log that can't be written has nothing to wait for
             if event == LAST_LINE:
-                _node_stopped.set()
+                _node_lines.ended()
 
-    return agentconnect_core.forward_node_logs(write)
+    if not agentconnect_core.forward_node_logs(write):
+        return False
+    _node_lines.forwarded()
+    return True
