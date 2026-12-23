@@ -994,15 +994,15 @@ mod tests {
     use super::super::test_support::open_at;
     use crate::platform::TokioTimer;
 
-    use super::super::outbox::tests::{Memory, connected, next, query, say};
+    use super::super::outbox::tests::{Memory, connected, next, query, say, write};
     use super::super::test_support::open_at_keys;
     use super::*;
-    use crate::inbound::{Failure, Kind};
+    use crate::inbound::Kind;
     use crate::platform::{
         ManualTimer, MemoryKeyStore, MemoryTransport, Peer, TokioSpawn, TransportError,
     };
     use crate::platform::{SqlValue, Storage as _};
-    use crate::receive::{self, Finishing};
+    use crate::receive;
 
     /// Queue a commit row for `intent`; its seq.
     fn queue_commit(node: &Memory, group: &str, intent: &str) -> i64 {
@@ -1195,77 +1195,6 @@ mod tests {
         node.stop().await;
     }
 
-    /// The node, where another task finishes the same message just after
-    /// [`receive::finish`] saw that nothing recorded it, as one on another
-    /// thread can.
-    struct Overtaken<'a> {
-        node: &'a Memory,
-        env: &'a Value,
-        event: &'a Value,
-    }
-
-    impl Finishing for Overtaken<'_> {
-        fn inbox_state(&self, sender: &str, msg_id: &str) -> Result<Option<String>, Failure> {
-            let seen = Finishing::inbox_state(self.node, sender, msg_id)?;
-            assert_eq!(seen, None, "nothing recorded it yet");
-            let other = receive::finish(self.node, self.env, self.event, false, "receive");
-            super::super::apply::run_to_end(other).unwrap()?;
-            // Messages counted since then.
-            super::super::outbox::tests::write(
-                self.node,
-                "UPDATE groups SET msgs_since_commit = 3",
-            );
-            Ok(seen)
-        }
-        fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()> {
-            Finishing::settle_recorded(self.node, env)
-        }
-        fn group_active(&self, group_id: &str) -> Result<bool, Failure> {
-            Finishing::group_active(self.node, group_id)
-        }
-        fn apply_dropped(&self, path: &str, env: &Value) -> Result<String, Failure> {
-            Finishing::apply_dropped(self.node, path, env)
-        }
-        fn apply_effects(
-            &self,
-            path: &str,
-            env: &Value,
-            event: &Value,
-            from_relay: bool,
-        ) -> Result<String, Failure> {
-            Finishing::apply_effects(self.node, path, env, event, from_relay)
-        }
-        fn refresh(&self, group_id: &str) {
-            Finishing::refresh(self.node, group_id);
-        }
-        fn fail_message<'a>(
-            &'a self,
-            env: &'a Value,
-            event: &'a Value,
-            failure: Failure,
-        ) -> BoxFuture<'a, Result<String, Failure>> {
-            Finishing::fail_message(self.node, env, event, failure)
-        }
-        fn consume(&self, env: &Value) -> Result<(), Failure> {
-            Finishing::consume(self.node, env)
-        }
-        fn wake_delivery(&self) {
-            Finishing::wake_delivery(self.node);
-        }
-        fn pending_over(&self, group_id: &str) -> bool {
-            Finishing::pending_over(self.node, group_id)
-        }
-        fn mark_unacked(&self, sender: &str, msg_id: &str) {
-            Finishing::mark_unacked(self.node, sender, msg_id);
-        }
-        fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {
-            Finishing::ack(self.node, msg_id)
-        }
-        fn pulse(&self) {
-            Finishing::pulse(self.node);
-        }
-    }
-
     /// The outbox and the inbound worker both finish an own commit: the
     /// relay's answer and the commit's fan-out copy, or after a crash the
     /// commit sent again and the journal's replay. Its effects are recorded
@@ -1287,14 +1216,14 @@ mod tests {
             .unwrap();
         let mut event = value(&summary);
         event["type"] = "own_commit_confirmed".into();
-        let overtaken = Overtaken {
-            node: &node,
-            env: &env,
-            event: &event,
-        };
-        receive::finish(&overtaken, &env, &event, false, "confirm")
+        receive::finish(&node, &env, &event, false, "receive")
             .await
             .unwrap();
+        // Messages counted since then.
+        write(&node, "UPDATE groups SET msgs_since_commit = 3");
+        // The other task looked before that, and goes on to the effects.
+        let state = node.apply_effects("confirm", &env, &event, false);
+        assert_eq!(state.as_deref(), Ok("done"));
         let told = query(
             &node,
             "SELECT count(*) FROM events WHERE type = 'epoch_changed'",
