@@ -59,16 +59,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The same for one group while the node runs: a write that failed once
-    /// after a commit was built leaves the commit in the core. Asked in a
-    /// transaction, as a route builds the hand-over commit of a mismatch in
-    /// one: its row is in the store, or that commit isn't built yet.
+    /// after a commit was built leaves the commit in the core. Only in a group
+    /// this instance is in, as at the start: the hand-over commit of a
+    /// mismatch (SPEC 11.5) has no row and may be on its way, and its group is
+    /// marked left before it is built. All in one transaction, so that no such
+    /// mark comes in between.
     pub(super) fn discard_unsent_commit(&self, group_id: &str) {
         if !self.has_built_commit(group_id) {
             return;
         }
         let looked = self.tx(|tx| {
-            let kept = outbox::groups_with_a_commit(tx)?;
-            if !kept.contains(group_id) && self.has_built_commit(group_id) {
+            let active = groups::get(tx, group_id)?.is_some_and(|g| g.status == "active");
+            if active
+                && !outbox::groups_with_a_commit(tx)?.contains(group_id)
+                && self.has_built_commit(group_id)
+            {
                 self.discard_unsent(group_id);
             }
             Ok(())
