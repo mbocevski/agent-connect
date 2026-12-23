@@ -125,8 +125,7 @@ async def start_then_signalled(self):
     os.kill(os.getpid(), signal.SIGTERM)
 
 def wait_then_end():
-    wait()
-    print("told" if log._node_stopped.is_set() else "gave up", flush=True)
+    print("told" if wait() else "gave up", flush=True)
     os._exit(0)
 
 NodeRuntime.start = start_then_signalled

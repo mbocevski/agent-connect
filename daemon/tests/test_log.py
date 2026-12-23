@@ -162,6 +162,16 @@ def test_a_node_logs_only_so_many_lines_of_a_kind() -> None:
     assert lines[-1]["event"] == "relay_error"
 
 
+def test_a_process_without_a_node_waits_for_no_last_line() -> None:
+    """Such as an MCP session that only attaches to another's runtime."""
+    code = (
+        "from agentconnect import log; log.configure(); assert log.forward_node_logs(); "
+        "assert log.wait_for_last_line(60)"
+    )
+    # Within the test's own limit, so without the wait.
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=8)
+
+
 def test_a_flood_while_the_host_holds_the_gil_never_blocks_the_node() -> None:
     """The node hands its records over without waiting for the host: a
     flood logged while the GIL is held completes, the oldest records are

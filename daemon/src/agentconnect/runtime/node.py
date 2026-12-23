@@ -64,11 +64,8 @@ class AgentApi:
     :class:`ApiError` with the route's status and code. There is no
     human-scope operation: this holds the agent token only."""
 
-    def __init__(self, node: ac.Node, token: str) -> None:
-        self._node, self._token = node, token
-        # Not the loop's default threads: the host's own blocking work may
-        # keep all of those busy.
-        self._threads = ThreadPoolExecutor(CALLS, thread_name_prefix="agentconnect-api")
+    def __init__(self, node: ac.Node, token: str, threads: ThreadPoolExecutor) -> None:
+        self._node, self._token, self._threads = node, token, threads
 
     def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         status, answer = self._node.call(
@@ -88,6 +85,11 @@ class AgentApi:
     ) -> dict[str, Any]:
         """In a thread, as the call blocks until the node answers. A caller that
         is cancelled stops waiting; the node may still do what it asked."""
+        if not self._node.is_open:  # and the threads may be gone
+            # The loop's turn first: a caller that tries again at once would
+            # keep it from everything else, its own cancellation included.
+            await asyncio.sleep(0)
+            return self._call(method, path, body)  # which the node refuses at once
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._threads, self._call, method, path, body)
 
@@ -341,7 +343,10 @@ class Runtime:
         except ValueError as e:
             raise ConfigError(str(e)) from None
         token = (config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()
-        self.agent = AgentApi(self._node, token)
+        # Not the loop's default threads: the host's own blocking work may
+        # keep all of those busy.
+        self._calls = ThreadPoolExecutor(CALLS, thread_name_prefix="agentconnect-api")
+        self.agent = AgentApi(self._node, token, self._calls)
         self._serve_api = serve_api
         self._address: Path | str | None = None
         self._started = False
@@ -411,14 +416,18 @@ class Runtime:
         still running after the flush get ``grace`` seconds to finish
         (``None``: the node's own 5) before they are cancelled. Idempotent.
         It stops even if the caller is cancelled meanwhile; that cancellation
-        propagates once the lock is released."""
+        propagates once the lock is released. A time that is no number of
+        seconds is a ``ValueError``, and the runtime goes on."""
         if self._stopped:
             return
+        ended = self._node.stop(flush=flush, grace=grace)  # refuses it first
         self._stopped = True
         try:
-            await to_its_end(self._node.stop(flush=flush, grace=grace))
+            await to_its_end(ended)
         finally:
             self._address = None
+            if not self._node.is_open:
+                self._calls.shutdown(wait=False)
 
     async def __aenter__(self) -> Runtime:
         await self.start()

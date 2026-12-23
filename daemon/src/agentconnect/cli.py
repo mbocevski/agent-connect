@@ -343,6 +343,7 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     with guard(False):
         try:
             asyncio.run(mcp_host.serve(cfg, source, fds))
+            log.wait_for_last_line()
         except mcp_host.ToolError as e:
             raise CliError(e.code, f"refusing to start: {e}", EXIT_USAGE) from None
 

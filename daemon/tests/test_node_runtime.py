@@ -7,8 +7,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import random
 import shutil
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -150,6 +153,89 @@ async def test_calls_that_wait_dont_hold_up_the_others(
             await asyncio.gather(*waiting)
 
 
+async def test_a_stopped_runtime_keeps_no_thread_of_its_calls(
+    config: Config, options: Options
+) -> None:
+    """A host may start and stop many. A call made after the stop is refused
+    by the node, as one during it."""
+    async with made(config, options) as rt:
+        await asyncio.gather(*(rt.agent.list_groups() for _ in range(10)))
+        threads = list(rt._calls._threads)
+        assert threads
+    await asyncio.to_thread(lambda: [t.join(10) for t in threads])
+    assert not any(t.is_alive() for t in threads)
+    with pytest.raises(RuntimeError, match=r"^the node is stopped$"):
+        await rt.agent.list_groups()
+
+
+#: A host whose agent tries a refused call again at once, and that then stops.
+TRIES_AGAIN = """
+import asyncio, sys
+from pathlib import Path
+from agentconnect.config import Config
+from agentconnect.runtime.node import Runtime
+
+async def main(data):
+    relay = {"relay_url": "ws://127.0.0.1:1", "relay_host": "127.0.0.1:1"}
+    rt = Runtime(Config(**relay, data_dir=data, keystore="file"), serve_api=False)
+    refused = asyncio.Event()
+
+    async def agent():
+        while True:
+            try:
+                await rt.agent.list_groups()
+            except RuntimeError:
+                refused.set()
+
+    await rt.start()
+    tries = asyncio.ensure_future(agent())
+    await asyncio.sleep(0)
+    await rt.stop()
+    await refused.wait()
+    tries.cancel()
+    print("stopped", flush=True)
+
+asyncio.run(main(Path(sys.argv[1])))
+"""
+
+
+def test_an_agent_that_tries_a_refused_call_again_leaves_its_host_the_loop(tmp_path: Path) -> None:
+    # In a process of its own: a loop that is never free can't end its test.
+    done = subprocess.run(
+        [sys.executable, "-c", TRIES_AGAIN, str(tmp_path / "data")],
+        text=True,
+        capture_output=True,
+        timeout=8,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (0, "stopped\n"), done.stderr
+
+
+@pytest.mark.parametrize("name", ["flush", "grace"])
+@pytest.mark.parametrize("secs", [math.inf, math.nan])
+async def test_a_stop_with_no_length_of_time_changes_nothing(
+    config: Config, options: Options, name: str, secs: float
+) -> None:
+    rt = made(config, options)
+    await rt.start()
+    with pytest.raises(ValueError, match=f"^{name} must be a number of seconds$"):
+        await rt.stop(**{name: secs})
+    assert rt.running
+    assert await rt.agent.list_groups() == {"groups": []}
+    await rt.stop()
+    assert not rt.running
+    DataDirLock(config.data_dir).release()
+
+
+async def test_a_stop_with_a_negative_time_waits_for_nothing(
+    config: Config, options: Options
+) -> None:
+    rt = made(config, options)
+    await rt.start()
+    await rt.stop(flush=-1, grace=-1)
+    assert not rt.running
+
+
 def test_a_loop_that_ends_stops_the_runtime_left_open_on_it(
     config: Config, options: Options
 ) -> None:
@@ -166,7 +252,7 @@ def test_a_loop_that_ends_stops_the_runtime_left_open_on_it(
 
     rt, waiting = asyncio.run(host())
     assert waiting.cancelled()
-    rt.agent._threads.shutdown()  # what the exit waits for
+    rt._calls.shutdown()  # what the exit waits for
     assert not rt.running
     DataDirLock(config.data_dir).release()  # and it let go of the directory
 
