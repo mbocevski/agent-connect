@@ -908,4 +908,4 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -620,15 +620,29 @@ impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_,
         self.t.node.joined_again(group_id)
     }
 
-    fn set_policy(&self, group_id: &str, policy: &[u8]) -> Result<PolicyCommit, CoreRefusal> {
+    fn set_policy(
+        &self,
+        group_id: &str,
+        over: &Json,
+        policy: &[u8],
+    ) -> Result<Option<PolicyCommit>, CoreRefusal> {
+        #[cfg(test)]
+        if let Some(meanwhile) = super::commits::PLANNED.take() {
+            meanwhile();
+        }
+        let over = crate::send::canonical(over);
         let out = self
             .in_core_mut(group_id, |g, c| {
                 let policy = agentconnect_core::GroupPolicy::from_json(policy)?;
-                g.set_policy(c, &policy)
+                if g.policy()? != agentconnect_core::GroupPolicy::from_json(&over)? {
+                    return Ok(None);
+                }
+                g.set_policy(c, &policy).map(Some)
             })
             .map_err(|e| refusal(&e))?;
+        let Some(out) = out else { return Ok(None) };
         let names = |v: &[String]| Json::Array(v.iter().cloned().map(Json::String).collect());
-        Ok(PolicyCommit {
+        Ok(Some(PolicyCommit {
             epoch: i64::try_from(out.epoch).unwrap_or(i64::MAX),
             msg_id: out.msg_id,
             routing: Json::Object(vec![
@@ -636,7 +650,7 @@ impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_,
                 ("remove".into(), names(&out.routing.remove)),
             ]),
             commit: out.commit,
-        })
+        }))
     }
 
     fn begin_leave(&self, group_id: &str, since: i64) -> Result<(), GroupError> {

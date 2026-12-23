@@ -48,13 +48,13 @@ impl Pause {
 }
 
 /// The node in a group of another member's, which commits for the test.
-struct World {
+pub(in crate::node) struct World {
     dir: tempfile::TempDir,
-    node: Memory,
+    pub(in crate::node) node: Memory,
     peer: Peer,
-    them: Client<MemoryStore>,
-    theirs: Group,
-    id: String,
+    pub(in crate::node) them: Client<MemoryStore>,
+    pub(in crate::node) theirs: Group,
+    pub(in crate::node) id: String,
 }
 
 /// What a pass did with the relay's answers: the frames it sent.
@@ -62,7 +62,7 @@ type Sent = Vec<Value>;
 
 impl World {
     /// The node joined `them`, caught up with the relay.
-    async fn new() -> Self {
+    pub(in crate::node) async fn new() -> Self {
         let (dir, node, _, peer) = connected().await;
         let rng = Rng::for_test("node/mismatch-leave them");
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
