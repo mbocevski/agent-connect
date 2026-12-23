@@ -164,8 +164,18 @@ async def page(request: pytest.FixtureRequest, site: str, tmp_path: Path) -> Asy
     wanted = os.environ.get("AC_BROWSERS", ",".join(ENGINES)).split(",")
     if engine not in wanted:
         pytest.skip(f"{engine} is not in AC_BROWSERS")
+    # A browser connects to the session's D-Bus as it starts, where its own
+    # password store would look for the desktop's keyring. It gets an address
+    # with nothing behind it, neither that keyring nor the guard that fails a
+    # test which looks for one (conftest.py).
+    env: dict[str, str | float | bool] = {
+        **os.environ,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path / 'no-bus'}",
+    }
     async with async_playwright() as p:
-        context = await getattr(p, engine).launch_persistent_context(str(tmp_path / "profile"))
+        context = await getattr(p, engine).launch_persistent_context(
+            str(tmp_path / "profile"), env=env
+        )
         try:
             page = context.pages[0] if context.pages else await context.new_page()
             page.on("console", lambda m: print(f"[{engine} console] {m.text}"))
