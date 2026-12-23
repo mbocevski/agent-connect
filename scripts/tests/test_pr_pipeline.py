@@ -77,7 +77,7 @@ def test_nightly_and_release_matrices_run_to_the_end(name: str) -> None:
     assert set(re.findall(r"^ +fail-fast: (.*)$", _text(name), re.MULTILINE)) == {"false"}
 
 
-@pytest.mark.parametrize("name", ["ci.yml", "repro.yml", "isolation-hosts.yml"])
+@pytest.mark.parametrize("name", ["ci.yml", "isolation-hosts.yml"])
 def test_a_newer_push_cancels_a_pull_requests_run_and_nothing_cancels_main(name: str) -> None:
     block = re.search(r"^concurrency:\n((?:  .*\n)+)", _text(name), re.MULTILINE)
     assert block, name
@@ -93,6 +93,23 @@ def test_a_newer_push_cancels_a_pull_requests_run_and_nothing_cancels_main(name:
     if name != "ci.yml":
         # Outside pull requests every run has its own group: none waits for another.
         assert "|| github.run_id }}" in block[1]
+
+
+def test_a_newer_push_cancels_the_older_repro_run_of_a_pull_request_or_of_main() -> None:
+    block = re.search(r"^concurrency:\n((?:  .*\n)+)", _text("repro.yml"), re.MULTILINE)
+    assert block
+    superseded = (
+        "github.event_name == 'pull_request'"
+        " || (github.event_name == 'push' && github.ref == 'refs/heads/main')"
+    )
+    # Every other run has a group of its own. A release calls this workflow, and
+    # its call carries the release's event and ref: a push of a tag, or a dispatch.
+    assert f"group: repro-${{{{ ({superseded}) && github.ref || github.run_id }}}}" in block[1]
+    assert f"cancel-in-progress: ${{{{ {superseded} }}}}" in block[1]
+    push = re.search(r"^on:\n  push:\n((?:    .*\n)+)", _text("release.yml"), re.MULTILINE)
+    assert push
+    assert "tags:" in push[1]
+    assert "branches" not in push[1]
 
 
 def test_the_lint_job_reports_every_failing_hook() -> None:

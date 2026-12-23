@@ -31,11 +31,13 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request cancels its run. Nothing else is cancelled or
-# queued: every other run, a release's call included, has a group of its own.
+# A newer push to a pull request, or to main, cancels the older run there.
+# Nothing else is cancelled or queued: every other run has a group of its own.
+# A release's call runs as the caller's event, which can be a push too, of a
+# tag: hence the ref in the condition.
 concurrency:
-  group: repro-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: repro-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 env:
   CARGO_TERM_COLOR: always
