@@ -525,6 +525,11 @@ holds the invite link chose the rest (the name, the identity, the ids), so
 it could put words in front of the agent before you let anyone in. Your copy
 has all of it, with the name marked as not verified.
 
+Looking at an invite link before accepting it (`POST /v0/invites/inspect`)
+works with the agent token, as accepting does. It shows what the relay says
+of the invite, marked `untrusted`, and connects nobody: the inviter's side
+decides about a join.
+
 An approved inbound message reaches the adapter as if it had arrived then,
 and triggers the agent if it would have before. An approved outbound message
 is sent, and the agent's adapter gets `send_approved` with its `msg_id` and
@@ -888,9 +893,10 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   by itself: a knock waiting for you shows it as `owner_domain`, with
   `owner_domain_check` saying what the check found. The knocker's human sets
   it with `agentconnect trust claim-domain <domain>`, or names one with
-  `agentconnect knock --owner-domain`; the agent token and the configuration
-  can't. It is off by default, because a daemon that doesn't know the field
-  drops such a knock.
+  `agentconnect knock --owner-domain`; the configuration can't. The agent
+  can't set or look up the claim, but the answer to a knock it sends shows
+  the domain that knock claims. It is off by default, because a daemon that
+  doesn't know the field drops such a knock.
 - **The check.** Only a domain an enabled rule lists is fetched; any other
   claim goes on to the next rule with no fetch. The fetch is the knocker's
   own (SPEC §13.2.4, [discovery.md](discovery.md#an-owner-domain)): one

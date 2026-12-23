@@ -435,6 +435,98 @@ async fn the_restricted_token_reaches_only_its_allowlist() {
     assert_eq!(reached, allowed);
 }
 
+/// Over the tier's own socket, on every route: a group of the main agent's
+/// answers exactly as one that doesn't exist, and nothing of it is shown.
+#[tokio::test]
+async fn the_tier_cant_tell_another_agents_group_from_an_unknown_one() {
+    let tier = Tier::new();
+    let server = tier.serve();
+    let (mine, main) = (tier.tier_group().await, tier.group().await);
+    tier.raise(&mine, "ours");
+    tier.raise(&main, "theirs");
+    let (own, token) = (tier.tier_socket(), &tier.restricted);
+    let unknown = "x".repeat(main.len());
+    let group_query = |gid: &str| format!("/v0/events?group={gid}");
+    let mut asked: Vec<(String, [String; 2])> = routes::table()
+        .iter()
+        .map(|entry| {
+            let of = |gid: &str| {
+                let path = entry.path.replace("{gid}", gid);
+                path.replace(['{', '}'], "")
+            };
+            (entry.method.clone(), [of(&main), of(&unknown)])
+        })
+        .collect();
+    asked.push((
+        "GET".to_owned(),
+        [group_query(&main), group_query(&unknown)],
+    ));
+    for (method, [theirs, nobodys]) in asked {
+        let bodies: &[&str] = match method.as_str() {
+            "GET" => &[""],
+            _ => &["{}", r#"{"body":{"parts":[{"text":"hi"}]}}"#],
+        };
+        for body in bodies {
+            let (status, answer) = request(&own, token, &method, &theirs, body).await;
+            let text = answer.to_string();
+            assert!(
+                !text.contains(&main) && !text.contains("theirs"),
+                "{method} {theirs}: {text}"
+            );
+            if theirs != nobodys {
+                let other = request(&own, token, &method, &nobodys, body).await;
+                assert_eq!((status, answer), other, "{method} {theirs}");
+            }
+        }
+    }
+    let (status, events) = get(&own, token, "/v0/events").await;
+    assert_eq!(status, 200, "{events}");
+    assert!(events.to_string().contains("ours"), "{events}");
+    server.stop().await;
+}
+
+/// The tier's agent may send in its own group, but no control message: those
+/// are the human's, or the daemon's own.
+#[tokio::test]
+async fn the_tiers_agent_sends_no_control_message() {
+    let tier = Tier::new();
+    let server = tier.serve();
+    let gid = tier.tier_group().await;
+    let target = format!("/v0/groups/{gid}/messages");
+    for (kind, body, refusal) in [
+        ("control.resume", "{}", (403, "human_only")),
+        ("control.pause", r#"{"reason":"x"}"#, (403, "forbidden")),
+        ("control.close", r#"{"reason":"x"}"#, (403, "forbidden")),
+        ("control.leave", "{}", (403, "forbidden")),
+        ("control.beacon", "{}", (403, "forbidden")),
+        (
+            "control.capabilities",
+            r#"{"adapters":[],"accepts":[]}"#,
+            (403, "forbidden"),
+        ),
+        // Granted on a route of its own, which isn't the tier's.
+        (
+            "control.floor",
+            r#"{"holder":null,"counter":1}"#,
+            (400, "bad_request"),
+        ),
+        ("control.introduction", "{}", (400, "bad_request")),
+    ] {
+        let message = format!(r#"{{"kind":"{kind}","body":{body}}}"#);
+        let (status, answer) = request(
+            &tier.tier_socket(),
+            &tier.restricted,
+            "POST",
+            &target,
+            &message,
+        )
+        .await;
+        let expected = (refusal.0, &Value::from(refusal.1));
+        assert_eq!((status, &answer["code"]), expected, "{kind}: {answer}");
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn outside_the_mode_the_restricted_token_is_refused() {
     let tier = Tier::new();
