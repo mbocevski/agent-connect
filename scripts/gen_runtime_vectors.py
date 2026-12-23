@@ -3269,6 +3269,15 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:  # noq
     async def leave_proposed(_g: str, _member: Any) -> None:
         calls.append("leave_proposed")
 
+    def outbox_woken() -> None:
+        pass
+
+    def defer(fn: Any) -> None:
+        # The outbox's wake after a commit is the Rust host's own, in its
+        # `after_commit` and `removed`: only the delivery's is a call here.
+        if fn is not outbox_woken:
+            calls.append("defer_wake")
+
     engine = SimpleNamespace(
         now=lambda: START,
         store=SimpleNamespace(
@@ -3290,8 +3299,9 @@ def _effects_calls(case: dict[str, Any]) -> tuple[list[str], str | None]:  # noq
         _loop_guard=loop_guard,
         floor=SimpleNamespace(accept=accept),
         _hold_inbound=hold,
-        _defer=lambda _fn: calls.append("defer_wake"),
+        _defer=defer,
         _delivery_wake=SimpleNamespace(set=lambda: None),
+        _outbox_wake=SimpleNamespace(set=outbox_woken),
         groups=SimpleNamespace(
             after_commit=after_commit, on_removed=removed, on_leave_proposed=leave_proposed
         ),

@@ -62,6 +62,7 @@ impl Host<'_> {
             "NotConnectedError" => Err(Stop::NotConnected),
             "RateLimitedError" => Err(Stop::RateLimited),
             "TransientError" => Err(Stop::Transient),
+            "ProposalPendingError" => Err(Stop::ProposalPending),
             "RuntimeError" => Err(Stop::Error(kind.into())),
             "done" => Ok(Ran::Done),
             _ if code.is_empty() => Ok(Ran::Failed("failed".into())),
@@ -217,6 +218,10 @@ impl Sched for Scripted<'_> {
 
     fn postpone(&mut self, seq: i64) {
         self.host.call(format!("postpone:{seq}"));
+    }
+
+    fn await_commit(&mut self, group_id: &str) {
+        self.host.call(format!("await_commit:{group_id}"));
     }
 
     fn pause(&mut self) {
@@ -413,6 +418,7 @@ fn a_turn_fails_an_unreadable_row_or_reports_the_failure() {
             Err(StorageError::Backend("unreadable row".into()))
         }
         fn postpone(&mut self, _: i64) {}
+        fn await_commit(&mut self, _: &str) {}
         fn pause(&mut self) {}
         fn finished(&mut self, _: i64, _: bool) {}
         fn due(&self) -> Option<f64> {

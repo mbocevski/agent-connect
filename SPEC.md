@@ -2067,7 +2067,16 @@ Notes on the table:
   before it). Each member counts that wait from when it first saw the leave,
   not from the start of the epoch: a leave proposed again after a commit is
   the same leave until its leaf is gone. Otherwise a member that commits
-  often, without the leave, could hold it up for good. A
+  often, without the leave, could hold it up for good. MLS encrypts no
+  application message while a proposal waits for its commit (RFC 9420
+  §12.4), so a member's queued messages wait too, and it MUST NOT let them
+  hold up its own commit of the leave. If the group then has no leaf but
+  its own, nobody can read a message: it MUST NOT send it and MUST tell its
+  agent that it wasn't sent (the reference daemon raises `send_failed`,
+  code `no_recipients`). The same goes for a group nobody has joined yet.
+  It checks this when it encrypts the message, so one queued behind the
+  commit that adds a member is delivered. Another instance of the sender's
+  identity is a recipient; `control.*` messages are exempt. A
   self-Remove is allowed for any member, except the owner's last instance.
   The leaving member sends `control.leave` (§7.3) immediately before its
   proposal; membership changes only with the commit.

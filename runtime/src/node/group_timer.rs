@@ -145,7 +145,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(times.into_iter().reduce(f64::min))
     }
 
-    fn timer_backoff(&self) -> Backoff {
+    pub(super) fn timer_backoff(&self) -> Backoff {
         Backoff::new(
             BASE_SECS,
             CAP_SECS,
@@ -299,7 +299,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteRevokeHost for NodeInvite
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll, Waker};
@@ -481,18 +481,31 @@ mod tests {
 
     /// A peer that joins the group's core through an invite of this
     /// instance's: its identity.
-    fn core_peer<T: Transport + 'static, M: Timer + 'static>(
+    pub(in crate::node) fn core_peer<T: Transport + 'static, M: Timer + 'static>(
         node: &Node<T, M>,
         group: &str,
     ) -> String {
+        let rng = agentconnect_core::Rng::for_test("node/timer peer identity");
+        core_instance(
+            node,
+            group,
+            &agentconnect_core::Identity::generate(&rng).unwrap(),
+        )
+    }
+
+    /// [`core_peer`], as a new instance of `id`.
+    pub(in crate::node) fn core_instance<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        id: &agentconnect_core::Identity,
+    ) -> String {
         use agentconnect_core::group::Client;
-        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+        use agentconnect_core::{Invite, MemoryStore, Rng};
 
         let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
         let databases = node.databases().unwrap();
         let client = databases.client().lock().unwrap();
         let rng = Rng::for_test("node/timer peer");
-        let id = Identity::generate(&rng).unwrap();
         let instance = id.create_instance(&rng, client.clock()).unwrap();
         let joiner = Client::new(
             MemoryStore::new(),
@@ -521,7 +534,10 @@ mod tests {
     /// A peer that joins the group's core through an invite of this
     /// instance's, then proposes its leave, which this instance's core
     /// takes: the leave is pending.
-    fn peer_leaving<M: Timer + 'static>(node: &Node<NativeTransport, M>, group: &str) {
+    pub(in crate::node) fn peer_leaving<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+    ) {
         use agentconnect_core::group::Client;
         use agentconnect_core::invite::InviteMeta;
         use agentconnect_core::{Identity, Invite, MemoryStore, Rng};

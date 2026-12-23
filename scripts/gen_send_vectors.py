@@ -378,9 +378,10 @@ def _holds(row: Any) -> bool:
     return bool(row.kind == "app" and row.payload.get("sas") is None)
 
 
-def _engine(store: Any, clock: _Clock, units: _Units, stale: set[str]) -> Any:
+def _engine(store: Any, clock: _Clock, units: _Units, stale: set[str], leaves: set[str]) -> Any:
     """A stand-in engine with the state the outbox's scheduling uses, and
-    the real methods bound to it."""
+    the real methods bound to it. ``leaves`` are the groups whose core holds
+    a leave no commit has taken in."""
     from agentconnect.backoff import Backoff  # noqa: PLC0415
     from agentconnect.runtime.engine import Engine  # noqa: PLC0415
 
@@ -399,6 +400,9 @@ def _engine(store: Any, clock: _Clock, units: _Units, stale: set[str]) -> Any:
         _refusals={},
         _app_gate=(0, 0.0),
         _app_gate_ends=0.0,
+        _awaiting={},
+        leaves=leaves,
+        _awaits_commit=lambda group_id: group_id in leaves,
         _outbox_wake=_Wake(),
         _pulse=lambda: None,
     )
@@ -408,7 +412,9 @@ def _engine(store: Any, clock: _Clock, units: _Units, stale: set[str]) -> Any:
 
 
 def _state(e: Any) -> dict[str, Any]:
+    awaiting = [[group, at] for group, at in sorted(e._awaiting.items())]
     return {
+        **({"awaiting": awaiting} if awaiting else {}),
         "postponed": [[seq, w.at] for seq, w in sorted(e._postponed.items())],
         "refusals": [[seq, n] for seq, n in sorted(e._refusals.items())],
         "throttled_until": e._throttled_until,
@@ -453,6 +459,21 @@ def _pick(rng: random.Random, e: Any, last: list[int]) -> tuple[str, dict[str, A
     if op == "stale":
         return op, {"groups": [g for g in SCHEDULE_GROUPS if rng.random() < 0.3]}
     return op, {}
+
+
+def _pick_leaves(rng: random.Random, e: Any, last: list[int]) -> tuple[str, dict[str, Any]]:
+    """A random step, a third of them about leaves that wait for a commit."""
+    if rng.random() > 0.35:
+        return _pick(rng, e, last)
+    op = rng.choice(["await", "await", "leaves", "enqueue"])
+    group = rng.choice(SCHEDULE_GROUPS)
+    if op == "await":
+        return op, {"group_id": group}
+    if op == "leaves":
+        return op, {"groups": [g for g in SCHEDULE_GROUPS if rng.random() < 0.6]}
+    payload: dict[str, Any] = {"msg_id": f"m{rng.randint(0, 99)}"}
+    payload |= rng.choice([{"env": {"v": 0}}, {"sas": None}, {"sas": {"run": "r"}}])
+    return op, {"kind": "app", "group_id": group, "payload": payload}
 
 
 def _apply(  # noqa: PLR0912, PLR0915 - one branch per step
@@ -502,6 +523,11 @@ def _apply(  # noqa: PLR0912, PLR0915 - one branch per step
     elif op == "stale":
         stale.clear()
         stale.update(args["groups"])
+    elif op == "leaves":
+        e.leaves.clear()
+        e.leaves.update(args["groups"])
+    elif op == "await":
+        Engine._await_commit(e, args["group_id"])
     elif op == "pause":
         Engine._pause_outbox(e)
     elif op == "force":
@@ -520,6 +546,7 @@ def _apply(  # noqa: PLR0912, PLR0915 - one branch per step
         "connections": e.link.connections,
         "caught_up": e._caught_up,
         "stale": sorted(stale & known),
+        **({"leaves": sorted(e.leaves)} if e.leaves else {}),
         "state": _state(e),
     }
 
@@ -660,6 +687,71 @@ def _scripted_schedule() -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
+def _scripted_leaves(queued: list[int]) -> list[tuple[str, dict[str, Any]]]:
+    """A leave that waits for its commit, once the rows ``queued`` are
+    finished: g1's messages not sealed yet wait in order, its commit, a
+    sealed message and a ceremony's go past them, g2 goes on; the outbox
+    looks again after COMMIT_RECHECK_SECS; and the messages go, in order,
+    once the leave is taken in. The same in a group that is stale besides,
+    and with a row that waits out its backoff."""
+    g1, g2 = GROUP, OTHER_GROUP
+    nxt: tuple[str, dict[str, Any]] = ("next", {})
+    done: tuple[str, dict[str, Any]] = ("finish", {"seq": -1, "done": True})
+    sealed = {"msg_id": "s4", "env": {"v": 0}}
+    ceremony = {"msg_id": "s5", "sas": {"run": "r"}}
+    return [
+        *[("finish", {"seq": seq, "done": True}) for seq in queued],
+        ("stale", {"groups": []}),
+        ("caught_up", {}),
+        ("tick", {"millis": 61_000}),
+        ("due", {}),
+        ("leaves", {"groups": [g1]}),
+        _app(g1, 1),
+        _app(g1, 2),
+        nxt,
+        ("await", {"group_id": g1}),
+        nxt,
+        ("due", {}),
+        _commit(g1, 3),
+        ("enqueue", {"kind": "app", "group_id": g1, "payload": sealed}),
+        ("enqueue", {"kind": "app", "group_id": g1, "payload": ceremony}),
+        _app(g2, 6),
+        nxt,
+        # The commit waits out a backoff: g2 goes on, g1 waits behind it.
+        ("postpone", {"seq": -1}),
+        nxt,
+        done,
+        nxt,
+        ("tick", {"millis": 2000}),
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        ("tick", {"millis": 57_999}),
+        nxt,
+        ("due", {}),
+        ("tick", {"millis": 1}),
+        nxt,
+        ("due", {}),
+        # Stale besides: still held, and held on by either alone.
+        ("stale", {"groups": [g1]}),
+        nxt,
+        ("leaves", {"groups": []}),
+        nxt,
+        ("due", {}),
+        ("stale", {"groups": []}),
+        nxt,
+        done,
+        nxt,
+        done,
+        nxt,
+        ("due", {}),
+    ]
+
+
 def _resolve(args: dict[str, Any], last: list[int]) -> dict[str, Any]:
     """A scripted step's ``seq``: ``-1`` is the row the last ``next`` gave."""
     return {**args, "seq": last[-1]} if args.get("seq") == -1 else args
@@ -684,20 +776,25 @@ def schedule_vectors() -> dict[str, Any]:
                 store.update_outbox(row.seq, state="done")  # the fixture's own rows
             clock = _Clock(START * 1000)
             stale: set[str] = set()
-            e = _engine(store, clock, units, stale)
+            leaves: set[str] = set()
+            e = _engine(store, clock, units, stale, leaves)
             last: list[int] = []
             steps = []
-            script = _scripted_schedule()
-            for i in range(len(script) + 700):
+
+            def run(op: str, args: dict[str, Any]) -> None:
                 units.drawn.clear()
-                if i < len(script):
-                    op, args = script[i]
-                    args = _resolve(args, last)
-                else:
-                    op, args = _pick(rng, e, last)
-                step = _apply(e, stale, last, op, args)
+                step = _apply(e, stale, last, op, _resolve(args, last))
                 step["units"] = list(units.drawn)
                 steps.append(step)
+
+            for op, args in _scripted_schedule():
+                run(op, args)
+            for _ in range(700):
+                run(*_pick(rng, e, last))
+            for op, args in _scripted_leaves([row.seq for row in store.outbox()]):
+                run(op, args)
+            for _ in range(400):
+                run(*_pick_leaves(rng, e, last))
         finally:
             store.close()
     return {"constants": _schedule_constants(), "steps": steps}
@@ -712,6 +809,7 @@ def _schedule_constants() -> dict[str, Any]:
     codes = sorted({*engine.RETRYABLE_RELAY_ERRORS, *_RELAY_CODES})
     return {
         "app_hold_secs": engine.APP_HOLD_SECS,
+        "commit_recheck_secs": engine.COMMIT_RECHECK_SECS,
         "rate_window_secs": engine.RATE_WINDOW_SECS,
         "max_commit_attempts": engine.MAX_COMMIT_ATTEMPTS,
         "pause": sorted(engine.PAUSE_RELAY_ERRORS),
@@ -845,7 +943,14 @@ def _app_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per pie
             raise TransientError(None, "seal")
         return hashlib.sha256(inner).digest()[:8]
 
-    client = types.SimpleNamespace(epoch=epoch, has_pending_proposals=pending, seal=seal)
+    def members(gid: bytes) -> list[str]:
+        alone = case["alone"]
+        script.call(f"alone:{_b64(gid)}:{alone}")
+        return ["me"] if alone else ["me", "other"]
+
+    client = types.SimpleNamespace(
+        epoch=epoch, has_pending_proposals=pending, seal=seal, members=members
+    )
 
     def update_due(g: Any) -> bool:
         due = script.next("update_due")
@@ -929,6 +1034,7 @@ def _app_engine(script: _Script) -> Any:  # noqa: PLR0915 - one stand-in per pie
     )
     e._cadence_update = types.MethodType(Engine._cadence_update, e)
     e._sas_unsealable = types.MethodType(Engine._sas_unsealable, e)
+    e._check_sealable = types.MethodType(Engine._check_sealable, e)
     e._refused_for_now = types.MethodType(Engine._refused_for_now, e)
     del rows
     return e
@@ -1009,11 +1115,14 @@ def send_app_vectors() -> dict[str, Any]:
     rng = random.Random(SEED + 3)  # noqa: S311 - test vectors, not secrets
     # Drawn apart, so the cases the other draws make stay as they were.
     refusals = random.Random(SEED + 7)  # noqa: S311 - test vectors, not secrets
+    alone = random.Random(SEED + 8)  # noqa: S311 - test vectors, not secrets
     cases = []
     for _ in range(170):
         case = _app_case(rng)
         # Telling the group of a refusal fails for now: the row stays queued.
         case["refused_raises"] = refusals.random() < 0.2
+        # Nobody else is in the group to receive it.
+        case["alone"] = alone.random() < 0.15
         # Key order matters to what is sealed and stored: the payload and
         # the floor's event are kept as their JSON text too.
         texts = {
@@ -1720,7 +1829,12 @@ class _Pops(dict[Any, Any]):
 def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one stand-in per piece
     """A stand-in engine for ``_outbox``, recording each call."""
     from agentconnect.relay import NotConnectedError  # noqa: PLC0415
-    from agentconnect.runtime.engine import Engine, RateLimitedError, TransientError  # noqa: PLC0415
+    from agentconnect.runtime.engine import (  # noqa: PLC0415
+        Engine,
+        ProposalPendingError,
+        RateLimitedError,
+        TransientError,
+    )
     from agentconnect.store import GroupRow, OutboxRow  # noqa: PLC0415
 
     case = script.case
@@ -1756,6 +1870,8 @@ def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one s
                 raise RateLimitedError(None, "rate_limited")
             if kind == "TransientError":
                 raise TransientError(None, "internal")
+            if kind == "ProposalPendingError":
+                raise ProposalPendingError(row.group_id, "proposal_pending")
             if kind == "RuntimeError":
                 raise RuntimeError(kind)
             if code:
@@ -1819,6 +1935,7 @@ def _worker_engine(script: _Script, turns: int) -> Any:  # noqa: PLR0915 - one s
         _succession_failed=lambda row, intent: succession_failed(str(row.group_id), intent),
         _pause_outbox=lambda: script.call("pause"),
         _postpone=lambda seq: script.call(f"postpone:{seq}"),
+        _await_commit=lambda group_id: script.call(f"await_commit:{group_id}"),
         _postponed=_Pops("postponed", script),
         _refusals=_Pops("refusals", script),
         _throttle=types.SimpleNamespace(reset=lambda: script.call("throttle.reset")),
@@ -1902,9 +2019,15 @@ def _worker_run(case: dict[str, Any]) -> dict[str, Any]:
 def worker_vectors() -> dict[str, Any]:
     """``Engine._outbox`` over seeded cases, for ``testdata/runtime-outbox-worker.json``."""
     rng = random.Random(SEED + 6)  # noqa: S311 - test vectors, not secrets
+    # Drawn apart, so the cases the other draws make stay as they were.
+    leaves = random.Random(SEED + 9)  # noqa: S311 - test vectors, not secrets
     cases = []
     for _ in range(300):
         case = _worker_case(rng)
+        for i, r in enumerate(case["rows"]):
+            # A message that met a leave waiting for its commit.
+            if r is not None and r["kind"] == "app" and r["group_id"] and leaves.random() < 0.15:
+                case["outcomes"][i] = "ProposalPendingError"
         rows = [
             None if r is None else {**r, "payload_text": json.dumps(r["payload"])}
             for r in case["rows"]

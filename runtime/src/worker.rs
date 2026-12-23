@@ -6,7 +6,9 @@
 //!
 //! How a run that stopped is taken ([`Stop`]): a dropped link runs the row
 //! again after the reconnect; the relay's send budget pauses every lane;
-//! "not now" postpones only the row's own lane; anything else fails the row.
+//! "not now" postpones only the row's own lane; a leave that waits for its
+//! commit holds the group's messages and lets that commit go ahead; anything
+//! else fails the row.
 //! A floor grant that fails is taken back in the transaction that fails it.
 //!
 //! **A row the store can't read** (a payload this runtime's JSON refuses:
@@ -43,6 +45,10 @@ pub trait Sched {
 
     /// Postpone row `seq` after its own backoff.
     fn postpone(&mut self, seq: i64);
+
+    /// A leave in `group_id` waits for its commit: hold the group's
+    /// messages that aren't sealed yet until one takes it in.
+    fn await_commit(&mut self, group_id: &str);
 
     /// Pause every lane.
     fn pause(&mut self);
@@ -366,6 +372,13 @@ pub async fn step<H: WorkerHost + ?Sized>(
             return Ok(());
         }
         Err(Stop::LeftMeanwhile) => ("failed", "failed".to_owned()),
+        Err(Stop::ProposalPending) => {
+            // The row stays queued, uncounted, and the commit that takes in
+            // the leave goes past it.
+            tracing::info!(kind = %row.kind, "outbox_awaits_commit");
+            sched.await_commit(row.group_id.as_deref().unwrap_or_default());
+            return Ok(());
+        }
         Err(Stop::Error(_)) => {
             // Its kind only: the error's text can hold what the row does.
             tracing::error!(kind = %row.kind, "outbox_failed");

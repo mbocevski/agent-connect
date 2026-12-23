@@ -372,6 +372,11 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
    state, so a member that restarts still commits them. A member that has
    asked to leave itself never commits them, and neither does a member
    whose group is out of sync: its commits can't land.
+   Nobody can encrypt a message while a leave waits for its commit. Messages
+   your agent has queued stay queued until then, in order, and go to the
+   members who are still in the group; the commit goes ahead of them. If
+   nobody else is left, each fails with `send_failed`, code
+   `no_recipients`.
 4. Every member reports `member_left` (or `instance_left` if the identity
    keeps another instance), and the leaver reports `left` with
    `confirmed: true` and deletes its state: its members, its held messages
