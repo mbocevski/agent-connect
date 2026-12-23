@@ -15,8 +15,7 @@ use crate::platform::Failpoints as _;
 use crate::platform::{FailpointError, Timer, Transport};
 
 /// The node's failpoints. [`Node::hit`] takes no other name, so one added to
-/// the code is added here. What the node leaves out isn't one of them: the
-/// steps of its listing and its knocks pass none.
+/// the code is added here.
 #[cfg(any(test, feature = "testing"))]
 pub(super) const POINTS: &[&str] = &[
     "receive.before_core",
@@ -41,6 +40,25 @@ pub(super) const POINTS: &[&str] = &[
     "revoke.after_tx",
     "erase.before_core",
     AFTER_REGISTER,
+    "door.after_register",
+    "listing.after_sign",
+    "listing.after_post",
+    "listing.in_tx",
+    "listing.after_tx",
+    "withdraw.after_close",
+    "knock.in_tx",
+    "knock.after_tx",
+    "knock_send.after_core",
+    "knock_approve.after_group",
+    "knock_add.after_welcome",
+    "knock_welcome.waiting",
+    "knock_welcome.replay_waiting",
+    "knock_lapse.waiting",
+    "knock_welcome.before_core",
+    "knock_welcome.after_core",
+    "knock_welcome.in_tx",
+    "knock_welcome.after_tx",
+    "knock_welcome.after_consume",
     "event.after_record",
     "event.after_notify",
 ];

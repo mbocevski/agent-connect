@@ -804,6 +804,10 @@ restarts the node or lets it retry, and asserts that every message is delivered 
 confirmed once, every Welcome joins once, and epochs and views converge with
 an empty journal, and that an event (a security alert included) reaches the
 adapter exactly once per `event_id` after a crash before or after notifying.
+`harness/tests/test_crash_discovery.py` does the same for publishing and
+withdrawing a listing and for a knock, on both runtimes: it reads the
+database the failure left, and at the end there is one listing with one door,
+one approval, one Welcome and one group, and no knock's secret is kept.
 `harness/tests/test_poison_messages.py` crashes around recording a message
 that fails alone and checks that it is recorded, audited and reported once,
 its journal entry consumed and the messages after it delivered.

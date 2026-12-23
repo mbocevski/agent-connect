@@ -14,10 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 
 import agentconnect_core as ac
-from agentconnect.failpoints import SimulatedCrash
 from agentconnect.relay import RelayError, Why
 from agentconnect.runtime.api import ROUTE_SPECS
 from agentconnect.shapes import conforms
@@ -163,33 +161,4 @@ async def test_renewal_registers_a_second_door_and_the_old_one_stays(
     assert await registered(node, old_door, old_expiry)
     states = {d["door_id"]: d["state"] for d in node.daemon.store.doors()}
     assert states == {old_door: "retiring", new_door: "current"}
-    await node.runtime.agent.withdraw_listing()
-
-
-@pytest.mark.parametrize(
-    "point", ["door.after_register", "listing.after_sign", "listing.after_post"]
-)
-async def test_a_crash_while_publishing_converges_after_a_restart(
-    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, point: str
-) -> None:
-    node = await owner(cluster, directory)
-    name = unique_name(rng)
-    node.daemon.failpoints.arm(point, "crash")
-    with pytest.raises(SimulatedCrash):
-        await publish(node, body(node, directory, name))
-    await node.restart()
-    # No time passes: the requests signed again after the restart carry a
-    # later ts than those before it, so the relay never sees a replay.
-    store = node.daemon.store
-
-    def published() -> bool:
-        row = store.listing(directory.host, name)
-        return row is not None and str(row["state"]) == "published"
-
-    await node.wait(published)
-    listing = ac.verify_listing((await fetch(directory, name)).content)
-    door_id, _ = listed_door(listing)
-    assert [d["door_id"] for d in store.doors()] == [door_id]
-    events = [e for e in store.events(limit=1000) if e["type"] == "listing_published"]
-    assert len(events) == 1
     await node.runtime.agent.withdraw_listing()

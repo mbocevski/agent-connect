@@ -218,9 +218,9 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .forget_knock(knock)
     }
-    /// The node arms no failpoints.
-    fn failpoint(&self, _: &str) -> Result<(), FailpointError> {
-        Ok(())
+    /// The node's failpoint ([`super::Node::hit`]); none once it stopped.
+    fn failpoint(&self, name: &str) -> Result<(), FailpointError> {
+        self.node.get().map_or(Ok(()), |node| node.hit(name))
     }
     fn events(&self) -> &dyn Recording {
         &self.node
@@ -316,14 +316,21 @@ where
     /// The join's body in a node transaction under `scope`, as an invite's
     /// join runs (`_apply`): the refresh is the node's view refresh, the
     /// capabilities and the Agent Card are queued in it, and its events are
-    /// told once it commits. A node that stopped runs nothing.
+    /// told once it commits. It passes the failpoints around its commit. A
+    /// node that stopped runs nothing.
     fn apply(
         &self,
         scope: Option<&emit::Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         let node = self.node.get().ok_or_else(super::inbound::stopped)?;
-        node.transact(scope, |t| body(&NodeJoinTx { t }))
+        node.transact(scope, |t| {
+            body(&NodeJoinTx { t })?;
+            if scope.is_some() {
+                t.failpoints("knock_welcome")?;
+            }
+            Ok(())
+        })
     }
     fn journal_consume(&self, key: &str) {
         if let Ok(databases) = self.databases() {

@@ -1035,8 +1035,6 @@ async def test_a_wait_that_is_no_length_of_time_is_refused(
     ("name", "refusal"),
     [
         ("receive.after_txn", "no failpoint receive.after_txn"),
-        # The Python runtime has this one; the node passes none there.
-        ("listing.after_sign", "no failpoint listing.after_sign"),
         ("core.receive.after_tx", "failpoint name"),
     ],
 )

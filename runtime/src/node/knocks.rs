@@ -368,9 +368,9 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
                 .audit_keep(),
         )
     }
-    /// The node arms no failpoints.
-    fn failpoint(&self, _: &str) -> Result<(), FailpointError> {
-        Ok(())
+    /// The node's failpoint ([`super::Node::hit`]); none once it stopped.
+    fn failpoint(&self, name: &str) -> Result<(), FailpointError> {
+        self.node.get().map_or(Ok(()), |node| node.hit(name))
     }
     fn events(&self) -> &dyn Recording {
         &self.node
@@ -2751,13 +2751,12 @@ mod tests {
         assert_eq!(after, Err(Stop::Transient));
     }
 
-    /// The node arms no failpoints, and a rule's approval of a request no
-    /// connection was recorded for tells nothing (`RuleService.approved`).
+    /// A rule's approval of a request no connection was recorded for tells
+    /// nothing (`RuleService.approved`).
     #[tokio::test]
     async fn a_rules_approval_without_its_connection_tells_nothing() {
         let (_dir, node, group) = node();
         let host = NodeKnockHost::new(&node).unwrap();
-        assert!(host.failpoint("anything").is_ok());
         let databases = node.databases().unwrap();
         databases
             .store()
