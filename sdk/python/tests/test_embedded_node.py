@@ -155,6 +155,8 @@ def test_a_panic_is_reported_without_its_text(
     assert all(r["file"].endswith("lib.rs") for r in panics)
 
 
+# Three processes' starts and ends, on a loaded machine.
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("ends", ["closes", "returns"])
 def test_busy_exits_repeat_cleanly(
     isolated_env: None, tmp_path: Path, config: Path, ends: str

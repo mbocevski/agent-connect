@@ -1504,6 +1504,7 @@
 "test_mcp_host.py::test_another_users_directory_is_the_locks_own_error" = ""
 "test_mcp_host.py::test_busy_exits_repeat_cleanly" = ""
 "test_mcp_host.py::test_the_lock_names_the_mcp_host" = ""
+"test_mcp_host.py::test_the_process_ends_cleanly_with_calls_in_flight" = ""
 "test_mcp_host.py::test_what_the_node_logs_goes_to_the_log_file" = ""
 "test_mcp_host.py::test_without_a_seed_the_host_opens_the_production_way" = ""
 "test_mcp_host.py::test_without_ca_certificates_only_a_relay_that_needs_them_is_refused" = ""
