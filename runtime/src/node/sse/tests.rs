@@ -331,6 +331,42 @@ fn readable(node: &Arc<TestNode>, subs: Vec<Arc<Subscription>>) -> Takeable {
     })
 }
 
+/// The feed keeps the newest 10,000 items: the one that fills it drops
+/// nothing, the next drops the oldest.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_feed_drops_its_oldest_item() {
+    let (_dir, node, _clock, _timer) = node_at(1_735_689_600);
+    let hub = node.sse_hub(false);
+    let _reader = hub.subscribe(None, None).unwrap();
+    in_store(&node, &mut |tx| {
+        tx.execute("DELETE FROM feed", &[])?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9999) \
+             INSERT INTO feed (key, payload, at) SELECT 'old-' || i, '{}', 1735689600 FROM n",
+            &[],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let kept = || {
+        let rows = query(
+            &node,
+            "SELECT COUNT(*), SUM(key = 'old-1'), SUM(key = 'old-2') FROM feed",
+        );
+        rows[0]
+            .iter()
+            .map(|v| match v {
+                SqlValue::Integer(n) => *n,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    put(&node, &hub, 1, "ac:v0:peer", "p1").await;
+    assert_eq!(kept(), [10_000, 1, 1]);
+    put(&node, &hub, 2, "ac:v0:peer", "p1").await;
+    assert_eq!(kept(), [10_000, 0, 1]);
+}
+
 /// The withdraw contract in the step's transaction, for the feed and a
 /// subscriber's unread items alike: committed, the sender's items are gone
 /// from both and can't be read between the commit and the forget nor

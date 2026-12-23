@@ -52,7 +52,7 @@ pub const QUEUE_KEEP: i64 = 10_000;
 /// Items an SSE feed keeps, the newest (`agentconnect.sse.FEED_KEEP`).
 pub const FEED_KEEP: i64 = 10_000;
 
-/// How long an SSE feed keeps an item, in seconds
+/// How long an SSE feed keeps an item by default, in seconds
 /// (`agentconnect.sse.RETENTION_SECS`).
 pub const FEED_RETENTION_SECS: i64 = 3600;
 

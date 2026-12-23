@@ -2652,6 +2652,8 @@ def _run_pass_step(world: _PassWorld, step: dict[str, Any]) -> dict[str, Any]:
 
 
 def _pass_cases(world: _PassWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - one list of cases
+    from agentconnect.runtime.owner_domains import HISTORY_RETENTION_SECS  # noqa: PLC0415
+
     now, ids = PASS_NOW, world.ids
     knocks = knocks_module()
     cases: list[dict[str, Any]] = []
@@ -2897,6 +2899,38 @@ def _pass_cases(world: _PassWorld) -> list[dict[str, Any]]:  # noqa: PLR0915 - o
         gid = f"g-kept-{n}"
         sql(group, gid, now - 9 * 86_400, hidden, origin)
         seed(n, "alice", status=status, decided_at=now - 8 * 86_400, group_id=gid)
+    step("purge")
+    # What the purge takes by age, to the second: a row exactly as old as its
+    # limit stays, and one a second older goes.
+    day, history_kept = 86_400, HISTORY_RETENTION_SECS
+    for n, older, who in ((20, 0, "bob"), (22, 1, "carol")):
+        at = now - day - older
+        sql("INSERT INTO rule_uses (rule, at) VALUES ('od', ?)", at)
+        sql("INSERT INTO open_identities (rule, mac, at) VALUES ('open-a', ?, ?)", f"m{at}", at)
+        seed(n, who, status="rejected", decided_at=now - 7 * day - older)
+        ended = now - 7 * day - older
+        sql(
+            sent,
+            f"sk-{n}",
+            ids["me"],
+            {"blob": _b64(b"listing")},
+            f"m-sk-{n}",
+            ended - 9,
+            ended - 1,
+            ended - 9,
+            ended,
+        )
+        sql(
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, "
+            "rule_hash, approved_at, ended_at) VALUES (?, ?, 'od', 'owner_domain', 'knock', "
+            "?, 'h-od', ?, ?)",
+            f"g-ended-{n}",
+            ids[who],
+            f"kn-ended-{n}",
+            now - 40 * day,
+            now - PASS_AUDIT_DAYS * day - older,
+        )
+        sql(history, OWNER_DOMAIN, ids[who], now - history_kept - older)
     step("purge")
     return cases
 
@@ -4095,6 +4129,9 @@ def _run_knock_step(
     out["calls"] = step["calls"]
     seen = store.listing_seen(PLAN_DIRECTORY, PLAN_NAME)
     out["seen"] = None if seen is None else {k: _cell(v) for k, v in seen.items()}
+    if "filled" in step:
+        # Whether the listing a "fill" put there first is still kept.
+        out["filler_kept"] = store.listing_seen(step["filled"], "filler-0") is not None
     return out
 
 
@@ -4346,6 +4383,18 @@ def _knock_cases(world: _KnockWorld) -> list[dict[str, Any]]:
             "name": "search_not_a_host",
             "steps": [{"op": "search", "directory": "a b", "answer": {"results": []}}],
         },
+    ]
+    # A listing seen 90 days ago is still kept when another is inspected; a
+    # second older, and it is dropped.
+    cases += [
+        {
+            "name": name,
+            "steps": [
+                {"op": "fill", "directory": "evil.example", "count": 1, "at": now - age},
+                inspect("plain", filled="evil.example"),
+            ],
+        }
+        for name, age in [("seen_90_days_ago", 90 * day), ("seen_longer_ago", 90 * day + 1)]
     ]
     return cases
 

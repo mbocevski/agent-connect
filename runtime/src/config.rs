@@ -24,7 +24,9 @@ use agentconnect_core::listing::MAX_DIRECTORY_KEYS;
 use serde_json::{Map, Value, json};
 
 use crate::policy::{KNOBS, Settings};
-use crate::retention::{DEFAULT_EVENT_RETENTION_DAYS, MAX_EVENT_RETENTION_DAYS};
+use crate::retention::{
+    DEFAULT_EVENT_RETENTION_DAYS, FEED_RETENTION_SECS, MAX_EVENT_RETENTION_DAYS,
+};
 
 /// The config's environment: `AC_RELAY_URL`, `AC_RELAY_HOST`,
 /// `AC_DATA_DIR`, the XDG homes and `HOME`.
@@ -1303,7 +1305,7 @@ impl Config {
         let webhook_restricted_socket = load.path(webhook, "restricted_callback_socket")?;
         let webhook_allow_remote = bool_or(webhook, "allow_remote", false)?;
         let webhook_timeout = int_or(webhook, "timeout_secs", 120)?;
-        let sse_retention = int_or(sse, "retention_secs", 3600)?;
+        let sse_retention = int_or(sse, "retention_secs", FEED_RETENTION_SECS)?;
 
         let a2a = a2a(data, &load)?;
         let iso = isolation(data, &load)?;

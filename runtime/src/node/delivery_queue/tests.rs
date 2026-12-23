@@ -397,6 +397,35 @@ async fn a_batchs_debug_shows_no_lease_or_payload() {
     );
 }
 
+/// The queue keeps the newest 10,000 messages: the one that fills it drops
+/// nothing, the next drops the oldest.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_queue_drops_its_oldest_message() {
+    let (_dir, node, queue, _timer) = queue_at(1_735_689_600);
+    in_store(&node, &mut |tx| {
+        tx.execute("DELETE FROM adapter_events", &[])?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9999) \
+             INSERT INTO adapter_events (adapter, event_id, payload) \
+             SELECT ?, 'old-' || i, '{}' FROM n",
+            &[SqlValue::Text(ADAPTER_NAME.into())],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let kept = || {
+        let rows = query(
+            &node,
+            "SELECT COUNT(*), SUM(event_id = 'old-1'), SUM(event_id = 'old-2') FROM adapter_events",
+        );
+        rows[0].iter().map(int).collect::<Vec<_>>()
+    };
+    put(&node, &queue, 1, "ac:v0:peer", "p1").await;
+    assert_eq!(kept(), [10_000, 1, 1]);
+    put(&node, &queue, 2, "ac:v0:peer", "p1").await;
+    assert_eq!(kept(), [10_000, 0, 1]);
+}
+
 /// A committed withdrawal leaves its holder nothing to ack.
 #[tokio::test(flavor = "current_thread")]
 async fn a_committed_withdrawal_leaves_its_holder_nothing() {

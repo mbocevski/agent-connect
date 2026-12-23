@@ -106,6 +106,30 @@ mod tests {
         node.stop().await;
     }
 
+    /// A node remembers the newest 50,000 ids: the one that fills the table
+    /// drops nothing, the next drops the oldest.
+    #[tokio::test]
+    async fn a_full_table_of_handled_ids_drops_its_oldest() {
+        let (_dir, node, _) = node();
+        let node = Arc::new(node);
+        node.host_tx(DELIVERABLE_WAIT, |tx| {
+            tx.execute("DELETE FROM handled", &[])?;
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49999) \
+                 INSERT INTO handled (key) SELECT 'old-' || i FROM n",
+                &[],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        node.handled_add("m1").unwrap();
+        assert!(node.handled_has("old-1").unwrap());
+        node.handled_add("m2").unwrap();
+        assert!(!node.handled_has("old-1").unwrap());
+        assert!(node.handled_has("old-2").unwrap());
+        node.stop().await;
+    }
+
     /// A call waits for a store another thread holds at most its limit, then
     /// fails as busy instead of blocking the host's loop.
     #[tokio::test(flavor = "current_thread")]
