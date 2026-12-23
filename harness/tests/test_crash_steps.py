@@ -492,7 +492,7 @@ async def test_an_add_confirmed_by_its_copy_survives_a_crash_and_a_later_commit(
 
 
 async def test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_commit(
-    cluster: Cluster, partition: Cut, heal: Cut
+    cluster: Cluster, partition: Cut, heal: Cut, advance: Advance
 ) -> None:
     """b is offline and queues a message; a commits, b reconnects, and a
     commits twice more right away. The message is sealed once b has caught
@@ -506,6 +506,9 @@ async def test_messages_queued_across_a_reconnect_are_not_lost_to_members_that_c
     for turns in (10, 11):
         await commit(a, gid, turns)
         await a.idle()
+    # A commit of a's that lands while b seals has the message tried again,
+    # by a timer of b's.
+    await retried(b, advance, lambda: not b.outbox_queued)
     await converged([a, b, c], gid)
     await exactly(a, gid, ["from b"])
     await exactly(c, gid, ["from b"])
