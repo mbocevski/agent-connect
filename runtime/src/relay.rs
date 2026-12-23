@@ -404,8 +404,9 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    // An @ after the authority: a password with a / in it, cut in two.
-    let shown = if rest[authority.len()..].contains('@') {
+    // An @ after the authority: a password with a / in it, cut in two. A %
+    // in it may encode an @.
+    let shown = if rest[authority.len()..].contains('@') || authority.contains('%') {
         "<redacted>"
     } else {
         host_port

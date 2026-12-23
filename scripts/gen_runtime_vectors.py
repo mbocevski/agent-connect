@@ -1914,7 +1914,13 @@ def differential_cases() -> list[dict[str, Any]]:
     ]
     for u in hidden:
         out.append(case(f"relay, hidden: {u!r}", {"relay": {"url": u}}))
-    for u in ["user:pw@relay.example.org", "relay.example.org/x?t=a"]:
+    for u in ["wss://user:pw%40relay.example.org", "wss://user:pw%2540relay.example.org"]:
+        out.append(case(f"relay, hidden: {u!r}", {"relay": {"url": u}}))
+    for u in [
+        "user:pw@relay.example.org",
+        "relay.example.org/x?t=a",
+        "user:pw%40relay.example.org",
+    ]:
         out.append(case(f"relay host, hidden: {u!r}", {"relay": {"host": u}}))
         out.append(case(f"directory host, hidden: {u!r}", {"directory": [{"host": u}]}))
     for u in ["ftp://user:pw@127.0.0.1/x?t=a", "http:///x?t=a"]:

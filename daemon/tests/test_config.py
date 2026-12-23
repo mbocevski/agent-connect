@@ -384,6 +384,8 @@ DIRECTORY = '[[directory]]\nhost = "directory.example.org"\nkeys = ["{key}"]\nur
         (RELAY, "u:{pw}@relay.test", "<not a URL>"),
         (RELAY, "wss://relay.test:0/{pw}", "relay.test:0"),
         ("[relay]\nhost = {url}", "u:{pw}@relay.test", "<redacted>"),
+        ("[relay]\nhost = {url}", "u:{pw}%40relay.test", "<redacted>"),
+        (RELAY, "wss://u:{pw}%40relay.test", "<redacted>"),
         (WEBHOOK, "ftp://u:{pw}@127.0.0.1/", "<redacted>"),
         (WEBHOOK, "ftp://127.0.0.1/{pw}", "ftp://127.0.0.1"),
         (A2A, "ftp://u:{pw}@127.0.0.1/", "<redacted>"),

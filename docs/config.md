@@ -29,7 +29,7 @@ is a configuration error there. `~` means your home directory, as `~` or
 `~/…`; `~user` is a configuration error. A URL in the file (the relay, the
 webhook callback, the A2A agent, a directory) can't have control characters
 or surrounding whitespace. An error about a URL shows its scheme, host and port
-only, or `<redacted>` when it has an `@`: it could hold a password or a token.
+only, or `<redacted>` when it has an `@`, or a `%` in the host: it could hold a password or a token.
 
 ```toml
 [relay]

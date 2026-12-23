@@ -333,9 +333,9 @@ fn url_shown(url: &str) -> String {
 }
 
 /// A refused host as an error quotes it: a placeholder when it holds what
-/// only a URL does, so perhaps a password or a token.
+/// only a URL does, so perhaps a password or a token. A `%` may encode an `@`.
 fn host_shown(host: &str) -> String {
-    if host.contains(['@', '\u{fe6b}', '\u{ff20}', '/', '\\', '?', '#']) {
+    if host.contains(['@', '%', '\u{fe6b}', '\u{ff20}', '/', '\\', '?', '#']) {
         py_repr("<redacted>")
     } else {
         py_repr(host)

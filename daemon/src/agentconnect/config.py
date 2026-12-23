@@ -907,8 +907,8 @@ def url_origin(url: str) -> str:
 
 def _host_shown(host: str) -> str:
     """``host`` as an error quotes it: a placeholder when it holds what only a
-    URL does, so perhaps a password or a token."""
-    return "<redacted>" if re.search("[@\ufe6b\uff20/\\\\?#]", host) else host
+    URL does, so perhaps a password or a token. A ``%`` may encode an ``@``."""
+    return "<redacted>" if re.search("[@%\ufe6b\uff20/\\\\?#]", host) else host
 
 
 def _split(url: str, what: str) -> SplitResult:
