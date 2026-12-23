@@ -25,9 +25,21 @@ use super::Node;
 use super::api::hosts::ApiHost;
 use super::tx::InTx;
 use crate::inbound::Failure;
-use crate::platform::{Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::{groups, knocks, membership};
+
+/// The row of `group_id`, out of sync for `reason`.
+fn set_out_of_sync(tx: &mut dyn Tx, group_id: &str, reason: &str) -> Result<(), StorageError> {
+    membership::update(
+        tx,
+        group_id,
+        &[
+            ("out_of_sync", Json::Bool(true)),
+            ("out_of_sync_reason", Json::String(reason.to_owned())),
+        ],
+    )
+}
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Mark `group_id` out of sync for `reason` (`mark_out_of_sync`): its
@@ -44,16 +56,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         cause: Option<&str>,
         data: Vec<(String, Json)>,
     ) -> Result<(), Failure> {
-        t.stored(|tx| {
-            membership::update(
-                tx,
-                group_id,
-                &[
-                    ("out_of_sync", Json::Bool(true)),
-                    ("out_of_sync_reason", Json::String(reason.to_owned())),
-                ],
-            )
-        })?;
+        t.stored(|tx| set_out_of_sync(tx, group_id, reason))?;
         // Messages that waited for a commit fail now.
         t.wake_outbox();
         let mut fields = vec![("reason".to_owned(), Json::String(reason.to_owned()))];
@@ -63,9 +66,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// [`Self::mark_out_of_sync`] in a transaction of its own, for the hosts
     /// that mark a group outside one (the receive path's, the frames' and
-    /// the commits'). Without a `cause` the event can't be told from an
-    /// earlier one by its id: a group out of sync for `reason` already is
-    /// left as it is, and told again only after a rejoin.
+    /// the commits'). The relay brings most of these about, as often as it
+    /// likes and in any order, so a group is told out of sync once until it is
+    /// rejoined: one that is already only takes the new reason. Without a
+    /// `cause` the event gets an id of this node's own, never one from `data`,
+    /// which the relay chose.
     ///
     /// # Errors
     ///
@@ -78,14 +83,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         data: Vec<(String, Json)>,
     ) -> Result<(), Failure> {
         self.transact(None, |t| {
-            if cause.is_none()
-                && let Some(group) = t.stored(|tx| groups::get(tx, group_id))?
-                && group.out_of_sync
-                && group.out_of_sync_reason.as_deref() == Some(reason)
-            {
-                return Ok(());
+            let group = t.stored(|tx| groups::get(tx, group_id))?;
+            if group.is_some_and(|g| g.out_of_sync) {
+                return t.stored(|tx| set_out_of_sync(tx, group_id, reason));
             }
-            Self::mark_out_of_sync(t, group_id, reason, cause, data)
+            let own = self.try_new_msg_id().map(|id| format!("{reason}/{id}"));
+            Self::mark_out_of_sync(t, group_id, reason, cause.or(own.as_deref()), data)
         })
     }
 
