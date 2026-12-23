@@ -28,7 +28,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use crate::inbound::Failure;
 use crate::retention::DAY_SECS;
 
-/// The drop reasons that count against a sender (`VIOLATIONS`).
+/// The drop reasons that count against a sender (`VIOLATIONS`). An unknown
+/// kind doesn't: SPEC §7.2 makes ignoring it the forward-compatible
+/// behaviour.
 pub const VIOLATIONS: [&str; 10] = [
     "bad_signature",
     "file_too_large",

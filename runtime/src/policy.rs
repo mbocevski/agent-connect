@@ -43,20 +43,6 @@ pub const NON_CONTENT_KINDS: [&str; 8] = [
     "control.beacon",
     "a2a.agent_card",
 ];
-/// Drop reasons that count against the sender (an unknown kind doesn't:
-/// SPEC §7.2 makes ignoring it the forward-compatible behaviour).
-pub const VIOLATIONS: [&str; 10] = [
-    "too_large",
-    "malformed",
-    "part_kind",
-    "file_too_large",
-    "rate_limited",
-    "not_human",
-    "not_owner",
-    "hold_overflow",
-    "bad_signature",
-    "processing_failed",
-];
 /// The values of `require_approval`.
 pub const APPROVAL_MODES: [&str; 4] = ["off", "inbound", "outbound", "both"];
 /// SPEC §6.6.3 step 7: waiting knocks per door, at most.
