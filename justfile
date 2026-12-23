@@ -222,17 +222,30 @@ nightly-py: build-relay-dev
     AC_RUN_QUARANTINE=1 HYPOTHESIS_PROFILE=nightly scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15
 
 # Members send, commit, join and leave while nodes crash and restart, in rounds
-# until the time is up; each round has a seed of its own, which a failure names.
+# until the time is up; each round has a seed of its own, which it prints. A round
+# that fails leaves its log and its databases (test data only) in
+# target/nightly-crashes/, which the nightly uploads.
 # Random runs with crashes and restarts, for `minutes`
 nightly-crashes minutes="30": build-relay-dev
     #!/usr/bin/env bash
     set -euo pipefail
     seed=${AC_TEST_SEED:-$RANDOM$RANDOM}
     end=$((SECONDS + 60 * {{ minutes }}))
+    keep=target/nightly-crashes
+    rm -rf "$keep" && mkdir -p "$keep"
+    # The databases go to RAM where there is some (see scripts/ram-tmp.sh).
+    if [ -d /dev/shm ] && [ -w /dev/shm ]; then base=/dev/shm; else base=${TMPDIR:-/tmp}; fi
+    work=$(mktemp -d "$base/agentconnect-crashes.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
     while ((SECONDS < end)); do
         echo "nightly-crashes: round with AC_TEST_SEED=$seed"
-        AC_RANDOM_CRASHES=1 AC_TEST_SEED=$seed scripts/ram-tmp.sh uv run --all-packages --frozen \
-            pytest -q -n auto harness/tests/test_random_crashes.py
+        if ! AC_RANDOM_CRASHES=1 AC_TEST_NODE_LOG=1 AC_TEST_SEED=$seed uv run --all-packages --frozen \
+            pytest -q -n auto --basetemp "$work/round" harness/tests/test_random_crashes.py \
+            2>&1 | tee "$keep/round.log"; then
+            tar -czf "$keep/seed-$seed-databases.tar.gz" -C "$work" round
+            echo "nightly-crashes: failed with AC_TEST_SEED=$seed; kept in $keep/"
+            exit 1
+        fi
         seed=$((seed + 1))
     done
 

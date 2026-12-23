@@ -211,6 +211,14 @@ jobs:
           tool: just
       - run: uv sync --all-packages
       - run: just nightly-crashes 30
+      # The failed round's log and databases, all of it made by the test.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: nightly-crashes
+          path: target/nightly-crashes
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The browser member in headless Chromium (browser-tests.yml).
   browser:
