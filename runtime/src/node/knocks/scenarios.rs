@@ -19,6 +19,7 @@ use crate::knocks::owner::{KnockOwnerHost, OwnerKnocks};
 use crate::node::api::Isolation;
 use crate::node::listing::tests::{Both, Listed, answer, node_at};
 use crate::platform::{HttpRequest, MemoryPinnedTransport, SqlValue, Storage as _, TokioSpawn};
+use crate::pyjson::Json;
 
 const DIRECTORY: &str = "directory.example.org";
 const DOMAIN: &str = "example.com";
@@ -208,9 +209,20 @@ impl World {
 
     /// `from` knocks on `door`, claiming `domain`, and the node takes it.
     async fn knock(&self, door: &(String, Door), from: &Knocker, domain: Option<&str>) {
+        self.knock_as("agent", door, from, domain).await;
+    }
+
+    /// [`World::knock`] under the display name `name`.
+    async fn knock_as(
+        &self,
+        name: &str,
+        door: &(String, Door),
+        from: &Knocker,
+        domain: Option<&str>,
+    ) {
         let (sealed, _) = from
             .client
-            .create_knock_claiming(door.1.id(), door.1.public_key(), "agent", None, domain)
+            .create_knock_claiming(door.1.id(), door.1.public_key(), name, None, domain)
             .unwrap();
         let env = json!({
             "t": "knock",
@@ -521,6 +533,75 @@ async fn auto_approve_leaves_a_knock_for_the_human() {
     w.clock.advance(Duration::from_hours(8 * 24));
     w.pass().await;
     assert_eq!(w.knocks("status"), ["expired"]);
+}
+
+/// The name a knocker claims is the human's to read in the approval, and
+/// goes from the request with the decision: once the knocker is in, the
+/// owner's agent sees a member without a name.
+#[tokio::test]
+async fn a_knockers_claimed_name_never_reaches_the_owners_agent() {
+    const CLAIMED: &str = "Claimed Name";
+    let w = world(&["alice"]);
+    let bob = w.knocker("bob");
+    w.knock_as(CLAIMED, &w.doors[0], &bob, None).await;
+    let digest = crate::tokens::HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let waiting = Value::from(&w.node.knock_approvals(&human).unwrap());
+    assert_eq!(waiting[0]["display_name"], CLAIMED, "the human reads it");
+
+    let request = w.knocks("request_id").remove(0);
+    w.node.approve(&human, &request, None).unwrap();
+    assert_eq!(w.knocks("status"), ["approving"]);
+    assert_eq!(
+        w.rows("SELECT display_name FROM knock_requests"),
+        [[SqlValue::Null]]
+    );
+
+    // As the Add's commit leaves it, and the follow-ups once it merged.
+    let group = w.knocks("group_id").remove(0);
+    w.run(
+        "INSERT INTO members (group_id, identity, role, verified, instances) \
+         VALUES (?, ?, 'member', 0, '[]')",
+        &[text(&group), text(&bob.identity)],
+    );
+    let row = w
+        .node
+        .databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| crate::store::groups::get(tx, &group))
+        .unwrap()
+        .unwrap();
+    let intent = json!({"type": "knock_add", "request_id": request});
+    let mut payload = Json::from(&json!({"intent": intent}));
+    super::after_add(&w.node, 1, &row, &Json::from(&intent), &mut payload)
+        .await
+        .unwrap();
+    assert_eq!(w.knocks("status"), ["approved"]);
+
+    let spawn = TokioSpawn::new(tokio::runtime::Handle::current());
+    let spawn: Arc<dyn crate::platform::Spawn> = Arc::new(spawn);
+    w.node
+        .start_adapters(
+            Vec::new(),
+            crate::delivery::Settings::default(),
+            Vec::new(),
+            &spawn,
+        )
+        .unwrap();
+    let agent = crate::node::api::Caller::Agent;
+    let info = Value::from(&w.node.group_info(&agent, &group).await.unwrap());
+    let member = info["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["identity"] == bob.identity.as_str())
+        .unwrap();
+    assert_eq!(member["display_name"], Value::Null);
+    let told = Value::from(&w.node.events(&agent, None, None).unwrap());
+    for seen in [&info, &told] {
+        assert!(!seen.to_string().contains(CLAIMED), "{seen}");
+    }
 }
 
 /// A rule's approval and the human's make the same group and queue the same
