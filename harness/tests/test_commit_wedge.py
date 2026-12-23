@@ -203,5 +203,7 @@ async def test_a_wait_spent_cut_off_from_the_relay_doesnt_count(
     assert reason(a, gid) is None
     proxy.heal()
     await rounds(advance, lambda: a.epoch(gid) == epoch + 1)
-    await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    # The steps above, with nothing waited for between them, can make b take
+    # its own connection for dead: its reconnect waits on the clock.
+    await rounds(advance, lambda: b.epoch(gid) == epoch + 1)
     assert reason(a, gid) is None

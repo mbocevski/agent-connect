@@ -257,6 +257,16 @@ Moving the clock:
   past their deadline ends one as unanswered and its frame is sent again.
   The Python daemon waits on the loop's own time, so only a Rust node
   shows it.
+- Never advance eight times or more with nothing waited for between the
+  steps. A Rust node pings a relay it hasn't heard from for four steps of 5
+  seconds or more, and drops the connection when nothing came in the next
+  four. The answer comes in real time, which such a loop doesn't leave it,
+  and the reconnect then waits on a clock nobody moves. Take fewer, longer
+  steps, or `advance_until`.
+- Before cutting a connection or stopping a node, wait until the relay has
+  confirmed what the node sent (`node.idle()`): what isn't confirmed is
+  rightly sent again on the next connection. That the peer has the message
+  doesn't say so.
 
 A contract test in `daemon/tests` runs on `rust` through
 `agentconnect.runtime.node`, the `Runtime` and `AgentApi` over the Rust
