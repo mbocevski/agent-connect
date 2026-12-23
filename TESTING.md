@@ -502,8 +502,9 @@ with an injected peer-credential provider. The tests that connect as a
 real second user (`nobody`) are marked `@pytest.mark.multiuser` and skipped
 unless it runs as root with `AC_RUN_MULTIUSER=1`. `just test-multiuser` runs
 them on Linux, as root of a user namespace, or with `sudo` where a namespace
-isn't allowed, and fails if one is skipped; CI's `python` job runs it. The other
-user runs `/usr/bin/python3`, or the interpreter `AC_MULTIUSER_PYTHON` names,
+isn't allowed, and fails if one is skipped; CI's `python` job runs it. It gives
+them a `/` that belongs to root and holds the system and the checkout, so a home
+that others can't enter is no obstacle. The other user runs `/usr/bin/python3`, or the interpreter `AC_MULTIUSER_PYTHON` names,
 which it must be able to enter and run. The test of the whole daemon starts it
 with that interpreter too, so `agentconnect` must be installed there; without
 the variable it uses the checkout's own. The `isolation-hosts` workflow runs them

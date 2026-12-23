@@ -38,7 +38,10 @@ def _run(
     _program(tmp_path / ".venv" / "bin" / "python", pytest_does)
     stubs = tmp_path / "stubs"
     _program(stubs / "id", f"echo {uid}")
-    _program(stubs / "unshare", "exit 0" if namespace else "exit 1")
+    # A mount namespace is for root only: here the command runs without one.
+    may = "exit 0" if namespace else "exit 1"
+    own_root = '[ "$3" = --own-root ] && [ -d "$4" ] && shift 4 && exec "$@"'
+    _program(stubs / "unshare", f'[ "$1" = --mount ] || {may}\n{own_root}')
     _program(stubs / "sudo", 'shift; exec "$@"' if sudo else "exit 1")
     return subprocess.run(
         [str(script)],

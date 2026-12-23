@@ -3,10 +3,10 @@
 
 Integration tier: needs root, and ``AC_RUN_MULTIUSER=1``::
 
-    sudo AC_RUN_MULTIUSER=1 uv run --all-packages pytest -m multiuser
+    just test-multiuser
 
 A user namespace alone isn't enough: a rule counts only when root owns ``/`` and
-every directory above the config file.
+every directory above the config file. That command gives the tests such a ``/``.
 """
 
 from __future__ import annotations
