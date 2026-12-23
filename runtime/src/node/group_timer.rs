@@ -760,8 +760,8 @@ pub(super) mod tests {
     /// is at the quorum has its commit queued once that pair's delay is
     /// over, and the outbox woken. Until then the delay's end is when the
     /// pass is due again.
-    #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::cast_precision_loss)] // unix seconds
+    #[tokio::test(flavor = "current_thread")]
     async fn one_groups_failed_check_never_stops_another_groups_succession() {
         use agentconnect_core::policy::Succession as Quorum;
         use agentconnect_core::succession::SuccessionVote;

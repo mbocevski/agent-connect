@@ -84,6 +84,8 @@ area = "groups"
 why = "hosts daemon, embedded"
 status = "covered"
 covered_by = [
+    "runtime/src/node/group_timer.rs::one_groups_failed_check_never_stops_another_groups_succession",
+    "runtime/tests/group_members_vectors.rs::a_leave_no_commit_completes_times_out_as_the_python_does",
     "runtime/tests/group_proposal_vectors.rs::a_leave_proposal_runs_as_the_python_runs_it",
 ]
 candidates = [
@@ -139,7 +141,8 @@ area = "groups"
 why = "hosts daemon, embedded"
 status = "covered"
 covered_by = [
-    "runtime/tests/group_policy_vectors.rs::a_request_changes_the_policy_as_the_python_says",
+    "core/src/group/group_mode_tests.rs::check_policy_change_agrees_with_set_policy_while_leaves_are_pending",
+    "runtime/tests/group_policy_vectors.rs::the_policy_operations_ask_and_answer_as_the_python",
 ]
 candidates = [
     "core/tests/group.rs::own_commit_echo_confirms",
