@@ -200,6 +200,13 @@ inbox row, which no route gives, through a hook only the `test-hooks`
 build has (`Node._inbox_state_for_testing`), and that
 `scripts/check_wheel_hooks.py` keeps out of release wheels.
 
+A peer that doesn't keep to the sender's own checks is one of these nodes
+too: `queue_inner` queues an inner message past them, with any field of it
+replaced, and the node seals and sends it as any other (on the Rust node
+through a `test-hooks` hook, `Node._queue_inner_for_testing`). The peer stays
+a full member that follows the group. `post` sends as the local API's route
+does, with every field the route takes.
+
 They also change a group's policy, a member's role and the owner
 (`change_policy`, `set_role`, `transfer_ownership`), read and cast the
 human's owner-succession votes (`succession`, `succession_vote`,

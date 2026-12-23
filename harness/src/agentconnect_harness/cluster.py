@@ -50,6 +50,7 @@ from agentconnect.config import Config, ConfigSource, DirectoryConfig, config_fr
 from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
 from agentconnect.relay import RelayError, b64, unb64
+from agentconnect.runtime.agent import a2a_text
 from agentconnect.runtime.api import ApiServer
 from agentconnect.runtime.engine import Engine, Options, new_msg_id
 from agentconnect.runtime.errors import error_reply
@@ -540,6 +541,15 @@ class Node:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
         return self.daemon.store.inbox_state(sender, msg_id)
 
+    def queue_inner(self, group_id: str, kind: str, body: dict[str, Any], **fields: Any) -> str:
+        """Queue an inner message past the sender's own checks, with
+        ``fields`` replacing the inner message's own: a peer that doesn't
+        enforce them. Its ``msg_id``."""
+        inner = self.daemon.inner(kind, body, ["*"]) | fields
+        msg_id = new_msg_id()
+        self.daemon._enqueue("app", group_id, {"inner": inner, "msg_id": msg_id})
+        return msg_id
+
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 
@@ -633,6 +643,21 @@ class Node:
             return self.daemon.grant_floor(group_id, holder, origin="human")
         except Exception as e:
             raise _api_call_error(e) from e
+
+    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
+        """Send a message as the agent or the human, with the fields the local
+        API's route takes (``text`` or ``body``, ``to``, ``kind``,
+        ``reply_to``, ``addressee``, ``instance``); its ``msg_id``. A refusal
+        raises :class:`ApiCallError`."""
+        try:
+            if scope == "agent":
+                return str((await self.runtime.agent.send(group_id, **fields))["msg_id"])
+            text = fields.pop("text", None)
+            body = fields.pop("body", None) or a2a_text(group_id, text, human=True)
+            msg_id, _ = self.daemon.queue_message(group_id, body, origin="human", **fields)
+        except Exception as e:
+            raise _api_call_error(e) from e
+        return msg_id
 
     def has_group(self, group_id: str) -> bool:
         return self.daemon.store.group(group_id) is not None

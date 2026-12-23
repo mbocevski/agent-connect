@@ -409,6 +409,24 @@ async def test_a_node_dropped_without_a_stop_releases_the_data_directory(
     await again.stop()
 
 
+async def test_a_tests_inner_message_is_a_json_object_and_needs_an_open_node(
+    tmp_path: Path,
+) -> None:
+    """What isn't a JSON object is refused, naming nothing of it, and so is a
+    message on a stopped node."""
+    node = _open(tmp_path / "data")
+    try:
+        for fields in ("[]", "not json", '"private words"'):
+            with pytest.raises(ValueError, match="must be a JSON object") as e:
+                node._queue_inner_for_testing("g", fields)
+            assert "private" not in str(e.value)
+        assert node._queue_inner_for_testing("g", '{"kind": "a2a.message", "body": {}}')
+    finally:
+        await node.stop()
+    with pytest.raises(RuntimeError, match="stopped"):
+        node._queue_inner_for_testing("g", "{}")
+
+
 async def test_a_node_starts_once(tmp_path: Path) -> None:
     node = _open(tmp_path / "data")
     node.start()

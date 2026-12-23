@@ -709,6 +709,24 @@ impl Node {
         py.detach(|| testing::inbox_state(&node, sender, msg_id))
     }
 
+    /// **Tests only** (the `test-hooks` build): queue an inner message past
+    /// the sender's own checks, as a peer that doesn't enforce them would
+    /// send it. `fields` is a JSON object: its `kind` and `body`, and any
+    /// other field of the inner message in place of the instance's own. The
+    /// outbox seals and sends it. Its message id.
+    ///
+    /// Raises `ValueError` when `fields` isn't a JSON object.
+    #[cfg(feature = "test-hooks")]
+    fn _queue_inner_for_testing(
+        &self,
+        py: Python<'_>,
+        group_id: &str,
+        fields: &str,
+    ) -> PyResult<String> {
+        let node = self.running(py)?;
+        py.detach(|| testing::queue_inner(&node, group_id, fields))
+    }
+
     /// **Tests only** (the `test-hooks` build): hand the registered Python
     /// adapter `name` one delivery (`view` and `delivery` as JSON text),
     /// as the delivery worker does after its own check; the awaitable

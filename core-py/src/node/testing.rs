@@ -1,7 +1,8 @@
 //! **Tests only** (the `test-hooks` build): reads of the node's own state
 //! that no public surface gives, for the harness's scenarios on the `rust`
-//! host (each changes nothing the node holds), the clock a test gives the
-//! API server, and the node's failpoints.
+//! host (each changes nothing the node holds), a message queued past the
+//! sender's own checks, the clock a test gives the API server, and the
+//! node's failpoints.
 
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use agentconnect_core::clock::FakeClock;
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_runtime::platform::{Action, ManualTimer};
+use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::receive::Lookups as _;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -54,6 +56,24 @@ pub(super) fn state_fingerprint(node: &Native, group_id: &str) -> PyResult<Optio
         PyRuntimeError::new_err(format!("group read failed: {}", e.kind().as_str()))
     })?;
     Ok(group.map(|g| g.state_fingerprint_for_testing()))
+}
+
+/// Queue an inner message past the sender's own checks: `fields` (a JSON
+/// object) replace or add to those the instance writes
+/// ([`Native::queue_inner_for_testing`]). Its message id.
+///
+/// # Errors
+///
+/// `ValueError` for fields that aren't a JSON object, `RuntimeError` naming
+/// the failure's reason, never a value of the message.
+pub(super) fn queue_inner(node: &Native, group_id: &str, fields: &str) -> PyResult<String> {
+    let Ok(Json::Object(fields)) = pyjson::loads(fields.as_bytes(), 64) else {
+        return Err(PyValueError::new_err("fields must be a JSON object"));
+    };
+    node.queue_inner_for_testing(group_id, fields)
+        .map_err(|failure| {
+            PyRuntimeError::new_err(format!("the message wasn't queued: {}", failure.reason))
+        })
 }
 
 /// A clock for the API server that only the test moves, starting at

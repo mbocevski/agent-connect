@@ -474,6 +474,14 @@ class RustNode:
         path = f"/v0/groups/{group_id}/floor"
         return await self.api("POST", path, {"holder": holder}, scope=scope)
 
+    async def post(self, group_id: str, *, scope: str = "agent", **fields: Any) -> str:
+        """Send a message as the agent or the human, with the fields the
+        route takes (``text`` or ``body``, ``to``, ``kind``, ``reply_to``,
+        ``addressee``, ``instance``); its ``msg_id``. A refusal raises
+        :class:`ApiCallError`."""
+        path = f"/v0/groups/{group_id}/messages"
+        return str((await self.api("POST", path, fields, scope=scope))["msg_id"])
+
     def group_info(self, group_id: str) -> dict[str, Any] | None:
         """The group as this node holds it, or ``None``."""
         return self.api_now("GET", f"/v0/groups/{group_id}")
@@ -565,6 +573,16 @@ class RustNode:
             msg = "the node is stopped"
             raise RuntimeError(msg)
         return self.native._inbox_state_for_testing(sender, msg_id)
+
+    def queue_inner(self, group_id: str, kind: str, body: dict[str, Any], **fields: Any) -> str:
+        """Queue an inner message past the sender's own checks, with
+        ``fields`` replacing the inner message's own: a peer that doesn't
+        enforce them (through the test-hooks build's hook). Its ``msg_id``."""
+        if self.native is None:
+            msg = "the node is stopped"
+            raise RuntimeError(msg)
+        inner = json.dumps({"kind": kind, "body": body, **fields})
+        return self.native._queue_inner_for_testing(group_id, inner)
 
     async def introduce(
         self, group_id: str, identity: str, *, scope: str = "human"
