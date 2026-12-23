@@ -513,7 +513,7 @@ async fn a_malformed_welcome_names_the_pending_join_it_opens() {
     // No group: a Welcome's envelope must name one.
     let env = json!({
         "v": 0, "kind": "welcome_wrapped", "sender": w.joiner.instance().mailbox_id(),
-        "msg_id": "m-welcome", "ct": b64(&wrapped),
+        "msg_id": crate::envelope::named_id("m-welcome"), "ct": b64(&wrapped),
     });
     w.node.route_env(&env).await.unwrap();
     let told = events(&w, "relay_misbehaviour");

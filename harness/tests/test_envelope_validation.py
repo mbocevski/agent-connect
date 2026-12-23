@@ -15,6 +15,7 @@ import pytest
 from agentconnect.runtime.engine import DaemonError, _envelope_problem
 from agentconnect.store import GroupRow
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.ids import named_id
 from agentconnect_harness.proxy import RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -173,13 +174,17 @@ async def test_require_verified_holds_after_an_error_mid_processing(
     assert "out_of_sync" in {e["type"] for e in b.daemon.store.events(limit=1000)}
 
 
+# A control, a C1 and a bidi character, and a lone surrogate.
+ODD_CHARACTERS = ("\x1b", "\x85", "\u202e", "\ud800")
+
+
 def test_envelope_shapes() -> None:
     good = {
         "v": 0,
         "kind": "commit",
-        "group_id": "g",
+        "group_id": named_id("g"),
         "epoch": 3,
-        "msg_id": "m",
+        "msg_id": named_id("m"),
         "sender": "s".ljust(22, "_"),
         "routing": {"add": ["x".ljust(22, "_")], "remove": []},
         "ct": "",
@@ -194,6 +199,8 @@ def test_envelope_shapes() -> None:
         ({"kind": {"commit": 1}}, "kind"),
         ({"kind": None}, "kind"),
         ({"msg_id": 7}, "ids"),
+        ({"msg_id": "m"}, "ids"),
+        *(({"msg_id": "m" * 21 + c}, "ids") for c in ODD_CHARACTERS),
         ({"sender": "s" * 65}, "ids"),
         ({"sender": "s"}, "ids"),
         ({"sender": "s" * 21 + "\u202e"}, "ids"),
@@ -202,6 +209,8 @@ def test_envelope_shapes() -> None:
         ({"sender": "s" * 21 + "\ud800"}, "ids"),
         ({"ct": None}, "ct"),
         ({"group_id": ""}, "group_id"),
+        *(({"group_id": "g" * 21 + c}, "group_id") for c in ODD_CHARACTERS),
+        ({"kind": "join_request", "group_id": "g\u202e"}, "group_id"),
         ({"epoch": -1}, "epoch"),
         ({"epoch": False}, "epoch"),
         ({"to": "all"}, "to"),
@@ -388,7 +397,9 @@ async def test_a_relay_flooding_malformed_envelopes_raises_one_alert_per_cause(
         flooded.append(1)
         copies = []
         for i in range(30):
-            copies.append({**frame, "env": {**env, "msg_id": f"bad-epoch-{i}", "epoch": "1"}})
+            copies.append(
+                {**frame, "env": {**env, "msg_id": named_id(f"bad-epoch-{i}"), "epoch": "1"}}
+            )
         for i in range(5):
             copies.append({**frame, "env": {**env, "msg_id": 1000 + i}})
         return [*copies, frame]
@@ -432,10 +443,16 @@ async def test_a_relay_replaying_under_new_ids_raises_one_alert_per_cause(
         copies = []
         for i in range(30):
             if how == "header_mismatch":
-                bad = {**env, "msg_id": f"h-{i}", "epoch": int(env["epoch"]) + 1 + i}
+                bad = {**env, "msg_id": named_id(f"h-{i}"), "epoch": int(env["epoch"]) + 1 + i}
             else:
                 garbage = base64.urlsafe_b64encode(bytes([i]) * 64).rstrip(b"=").decode()
-                bad = {**env, "msg_id": f"c-{i}", "kind": "commit", "epoch": epoch, "ct": garbage}
+                bad = {
+                    **env,
+                    "msg_id": named_id(f"c-{i}"),
+                    "kind": "commit",
+                    "epoch": epoch,
+                    "ct": garbage,
+                }
                 bad["routing"] = {"add": [], "remove": []}
             copies.append({**frame, "env": bad})
         return [*copies, frame]

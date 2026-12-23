@@ -24,19 +24,30 @@ pub const KINDS: [&str; 6] = [
 /// The longest id an envelope names, in characters.
 pub const MAX_ID_LEN: usize = 64;
 
-/// A 16-byte id in base64url without padding: a door's id.
+/// A 16-byte id in base64url without padding: a `msg_id`, a `group_id`, a
+/// `door_id`.
 pub const ID16_CHARS: usize = 22;
 
 /// The fields of a group's envelope, never on a knock.
 pub const GROUP_FIELDS: [&str; 4] = ["group_id", "epoch", "to", "routing"];
 
-fn short_str(v: Option<&Value>) -> bool {
-    matches!(v, Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= MAX_ID_LEN)
-}
-
 /// A mailbox id (SPEC §2), as the relay checks one.
 fn mailbox(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::String(s)) if is_mailbox_id(s))
+}
+
+/// The id a test calls `name`: its bytes, padded to 16, in base64url. Names
+/// that start alike give ids that do.
+///
+/// # Panics
+///
+/// If `name` is longer than 16 bytes.
+#[cfg(any(test, feature = "testing"))]
+#[must_use]
+pub fn named_id(name: &str) -> String {
+    let mut id = [0; 16];
+    id[..name.len()].copy_from_slice(name.as_bytes());
+    agentconnect_core::encoding::b64(&id)
 }
 
 /// A list of mailbox ids: `to`, `routing.add` and `routing.remove`
@@ -71,10 +82,11 @@ pub fn problem(env: &Value) -> Option<&'static str> {
         Some(Value::String(k)) if KINDS.contains(&k.as_str()) => k.as_str(),
         _ => return Some("kind"),
     };
-    // SPEC 7.1: `sender` is a mailbox id (§2), as the relay checks it when it
-    // takes the envelope: one that can't be refused here, a control or
-    // format character, a confusable letter, is never stored or shown.
-    if !short_str(env.get("msg_id")) || !mailbox(env.get("sender")) {
+    // SPEC 7.1: `msg_id` is 16 bytes in base64url and `sender` a mailbox id
+    // (§2), as the relay checks them when it takes the envelope: any other,
+    // with a control or format character or a confusable letter in it, is
+    // never stored or shown.
+    if !id16(env.get("msg_id")) || !mailbox(env.get("sender")) {
         return Some("ids");
     }
     match env.get("ct") {
@@ -93,7 +105,9 @@ pub fn problem(env: &Value) -> Option<&'static str> {
     if env.contains_key("door_id") {
         return Some("door_id");
     }
-    if kind != "join_request" && !short_str(env.get("group_id")) {
+    // A join_request names no group; one that is given is an id all the same.
+    let no_group = matches!(env.get("group_id"), None | Some(Value::Null));
+    if !(id16(env.get("group_id")) || kind == "join_request" && no_group) {
         return Some("group_id");
     }
     if matches!(kind, "commit" | "proposal" | "application") && !non_negative_int(env.get("epoch"))

@@ -557,6 +557,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::envelope::named_id;
     use crate::node::test_support::{Native, node, query};
     use crate::platform::{SqlValue, Storage as _};
     use crate::receive::Dispatching as _;
@@ -601,7 +602,7 @@ mod tests {
             let mut g = client.load_group(&gid).unwrap().unwrap();
             g.seal(&client, inner.to_string().as_bytes()).unwrap()
         };
-        let env = json!({"v": 0, "kind": "commit", "msg_id": "m-km", "sender": mailbox(),
+        let env = json!({"v": 0, "kind": "commit", "msg_id": named_id("m-km"), "sender": mailbox(),
             "group_id": group, "epoch": 0, "ct": agentconnect_core::encoding::b64(&ct)});
         let sql = |sql: &str| {
             node.databases()
@@ -643,7 +644,7 @@ mod tests {
         let mut again = vec![env.clone(), env.clone()];
         for msg_id in ["m-km2", "m-km3"] {
             let mut fresh = env.clone();
-            fresh["msg_id"] = json!(msg_id);
+            fresh["msg_id"] = json!(named_id(msg_id));
             again.push(fresh);
         }
         for env in &again {
@@ -670,7 +671,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_commit_is_acked_and_marks_its_group() {
         let (_dir, node, group) = node();
-        let env = json!({"v": 0, "kind": "commit", "msg_id": "m-mc", "sender": mailbox(),
+        let env = json!({"v": 0, "kind": "commit", "msg_id": named_id("m-mc"), "sender": mailbox(),
             "group_id": group, "epoch": "not a number", "ct": "Y3Q"});
         assert_eq!(node.handle_env(&env).await, Ok(()));
         assert_eq!(node.acks_sent(), 1);
@@ -945,7 +946,7 @@ mod tests {
     async fn a_message_failing_alone_is_recorded_failed() {
         let (_dir, node, group) = node();
         let sender = mailbox();
-        let env = json!({"v": 0, "kind": "application", "msg_id": "m-alone",
+        let env = json!({"v": 0, "kind": "application", "msg_id": named_id("m-alone"),
             "sender": sender, "group_id": group, "epoch": 0, "ct": "Y3Q"});
         let event = json!({"type": "application", "sender": {"identity": "ac:v0:peer"}});
         let failure = Failure {
@@ -957,7 +958,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-alone'"),
+            query(
+                &node,
+                &format!(
+                    "SELECT state FROM inbox WHERE msg_id = '{}'",
+                    named_id("m-alone")
+                )
+            ),
             [[text("failed")]]
         );
         // While a join is pending a Welcome may still come.

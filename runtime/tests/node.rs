@@ -11,6 +11,7 @@ use std::time::Duration;
 use agentconnect_relay::{Limits, Quotas, Relay, Server, ServerLimits, SqliteStore};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::data_dir::{DAEMON_DB, DB_KEY, DataDirLock, MLS_DB};
+use agentconnect_runtime::envelope::named_id;
 use agentconnect_runtime::identity::Seeded;
 use agentconnect_runtime::log::{Collector, Record};
 use agentconnect_runtime::node::{Node, NodeError, Options};
@@ -1035,11 +1036,11 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
     // and a message for a group this node doesn't hold, parked (left
     // unacked, nothing kept) while a Welcome may still come.
     let envs = [
-        json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": "PeerMailbox-0000000000",
+        json!({"v": 0, "kind": "knock", "msg_id": named_id("m-knock"), "sender": "PeerMailbox-0000000000",
             "door_id": door, "ct": "Y3Q"}),
-        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
+        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": named_id("m-welcome"),
             "sender": "PeerMailbox-0000000000", "group_id": group, "ct": "Y3Q"}),
-        json!({"v": 0, "kind": "application", "msg_id": "m-parked", "sender": "PeerMailbox-0000000000",
+        json!({"v": 0, "kind": "application", "msg_id": named_id("m-parked"), "sender": "PeerMailbox-0000000000",
             "group_id": not_held, "epoch": 0, "ct": "Y3Q"}),
     ];
     for env in envs {
@@ -1069,14 +1070,22 @@ async fn a_frame_whose_path_isnt_ported_waits_unacked() {
     // A join request is the node's now: one that names no invite of its is
     // marked handled and acked, once.
     let join = json!({"t": "deliver", "env": {"v": 0, "kind": "join_request",
-        "msg_id": "m-join", "sender": "PeerMailbox-0000000000", "ct": "Y3Q"}});
+        "msg_id": named_id("m-join"), "sender": "PeerMailbox-0000000000", "ct": "Y3Q"}});
     worker.process(&join).await;
     assert_eq!(node.acks_sent(), 1, "the join request acked");
     let rows = node
         .databases()
         .unwrap()
         .store()
-        .transaction(|tx| tx.query("SELECT state FROM inbox WHERE msg_id = 'm-join'", &[]))
+        .transaction(|tx| {
+            tx.query(
+                &format!(
+                    "SELECT state FROM inbox WHERE msg_id = '{}'",
+                    named_id("m-join")
+                ),
+                &[],
+            )
+        })
         .unwrap();
     assert_eq!(
         rows,
@@ -1174,7 +1183,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     // settled bare: marked failed under its unchecked key, then acked. Its
     // full record can't be written here (the audit log is away), so the
     // handling that isn't the last leaves it.
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-9", "sender": "PeerMailbox-0000000000",
+    let env = json!({"v": 0, "kind": "application", "msg_id": named_id("m-9"), "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let frame = json!({"t": "deliver", "env": env});
     let audit = |sql: &str| {
@@ -1213,7 +1222,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
         rows,
         [vec![
             SqlValue::Text(unchecked),
-            SqlValue::Text("m-9".into()),
+            SqlValue::Text(named_id("m-9")),
             SqlValue::Text(group.clone()),
             SqlValue::Text("failed".into()),
         ]]
@@ -1222,7 +1231,7 @@ async fn the_node_hosts_answer_from_its_store_and_core() {
     let again = Write::RecordFailed {
         sender: agentconnect_runtime::envelope::inbox_sender(&env),
         row: agentconnect_runtime::envelope::unchecked_sender(&env),
-        msg_id: "m-9".into(),
+        msg_id: named_id("m-9"),
         group_id: Some(group.clone()),
     };
     node.atomically(vec![again]).await.unwrap();
@@ -1456,11 +1465,14 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-5", "sender": "PeerMailbox-0000000000",
+    let env = json!({"v": 0, "kind": "application", "msg_id": named_id("m-5"), "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let entry = JournalEntry {
         group_id: gid.clone(),
-        key: agentconnect_runtime::envelope::journal_key("PeerMailbox-0000000000", "m-5"),
+        key: agentconnect_runtime::envelope::journal_key(
+            "PeerMailbox-0000000000",
+            &named_id("m-5"),
+        ),
         welcome: false,
         context: json!({"env": env, "from_relay": true})
             .to_string()
@@ -1492,7 +1504,7 @@ async fn a_journal_entry_is_settled_bare_through_the_node() {
         rows,
         [vec![
             SqlValue::Text("PeerMailbox-0000000000".into()),
-            SqlValue::Text("m-5".into()),
+            SqlValue::Text(named_id("m-5")),
             SqlValue::Text("failed".into()),
         ]]
     );
@@ -1533,7 +1545,7 @@ async fn a_recorded_message_is_never_recorded_again_as_unchecked() {
     let clock = clock();
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-7", "sender": "PeerMailbox-0000000000",
+    let env = json!({"v": 0, "kind": "application", "msg_id": named_id("m-7"), "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let sender = agentconnect_runtime::envelope::inbox_sender(&env);
     node.databases()
@@ -1543,7 +1555,7 @@ async fn a_recorded_message_is_never_recorded_again_as_unchecked() {
             agentconnect_runtime::store::inbox::record(
                 tx,
                 &sender,
-                "m-7",
+                &named_id("m-7"),
                 Some(&group),
                 "done",
                 5,
@@ -1658,7 +1670,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     .unwrap();
     let ct = group.seal(&peer, &inner).unwrap();
     let env = |msg_id: &str, sender: &str, ct: &[u8]| {
-        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+        json!({"v": 0, "kind": "application", "msg_id": named_id(msg_id), "sender": sender,
             "group_id": group_id, "epoch": epoch, "ct": b64(ct)})
     };
     let pending = || {
@@ -1707,7 +1719,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         assert_eq!(entries.len(), 1, "journalled once, replayed after");
         assert_eq!(
             entries[0].key,
-            agentconnect_runtime::envelope::journal_key(&sender, "m-1")
+            agentconnect_runtime::envelope::journal_key(&sender, &named_id("m-1"))
         );
         assert_eq!(
             entries[0].context,
@@ -1841,7 +1853,10 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .store()
         .transaction(|tx| {
             tx.query(
-                "SELECT state FROM inbox WHERE sender = ? AND msg_id = 'm-own'",
+                &format!(
+                    "SELECT state FROM inbox WHERE sender = ? AND msg_id = '{}'",
+                    named_id("m-own")
+                ),
                 &[SqlValue::Text(own.clone())],
             )
         })
@@ -1850,7 +1865,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
     assert!(
         !pending()
             .iter()
-            .any(|e| e.key == agentconnect_runtime::envelope::journal_key(&own, "m-own")),
+            .any(|e| e.key == agentconnect_runtime::envelope::journal_key(&own, &named_id("m-own"))),
         "consumed"
     );
 
@@ -1861,7 +1876,10 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .store()
         .transaction(|tx| {
             tx.query(
-                "SELECT group_id, state FROM inbox WHERE msg_id = 'm-gone'",
+                &format!(
+                    "SELECT group_id, state FROM inbox WHERE msg_id = '{}'",
+                    named_id("m-gone")
+                ),
                 &[],
             )
         })
@@ -1947,7 +1965,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         acks + 1,
         "the other bytes: refused, acked"
     );
-    let reused = agentconnect_runtime::envelope::journal_key(&sender, "m-reuse");
+    let reused = agentconnect_runtime::envelope::journal_key(&sender, &named_id("m-reuse"));
     assert_eq!(pending().iter().filter(|e| e.key == reused).count(), 1);
     node.decisions_wait_for_tests(false);
     node.handle_env(&env("m-reuse", &sender, &first))
@@ -1960,7 +1978,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
                 tx.query(
                     "SELECT state, json_extract(delivery, '$.body.parts[0].text') FROM inbox \
                      WHERE msg_id = ?",
-                    &[SqlValue::Text(msg_id.into())],
+                    &[SqlValue::Text(named_id(msg_id))],
                 )
             })
             .unwrap()
@@ -1984,8 +2002,11 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
             .store()
             .transaction(|tx| {
                 tx.query(
-                    "SELECT msg_id, decision, reason FROM audit \
-                     WHERE direction = 'in' AND msg_id LIKE 'm-r%' ORDER BY seq",
+                    &format!(
+                        "SELECT msg_id, decision, reason FROM audit \
+                         WHERE direction = 'in' AND msg_id LIKE '{}%' ORDER BY seq",
+                        &named_id("m-r")[..4]
+                    ),
                     &[],
                 )
             })
@@ -1996,7 +2017,11 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
             .await
             .unwrap();
     }
-    let row = |m: &str, d: &str, r: &str| [m, d, r].map(|s| SqlValue::Text(s.into())).to_vec();
+    let row = |m: &str, d: &str, r: &str| {
+        [&named_id(m), d, r]
+            .map(|s| SqlValue::Text(s.into()))
+            .to_vec()
+    };
     assert_eq!(
         audited(),
         [
@@ -2072,7 +2097,10 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .store()
         .transaction(|tx| {
             tx.query(
-                "SELECT sender, msg_id, group_id, state FROM inbox WHERE msg_id = 'm-1'",
+                &format!(
+                    "SELECT sender, msg_id, group_id, state FROM inbox WHERE msg_id = '{}'",
+                    named_id("m-1")
+                ),
                 &[],
             )
         })
@@ -2081,7 +2109,7 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         rows,
         [vec![
             SqlValue::Text(sender.clone()),
-            SqlValue::Text("m-1".into()),
+            SqlValue::Text(named_id("m-1")),
             SqlValue::Text(group_id.clone()),
             SqlValue::Text("done".into()),
         ]]
@@ -2105,7 +2133,7 @@ async fn a_failing_store_leaves_a_message_to_be_retried() {
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let databases = node.databases().unwrap();
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-1", "sender": "PeerMailbox-0000000000",
+    let env = json!({"v": 0, "kind": "application", "msg_id": named_id("m-1"), "sender": "PeerMailbox-0000000000",
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     // Finishing a processed message whose group can't be read: retried,
     // never taken as a group no longer active (whose message is dropped).
@@ -2181,7 +2209,7 @@ async fn a_corrupt_row_fails_its_message_alone() {
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let databases = node.databases().unwrap();
     let env = |msg_id: &str| {
-        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "PeerMailbox-0000000000",
+        json!({"v": 0, "kind": "application", "msg_id": named_id(msg_id), "sender": "PeerMailbox-0000000000",
             "group_id": group, "epoch": 0, "ct": "Y3Q"})
     };
     let store = |sql: &str, args: &[SqlValue]| {
@@ -2197,7 +2225,7 @@ async fn a_corrupt_row_fails_its_message_alone() {
             inbox::record(
                 tx,
                 "PeerMailbox-0000000000",
-                "m-1",
+                &named_id("m-1"),
                 Some(&group),
                 "done",
                 1,
@@ -2207,7 +2235,13 @@ async fn a_corrupt_row_fails_its_message_alone() {
         })
         .unwrap();
     // A blob: a TEXT column keeps it as one.
-    store("UPDATE inbox SET state = X'07' WHERE msg_id = 'm-1'", &[]);
+    store(
+        &format!(
+            "UPDATE inbox SET state = X'07' WHERE msg_id = '{}'",
+            named_id("m-1")
+        ),
+        &[],
+    );
     let failed = node.handle_env(&env("m-1")).await.unwrap_err();
     assert_eq!(
         (failed.kind, failed.reason.as_str()),
@@ -2248,7 +2282,7 @@ async fn a_malformed_join_request_is_told_and_acked() {
     let (dir, keys) = fixture();
     let clock = clock();
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
-    let join = json!({"v": 0, "kind": "join_request", "msg_id": "m-j", "sender": "PeerMailbox-0000000000",
+    let join = json!({"v": 0, "kind": "join_request", "msg_id": named_id("m-j"), "sender": "PeerMailbox-0000000000",
         "ct": "Y3Q", "to": "not a list"});
     node.handle_env(&join).await.unwrap();
     assert_eq!(node.acks_sent(), 1, "the malformed join request acked");
@@ -2268,7 +2302,7 @@ async fn a_failed_message_is_logged_by_its_group_tag_kind_and_error_only() {
     let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     let group = expected()["group_id"].as_str().unwrap().to_owned();
     let hostile = format!("{}\nforged: line\u{0}", "x".repeat(5000));
-    let env = json!({"v": 0, "kind": "application", "msg_id": "m-logged", "sender": hostile,
+    let env = json!({"v": 0, "kind": "application", "msg_id": named_id("m-logged"), "sender": hostile,
         "group_id": group, "epoch": 0, "ct": "Y3Q"});
     let frame = json!({"t": "deliver", "env": env});
     let failure = Failure {
@@ -2318,7 +2352,7 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
             .unwrap()
     };
     let env = |msg_id: &str, group_id: &str| {
-        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": "PeerMailbox-0000000000",
+        json!({"v": 0, "kind": "application", "msg_id": named_id(msg_id), "sender": "PeerMailbox-0000000000",
             "group_id": group_id, "epoch": 0, "ct": "Y3Q"})
     };
     for (msg_id, state) in [("m-done", "done"), ("m-pending", "pending")] {
@@ -2326,7 +2360,7 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
             "INSERT INTO inbox (sender, msg_id, group_id, state, received_at, delivery) \
              VALUES ('PeerMailbox-0000000000', ?, ?, ?, 0, '{}')",
             &[
-                SqlValue::Text(msg_id.into()),
+                SqlValue::Text(named_id(msg_id)),
                 SqlValue::Text(group.clone()),
                 SqlValue::Text(state.into()),
             ],
@@ -2337,11 +2371,17 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     node.handle_env(&env("m-pending", &group)).await.unwrap();
     assert_eq!(node.acks_sent(), 1, "pending: held at the relay");
     assert_eq!(
-        sql("SELECT unacked FROM inbox WHERE msg_id = 'm-pending'", &[]),
+        sql(
+            &format!(
+                "SELECT unacked FROM inbox WHERE msg_id = '{}'",
+                named_id("m-pending")
+            ),
+            &[]
+        ),
         [vec![SqlValue::Integer(1)]]
     );
 
-    let left = agentconnect_core::encoding::b64(b"a group left");
+    let left = agentconnect_core::encoding::b64(b"the group I left");
     sql(
         "INSERT INTO groups (group_id, name, purpose, adapter, status, created_at, \
          last_own_commit_at) VALUES (?, 'n', 'p', 'a2a', 'left', 0, 0)",
@@ -2350,7 +2390,13 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
     node.handle_env(&env("m-left", &left)).await.unwrap();
     assert_eq!(node.acks_sent(), 2, "dropped: acked");
     assert_eq!(
-        sql("SELECT COUNT(*) FROM inbox WHERE msg_id = 'm-left'", &[]),
+        sql(
+            &format!(
+                "SELECT COUNT(*) FROM inbox WHERE msg_id = '{}'",
+                named_id("m-left")
+            ),
+            &[]
+        ),
         [vec![SqlValue::Integer(0)]]
     );
 
@@ -2389,7 +2435,7 @@ async fn a_recorded_or_dropped_message_is_acked_by_its_state() {
         )]]
     );
     // A group whose row went after the message was routed to it: retried.
-    let gone = agentconnect_core::encoding::b64(b"a group gone");
+    let gone = agentconnect_core::encoding::b64(b"a group now gone");
     let retried = Handling::group_message(&node, &gone, &env("m-gone", &gone))
         .await
         .unwrap_err();
@@ -2448,7 +2494,7 @@ async fn a_sender_that_isnt_a_mailbox_id_reaches_no_row_or_event() {
         "A".repeat(23),
     ];
     for (n, sender) in senders.iter().enumerate() {
-        let env = json!({"v": 0, "kind": "application", "msg_id": format!("m-{n}"),
+        let env = json!({"v": 0, "kind": "application", "msg_id": named_id(&format!("m-{n}")),
             "sender": sender, "group_id": group, "epoch": 0, "ct": "Y3Q"});
         node.handle_env(&env).await.unwrap();
         assert_eq!(
@@ -2544,12 +2590,12 @@ impl Peer {
                     .unwrap(),
                 Some(msg_id) => {
                     let sender = client.instance().mailbox_id();
-                    let env = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": msg_id,
+                    let env = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": named_id(msg_id),
                         "sender": sender, "group_id": b64(group.group_id()),
                         "ct": b64(wrapped)});
                     let key = agentconnect_runtime::envelope::journal_key(
                         &agentconnect_runtime::envelope::inbox_sender(&env),
-                        msg_id,
+                        &named_id(msg_id),
                     );
                     let invite_id = b64(invite.secret().id());
                     let context =
@@ -2603,7 +2649,7 @@ impl Peer {
             .group
             .seal(&self.client, &serde_json::to_vec(&inner).unwrap())
             .unwrap();
-        let env = json!({"v": 0, "kind": "application", "msg_id": msg_id,
+        let env = json!({"v": 0, "kind": "application", "msg_id": named_id(msg_id),
             "sender": self.sender, "group_id": self.group_id, "epoch": self.epoch,
             "ct": b64(&ct)});
         (env, ct)
@@ -2652,7 +2698,7 @@ fn inbox_state(node: &Native, msg_id: &str) -> Option<String> {
         .transaction(|tx| {
             tx.query(
                 "SELECT state FROM inbox WHERE msg_id = ?",
-                &[SqlValue::Text(msg_id.into())],
+                &[SqlValue::Text(named_id(msg_id))],
             )
         })
         .unwrap();
@@ -2869,7 +2915,7 @@ async fn a_journalled_welcome_is_finished_on_the_next_start() {
     let peer = Peer::join_with(&node, &clock, Some("m-welcome"));
     let key = agentconnect_runtime::envelope::journal_key(
         &format!("welcome:{}", peer.sender),
-        "m-welcome",
+        &named_id("m-welcome"),
     );
     assert_eq!(pending_keys(&node), vec![key.clone()]);
     node.stop().await;

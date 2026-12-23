@@ -12,6 +12,7 @@ import agentconnect.runtime.engine as engine_mod
 from agentconnect.relay import b64
 from agentconnect.runtime.engine import UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, DaemonError
 from agentconnect_harness.cluster import Cluster, Node, status, verify
+from agentconnect_harness.ids import named_id
 from agentconnect_harness.proxy import RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -261,7 +262,7 @@ async def test_misbehaviour_on_epoch_and_unknown_traffic(
         {
             "v": 0,
             "kind": "application",
-            "group_id": "Z" * 22,
+            "group_id": named_id("unknown"),
             "msg_id": "J1" + "A" * 20,
             "sender": mb,
             "epoch": 0,

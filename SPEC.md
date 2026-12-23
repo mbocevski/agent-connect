@@ -855,9 +855,10 @@ offline owner, a dropped knock or a failed check.
 All relay traffic uses JSON text frames. Binary fields are canonical
 base64url without padding: only the characters `A`–`Z`, `a`–`z`, `0`–`9`,
 `-` and `_`, no `=`, and the unused bits of the last character zero, so
-each value has one spelling. A receiver MUST treat a `ct` or `door_id` in
-any other spelling as malformed (`testdata/base64url.json`); a `group_id` in
-another spelling names no group the receiver holds.
+each value has one spelling. A receiver MUST treat a `ct`, `msg_id`,
+`group_id` or `door_id` in any other spelling as malformed
+(`testdata/base64url.json`), and so a `msg_id`, `group_id` or `door_id` that
+isn't 16 bytes.
 
 ```text
 Envelope = {

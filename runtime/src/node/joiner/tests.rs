@@ -13,6 +13,7 @@ use serde_json::json;
 
 use super::*;
 use crate::config::Config;
+use crate::envelope::named_id;
 use crate::inbound::Kind;
 use crate::node::test_support::{Native, node_on_keys, query};
 use crate::platform::{KeyStore, KeyStoreError, MemoryKeyStore, SqlValue, TokioTimer};
@@ -136,7 +137,7 @@ impl Inviter {
     }
 
     fn env(&self, msg_id: &str, wrapped: &[u8]) -> Value {
-        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": msg_id,
+        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": named_id(msg_id),
             "sender": self.client.instance().mailbox_id(),
             "group_id": b64(self.group.group_id()), "ct": b64(wrapped)})
     }
@@ -258,7 +259,13 @@ async fn a_welcome_for_a_pending_join_joins_its_group() {
     );
     assert_eq!(members.len(), 2, "the refresh read both from the core");
     assert_eq!(
-        one(&w.node, "SELECT state FROM inbox WHERE msg_id = 'w-1'"),
+        one(
+            &w.node,
+            &format!(
+                "SELECT state FROM inbox WHERE msg_id = '{}'",
+                named_id("w-1")
+            )
+        ),
         [[text("done")]]
     );
     assert_eq!(w.node.acks_sent(), acks + 1);
@@ -489,7 +496,10 @@ async fn a_welcome_nothing_opens_joins_nothing() {
         assert_eq!(
             one(
                 &w.node,
-                &format!("SELECT state FROM inbox WHERE msg_id = '{msg_id}'")
+                &format!(
+                    "SELECT state FROM inbox WHERE msg_id = '{}'",
+                    named_id(&msg_id)
+                )
             ),
             [[text("done")]],
             "{n}"
@@ -536,7 +546,13 @@ async fn a_welcome_the_core_refuses_fails_its_join() {
     );
     assert_eq!(one(&w.node, "SELECT COUNT(*) FROM groups"), before);
     assert_eq!(
-        one(&w.node, "SELECT state FROM inbox WHERE msg_id = 'w-1'"),
+        one(
+            &w.node,
+            &format!(
+                "SELECT state FROM inbox WHERE msg_id = '{}'",
+                named_id("w-1")
+            )
+        ),
         [[text("done")]]
     );
 }
@@ -680,7 +696,8 @@ async fn a_join_the_core_journalled_is_finished_by_the_replay() {
         let link = InviteLink::parse(&invite.url()).unwrap();
         let pending = w.node.tx(|tx| invites::pending_joins(tx)).unwrap();
         let meta = crate::send::canonical(&pending[0].meta);
-        let key = crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), "w-1");
+        let key =
+            crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), &named_id("w-1"));
         let context = crate::journal::context(&env, true, Some(&invite.secret().id_b64()), None);
         let ct = b64_decode_ct(&env);
         joiner
@@ -718,7 +735,7 @@ async fn parked_frames_follow_the_welcome_that_joins_their_group() {
     let group_id = inviter.group_id();
     let sender = inviter.client.instance().mailbox_id();
     let message = |msg_id: &str, group: &str| {
-        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+        json!({"v": 0, "kind": "application", "msg_id": named_id(msg_id), "sender": sender,
             "group_id": group, "epoch": 1, "ct": "Y3Q"})
     };
     let other = b64(&[7; 16]);
@@ -739,13 +756,17 @@ async fn parked_frames_follow_the_welcome_that_joins_their_group() {
     while let Some(frame) = crate::inbound::Frames::followup(&*w.node) {
         followed.push(frame["env"]["msg_id"].clone());
     }
-    assert_eq!(followed, [json!("m-1"), json!("m-3")]);
+    assert_eq!(followed, [json!(named_id("m-1")), json!(named_id("m-3"))]);
     w.node.release_parked(&other);
     let mut rest = Vec::new();
     while let Some(frame) = crate::inbound::Frames::followup(&*w.node) {
         rest.push(frame["env"]["msg_id"].clone());
     }
-    assert_eq!(rest, [json!("m-2")], "the other group's stayed parked");
+    assert_eq!(
+        rest,
+        [json!(named_id("m-2"))],
+        "the other group's stayed parked"
+    );
 }
 
 /// Frames parked while a join was pending are dropped by housekeeping once
@@ -760,7 +781,7 @@ async fn parked_frames_go_once_no_join_can_come() {
     pending(&w, &first, "Trip");
     let sender = ann.client.instance().mailbox_id();
     let message = |msg_id: &str, group: &str| {
-        json!({"v": 0, "kind": "application", "msg_id": msg_id, "sender": sender,
+        json!({"v": 0, "kind": "application", "msg_id": named_id(msg_id), "sender": sender,
             "group_id": group, "epoch": 1, "ct": "Y3Q"})
     };
     for n in 0..crate::welcome::MAX_PARKED_GROUPS {
@@ -793,7 +814,7 @@ async fn parked_frames_go_once_no_join_can_come() {
     while let Some(frame) = crate::inbound::Frames::followup(&*w.node) {
         followed.push(frame["env"]["msg_id"].clone());
     }
-    assert_eq!(followed, [json!("early")]);
+    assert_eq!(followed, [json!(named_id("early"))]);
 }
 
 /// A Welcome that opens under a pending join, on a store whose group ids
@@ -842,7 +863,8 @@ async fn a_join_whose_metadata_isnt_an_object_still_finishes() {
         let link = InviteLink::parse(&invite.url()).unwrap();
         let pending = w.node.tx(|tx| invites::pending_joins(tx)).unwrap();
         let meta = crate::send::canonical(&pending[0].meta);
-        let key = crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), "w-1");
+        let key =
+            crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), &named_id("w-1"));
         let context = crate::journal::context(&env, true, Some(&invite.secret().id_b64()), None);
         joiner
             .join(
@@ -887,7 +909,13 @@ async fn a_join_whose_group_the_core_lost_waits() {
     assert_eq!(waits.kind, Kind::Transient);
     assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
     assert_eq!(
-        one(&w.node, "SELECT COUNT(*) FROM inbox WHERE msg_id = 'w-1'"),
+        one(
+            &w.node,
+            &format!(
+                "SELECT COUNT(*) FROM inbox WHERE msg_id = '{}'",
+                named_id("w-1")
+            )
+        ),
         [[SqlValue::Integer(0)]]
     );
 }
@@ -1223,7 +1251,8 @@ fn journalled_join<T: crate::platform::Transport + 'static, M: crate::platform::
         let link = InviteLink::parse(&invite.url()).unwrap();
         let pending = node.tx(|tx| invites::pending_joins(tx)).unwrap();
         let meta = crate::send::canonical(&pending[0].meta);
-        let key = crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), "w-1");
+        let key =
+            crate::envelope::journal_key(&crate::envelope::inbox_sender(&env), &named_id("w-1"));
         let context = crate::journal::context(&env, true, Some(&id), None);
         let ct = b64_decode_ct(&env);
         joiner

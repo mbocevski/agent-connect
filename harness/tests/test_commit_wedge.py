@@ -12,6 +12,7 @@ import pytest
 
 from agentconnect.runtime.engine import NO_WINNER_LIMIT, REBUILD_WAIT_SECS
 from agentconnect_harness.cluster import Cluster, Node, advance_until
+from agentconnect_harness.ids import named_id
 from agentconnect_harness.proxy import Frame, RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -110,7 +111,7 @@ async def test_old_traffic_relabelled_as_a_commit_only_raises_the_alert(
     epoch = a.epoch(gid)
     await committed(a, gid)
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
-    env = {**old["env"], "kind": "commit", "routing": {}, "msg_id": "C" * 22}
+    env = {**old["env"], "kind": "commit", "routing": {}, "msg_id": named_id("c")}
     await proxy.replay({**old, "env": env})
     await b.adapter.wait_for(lambda: bool(b.adapter.of_type("relay_misbehaviour")))
     assert reason(b, gid) is None
