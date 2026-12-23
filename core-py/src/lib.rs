@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 mod discovery;
 mod exit;
+mod json;
 mod node;
 mod runtime;
 
@@ -2466,6 +2467,10 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PROTOCOL_VERSION", core::PROTOCOL_VERSION)?;
     m.add("CIPHERSUITE_V0", core::CIPHERSUITE_V0)?;
     m.add("PADDING_BUCKETS", core::padding::BUCKETS.to_vec())?;
+    m.add(
+        "MAX_CARD_SIGNATURES",
+        agentconnect_runtime::schemas::MAX_SIGNATURES,
+    )?;
     m.add("DB_KEY_LEN", core::provider::DB_KEY_LEN)?;
     // The directory this build was made from, so the tests can tell a binding
     // another checkout built from their own. Only with `test-hooks`: the path
@@ -2543,6 +2548,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(canonical_relay_host, m)?,
         wrap_pyfunction!(is_mailbox_id, m)?,
         wrap_pyfunction!(is_one_line_text, m)?,
+        wrap_pyfunction!(json::load_json, m)?,
+        wrap_pyfunction!(json::part_kind, m)?,
     ] {
         m.add_function(f)?;
     }

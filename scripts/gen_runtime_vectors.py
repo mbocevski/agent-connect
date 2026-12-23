@@ -39,6 +39,8 @@ from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigError, config_from_tables
 from agentconnect.identity import Seeded
 from agentconnect.limits import (
+    MAX_DEPTH,
+    MAX_PAYLOAD_DEPTH,
     DrainBudget,
     Limits,
     RateLimiter,
@@ -1338,6 +1340,112 @@ DUMPS_EDGES = [
 ]
 
 
+#: Text a lenient parser takes and JSON doesn't, and what JSON does take: white
+#: space, a byte order mark, control characters, escapes, the grammar of
+#: numbers, commas, comments, data after the value, repeated keys.
+JSON_GRAMMAR = [
+    "",
+    " ",
+    ' \t\r\n{ "a" :\n[ 1 , 2 ] }\r\n',
+    "\ufeff{}",
+    "\u00a0{}",
+    "\x0c1",
+    "1\x00",
+    '"a\nb"',
+    '"a\tb"',
+    '"\x00"',
+    '"\x1f"',
+    '"\x7f"',
+    '"\u2028\u2029"',
+    '"\\x41"',
+    '"\\u12"',
+    '"\\u12g4"',
+    '"\\u+123"',
+    '"\\uD83D\\uDE00\\/"',
+    '"\\ud83d\\n"',
+    '"\\ud83d\\ud83d\\ude00"',
+    '"open',
+    '"open\\',
+    '"open\\"',
+    "'a'",
+    "+1",
+    "01",
+    "-01",
+    "0x10",
+    "1_000",
+    "1e5",
+    "1E+05",
+    "1e-05",
+    "1.e5",
+    "0e0",
+    "0." + "0" * 400 + "1",
+    "1" + "0" * 400 + ".0",
+    "1" + "0" * 5000,
+    "00000000000000000000001",
+    "0.1234567890123456789012345678901234567890",
+    "\u0661",
+    "- 1",
+    "--1",
+    "1 2",
+    "{} {}",
+    "[1,]",
+    "[,1]",
+    "[1 2]",
+    "[1",
+    "1]",
+    '{"a": 1,}',
+    '{"a" 1}',
+    '{"a"}',
+    "{a: 1}",
+    "{1: 1}",
+    '{"a": 1',
+    "{]",
+    "/* c */ 1",
+    "1 // c",
+    "True",
+    "None",
+    "nul",
+    "undefined",
+    '{"a": 1, "a": {"b": 2, "b": [3]}, "": 4, "": null}',
+    '{"k": "\\u0061", "a": 1, "\\u0061": 2}',
+]
+
+#: Bytes that aren't UTF-8, between those that are.
+JSON_BYTES = [
+    b'"\xc3\xa9"',
+    b'"\xf0\x9f\x98\x80"',
+    b'"\xff"',
+    b'"\x80"',
+    b'"\xc3"',
+    b'"\xc0\xa2"',
+    b'"\xe0\x80\xaf"',
+    b'"\xed\xa0\x80"',
+    b'"\xed\xa0\xbd\xed\xb8\x80"',
+    b'"\xf4\x90\x80\x80"',
+    b"\xef\xbb\xbf{}",
+    '{"a": 1}'.encode("utf-16"),
+    '{"a": 1}'.encode("utf-16-le"),
+    '{"a": 1}'.encode("utf-32"),
+]
+
+
+def _nested_case(opening: str, closing: str, levels: int, limit: int) -> dict[str, Any]:
+    text = opening * levels + "1" + closing * levels
+    case = {"open": opening, "close": closing, "levels": levels, "limit": limit}
+    try:
+        loads(text, limit)
+    except ValueError:
+        return {**case, "refused": True}
+    return {**case, "refused": False}
+
+
+def _bytes_case(raw: bytes) -> dict[str, Any]:
+    try:
+        return {"hex": raw.hex(), "value": loads(raw)}
+    except ValueError:
+        return {"hex": raw.hex(), "refused": True}
+
+
 def _json_case(text: str) -> dict[str, Any]:
     case: dict[str, Any] = {"text": text}
     try:
@@ -1362,6 +1470,7 @@ def json_vectors() -> dict[str, Any]:
         + ["[" + e + "]" for e in JSON_EDGES]
         + ['{"x": ' + e + "}" for e in JSON_EDGES]
         + DUMPS_EDGES
+        + JSON_GRAMMAR
     )
     texts += [_json_doc(rng) for _ in range(300)]
     return {
@@ -1373,10 +1482,18 @@ def json_vectors() -> dict[str, Any]:
             "and dumped is what json.dumps writes for it, as the store keeps JSON (key order, "
             "separators, ASCII escapes, float spellings), dumped_sorted the same with sort_keys. "
             "inner is parse_inner's answer for an "
-            "object. The Rust runtime must answer the same (ADR-011). Written by "
-            "scripts/gen_runtime_vectors.py."
+            "object. bytes are texts given as bytes, most of them not UTF-8, and nested whether "
+            "levels of open and close around a 1 are refused at a limit. The Rust runtime must "
+            "answer the same (ADR-011). Written by scripts/gen_runtime_vectors.py."
         ),
         "loads": [_json_case(t) for t in texts],
+        "bytes": [_bytes_case(b) for b in JSON_BYTES],
+        "nested": [
+            _nested_case(opening, closing, levels, limit)
+            for opening, closing in (("[", "]"), ('{"a":', "}"), ('[{"a":', "}]"))
+            for limit in (MAX_DEPTH, MAX_PAYLOAD_DEPTH)
+            for levels in (1, 32, 33, 64, 65, 128, 129, 5000)
+        ],
     }
 
 
@@ -2649,7 +2766,6 @@ def _envelope_texts() -> list[dict[str, Any]]:
     surrogate's escape, which ``limits.loads`` refuses as the frame is read
     (JSON can spell one; neither runtime's strings can hold it). ``loaded``
     is whether it was read."""
-    from agentconnect.limits import MAX_PAYLOAD_DEPTH, loads  # noqa: PLC0415 - the vectors' subject
 
     out = []
     for escape in ("\\ud800", "\\udfff", "\\ud83d", "\\ud83d\\ude00"):

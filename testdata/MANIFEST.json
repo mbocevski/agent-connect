@@ -3,8 +3,8 @@
   "description": "Cross-language contract data. Every file in this directory must have an entry, here or in a sidecar under manifest.d/, with the suites that must consume it. Checked by scripts/check_manifest.py (just contract).",
   "files": {
     "a2a-parts.json": {
-      "description": "Valid and malformed A2A v1.0 parts, SPEC sections 7.2 and 10.2. The daemon (agentconnect.limits) and the SDK (agentconnect_sdk.models) must classify every entry the same way. Hand-written.",
-      "suites": ["python"]
+      "description": "Valid and malformed A2A v1.0 parts, SPEC sections 7.2 and 10.2. The daemon (agentconnect.limits) and the SDK (agentconnect_sdk.models) must classify every entry the same way, and so must the Rust runtime (runtime/src/limits/tests.rs) and what the binding hands Python (core-py/tests/test_json.py). Hand-written.",
+      "suites": ["rust", "python"]
     },
     "base64url.json": {
       "description": "Canonical unpadded base64url (SPEC section 7.1), as receivers decode relay-sent binary fields: canonical texts of every length up to 40 bytes and their bytes, and texts refused as malformed (padding, + and /, whitespace and other characters, a length one over a multiple of four, non-zero unused bits), including every text a lenient decoder accepts. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; daemon/tests/test_base64url.py and runtime/tests/base64url_vectors.rs check them.",
@@ -157,7 +157,7 @@
       "suites": ["rust", "python"]
     },
     "runtime-json.json": {
-      "description": "What the Python runtime's loads (agentconnect.limits) makes of JSON at its edges, where the runtimes' parsers differ unless loads refuses: NaN and the infinities, floats that overflow, integers at and past 64 bits, -0, lone and paired surrogates, alone, nested and in random documents; refused or the value parsed with what json.dumps writes for it (the store's JSON text: key order, separators, ASCII escapes, float spellings), and parse_inner's answer for an object. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/json_vectors.rs, runtime::pyjson).",
+      "description": "What the Python runtime's loads (agentconnect.limits) makes of JSON at its edges, where the runtimes' parsers differ unless loads refuses: NaN and the infinities, floats that overflow, integers at and past 64 bits, -0, lone and paired surrogates, alone, nested and in random documents; refused or the value parsed with what json.dumps writes for it (the store's JSON text: key order, separators, ASCII escapes, float spellings), and parse_inner's answer for an object; with JSON's grammar, texts that aren't UTF-8 and nesting at the limits. Written by scripts/gen_runtime_vectors.py and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime checks it (runtime/tests/json_vectors.rs, runtime::pyjson), and core-py/tests/test_json.py what the binding hands Python.",
       "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"],
       "suites": ["rust", "python"]
     },
