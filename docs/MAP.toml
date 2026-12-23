@@ -66,6 +66,7 @@ internal = [
     "daemon/src/agentconnect/_node.py",
     "daemon/src/agentconnect/apiclient.py",
     "daemon/src/agentconnect/backoff.py",
+    "daemon/src/agentconnect/base64url.py",
     "daemon/src/agentconnect/clock.py",
     "daemon/src/agentconnect/failpoints.py",
     "daemon/src/agentconnect/identity.py",

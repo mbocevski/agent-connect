@@ -13,13 +13,12 @@ from agentconnect.clock import Clock, SystemClock
 from agentconnect.config import Config, ConfigError, load_config
 from agentconnect.deliveries import MAX_WAIT_SECS, DeliveryQueue, Taken
 from agentconnect.isolation import IsolationError
-from agentconnect.keystore import DataDirLockedError, Keystore
+from agentconnect.keystore import DataDirLockedError, Keystore, SchemaTooNewError
 from agentconnect.runtime.agent import AgentApi
-from agentconnect.runtime.engine import Options
 from agentconnect.runtime.errors import ApiError, error_reply
+from agentconnect.runtime.options import STOP_FLUSH_SECS, Options, host_options
 from agentconnect.runtime.registry import AdapterRegistry
-from agentconnect.runtime.runtime import STOP_FLUSH_SECS, HandledIds, Runtime, host_options
-from agentconnect.store import SchemaTooNewError
+from agentconnect.runtime.runtime import HandledIds, Runtime
 
 # Last: the adapter's face for the node imports this package's ApiError.
 from agentconnect.runtime.node import AgentApi as NodeAgentApi  # isort: skip

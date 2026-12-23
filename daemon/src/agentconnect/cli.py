@@ -41,6 +41,7 @@ import agentconnect_core
 from agentconnect import __version__, cli_support, entry, log, provision, rule_kinds
 from agentconnect import daemon as daemon_host
 from agentconnect.apiclient import ApiClient, ApiClientError
+from agentconnect.base64url import unb64
 from agentconnect.cli_support import (
     COMPARE_REMINDER,
     EXIT_CODES_HELP,
@@ -72,7 +73,6 @@ from agentconnect.cli_support import (
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirAccessError, DataDirLockedError, KeystoreError
-from agentconnect.relay import unb64
 from agentconnect.runtime import SchemaTooNewError
 from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
 

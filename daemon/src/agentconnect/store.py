@@ -32,7 +32,7 @@ from typing import Any, Literal
 
 import agentconnect_core as ac
 from agentconnect import log
-from agentconnect.keystore import private_file
+from agentconnect.keystore import SchemaTooNewError, private_file
 from agentconnect.limits import TASK_UPDATE_KINDS
 
 LOG = log.get("agentconnect.store")
@@ -185,20 +185,6 @@ def _scrubbed(payload: dict[str, Any]) -> dict[str, Any]:
 # runtime fails a message on a row it can't read rather than retrying it,
 # so such a value must only ever meet a reader that knows it.
 SCHEMA_VERSION = 4
-
-
-class SchemaTooNewError(Exception):
-    """The file was migrated by a newer version (a downgrade since): this
-    one doesn't know its schema, so it neither reads nor changes it."""
-
-    def __init__(self, path: Path, found: int, known: int) -> None:
-        super().__init__(
-            f"{path} was written by a newer AgentConnect (database schema {found}; this "
-            f"version knows {known}): run the newer version, or restore the data directory "
-            "from before the upgrade"
-        )
-        self.found, self.known = found, known
-
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS groups (
