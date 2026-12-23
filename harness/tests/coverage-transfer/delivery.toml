@@ -425,53 +425,6 @@ candidates = [
 ]
 note = ""
 
-["test_delivery_waits.py::test_a_retry_that_keeps_failing_moves_the_clock_at_most_the_horizon"]
-area = "delivery"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "core/src/clock.rs::fake_clock_only_moves_when_told",
-    "core/src/clock.rs::fake_clock_set_can_move_backwards",
-    "runtime/src/node/knocks.rs::a_welcome_keeps_its_id_across_a_retry",
-]
-note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
-
-["test_delivery_waits.py::test_a_wait_on_a_delivery_lets_its_retry_run"]
-area = "delivery"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "testdata/runtime-delivery-queue.json",
-    "harness/tests/test_proxy_waits.py::test_a_wait_wakes_on_a_frame_only_the_proxy_saw",
-    "runtime/src/node/invites.rs::a_check_that_fails_still_lets_the_abandoning_run",
-]
-note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
-
-["test_delivery_waits.py::test_a_wait_that_never_passes_moves_the_clock_at_most_the_horizon"]
-area = "delivery"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "core/src/clock.rs::fake_clock_only_moves_when_told",
-    "harness/tests/test_rust_marks.py::test_passes",
-    "harness/tests/test_proxy_waits.py::test_a_wait_wakes_on_a_frame_only_the_proxy_saw",
-]
-note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
-
-["test_delivery_waits.py::test_without_a_retry_due_the_clock_stays"]
-area = "delivery"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/node/fresh.rs::a_due_time_is_one_the_clock_can_read",
-    "core/src/clock.rs::system_clock_is_after_2025",
-]
-note = "A check of the harness's own waits, not of the runtime: it moves with the harness, on a node in place of the Python runtime."
-
 ["test_directory_write_limit.py::test_a_session_may_write_past_the_production_limit"]
 area = "delivery"
 why = "not wired"

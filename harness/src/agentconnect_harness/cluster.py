@@ -1292,6 +1292,15 @@ class Cluster:
 
         await asyncio.wait_for(loop(), within)
 
+    def next_wake(self) -> float | None:
+        """Seconds to the earliest sleep due on the shared clock or on a Rust
+        node's own, which moves with it; ``None`` when nothing sleeps."""
+        wakes = [self.clock.next_wake()]
+        for n in self.nodes:
+            if isinstance(n, RustNode) and n.native is not None:
+                wakes.append(n.native._next_wake_for_testing())
+        return min((w for w in wakes if w is not None), default=None)
+
     async def until_passing(self, predicate: Callable[[], bool], within: float = WAIT) -> None:
         """Wait for ``predicate`` on a delivery while runtime time passes
         as it would. A delivery an adapter couldn't take now (``RETRY``:
@@ -1312,7 +1321,7 @@ class Cluster:
                 if loop.time() - quiet_since < QUIET:
                     continue
                 quiet_since = loop.time()
-                wake = self.clock.next_wake()
+                wake = self.next_wake()
                 if wake is not None and moved + wake <= RETRY_HORIZON:
                     moved += wake
                     await self.advance(wake)
