@@ -26,10 +26,11 @@ jobs:
   test:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # The macOS run takes 19-29 min (about 15 of them before the Python suite starts,
-    # then 14 for it), and five runs in one day were cancelled at 30 with the suite
-    # between 85% and 99% done. A cancelled run costs a batch; a slow one costs minutes.
-    timeout-minutes: 45
+    # The macOS run takes 24-39 min, "just test" 18-30 of them: the runner's
+    # speed and the Rust cache vary it (the build alone took 4-11 min). A slow
+    # runner with a cold cache must still finish: a cancelled run costs a
+    # batch; a longer limit costs only minutes when a job hangs.
+    timeout-minutes: 60
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
@@ -47,7 +48,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: just,cargo-nextest
       - run: uv sync --all-packages
@@ -128,7 +129,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: just,cargo-nextest
       - run: uv sync --all-packages
