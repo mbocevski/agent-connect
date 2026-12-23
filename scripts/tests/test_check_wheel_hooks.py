@@ -7,7 +7,7 @@ from types import ModuleType
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.runtime.runtime import TEST_BUILD_MARKER
+from agentconnect.runtime.options import TEST_BUILD_MARKER
 
 
 def _load() -> ModuleType:

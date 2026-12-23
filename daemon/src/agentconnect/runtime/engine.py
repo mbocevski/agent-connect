@@ -44,7 +44,6 @@ import base64
 import contextlib
 import hashlib
 import json
-import random
 import re
 import secrets
 import unicodedata
@@ -77,7 +76,6 @@ from agentconnect.clock import Clock, SystemClock, unix_seconds
 from agentconnect.config import JOIN_FAILURE_WINDOW_SECS, Config, url_origin
 from agentconnect.failpoints import FailpointError, Failpoints, SimulatedCrash
 from agentconnect.identity import (
-    Seeded,
     load_db_key,
     load_identity,
     load_instance,
@@ -136,6 +134,7 @@ from agentconnect.runtime import ledger as replay
 from agentconnect.runtime.errors import DaemonError
 from agentconnect.runtime.forkwatch import ForkWatch
 from agentconnect.runtime.freshness import FreshnessService
+from agentconnect.runtime.options import Options
 from agentconnect.runtime.registry import AdapterRegistry
 from agentconnect.runtime.sas import (
     PROPOSAL_PENDING,
@@ -1178,25 +1177,6 @@ def with_instance(kind: str, body: dict[str, Any], instance: str | None) -> dict
 
 def _instance_id(value: object) -> bool:
     return isinstance(value, str) and INSTANCE_ID.fullmatch(value) is not None
-
-
-@dataclass(frozen=True)
-class Options:
-    """Test seams; production uses the defaults."""
-
-    testing: Seeded | None = None
-    backoff_rng: random.Random | None = None
-    keyring_backend: Any = None
-    # Who holds the data-directory lock, as told to a second runtime.
-    lock_owner: str = "daemon"
-    # Discovery (docs/discovery.md): an httpx transport for every directory
-    # request and one for the relay's REST calls, an owner-file fetcher
-    # (agentconnect.ownerfile.Fetcher), and a door lifetime below the
-    # config's minimum.
-    directory_transport: Any = None
-    relay_transport: Any = None
-    owner_fetcher: Any = None
-    door_lifetime_secs: int | None = None
 
 
 class Engine:

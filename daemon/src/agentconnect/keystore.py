@@ -88,6 +88,19 @@ class DataDirAccessError(OSError):
     such as a daemon in separate-OS-user mode)."""
 
 
+class SchemaTooNewError(Exception):
+    """The file was migrated by a newer version (a downgrade since): this
+    one doesn't know its schema, so it neither reads nor changes it."""
+
+    def __init__(self, path: Path, found: int, known: int) -> None:
+        super().__init__(
+            f"{path} was written by a newer AgentConnect (database schema {found}; this "
+            f"version knows {known}): run the newer version, or restore the data directory "
+            "from before the upgrade"
+        )
+        self.found, self.known = found, known
+
+
 LOCK_HOLDERS = {"daemon": "a daemon", "embedded": "an embedded agent", "mcp": "an MCP server"}
 
 

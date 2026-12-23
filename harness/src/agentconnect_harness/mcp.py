@@ -29,7 +29,7 @@ from agentconnect.config import Config, ConfigSource
 from agentconnect.identity import Seeded
 from agentconnect.mcp import McpServer
 from agentconnect.mcp.backend import HostBackend
-from agentconnect.runtime.engine import Options
+from agentconnect.runtime.options import Options
 from agentconnect.tokens import HUMAN_TOKEN_FILE
 
 WAIT = 8.0  # real-time guard for every wait

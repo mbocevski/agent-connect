@@ -25,7 +25,7 @@ import secrets
 import sys
 from typing import Any
 
-from agentconnect.relay import b64
+from agentconnect.base64url import b64
 from agentconnect_harness.proxy import Frame, RelayProxy
 
 STREAM_LIMIT = 64 << 20  # a control answer holds every frame of the run
