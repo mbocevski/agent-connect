@@ -9,7 +9,9 @@ not a number), the pending joins in order, and for each its invite's answer
 at the relay (a metadata object with a status, one without, or a refusal by
 code), when its invite was first seen closed (never, recently, at or past
 the grace, or not a number) and its join's state when it is checked again;
-and whether the check may end a join (one at a reconnect may not).
+its invite's expiry (past, at or before the grace, none, or no integer);
+and the time by which a join must have been due for the check to end it
+(none at a reconnect).
 Each case keeps every call the engine made, in order, and whether it
 raised, by the exception's type.
 """
@@ -54,6 +56,16 @@ SEEN = [
     str(NOW - JOIN_CLOSED_GRACE_SECS),
     str(NOW - 3600),
 ]
+EXPIRES = [
+    None,
+    None,
+    "soon",
+    True,
+    NOW + 600,
+    NOW - JOIN_CLOSED_GRACE_SECS + 1,
+    NOW - JOIN_CLOSED_GRACE_SECS,
+    NOW - JOIN_CLOSED_GRACE_SECS - 5,
+]
 STATES: list[list[str | None] | None] = [
     ["pending", None],
     ["pending", None],
@@ -85,7 +97,7 @@ def _engine(case: dict[str, Any], calls: list[list[Any]]) -> Any:
 
     def pending_joins() -> list[dict[str, Any]]:
         calls.append(["pending_joins"])
-        return [{"invite_id": j["invite_id"]} for j in case["joins"]]
+        return [{"invite_id": j["invite_id"], "meta": dict(j["meta"])} for j in case["joins"]]
 
     def join_status(invite_id: str) -> tuple[str, str | None] | None:
         calls.append(["join_status", invite_id])
@@ -124,12 +136,18 @@ def _engine(case: dict[str, Any], calls: list[list[Any]]) -> Any:
         _forget_secret=forget_secret,
     )
     engine._welcome_waiting = types.MethodType(Engine._welcome_waiting, engine)
+    engine._expire_join = types.MethodType(Engine._expire_join, engine)
     return engine
+
+
+def _meta(expires: Any) -> dict[str, Any]:
+    return {} if expires is None else {"expires_at": expires}
 
 
 def _join(rng: random.Random, n: int) -> dict[str, Any]:
     return {
         "invite_id": f"inv-{n}",
+        "meta": _meta(rng.choice(EXPIRES)),
         "answer": rng.choice(ANSWERS),
         "seen": rng.choice(SEEN) if rng.random() < 0.97 else "soon",
         "state": rng.choice(STATES),
@@ -149,11 +167,20 @@ def _run(case: dict[str, Any]) -> dict[str, Any]:
 def _scripted() -> list[dict[str, Any]]:
     """One case for each path, by name."""
 
-    def join(answer: dict[str, Any], seen: str | None, state: list[Any] | None) -> dict[str, Any]:
-        return {"invite_id": "inv-0", "answer": answer, "seen": seen, "state": state}
+    def join(
+        answer: dict[str, Any], seen: str | None, state: list[Any] | None, expires: Any = None
+    ) -> dict[str, Any]:
+        return {
+            "invite_id": "inv-0",
+            "meta": _meta(expires),
+            "answer": answer,
+            "seen": seen,
+            "state": state,
+        }
 
     pending = ["pending", None]
     late = str(NOW - JOIN_CLOSED_GRACE_SECS)
+    lapsed = NOW - JOIN_CLOSED_GRACE_SECS
     cases = [
         ("no_joins", "", []),
         ("open_left_alone", "", [join({"status": "open"}, None, pending)]),
@@ -177,11 +204,26 @@ def _scripted() -> list[dict[str, Any]]:
         ),
         ("waiting_mark_not_a_number", "soon", [join({"status": "revoked"}, late, pending)]),
         ("seen_not_a_number", "", [join({"status": "revoked"}, "soon", pending)]),
+        ("open_due_at_its_expiry", "", [join({"status": "open"}, None, pending, NOW + 600)]),
+        ("past_its_expiry", "", [join({"status": "expired"}, late, pending, lapsed)]),
+        (
+            "past_its_expiry_and_over",
+            "",
+            [join({"status": "expired"}, late, ["joined", "Z3JvdXA"], lapsed)],
+        ),
     ]
-    at_connect = ("past_the_grace_at_a_connect", "", [join({"status": "expired"}, late, pending)])
+    at_connect = [
+        ("past_the_grace_at_a_connect", "", [join({"status": "expired"}, late, pending)]),
+        ("past_its_expiry_at_a_connect", "", [join({"status": "expired"}, late, pending, lapsed)]),
+    ]
+    # The grace ended only after the frames handled had arrived.
+    earlier = [
+        ("past_the_grace_since", "", [join({"status": "revoked"}, late, pending)]),
+        ("past_its_expiry_since", "", [join({"status": "expired"}, late, pending, lapsed)]),
+    ]
     return [
         _run({"name": name, "waiting": waiting, "ends": ends, "joins": joins})
-        for ends, group in ((True, cases), (False, [at_connect]))
+        for ends, group in ((NOW, cases), (None, at_connect), (NOW - 1, earlier))
         for name, waiting, joins in group
     ]
 
@@ -194,15 +236,16 @@ def vectors(gen: Any) -> dict[str, Any]:
             "name": f"drawn_{i}",
             "waiting": rng.choice(WAITING) if rng.random() < 0.98 else "soon",
             "joins": [_join(rng, n) for n in range(rng.randint(0, 4))],
-            "ends": i % 4 != 0,
+            "ends": (None, NOW, NOW, NOW - 3)[i % 4],
         }
         drawn.append(_run(case))
     return {
         "about": (
             "The Python engine's reconnect check of pending joins (Engine.check_joins, "
             "SPEC 4.3), on a stand-in engine: the waiting Welcome's mark, each pending join's "
-            "invite answer at the relay, when it was first seen closed and its state when "
-            "checked again, and whether the check may end a join; every call the engine made, in "
+            "invite's expiry and answer at the relay, when it was first seen closed and its "
+            "state when checked again, and the time by which a join must have been due for the "
+            "check to end it (none at a reconnect); every call the engine made, in "
             "order, what it raised and when it is due again. The "
             f"clock is {NOW}; the grace is {JOIN_CLOSED_GRACE_SECS} s."
         ),

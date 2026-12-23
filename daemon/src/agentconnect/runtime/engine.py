@@ -1638,7 +1638,7 @@ class Engine:
         try:
             # A failing pass is logged and holds up nothing that follows.
             await self._housekeeping()
-            self._check_joins_at(await self.check_joins(ends=False))
+            self._check_joins_at(await self.check_joins(ends=None))
             await self._abandon_unregistered_invites()
         except Exception as e:  # never let the reconnect hook die
             LOG.warning("check_joins_failed", error=type(e).__name__)
@@ -2543,7 +2543,9 @@ class Engine:
         """SPEC 6.1/4.3: secrets don't outlive their invites. An open invite
         past ``expires_at`` is marked expired and its secret deleted; a
         pending join past its invite's expiry (plus a grace period for an
-        in-flight Welcome) fails and its secret goes. With no join pending,
+        in-flight Welcome) is due (:meth:`check_joins`), and fails here, its
+        secret deleted, only once the relay can't hold its Welcome any more
+        (:data:`HOP_MEMORY_SECS` later). With no join pending,
         parked frames are dropped. Held messages past their approval window
         are dropped, and the audit log, transcripts and events keep their
         retention. Runs before each inbound frame (outside its failure
@@ -2601,7 +2603,13 @@ class Engine:
             failed = None
             for pending in [] if waiting else pending_joins:
                 expires = pending["meta"].get("expires_at")
-                if isinstance(expires, int) and now >= expires + JOIN_CLOSED_GRACE_SECS:
+                if not isinstance(expires, int) or now < expires + JOIN_CLOSED_GRACE_SECS:
+                    continue
+                if now < expires + JOIN_CLOSED_GRACE_SECS + HOP_MEMORY_SECS:
+                    # Its Welcome may wait at the relay: :meth:`check_joins`
+                    # ends it, once what waits there is handled.
+                    self._check_joins_at(expires + JOIN_CLOSED_GRACE_SECS)
+                else:
                     invite_id = pending["invite_id"]
                     try:
                         self._forget_secret(f"join/{invite_id}")
@@ -4911,12 +4919,13 @@ class Engine:
             self._joins_wake.set()
 
     async def _joins_timer(self) -> None:
-        """Check the joins whose invite was seen closed again once their
-        grace is over, on a connection that stays up too, and end those no
-        Welcome came for: only here, once the drain, which may hold their
-        Welcome, is handled (:meth:`_drain_handled`). A relay may never
-        finish the drain, nor send a frame, so the expired joins are ended
-        meanwhile. While the link is down nothing is asked."""
+        """Check the joins whose invite was seen closed, or has expired,
+        again once their grace is over, on a connection that stays up too,
+        and end those no Welcome came for: only here, once the drain, which
+        may hold their Welcome, is handled (:meth:`_drain_handled`). A relay
+        may never finish the drain, nor send a frame, so the joins whose
+        Welcome it can't hold any more are ended meanwhile
+        (:meth:`expire`). While the link is down nothing is asked."""
         while True:
             self._joins_wake.clear()
             due = self._joins_due
@@ -4924,19 +4933,20 @@ class Engine:
                 await self._joins_wake.wait()
                 continue
             if self.now() < due:
-                timer = asyncio.ensure_future(self.clock.sleep_until(due))
+                timer = asyncio.ensure_future(self.clock.sleep_until(due, deadline=True))
                 waker = asyncio.ensure_future(self._joins_wake.wait())
                 try:
                     await asyncio.wait({timer, waker}, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     await cancel_and_wait(timer, waker)
                 continue
+            asked = self.now()
             if not await self._drain_handled():
                 if self.link.connected:
                     await self._housekeeping()
                 continue
             self._joins_due = None
-            self._check_joins_at(await self.check_joins(ends=True))
+            self._check_joins_at(await self.check_joins(ends=asked))
             self._pulse()
 
     async def _drain_handled(self) -> bool:
@@ -4974,7 +4984,17 @@ class Engine:
             self.store.kv_set(key, str(self.now()))
         self._check_joins_at(int(self.store.kv_get(key) or 0) + JOIN_CLOSED_GRACE_SECS)
 
-    async def check_joins(self, *, ends: bool) -> int | None:
+    async def _expire_join(self, invite_id: str) -> None:
+        """End the join as ``expired`` if it is still pending."""
+        if self.store.join_status(invite_id) != ("pending", None):
+            return
+        # The secret first: a join that ended is looked at no more, and
+        # would leave it behind (SPEC 6.3).
+        self._forget_secret(f"join/{invite_id}")
+        self.store.finish_join(invite_id, "expired")
+        await self.emit(None, "join_failed", invite_id=invite_id, reason="expired")
+
+    async def check_joins(self, *, ends: int | None) -> int | None:
         """SPEC 4.3: a pending join whose invite was used up or revoked
         lapses with the "already used" warning, so a joiner beaten to a
         single-use link (perhaps by whoever intercepted it) hears about it.
@@ -4982,11 +5002,14 @@ class Engine:
         The relay marks an invite used only after the inviter sent the
         Welcome, so a join is failed only once the invite has been seen
         closed for :data:`JOIN_CLOSED_GRACE_SECS` (its Welcome may still be
-        on the way), and only with ``ends``: on a (re)connect the drain
-        that may hold the Welcome is still to come, so that check ends none.
-        Runs on every (re)connect, and at the time it returns:
-        when the first join seen closed is due (a grace from now for one the
-        relay couldn't tell about), ``None`` with none. Not while a Welcome
+        on the way). A join whose invite expired that long ago ends as
+        ``expired``, whatever the relay says of the invite. Either ends only
+        if it was due by ``ends``, a time every frame that had arrived by
+        then is handled, the drain's too: on a (re)connect the drain that
+        may hold the Welcome is still to come, so that check (``None``) ends
+        none. Runs on every (re)connect, and at the time it returns: when
+        the first pending join is due (a grace from now for one seen closed
+        the relay couldn't tell about), ``None`` with none. Not while a Welcome
         waits for a locked keystore (``WELCOME_WAITING``): it may be this
         join's.
         """
@@ -4995,6 +5018,15 @@ class Engine:
         due: list[int] = []
         for pending in self.store.pending_joins():
             invite_id = pending["invite_id"]
+            expires = pending["meta"].get("expires_at")
+            if isinstance(expires, int):
+                lapses = expires + JOIN_CLOSED_GRACE_SECS
+                if ends is not None and ends >= lapses:
+                    await self._expire_join(invite_id)
+                    continue
+                due.append(lapses)
+                if self.now() >= lapses:
+                    continue
             try:
                 status = (await self.rest.invite_meta(invite_id)).get("status")
             except RelayError as e:
@@ -5011,7 +5043,7 @@ class Engine:
                 self.store.kv_set(key, str(self.now()))
                 due.append(self.now() + JOIN_CLOSED_GRACE_SECS)
                 continue
-            if not ends or self.now() - int(seen) < JOIN_CLOSED_GRACE_SECS:
+            if ends is None or ends - int(seen) < JOIN_CLOSED_GRACE_SECS:
                 due.append(int(seen) + JOIN_CLOSED_GRACE_SECS)
                 continue
             if self.store.join_status(invite_id) != ("pending", None):
@@ -7385,6 +7417,7 @@ class Engine:
         invite_id = link.invite_id_b64
         self.keystore.put(f"join/{invite_id}", url.encode())
         self.store.add_join(invite_id, meta, name, self.now())
+        self._check_joins_at(int(meta["expires_at"]) + JOIN_CLOSED_GRACE_SECS)
         if target is not None:
             self.store.kv_set(f"{REJOIN_KEY}/{invite_id}", json.dumps(target, sort_keys=True))
         msg_id = new_msg_id()

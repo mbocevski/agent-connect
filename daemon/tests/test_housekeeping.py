@@ -103,8 +103,8 @@ async def test_a_failing_pass_on_reconnect_still_checks_the_joins(
     engine.store.kv_set(eng.KEPT_SECRETS, "x")
     after: list[str] = []
 
-    async def check_joins(*, ends: bool) -> None:
-        assert not ends  # the drain may hold a Welcome
+    async def check_joins(*, ends: int | None) -> None:
+        assert ends is None  # the drain may hold a Welcome
         after.append("check_joins")
 
     async def abandon() -> None:
@@ -145,11 +145,11 @@ async def test_a_due_join_waits_for_the_drain_and_every_frame_in(
     assert wait.result()
 
 
-async def test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry(
+async def test_a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A due join waits for the drain, the relay never finishes it and sends
-    no frame: the join expires all the same."""
+    """An expired join waits for the drain, the relay never finishes it and
+    sends no frame: the join ends once no Welcome can wait there any more."""
     engine, clock = runtime._engine, runtime._engine.clock
     assert isinstance(clock, FakeClock)
     monkeypatch.setattr(type(engine.link), "connected", property(lambda _: True))
@@ -158,11 +158,11 @@ async def test_a_drain_that_never_ends_holds_a_join_open_only_to_its_expiry(
     engine._check_joins_at(NOW)
     timer = asyncio.create_task(engine._joins_timer())
     try:
-        for _ in range(6):
-            assert engine.store.join_status("inv") == ("pending", None)
+        for secs in (360, eng.HOP_MEMORY_SECS - 60, 60):
             for _ in range(20):
                 await asyncio.sleep(0)
-            clock.advance(60)
+            assert engine.store.join_status("inv") == ("pending", None)
+            clock.advance(secs)
         for _ in range(20):
             await asyncio.sleep(0)
         assert engine.store.join_status("inv") == ("expired", None)

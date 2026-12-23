@@ -218,7 +218,7 @@ Once an approved Add is committed, the runtime sends the joiner its
 Welcome. A Welcome the relay can't take yet (`rate_limited`, `internal`,
 `quota_exceeded`, `storage_full`, `over_budget`) is sent again under the
 same `msg_id` after a backoff,
-until the joiner stops waiting (the invite's expiry, plus a minute for a
+until a joiner may stop waiting (the invite's expiry, plus a minute for a
 Welcome in flight). The deadline is checked before every try, and the last
 try goes 30 seconds before it, so no Welcome reaches a joiner that has
 given up. If it still can't go out by then, or the relay refuses it,
