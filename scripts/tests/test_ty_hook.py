@@ -75,3 +75,43 @@ def test_a_failed_sync_fails_the_hook(tmp_path: Path) -> None:
     code, calls = _run(tmp_path, 1)
     assert code != 0
     assert len(calls) == 1
+
+
+def test_the_hook_leaves_an_installed_binding_for_the_next_sync_to_rebuild(tmp_path: Path) -> None:
+    """A worktree that has the binding keeps it: nothing that skips the sync
+    loses it, and the next sync still sees that its sources changed."""
+    tree = tmp_path / "tree"
+    binding = tree / "binding"
+    (binding / "src" / "agentconnect_core").mkdir(parents=True)
+    (binding / "src" / "agentconnect_core" / "__init__.py").write_text("")
+    (binding / "input.txt").write_text("first")
+    (binding / "pyproject.toml").write_text(
+        '[project]\nname = "agentconnect-core"\nversion = "0"\nrequires-python = ">=3.12"\n'
+        '[build-system]\nrequires = ["uv_build"]\nbuild-backend = "uv_build"\n'
+        '[tool.uv]\ncache-keys = [{ file = "pyproject.toml" }, { file = "input.txt" }]\n'
+    )
+    (tree / "pyproject.toml").write_text(
+        '[project]\nname = "tree"\nversion = "0"\nrequires-python = ">=3.12"\n'
+        'dependencies = ["agentconnect-core"]\n'
+        "[tool.uv.sources]\nagentconnect-core = { workspace = true }\n"
+        '[tool.uv.workspace]\nmembers = ["binding"]\n'
+    )
+    theirs = ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")
+    env = {k: v for k, v in os.environ.items() if k not in theirs} | {"UV_OFFLINE": "1"}
+
+    def run(*args: str) -> None:
+        subprocess.run(args, cwd=tree, env=env, capture_output=True, check=True)
+
+    def built() -> str:
+        pattern = ".venv/lib/python*/site-packages/agentconnect_core-*.dist-info/uv_cache.json"
+        (record,) = tree.glob(pattern)
+        return record.read_text()
+
+    run("uv", "lock")
+    run("uv", "sync", "--all-packages", "--frozen")
+    first = built()
+    (binding / "input.txt").write_text("changed")
+    run(str(SCRIPT))
+    assert built() == first
+    run("uv", "sync", "--all-packages", "--frozen")
+    assert built() != first
