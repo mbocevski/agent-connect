@@ -125,6 +125,7 @@ version = "0.1.0a8.dev0"
 source = { editable = "sdk/python" }
 dependencies = [
     { name = "agentconnect-cli" },
+    { name = "agentconnect-core" },
     { name = "anyio" },
     { name = "httpx" },
 ]
@@ -132,6 +133,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "agentconnect-cli", editable = "daemon" },
+    { name = "agentconnect-core", editable = "core-py" },
     { name = "anyio", specifier = ">=4.16.0" },
     { name = "httpx", specifier = ">=0.29.0" },
 ]
