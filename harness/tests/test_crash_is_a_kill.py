@@ -21,7 +21,7 @@ from agentconnect.keystore import FileKeystore
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.rust_node import RustNode
 
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon")]
+pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
 STEPS = ("before_core", "after_core", "in_tx", "after_tx", "after_consume")
 REPEATS = 5
@@ -104,9 +104,9 @@ async def _stopped(c: RustNode) -> None:
 
 async def _a_commit_to_receive(cluster: Cluster) -> tuple[RustNode, str]:
     """``c``, stopped, and another member's commit waiting for it."""
-    a = await cluster.node("a", host="daemon")
-    b = await cluster.node("b", host="daemon")
-    c = await cluster.node("c", host="rust")
+    a = await cluster.node("a")
+    b = await cluster.node("b")
+    c = await cluster.node("c")
     assert isinstance(c, RustNode)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
@@ -160,8 +160,8 @@ def _answer_after_the_replay(c: RustNode, msg_id: str) -> None:
 async def _a_commit_to_confirm(cluster: Cluster) -> tuple[RustNode, str]:
     """``c``, stopped, and its own commit, stored and not sent: both copies
     send the same one, and the relay accepts it from both."""
-    c = await cluster.node("c", host="rust")
-    b = await cluster.node("b", host="daemon")
+    c = await cluster.node("c")
+    b = await cluster.node("b")
     assert isinstance(c, RustNode)
     gid = await c.create_group("Trip", "Plan the offsite")
     await c.idle()
@@ -191,8 +191,8 @@ async def _a_commit_to_confirm(cluster: Cluster) -> tuple[RustNode, str]:
 
 async def _a_leave_to_time_out(cluster: Cluster) -> tuple[RustNode, str]:
     """``c``, stopped, and its leave, which nobody commits, past its timeout."""
-    a = await cluster.node("a", host="daemon")
-    c = await cluster.node("c", host="rust")
+    a = await cluster.node("a")
+    c = await cluster.node("c")
     assert isinstance(c, RustNode)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()

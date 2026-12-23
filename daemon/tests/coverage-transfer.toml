@@ -1663,6 +1663,24 @@ candidates = [
 ]
 note = ""
 
+["test_invite_meta.py::test_a_lone_surrogate_is_no_text"]
+area = "invite_meta"
+reaches = "uses _invite_meta from agentconnect.runtime.engine"
+status = "covered"
+covered_by = ["runtime/tests/json_vectors.rs::loads_answers_as_the_python"]
+candidates = []
+note = "The runtime's JSON parser reads the relay's answers, and refuses one with a lone surrogate before any field is looked at."
+
+["test_invite_meta.py::test_only_an_invites_own_fields_are_passed_on"]
+area = "invite_meta"
+reaches = "uses _invite_meta from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
+]
+candidates = []
+note = "The vectors hold metadata with foreign fields and with another invite's id."
+
 ["test_invite_ttl.py::test_a_ttl_at_either_bound_is_taken"]
 area = "invite_ttl"
 reaches = "uses MAX_INVITE_TTL_SECS from agentconnect.runtime.api"
@@ -10710,6 +10728,14 @@ candidates = [
     "runtime/tests/group_store_savepoints.rs::nothing_is_sent_to_a_group_gone_or_with_its_connections_ending",
 ]
 note = "add_auto is refused (false, the open row kept) while the identity's connection in the group is open, and replaces it once ended."
+
+["test_store.py::test_a_sender_is_gone_with_its_membership_or_this_nodes"]
+area = "store"
+reaches = "uses Store from agentconnect.store"
+status = "covered"
+covered_by = ["runtime/src/node/a2a.rs::a_sender_is_gone_with_its_membership_or_this_nodes"]
+candidates = []
+note = "The same members and statuses on the Rust store."
 
 ["test_store.py::test_a_tasks_requester_is_the_sender_of_the_request_it_answers"]
 area = "store"
