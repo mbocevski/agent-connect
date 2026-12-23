@@ -306,7 +306,10 @@ async def test_a_vote_for_another_candidate_waits_out_the_delay(
     (o, a, b, c), gid = await succession_group(cluster)
     await partition(o)
     # a and b vote o -> c, and b's own commit fails: c sees the quorum and
-    # waits out its delay, the old owner's window to show presence.
+    # waits out its delay, the old owner's window to show presence. a waits
+    # out a delay of its own, often the shorter one: its commit must not get
+    # ahead of c's.
+    malicious_relay(a).fail_next("send", "not_member", kind="commit", times=EVERY)
     await a.succession_vote(gid, c.me)
     await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
     malicious_relay(b).fail_next("send", "not_member", kind="commit", times=EVERY)
