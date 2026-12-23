@@ -2063,8 +2063,8 @@ async fn a_group_message_goes_to_the_core_and_waits_for_its_effects() {
         .store()
         .transaction(|tx| {
             tx.query(
-                "SELECT sender, state FROM inbox WHERE msg_id = 'm-copied' ORDER BY seq",
-                &[],
+                "SELECT sender, state FROM inbox WHERE msg_id = ? ORDER BY seq",
+                &[SqlValue::Text(named_id("m-copied"))],
             )
         })
         .unwrap();
