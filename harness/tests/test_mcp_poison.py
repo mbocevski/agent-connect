@@ -23,7 +23,7 @@ from agentconnect.runtime.engine import new_msg_id
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.mcp import McpInstance
 
-pytestmark = pytest.mark.hosts("daemon")
+pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
 
 def seal_lone_surrogate(alice: Node, gid: str) -> str:
@@ -60,7 +60,7 @@ async def wait_survives(bob: McpInstance) -> dict[str, Any]:
 async def joined(cluster: Cluster, bob: McpInstance) -> tuple[Node, str]:
     """Alice, a node whose engine can seal what no client would send, in a
     group with Bob."""
-    alice = await cluster.node("alice", auto_approve=True)
+    alice = await cluster.node("alice", host="daemon")
     gid = await alice.create_group("Harness", "Poison")
     await alice.idle()
     invite = await alice.create_invite(gid)
@@ -89,6 +89,7 @@ async def test_a_lone_surrogate_never_reaches_the_mcp_server(cluster: Cluster) -
     assert row["reason"] == "malformed"
 
 
+@pytest.mark.hosts("daemon")  # patches the check of the Python daemon it attaches to
 async def test_a_message_that_cant_be_written_out_fails_alone(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:

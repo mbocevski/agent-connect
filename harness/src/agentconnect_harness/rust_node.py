@@ -34,6 +34,7 @@ from agentconnect.adapter import (
 )
 from agentconnect.api_tls import read_pin
 from agentconnect.clock import FakeClock, SystemClock
+from agentconnect.sockets import bind_path
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.proxy import RelayProxy
 
@@ -113,8 +114,8 @@ async def socket_request(
 ) -> tuple[int, dict[str, Any]]:
     """One request over a local API's Unix socket at ``path_to``, as a
     client sends it: the answer's status and JSON. Either runtime's node
-    serves it."""
-    streams = await asyncio.open_unix_connection(str(path_to))
+    serves it, a long path at the short one that stands for it."""
+    streams = await asyncio.open_unix_connection(str(bind_path(path_to)))
     return await _exchange(streams, _http_request(method, path, body, token))
 
 
@@ -252,6 +253,9 @@ class RustNode:
     #: at each start; :attr:`extra` holds the running ones by name.
     make_extra: Callable[[], list[Adapter]] | None = field(default=None, repr=False)
     extra: dict[str, Adapter] = field(default_factory=dict, repr=False)
+    #: Leave the delivery queue to the MCP sessions attached to the node,
+    #: which find it by its data directory: the API socket is the one there.
+    for_sessions: bool = False
     _recording: asyncio.Task[None] | None = field(default=None, repr=False)
     # A short directory for the API socket: pytest's paths can be too long.
     _sockdir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="ac-")))
@@ -283,6 +287,8 @@ class RustNode:
 
     @property
     def socket(self) -> Path:
+        if self.for_sessions:
+            return self.data_dir / "agentconnectd.sock"
         return self._sockdir / "api.sock"
 
     async def start(self, *, offline: bool = False) -> None:
@@ -312,7 +318,8 @@ class RustNode:
         else:
             self.native.start(deliveries=True)
             self.native.serve()
-            self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
+            if not self.for_sessions:
+                self._recording = asyncio.ensure_future(self._record(self.native.delivery_queue()))
         self.starts += 1
         if not offline:
             await self.connected()

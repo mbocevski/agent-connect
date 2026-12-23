@@ -463,7 +463,10 @@ note = ""
 area = "delivery"
 why = "not wired"
 status = "covered"
-covered_by = ["runtime/src/node/deliveries/tests.rs::a_message_approved_mid_delivery_comes_next"]
+covered_by = [
+    "harness/tests/test_rust_host.py::test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery",
+    "runtime/src/node/deliveries/tests.rs::a_message_approved_mid_delivery_comes_next",
+]
 candidates = []
 note = ""
 
