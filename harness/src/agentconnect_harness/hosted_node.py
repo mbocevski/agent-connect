@@ -18,9 +18,11 @@ from typing import Any, override
 from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock
 from agentconnect.config import Config
+from agentconnect.deliveries import DeliveryQueue
 from agentconnect.identity import Seeded
 from agentconnect.runtime import NodeRuntime, Options
 from agentconnect.sockets import bind_path
+from agentconnect.sse import SseAdapter
 from agentconnect.tasks import cancel_and_wait
 from agentconnect_harness.relay import on_free_port
 from agentconnect_harness.rust_node import RustNode, _wait
@@ -82,6 +84,8 @@ class HostedNode(RustNode):
 
     def _extra_adapters(self) -> list[Adapter]:
         made = [] if self.make_adapters is None else self.make_adapters(self.config, self.clock)
+        # Those are the Python runtime's: the node runs its own, as the config lists them.
+        made = [a for a in made if not isinstance(a, (DeliveryQueue, SseAdapter))]
         self.extra = {a.name: a for a in made}
         return made
 

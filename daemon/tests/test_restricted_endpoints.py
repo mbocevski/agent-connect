@@ -280,18 +280,6 @@ async def test_an_ordinary_group_cant_pin_a_restricted_endpoint(
     assert tier.name not in engine.adapter_names(own)
 
 
-def test_the_restricted_stream_comes_with_sse_and_the_tiers_users(tmp_path: Path) -> None:
-    def names(**over: object) -> list[tuple[str, bool]]:
-        built = build_adapters(_config(tmp_path, adapters=("sse",), **over), FakeClock())
-        return [(a.name, getattr(a, "restricted", False)) for a in built]
-
-    assert names() == [("sse", False)]
-    assert names(isolation_restricted_users=("tier",)) == [
-        ("sse", False),
-        ("restricted-sse", True),
-    ]
-
-
 def test_the_restricted_a2a_agent_needs_the_tiers_users(tmp_path: Path) -> None:
     path = tmp_path / "c.toml"
     path.write_text('[a2a]\nrestricted_agent_socket = "/run/tier/a2a.sock"\n')
@@ -370,7 +358,8 @@ async def test_the_restricted_a2a_agents_tasks_are_apart(
 
 def test_every_adapter_the_daemon_builds_states_its_audience(tmp_path: Path) -> None:
     """Each kind of adapter says whether it is a restricted endpoint: a new
-    kind fails here until it does. Exactly the three restricted ones are."""
+    kind fails here until it does. Exactly the two restricted ones are; the
+    node's own queue and streams aren't built here."""
     cfg = _config(
         tmp_path,
         adapters=("webhook", "sse", "mcp", "a2a"),
@@ -384,5 +373,5 @@ def test_every_adapter_the_daemon_builds_states_its_audience(tmp_path: Path) -> 
     for adapter in built:
         assert "restricted" in vars(type(adapter)), type(adapter).__name__
     restricted = {a.name for a in built if getattr(a, "restricted", False)}
-    assert restricted == {"restricted-webhook", "restricted-sse", "restricted-a2a"}
-    assert {a.name for a in built} - restricted == {"webhook", "sse", "mcp", "a2a"}
+    assert restricted == {"restricted-webhook", "restricted-a2a"}
+    assert {a.name for a in built} - restricted == {"webhook", "a2a"}
