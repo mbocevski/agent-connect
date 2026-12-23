@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import socket
 import tempfile
@@ -265,6 +266,10 @@ class RustNode:
     #: starting now: clients check the certificate's dates on the system's.
     drive_api_clock: bool = False
     api_clock: ApiClock | None = field(default=None, repr=False)
+    #: Run in the separate-OS-user mode, with the open's checks as they are:
+    #: agents under a UID that isn't this process's, in its own group, and a
+    #: config file the host vouches is root's, as standing rules need.
+    separate_user: bool = False
 
     def __post_init__(self) -> None:
         if self.python_adapter:
@@ -289,16 +294,29 @@ class RustNode:
     def socket(self) -> Path:
         if self.for_sessions:
             return self.data_dir / "agentconnectd.sock"
-        return self._sockdir / "api.sock"
+        return self._api_dir / "api.sock"
+
+    @property
+    def _api_dir(self) -> Path:
+        """The agents' directory in the separate-OS-user mode: the node makes
+        it, with the mode it asks for."""
+        return self._sockdir / "agent" if self.separate_user else self._sockdir
 
     async def start(self, *, offline: bool = False) -> None:
         self._sockdir.mkdir(mode=0o700, exist_ok=True)  # a stop removes it
         api = {"tcp_port": self.api_tcp_port} if self.api_tcp_port else {"socket": str(self.socket)}
         tables = {**self.tables, "api": api}
+        if self.separate_user:
+            tables["isolation"] = {
+                "enabled": True,
+                "agent_dir": str(self._api_dir),
+                "group": str(os.getgid()),
+                "agent_users": [str(os.geteuid() + 1)],
+            }
         self.native = ac.Node._open_for_testing(
             json.dumps(tables),
             config_path=self.data_dir / "config.toml",
-            root_owned=False,
+            root_owned=self.separate_user,
             environ={},
             # A fresh seed per start, as the Python host's: a restarted node
             # must not draw its first run's ids and nonces again.

@@ -627,30 +627,6 @@ candidates = [
 ]
 note = ""
 
-["test_rules_auto.py::test_a_delivery_waiting_for_a_paused_sdk_isnt_handed_over_after_the_end"]
-area = "discovery"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/delivery/tests.rs::a_row_dropped_at_the_end_of_its_connection_isnt_handed_over",
-    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_queued",
-    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_streamed",
-]
-note = "The SDK's own parking of a delivery, in the callback adapter, which stays in Python: rewrite it with a node as the runtime. The node drops the waiting delivery itself (a_revoke_leaves_nothing_of_the_sender_for_any_adapter)."
-
-["test_rules_auto.py::test_a_delivery_waiting_for_the_sdk_to_serve_isnt_handed_over_after_the_end"]
-area = "discovery"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/delivery/tests.rs::a_row_dropped_at_the_end_of_its_connection_isnt_handed_over",
-    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_queued",
-    "runtime/tests/node_api_trust.rs::a_delivery_handed_over_after_its_senders_revoke_isnt_streamed",
-]
-note = "The SDK's own parking of a delivery, in the callback adapter, which stays in Python: rewrite it with a node as the runtime. The node drops the waiting delivery itself (a_revoke_leaves_nothing_of_the_sender_for_any_adapter)."
-
 ["test_rules_auto.py::test_a_knocker_cant_tell_a_rules_approval_from_the_humans_but_by_its_timing"]
 area = "discovery"
 why = "not wired"
@@ -707,18 +683,6 @@ candidates = [
     "core/src/group/group_mode_tests.rs::an_instance_added_again_after_its_leaf_went_is_accepted",
 ]
 note = ""
-
-["test_rules_auto.py::test_a_message_for_the_local_a2a_agent_waiting_on_its_card_isnt_sent_after_the_end"]
-area = "discovery"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = [
-    "runtime/src/node/outbox.rs::an_agents_message_is_sealed_stored_sent_and_done",
-    "runtime/src/redact/peer_text.rs::a_peers_agent_card_formats_as_its_message_type_only",
-    "testdata/runtime-agent-card.json",
-]
-note = "The A2A adapter's wait for the local agent's card, which stays in Python: rewrite it with a node as the runtime. The node's own check on the way out is an_ending_connections_delivery_is_dropped_and_audited."
 
 ["test_rules_auto.py::test_a_message_from_before_a_rules_removal_isnt_delivered_after_it"]
 area = "discovery"
