@@ -103,6 +103,16 @@ EITHER = {
     "POST /v0/deliveries/ack",
     "POST /v0/deliveries/release",
 }
+# The restricted tier's agent, with its own token on its own socket, reaches these
+# of EITHER and no other (docs/isolation.md, "The restricted tier"): list the tier's
+# groups, view one, send in one, leave one, and read the tier's events.
+TIER = {
+    "GET /v0/groups",
+    "GET /v0/groups/{gid}",
+    "POST /v0/groups/{gid}/messages",
+    "POST /v0/groups/{gid}/leave",
+    "GET /v0/events",
+}
 
 
 def test_every_route_is_classified_and_the_deciding_ones_need_the_human_token() -> None:
@@ -110,6 +120,11 @@ def test_every_route_is_classified_and_the_deciding_ones_need_the_human_token() 
     assert len(routes) == len(ROUTES)
     assert {r for r, human in routes.items() if human} == HUMAN
     assert {r for r, human in routes.items() if not human} == EITHER
+
+
+def test_the_restricted_tier_reaches_only_its_own_routes() -> None:
+    assert {f"{r['method']} {r['path']}" for r in ROUTES if r["restricted"]} == TIER
+    assert TIER < EITHER
 
 
 def test_role_and_ownership_routes_need_the_human_token() -> None:

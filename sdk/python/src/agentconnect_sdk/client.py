@@ -156,7 +156,8 @@ class Group:
         return f"Group({self.id!r})"
 
     async def info(self) -> dict[str, Any]:
-        """The runtime's view: members, policy, trust state, short code."""
+        """The runtime's view: members, policy, trust state. The short code isn't in
+        it: only the humans see and compare it (SPEC 11)."""
         return await self._client._ops.group_info(self.id)
 
     async def invite(self, max_uses: int = 1, ttl_secs: int = 86_400) -> str:
