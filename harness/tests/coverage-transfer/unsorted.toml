@@ -128,27 +128,3 @@ candidates = [
     "runtime/src/api_server/head.rs::each_refusal_answers_as_the_python_does",
 ]
 note = ""
-
-["test_sdk_stop.py::test_a_handler_that_answered_but_didnt_finish_answers_again"]
-area = "unsorted"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/listing/tests.rs::a_withdrawal_is_answered_as_the_python_answers_it",
-    "runtime/src/node/deliveries/tests.rs::a_handler_the_stop_waits_for_can_still_send_its_answer",
-    "runtime/src/node/deliveries/tests.rs::a_driven_stop_ends_with_a_handler_that_never_answers",
-]
-note = ""
-
-["test_sdk_stop.py::test_an_answer_refused_while_the_node_stops_comes_once_after_the_next_start"]
-area = "unsorted"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_rust_host.py::test_an_answer_given_while_the_node_stops_goes_out_once_after_the_next_start",
-    "runtime/src/node/listing.rs::the_listings_start_once_with_the_node",
-    "runtime/src/node/recover.rs::a_restarted_node_has_recovered_once_it_starts",
-]
-note = ""

@@ -330,6 +330,99 @@ def test_nothing_of_an_unwired_file_is_on_the_node() -> None:
     }
 
 
+HOST_SCENARIO = """\
+import pytest
+
+
+async def test_on_the_shipped_hosts(cluster):
+    pass
+
+
+async def test_by_a_cluster_of_its_own(readme_cluster):
+    pass
+
+
+async def test_by_a_group(group):
+    pass
+
+
+@pytest.mark.hosts("embedded")
+async def test_embedded_only(cluster):
+    pass
+
+
+@pytest.mark.hosts("daemon")
+async def test_daemon_only(cluster):
+    pass
+
+
+@pytest.mark.rust_pending("no such command")
+async def test_pending(cluster):
+    pass
+
+
+def test_without_a_node():
+    pass
+
+
+async def test_not_listed(cluster):
+    pass
+"""
+
+
+def test_a_host_scenario_with_an_embedded_case_is_on_the_node() -> None:
+    """The SDK's embedded agent runs the Rust node, so a scenario about a host
+    itself runs on it, but for one its marks keep off, one whose cluster isn't
+    the harness's (its nodes are of one host) and one that starts none."""
+    listed = {
+        "test_on_the_shipped_hosts",
+        "test_by_a_cluster_of_its_own",
+        "test_by_a_group",
+        "test_embedded_only",
+        "test_daemon_only",
+        "test_pending",
+        "test_without_a_node",
+    }
+    off = {
+        "test_by_a_cluster_of_its_own": "not wired",
+        "test_daemon_only": "not wired",
+        "test_pending": "not wired",
+        "test_without_a_node": "not wired",
+        "test_not_listed": "not wired",
+    }
+    assert cm.off_node(HOST_SCENARIO, listed.__contains__) == off
+    whole_file = cm.off_node(HOST_SCENARIO, lambda _test: True)
+    assert whole_file == {k: v for k, v in off.items() if k != "test_not_listed"}
+
+
+def test_a_files_hosts_mark_keeps_its_host_scenarios_off_the_node() -> None:
+    source = (
+        "import pytest\n"
+        'pytestmark = pytest.mark.hosts("daemon")\n'
+        "def test_a(cluster): pass\n"
+        '@pytest.mark.hosts("embedded")\n'
+        "def test_b(cluster): pass\n"
+    )
+    assert cm.off_node(source, lambda _test: True) == {"test_a": "not wired"}
+
+
+def test_the_host_scenarios_are_read_as_the_harness_lists_them(tmp_path: Path) -> None:
+    source = tmp_path / cm.PYTHON_NODES
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {\n"
+        '    "api": ("test_run",),\n    "headless": None,\n}\n',
+        encoding="utf-8",
+    )
+    assert cm.host_scenarios(tmp_path) == {"api": ("test_run",), "headless": None}
+    source.write_text("OTHER = {}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="HOST_SCENARIOS"):
+        cm.host_scenarios(tmp_path)
+    committed = cm.host_scenarios()
+    assert committed["headless"] is None
+    assert "test_daemon_run_serves_until_signalled" in committed["api"]
+
+
 def _mapped(*tests: str) -> dict[str, str]:
     return dict.fromkeys(tests, "not wired")
 

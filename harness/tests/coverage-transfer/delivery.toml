@@ -15,43 +15,27 @@
 ["test_api.py::test_a_connection_that_sent_nothing_gives_way_first"]
 area = "delivery"
 why = "rust_pending"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server/pending.rs::at_the_limit_a_quiet_one_that_waited_gives_way_first",
+    "runtime/src/api_server.rs::an_unfinished_connection_gives_way_answered_busy",
+]
 candidates = [
     "runtime/src/api_server.rs::an_unfinished_connection_gives_way_answered_busy",
     "runtime/src/api_server/pending.rs::below_the_limits_nothing_gives_way",
 ]
 note = ""
 
-["test_api.py::test_a_file_at_the_socket_path_is_not_replaced"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/api_restricted_tier.rs::a_file_in_the_restricted_sockets_place_is_not_replaced",
-    "runtime/src/api_server/socket.rs::the_socket_is_0600_and_a_file_that_isnt_one_is_never_replaced",
-    "runtime/src/platform/keystore_record.rs::a_leftover_temporary_file_is_replaced",
-]
-note = ""
-
-["test_api.py::test_a_send_closed_as_busy_is_sent_again_and_delivered_once"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server.rs::any_bytes_are_answered_once",
-    "runtime/tests/send_frame_vectors.rs::a_frame_is_sent_as_the_python_sends_it",
-    "runtime/src/api_server.rs::a_request_is_routed_run_and_answered_once",
-]
-note = ""
-
 ["test_api.py::test_api_hardening"]
 area = "delivery"
 why = "rust_pending"
-status = "unreviewed"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/api_server.rs::an_unfinished_connection_gives_way_answered_busy",
+    "runtime/src/api_server.rs::a_request_too_slow_is_answered_408",
+    "harness/tests/test_api.py::test_a_file_at_the_socket_path_is_not_replaced",
+    "runtime/src/tokens.rs::a_token_file_others_can_read_is_refused",
+]
 candidates = [
     "harness/tests/test_api.py::test_api_errors",
     "testdata/runtime-api.json",
@@ -62,62 +46,26 @@ note = ""
 ["test_api.py::test_daemon_run_serves_until_signalled"]
 area = "delivery"
 why = "rust_pending"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/api_server.rs::a_request_is_routed_run_and_answered_once",
     "runtime/src/node/commits.rs::not_now_resends_the_same_commit_until_the_tries_run_out",
     "runtime/tests/send_commit_vectors.rs::a_build_that_may_pass_is_retried_until_the_rows_tries_run_out",
 ]
-note = ""
+note = "It runs `agentconnect daemon run`, with its signals and its socket: the same scenario over that command on a node covers it."
 
 ["test_api.py::test_daemon_run_starts_the_a2a_adapter"]
 area = "delivery"
 why = "rust_pending"
-status = "unreviewed"
+status = "gap"
 covered_by = []
 candidates = [
     "runtime/src/node/api/adapters/tests.rs::before_the_adapters_start_nothing_is_pinned",
     "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
     "runtime/src/api_server.rs::a_refused_peer_is_answered_before_any_read_starts",
 ]
-note = ""
-
-["test_api.py::test_half_sent_connections_dont_keep_the_human_out"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
-    "runtime/tests/node_api_knocks.rs::only_the_human_reaches_the_claim_routes",
-    "testdata/runtime-api-routes-connections.json",
-]
-note = ""
-
-["test_api.py::test_quiet_connections_past_the_limit_give_way_once_they_have_waited"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server/pending.rs::at_the_limit_a_quiet_one_that_waited_gives_way_first",
-    "runtime/src/api_server.rs::an_unfinished_connection_gives_way_answered_busy",
-    "runtime/src/api_server/pending.rs::below_the_limits_nothing_gives_way",
-]
-note = ""
-
-["test_api.py::test_requests_that_arrive_together_all_get_through"]
-area = "delivery"
-why = "rust_pending"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/api_server.rs::a_request_is_timed_on_its_timers_time",
-    "runtime/src/api_server.rs::a_request_too_slow_is_answered_408",
-    "runtime/tests/relay_proxy.rs::a_rest_request_goes_through_the_proxy",
-]
-note = ""
+note = "It runs `agentconnect daemon run` with the A2A adapter configured: the same scenario over that command on a node covers it."
 
 ["test_cancellation.py::test_await_epoch_can_be_cancelled_during_its_cleanup"]
 area = "delivery"
@@ -158,143 +106,6 @@ candidates = [
     "harness/tests/test_rust_host.py::test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped",
 ]
 note = "Only read: a stop releases the directory once its workers ended; that a cancelled stop does is in core-py/tests/test_node_stop_calls.py (test_a_stop_cancelled_at_once_still_ends_the_calls)."
-
-["test_cli_lifecycle.py::test_a_revoked_invite_raises_the_same_warning"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::an_invite_is_revoked_at_the_relay_then_forgotten",
-    "runtime/tests/group_invites_vectors.rs::invites_are_closed_and_revoked_as_the_python_does",
-    "runtime/src/node/group_timer.rs::a_gone_groups_invite_is_revoked_then_forgotten",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_a_used_invite_raises_the_interception_warning"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/invite-kdf.json",
-    "testdata/invite-urls.json",
-    "testdata/runtime-invites.json",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_an_invite_for_another_relay_is_refused_before_anything_is_sent"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
-    "core/tests/group.rs::a_request_from_another_mailbox_is_refused",
-    "core/tests/join_request_sig.rs::a_signature_for_another_invite_fails",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_invite_create_require_verified_sets_the_policy"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/deliveries/tests.rs::the_cores_require_verified_is_read_as_the_pythons",
-    "runtime/src/node/api/group_admin/tests.rs::the_agent_only_turns_require_verified_on_where_it_sees",
-    "runtime/src/node/deliveries/tests.rs::the_cores_require_verified_holds_until_the_group_is_verified",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_one_attacker_in_two_forked_groups_ends_in_a_mismatch"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-group-mismatch.json",
-    "runtime/src/node/api/group_admin/tests.rs::a_sole_members_leave_ends_the_group",
-    "runtime/src/node/knocks.rs::a_failed_approval_ends_its_group_after_the_commit",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_policy_route_only_tightens_for_agents"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/adapters/tests.rs::the_agents_token_cant_reach_the_route",
-    "harness/tests/test_api_shapes.py::test_role_and_policy_routes_match_the_declared_shapes",
-    "runtime/tests/node_api_trust.rs::an_unreadable_agent_allowance_stops_the_introductions_route",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_reject_leaves_the_joiner_out"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/src/group/tests.rs::joiner_rejects_a_real_welcome_whose_tree_has_a_short_hpke_key",
-    "testdata/runtime-leaves.json",
-    "core/src/encoding.rs::jcs_rejects_floats",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_twin_instance_ids_never_turn_codes_that_differ_into_a_restart"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/sas_end_to_end.rs::a_forked_view_never_pairs_and_its_code_would_differ",
-    "core/src/export.rs::the_file_never_holds_the_secret_or_the_code",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_two_daemons_create_accept_approve_verify_send_leave"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/group_create/tests.rs::a_create_whose_records_fail_leaves_no_core_group",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_verify_cannot_start_without_the_human_token_file"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
-    "runtime/tests/api_router.rs::a_refused_human_token_from_an_unknown_peer_is_logged_without_a_uid",
-    "core/src/provider.rs::an_empty_file_is_opened_without_a_backup",
-]
-note = ""
-
-["test_cli_lifecycle.py::test_verify_no_after_a_fork_for_a_plain_member"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = []
-note = ""
-
-["test_cli_lifecycle.py::test_verify_no_leaves_and_reports_the_owner_handover"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/src/group/group_mode_tests.rs::removing_a_leaving_member_reports_a_leave",
-    "core/tests/group.rs::one_of_several_owner_instances_may_leave",
-    "core/tests/group.rs::owner_may_leave_after_transferring_ownership",
-]
-note = ""
 
 ["test_deliveries_api.py::test_a_caller_that_leaves_leases_nothing"]
 area = "delivery"
@@ -706,44 +517,6 @@ candidates = [
 ]
 note = ""
 
-["test_examples.py::test_claude_agent_sdk_example_answers_a_peer"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/redact/peer_text.rs::a_peers_agent_card_formats_as_its_message_type_only",
-]
-note = ""
-
-["test_examples.py::test_langgraph_group_example_in_mention_mode"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/policy/tests.rs::the_group_rate",
-    "testdata/group-policy.json",
-    "testdata/runtime-groups.json",
-]
-note = ""
-
-["test_examples.py::test_the_a2a_example_streams_and_the_claude_example_answers_its_question"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = []
-note = ""
-
-["test_examples.py::test_the_claude_example_main_runs_embedded"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = []
-note = ""
-
 ["test_expiry.py::test_parked_frames_are_bounded_and_deduplicated"]
 area = "delivery"
 why = "hosts daemon, embedded"
@@ -756,193 +529,6 @@ candidates = [
     "runtime/src/node/joiner/tests.rs::parked_frames_go_once_no_join_can_come",
     "runtime/src/node/joiner/tests.rs::parked_frames_follow_the_welcome_that_joins_their_group",
 ]
-note = ""
-
-["test_headless.py::test_a_message_triggers_the_handler_and_the_reply_carries_hop"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/deliveries/tests.rs::a_reply_to_an_adapters_send_triggers_that_adapter",
-    "runtime/tests/floor_rules_vectors.rs::whom_a_message_triggers_is_the_pythons",
-    "runtime/src/node/deliveries/tests.rs::a_reply_triggers_the_adapter_that_sent_what_it_answers",
-]
-note = ""
-
-["test_headless.py::test_a_wrong_token_is_refused"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/tests/invites_vectors.rs::a_row_of_the_wrong_type_is_refused",
-    "runtime/tests/listings_vectors.rs::a_row_of_the_wrong_type_is_refused",
-    "runtime/tests/outbox_vectors.rs::a_row_of_the_wrong_type_is_refused",
-]
-note = ""
-
-["test_headless.py::test_addressee_reaches_the_sdk_and_triggers_only_who_it_names"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["core/src/introduction.rs::origin_names"]
-note = ""
-
-["test_headless.py::test_after_a_close_the_agent_token_cant_leave_until_the_human_answers"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/api/adapters/tests.rs::the_agents_token_cant_reach_the_route",
-    "runtime/src/node/api/safety.rs::the_agents_token_cant_reach_the_changes",
-    "runtime/src/node/api/group_admin/tests.rs::the_human_stays_and_the_agent_may_leave_again",
-]
-note = ""
-
-["test_headless.py::test_events_reach_the_sdk_once_with_their_ids"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/listing.rs::the_events_reach_the_node_while_it_lives",
-    "runtime/src/node/capabilities/tests.rs::the_senders_warnings_are_logged_by_their_event",
-    "runtime/src/node/notify.rs::recorded_events_reach_each_adapter_in_order",
-]
-note = ""
-
-["test_headless.py::test_every_agent_route_answers_a_hidden_group_as_an_unknown_one"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::a_group_hidden_from_the_agent_takes_no_plain_invite",
-    "runtime/src/node/api/group_admin/tests.rs::the_agents_leave_waits_for_the_human_and_hidden_groups_arent_there",
-    "runtime/src/node/api/groups.rs::a_hidden_groups_unreadable_freshness_leaves_the_agents_list_working",
-]
-note = ""
-
-["test_headless.py::test_messages_queue_while_the_webhook_is_down_and_arrive_in_order"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-queue-message.json",
-    "runtime/tests/debug_redaction.rs::a_message_to_queue_hides_its_body",
-    "runtime/tests/queue_message_vectors.rs::a_message_is_queued_as_the_python_queues_it",
-]
-note = ""
-
-["test_headless.py::test_nothing_is_written_to_the_feed_without_the_sse_adapter"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/notify.rs::the_test_adapters_keep_nothing",
-    "runtime/src/node/api/adapters/tests.rs::before_the_adapters_start_nothing_is_pinned",
-    "runtime/src/freshness.rs::a_body_without_its_numbers_earns_nothing",
-]
-note = ""
-
-["test_headless.py::test_sse_filters_by_group_and_refuses_without_the_adapter"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/deliveries/tests.rs::a_group_without_a_running_adapter_is_flagged_and_told",
-    "runtime/tests/targets_vectors.rs::a_groups_adapters_are_the_pythons",
-    "harness/tests/test_api.py::test_the_human_pins_a_groups_adapters",
-]
-note = ""
-
-["test_headless.py::test_sse_resume_past_the_retention_window_gets_a_gap_event"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/holds.rs::the_items_past_their_window_expire",
-    "runtime/src/limits/tests.rs::a_rate_window_never_counts_past_its_limit",
-    "runtime/src/node/api/held.rs::an_update_past_its_window_isnt_released_with_its_task",
-]
-note = ""
-
-["test_headless.py::test_sse_resume_survives_a_daemon_restart"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "core/tests/journal.rs::a_welcome_survives_a_failure_at_every_step_and_a_restart",
-    "core/tests/journal.rs::journalled_messages_survive_a_restart_and_are_purged_after_consumption",
-]
-note = ""
-
-["test_headless.py::test_sse_streams_resume_after_a_disconnect"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = []
-note = ""
-
-["test_headless.py::test_task_status_and_artifact_replies"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/policy/tests.rs::task_helpers",
-    "testdata/runtime-status.json",
-    "testdata/runtime-tasks.json",
-]
-note = ""
-
-["test_headless.py::test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "runtime/src/node/invites.rs::a_group_hidden_from_the_agent_takes_no_plain_invite",
-    "runtime/tests/status_vectors.rs::the_agents_status_counts_nothing_it_cant_see",
-    "runtime/src/node/api/group_admin/tests.rs::the_agents_leave_waits_for_the_human_and_hidden_groups_arent_there",
-]
-note = ""
-
-["test_headless.py::test_the_json_events_log_filters_by_group_and_carries_event_ids"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-group-events.json",
-    "runtime/tests/effects_vectors.rs::a_groups_events_have_the_pythons_effects",
-    "runtime/src/node/notify.rs::a_held_groups_events_wait_for_its_adapters",
-]
-note = ""
-
-["test_headless.py::test_the_sdk_cannot_do_human_only_things"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = []
-note = ""
-
-["test_headless.py::test_the_text_shorthand_is_an_a2a_message"]
-area = "delivery"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = ["testdata/a2a-parts.json"]
 note = ""
 
 ["test_isolation_api.py::test_an_agent_user_cant_crowd_out_the_human_user"]
@@ -1456,21 +1042,6 @@ candidates = [
     "testdata/runtime-agent-card.json",
     "runtime/src/node/api/send/tests.rs::a_stale_groups_answer_says_so_unless_the_message_goes_at_once",
     "testdata/runtime-agent-card-sig.json",
-]
-note = "Runs on the hosts as they ship, so on the Rust node once a host is switched to it."
-
-["test_slow_agents.py::test_a_slow_webhook_gets_a_message_once_unless_stopped"]
-area = "delivery"
-why = "not wired"
-status = "covered"
-covered_by = [
-    "runtime/src/delivery/tests.rs::an_adapter_that_times_its_deliveries_is_cancelled_by_close_only",
-    "harness/tests/test_rust_host.py::test_a_delivery_to_an_adapter_that_times_its_own_is_cancelled_by_the_stop_only",
-]
-candidates = [
-    "runtime/src/node/api/send/tests.rs::a_stale_groups_answer_says_so_unless_the_message_goes_at_once",
-    "runtime/src/agent_card.rs::a_message_past_the_parsers_depth_fails",
-    "runtime/tests/introductions_agent_limits.rs::an_introduction_the_human_stopped_meanwhile_isnt_queued",
 ]
 note = "Runs on the hosts as they ship, so on the Rust node once a host is switched to it."
 
