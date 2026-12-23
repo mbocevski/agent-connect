@@ -174,12 +174,10 @@ def test_real_cli_reference_lists_every_command() -> None:
 
 
 def test_api_reference_lists_every_route() -> None:
-    from agentconnect.runtime import api  # noqa: PLC0415
-
     text = gen.render_api_routes()
-    for spec in api.ROUTE_SPECS:
-        assert f"### `{spec.method} {spec.path}`" in text
-    assert text.count("Needs the **human token**.") == sum(s.human for s in api.ROUTE_SPECS)
+    for route in gen.routes():
+        assert f"### `{route.method} {route.path}`" in text
+    assert text.count("Needs the **human token**.") == sum(r.human for r in gen.routes())
 
 
 def test_shape_text() -> None:
