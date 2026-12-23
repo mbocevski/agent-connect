@@ -96,7 +96,8 @@ def test_the_hook_leaves_an_installed_binding_for_the_next_sync_to_rebuild(tmp_p
         "[tool.uv.sources]\nagentconnect-core = { workspace = true }\n"
         '[tool.uv.workspace]\nmembers = ["binding"]\n'
     )
-    theirs = ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")
+    # The caller's environment and its lock settings (CI freezes every lock).
+    theirs = ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_FROZEN", "UV_LOCKED")
     env = {k: v for k, v in os.environ.items() if k not in theirs} | {"UV_OFFLINE": "1"}
 
     def run(*args: str) -> None:
