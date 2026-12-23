@@ -416,6 +416,16 @@ candidates = [
 ]
 note = "Its queued markers for a pair without the quorum and for no pair: with the marker kept, the vector test fails."
 
+["test_succession.py::test_one_groups_failing_timer_doesnt_stop_the_pass"]
+area = "freshness"
+why = "hosts daemon, embedded"
+status = "covered"
+covered_by = [
+    "runtime/src/node/group_timer.rs::one_groups_failed_check_never_stops_another_groups_succession",
+]
+candidates = []
+note = "With the pass ended at the first group that fails, the test fails."
+
 ["test_succession.py::test_the_voters_are_told_when_the_follow_up_runs_late"]
 area = "freshness"
 why = "rust_pending"

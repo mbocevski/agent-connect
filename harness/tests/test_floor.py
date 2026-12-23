@@ -581,10 +581,12 @@ async def test_a_counter_out_of_range_is_a_malformed_grant(cluster: Cluster) -> 
     await mark(b, [a, c], gid, "r6a")
     assert holder(c, gid) is None
     assert audited(c, gid) == ["malformed"]
-    # A copy naming a key out of range is refused the same way.
-    forge(b, gid, c.me, counter=1, copy={"epoch": 2**63, "sender": b.me, "instance": "0" * 16})
+    # A copy naming a key out of range, and complete otherwise, is refused the same way.
+    copy = {"epoch": 2**63, "sender": b.me, "instance": "0" * 16, "join": 1, "seq": 1}
+    forge(b, gid, c.me, counter=1, copy=copy)
     await mark(b, [c], gid, "r6b")
     assert holder(c, gid) is None
+    assert audited(c, gid) == ["malformed", "malformed"]
 
 
 async def test_an_agents_grants_count_against_its_send_rate(group: GroupFixture) -> None:

@@ -10,7 +10,6 @@ before this check) fails alone for that adapter, acked and reported."""
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 from typing import Any
 
@@ -18,32 +17,41 @@ import pytest
 
 from agentconnect import limits
 from agentconnect.deliveries import DeliveryQueue
-from agentconnect.runtime.agent import a2a_text
-from agentconnect.runtime.engine import new_msg_id
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect.relay import unb64
+from agentconnect_harness.cluster import WAIT, Cluster, Node, core_of, instance_of, send_as
 from agentconnect_harness.mcp import McpInstance
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
+LONE_SURROGATE = "\\ud800"  # the JSON escape
 
-def seal_lone_surrogate(alice: Node, gid: str) -> str:
-    """Queue an ``a2a.message`` from Alice whose text is ``"\\ud800"``."""
-    e = alice.daemon
-    raw = base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
-    inner = e.inner("a2a.message", {"parts": [{"text": "MARK"}]}, ["*"])
-    plaintext = json.dumps(inner).replace('"MARK"', '"\\ud800"').encode()
-    msg_id = new_msg_id()
-    env = {
-        "v": 0,
-        "kind": "application",
-        "group_id": gid,
-        "epoch": e.client.epoch(raw),
-        "msg_id": msg_id,
-        "sender": e.mailbox,
-        "ct": base64.urlsafe_b64encode(e.client.seal(raw, plaintext)).rstrip(b"=").decode(),
-    }
-    e._enqueue("app", gid, {"inner": {}, "msg_id": msg_id, "env": env})
-    return msg_id
+
+async def seal_by_hand(cluster: Cluster, alice: Node, gid: str, *texts: str) -> list[str]:
+    """Send an ``a2a.message`` from Alice for each of ``texts``, each as it
+    stands between the quotes of the JSON: sealed by her core alone, past
+    every check of a client's. She is stopped for it and started again.
+    Their message ids."""
+    await alice.stop()
+    core, raw = core_of(alice), unb64(gid)
+    sent = []
+    for n, text in enumerate(texts):
+        inner = {
+            "v": 0,
+            "seq": 1000 + n,
+            "sender": core.identity,
+            "instance_id": instance_of(alice).instance_id_hex,
+            "to": ["*"],
+            "hop": 0,
+            "origin": "agent",
+            "kind": "a2a.message",
+            "body": {"parts": [{"text": "MARK"}]},
+        }
+        plaintext = json.dumps(inner).replace("MARK", text).encode()
+        epoch, ct = core.epoch(raw), core.seal(raw, plaintext)
+        sent.append(await send_as(cluster, alice, gid, ct, kind="application", epoch=epoch))
+    del core  # a node holds its files alone
+    await alice.start()
+    return sent
 
 
 async def wait_survives(bob: McpInstance) -> dict[str, Any]:
@@ -58,33 +66,29 @@ async def wait_survives(bob: McpInstance) -> dict[str, Any]:
 
 
 async def joined(cluster: Cluster, bob: McpInstance) -> tuple[Node, str]:
-    """Alice, a node whose engine can seal what no client would send, in a
-    group with Bob."""
-    alice = await cluster.node("alice", host="daemon")
+    """Alice in a group with Bob."""
+    alice = await cluster.node("alice")
     gid = await alice.create_group("Harness", "Poison")
     await alice.idle()
     invite = await alice.create_invite(gid)
     await bob.client.ok("agentconnect_accept", {"url": invite["url"]})
-    await alice.wait(lambda: len(alice.daemon.store.members(gid)) == 2)
+    await alice.wait(lambda: len((alice.group_info(gid) or {})["members"]) == 2)
     return alice, gid
-
-
-def queue_text(alice: Node, gid: str, text: str) -> None:
-    alice.daemon.queue_message(
-        gid, a2a_text(gid, text, human=False), to=["*"], kind="a2a.message", origin="agent"
-    )
 
 
 async def test_a_lone_surrogate_never_reaches_the_mcp_server(cluster: Cluster) -> None:
     bob = await cluster.mcp("bob")
     alice, gid = await joined(cluster, bob)
-    bad = seal_lone_surrogate(alice, gid)
-    queue_text(alice, gid, "after")
-    await alice.idle()
-    got = await wait_survives(bob)
-    (message,) = got["messages"]
-    assert message["text"].endswith("after")
-    assert bob.inbox_state(alice.daemon.mailbox, bad) == "dropped"
+    # The first shows that a message sealed this way is taken in.
+    good, bad = await seal_by_hand(cluster, alice, gid, "before", LONE_SURROGATE)
+    await alice.post(gid, text="after")
+    await bob.wait(lambda: bob.inbox_state(alice.mailbox, bad) is not None)
+    texts: list[str] = []
+    while len(texts) < 2:
+        texts += [m["text"] for m in (await wait_survives(bob))["messages"]]
+    assert [text.rsplit(maxsplit=1)[-1] for text in texts] == ["before", "after"]
+    assert bob.inbox_state(alice.mailbox, good) != "dropped"
+    assert bob.inbox_state(alice.mailbox, bad) == "dropped"
     (row,) = [r for r in bob.read(f"/v0/audit?group={gid}")["audit"] if r["msg_id"] == bad]
     assert row["reason"] == "malformed"
 
@@ -106,14 +110,14 @@ async def test_a_message_that_cant_be_written_out_fails_alone(
     assert bob.mode == "attach"
     alice, gid = await joined(cluster, bob)
     monkeypatch.setattr(limits, "unsound", limits.too_deep)
-    bad = seal_lone_surrogate(alice, gid)
-    queue_text(alice, gid, "after")
+    (bad,) = await seal_by_hand(cluster, alice, gid, LONE_SURROGATE)
+    await alice.post(gid, text="after")
     await alice.idle()
     got = await wait_survives(bob)
     (message,) = got["messages"]
     assert message["text"].endswith("after")
     # Acknowledged for the adapter, and the human hears.
-    mailbox = alice.daemon.mailbox
+    mailbox = alice.mailbox
     await owner.wait(lambda: owner.daemon.store.inbox_state(mailbox, bad) == "done")
     (event,) = [
         e["data"] for e in owner.daemon.store.events(limit=1000) if e["type"] == "message_failed"
