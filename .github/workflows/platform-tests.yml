@@ -92,8 +92,6 @@ jobs:
         env:
           AC_PYTEST_DURATIONS: "0"
           PYTEST_ADDOPTS: "--durations-min=1"
-          # A trial: does a fourth worker help on the three-CPU runner?
-          PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
       - name: Space used on the RAM disk (macOS)
         if: always() && runner.os == 'macOS'
         run: df -h /Volumes/ac-tests
