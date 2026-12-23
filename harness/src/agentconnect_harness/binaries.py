@@ -22,6 +22,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -53,15 +54,47 @@ def _newest(paths: list[Path]) -> float:
     return max((p.stat().st_mtime for d in paths for p in d.rglob("*.rs")), default=0.0)
 
 
+def _stamp(binary_path: Path) -> Path:
+    """The note beside a binary of its last build: its time is when that
+    build started."""
+    return binary_path.with_name(f"{binary_path.name}.built")
+
+
+def _built_at(path: Path) -> float:
+    """How new the sources the binary at ``path`` was built from can be. Cargo
+    leaves a binary as it is when nothing in it changed (a file only tests
+    compile, touched by a switch of branches), so the binary's own time would
+    then call for a build at every start."""
+    stamp = _stamp(path)
+    noted = stamp.stat().st_mtime if stamp.exists() else 0.0
+    return max(path.stat().st_mtime, noted)
+
+
 def build(*packages: str) -> None:
     """Build ``packages`` (debug) into :func:`target_dir`."""
     args = [arg for package in packages for arg in ("-p", package)]
-    subprocess.run(  # noqa: S603 - our own arguments
-        ["cargo", "build", "--quiet", "--locked", *args],  # noqa: S607
-        cwd=REPO,
-        env={**os.environ, "CARGO_TARGET_DIR": str(target_dir())},
-        check=True,
-    )
+    out = target_dir() / "debug"
+    out.mkdir(parents=True, exist_ok=True)
+    # Made before the build, so that a change made while it runs counts as
+    # newer; named as the stamp only once the build has succeeded. A file of
+    # this process's own: the test workers build at the same time.
+    handle, name = tempfile.mkstemp(prefix=".building-", dir=out)
+    os.close(handle)
+    started = Path(name)
+    try:
+        subprocess.run(  # noqa: S603 - our own arguments
+            ["cargo", "build", "--quiet", "--locked", *args],  # noqa: S607
+            cwd=REPO,
+            env={**os.environ, "CARGO_TARGET_DIR": str(target_dir())},
+            check=True,
+        )
+        # A link keeps the time, and replaces the old stamp in one step.
+        for package in packages:
+            link = Path(f"{name}-{package}")
+            link.hardlink_to(started)
+            link.replace(_stamp(out / package))
+    finally:
+        started.unlink(missing_ok=True)
 
 
 def binary(name: str) -> Path:
@@ -69,7 +102,7 @@ def binary(name: str) -> Path:
     sources."""
     path = target_dir() / "debug" / name
     sources = [REPO / d / "src" for d in BINARIES[name]]
-    if not path.exists() or path.stat().st_mtime < _newest(sources):
+    if not path.exists() or _built_at(path) < _newest(sources):
         build(name)
     return path
 

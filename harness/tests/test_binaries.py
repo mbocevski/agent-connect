@@ -118,8 +118,9 @@ def test_binaries_are_built_where_they_are_looked_for(
     os.utime(path, (2**31, 2**31))
     binaries.binary("agentconnect-relay")
     assert len(built) == 1
-    # Older: built again.
+    # Older than them, and so is the note of the last build: built again.
     os.utime(path, (0, 0))
+    os.utime(path.with_name(f"{path.name}.built"), (0, 0))
     binaries.binary("agentconnect-relay")
     assert len(built) == 2
     assert binaries.main() == 0
@@ -130,3 +131,80 @@ def test_binaries_are_built_where_they_are_looked_for(
         "-p",
         "agentconnect-directory",
     ]
+
+
+def _source_and_fake_cargo(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[Path, list[list[str]]]:
+    """A checkout with one source file, and a cargo that, as the real one
+    after a change to a file only tests compile, leaves a binary it has
+    untouched. Returns the source and what cargo was asked."""
+    source = tmp_path / "repo" / "relay" / "src" / "tests.rs"
+    source.parent.mkdir(parents=True)
+    source.write_text("")
+    os.utime(source, (1_000_000_000, 1_000_000_000))
+    monkeypatch.setattr(binaries, "REPO", tmp_path / "repo")
+    monkeypatch.setattr(binaries, "target_dir", lambda: tmp_path / "target")
+    built: list[list[str]] = []
+
+    def run(args: list[str], **_: Any) -> None:
+        built.append(args)
+        path = tmp_path / "target" / "debug" / args[-1]
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("")
+            os.utime(path, (1_100_000_000, 1_100_000_000))
+
+    monkeypatch.setattr(binaries.subprocess, "run", run)
+    return source, built
+
+
+def test_a_newer_source_cargo_has_nothing_to_build_for_is_asked_about_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, built = _source_and_fake_cargo(monkeypatch, tmp_path)
+    path = binaries.binary("agentconnect-relay")
+    # As after a switch of branches: a source newer than the last build.
+    stamp = path.with_name(f"{path.name}.built")
+    os.utime(stamp, (1_100_000_000, 1_100_000_000))
+    os.utime(source, (1_200_000_000, 1_200_000_000))
+    for _ in range(3):
+        binaries.binary("agentconnect-relay")
+    assert len(built) == 2
+    # A change made after that build still rebuilds.
+    os.utime(source, (2**31, 2**31))
+    binaries.binary("agentconnect-relay")
+    assert len(built) == 3
+
+
+def test_a_change_made_while_cargo_builds_is_not_missed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source, built = _source_and_fake_cargo(monkeypatch, tmp_path)
+    cargo = binaries.subprocess.run
+
+    def edited_meanwhile(args: list[str], **kwargs: Any) -> None:
+        cargo(args, **kwargs)
+        # The stamp is of the start: anything written from then on is newer.
+        stamp = next((tmp_path / "target" / "debug").glob(".*"))
+        later = stamp.stat().st_mtime + 1
+        os.utime(source, (later, later))
+
+    monkeypatch.setattr(binaries.subprocess, "run", edited_meanwhile)
+    binaries.binary("agentconnect-relay")
+    binaries.binary("agentconnect-relay")
+    assert len(built) == 2
+
+
+def test_a_failed_build_leaves_no_note_of_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _source_and_fake_cargo(monkeypatch, tmp_path)
+
+    def fails(args: list[str], **_: Any) -> None:
+        raise subprocess.CalledProcessError(101, args)
+
+    monkeypatch.setattr(binaries.subprocess, "run", fails)
+    with pytest.raises(subprocess.CalledProcessError):
+        binaries.binary("agentconnect-relay")
+    assert list((tmp_path / "target" / "debug").iterdir()) == []
