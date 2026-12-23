@@ -14,10 +14,6 @@ import resource
 import sys
 from typing import Any
 
-from agentconnect import log
-
-LOG = log.get("agentconnect.coredump")
-
 _PR_SET_DUMPABLE = 4  # <linux/prctl.h>
 
 
@@ -56,4 +52,8 @@ def report(failed: list[str]) -> None:
     """Say in the log that a crash may still write this process's memory to
     disk, when :func:`disable` couldn't set what ``failed`` names."""
     if failed:
-        LOG.warning("core_dumps_not_off", failed=failed)
+        # Only now: `conftest.py` imports this module where the log's
+        # dependencies aren't installed.
+        from agentconnect import log  # noqa: PLC0415
+
+        log.get("agentconnect.coredump").warning("core_dumps_not_off", failed=failed)

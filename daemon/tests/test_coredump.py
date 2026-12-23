@@ -55,6 +55,25 @@ def test_the_command_turns_core_dumps_off_before_the_runtime_starts(
     assert [json.loads(line) for line in done.stderr.splitlines()] == [said]
 
 
+def test_the_module_needs_the_standard_library_only() -> None:
+    """The shared ``conftest.py`` imports it, in runs whose environment has
+    pytest and none of the daemon's dependencies too."""
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; before = set(sys.modules); import agentconnect.coredump; "
+            "new = {m.partition('.')[0] for m in set(sys.modules) - before}; "
+            "print(sorted(new - sys.stdlib_module_names))",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert done.stdout.strip() == "['agentconnect']"
+
+
 class _Libc:
     def __init__(self, answer: int) -> None:
         self.answer = answer
