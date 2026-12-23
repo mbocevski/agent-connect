@@ -590,6 +590,16 @@ class RustNode:
             raise RuntimeError(msg)
         return self.native._inbox_state_for_testing(sender, msg_id)
 
+    def queue_inner(self, group_id: str, kind: str, body: dict[str, Any], **fields: Any) -> str:
+        """Queue an inner message past the sender's own checks, with
+        ``fields`` replacing the inner message's own: a peer that doesn't
+        enforce them (through the test-hooks build's hook). Its ``msg_id``."""
+        if self.native is None:
+            msg = "the node is stopped"
+            raise RuntimeError(msg)
+        inner = json.dumps({"kind": kind, "body": body, **fields})
+        return self.native._queue_inner_for_testing(group_id, inner)
+
     async def introduce(
         self, group_id: str, identity: str, *, scope: str = "human"
     ) -> dict[str, Any]:

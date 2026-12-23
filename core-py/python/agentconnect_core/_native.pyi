@@ -305,6 +305,10 @@ class Node:
     def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:
         """**Tests only**: the state of the inbox row recorded under
         ``(sender, msg_id)``, or ``None``. A read only."""
+    def _queue_inner_for_testing(self, group_id: str, fields: str) -> str:
+        """**Tests only**: queue an inner message past the sender's own
+        checks. ``fields`` (a JSON object) gives its ``kind`` and ``body``,
+        and replaces any other field the node would write; its ``msg_id``."""
     def _hand_over_for_testing(self, name: str, view: str, delivery: str) -> Awaitable[str]:
         """**Tests only**: hand the registered Python adapter ``name`` one
         delivery (JSON text), as the delivery worker does after its own

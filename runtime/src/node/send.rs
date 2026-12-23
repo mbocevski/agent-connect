@@ -787,6 +787,50 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub fn queue_message(&self, m: &Message) -> Result<Queued, Failure> {
         self.transact(None, |t| t.queue_message(m))
     }
+
+    /// Queue an inner message past the sender's own checks: a peer that
+    /// doesn't enforce them, for a scenario that checks the receivers do.
+    /// `fields` replace those this instance would write (`v`, `seq`,
+    /// `sender`, `instance_id`, `to` everyone, `hop` 0, `origin` the agent),
+    /// and add the rest, `kind` and `body` included. The outbox seals and
+    /// sends it as any other row; nothing else of a send is recorded (no
+    /// hop, task link, audit row or transcript). Its message id.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure, or the random source's.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queue_inner_for_testing(
+        &self,
+        group_id: &str,
+        fields: Vec<(String, Json)>,
+    ) -> Result<String, Failure> {
+        let msg_id = self.try_new_msg_id().ok_or_else(|| storage("randomness"))?;
+        self.transact(None, |t| {
+            let seq = t.stored(super::sas::next_seq)?;
+            let instance = format!("{:016x}", self.instance().instance_id());
+            let mut inner: Vec<(String, Json)> = vec![
+                ("v".into(), Json::Number(0.into())),
+                ("seq".into(), Json::Number(seq.into())),
+                ("sender".into(), Json::String(self.me())),
+                ("instance_id".into(), Json::String(instance)),
+                ("to".into(), Json::Array(vec!["*".into()])),
+                ("hop".into(), Json::Number(0.into())),
+                ("origin".into(), "agent".into()),
+            ];
+            inner.retain(|(key, _)| fields.iter().all(|(k, _)| k != key));
+            inner.extend(fields);
+            let payload = Json::Object(vec![
+                ("inner".into(), Json::Object(inner)),
+                ("msg_id".into(), Json::String(msg_id.clone())),
+            ]);
+            let now = t.now_secs();
+            t.stored(|tx| outbox::enqueue(tx, "app", Some(group_id), &payload, now))?;
+            t.wake_outbox();
+            Ok(())
+        })?;
+        Ok(msg_id)
+    }
 }
 
 #[cfg(test)]
@@ -887,6 +931,53 @@ mod tests {
             "{queued:?}"
         );
         assert_eq!(written(&node), before);
+    }
+
+    /// An inner message a test queues past the checks goes to the outbox with
+    /// the instance's own fields but for those the test gives, and the outbox
+    /// wakes. Nothing else of a send is written.
+    #[tokio::test]
+    async fn a_tests_own_inner_message_is_queued_unchecked() {
+        let (_dir, node, group) = node();
+        let wakes = node.outbox_wakes();
+        let [_, hops, _, audit, ..] = &written(&node)[..] else {
+            unreachable!()
+        };
+        let before = query(&node, "SELECT seq FROM outbox").len();
+        // A kind no agent may send, in another's name.
+        let fields = vec![
+            ("kind".into(), "control.close".into()),
+            ("body".into(), Json::Object(vec![])),
+            ("sender".into(), "someone else".into()),
+        ];
+        let msg_id = node.queue_inner_for_testing(&group, fields).unwrap();
+        let rows = query(&node, "SELECT kind, group_id, payload FROM outbox");
+        // After the rows the fixture left queued, and its `seq` too.
+        let row = rows.last().unwrap();
+        assert_eq!(rows.len(), before + 1);
+        let [
+            SqlValue::Text(kind),
+            SqlValue::Text(gid),
+            SqlValue::Text(payload),
+        ] = &row[..]
+        else {
+            panic!("{row:?}")
+        };
+        assert_eq!((kind.as_str(), gid), ("app", &group));
+        assert_eq!(
+            serde_json::from_str::<Value>(payload).unwrap(),
+            json!({
+                "msg_id": msg_id,
+                "inner": {
+                    "v": 0, "seq": 2, "to": ["*"], "hop": 0, "origin": "agent",
+                    "instance_id": format!("{:016x}", node.instance().instance_id()),
+                    "kind": "control.close", "body": {}, "sender": "someone else",
+                },
+            })
+        );
+        assert_eq!(node.outbox_wakes(), wakes + 1);
+        let after = written(&node);
+        assert_eq!((&after[1], &after[3]), (hops, audit));
     }
 
     /// The daemon's own control is cleared and recorded in the caller's

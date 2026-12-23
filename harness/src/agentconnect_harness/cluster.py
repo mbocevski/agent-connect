@@ -562,6 +562,15 @@ class Node:
         """The state of the inbox row under ``(sender, msg_id)``, or ``None``."""
         return self.daemon.store.inbox_state(sender, msg_id)
 
+    def queue_inner(self, group_id: str, kind: str, body: dict[str, Any], **fields: Any) -> str:
+        """Queue an inner message past the sender's own checks, with
+        ``fields`` replacing the inner message's own: a peer that doesn't
+        enforce them. Its ``msg_id``."""
+        inner = self.daemon.inner(kind, body, ["*"]) | fields
+        msg_id = new_msg_id()
+        self.daemon._enqueue("app", group_id, {"inner": inner, "msg_id": msg_id})
+        return msg_id
+
     # What the rust host's node offers too (rust_node.py), so a scenario and
     # the cluster's helpers run on every host.
 

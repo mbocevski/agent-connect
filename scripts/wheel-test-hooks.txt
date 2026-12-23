@@ -35,6 +35,7 @@ _node_failpoints_fired_for_testing
 _open_drop_gate_for_testing
 _open_for_testing
 _panic_for_testing
+_queue_inner_for_testing
 _seeded_for_testing
 _set_api_clock_for_testing
 _set_time_for_testing
