@@ -134,7 +134,6 @@ async def test_a_message_queued_behind_a_join_is_delivered_to_the_joiner(
     assert len(a.human_events(gid, "send_failed")) == 1
 
 
-@pytest.mark.rust_pending("a second instance of an identity isn't on the rust host yet")
 async def test_another_instance_of_the_same_identity_is_a_recipient(group: GroupFixture) -> None:
     (a, a2), gid = await group(2, "replicas")
     assert a.me == a2.me
