@@ -192,6 +192,58 @@ mod tests {
         assert_eq!(points.fired(), ["receive.after_tx", "receive.after_tx"]);
     }
 
+    /// An armed failpoint of the core fires once, in the core's own
+    /// transaction, and is listed after the node's. A name the core doesn't
+    /// have arms nothing, and a stopped node has no core to arm.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failpoint_of_the_core_fires_once_and_is_listed_as_the_cores() {
+        use agentconnect_core::failpoint::Action as CoreAction;
+        const POINT: &str = "confirm.after_merge";
+        let (_dir, node, group) = node();
+        assert!(
+            node.arm_core_for_tests("receive.after_tx", CoreAction::Error)
+                .is_err(),
+            "the node's name, not the core's"
+        );
+        node.arm_core_for_tests(POINT, CoreAction::Error).unwrap();
+        let points = node.failpoints_for_tests();
+        points.arm("receive.after_tx", Action::Error, 1);
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.update(&client).unwrap();
+            assert!(g.confirm_pending_commit(&client, &out.msg_id).is_err());
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            assert!(g.has_pending_commit(), "rolled back");
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        assert!(node.failpoint("receive", "after_tx").is_err());
+        assert_eq!(
+            node.fired_for_tests(),
+            ["receive.after_tx", "core.confirm.after_merge"]
+        );
+        node.stop().await;
+        assert_eq!(
+            node.arm_core_for_tests(POINT, CoreAction::Error),
+            Err("stopped".into())
+        );
+        assert_eq!(node.fired_for_tests(), ["receive.after_tx"]);
+    }
+
+    /// The invite's failpoint fails its creation where it is armed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failure_armed_after_the_invite_is_registered_is_the_creations() {
+        use crate::invites::{AFTER_REGISTER, InviteApiHost as _};
+        let (_dir, node, _) = node();
+        node.failpoints_for_tests()
+            .arm(AFTER_REGISTER, Action::Error, 1);
+        let host = node.invites_host();
+        assert!(host.hit(AFTER_REGISTER).is_err());
+        assert!(host.hit(AFTER_REGISTER).is_ok());
+    }
+
     /// The node starts a crashed worker again by itself only once its clock
     /// has moved: a scenario that leaves the clock alone restarts the node
     /// first.

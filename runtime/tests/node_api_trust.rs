@@ -927,6 +927,33 @@ async fn a_revoke_leaves_nothing_of_the_sender_for_any_adapter() {
     node.stop().await;
 }
 
+/// A failure at the failpoint inside the revoke's transaction rolls the
+/// whole revoke back and is answered as an internal error; the next revoke
+/// goes through.
+#[tokio::test]
+async fn a_failure_inside_the_revokes_transaction_rolls_it_back() {
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let before = store_tables(&node);
+    node.failpoints_for_tests().arm(
+        "revoke.in_tx",
+        agentconnect_runtime::platform::Action::Error,
+        1,
+    );
+    let e = node
+        .trust_revoke(&human, &group, None, false, false)
+        .expect_err("the failpoint");
+    assert_eq!((e.status, e.code.as_str()), (500, "internal"), "{e:?}");
+    assert_eq!(store_tables(&node), before, "nothing kept");
+    node.trust_revoke(&human, &group, None, false, false)
+        .expect("revoked");
+    assert_eq!(node.fired_for_tests(), ["revoke.in_tx"]);
+    node.stop().await;
+}
+
 /// An adapter that can't withdraw in the revoke's step rolls the whole
 /// revoke back: the connection, its rule and the inbox stay as they were,
 /// the route answers 500, and an adapter asked before it still holds what
