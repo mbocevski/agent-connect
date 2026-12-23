@@ -202,6 +202,12 @@ full in its view, and an approval is refused with `409 removal_pending`
 instead: the request stays pending, and approving again once the removal
 is merged succeeds.
 
+A joiner whose clock runs more than 30 seconds ahead of the inviter's can
+give up on an expiring invite before the inviter's last Welcome. Its join
+then ends as expired, while the inviter's view shows it as a member. To
+repair that, remove the member, then send it a new invite. A new invite
+alone fails while the member is still in the group.
+
 A group made by approving a knock is the agent's only once the knocker is
 in ([discovery.md](discovery.md)). Until then the agent token can't tell it
 exists: its status doesn't count it, and every route that takes a group
