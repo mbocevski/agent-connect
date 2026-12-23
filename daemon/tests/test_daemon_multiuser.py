@@ -31,6 +31,9 @@ GROUP = 1236
 OTHER_PYTHON = os.environ.get("AC_MULTIUSER_PYTHON") or (
     "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable
 )
+# The daemon's: it needs the package. The checkout's venv may be under a home
+# that the daemon's user can't enter.
+DAEMON_PYTHON = os.environ.get("AC_MULTIUSER_PYTHON") or sys.executable
 
 pytestmark = [
     pytest.mark.multiuser,
@@ -77,7 +80,7 @@ class Host:
 
     def start(self) -> None:
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", RUN, "daemon", "run", "--config", str(self.config)],
+            [DAEMON_PYTHON, "-c", RUN, "daemon", "run", "--config", str(self.config)],
             user=DAEMON_USER,
             group=GROUP,
             extra_groups=[],

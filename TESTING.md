@@ -504,7 +504,9 @@ unless it runs as root with `AC_RUN_MULTIUSER=1`. `just test-multiuser` runs
 them on Linux, as root of a user namespace, or with `sudo` where a namespace
 isn't allowed, and fails if one is skipped; CI's `python` job runs it. The other
 user runs `/usr/bin/python3`, or the interpreter `AC_MULTIUSER_PYTHON` names,
-which it must be able to enter and run. The `isolation-hosts` workflow runs them
+which it must be able to enter and run. The test of the whole daemon starts it
+with that interpreter too, so `agentconnect` must be installed there; without
+the variable it uses the checkout's own. The `isolation-hosts` workflow runs them
 on macOS too, with the checks of `scripts/isolation-host-check.sh`.
 
 ## Benchmarks
