@@ -212,9 +212,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Forget every group's context, as a restart forgets the Python
     /// adapter's: at the node's start, before anything is delivered.
     pub(super) fn clear_a2a_context(&self) -> Result<(), StorageError> {
-        let databases = self
-            .databases()
-            .ok_or_else(|| StorageError::Backend("the node is stopped".into()))?;
+        let databases = self.databases().ok_or(StorageError::Stopped)?;
         databases.store().transaction(a2a_context::clear)
     }
 }

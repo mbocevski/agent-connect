@@ -27,9 +27,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         limit: Duration,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        let lent = self
-            .lend()
-            .ok_or_else(|| StorageError::Backend("the node is stopped".into()))?;
+        let lent = self.lend().ok_or(StorageError::Stopped)?;
         lent.databases.store().transaction_within(limit, f)
     }
 

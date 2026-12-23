@@ -420,7 +420,9 @@ class DeliveryQueue:
         addressed_only: bool = False,
         wait_secs: float = 0.0,
         limit: int = 50,
-    ) -> Awaitable[TakenBatch]: ...
+    ) -> Awaitable[TakenBatch]:
+        """An empty batch when the wait runs out, and at once when the node
+        has stopped: a loop of takes ends when ``Node.is_open`` is false."""
     def ack(self, lease: str, delivery_ids: list[int]) -> list[int]: ...
     def release(self, lease: str, delivery_ids: list[int]) -> None: ...
     @property

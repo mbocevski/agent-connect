@@ -110,7 +110,9 @@ impl DeliveryQueue {
     /// that addresses this agent; then lease up to `limit` (1 to 50) and
     /// answer them as a [`TakenBatch`], to be claimed. Cancelling the
     /// awaitable leaves nothing leased, also as the batch arrives; the
-    /// queue closing (its node stopping) answers an empty batch.
+    /// queue closing (its node stopping) answers an empty batch, and so
+    /// does every take after it, at once: a host that takes in a loop ends
+    /// it when `Node.is_open` is false, which it is before the queue closes.
     #[pyo3(signature = (group=None, *, addressed_only=false, wait_secs=0.0, limit=MAX_BATCH))]
     fn take<'py>(
         &self,
