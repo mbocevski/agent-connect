@@ -77,6 +77,9 @@ pub(super) async fn open(
     )
     .await?
     .map_err(|e| failed(proxy, &e.to_string()))?;
+    // As the direct connection: a small frame isn't held back.
+    tcp.set_nodelay(true)
+        .map_err(|e| failed(proxy, &e.to_string()))?;
     handshaken(proxy, Box::new(tcp), host, port, tls, handshake).await
 }
 

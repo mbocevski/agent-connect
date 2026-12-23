@@ -14,7 +14,10 @@
 //! [`DRAIN_KEY`] (was it queued at the relay before this connection), and
 //! the relay's `drained` becomes a [`CAUGHT_UP`] frame after the drain.
 //! `accepted` and `error` answers go to the [`RelayLink::request`] waiting
-//! for their `msg_id` instead. Nothing here crosses into Python or holds the
+//! for their `msg_id` instead. Where the host can ping
+//! ([`Connection::traffic`]), a connection that carries nothing from the
+//! relay for 20 s is pinged, and dropped when nothing came 20 s after that:
+//! a network that goes away often closes nothing. Nothing here crosses into Python or holds the
 //! store (spike A's rules 1 and 2): the engine takes the frames.
 //!
 //! [`RelayRest`] signs each REST request with a fresh, strictly increasing
@@ -22,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentconnect_core::Instance;
 use agentconnect_core::clock::Clock;
@@ -32,7 +35,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::backoff::Backoff;
 use crate::limits::{MAX_PAYLOAD_DEPTH, loads};
-use crate::platform::{Connection, HttpRequest, Timer, Transport};
+use crate::platform::{Connection, HttpRequest, Timer, Traffic, Transport};
 
 /// The longest JSON text a relay takes in one frame (SPEC §8.3, 2 MiB). It fits
 /// the largest padded application message (the 1 MiB bucket, about 1.4 MiB once
@@ -50,6 +53,16 @@ pub const MAX_FRAME: usize = SPEC_FRAME_TEXT + DELIVER_WRAPPER;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection may take to open.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the link looks whether its connection still carries anything.
+/// It counts these looks, not the time between them: a machine that was
+/// asleep, or a clock that was set, moves the time by hours, and a
+/// connection must have had the chance to answer before it is dropped.
+pub const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// Looks without a byte received after which the link pings the relay (20 s).
+pub const PING_AFTER: u32 = 4;
+/// Looks without a byte received after the ping, after which the connection
+/// is dropped (20 s).
+pub const GONE_AFTER: u32 = 4;
 /// A good size for the channel of frames to the engine, in frames.
 pub const FRAME_QUEUE: usize = 256;
 /// The most frame text the channel to the engine holds at once, 16 MiB (eight
@@ -458,6 +471,13 @@ async fn after<M: Timer>(timer: &M, clock: &dyn Clock, by: Duration) {
     timer.sleep_until(clock.now() + by).await;
 }
 
+/// Resolves when a connection is due for a look. On the timer's own time,
+/// and nothing waits on the timer until this is polled: a link that can't
+/// ping never looks.
+async fn next_look<M: Timer>(timer: &M) {
+    timer.sleep_until(timer.now() + LOOK_EVERY).await;
+}
+
 /// Resolves once the link is stopped (the guard `wait_for` returns is
 /// dropped here, so the future stays `Send`).
 async fn until_stopped(stopped: &mut watch::Receiver<bool>) {
@@ -545,6 +565,9 @@ enum Down {
     Closed,
     /// The connection broke.
     Lost,
+    /// Nothing came from the relay, not even the answer to a ping, or the
+    /// network took nothing of a frame being written.
+    Silent,
 }
 
 impl Down {
@@ -559,7 +582,82 @@ impl Down {
             Self::HandshakeFailed => Some("handshake_failed"),
             Self::Closed => Some("closed"),
             Self::Lost => Some("connection_lost"),
+            Self::Silent => Some("no_answer"),
         }
+    }
+}
+
+/// What a look at a connection says to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    Wait,
+    Ping,
+    Gone,
+}
+
+/// Whether a connection still carries anything from the relay. A network
+/// that goes away without closing the connection (a cable, a sleeping
+/// laptop, a NAT that forgot it) leaves a socket that reads nothing for good.
+///
+/// Every byte received is a sign of life, not only the answer to the ping:
+/// that answer waits behind whatever the relay is sending, and a long message
+/// on a slow line can take longer than the ping is given.
+struct Silence {
+    traffic: Traffic,
+    /// The bytes received at the last look.
+    received: u64,
+    /// When the last look was.
+    looked: SystemTime,
+    /// Looks in a row that found nothing new, since the ping if one waits
+    /// for its answer.
+    looks: u32,
+    /// A ping waits for its answer.
+    pinged: bool,
+}
+
+impl Silence {
+    fn new(traffic: Traffic, now: SystemTime) -> Self {
+        Self {
+            received: traffic.received(),
+            traffic,
+            looked: now,
+            looks: 0,
+            pinged: false,
+        }
+    }
+
+    /// Start again: the link didn't read for a while (the engine was busy),
+    /// so nothing could show.
+    fn restart(&mut self, now: SystemTime) {
+        *self = Self::new(self.traffic.clone(), now);
+    }
+
+    /// Look at the connection, [`LOOK_EVERY`] after the last time.
+    fn look(&mut self, now: SystemTime) -> Look {
+        // The clock moved much further than the timer waited: the machine
+        // slept, most likely. The connection may be long gone, so ask.
+        let slept = now
+            .duration_since(self.looked)
+            .is_ok_and(|gone| gone >= LOOK_EVERY * PING_AFTER);
+        self.looked = now;
+        let received = self.traffic.received();
+        if received == self.received {
+            self.looks += 1;
+        } else {
+            self.received = received;
+            self.looks = 0;
+            self.pinged = false;
+        }
+        if self.pinged {
+            if self.looks >= GONE_AFTER {
+                return Look::Gone;
+            }
+        } else if slept || self.looks >= PING_AFTER {
+            self.looks = 0;
+            self.pinged = true;
+            return Look::Ping;
+        }
+        Look::Wait
     }
 }
 
@@ -724,6 +822,18 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             .reset();
         tracing::info!(connections, "relay_connected");
         self.connected.send_replace(true);
+        self.serve(&mut conn, &mut rx, &mut kicked, &mut stopped)
+            .await
+    }
+
+    /// Carry frames both ways until the connection ends, and say why it did.
+    async fn serve(
+        &self,
+        conn: &mut T::Conn,
+        rx: &mut mpsc::UnboundedReceiver<Outbound>,
+        kicked: &mut watch::Receiver<u64>,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> Down {
         // A slot in the engine's channel, reserved before the socket is read:
         // while the engine is full only the read waits, and writes go on.
         let mut slot: Option<Room<'_>> = None;
@@ -733,6 +843,13 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         let mut too_long_logged = false;
         // So was one that isn't JSON.
         let mut unparsable_logged = false;
+        // Only where the host can ping (see `Connection::traffic`).
+        let traffic = conn.traffic();
+        let mut silence = traffic
+            .clone()
+            .map(|traffic| Silence::new(traffic, self.timer.now()));
+        let look = || next_look(self.timer.as_ref());
+        let mut due = std::pin::pin!(look());
         loop {
             // A connection reads and writes with `&mut`: each turn waits for
             // either, and a read cut short by a write is read again next turn
@@ -740,11 +857,18 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             let can_read = slot.is_some() || engine_gone;
             tokio::select! {
                 biased;
-                () = until_stopped(&mut stopped) => return Down::Stopped,
+                () = until_stopped(stopped) => return Down::Stopped,
                 _ = kicked.changed() => return Down::Kicked,
                 out = rx.recv() => {
                     let Some(Outbound { frame, written }) = out else { return Down::Lost };
-                    let sent = conn.send(frame).await.map_err(|e| RelayError::NotConnected(e.to_string()));
+                    // Cut off, the frame may be out in part: nothing more
+                    // can be written on this connection, so it ends.
+                    let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.send(frame));
+                    let sent = match wrote.await {
+                        Ok(sent) => sent,
+                        Err(down) => return down,
+                    };
+                    let sent = sent.map_err(|e| RelayError::NotConnected(e.to_string()));
                     let failed = sent.is_err();
                     let _ = written.send(sent);
                     if failed {
@@ -752,7 +876,12 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     }
                 }
                 reserved = self.frames.reserve(), if !can_read => match reserved {
-                    Some(room) => slot = Some(room),
+                    Some(room) => {
+                        slot = Some(room);
+                        if let Some(silence) = &mut silence {
+                            silence.restart(self.timer.now());
+                        }
+                    }
                     None => engine_gone = true,
                 },
                 got = conn.recv(), if can_read => match got {
@@ -787,8 +916,56 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     Ok(None) => return Down::Closed,
                     Err(_) => return Down::Lost,
                 },
+                // Last: what has arrived is read before the connection is
+                // judged. Not while the engine is full, as nothing is read.
+                () = &mut due, if can_read && silence.is_some() => {
+                    due.set(look());
+                    match silence.as_mut().map(|s| s.look(self.timer.now())) {
+                        Some(Look::Gone) => return Down::Silent,
+                        Some(Look::Ping) => {
+                            let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.ping());
+                            match wrote.await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => return Down::Lost,
+                                Err(down) => return down,
+                            }
+                        }
+                        Some(Look::Wait) | None => {}
+                    }
+                }
             }
         }
+    }
+
+    /// `write` to its end, or why the connection ends instead: a stop, a
+    /// kick, or a network that has taken nothing for as long as a silent
+    /// connection is given (where the host counts, [`Connection::traffic`]).
+    /// A long frame on a slow line goes on for as long as it moves. Nothing
+    /// is read meanwhile: a connection reads and writes with `&mut`.
+    async fn wrote<F: Future>(
+        &self,
+        traffic: Option<&Traffic>,
+        kicked: &mut watch::Receiver<u64>,
+        stopped: &mut watch::Receiver<bool>,
+        write: F,
+    ) -> Result<F::Output, Down> {
+        let mut write = std::pin::pin!(write);
+        let mut written = traffic.map(Traffic::written);
+        let mut looks = 0;
+        while looks < PING_AFTER + GONE_AFTER {
+            tokio::select! {
+                biased;
+                done = &mut write => return Ok(done),
+                () = until_stopped(stopped) => return Err(Down::Stopped),
+                _ = kicked.changed() => return Err(Down::Kicked),
+                () = next_look(self.timer.as_ref()), if traffic.is_some() => {
+                    let now = traffic.map(Traffic::written);
+                    looks = if now == written { looks + 1 } else { 0 };
+                    written = now;
+                }
+            }
+        }
+        Err(Down::Silent)
     }
 
     /// SPEC §8.2: the challenge, the signed answer and `ready` for this

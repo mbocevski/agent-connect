@@ -294,7 +294,7 @@ async fn the_relays_websocket_goes_through_the_proxy() {
         .connect(&format!("wss://{RELAY}"))
         .await
         .unwrap();
-    assert_eq!(format!("{conn:?}"), "NativeConnection { ws: Proxied }");
+    assert!(format!("{conn:?}").contains("ws: Proxied"));
     conn.send("hello".into()).await.unwrap();
     assert_eq!(conn.recv().await.unwrap().as_deref(), Some("echo hello"));
     let asked = w.proxy.asked.lock().unwrap().clone();
@@ -500,7 +500,7 @@ async fn a_loopback_relay_never_goes_through_the_proxy() {
         .connect(&format!("wss://127.0.0.1:{}", relay.port))
         .await
         .unwrap();
-    assert_eq!(format!("{conn:?}"), "NativeConnection { ws: Direct }");
+    assert!(format!("{conn:?}").contains("ws: Direct"));
     conn.send("hi".into()).await.unwrap();
     assert_eq!(conn.recv().await.unwrap().as_deref(), Some("echo hi"));
     let mut request = get("/v0/x");

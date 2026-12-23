@@ -1418,7 +1418,14 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
    input when its read buffers pass a budget, from the source holding the
    most first, so that many small partial messages from one source don't
    push out another's one large message. Clients MUST
-   answer pings and reconnect with backoff after any of these. A
+   answer pings and reconnect with backoff after any of these. A network
+   can also go away without closing the connection, so a client that can
+   send pings SHOULD ping the relay when it has received nothing for a while
+   (20 s in this implementation), and treat the connection as lost when
+   nothing arrives for as long again. Any byte received counts, not only the
+   pong, which waits behind a message still being sent; time in which the
+   client itself doesn't read doesn't count. A page in a browser can't send
+   pings and depends on the browser to notice. A
    `rate_limited` with the detail `frame rate exceeded` or `send rate
    exceeded` means the frame was refused before it was processed, so a
    client MAY send it again later, a `knock` included (§8.3).

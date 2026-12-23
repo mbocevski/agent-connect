@@ -2,6 +2,7 @@
 //! the directory's HTTP API (SPEC §8, §13). The host provides it.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -189,6 +190,42 @@ impl HttpResponse {
     }
 }
 
+/// How many bytes have moved on a connection, shared with whoever watches
+/// it. A transport counts them as they pass its socket, not as whole frames:
+/// a long message on a slow line shows here while it is still arriving.
+#[derive(Debug, Clone, Default)]
+pub struct Traffic(Arc<Moved>);
+
+#[derive(Debug, Default)]
+struct Moved {
+    received: AtomicU64,
+    written: AtomicU64,
+}
+
+impl Traffic {
+    /// Bytes received so far.
+    #[must_use]
+    pub fn received(&self) -> u64 {
+        self.0.received.load(Ordering::Relaxed)
+    }
+
+    /// Bytes the network has taken so far.
+    #[must_use]
+    pub fn written(&self) -> u64 {
+        self.0.written.load(Ordering::Relaxed)
+    }
+
+    /// `bytes` more were received.
+    pub fn add_received(&self, bytes: usize) {
+        self.0.received.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// The network took `bytes` more.
+    pub fn add_written(&self, bytes: usize) {
+        self.0.written.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
 /// An open WebSocket: text frames each way.
 pub trait Connection: Send {
     /// Send one text frame.
@@ -204,6 +241,24 @@ pub trait Connection: Send {
     ///
     /// [`TransportError::Connection`] if the connection broke.
     fn recv(&mut self) -> impl Future<Output = Result<Option<String>, TransportError>> + Send;
+
+    /// The connection's traffic, if the host can both count it and send a
+    /// [`Connection::ping`]: the relay link then drops a connection that has
+    /// gone silent. `None` (the default) where the host can't: such a
+    /// connection is noticed as gone only when the host says so.
+    fn traffic(&self) -> Option<Traffic> {
+        None
+    }
+
+    /// Send a WebSocket ping, which the other side must answer (RFC 6455
+    /// §5.5.2). The answer shows in [`Connection::traffic`] only.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Connection`] once the connection is broken.
+    fn ping(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 /// The network, as the host provides it.
@@ -239,6 +294,7 @@ pub struct MemoryTransport {
     accepted: mpsc::UnboundedSender<(String, Peer)>,
     responder: Arc<Responder>,
     requests: Mutex<Vec<HttpRequest>>,
+    pings: bool,
 }
 
 impl std::fmt::Debug for MemoryTransport {
@@ -258,8 +314,17 @@ impl MemoryTransport {
             accepted,
             responder: Arc::new(responder),
             requests: Mutex::new(Vec::new()),
+            pings: false,
         };
         (transport, incoming)
+    }
+
+    /// The same transport, whose connections count their traffic and send
+    /// pings to [`Peer::pings`], as the native one's do.
+    #[must_use]
+    pub fn with_pings(mut self) -> Self {
+        self.pings = true;
+        self
     }
 
     /// Every request sent so far, in order.
@@ -277,6 +342,9 @@ impl MemoryTransport {
 pub struct MemoryConnection {
     to_peer: mpsc::UnboundedSender<String>,
     from_peer: mpsc::UnboundedReceiver<String>,
+    pings: mpsc::UnboundedSender<()>,
+    traffic: Traffic,
+    can_ping: bool,
 }
 
 /// The test's end of a [`MemoryTransport`] connection: what the runtime
@@ -287,6 +355,11 @@ pub struct Peer {
     pub to_runtime: mpsc::UnboundedSender<String>,
     /// Frames from the runtime.
     pub from_runtime: mpsc::UnboundedReceiver<String>,
+    /// The runtime's pings ([`MemoryTransport::with_pings`]). A test answers
+    /// one by adding to [`Self::traffic`].
+    pub pings: mpsc::UnboundedReceiver<()>,
+    /// What the runtime's end counts.
+    pub traffic: Traffic,
 }
 
 impl Connection for MemoryConnection {
@@ -299,7 +372,22 @@ impl Connection for MemoryConnection {
     }
 
     async fn recv(&mut self) -> Result<Option<String>, TransportError> {
-        Ok(self.from_peer.recv().await)
+        let frame = self.from_peer.recv().await;
+        self.traffic
+            .add_received(frame.as_ref().map_or(0, String::len));
+        Ok(frame)
+    }
+
+    fn traffic(&self) -> Option<Traffic> {
+        self.can_ping.then(|| self.traffic.clone())
+    }
+
+    fn ping(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        let sent = self
+            .pings
+            .send(())
+            .map_err(|_| TransportError::Connection("closed".into()));
+        std::future::ready(sent)
     }
 }
 
@@ -312,14 +400,25 @@ impl Transport for MemoryTransport {
     ) -> impl Future<Output = Result<Self::Conn, TransportError>> + Send {
         let (to_peer, from_runtime) = mpsc::unbounded_channel();
         let (to_runtime, from_peer) = mpsc::unbounded_channel();
+        let (ping, pings) = mpsc::unbounded_channel();
+        let traffic = Traffic::default();
         let peer = Peer {
             to_runtime,
             from_runtime,
+            pings,
+            traffic: traffic.clone(),
         };
+        let can_ping = self.pings;
         let opened = self
             .accepted
             .send((url.to_owned(), peer))
-            .map(|()| MemoryConnection { to_peer, from_peer })
+            .map(|()| MemoryConnection {
+                to_peer,
+                from_peer,
+                pings: ping,
+                traffic,
+                can_ping,
+            })
             .map_err(|_| TransportError::Connection("nobody accepts".into()));
         async move { opened }
     }
