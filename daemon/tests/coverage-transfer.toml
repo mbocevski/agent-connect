@@ -6502,14 +6502,16 @@ note = ""
 ["test_listing.py::test_a_directory_dropped_from_the_config_is_reported"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::a_directory_dropped_from_the_config_is_reported",
+]
 candidates = [
     "runtime/tests/node.rs::a_dropped_node_releases_the_directory_after_its_databases",
     "runtime/tests/listings_seen.rs::a_directory_at_its_limit_of_live_marks_is_refused_and_none_is_evicted",
     "runtime/tests/listings_seen.rs::a_live_rollback_mark_outlasts_the_directory_cap_and_the_90_days",
 ]
-note = "A worker renewal of a published listing whose directory was dropped from the config: the listing goes stale with code unknown_directory and keeps a retry time (it is retried, not stopped). The round cases pin only the interactive refusal and other 400 refusals on renewal; add a worker round case for this one."
+note = ""
 
 ["test_listing.py::test_a_directory_that_doesnt_answer_gets_the_same_bytes_again"]
 area = "listing"
@@ -6687,14 +6689,14 @@ note = ""
 ["test_listing.py::test_a_refused_first_publish_closes_its_door"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/listing/scenarios.rs::a_refused_first_publish_closes_its_door"]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_refused_publish_is_put_back_as_the_python_puts_it",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_wakes_the_worker",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
 ]
-note = "a refused first publish must close its door, and the refused row must not block another listing; the second half is unpinned"
+note = ""
 
 ["test_listing.py::test_a_refused_listing_that_was_signed_can_be_withdrawn"]
 area = "listing"
@@ -6786,14 +6788,16 @@ note = ""
 ["test_listing.py::test_a_renewal_refused_for_another_reason_is_retried"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::a_renewal_refused_for_another_reason_is_retried",
+]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "core/src/group/knock_tests.rs::a_welcome_for_another_name_is_refused",
     "core/tests/group.rs::a_request_from_another_mailbox_is_refused",
 ]
-note = "a renewal the directory refuses for another reason (an unknown directory code among them) must leave the listing stale with that code in its event and a retry time; no renewal case has such a code"
+note = ""
 
 ["test_listing.py::test_a_republish_drops_a_renewal_still_waiting"]
 area = "listing"
@@ -6894,14 +6898,16 @@ note = ""
 ["test_listing.py::test_a_transient_failure_while_renewing_is_retried"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::a_transient_failure_while_renewing_is_retried",
+]
 candidates = [
     "harness/tests/test_poison_messages.py::test_a_transient_failure_in_handling_is_retried",
     "runtime/src/inbound/tests.rs::which_failures_are_retried",
     "runtime/tests/listing_plans_vectors.rs::a_failure_is_retried_as_the_python_retries_it",
 ]
-note = "a transient failure after a renewal is signed (listing.after_sign on a renewal) must be retried and recover; the failpoint test arms only a first publish"
+note = ""
 
 ["test_listing.py::test_a_withdraw_for_a_directory_no_longer_configured_says_so"]
 area = "listing"
@@ -6946,14 +6952,16 @@ note = ""
 ["test_listing.py::test_a_withdrawal_that_is_never_taken_stops_blocking_and_can_be_forced"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::a_withdrawal_that_is_never_taken_stops_blocking_and_can_be_forced",
+]
 candidates = [
     "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
     "runtime/tests/listing_rounds_vectors.rs::a_withdrawal_whose_event_fails_to_record_is_not_taken_as_done",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
 ]
-note = "a preview must not be blocked by a listing row that is withdraw_failed or withdrawn_locally, and force must end a withdrawal that is never taken; nothing checks the holding states against the Python"
+note = ""
 
 ["test_listing.py::test_a_withdrawal_the_directory_refuses_is_done_locally"]
 area = "listing"
@@ -7079,10 +7087,10 @@ note = ""
 ["test_listing.py::test_catch_up_after_a_long_stop"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/listing/scenarios.rs::catch_up_after_a_long_stop"]
 candidates = ["runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it"]
-note = "a step after a stop longer than a door lasts (nine days) must renew at once with a new current door, and the expired door and its key must be gone; the worker cases renew only when due"
+note = ""
 
 ["test_listing.py::test_directory_codes_and_owner_states_are_never_passed_through"]
 area = "listing"
@@ -7119,26 +7127,28 @@ note = ""
 ["test_listing.py::test_failing_renewals_keep_at_most_three_doors_and_report_stale_once"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = [
+    "runtime/src/node/listing/scenarios.rs::failing_renewals_keep_at_most_three_doors_and_report_stale_once",
+]
 candidates = [
     "harness/tests/test_listing.py::test_renewal_registers_a_second_door_and_the_old_one_stays",
     "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
     "runtime/tests/listings_vectors.rs::a_door_secret_is_not_printed",
 ]
-note = "renewals failing over several days must keep at most three doors and report stale once; only the parts (retry after an hour, replacing a pending door at half its life, door_expired) are pinned"
+note = ""
 
 ["test_listing.py::test_force_only_ends_a_withdrawal_and_says_so"]
 area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
-status = "gap"
-covered_by = []
+status = "covered"
+covered_by = ["runtime/src/node/listing/scenarios.rs::force_only_ends_a_withdrawal_and_says_so"]
 candidates = [
     "runtime/tests/listing_plans_vectors.rs::a_withdrawal_ends_as_the_python_ends_it",
     "testdata/withdrawals.json",
     "runtime/tests/listing_rounds_vectors.rs::a_publish_never_interleaves_with_a_withdrawal",
 ]
-note = "force must end only a withdrawal under way and say so; a withdrawn_locally row must not block a new preview; nothing checks the holding states against the Python"
+note = ""
 
 ["test_listing.py::test_no_renewal_with_less_than_two_hours_of_token"]
 area = "listing"
