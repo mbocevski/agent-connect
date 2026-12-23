@@ -1710,7 +1710,14 @@ fn own_leaf(leaves: &[Json], mailbox: &str) -> Option<i64> {
         .and_then(|m| m.get("leaf_index").and_then(py_int))
 }
 
-fn drop_queued<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<bool, GroupError> {
+/// Whether a cleanup that names all of `gone` waits to be built
+/// (`_drop_queued`). One that names others only may find nothing left to drop
+/// and end with no commit after it, which nothing follows.
+fn drop_queued<H: MemberHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    gone: &[String],
+) -> Result<bool, GroupError> {
     Ok(host.outbox()?.iter().any(|r| {
         r.kind == "commit"
             && r.group_id.as_deref() == Some(group_id)
@@ -1719,6 +1726,14 @@ fn drop_queued<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<bool,
                 r.payload.get("intent").and_then(|i| i.get("type")),
                 "drop_roles",
             )
+            && r.payload.get("intent").is_some_and(|intent| {
+                let named = list(intent, "identities");
+                gone.iter().all(|id| {
+                    named
+                        .iter()
+                        .any(|n| matches!(n, Json::String(n) if n == id))
+                })
+            })
     }))
 }
 
@@ -1854,7 +1869,7 @@ pub fn follow_policy<H: MemberHost + ?Sized>(
     gone.extend(returned(host, group_id, &departed_ids)?);
     gone.sort();
     gone.dedup();
-    if !gone.is_empty() && !drop_queued(host, group_id)? {
+    if !gone.is_empty() && !drop_queued(host, group_id, &gone)? {
         let intent = object(vec![
             ("type", Json::String("drop_roles".into())),
             (
