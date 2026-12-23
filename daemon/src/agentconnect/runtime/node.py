@@ -248,12 +248,24 @@ def _source(config: Config) -> ConfigSource:
     return ConfigSource(tables, path, config.config_root_owned, environ)
 
 
+#: The adapters the node has of its own: the delivery queue and the event
+#: stream. The config's list says whether they run.
+NODES_OWN = ("mcp", "sse")
+
+
 def _faces(adapters: AdapterRegistry) -> list[NodeAdapter]:
-    """The host's adapters as the node takes them, but the delivery queue and
-    the event stream, which the node has of its own. ``ValueError`` for one
-    it can't run yet."""
-    own = (DeliveryQueue, SseAdapter)
-    return [NodeAdapter(a) for a in adapters.values() if not isinstance(a, own)]
+    """The host's adapters as the node takes them. ``ValueError`` for one it
+    can't run, the Python runtime's delivery queue and event stream among
+    them: the node would never deliver to those."""
+    for name, adapter in adapters.items():
+        if isinstance(adapter, (DeliveryQueue, SseAdapter)):
+            listed = "sse" if isinstance(adapter, SseAdapter) else "mcp"
+            msg = (
+                f"adapter {name!r} can't be passed in: the node runs its own "
+                f"when daemon.adapters lists {listed!r}"
+            )
+            raise ValueError(msg)
+    return [NodeAdapter(a) for a in adapters.values()]
 
 
 def _in_config(config: Config) -> bool:
@@ -276,11 +288,11 @@ def _delivers_to(config: Config, adapters: AdapterRegistry) -> list[str] | None:
     have one that runs (``ValueError``)."""
     listed = config.adapter_names
     if not listed:
-        # The first the host registered; the node's own come first there.
+        # The first the host registered: with no list, the node runs none of its own.
         return [n for n, a in adapters.items() if not getattr(a, "restricted", False)][:1]
     if _in_config(config):
         return None
-    if not (runs := [n for n in listed if n in adapters]):
+    if not (runs := [n for n in listed if n in adapters or n in NODES_OWN]):
         msg = f"none of the adapters a group delivers to is registered: {', '.join(listed)}"
         raise ValueError(msg)
     return runs
@@ -382,11 +394,11 @@ class Runtime:
         self.adapters.close()
         try:
             await anext(self._loop_ends)
-            registered = self.adapters.values()
+            listed = self.config.adapter_names
             await self._node.start_with_adapters(
                 _faces(self.adapters),
-                deliveries=any(isinstance(a, DeliveryQueue) for a in registered),
-                sse=any(isinstance(a, SseAdapter) for a in registered),
+                deliveries="mcp" in listed,
+                sse="sse" in listed,
                 deliver_to=_delivers_to(self.config, self.adapters),
             )
             if self._serve_api:

@@ -199,6 +199,7 @@ async def test_events_reach_the_sdk_once_with_their_ids(cluster: Cluster, sockdi
     await bob.close()
 
 
+@pytest.mark.hosts("daemon")  # an embedded agent has no event stream
 @pytest.mark.parametrize("over", ["unix", "tcp"])
 async def test_sse_streams_resume_after_a_disconnect(
     cluster: Cluster, sockdir: Path, over: str
@@ -259,6 +260,7 @@ async def test_sse_streams_resume_after_a_disconnect(
     await bob.close()
 
 
+@pytest.mark.hosts("daemon")  # an embedded agent has no event stream
 async def test_sse_resume_survives_a_daemon_restart(cluster: Cluster, sockdir: Path) -> None:
     alice, bob, gid = await pair(cluster, sockdir, mode="sse")
     handled: list[str] = []
@@ -303,6 +305,7 @@ async def test_sse_resume_survives_a_daemon_restart(cluster: Cluster, sockdir: P
     await bob.close()
 
 
+@pytest.mark.hosts("daemon")  # an embedded agent has no event stream
 async def test_sse_filters_by_group_and_refuses_without_the_adapter(
     cluster: Cluster, sockdir: Path
 ) -> None:
@@ -445,6 +448,7 @@ async def test_nothing_is_written_to_the_feed_without_the_sse_adapter(
         }
 
 
+@pytest.mark.hosts("daemon")  # an embedded agent has no event stream
 async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
     cluster: Cluster, sockdir: Path
 ) -> None:
@@ -620,8 +624,10 @@ async def test_the_agent_doesnt_see_a_hidden_group_in_its_status_or_streams(
         writer.close()
         return line
 
-    assert (await stream_status(gid)).startswith(b"HTTP/1.1 404")
-    assert (await stream_status("nosuchgroup")).startswith(b"HTTP/1.1 404")
+    # An embedded agent has no event stream, so it answers so for any group.
+    refused = b"HTTP/1.1 409" if cluster.host == "embedded" else b"HTTP/1.1 404"
+    assert (await stream_status(gid)).startswith(refused)
+    assert (await stream_status("nosuchgroup")).startswith(refused)
     await h.close()
 
 

@@ -60,7 +60,10 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
     "replica_provisioning": (
         "test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is_removed",
     ),
-    "safety_policy": ("test_scope_and_framing_reach_the_webhook_sse_and_the_sdk",),
+    "safety_policy": (
+        "test_scope_and_framing_reach_the_webhook_and_the_sdk",
+        "test_scope_and_framing_reach_the_event_stream",
+    ),
     "sdk_attach_fallback": None,
     "sdk_modes": None,
     "sdk_task_followup": None,

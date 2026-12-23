@@ -1227,7 +1227,7 @@ candidates = [
 ]
 note = ""
 
-["test_safety_policy.py::test_scope_and_framing_reach_the_webhook_sse_and_the_sdk"]
+["test_safety_policy.py::test_scope_and_framing_reach_the_event_stream"]
 area = "discovery"
 why = "not wired"
 status = "rewrite"
@@ -1236,7 +1236,18 @@ candidates = [
     "runtime/tests/group_policy_vectors.rs::the_vectors_reach_every_branch",
     "runtime/src/node/api/safety.rs::the_agents_token_cant_reach_the_changes",
 ]
-note = "What the webhook, the event stream and the SDK show of the scope and the framing; the webhook adapter and the SDK stay in Python: rewrite it with a node as the runtime. The node's delivery carries both (a_delivery_carries_the_groups_framing)."
+note = "What the event stream and the SDK show of the scope and the framing; the webhook adapter and the SDK stay in Python: rewrite it with a node as the runtime. The node's delivery carries both (a_delivery_carries_the_groups_framing)."
+
+["test_safety_policy.py::test_scope_and_framing_reach_the_webhook_and_the_sdk"]
+area = "discovery"
+why = "not wired"
+status = "rewrite"
+covered_by = []
+candidates = [
+    "runtime/tests/group_policy_vectors.rs::the_vectors_reach_every_branch",
+    "runtime/src/node/api/safety.rs::the_agents_token_cant_reach_the_changes",
+]
+note = "What the webhook and the SDK show of the scope and the framing; the webhook adapter and the SDK stay in Python: rewrite it with a node as the runtime. The node's delivery carries both (a_delivery_carries_the_groups_framing)."
 
 ["test_safety_policy.py::test_the_agent_token_sees_only_its_own_held_sends"]
 area = "discovery"

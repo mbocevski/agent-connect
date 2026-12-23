@@ -9,7 +9,6 @@ import inspect
 import json
 import math
 import random
-import shutil
 import subprocess
 import sys
 import threading
@@ -22,16 +21,16 @@ import pytest
 import agentconnect.runtime as python
 import agentconnect_core as ac
 from agentconnect.adapter import Adapter, RecordingAdapter
+from agentconnect.adapters import build_adapters
 from agentconnect.apiclient import ApiClient
 from agentconnect.clock import FakeClock, SystemClock
-from agentconnect.config import Config, ConfigError
+from agentconnect.config import ADAPTER_NAMES, Config, ConfigError
 from agentconnect.identity import Seeded
-from agentconnect.keystore import DataDirLock, FileKeystore
+from agentconnect.keystore import DataDirLock, FileKeystore, SchemaTooNewError
 from agentconnect.runtime import DataDirLockedError, DeliveryQueue, IsolationError, Options
 from agentconnect.runtime.node import AgentApi, ApiError, Runtime
-from agentconnect.runtime.runtime import Runtime as PythonRuntime
 from agentconnect.sse import SseAdapter
-from agentconnect.store import SchemaTooNewError
+from agentconnect.tokens import HUMAN_TOKEN_FILE
 
 
 @pytest.fixture
@@ -229,7 +228,7 @@ def test_a_loop_that_ends_stops_the_runtime_left_open_on_it(
     exit waits for the call's thread, so the runtime has to stop before."""
 
     async def host() -> tuple[Runtime, asyncio.Future[Any]]:
-        rt = made(config, options, DeliveryQueue(FakeClock()))
+        rt = made(config.with_overrides(default_adapter="mcp"), options)
         await rt.start()
         poll = rt.agent._request("GET", "/v0/deliveries?timeout=60")
         waiting = asyncio.ensure_future(poll)
@@ -305,33 +304,87 @@ async def test_the_tcp_port_and_a_hosts_own_adapter_name_reach_the_node(
         assert rt.config is own
 
 
-@pytest.mark.parametrize("queue", [True, False])
-async def test_the_delivery_queue_is_served_when_it_is_registered(
-    config: Config, options: Options, queue: bool
+@pytest.mark.parametrize(
+    ("listed", "runs"),
+    [
+        ({}, {"a2a"}),
+        ({"default_adapter": "sse"}, {"sse", "a2a"}),
+        ({"default_adapter": "mcp"}, {"mcp", "a2a"}),
+        ({"adapters": ("webhook", "mcp")}, {"webhook", "mcp", "a2a"}),
+        ({"adapters": ("a2a", "sse", "webhook", "mcp")}, {"webhook", "sse", "mcp", "a2a"}),
+    ],
+    ids=["none", "sse", "mcp", "two", "all"],
+)
+async def test_the_daemon_runs_the_adapters_its_config_lists(
+    config: Config, options: Options, listed: dict[str, Any], runs: set[str]
 ) -> None:
-    async with made(config, options, *([DeliveryQueue(FakeClock())] if queue else [])) as rt:
-        status, answer = rt._node.call(
-            "GET",
-            "/v0/deliveries",
-            token=rt.agent._token,
-            restricted_socket=False,
-        )
-        assert (status == 200) is queue, json.loads(answer)
+    """The node's own from the list alone, next to the Python ones
+    ``build_adapters`` makes; a group can be pinned to these and no other.
+    The A2A adapter runs when it is set up, listed or not."""
+    config = config.with_overrides(
+        webhook_url="http://127.0.0.1:1/hook", a2a_local_agent_url="http://127.0.0.1:1/", **listed
+    )
+    async with made(config, options, *build_adapters(config, FakeClock())) as rt:
+
+        def call(method: str, path: str, token: str, body: Any = None) -> tuple[int, Any]:
+            raw = None if body is None else json.dumps(body).encode()
+            status, answer = rt._node.call(
+                method, path, token=token, restricted_socket=False, body=raw
+            )
+            return status, json.loads(answer)
+
+        human = (config.data_dir / HUMAN_TOKEN_FILE).read_text(encoding="ascii").strip()
+        gid = (await rt.agent.create_group("Ops"))["group_id"]
+        delivers_to = (await rt.agent.group_info(gid))["delivers_to"]
+        assert delivers_to == (list(config.adapter_names) or ["a2a"])
+        pinned = {
+            n: call("PUT", f"/v0/groups/{gid}/adapters", human, {"adapters": [n]})[0]
+            for n in (*ADAPTER_NAMES, "restricted-sse")
+        }
+        assert pinned == {n: 200 if n in runs else 400 for n in pinned}
+        status, answer = call("GET", "/v0/deliveries", rt.agent._token)
+        assert (status == 200) is ("mcp" in runs), answer
 
 
 @pytest.mark.parametrize(
-    ("listed", "registered"),
+    ("adapter", "listed"),
     [
-        ({"default_adapter": "own"}, "other own mcp sse"),
-        ({"default_adapter": "none"}, "own mcp sse"),
-        ({"default_adapter": "webhook"}, "own mcp"),
-        ({"adapters": ("mcp", "sse", "webhook")}, "webhook sse own"),
-        ({"adapters": ("webhook",)}, "sse own"),
-        ({"adapters": ("own", "webhook")}, "mcp webhook own"),
-        ({"adapters": ("gone", "own")}, "mcp own"),
-        ({"default_adapter": "a2a"}, "own a2a"),
-        ({"default_adapter": "webhook", "webhook_url": None}, "own webhook"),
-        ({"adapters": ("a2a", "own")}, "own a2a"),
+        (DeliveryQueue(FakeClock()), "mcp"),
+        (SseAdapter(FakeClock()), "sse"),
+        (SseAdapter(FakeClock(), restricted=True), "sse"),
+    ],
+    ids=["queue", "stream", "the tier's stream"],
+)
+async def test_the_python_runtimes_queue_and_stream_are_refused(
+    config: Config, options: Options, adapter: Adapter, listed: str
+) -> None:
+    """The node would never deliver to one, so it says what to do instead:
+    at once, or at the start if it was registered later."""
+    config = config.with_overrides(default_adapter=listed)
+    refused = f"adapter '{adapter.name}' can't be passed in: .* lists '{listed}'"
+    with pytest.raises(ValueError, match=refused):
+        made(config, options, adapter)
+    assert not config.data_dir.exists()
+    rt = made(config, options)
+    rt.adapters.register(adapter)
+    with pytest.raises(ValueError, match=refused):
+        await rt.start()
+    DataDirLock(config.data_dir).release()
+
+
+@pytest.mark.parametrize(
+    ("listed", "registered", "want"),
+    [
+        ({"default_adapter": "own"}, "other own", ["own"]),
+        ({"default_adapter": "none"}, "own other", ["own"]),
+        ({"default_adapter": "webhook"}, "own", []),
+        ({"adapters": ("sse", "a2a", "webhook", "mcp")}, "webhook own", ["sse", "webhook", "mcp"]),
+        ({"adapters": ("webhook",)}, "other own", []),
+        ({"adapters": ("own", "mcp", "webhook")}, "webhook own", ["own", "mcp", "webhook"]),
+        ({"adapters": ("gone", "sse", "own")}, "other own", ["sse", "own"]),
+        ({"default_adapter": "a2a"}, "own a2a", ["a2a"]),
+        ({"default_adapter": "webhook", "webhook_url": None}, "own webhook", ["webhook"]),
+        ({"adapters": ("a2a", "own")}, "own a2a", ["a2a", "own"]),
     ],
     ids=[
         "its own",
@@ -346,32 +399,18 @@ async def test_the_delivery_queue_is_served_when_it_is_registered(
         "its own A2A adapter in a list",
     ],
 )
-async def test_a_group_delivers_where_the_python_runtime_delivers(
-    config: Config, options: Options, listed: dict[str, Any], registered: str
+async def test_a_group_delivers_to_the_listed_adapters_that_run(
+    config: Config, options: Options, listed: dict[str, Any], registered: str, want: list[str]
 ) -> None:
-    """The adapters the config lists that are registered. With a list none
-    of which is, nowhere: its messages are held. With no list, the first one
-    the host registered, the node's own queue and stream among them. An
-    A2A or webhook adapter the host brings needs nothing in the config."""
+    """The adapters the config lists that run: the node's own queue and
+    stream, and those the host registered. With a list none of which runs,
+    nowhere: its messages are held. With no list, the first one the host
+    registered. An A2A or webhook adapter the host brings needs nothing in
+    the config."""
     own = config.with_overrides(**{"webhook_url": "http://127.0.0.1:1/hook", **listed})
-
-    def adapters() -> list[Adapter]:
-        made: dict[str, Adapter] = {
-            "mcp": DeliveryQueue(FakeClock()),
-            "sse": SseAdapter(FakeClock()),
-        }
-        return [made.get(n) or RecordingAdapter(n) for n in registered.split()]
-
-    async def delivers_to(runtime: Any) -> list[str]:
-        async with runtime:
-            gid = (await runtime.agent.create_group("Ops"))["group_id"]
-            return list((await runtime.agent.group_info(gid))["delivers_to"])
-
-    want = await delivers_to(
-        PythonRuntime(own, adapters=adapters(), clock=FakeClock(), options=options)
-    )
-    shutil.rmtree(config.data_dir)
-    assert await delivers_to(made(own, options, *adapters())) == want
+    async with made(own, options, *(RecordingAdapter(n) for n in registered.split())) as rt:
+        gid = (await rt.agent.create_group("Ops"))["group_id"]
+        assert (await rt.agent.group_info(gid))["delivers_to"] == want
 
 
 class Keeps(RecordingAdapter):

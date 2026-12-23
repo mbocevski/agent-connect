@@ -19,7 +19,6 @@ from agentconnect.adapters import build_adapters
 from agentconnect.clock import FakeClock, unix_seconds
 from agentconnect.config import Config
 from agentconnect.payloads import message_payload
-from agentconnect.sse import SseAdapter
 from agentconnect.webhook import SIGNATURE_HEADER, TIMESTAMP_HEADER, WebhookAdapter, sign
 
 GROUP = GroupView("g1", "Ops", "Deploys", 3, "free")
@@ -355,8 +354,8 @@ def test_repr_hides_the_secret(adapter: WebhookAdapter, secret: str) -> None:
 def test_build_adapters_follows_the_config(tmp_path: Path, fake_clock: FakeClock) -> None:
     base = Config(relay_url="ws://127.0.0.1:1", relay_host="127.0.0.1:1", data_dir=tmp_path)
     assert build_adapters(base, fake_clock) == []
-    (sse,) = build_adapters(base.with_overrides(default_adapter="sse"), fake_clock)
-    assert isinstance(sse, SseAdapter)
+    # The node runs these itself (test_node_runtime.py).
+    assert build_adapters(base.with_overrides(adapters=("sse", "mcp")), fake_clock) == []
     cfg = base.with_overrides(default_adapter="webhook", webhook_url="http://127.0.0.1:9/")
     (hook,) = build_adapters(cfg, fake_clock)
     assert isinstance(hook, WebhookAdapter)
@@ -384,8 +383,8 @@ def test_build_adapters_runs_a2a_next_to_webhook_or_sse(
     (named,) = build_adapters(a2a.with_overrides(default_adapter="a2a"), fake_clock)
     assert isinstance(named, A2AAdapter)
     sse_cfg = base.with_overrides(default_adapter="sse", a2a_facade_port=1)
-    stream, facade = build_adapters(sse_cfg, fake_clock)
-    assert (type(stream), type(facade)) == (SseAdapter, A2AAdapter)
+    (facade,) = build_adapters(sse_cfg, fake_clock)
+    assert isinstance(facade, A2AAdapter)
 
 
 def test_payloads_carry_addressee_and_name_task_cancel() -> None:
@@ -396,15 +395,23 @@ def test_payloads_carry_addressee_and_name_task_cancel() -> None:
     assert "addressee" not in message_payload(GROUP, delivery())
 
 
-def test_build_adapters_builds_every_listed_adapter_in_order(
-    tmp_path: Path, fake_clock: FakeClock
+@pytest.mark.parametrize(
+    ("listed", "built"),
+    [
+        (("sse", "a2a", "webhook"), ["a2a", "webhook"]),
+        (("webhook", "mcp", "a2a"), ["webhook", "a2a"]),
+        (("mcp", "webhook"), ["webhook", "a2a"]),
+    ],
+)
+def test_build_adapters_builds_every_listed_python_adapter_in_order(
+    tmp_path: Path, fake_clock: FakeClock, listed: tuple[str, ...], built: list[str]
 ) -> None:
     base = Config(relay_url="ws://127.0.0.1:1", relay_host="127.0.0.1:1", data_dir=tmp_path)
     cfg = base.with_overrides(
-        adapters=("sse", "a2a", "webhook"),
+        adapters=listed,
         webhook_url="http://127.0.0.1:9/",
         a2a_facade_port=1,
     )
-    built = build_adapters(cfg, fake_clock)
-    assert [type(a) for a in built] == [SseAdapter, A2AAdapter, WebhookAdapter]
-    assert [a.name for a in built] == ["sse", "a2a", "webhook"]
+    kinds = {"a2a": A2AAdapter, "webhook": WebhookAdapter}
+    made = build_adapters(cfg, fake_clock)
+    assert [(a.name, type(a)) for a in made] == [(n, kinds[n]) for n in built]
