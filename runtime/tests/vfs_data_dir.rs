@@ -56,8 +56,13 @@ struct Dir {
 }
 
 impl Dir {
+    /// In RAM where the system has it: what is checked is which files are
+    /// there, not that they survive, and on a busy disk the commits of the
+    /// several data directories a test makes can take past its time limit.
     fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
         let files = DiskFiles(tmp.path().to_owned());
         Self { _tmp: tmp, files }
     }
