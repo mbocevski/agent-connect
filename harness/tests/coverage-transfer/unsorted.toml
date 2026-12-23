@@ -18,7 +18,7 @@ why = "not wired"
 status = "rewrite"
 covered_by = []
 candidates = []
-note = "The SDK stays: run its killed agent on the Rust node once the SDK opens one."
+note = "The SDK stays, and its killed agent runs the Rust node: only the peer is a Python one."
 
 ["test_embedded_killed.py::test_the_runtime_logs_to_the_agents_stderr"]
 area = "unsorted"
