@@ -26,6 +26,7 @@ from agentconnect_harness.cluster import (
     Node,
     advance_until,
     converged,
+    core_of,
     status,
     unpaired,
     verify,
@@ -33,6 +34,7 @@ from agentconnect_harness.cluster import (
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.twin import kept_until, stored
+from agentconnect_harness.wire import b64
 
 pytestmark = pytest.mark.rust_wired
 
@@ -314,6 +316,34 @@ async def test_an_admin_changes_the_floor_only(group: GroupFixture) -> None:
     assert e.value.code == "bad_request"
 
 
+async def commits_unchecked(node: Node, gid: str, policy: bytes) -> None:
+    """``node`` commits ``policy`` with none of its core's checks: its
+    core builds and merges the commit while it is stopped, which goes out on
+    its connection in the place of a message once it runs again."""
+    await node.stop()
+    core = core_of(node)
+    group = raw(gid)
+    out = core._commit_unchecked_for_testing(group, policy=policy, meta=core.meta(group))
+    del core  # it holds the node's files open
+    commit = {
+        "kind": "commit",
+        "epoch": out["epoch"],
+        "routing": out["routing"],
+        "ct": b64(out["commit"]),
+    }
+    sent: list[str] = []
+
+    def swap(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if sent and frame.get("t") == "send" and env.get("msg_id") == sent[0]:
+            return [{**frame, "env": {**env, **commit}}]
+        return [frame]
+
+    await node.start()
+    node.proxy.client_filters.append(swap)
+    sent.append(node.queue_inner(gid, "a2a.message", {"parts": [{"text": "in its place"}]}))
+
+
 @pytest.mark.parametrize("grab", ["owner", "admin", "invite"])
 async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_member(
     cluster: Cluster, grab: str
@@ -323,7 +353,7 @@ async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_m
     admin, or, as an admin, widening who may invite. The honest members
     reject it, stay where they were and say so."""
     (a, b), gid = await cluster.group(2)
-    m = await cluster.node(host=cluster.python_host)  # it needs a modified daemon
+    m = await cluster.node()
     await cluster.invite(a, m, gid)
     await converged([a, b, m], gid)
     if grab == "invite":
@@ -336,7 +366,7 @@ async def test_a_policy_change_beyond_the_committers_role_is_rejected_by_every_m
         "admin": {**before, "admins": [m.me]},
         "invite": {**before, "invite": "members"},
     }[grab]
-    m.unchecked_commit(gid, policy=canonical(bad), meta=m.daemon.client.meta(raw(gid)))
+    await commits_unchecked(m, gid, canonical(bad))
     for honest in (a, b):
         # The event comes first, then the group is marked: two writes.
         await honest.wait(lambda h=honest: bool(info(h, gid)["out_of_sync_reason"]))

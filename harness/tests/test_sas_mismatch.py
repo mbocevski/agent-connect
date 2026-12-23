@@ -12,12 +12,13 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
-from agentconnect.deliveries import LEASE_SECS, DeliveryQueue
-from agentconnect.relay import unb64
-from agentconnect.runtime.engine import TRANSFER_TIMEOUT_SECS, DaemonError
+from agentconnect.deliveries import DeliveryQueue
+from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of
+from agentconnect_harness.limits import LEASE_SECS, TRANSFER_TIMEOUT_SECS
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.rust_node import ApiCallError, RustNode
+from agentconnect_harness.wire import unb64
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
@@ -246,7 +247,7 @@ async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
     a = await cluster.node("a", serve_api=True)
     b, gid = await _pair(cluster, a, owns=False)
     # b made the group: a rust node doesn't rejoin one it made itself.
-    b.daemon.transfer_ownership(gid, a.me)
+    await b.transfer_ownership(gid, a.me)
     await a.wait(lambda: owner(a, gid) == a.me)
     await b.idle()
     sent: set[str] = set()
@@ -265,7 +266,7 @@ async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
     request = asyncio.ensure_future(a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {}))
     await b.wait(lambda: owner(b, gid) == b.me)
     assert _info(a, gid)["status"] == "left"
-    b.daemon.remove_member(gid, a.me)
+    await b.remove_member(gid, a.me)
     await b.wait(lambda: _members(b, gid) == {b.me})
     invite = await b.create_invite(gid)
     await a.api("POST", "/v0/invites/accept", {"url": invite["url"], "rejoin": gid})
@@ -299,7 +300,7 @@ async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
 
 async def _pair(cluster: Cluster, a: Node, *, owns: bool) -> tuple[Node, str]:
     """``a`` and its peer in a group ``a`` owns, or the peer does."""
-    b = await cluster.node("b", host="daemon")
+    b = await cluster.node("b")
     owner, other = (a, b) if owns else (b, a)
     gid = await owner.create_group("Suspect", "")
     await owner.idle()
@@ -309,7 +310,7 @@ async def _pair(cluster: Cluster, a: Node, *, owns: bool) -> tuple[Node, str]:
 
 def _handled(a: Node, b: Node, msg_id: str, state: str = "done") -> Callable[[], bool]:
     def check() -> bool:
-        return a.inbox_state(b.daemon.mailbox, msg_id) == state
+        return a.inbox_state(b.mailbox, msg_id) == state
 
     return check
 
@@ -357,12 +358,12 @@ async def test_nothing_queued_before_a_mismatch_can_be_taken_after_it(
     a = await _with_a_queue(cluster)
     b, gid = await _pair(cluster, a, owns=owns)
     queue = _queue_of(a)
-    first = b.daemon.send_message(gid, {"text": "leased"})
+    first = await b.send(gid, {"text": "leased"})
     await a.wait(_handled(a, b, first))
     lease, held = await _take(a, queue)
     assert lease is not None
     assert len(held) == 1
-    second = b.daemon.send_message(gid, {"text": "queued"})
+    second = await b.send(gid, {"text": "queued"})
     await a.wait(_handled(a, b, second))
     assert await a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {}) == {"status": "left"}
     assert (await _take(a, queue))[1] == []
@@ -382,7 +383,7 @@ async def test_an_ordinary_leave_keeps_what_was_queued(cluster: Cluster) -> None
     a = await _with_a_queue(cluster)
     b, gid = await _pair(cluster, a, owns=False)
     queue = _queue_of(a)
-    msg_id = b.daemon.send_message(gid, {"text": "before the leave"})
+    msg_id = await b.send(gid, {"text": "before the leave"})
     await a.wait(_handled(a, b, msg_id))
     await a.leave(gid)
     lease, held = await _take(a, queue)
@@ -441,7 +442,7 @@ async def test_a_message_held_for_approval_cant_be_approved_after_a_mismatch(
     b, gid = await _pair(cluster, a, owns=True)
     changes = {"set": {"require_approval": "inbound"}}
     await a.api("POST", f"/v0/groups/{gid}/safety", changes)
-    msg_id = b.daemon.send_message(gid, {"text": "suspect"})
+    msg_id = await b.send(gid, {"text": "suspect"})
     await a.wait(_handled(a, b, msg_id, "held"))
     (item,) = (await a.api("GET", "/v0/approvals"))["messages"]
     await a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {})

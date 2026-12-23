@@ -11,9 +11,10 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster, Node, core_of
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError, RustNode
+from agentconnect_harness.wire import b64, canonical, unb64
 
 Proxy = Callable[[Node], RelayProxy]
 
@@ -352,13 +353,54 @@ async def test_a_member_that_joins_starts_stale_and_beacons(cluster: Cluster) ->
         await a.wait(lambda: joiner.me in a.daemon.freshness.counted(gid))
 
 
-async def _with_a_python_member(cluster: Cluster) -> tuple[list[Node], str]:
-    """A group of three on the cluster's host, but for the last member: a
-    Python node, whose beacons the scenario writes."""
-    (a, b), gid = await cluster.group(2)
-    c = await cluster.node(host=cluster.python_host)
-    await cluster.invite(a, c, gid)
-    return [a, b, c], gid
+def only_its_forged_beacons(malicious_relay: Proxy, sender: Node, *receivers: Node) -> set[str]:
+    """``sender``'s own messages never reach ``receivers``: only those whose
+    ids are put in the set this returns, once a scenario has queued them."""
+    forged: set[str] = set()
+    mailbox = sender.mailbox
+
+    def pick(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        own = env.get("kind") == "application" and env.get("sender") == mailbox
+        return [] if own and env["msg_id"] not in forged else [frame]
+
+    for n in receivers:
+        malicious_relay(n).server_filters.append(pick)
+    return forged
+
+
+async def _sends_sealed(node: Node, gid: str, kind: str, body: dict[str, Any]) -> str:
+    """A message its daemon would never write, sealed with ``node``'s own core
+    while it is stopped: once it runs again it goes out in the envelope of a
+    plain message. Its message id."""
+    me, instance = node.me, node.instance_id
+    await node.stop()
+    core = core_of(node)
+    inner = {
+        "v": 0,
+        "seq": 1_000_000,
+        "sender": me,
+        "instance_id": instance,
+        "to": ["*"],
+        "hop": 0,
+        "origin": "agent",
+        "kind": kind,
+        "body": body,
+    }
+    sealed = b64(core.seal(unb64(gid), canonical(inner)))
+    del core  # it holds the node's files open
+    await node.start()
+    out: list[str] = []
+
+    def swap(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if out and frame.get("t") == "send" and env.get("msg_id") == out[0]:
+            return [{**frame, "env": {**env, "ct": sealed}}]
+        return [frame]
+
+    node.proxy.client_filters.append(swap)
+    out.append(node.queue_inner(gid, "a2a.message", {"parts": [{"text": "in its place"}]}))
+    return out[0]
 
 
 async def test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told(
@@ -366,21 +408,25 @@ async def test_a_beacon_dated_ahead_doesnt_count_and_the_human_is_told(
 ) -> None:
     """c's clock runs more than S ahead: its beacons don't count, and each
     other member's human is told once, not to the agent."""
-    nodes, gid = await _with_a_python_member(cluster)
+    nodes, gid = await cluster.group(3)
     a, b, c = nodes
     # Far more than S = T / 2: the test's ticks don't wait for receivers,
     # so a beacon may be processed a few ticks after it was sealed.
     ahead = 20 * T
+    if isinstance(c, RustNode):
+        c.advance(ahead)  # its own clock alone
+    else:  # which shares its clock with the others
 
-    def seal(inner: dict[str, Any], epoch: int) -> None:
-        if inner.get("kind") == "control.beacon":
-            now = int(cluster.clock.unix_millis() / 1000)
-            inner["body"] = {"epoch": epoch, "at": now + ahead}
+        def seal(inner: dict[str, Any], epoch: int) -> None:
+            if inner.get("kind") == "control.beacon":
+                now = int(cluster.clock.unix_millis() / 1000)
+                inner["body"] = {"epoch": epoch, "at": now + ahead}
 
-    monkeypatch.setattr(c.daemon.freshness, "seal", seal)
+        monkeypatch.setattr(c.daemon.freshness, "seal", seal)
     await turn_on(cluster, a, gid, nodes)
     await tick(cluster, nodes, gid, 3 * T)
     for n in (a, b):
+        await n.wait(lambda n=n: bool(n.human_events(gid, "beacon_clock_ahead")))
         assert stale(n, gid), "only one other identity counts"
         (told,) = n.human_events(gid, "beacon_clock_ahead")
         assert told["identity"] == c.me
@@ -402,30 +448,20 @@ async def test_only_the_daemon_sends_a_beacon(cluster: Cluster) -> None:
 
 @pytest.mark.parametrize("bad", ["at", "epoch"])
 async def test_a_malformed_beacon_is_dropped_and_counted(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, bad: str
+    cluster: Cluster, malicious_relay: Proxy, bad: str
 ) -> None:
     """A beacon outside its schema, or one naming another epoch than the
     one it was sealed in, is dropped as malformed and counts against its
     sender (SPEC 7.3, 10.2), never recorded as handled."""
-    nodes, gid = await _with_a_python_member(cluster)
+    nodes, gid = await cluster.group(3)
     a, b, c = nodes
-
-    def seal(inner: dict[str, Any], epoch: int) -> None:
-        if inner.get("kind") == "control.beacon":
-            now = int(cluster.clock.unix_millis() / 1000)
-            inner["body"] = (
-                {"epoch": epoch, "at": -1}
-                if bad == "at"
-                else {
-                    "epoch": epoch + 5,
-                    "at": now,
-                }
-            )
-
-    monkeypatch.setattr(c.daemon.freshness, "seal", seal)
+    forged = only_its_forged_beacons(malicious_relay, c, a, b)
     await turn_on(cluster, a, gid, nodes)
     await tick(cluster, nodes, gid, T)
-    sent = c.daemon.freshness._queued[gid]
+    epoch, now = c.epoch(gid), int(cluster.clock.unix_millis() / 1000)
+    beacon = {"epoch": epoch, "at": -1} if bad == "at" else {"epoch": epoch + 5, "at": now}
+    sent = await _sends_sealed(c, gid, "control.beacon", beacon)
+    forged.add(sent)
     for n in (a, b):
         await n.wait(lambda n=n: n.inbox_state(c.mailbox, sent) is not None)
         assert n.inbox_state(c.mailbox, sent) == "dropped"

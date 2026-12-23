@@ -37,8 +37,8 @@ async def test_a_peers_unfinished_tasks_dont_keep_the_agent_from_another_group(
     agent = AgentServer(executor, "tasks")
     await agent.start()
     try:
-        a = await cluster.node("a", host="daemon")
-        c = await cluster.node("c", host="daemon")
+        a = await cluster.node("a")
+        c = await cluster.node("c")
         b = await a2a_node(cluster, "b", agent)
         busy = await a.create_group("One", "Long tasks")
         other = await c.create_group("Two", "Short questions")
@@ -75,8 +75,8 @@ async def test_a_group_the_agent_is_stuck_in_has_a_way_out(cluster: Cluster, way
     agent = AgentServer(executor, "tasks")
     await agent.start()
     try:
-        a = await cluster.node("a", host="daemon")
-        c = await cluster.node("c", host="daemon")
+        a = await cluster.node("a")
+        c = await cluster.node("c")
         b = await a2a_node(cluster, "b", agent)
         owner = c if way == "the node leaves" else b
         gid = await owner.create_group("Stuck", "Long tasks")
@@ -138,8 +138,8 @@ async def test_a_members_last_message_arrives_though_it_is_gone(
     agent = AgentServer(executor, "tasks")
     await agent.start()
     try:
-        a = await cluster.node("a", host="daemon")
-        c = await cluster.node("c", host="daemon")
+        a = await cluster.node("a")
+        c = await cluster.node("c")
         b = await a2a_node(cluster, "b", agent)
         gid = await b.create_group("Group", "One thing after another")
         await b.idle()
@@ -180,8 +180,8 @@ async def test_a_member_that_went_before_a_restart_holds_nobody_up_after_it(
     agent = AgentServer(executor, "tasks")
     await agent.start()
     try:
-        a = await cluster.node("a", host="daemon")
-        c = await cluster.node("c", host="daemon")
+        a = await cluster.node("a")
+        c = await cluster.node("c")
         b = await a2a_node(cluster, "b", agent)
         gid = await b.create_group("Group", "Gone before a restart")
         await b.idle()
@@ -210,7 +210,7 @@ async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster) ->
     agent = AgentServer(executor, "tasks")
     await agent.start()
     try:
-        c = await cluster.node("c", host="daemon")
+        c = await cluster.node("c")
         b = await a2a_node(cluster, "b", agent)
         gid = await b.create_group("Group", "Gone and back")
 
@@ -227,7 +227,7 @@ async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster) ->
         await cluster.until_passing(lambda: status() == "removed", WAIT)
         await cluster.until_passing(lambda: open_tasks.gone(gid, c.me), WAIT)
         epoch = b.epoch(gid)
-        await c.daemon.accept_invite((await b.create_invite(gid))["url"], rejoin=gid)
+        await c.accept_invite((await b.create_invite(gid))["url"], rejoin=gid)
         await c.wait(lambda: status() == "active")
         await cluster.settle(gid, epoch + 1)
         await c.send(gid, body("wait after the return"), to=[b.me])

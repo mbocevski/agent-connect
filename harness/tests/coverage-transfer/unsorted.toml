@@ -49,6 +49,21 @@ candidates = [
 ]
 note = "The same frames and counts at the node's own dispatch."
 
+["test_mismatch_leave.py::test_a_core_that_cant_be_read_isnt_a_removal"]
+area = "unsorted"
+why = "hosts embedded, daemon"
+status = "covered"
+covered_by = [
+    "runtime/src/node/mismatch_leave/tests.rs::a_core_that_cant_be_read_has_the_leave_tried_later",
+    "runtime/src/node/mismatch_leave/tests.rs::a_removal_the_core_fails_to_keep_for_now_isnt_one_yet",
+]
+candidates = [
+    "harness/tests/test_mismatch_leave.py::test_a_store_that_cant_be_read_ends_no_leave",
+    "runtime/src/node/deliveries/tests.rs::a_group_the_core_cant_read_holds_its_deliveries",
+    "runtime/src/node/joined/tests.rs::a_group_the_core_cant_read_is_recorded_empty",
+]
+note = "The Rust core reads the member list from the group in memory, so it can fail only as the group is loaded (before the removal) or as the merged removal is written (right after it)."
+
 ["test_python_nodes.py::test_a_cluster_a_test_makes_itself_is_of_the_shipped_hosts"]
 area = "unsorted"
 why = "not wired"
