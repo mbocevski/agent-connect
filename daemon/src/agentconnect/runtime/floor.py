@@ -52,7 +52,8 @@ from typing import Any
 
 from agentconnect import log
 from agentconnect.relay import unb64
-from agentconnect.runtime.engine import DaemonError, Engine
+from agentconnect.runtime.engine import Engine
+from agentconnect.runtime.errors import DaemonError
 from agentconnect.schemas import MAX_FLOOR_COUNTER, normalize
 
 LOG = log.get("agentconnect.floor")

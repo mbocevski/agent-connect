@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 import agentconnect_core as ac
 from agentconnect import log
 from agentconnect.relay import b64, unb64
-from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.errors import ApiError, DaemonError
 from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
 
 if TYPE_CHECKING:
@@ -358,10 +358,7 @@ class SuccessionService:
         withdrawn) is :data:`UNCHANGED`, nothing to tell. So is an intent an
         older daemon queued without a pair: the timer then queues the pair
         at the quorum, with its pair, after that pair's own delay."""
-        from agentconnect.runtime.engine import (  # noqa: PLC0415 - import cycle
-            UNCHANGED,
-            DaemonError,
-        )
+        from agentconnect.runtime.engine import UNCHANGED  # noqa: PLC0415 - import cycle
 
         group_id = b64(gid)
         old, new = (intent or {}).get("old_owner"), (intent or {}).get("new_owner")

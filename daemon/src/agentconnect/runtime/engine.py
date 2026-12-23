@@ -133,6 +133,7 @@ from agentconnect.relay import (
     unb64,
 )
 from agentconnect.runtime import ledger as replay
+from agentconnect.runtime.errors import DaemonError
 from agentconnect.runtime.forkwatch import ForkWatch
 from agentconnect.runtime.freshness import FreshnessService
 from agentconnect.runtime.registry import AdapterRegistry
@@ -394,14 +395,6 @@ def _run_to_end(path: str, coro: Coroutine[Any, Any, str]) -> str:
     coro.close()
     msg = f"{path}: a transaction's body suspended"
     raise BodySuspendedError(msg)
-
-
-class DaemonError(Exception):
-    """A local operation failed; ``code`` is a short machine-readable reason."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 def _held_set_aside() -> DaemonError:

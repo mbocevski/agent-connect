@@ -64,7 +64,6 @@ from agentconnect.runtime import ledger as replay
 from agentconnect.runtime.engine import (
     KNOCK_REQUEST_PREFIX,
     PAUSE_RELAY_ERRORS,
-    DaemonError,
     Engine,
     RateLimitedError,
     TransientError,
@@ -75,7 +74,7 @@ from agentconnect.runtime.engine import (
     journal_key,
     new_msg_id,
 )
-from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.errors import ApiError, DaemonError
 from agentconnect.runtime.evaluation import DAY, Decision, decide, still_approves
 from agentconnect.runtime.owner_domains import HISTORY_RETENTION_SECS, OwnerDomainChecks
 from agentconnect.runtime.sas import canonical_identity

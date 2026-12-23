@@ -75,13 +75,13 @@ from agentconnect.runtime.engine import (
     UNCHANGED,
     UPDATE_AFTER_MESSAGES,
     UPDATE_AFTER_SECS,
-    DaemonError,
     Engine,
     ac_identity_key,
     canonical,
     new_msg_id,
     no_winner_key,
 )
+from agentconnect.runtime.errors import DaemonError
 from agentconnect.runtime.mismatch_leave import MismatchLeaves
 from agentconnect.store import GroupRow, MemberRow, OutboxRow
 from agentconnect.tasks import cancel_and_wait

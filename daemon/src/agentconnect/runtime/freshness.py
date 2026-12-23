@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from agentconnect.backoff import Backoff
+from agentconnect.runtime.errors import DaemonError
 
 if TYPE_CHECKING:
     from agentconnect.runtime.engine import Engine
@@ -251,8 +252,6 @@ class FreshnessService:
         f = fields.get("freshness")
         if not isinstance(f, dict) or "anchor" not in f:
             return None
-        from agentconnect.runtime.engine import DaemonError  # noqa: PLC0415 - import cycle
-
         anchor_id = str(f["anchor"])
         if anchor_id == group_id:
             raise DaemonError("bad_request", "a group's freshness can't anchor to the group")
@@ -540,8 +539,6 @@ class FreshnessService:
         last = self._queued.get(group.group_id)
         if last is not None and e.store.outbox_state_of(last) == "queued":
             return
-        from agentconnect.runtime.engine import DaemonError  # noqa: PLC0415 - import cycle
-
         try:
             msg_id = e.send_message(
                 group.group_id, {"epoch": 0, "at": 0}, kind=BEACON, internal=True

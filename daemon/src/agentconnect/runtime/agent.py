@@ -30,8 +30,8 @@ from typing import Any
 
 from agentconnect import log
 from agentconnect.policy import HUMAN_ONLY_KINDS
-from agentconnect.runtime.engine import DaemonError, Engine, new_msg_id
-from agentconnect.runtime.errors import ApiError
+from agentconnect.runtime.engine import Engine, new_msg_id
+from agentconnect.runtime.errors import ApiError, DaemonError
 
 LOG = log.get("agentconnect.agent")
 
