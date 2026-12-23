@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -307,6 +308,39 @@ def test_a_failure_is_named_as_it_happens_under_xdist(project: pytest.Pytester) 
         early.count("FAILED test_a_failure_is_named_as_it_happens_under_xdist.py::test_case[3]")
         == 1
     )
+
+
+# -- no test reaches the OS keyring -----------------------------------------------------
+
+
+_LOOKS_FOR_THE_KEYRING = r"""
+import os, socket, subprocess, sys
+LOOK = '\n'.join([
+    "import os, socket",
+    "name = os.environ['DBUS_SESSION_BUS_ADDRESS'].removeprefix('unix:abstract=')",
+    "with socket.socket(socket.AF_UNIX) as bus:",
+    "    bus.connect(chr(0) + name)",
+    "    assert bus.recv(1) == b''",
+])
+def test_itself(): exec(LOOK)
+def test_between(): pass
+def test_a_child(): subprocess.run([sys.executable, "-c", LOOK], check=True)
+def test_after(): pass
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the guard stands at the D-Bus address")
+def test_a_test_that_looks_for_the_os_keyring_fails_and_finds_none(
+    project: pytest.Pytester,
+) -> None:
+    """Itself or in a process it starts, by the address a keyring client
+    takes: the connection is closed with nothing said, and the test that
+    made it fails, not the one after it."""
+    project.makepyfile(_LOOKS_FOR_THE_KEYRING)
+    result = project.runpytest_subprocess()
+    result.assert_outcomes(passed=4, errors=2)
+    result.stdout.fnmatch_lines_random(["ERROR *::test_itself*", "ERROR *::test_a_child*"])
+    result.stdout.fnmatch_lines(["*the test looked for the OS keyring*"])
 
 
 # -- the core-py binding is the checkout's own ---------------------------------------------

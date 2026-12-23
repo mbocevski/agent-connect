@@ -204,6 +204,13 @@ root. A release always runs it, on the commit being released.
   the relay's tests and the multi-node harness bind `127.0.0.1`.
 - Tests are independent and order-insensitive. No shared mutable state, no
   writes outside a temp directory.
+- **No test reaches the OS keyring.** A node or daemon on the default
+  `keystore = "auto"` keeps its keys in the keyring of whoever runs the
+  tests, so name `file` or hand it a stand-in. On Linux `conftest.py` puts a
+  socket of its own at `DBUS_SESSION_BUS_ADDRESS`, which refuses every
+  connection, and fails the Python test that made one (the first in each process).
+  Nothing stands in the way of the macOS Keychain. The keyring's own
+  round trip runs in a job of its own (`AC_KEYRING_TEST=1`).
 
 ## Determinism
 

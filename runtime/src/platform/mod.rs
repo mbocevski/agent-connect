@@ -48,7 +48,7 @@ pub use open_keystore::{
     FILE as FILE_KEYSTORE, KEYRING as KEYRING_KEYSTORE, pick_keystore, resolve_keystore,
 };
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-pub(crate) use open_keystore::{OpenKeyring, open_keystore_with};
+pub(crate) use open_keystore::{OpenKeyring, open_keystore_with, usable_for};
 pub use pinned::{MemoryPinnedTransport, PinnedRequest, PinnedTransport};
 #[cfg(feature = "native")]
 pub use spawn::TokioSpawn;
