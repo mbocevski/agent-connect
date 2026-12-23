@@ -259,6 +259,13 @@ def identities(node: Node, gid: str) -> set[str]:
     return {m["identity"] for m in info(node, gid)["members"]}
 
 
+def member_and_admin(node: Node, gid: str, who: str) -> tuple[bool, bool]:
+    """Whether ``who`` is a member and whether it is an admin, in one view:
+    the node may go on between two."""
+    seen = info(node, gid)
+    return who in {m["identity"] for m in seen["members"]}, who in seen["policy"]["admins"]
+
+
 # The Python runtime takes the role with a second commit.
 @pytest.mark.hosts("rust")
 @pytest.mark.parametrize(
@@ -285,10 +292,9 @@ async def test_an_owners_removal_takes_member_and_role_together_after_a_crash(
     arm(a, point)
     await a.remove_member(gid, c.me)
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
-    assert (c.me in identities(b, gid), info(b, gid)["policy"]["admins"]) == (False, [b.me])
+    assert member_and_admin(b, gid, c.me) == (False, False)
     await cut_off(a, point)
-    seen = (c.me in identities(a, gid), c.me in info(a, gid)["policy"]["admins"])
-    assert seen in {(True, True), (False, False)}
+    assert member_and_admin(a, gid, c.me) in {(True, True), (False, False)}
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
     await converged([a, b], gid)
     assert a.epoch(gid) == epoch + 1
