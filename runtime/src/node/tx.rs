@@ -525,7 +525,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The body's failure, or the store's: either way it rolled back.
     pub(super) fn transact<R>(
         &self,
-        scope: Option<&str>,
+        scope: Option<&emit::Scope>,
         body: impl FnOnce(&InTx<'_, T, M>) -> Result<R, Failure>,
     ) -> Result<R, Failure> {
         let databases = self.databases().ok_or_else(|| storage("stopped"))?;
@@ -539,7 +539,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let secrets = RefCell::new(Vec::new());
         #[cfg(any(test, feature = "testing"))]
         let after_tx = RefCell::new(None);
-        let saved = scope.map(|scope| self.enter_scope(scope));
+        let causing = scope.map(emit::causing);
         let done = after_commit::transaction(|| {
             databases.store().transaction(|tx| {
                 let t = InTx {
@@ -586,9 +586,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // The body succeeded but the COMMIT failed.
             self.sas_back_to(mark);
         }
-        if let Some(saved) = saved {
-            self.leave_scope(saved);
-        }
+        drop(causing);
         let done = done.map_err(|e| failed.take().unwrap_or_else(|| storage(e)))?;
         #[cfg(any(test, feature = "testing"))]
         if let Some(path) = after_tx.take() {
@@ -911,7 +909,7 @@ pub(super) mod step_tests {
     #[test]
     fn a_failed_step_drops_its_events_and_keeps_the_ones_around_it() {
         let (_dir, node, group) = node();
-        node.transact(Some("probe"), |t| {
+        node.transact(Some(&scope("probe")), |t| {
             raise(t, &group, 1)?;
             let before = told(t);
             let out: Result<(), Failure> = t.step(|| {
@@ -931,6 +929,114 @@ pub(super) mod step_tests {
         );
     }
 
+    /// The effects of the message `msg_id`.
+    fn scope(msg_id: &str) -> emit::Scope {
+        emit::Scope::new("mb", msg_id, emit::Step::Apply)
+    }
+
+    /// Two threads' transactions, one waiting for the other: each one's events
+    /// take their ids from its own scope, in its own order, so a message
+    /// handled again gives the same ids.
+    #[test]
+    fn transactions_at_once_keep_their_own_event_ids() {
+        let (_dir, node, group) = node();
+        let data = Json::Object(Vec::new());
+        for round in 0..50 {
+            let start = std::sync::Barrier::new(2);
+            let ids = &|scope: &emit::Scope| {
+                start.wait();
+                node.transact(Some(scope), |t| {
+                    for _ in 0..4 {
+                        t.emit(Some(&group), "probe", None, &data)?;
+                    }
+                    Ok(told(t))
+                })
+                .unwrap()
+            };
+            let scopes = ["one", "two"].map(|m| scope(&format!("{m}-{round}")));
+            let got = std::thread::scope(|s| {
+                let threads = scopes.each_ref().map(|scope| s.spawn(move || ids(scope)));
+                threads.map(|t| t.join().unwrap())
+            });
+            for (scope, got) in scopes.iter().zip(got) {
+                let mut causes = emit::Causes::default();
+                causes.enter(scope.as_str());
+                let alone: Vec<String> = (0..4)
+                    .map(|_| {
+                        let rng = node.event_rng();
+                        emit::event_id(Some(&group), "probe", None, &data, &mut causes, rng)
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(got, alone, "{scope:?}");
+            }
+        }
+    }
+
+    /// Each message's events are recorded while another message is handled
+    /// again and again beside it: an event with that one's id would be taken
+    /// for one recorded already, and dropped. These are two the human must
+    /// not miss.
+    #[test]
+    fn a_transaction_beside_it_costs_a_message_no_event() {
+        const ROUNDS: i64 = 200;
+        const KINDS: [&str; 2] = ["member_removed", "sas_mismatch"];
+        let (_dir, node, group) = node();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..ROUNDS {
+                    start.wait();
+                    node.transact(Some(&scope("again")), |_| Ok(())).unwrap();
+                }
+            });
+            for round in 0..ROUNDS {
+                start.wait();
+                node.transact(Some(&scope(&format!("message-{round}"))), |t| {
+                    let data = Json::Object(Vec::new());
+                    KINDS
+                        .iter()
+                        .try_for_each(|kind| t.emit(Some(&group), kind, None, &data))
+                })
+                .unwrap();
+            }
+        });
+        let recorded = KINDS.map(|kind| {
+            let sql = format!("SELECT COUNT(*) FROM events WHERE type = '{kind}'");
+            query(&node, &sql)
+        });
+        assert_eq!(recorded, KINDS.map(|_| [[SqlValue::Integer(ROUNDS)]]));
+    }
+
+    /// An event raised outside a transaction, while one raises its own:
+    /// neither waits for what the other holds.
+    #[test]
+    fn events_in_and_outside_a_transaction_dont_block_each_other() {
+        const ROUNDS: usize = 200;
+        let (_dir, node, group) = node();
+        let start = std::sync::Barrier::new(2);
+        let data = Json::Object(Vec::new());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for round in 0..ROUNDS {
+                    start.wait();
+                    let cause = format!("outside-{round}");
+                    node.emit_event(Some(&group), "outside", Some(&cause), &data)
+                        .unwrap();
+                }
+            });
+            for _ in 0..ROUNDS {
+                start.wait();
+                node.transact(Some(&scope("m")), |t| {
+                    t.emit(Some(&group), "inside", None, &data)
+                })
+                .unwrap();
+            }
+        });
+        let outside = "SELECT COUNT(*) FROM events WHERE type = 'outside'";
+        assert_eq!(query(&node, outside), [[SqlValue::Integer(200)]]);
+    }
+
     /// Regression: an event raised in a savepoint that rolled back was
     /// still handed on once the transaction around it committed (the
     /// events worker pulsed for an event no row records). A failed step
@@ -941,7 +1047,7 @@ pub(super) mod step_tests {
         // Recording an event wakes the events worker in the transaction;
         // handing it on after the commit marks it notified and pulses.
         let before = node.pulses();
-        node.transact(Some("probe"), |t| {
+        node.transact(Some(&scope("probe")), |t| {
             let out: Result<(), Failure> = t.step(|| {
                 raise(t, &group, 1)?;
                 Err(failed())
@@ -956,7 +1062,7 @@ pub(super) mod step_tests {
             before,
             "nothing handed on for a rolled-back event"
         );
-        node.transact(Some("probe-kept"), |t| raise(t, &group, 2))
+        node.transact(Some(&scope("probe-kept")), |t| raise(t, &group, 2))
             .unwrap();
         assert_eq!(recorded(&node), [SqlValue::Integer(2)]);
     }
@@ -1107,7 +1213,7 @@ pub(super) mod step_tests {
         let (ran, undone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (delivery, outbox, pulses) =
             (node.delivery_wakes(), node.outbox_wakes(), node.pulses());
-        node.transact(Some("probe"), |t| {
+        node.transact(Some(&scope("probe")), |t| {
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = t.step(|| {
                     then_panic(true, || {
@@ -1142,7 +1248,7 @@ pub(super) mod step_tests {
         assert_eq!(ran.load(Ordering::SeqCst), 0, "its action never runs");
         assert_eq!(undone.load(Ordering::SeqCst), 1, "its undo runs");
         // The same step answering instead keeps its write and its action.
-        node.transact(Some("probe"), |t| {
+        node.transact(Some(&scope("probe")), |t| {
             t.step(|| {
                 then_panic(false, || {
                     t.stored(|tx| crate::store::kv::set(tx, "step_probe", "kept"))?;
@@ -1184,7 +1290,7 @@ pub(super) mod step_tests {
     #[test]
     fn nested_steps_drop_only_what_failed() {
         let (_dir, node, group) = node();
-        node.transact(Some("probe"), |t| {
+        node.transact(Some(&scope("probe")), |t| {
             t.step(|| {
                 raise(t, &group, 1)?;
                 let inner: Result<(), Failure> = t.step(|| {

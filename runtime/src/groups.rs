@@ -2766,6 +2766,8 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
         .collect();
     if !ended.is_empty() && alone_now(host, group_id, &ended)? {
         // As a sole member's own leave, in this commit's transaction.
+        // Once per group is enough for its cause: the group ends here, with
+        // nobody left who could invite this instance back.
         let cause = format!("alone/{group_id}");
         gone(
             host,

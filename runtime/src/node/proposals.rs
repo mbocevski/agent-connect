@@ -46,7 +46,7 @@ impl<'a, T: Transport + 'static, M: Timer + 'static> Proposer<'a, T, M> {
         f: impl FnOnce(&GroupsHost<'_, '_, T, M>) -> Result<R, crate::groups::GroupError>,
     ) -> Result<R, Stop> {
         self.node
-            .transact(Some(group_id), |t: &InTx<'_, T, M>| {
+            .transact(None, |t: &InTx<'_, T, M>| {
                 let host = GroupsHost::new(t);
                 f(&host).map_err(|e| host.failure(group_id, e))
             })

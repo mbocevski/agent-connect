@@ -1044,6 +1044,19 @@ mod tests {
             ),
             [vec![SqlValue::Integer(1)]]
         );
+        // Rejoined, it is told of the next overflow.
+        node.tx(|tx| {
+            tx.execute(
+                "UPDATE groups SET out_of_sync = 0, out_of_sync_reason = NULL",
+                &[],
+            )
+        })
+        .unwrap();
+        let next = json!({"t": "queue_overflow", "group_id": group, "msg_id": "m-next",
+            "epoch": 0, "lost": "handshake"});
+        assert_eq!(crate::receive::dispatch_frame(&node, &next).await, Ok(()));
+        let told = "SELECT COUNT(*) FROM events WHERE type = 'out_of_sync'";
+        assert_eq!(query(&node, told), [[SqlValue::Integer(2)]]);
     }
 
     /// A message that fails alone is recorded as failed and the relay's copy

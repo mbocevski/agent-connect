@@ -344,7 +344,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// refresh, which every merged commit runs first (`after_commit`), as
     /// does the next rollback.
     pub(super) fn refresh_view(&self, group_id: &str) {
-        let refreshed = self.transact(Some(group_id), |t| refresh_view_in(t, group_id));
+        let refreshed = self.transact(None, |t| refresh_view_in(t, group_id));
         if let Err(failure) = refreshed {
             tracing::warn!(
                 group = %crate::log::hid_str(Some(group_id)),

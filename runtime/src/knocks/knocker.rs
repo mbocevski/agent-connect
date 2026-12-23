@@ -142,7 +142,7 @@ pub trait KnockSender: KnockerHost {
     /// `body`'s, or the store's.
     fn apply(
         &self,
-        scope: Option<&str>,
+        scope: Option<&emit::Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure>;
     /// Consume a journal entry (`client.journal_consume`); a failure is
@@ -929,13 +929,7 @@ impl<H: KnockSender> Knocks<H> {
         let sender = sender.map_or_else(|| crate::envelope::inbox_sender(env), str::to_owned);
         let msg_id = env["msg_id"].as_str().unwrap_or_default().to_owned();
         let group_id = b64(gid);
-        let applied = host
-            .store()
-            .transaction(|tx| crate::store::inbox::state(tx, &sender, &msg_id))
-            .map_err(emit::stored)?;
-        if applied.is_none() {
-            self.join_once(knock_id, gid, &group_id, (&sender, &msg_id))?;
-        }
+        self.join_once(knock_id, gid, &group_id, (&sender, &msg_id))?;
         host.journal_consume(&crate::envelope::journal_key(&sender, &msg_id));
         host.failpoint("knock_welcome.after_consume")
             .map_err(|e| failed(&e.to_string()))?;
@@ -949,7 +943,8 @@ impl<H: KnockSender> Knocks<H> {
     /// under `_apply`): the group recorded and read from the core, the
     /// names, the listed peer, the knock joined, the Welcome recorded,
     /// `joined` told, and the capabilities and the Agent Card sent. The
-    /// knock's KeyPackage goes once it committed.
+    /// knock's KeyPackage goes once it committed. A Welcome recorded already
+    /// changes nothing.
     #[allow(clippy::too_many_lines)] // the Python's one body
     fn join_once(
         &self,
@@ -960,11 +955,19 @@ impl<H: KnockSender> Knocks<H> {
     ) -> Result<(), Failure> {
         let host = self.host();
         let core = |e: CoreError| failed(e.kind().as_str());
-        let (name, purpose) = host.group_meta(gid).map_err(core)?;
-        let epoch = host.group_epoch(gid).map_err(core)?;
         let mut forget = None;
-        let scope = format!("{}/apply", crate::envelope::journal_key(sender, msg_id));
+        let scope = emit::Scope::new(sender, msg_id, emit::Step::Apply);
         host.apply(Some(&scope), &mut |t| {
+            let mut applied = false;
+            t.stored(&mut |tx| {
+                applied = crate::store::inbox::state(tx, sender, msg_id)?.is_some();
+                Ok(())
+            })?;
+            if applied {
+                return Ok(());
+            }
+            let (name, purpose) = host.group_meta(gid).map_err(core)?;
+            let epoch = host.group_epoch(gid).map_err(core)?;
             let now = host.now();
             let mut k = None;
             t.stored(&mut |tx| {

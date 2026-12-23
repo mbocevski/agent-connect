@@ -24,6 +24,7 @@ use super::storage::NodeStorage;
 use super::tx::InTx;
 use super::{Databases, Node};
 use crate::emit::Recording;
+use crate::emit::Scope;
 use crate::groups::GroupError;
 use crate::groups::rejoin::{self, Before};
 use crate::inbound::Failure;
@@ -139,7 +140,7 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     /// runs a rejoin ended are put back if it rolls back.
     fn apply(
         &self,
-        scope: Option<&str>,
+        scope: Option<&Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         self.node.transact(scope, |t| body(&NodeJoinTx { t }))

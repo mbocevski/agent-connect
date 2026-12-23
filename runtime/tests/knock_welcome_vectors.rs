@@ -492,7 +492,7 @@ impl KnockSender for Host {
     /// and told once it commits; none of it if the body fails.
     fn apply(
         &self,
-        _: Option<&str>,
+        _: Option<&agentconnect_runtime::emit::Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         let told = std::cell::RefCell::new(Vec::new());

@@ -25,6 +25,7 @@ use std::sync::PoisonError;
 use agentconnect_core::encoding::b64_decode;
 use serde_json::Value;
 
+use crate::emit::{Scope, Step};
 use crate::envelope;
 use crate::expire::WELCOME_WAITING;
 use crate::failed;
@@ -170,8 +171,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         } else {
             envelope::unchecked_sender(env)
         };
-        let cause = format!("{}/failed", envelope::journal_key(&row, &msg_id));
-        self.transact(Some(&cause), |t| {
+        let scope = Scope::new(&row, &msg_id, Step::Failed);
+        let cause = scope.as_str();
+        self.transact(Some(&scope), |t| {
             let recorded = t.stored(|tx| {
                 Ok(match inbox::state(tx, &own, &msg_id)? {
                     Some(state) => Some(state),
@@ -182,7 +184,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 return Ok(state);
             }
             self.record_failed(
-                t, env, &labels, failure, event, joined, checked, &row, &msg_id, &cause,
+                t, env, &labels, failure, event, joined, checked, &row, &msg_id, cause,
             )
         })
     }

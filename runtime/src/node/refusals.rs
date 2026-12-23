@@ -17,7 +17,9 @@
 //!   quota counts as a rule's cap reached (`relay_quota_reached`).
 //!
 //! Each runs in one transaction of its own: the group's row and the events
-//! go together, or not at all. `runtime-group-refusals.json` pins them.
+//! go together, or not at all. None is a scope for the events' ids: a group
+//! can be refused again after a rejoin, and that is another event.
+//! `runtime-group-refusals.json` pins them.
 
 use super::Node;
 use super::api::hosts::ApiHost;
@@ -61,7 +63,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// [`Self::mark_out_of_sync`] in a transaction of its own, for the hosts
     /// that mark a group outside one (the receive path's, the frames' and
-    /// the commits').
+    /// the commits'). Without a `cause` the event can't be told from an
+    /// earlier one by its id: a group out of sync for `reason` already is
+    /// left as it is, and told again only after a rejoin.
     ///
     /// # Errors
     ///
@@ -73,7 +77,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         cause: Option<&str>,
         data: Vec<(String, Json)>,
     ) -> Result<(), Failure> {
-        self.transact(Some(group_id), |t| {
+        self.transact(None, |t| {
+            if cause.is_none()
+                && let Some(group) = t.stored(|tx| groups::get(tx, group_id))?
+                && group.out_of_sync
+                && group.out_of_sync_reason.as_deref() == Some(reason)
+            {
+                return Ok(());
+            }
             Self::mark_out_of_sync(t, group_id, reason, cause, data)
         })
     }
@@ -85,7 +96,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The store's.
     pub(super) fn on_group_refused(&self, group_id: &str, code: &str) -> Result<(), Failure> {
-        self.transact(Some(group_id), |t| {
+        self.transact(None, |t| {
             let Some(group) = t.stored(|tx| groups::get(tx, group_id))? else {
                 return Ok(());
             };
@@ -123,7 +134,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         group_id: &str,
         code: &str,
     ) -> Result<(), Failure> {
-        self.transact(Some(group_id), |t| {
+        self.transact(None, |t| {
             let Some(group) = t.stored(|tx| groups::get(tx, group_id))? else {
                 return Ok(());
             };

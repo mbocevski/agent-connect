@@ -65,7 +65,7 @@ fn set_up(node: &Native, setup: &Value) {
 /// `rejoined`, the refresh, then `tell_rejoined`, in one transaction, as
 /// the join's finishing runs them.
 fn rejoin(node: &Native, group: &str, name: &str, purpose: &str, inviter_name: &str) -> Before {
-    node.transact(Some(group), |t| {
+    node.transact(None, |t| {
         let host = GroupsHost::new(t);
         let fail = |e| host.failure(group, e);
         let before = run_to_end(rejoined(&host, group, name, purpose))
@@ -333,7 +333,7 @@ fn a_roster_that_isnt_a_list_fails_the_rejoin() {
             ]
         ]),
     );
-    let failed = node.transact(Some(&group), |t| {
+    let failed = node.transact(None, |t| {
         let host = GroupsHost::new(t);
         run_to_end(rejoined(&host, &group, "Again", ""))
             .unwrap()
@@ -352,7 +352,7 @@ fn a_mismatch_record_that_cant_be_read_fails_the_rejoin() {
         &node,
         &json!([["INSERT INTO kv (key, value) VALUES (?, 'not json')", [key]]]),
     );
-    let failed = node.transact(Some(&group), |t| {
+    let failed = node.transact(None, |t| {
         let host = GroupsHost::new(t);
         run_to_end(rejoined(&host, &group, "Again", ""))
             .unwrap()

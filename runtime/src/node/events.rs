@@ -3,18 +3,17 @@
 //! worker waits on.
 //!
 //! Each store call is a transaction of its own, as the Python's are outside
-//! a batch. The scope events take their ids from is the node's, as
-//! `Engine._cause` is the engine's; routing a message enters it
-//! (`Engine._causing`).
+//! a batch. The scope events take their ids from is the thread's or the
+//! task's that raises them ([`emit::causing`], [`emit::causing_in`]): the
+//! node's workers run at once, unlike the engine's, whose `_cause` is one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 use agentconnect_core::rng::Rng;
 use tokio::sync::{Notify, watch};
 
 use super::Node;
-use crate::emit::{self, Causes, Recording};
+use crate::emit::{self, Recording, with_causes};
 use crate::inbound::Failure;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
@@ -22,8 +21,6 @@ use crate::store::events;
 
 /// What recording events keeps on the node.
 pub(super) struct EventsState {
-    /// The scope the events being raised take their ids from.
-    causes: Mutex<Causes>,
     /// A one-off event's id randomness.
     pub(super) rng: Rng,
     /// Wakes the events worker (`_event_wake`, N4).
@@ -37,7 +34,6 @@ pub(super) struct EventsState {
 impl EventsState {
     pub(super) fn new(rng: Rng) -> Self {
         Self {
-            causes: Mutex::new(Causes::default()),
             rng,
             wake: Notify::new(),
             pulses: watch::Sender::new(0),
@@ -69,21 +65,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         cause: Option<&str>,
         data: &Json,
     ) -> Result<(), Failure> {
-        let mut causes = self
-            .events
-            .causes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        emit::emit(
-            self,
-            group_id,
-            kind,
-            cause,
-            data,
-            &mut causes,
-            &self.events.rng,
-            None,
-        )
+        with_causes(|causes| {
+            let rng = &self.events.rng;
+            emit::emit(self, group_id, kind, cause, data, causes, rng, None)
+        })
     }
 
     /// Raise `kind` for `group_id` through `host` (the store's side, in a
@@ -103,46 +88,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         data: &Json,
         batch: &mut Vec<emit::Event>,
     ) -> Result<(), Failure> {
-        let mut causes = self
-            .events
-            .causes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        emit::emit(
-            host,
-            group_id,
-            kind,
-            cause,
-            data,
-            &mut causes,
-            &self.events.rng,
-            Some(batch),
-        )
+        with_causes(|causes| {
+            let rng = &self.events.rng;
+            emit::emit(host, group_id, kind, cause, data, causes, rng, Some(batch))
+        })
     }
 
     /// A new random message id: 16 bytes, base64url (`new_msg_id`); none
     /// if the random source fails, never a fixed one.
     pub(super) fn try_new_msg_id(&self) -> Option<String> {
         msg_id_of(self.events.rng.array::<16>())
-    }
-
-    /// Events raised from now take their ids from `scope`
-    /// (`Engine._causing`); returns what to [`Node::leave_scope`] with.
-    pub(super) fn enter_scope(&self, scope: &str) -> Option<(String, u64)> {
-        self.events
-            .causes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .enter(scope)
-    }
-
-    /// Back to the scope [`Node::enter_scope`] replaced.
-    pub(super) fn leave_scope(&self, saved: Option<(String, u64)>) {
-        self.events
-            .causes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .restore(saved);
     }
 
     /// How many times the events worker was woken.

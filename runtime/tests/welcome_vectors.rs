@@ -188,7 +188,7 @@ impl JoinerHost for Host<'_> {
     }
     fn apply(
         &self,
-        _: Option<&str>,
+        _: Option<&agentconnect_runtime::emit::Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         let later = RefCell::new(Vec::new());
