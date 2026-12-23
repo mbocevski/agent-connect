@@ -3165,6 +3165,18 @@ class Store:
             "DELETE FROM succession_votes WHERE expires_at <= ?", (now,)
         ).rowcount
 
+    def forget_unqueued_successions(self) -> None:
+        """Forget each round marked as having its succession commit queued,
+        with none in the outbox. A row whose payload doesn't read might hold
+        one, so its group's mark stays."""
+        self._db.execute(
+            "DELETE FROM kv WHERE key GLOB 'succession/queued/*' AND NOT EXISTS ("
+            "SELECT 1 FROM outbox WHERE state = 'queued' AND kind = 'commit' "
+            "AND group_id = substr(kv.key, length('succession/queued/') + 1) "
+            "AND CASE WHEN json_valid(payload) "
+            "THEN json_extract(payload, '$.intent.type') = 'succession' ELSE 1 END)"
+        )
+
     def next_succession_expiry(self) -> int | None:
         row = self._one("SELECT MIN(expires_at) FROM succession_votes")
         return None if row is None or row[0] is None else int(row[0])

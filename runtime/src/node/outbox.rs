@@ -209,6 +209,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         .map_err(stop_of)
     }
 
+    /// A succession commit failed for good
+    /// (`Engine._succession_failed`), in a transaction of its own: whether
+    /// the human is to hear of it.
+    pub(super) fn outbox_succession_failed(
+        &self,
+        group_id: &str,
+        intent: &Json,
+    ) -> Result<bool, Stop> {
+        self.transact(None, |t| {
+            super::succession::commit_failed(t, group_id, intent)
+        })
+        .map_err(stop_of)
+    }
+
     /// One short transaction of the store, its failure retried.
     pub(super) fn outbox_stored<R>(
         &self,
@@ -487,6 +501,10 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
 
     fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop> {
         self.node.outbox_removal_failed(group_id, identity, code)
+    }
+
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop> {
+        self.node.outbox_succession_failed(group_id, intent)
     }
 
     fn emit<'a>(

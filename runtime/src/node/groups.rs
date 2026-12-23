@@ -849,6 +849,11 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::worker::RowFailedHost
         told.map_err(GroupError::from)
     }
 
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, GroupError> {
+        super::succession::commit_failed(self.t, group_id, intent)
+            .map_err(|f| GroupError::Failed(f.reason))
+    }
+
     fn emit<'r>(
         &'r self,
         group_id: &'r str,

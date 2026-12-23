@@ -163,6 +163,14 @@ impl WorkerHost for Host<'_> {
         Ok(())
     }
 
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop> {
+        self.call(format!(
+            "succession_failed:{group_id}:{}",
+            pyjson::dumps(intent)
+        ));
+        Ok(self.case["succession_heard"].as_bool().unwrap())
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -386,6 +394,9 @@ fn a_turn_fails_an_unreadable_row_or_reports_the_failure() {
         }
         fn sas_send_failed(&self, _: &Json, _: &str) {}
         fn removal_failed(&self, _: &str, _: &str, _: &str) -> Result<(), Stop> {
+            unreachable!()
+        }
+        fn succession_failed(&self, _: &str, _: &Json) -> Result<bool, Stop> {
             unreachable!()
         }
         fn emit<'a>(

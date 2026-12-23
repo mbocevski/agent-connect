@@ -53,6 +53,9 @@ pub const LIFETIME_SECS: i64 = 7 * 86_400;
 pub const DELAY_MIN_SECS: i64 = 30;
 /// The most it waits.
 pub const DELAY_MAX_SECS: i64 = 120;
+/// The longest a daemon whose succession commit failed for good waits before
+/// it commits it again: its delay doubles with each failure in the round.
+pub const RETRY_MAX_SECS: i64 = 3600;
 /// Votes taken from one sender a minute: they don't go through the safety
 /// policy's per-sender rates.
 pub const VOTES_PER_MINUTE: usize = 10;
@@ -352,6 +355,10 @@ fn due_key(group_id: &str) -> String {
     format!("succession/due/{group_id}")
 }
 
+fn failed_key(group_id: &str) -> String {
+    format!("succession/failed/{group_id}")
+}
+
 /// Whether this daemon is an admin and not the owner (`_admin`).
 fn admin(policy: &Json, me: &str) -> bool {
     let owner = matches!(policy.get("owner"), Some(Json::String(o)) if o == me);
@@ -640,7 +647,9 @@ pub fn quorum(
 /// (the group timer). `own` is the pair this human's vote was for, if it
 /// was this human's: only that pair's quorum skips the delay, the old
 /// owner's window to show presence, so a vote for one candidate never
-/// hurries another's succession (`_on_quorum_change`).
+/// hurries another's succession. It skips the wait after a failed commit
+/// too, and starts the count of failures over, so the human hears whether
+/// this one lands (`_on_quorum_change`).
 fn on_quorum_change(
     h: &dyn SuccessionHost,
     tx: &mut dyn Tx,
@@ -658,6 +667,9 @@ fn on_quorum_change(
     let round = round_of(&policy)?;
     match own {
         Some(want) if reached.iter().any(|(p, _)| is(p, want)) => {
+            if !queued(tx, group_id, round)? {
+                kv_delete(tx, &failed_key(group_id))?;
+            }
             queue(h, tx, group_id, round, want)
         }
         _ => {
@@ -671,7 +683,15 @@ fn same_round(row: Option<&Json>, round: i64) -> bool {
     matches!(row.and_then(|r| r.get("round")), Some(Json::Number(n)) if n.as_i64() == Some(round))
 }
 
-/// Queue the succession commit of `pair`, once per round: the commit
+/// Whether a succession commit is queued in `round` (`_queued`).
+fn queued(tx: &dyn Tx, group_id: &str, round: i64) -> Result<bool, StorageError> {
+    Ok(same_round(
+        kv_json(tx, &queued_key(group_id))?.as_ref(),
+        round,
+    ))
+}
+
+/// Queue the succession commit of `pair`, one at a time in a round: it
 /// carries only that pair's votes ([`commit_votes`], `_queue`).
 fn queue(
     h: &dyn SuccessionHost,
@@ -680,8 +700,7 @@ fn queue(
     round: i64,
     (old, new): (&str, &str),
 ) -> Result<(), StorageError> {
-    let key = queued_key(group_id);
-    if same_round(kv_json(tx, &key)?.as_ref(), round) {
+    if queued(tx, group_id, round)? {
         return Ok(());
     }
     let row = object(vec![
@@ -689,11 +708,12 @@ fn queue(
         ("old_owner", text(old)),
         ("new_owner", text(new)),
     ]);
-    kv::set(tx, &key, &pyjson::dumps(&row))?;
+    kv::set(tx, &queued_key(group_id), &pyjson::dumps(&row))?;
     let intent = object(vec![
         ("type", text("succession")),
         ("old_owner", text(old)),
         ("new_owner", text(new)),
+        ("round", int(round)),
     ]);
     h.enqueue_commit(tx, group_id, &intent)
 }
@@ -724,19 +744,12 @@ pub fn check(
         kv_delete(tx, &key)?;
         return Ok(None);
     }
-    if same_round(kv_json(tx, &queued_key(group_id))?.as_ref(), round) {
+    if queued(tx, group_id, round)? {
         return Ok(None);
     }
     let due_row = kv_json(tx, &key)?;
     let current = same_round(due_row.as_ref(), round);
-    // A row an older daemon kept (one due time for the whole group) keeps
-    // nothing: it is rewritten with each pair's own due time.
-    let mut kept: Vec<(String, i64)> = Vec::new();
-    if current && let Some(Json::Object(members)) = due_row.as_ref().and_then(|r| r.get("due")) {
-        for (name, v) in members {
-            kept.push((name.clone(), integer(Some(v), &key)?));
-        }
-    }
+    let kept = dues(due_row.as_ref(), round, &key)?;
     let now = h.now();
     let delay = commit_delay(group_id, round, &h.instance_id_hex());
     // Only the pairs at the quorum now: one that falls below it starts over
@@ -754,14 +767,7 @@ pub fn check(
         .collect();
     let same = kept.len() == dues.len() && dues.iter().all(|d| kept.contains(d));
     if !current || !same {
-        let row = object(vec![
-            ("round", int(round)),
-            (
-                "due",
-                Json::Object(dues.iter().map(|(k, d)| (k.clone(), int(*d))).collect()),
-            ),
-        ]);
-        kv::set(tx, &key, &pyjson::dumps(&row))?;
+        keep_dues(tx, &key, round, &dues)?;
     }
     for (((old, new), _), (_, due)) in reached.iter().zip(&dues) {
         if now >= *due {
@@ -770,6 +776,98 @@ pub fn check(
         }
     }
     Ok(dues.iter().map(|(_, d)| *d).min())
+}
+
+/// Each pair's due time in a kept `succession/due` row, for `round`: none
+/// for no row, another round's, or a row an older daemon kept (one due time
+/// for the whole group), which is rewritten with each pair's own (`_dues`).
+fn dues(row: Option<&Json>, round: i64, key: &str) -> Result<Vec<(String, i64)>, StorageError> {
+    let mut kept = Vec::new();
+    if same_round(row, round)
+        && let Some(Json::Object(members)) = row.and_then(|r| r.get("due"))
+    {
+        for (name, v) in members {
+            kept.push((name.clone(), integer(Some(v), key)?));
+        }
+    }
+    Ok(kept)
+}
+
+fn keep_dues(
+    tx: &mut dyn Tx,
+    key: &str,
+    round: i64,
+    dues: &[(String, i64)],
+) -> Result<(), StorageError> {
+    let due = dues.iter().map(|(k, d)| (k.clone(), int(*d))).collect();
+    let row = object(vec![("round", int(round)), ("due", Json::Object(due))]);
+    kv::set(tx, key, &pyjson::dumps(&row))
+}
+
+/// The succession commit queued with `intent` failed for good. While its
+/// round lasts, its pair is committed again after this daemon's delay, twice
+/// as long after each further failure in the round (at most
+/// [`RETRY_MAX_SECS`]), if its votes still reach the quorum then ([`check`]).
+/// Nothing is left to do once its round ended: another succession landed, or
+/// the owner is there. Whether the human is to hear of it: of the first
+/// failure in a round, not of each try (`commit_failed`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn commit_failed(
+    h: &dyn SuccessionHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    intent: &Json,
+) -> Result<bool, StorageError> {
+    let (_, policy) = policy(h, group_id)?;
+    let round = round_of(&policy)?;
+    // An intent an older daemon queued names no round: this one's.
+    if intent.get("round").is_some() && !same_round(Some(intent), round) {
+        return Ok(false);
+    }
+    let key = failed_key(group_id);
+    let failed = kv_json(tx, &key)?;
+    let tries = if same_round(failed.as_ref(), round) {
+        integer(failed.as_ref().and_then(|r| r.get("tries")), &key)?
+    } else {
+        0
+    };
+    // The shift is bounded: the delay is at its longest long before.
+    let delay = commit_delay(group_id, round, &h.instance_id_hex()) << tries.clamp(0, 16);
+    let at = h.now().saturating_add(delay.min(RETRY_MAX_SECS));
+    let row = object(vec![
+        ("round", int(round)),
+        ("tries", int(tries.saturating_add(1))),
+    ]);
+    kv::set(tx, &key, &pyjson::dumps(&row))?;
+    let key = due_key(group_id);
+    let mut dues = dues(kv_json(tx, &key)?.as_ref(), round, &key)?;
+    if let (Some(Json::String(old)), Some(Json::String(new))) =
+        (intent.get("old_owner"), intent.get("new_owner"))
+    {
+        let name = format!("{old} {new}");
+        match dues.iter_mut().find(|(k, _)| *k == name) {
+            Some((_, due)) => *due = at,
+            None => dues.push((name, at)),
+        }
+    }
+    keep_dues(tx, &key, round, &dues)?;
+    kv_delete(tx, &queued_key(group_id))?;
+    h.wake_groups();
+    Ok(tries == 0)
+}
+
+/// After a restart: a round marked as having its commit queued, with none in
+/// the outbox, is free again. A crash after the commit failed and before
+/// [`commit_failed`] leaves it so (`recover`).
+///
+/// # Errors
+///
+/// The store's.
+pub fn recover(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    store::forget_unqueued(tx)
 }
 
 /// When the next kept vote expires: the timer purges it then
@@ -902,7 +1000,8 @@ pub fn after_commit(
     h.transaction(&mut |tx| {
         valid_votes(h, tx, group_id)?;
         kv_delete(tx, &due_key(group_id))?;
-        kv_delete(tx, &queued_key(group_id))
+        kv_delete(tx, &queued_key(group_id))?;
+        kv_delete(tx, &failed_key(group_id))
     })
 }
 

@@ -610,6 +610,11 @@ lost, and the agent can neither vote nor see a vote.
   checks the votes again before it accepts the commit. When the owner changes
   this way, each member's human gets an `owner_succeeded` event naming the
   voters whose votes the commit carried.
+- **If the commit fails** (the relay refuses it, say), you get `commit_failed`
+  with `intent` `succession`, and your daemon tries again while the votes still
+  reach the quorum: first after 30 to 120 seconds, then after twice as long
+  each time, up to an hour. `status` shows when. You hear of the first failure
+  only. Voting again commits at once, and you hear of it if that fails too.
 - **Votes end** when the owner commits anything: an owner that is still
   there runs `group succession present`, which changes nothing but the
   round. An admin withdraws its own votes with `withdraw`. Commits by other
@@ -643,7 +648,7 @@ identity of the member that made the commit.
 | `removed` | `by` | This instance was removed. |
 | `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
-| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession). `code` is `not_permitted` when the core refused it as it was built. |
+| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. |
 
 Three more events go to the human token only, never to the agent:
 
