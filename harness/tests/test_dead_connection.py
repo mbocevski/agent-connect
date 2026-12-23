@@ -27,6 +27,9 @@ async def test_a_node_notices_a_connection_that_went_silent(
     (a, b), gid = await group(2)
     await a.send(gid, {"text": "before"})
     assert await b.wait_texts(gid, 1) == ["before"]
+    # The relay has said that it took it: until then a sends it again on the
+    # next connection.
+    await a.idle()
     sent: list[str] = []  # the message ids of a's messages the proxy passed on
 
     def record(frame: Frame) -> list[Frame]:
