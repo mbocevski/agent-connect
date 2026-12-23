@@ -186,6 +186,15 @@ fn refused() -> Vec<(&'static str, &'static str, Shown)> {
             "it isn't for the relay's host name",
             own("other.example.org", |_| {}),
         ),
+        // `CN` names the host, and there is no `subjectAltName`.
+        (
+            "wrong_host",
+            "it isn't for the relay's host name",
+            own("127.0.0.1", |p| {
+                p.subject_alt_names.clear();
+                p.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+            }),
+        ),
         (
             "ca_as_server",
             "it is a CA's certificate",
