@@ -28,8 +28,7 @@ use crate::store::{groups, held, inbox, invites, knocks, kv, outbox};
 
 use super::super::events::{flags, hidden};
 
-/// How long the relay keeps a mailbox's messages (`MAILBOX_TTL_SECS`, 7 days).
-pub const MAILBOX_TTL_SECS: i64 = 7 * 86_400;
+pub use crate::retention::MAILBOX_TTL_SECS;
 /// From how long offline the status warns (`OFFLINE_WARN_SECS`, 5 days).
 pub const OFFLINE_WARN_SECS: i64 = 5 * 86_400;
 /// The `kv` key of when this instance last read its mailbox (`LAST_ONLINE`).

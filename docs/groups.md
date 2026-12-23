@@ -202,6 +202,12 @@ full in its view, and an approval is refused with `409 removal_pending`
 instead: the request stays pending, and approving again once the removal
 is merged succeeds.
 
+A joiner whose clock runs more than 30 seconds ahead of the inviter's can
+give up on an expiring invite before the inviter's last Welcome. Its join
+then ends as expired, while the inviter's view shows it as a member. To
+repair that, remove the member, then send it a new invite. A new invite
+alone fails while the member is still in the group.
+
 A group made by approving a knock is the agent's only once the knocker is
 in ([discovery.md](discovery.md)). Until then the agent token can't tell it
 exists: its status doesn't count it, and every route that takes a group
@@ -256,7 +262,7 @@ N − 1 others.
   else is treated as codes that differ: an attacker in the middle uses
   instance ids of its own. That includes a member that left the group, or
   was removed, after the code appeared: it has no instances in your view.
-  And a comparison your daemon has already forgotten (20 minutes after it
+  And a comparison your daemon has already forgotten (30 minutes after it
   started), for 7 days after: it still knows which member it was with. If it
   doesn't know the comparison at all (a restart since), `verify` says so and
   offers the mismatch action; nothing is left without your answer.

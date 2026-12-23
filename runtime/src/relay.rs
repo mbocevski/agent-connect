@@ -187,7 +187,7 @@ impl Room<'_> {
     }
 }
 /// The challenge nonce's length (SPEC §8.2).
-pub const NONCE_LEN: usize = 32;
+pub use agentconnect_core::identity::RELAY_NONCE_LEN as NONCE_LEN;
 /// How far ahead of the clock a REST `ts` may run before it is reset.
 pub const REST_TS_LEAD_SECS: u64 = 60;
 /// The longest wait a restarting relay may ask for before one signed retry.

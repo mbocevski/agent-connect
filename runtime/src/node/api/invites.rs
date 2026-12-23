@@ -40,9 +40,8 @@ fn flag(body: &Json, key: &str) -> Option<bool> {
     }
 }
 
-/// The longest an invite may last, in seconds: the core's (`MAX_TTL`,
-/// SPEC 4.3).
-const MAX_TTL_SECS: i64 = 7 * 86_400;
+/// The longest an invite may last, in seconds (SPEC 4.3).
+use crate::invites::INVITE_MAX_TTL_SECS as MAX_TTL_SECS;
 
 /// `_int(body, key, default)`: an integer, never a bool. One past an
 /// `i64` (Python's has no bound) is held as the nearest one, past any

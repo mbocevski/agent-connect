@@ -10,6 +10,8 @@ use crate::identity::parse_identity;
 
 /// Maximum group size (relay default, SPEC §8.3).
 pub const MAX_GROUP_SIZE: u32 = 50;
+/// A new group's `loop_guard.max_agent_turns` (SPEC §9.1).
+pub const DEFAULT_MAX_AGENT_TURNS: u32 = 20;
 /// Maximum `loop_guard.max_agent_turns` (SPEC §9.1).
 pub const MAX_AGENT_TURNS: u32 = 100;
 /// Bounds of `freshness.interval` (`T`, seconds; ADR-009).
@@ -264,7 +266,7 @@ impl GroupPolicy {
             floor_pinned: false,
             floor_moderator: None,
             loop_guard: LoopGuard {
-                max_agent_turns: 20,
+                max_agent_turns: DEFAULT_MAX_AGENT_TURNS,
             },
             freshness: None,
             succession: None,

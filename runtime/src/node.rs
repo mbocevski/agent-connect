@@ -134,10 +134,7 @@ pub(crate) mod test_support;
 mod tier;
 mod tx;
 
-/// The supervisor's backoff after a worker ended, 1 s up to 60 s
-/// (`Engine._supervised`).
-const SUPERVISOR_BASE: f64 = 1.0;
-const SUPERVISOR_CAP: f64 = 60.0;
+use crate::runner::{SUPERVISOR_BASE, SUPERVISOR_CAP};
 
 /// What a node is opened with, besides its config (the Python's
 /// `Options`).

@@ -1605,11 +1605,12 @@ def _scripted_commit(case: dict[str, Any], n: int) -> dict[str, Any]:
     if n == 0:
         return add
     if n == 1:
-        # The deadline is the expiry plus the grace, less the margin.
-        return {**add, "invite_expires": START - 560}
+        # The deadline is the expiry plus the grace, less the margin: 30 s
+        # after the expiry. A second before it, the Welcome still goes.
+        return {**add, "invite_expires": START - 29}
     if n == 3:
         # Exactly at the deadline: too late, not sent.
-        return {**add, "invite_expires": START - 540}
+        return {**add, "invite_expires": START - 30}
     if n in (4, 5):
         # The relay refuses the Welcome for now: the send rate pauses the
         # outbox, and the Welcome goes again until the deadline. A full quota

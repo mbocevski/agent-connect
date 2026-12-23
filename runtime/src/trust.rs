@@ -36,7 +36,7 @@ use crate::tier::restricted_limits;
 /// still get groups.
 pub const DAILY_CONNECTIONS_CEILING: i64 = 80;
 /// The longest purpose, in characters.
-pub const MAX_PURPOSE_CHARS: usize = 500;
+pub use agentconnect_core::policy::MAX_PURPOSE_CHARS;
 /// The caps that count connections.
 pub const CAP_LIMITS: [&str; 3] = ["new_per_hour", "new_per_day", "open_at_once"];
 /// The order rules are tried in, from the most specific anchor to the least

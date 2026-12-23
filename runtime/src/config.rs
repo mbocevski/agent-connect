@@ -20,9 +20,11 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use agentconnect_core::encoding::b64;
+use agentconnect_core::listing::MAX_DIRECTORY_KEYS;
 use serde_json::{Map, Value, json};
 
 use crate::policy::{KNOBS, Settings};
+use crate::retention::{DEFAULT_EVENT_RETENTION_DAYS, MAX_EVENT_RETENTION_DAYS};
 
 /// The config's environment: `AC_RELAY_URL`, `AC_RELAY_HOST`,
 /// `AC_DATA_DIR`, the XDG homes and `HOME`.
@@ -44,10 +46,10 @@ pub const KEYSTORES: [&str; 3] = ["auto", "keyring", "file"];
 /// The adapters a group may deliver to (`daemon.adapters`).
 pub const ADAPTER_NAMES: [&str; 4] = ["webhook", "sse", "mcp", "a2a"];
 const MIN_DOOR_LIFETIME_SECS: i64 = 7200;
-const MAX_DIRECTORY_KEYS: usize = 2;
 const MAX_OUTGOING_KNOCKS: i64 = 8;
 const MAX_KNOCKS_PER_HOUR: i64 = 20;
-const MAX_PENDING_KNOCKS_PER_DOOR: i64 = 32;
+#[allow(clippy::cast_possible_wrap)] // far below i64::MAX
+const MAX_PENDING_KNOCKS_PER_DOOR: i64 = crate::policy::MAX_PENDING_KNOCKS as i64;
 pub(crate) const MAX_KNOCKS_OPENED_PER_MINUTE: i64 = 10;
 const DEFAULT_KNOCK_FAILURES_PER_HOUR: i64 = 10;
 pub(crate) const MAX_KNOCK_FAILURES_PER_HOUR: i64 = 100;
@@ -58,8 +60,6 @@ const MAX_PENDING_JOINS_PER_INVITE: i64 = 32;
 const MAX_FAILED_JOINS_PER_INVITE: i64 = 16;
 const MIN_LEAVE_TIMEOUT_SECS: i64 = 3600;
 const MAX_LEAVE_TIMEOUT_SECS: i64 = 7 * 86_400;
-const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
-const MAX_EVENT_RETENTION_DAYS: i64 = 365;
 const MAX_CONTEXT_MESSAGES: i64 = 100;
 const MAX_AUDIT_RETENTION_DAYS: i64 = 365;
 pub(crate) const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 30;

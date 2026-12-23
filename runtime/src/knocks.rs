@@ -37,7 +37,7 @@ pub const INSPECT_CACHE_SECS: i64 = 600;
 /// The most inspected listings kept for a knock.
 pub const MAX_INSPECTED: usize = 32;
 /// A door's HPKE public key, in bytes.
-pub const DOOR_KEY_LEN: usize = 1216;
+pub use agentconnect_core::knock::DOOR_KEY_LEN;
 /// What a knock request's id is derived with.
 pub const REQUEST_ID_INFO: &[u8] = b"agentconnect/knock-request";
 /// What a knock request's id starts with (`KNOCK_REQUEST_PREFIX`).

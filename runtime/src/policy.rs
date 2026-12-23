@@ -45,6 +45,14 @@ pub const NON_CONTENT_KINDS: [&str; 8] = [
 ];
 /// The values of `require_approval`.
 pub const APPROVAL_MODES: [&str; 4] = ["off", "inbound", "outbound", "both"];
+/// The settings' defaults that are also read where a stored setting is
+/// missing: `violation_threshold`, `violation_window_secs` and
+/// `transcript_retention_days`.
+pub const DEFAULT_VIOLATION_THRESHOLD: i64 = 10;
+/// See [`DEFAULT_VIOLATION_THRESHOLD`].
+pub const DEFAULT_VIOLATION_WINDOW_SECS: i64 = 600;
+/// See [`DEFAULT_VIOLATION_THRESHOLD`].
+pub const DEFAULT_TRANSCRIPT_RETENTION_DAYS: i64 = 7;
 /// SPEC §6.6.3 step 7: waiting knocks per door, at most.
 pub const MAX_PENDING_KNOCKS: u64 = 32;
 
@@ -402,10 +410,19 @@ impl Default for Settings {
             ("max_held_bytes", Value::from(8 * 1024 * 1024)),
             ("max_held_bytes_per_sender", Value::from(1024 * 1024)),
             ("task_approval_window_secs", Value::from(600)),
-            ("violation_threshold", Value::from(10)),
-            ("violation_window_secs", Value::from(600)),
+            (
+                "violation_threshold",
+                Value::from(DEFAULT_VIOLATION_THRESHOLD),
+            ),
+            (
+                "violation_window_secs",
+                Value::from(DEFAULT_VIOLATION_WINDOW_SECS),
+            ),
             ("transcript", Value::from(false)),
-            ("transcript_retention_days", Value::from(7)),
+            (
+                "transcript_retention_days",
+                Value::from(DEFAULT_TRANSCRIPT_RETENTION_DAYS),
+            ),
             ("transcript_max_rows", Value::from(10_000)),
             ("transcript_max_rows_per_sender", Value::from(1000)),
             ("transcript_max_group_bytes", Value::from(16 * 1024 * 1024)),

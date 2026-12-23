@@ -41,7 +41,8 @@ use crate::trust::{
 /// The inner message kind.
 pub const KIND: &str = "control.introduction";
 /// An introduction this daemon sends is valid this long.
-pub const LIFETIME_SECS: i64 = 3600;
+#[allow(clippy::cast_possible_wrap)] // far below i64::MAX
+pub const LIFETIME_SECS: i64 = agentconnect_core::introduction::MAX_INTRODUCTION_SECS as i64;
 /// The ledger keeps each entry this long after it expires.
 pub const LEDGER_GRACE_SECS: i64 = 300;
 /// A knock may be this much older than the introduction that matches it.

@@ -26,15 +26,16 @@ use crate::tokens::Human;
 use crate::welcome::JoinTx;
 
 /// A knock lapses `ts` + this (SPEC 6.6.4, `LAPSE_SECS`).
-pub const LAPSE_SECS: i64 = 3_600;
+#[allow(clippy::cast_possible_wrap)] // far below i64::MAX
+pub const LAPSE_SECS: i64 = agentconnect_core::knock::KNOCK_LIFETIME_SECS as i64;
 /// A queued knock this close to its lapse isn't sent (`SEND_STALE_SECS`).
 pub const SEND_STALE_SECS: i64 = 300;
 /// One knock per door and sender in 10 minutes (SPEC 8.3,
 /// `DOOR_REPEAT_SECS`).
 pub const DOOR_REPEAT_SECS: i64 = 600;
 const HOUR_SECS: i64 = 3_600;
-/// Where the owner domain this daemon's knocks claim is kept (`CLAIM_KEY`).
-pub const CLAIM_KEY: &str = "knock/owner_domain";
+/// Where the owner domain this daemon's knocks claim is kept.
+pub use crate::knocks::CLAIM_KEY;
 
 /// What sending a knock needs from the runtime besides its lookups.
 pub trait KnockSender: KnockerHost {

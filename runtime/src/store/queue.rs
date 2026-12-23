@@ -19,9 +19,7 @@ use crate::pyjson::{self, Json};
 use crate::store::bad;
 use crate::store::inbox::STORED_DEPTH;
 
-/// How many ids of finished items `handled` keeps
-/// (`agentconnect.store.HANDLED_KEEP`).
-pub const HANDLED_KEEP: i64 = 50_000;
+pub use crate::retention::HANDLED_KEEP;
 
 /// Whose feed: the main agent's or the restricted tier's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

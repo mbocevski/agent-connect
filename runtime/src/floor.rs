@@ -42,9 +42,9 @@ pub const FLOOR_KIND: &str = "control.floor";
 /// core's `MAX_PAST_EPOCHS`, the relay's one-epoch grace window, SPEC §8.3).
 pub const PAST_EPOCHS: u64 = 1;
 
-/// The longest identity an `addressee` list may name and still trigger
-/// (the Python engine's `MAX_ID_LEN`), in characters.
-pub const MAX_ID_LEN: usize = 64;
+/// The longest identity an `addressee` list may name and still trigger,
+/// in characters.
+pub use crate::envelope::MAX_ID_LEN;
 
 /// The key a register write is ordered by.
 ///

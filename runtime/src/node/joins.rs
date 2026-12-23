@@ -40,7 +40,7 @@ use crate::trust::Introduced;
 
 /// A group's size (SPEC §8.3, `MAX_INSTANCES`): what a policy without
 /// `max_members` allows.
-const MAX_INSTANCES: i64 = 50;
+const MAX_INSTANCES: i64 = agentconnect_core::policy::MAX_GROUP_SIZE as i64;
 
 /// How many more instances `group_id` admits (`GroupService.room`), or
 /// `None` for a group that isn't active: its policy's `max_members` (a

@@ -47,7 +47,7 @@ use crate::tier;
 
 /// The loop guard's limit when the group's policy names none
 /// (`_max_turns`).
-const DEFAULT_MAX_TURNS: u64 = 20;
+const DEFAULT_MAX_TURNS: u64 = agentconnect_core::policy::DEFAULT_MAX_AGENT_TURNS as u64;
 
 /// The reason a decision the safety policy couldn't make is dropped with;
 /// the message fails on what failed, so it is never recorded.

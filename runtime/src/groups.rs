@@ -724,7 +724,7 @@ pub fn returned<H: PolicyHost + ?Sized>(
 
 /// The most instance ids a removal names (`MAX_INSTANCES`, SPEC 8.3: the
 /// group size).
-pub const MAX_INSTANCES: usize = 50;
+pub const MAX_INSTANCES: usize = agentconnect_core::policy::MAX_GROUP_SIZE as usize;
 
 /// Whether `id` is an instance id: exactly 16 lowercase hex characters.
 /// The Python runtime's pattern also takes one with a trailing newline

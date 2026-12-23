@@ -621,14 +621,14 @@ pub const HINTED_KINDS: [&str; 4] = [
     "a2a.task_artifact",
     "a2a.task_cancel",
 ];
-/// Kinds only the human may send (`HUMAN_ONLY_KINDS`).
-pub const HUMAN_ONLY_KINDS: [&str; 1] = ["control.resume"];
+/// Kinds only the human may send.
+pub use crate::policy::HUMAN_ONLY_KINDS;
 /// SPEC 7.2: the most members an `addressee` may name, at most the group's
 /// size (`MAX_ADDRESSEE`).
-pub const MAX_ADDRESSEE: usize = 50;
+pub const MAX_ADDRESSEE: usize = agentconnect_core::policy::MAX_GROUP_SIZE as usize;
 /// SPEC 7.2: the most message ids a `reply_to` may name (`MAX_REPLY_TO`).
 pub const MAX_REPLY_TO: usize = 16;
-const INSTANCE_ID_RULE: &str = "must be an instance id: 16 lowercase hex characters";
+pub(crate) const INSTANCE_ID_RULE: &str = "must be an instance id: 16 lowercase hex characters";
 
 /// Why a message wasn't queued: the caller's answer (`DaemonError`), or the
 /// run stopped.
@@ -1572,13 +1572,10 @@ pub fn queue_message<H: QueueHost + ?Sized>(
     Ok((msg_id, "queued"))
 }
 
-/// The longest id a message may name (`MAX_ID_LEN`), in characters.
-const MAX_ID_LEN: usize = 64;
-
-/// A short string, as `_short_str` checks one: 1 to [`MAX_ID_LEN`]
+/// A short string, as `_short_str` checks one: 1 to [`MAX_ID_LEN`](crate::envelope::MAX_ID_LEN)
 /// characters.
 fn short_str(s: &str) -> bool {
-    (1..=MAX_ID_LEN).contains(&s.chars().count())
+    (1..=crate::envelope::MAX_ID_LEN).contains(&s.chars().count())
 }
 
 #[cfg(test)]

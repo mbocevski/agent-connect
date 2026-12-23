@@ -29,7 +29,9 @@ pub const ADD_MARGIN_SECS: i64 = 60;
 
 /// How long after its `ts` a knocker waits for its Welcome (`GIVE_UP_SECS`,
 /// SPEC 6.6.6: the knock's lifetime and the clock skew it allows).
-pub const GIVE_UP_SECS: i64 = 3_900;
+#[allow(clippy::cast_possible_wrap)] // far below i64::MAX
+pub const GIVE_UP_SECS: i64 = (agentconnect_core::knock::KNOCK_LIFETIME_SECS
+    + agentconnect_core::knock::KNOCK_FUTURE_SECS) as i64;
 
 /// The failpoint between the core's new group and its rows.
 const AFTER_GROUP: &str = "knock_approve.after_group";

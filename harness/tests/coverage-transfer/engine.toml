@@ -343,6 +343,7 @@ why = "not wired"
 status = "covered"
 covered_by = [
     "runtime/tests/send_commit_vectors.rs::a_commit_is_built_sent_and_confirmed_as_the_python_does",
+    "runtime/src/node/commits.rs::a_welcome_the_joiner_no_longer_waits_for_isnt_sent",
     "runtime/src/node/commits.rs::the_join_add_hooks_do_what_the_python_does",
 ]
 candidates = [
