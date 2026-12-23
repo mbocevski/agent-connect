@@ -2037,6 +2037,8 @@ def differential_cases() -> list[dict[str, Any]]:
     for u in [
         "wss://user:pw%40relay.example.org",
         "wss://user:pw%2540relay.example.org",
+        "wss://user%3Apw%40relay.example.org",
+        "wss://[fe80::1%25eth0]:8443",
         "wss://user:pw/x%40relay.example.org",
         "wss://user:pw#\uff20relay.example.org",
         "wss://user:pw/relay.example.org",
@@ -2047,6 +2049,8 @@ def differential_cases() -> list[dict[str, Any]]:
         "user:pw@relay.example.org",
         "relay.example.org/x?t=a",
         "user:pw%40relay.example.org",
+        "user%3Apw%40relay.example.org",
+        "[fe80::1%eth0]",
     ]:
         out.append(case(f"relay host, hidden: {u!r}", {"relay": {"host": u}}))
         out.append(case(f"directory host, hidden: {u!r}", {"directory": [{"host": u}]}))

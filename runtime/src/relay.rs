@@ -429,7 +429,8 @@ fn loopback(host: &str) -> bool {
 /// `url` is `secure://host…`, or `plain://host…` with a loopback host (as
 /// `agentconnect.config` requires of a relay URL): never plain text to a
 /// relay off this machine. A URL with a user name or password is refused, as
-/// neither would be sent, and so is one with an `@` anywhere.
+/// neither would be sent, and so is one with an `@` anywhere, or with a `%`
+/// in its host.
 ///
 /// # Errors
 ///
@@ -462,6 +463,10 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
         // Anywhere: a password with a `/` in it puts its @ after the host.
         if url.contains('@') {
             return bad("a user name or password, or an @, isn't supported");
+        }
+        // One encoded whole, or an IPv6 zone.
+        if authority.contains('%') {
+            return bad("a % in the host isn't supported");
         }
         Ok(())
     } else if scheme == plain {

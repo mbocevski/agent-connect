@@ -46,6 +46,18 @@
     },
     {
       "canonical": null,
+      "input": "user%3Apw%40relay.test"
+    },
+    {
+      "canonical": null,
+      "input": "relay%2Etest"
+    },
+    {
+      "canonical": null,
+      "input": "[fe80::1%25eth0]:8080"
+    },
+    {
+      "canonical": null,
       "input": "relay.test:0"
     },
     {

@@ -8,6 +8,14 @@
     },
     {
       "error": "invalid_url",
+      "url": "https://user%3Apw%40relay.example/i/WxONgYS309T0dqEN5c4Dmg#v=0&s=jQ7p3RZDgN57aRoTqg4TGDgtO0OEnNnY18i__-juz6E"
+    },
+    {
+      "error": "invalid_url",
+      "url": "https://[fe80::1%25eth0]/i/WxONgYS309T0dqEN5c4Dmg#v=0&s=jQ7p3RZDgN57aRoTqg4TGDgtO0OEnNnY18i__-juz6E"
+    },
+    {
+      "error": "invalid_url",
       "url": "https://relay.example/i/WxONgYS309T0dqEN5c4Dmg#s=jQ7p3RZDgN57aRoTqg4TGDgtO0OEnNnY18i__-juz6E"
     },
     {

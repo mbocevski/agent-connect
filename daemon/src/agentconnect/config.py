@@ -453,6 +453,8 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "Relay base URL. `wss://`, or `ws://` for a loopback relay only. A user name "
         "or password in it, or an `@` anywhere, is refused: a relay behind "
         "basic authentication isn't supported. "
+        "So is a `%` in its host: a percent-encoded login, or an IPv6 zone "
+        "(`fe80::1%eth0`), which no invite link can carry. "
         "A remote relay "
         "is reached through the HTTP proxy the environment names, if any: the WebSocket "
         "takes `WSS_PROXY`, then `SOCKS_PROXY`, then `HTTPS_PROXY`; REST requests take "
@@ -957,6 +959,11 @@ def _check_relay_url(url: str) -> str:
     # Anywhere: a password with a `/` in it puts its @ after the host.
     if "@" in url:
         msg = "a user name or password, or an @, in relay.url (AC_RELAY_URL) isn't supported"
+        raise ConfigError(msg)
+    # A login encoded whole, which would be looked up as the relay's name, or
+    # an IPv6 zone, which no invite can name.
+    if "%" in parts.netloc:
+        msg = "a % in the host of relay.url (AC_RELAY_URL) isn't supported"
         raise ConfigError(msg)
     if parts.scheme == "ws" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
         msg = "plain ws:// is only allowed for loopback relays"

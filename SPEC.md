@@ -1278,9 +1278,9 @@ sig = Ed25519(SK, "agentconnect/v0/relay-rest"
 authority without userinfo, ASCII lower-cased, with an explicit port kept
 as written (a default port is neither added nor removed), for example
 `relay.example:8443` or `[::1]:8080`. Signer and verifier MUST both apply
-it, and MUST refuse a host with userinfo, a path, whitespace, an
-unbracketed IPv6 address or a port outside 1–65535 (or with leading
-zeros). `testdata/relay-auth.json` lists examples.
+it, and MUST refuse a host with userinfo, a path, whitespace, a `%`
+(percent-encoding or an IPv6 zone), an unbracketed IPv6 address or a port
+outside 1–65535 (or with leading zeros). `testdata/relay-auth.json` lists examples.
 
 `ts` is decimal unix seconds, `PATH` is the request path without query, and
 `body` is empty for `DELETE`. The authenticated mailbox is derived from

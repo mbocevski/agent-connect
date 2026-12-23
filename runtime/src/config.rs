@@ -729,6 +729,11 @@ fn check_relay_url(url: &str) -> Result<()> {
             "a user name or password, or an @, in relay.url (AC_RELAY_URL) isn't supported",
         );
     }
+    // A login encoded whole, which would be looked up as the relay's name, or
+    // an IPv6 zone, which no invite can name.
+    if parts.netloc.contains('%') {
+        return refuse("a % in the host of relay.url (AC_RELAY_URL) isn't supported");
+    }
     let loopback = matches!(
         parts.hostname().as_deref(),
         Some("localhost" | "127.0.0.1" | "::1")

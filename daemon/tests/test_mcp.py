@@ -541,11 +541,15 @@ def test_the_command_refuses_a_bad_setup(command: list[str], tmp_path: Path) -> 
     assert no_relay.exit_code == 2
     assert "no relay is configured" in no_relay.stderr
     password = secrets.token_hex(8)
-    login = f"wss://user:{password}@relay.example.org"
-    with_login = CliRunner().invoke(app, ["mcp", "--data-dir", str(free), "--relay", login])
-    assert with_login.exit_code == 2
-    assert "refusing to start: a user name or password, or an @, in relay.url" in with_login.stderr
-    assert password not in with_login.output
+    for login, why in (
+        (f"user:{password}@", "a user name or password, or an @, in relay.url"),
+        (f"user%3A{password}%40", "a % in the host of relay.url"),
+    ):
+        relay = f"wss://{login}relay.example.org"
+        with_login = CliRunner().invoke(app, ["mcp", "--data-dir", str(free), "--relay", relay])
+        assert with_login.exit_code == 2
+        assert f"refusing to start: {why}" in with_login.stderr
+        assert password not in with_login.output
 
 
 # -- review regressions -------------------------------------------------------------------

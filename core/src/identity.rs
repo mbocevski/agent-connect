@@ -33,7 +33,8 @@ pub const RELAY_REST_LABEL: &[u8] = b"agentconnect/v0/relay-rest";
 /// # Errors
 ///
 /// [`Error::Malformed`] if the host is empty, carries userinfo (`@`), a
-/// path, query or fragment, whitespace or control characters, a port that
+/// path, query or fragment, whitespace or control characters, a `%` (userinfo
+/// encoded whole, or an IPv6 zone, which is one machine's own), a port that
 /// isn't a decimal number from 1 to 65535 (no leading zeros), or an
 /// unbracketed IPv6 address.
 pub fn canonical_relay_host(host: &str) -> Result<String> {
@@ -41,7 +42,7 @@ pub fn canonical_relay_host(host: &str) -> Result<String> {
     if host.is_empty()
         || host
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "@/?#\\".contains(c))
+            .any(|c| c.is_whitespace() || c.is_control() || "@%/?#\\".contains(c))
     {
         return Err(BAD);
     }
@@ -640,6 +641,10 @@ mod tests {
             ("[2001:DB8::1]:8443", Some("[2001:db8::1]:8443")),
             ("relay.test:443", Some("relay.test:443")),
             ("user@relay.test", None),
+            ("user%3Apw%40relay.test", None),
+            ("relay%2etest", None),
+            ("[fe80::1%eth0]:8080", None),
+            ("[fe80::1%25eth0]", None),
             ("relay.test/x", None),
             ("relay test", None),
             ("relay.test:", None),
