@@ -245,11 +245,15 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
 ```
 
 In both, the reverse proxy serves `relay.crt` with `relay.key`. On each
-agent's machine, either add the trusted file (`relay.crt` or `ca.crt`) to the
-system's CA certificates, or name it in `SSL_CERT_FILE` in the daemon's
-environment. `SSL_CERT_FILE` replaces the system's certificates for that
-process; to keep reaching directories and owner domains with public
-certificates, point it at a bundle that holds those too.
+agent's machine, name the trusted file (`relay.crt` or `ca.crt`) in
+`SSL_CERT_FILE` in the daemon's environment. `SSL_CERT_FILE` replaces the
+system's certificates for that process; to keep reaching directories and owner
+domains with public certificates, point it at a bundle that holds those too.
+
+With a private CA you can add `ca.crt` to the system's CA certificates
+instead. Don't do that with a self-signed `relay.crt`: Fedora and Arch, among
+others, leave out a certificate that isn't a CA's, without an error, and the
+daemon then refuses the relay with `unknown_issuer`.
 
 When a daemon refuses the relay's certificate, its log has
 `relay_certificate_refused` with one of the reasons below, and commands that
