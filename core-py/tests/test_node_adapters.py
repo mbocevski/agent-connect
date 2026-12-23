@@ -6,8 +6,13 @@ was refused."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
+import os
+import subprocess
+import sys
+import threading
 import time
 import weakref
 from collections.abc import Awaitable
@@ -992,6 +997,166 @@ async def test_a_close_that_never_returns_is_cancelled_and_the_node_stops(tmp_pa
     await asyncio.wait_for(node.stop(), 30)
     assert log == ["a closing", "a cancelled", "b closing", "b closed"]
     await _open(data).stop()  # the data directory is free
+
+
+_STOP_FROM_ANOTHER_LOOP = """
+import asyncio, sys
+from pathlib import Path
+from test_node_adapters import Closes, _open_on_test_clock, _start
+
+how = sys.argv[2]
+log = []
+node = _open_on_test_clock(Path(sys.argv[1]))
+loop = asyncio.new_event_loop()
+
+async def start():
+    await _start(node, Closes("a", log), Closes("b", log))
+
+async def stop():
+    await node.stop()
+
+loop.run_until_complete(start())
+if how == "closed":
+    loop.close()
+asyncio.run(stop())
+print(node.is_open, log)
+if how == "stopped":
+    # Whatever ran it runs it once more: the closes were left on it.
+    loop.run_until_complete(asyncio.sleep(0))
+    loop.run_until_complete(asyncio.sleep(0))
+    print(sorted(log))
+"""
+
+
+def _node_log(script: str, *args: str) -> tuple[list[str], list[tuple[str, str, str]]]:
+    """What ``script`` printed, and what its node logged of its adapters."""
+    done = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "AC_TEST_NODE_LOG": "1", "PYTHONPATH": str(Path(__file__).parent)},
+    )
+    assert done.returncode == 0, done.stderr
+    lines = done.stderr.splitlines()
+    assert not [line for line in lines if not line.startswith("{")], done.stderr
+    records = [r for r in map(json.loads, lines) if r["event"].startswith("adapter_")]
+    return done.stdout.splitlines(), [(r["event"], r["adapter"], r["reason"]) for r in records]
+
+
+def test_a_stop_doesnt_wait_for_a_close_whose_loop_is_closed(tmp_path: Path) -> None:
+    """The host's loop is closed when the node is stopped from another:
+    nothing can run a close there, so the log says so, once per adapter, and
+    the stop goes on. A stop that waited would log each close as timed out: a
+    test node's stop moves its own clock to the limit."""
+    printed, logged = _node_log(_STOP_FROM_ANOTHER_LOOP, str(tmp_path / "data"), "closed")
+    assert printed == ["False []"]
+    assert logged == [
+        ("adapter_not_closed", "a", "event_loop_ended"),
+        ("adapter_not_closed", "b", "event_loop_ended"),
+    ]
+
+
+def test_a_stop_leaves_the_closes_on_a_loop_that_doesnt_run(tmp_path: Path) -> None:
+    """A loop that isn't running may run again, so its closes are scheduled
+    all the same. The stop gives it a moment, says so for each adapter and
+    goes on; run once more, the loop still closes them."""
+    printed, logged = _node_log(_STOP_FROM_ANOTHER_LOOP, str(tmp_path / "data"), "stopped")
+    assert printed == ["False []", "['a closed', 'a closing', 'b closed', 'b closing']"]
+    assert logged == [
+        ("adapter_not_closed", "a", "event_loop_not_running"),
+        ("adapter_not_closed", "b", "event_loop_not_running"),
+    ]
+
+
+def test_a_loop_paused_between_two_runs_closes_the_adapters(tmp_path: Path) -> None:
+    """A host that runs its loop a step at a time, with the stop on a thread
+    of its own: the first close comes between two runs, and the next run
+    closes both adapters."""
+    paused = threading.Event()
+
+    class Stepped(asyncio.SelectorEventLoop):
+        @override
+        def is_running(self) -> bool:
+            running = super().is_running()
+            if not running and threading.current_thread() is not threading.main_thread():
+                paused.set()  # the node has seen that it doesn't run
+            return running
+
+    log: list[str] = []
+    node = _open(tmp_path / "data")
+
+    async def start() -> None:
+        await _start(node, Closes("a", log), Closes("b", log))
+
+    async def stop() -> None:
+        await node.stop()
+
+    async def stopped() -> None:
+        await asyncio.to_thread(stopper.join)
+
+    stopper = threading.Thread(target=lambda: asyncio.run(stop()))
+    with contextlib.closing(Stepped()) as loop:
+        loop.run_until_complete(start())
+        stopper.start()
+        assert paused.wait(30)
+        loop.run_until_complete(stopped())
+        loop.run_until_complete(loop.shutdown_default_executor())
+    assert log == ["a closing", "a closed", "b closing", "b closed"]
+
+
+_FAILS_THEN_ENDS = """
+import asyncio, sys, threading
+from pathlib import Path
+from test_node_adapters import Closes, _open_on_test_clock, _start
+
+log = []
+ended = threading.Event()
+
+class Host(asyncio.SelectorEventLoop):
+    def is_running(self):
+        # Asked by the node for the second close: only once the loop stopped.
+        if log and threading.current_thread() is not threading.main_thread():
+            ended.wait(30)
+        return super().is_running()
+
+loop = Host()
+
+class Last(Closes):
+    async def _close(self):
+        log.append("a failing")
+        # The host's loop stops once this failure is reported.
+        loop.call_soon(loop.call_soon, loop.stop)
+        raise RuntimeError("its own failure")
+
+node = _open_on_test_clock(Path(sys.argv[1]))
+
+async def start():
+    await _start(node, Last("a", log), Closes("b", log))
+
+async def stop():
+    await node.stop()
+
+loop.run_until_complete(start())
+stopper = threading.Thread(target=lambda: asyncio.run(stop()))
+stopper.start()
+loop.run_forever()
+ended.set()
+stopper.join()
+print(node.is_open, log)
+"""
+
+
+def test_a_close_that_fails_is_its_own_whatever_the_loop_does_next(tmp_path: Path) -> None:
+    """The first adapter's close fails, and the loop stops after it: that is
+    logged as the first one's failure, and only the second as not closed."""
+    printed, logged = _node_log(_FAILS_THEN_ENDS, str(tmp_path / "data"))
+    assert printed == ["False ['a failing']"]
+    assert logged == [
+        ("adapter_close_failed", "a", "failed"),
+        ("adapter_not_closed", "b", "event_loop_not_running"),
+    ]
 
 
 async def test_a_node_dropped_on_the_loop_starts_the_closes_and_waits_for_none(
