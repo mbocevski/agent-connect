@@ -250,6 +250,7 @@ async def test_a_peers_malformed_hint_triggers_nobody(cluster: Cluster) -> None:
         body["metadata"]["instance"] = bad
         msg = a.queue_inner(gid, "a2a.message", body, to=[x1.me], origin="agent", hop=1)
         assert await heard([x1, x2], msg) == {"x1": False, "x2": False}
+        assert the(x1, msg).to == [x1.me], "for x1's agent: only the hint kept it from triggering"
 
 
 async def test_in_a_moderated_group_a_hint_narrows_within_the_moderator_and_the_holder(
