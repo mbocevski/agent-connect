@@ -222,9 +222,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use crate::node::DELIVERABLE_WAIT;
-    use crate::node::test_support::node;
+    use crate::node::test_support::{node, open_at};
+    use crate::platform::{FakeClock, TokioSpawn, TokioTimer};
     use crate::store::a2a_context;
 
     /// The adapter's task map, seen set and request check reach the node's
@@ -351,6 +353,29 @@ mod tests {
         .unwrap();
         assert_eq!(node.a2a_context(MAIN, "g").unwrap(), ["m3"]);
         assert_eq!(node.a2a_context(RESTRICTED, "g").unwrap(), ["m1", "m2"]);
+    }
+
+    /// What an adapter kept is still in the file when the node opens again, and
+    /// is gone once it starts: a restarted agent isn't shown old messages.
+    #[tokio::test]
+    async fn a_start_clears_the_context_kept_before_it() {
+        let (dir, node, _) = node();
+        let node = Arc::new(node);
+        kept(&node, &[(MAIN, "g", "m1"), (RESTRICTED, "g", "m2")]);
+        node.stop().await;
+        drop(node);
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let node = Arc::new(open_at(dir.path(), clock, Arc::new(TokioTimer)).unwrap());
+        assert_eq!(node.a2a_context(MAIN, "g").unwrap(), ["m1"]);
+        assert_eq!(node.a2a_context(RESTRICTED, "g").unwrap(), ["m2"]);
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        for adapter in [MAIN, RESTRICTED] {
+            assert_eq!(
+                node.a2a_context(adapter, "g").unwrap(),
+                Vec::<String>::new()
+            );
+        }
+        node.stop().await;
     }
 
     /// A stopped node keeps and reads nothing: each call fails as a store
