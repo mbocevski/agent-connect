@@ -28,7 +28,13 @@ CONTRIBUTING = Path(__file__).resolve().parents[2] / "CONTRIBUTING.md"
 # is its bash, 3.2, and the `train-tests` job runs these files under that bash on
 # Linux (scripts/train-tests-bash32.sh), which fails if anything here is
 # skipped.
+# A guard against a hang, not a budget: each test starts hundreds of processes,
+# and on a loaded machine one that takes a second idle takes many times that.
+# The script's own deadline is far past it, so no test that isn't about a
+# timeout depends on how long a poll takes.
+HANG_LIMIT = 120
 pytestmark = [
+    pytest.mark.timeout(HANG_LIMIT),
     pytest.mark.skipif(
         not all(shutil.which(t) for t in ("git", "jq", "bash", "python3")),
         reason="needs git, jq, bash and python3",
@@ -255,7 +261,7 @@ class Train:
         """The gated recipes called, in order, without their directory."""
         return [" ".join(c.split()[1:3]) for c in self.calls() if c.startswith("just ")]
 
-    def run(self, *prs: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    def run(self, *prs: str, timeout: int = 10 * HANG_LIMIT) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(SCRIPT), *prs],
             cwd=self.repo,
@@ -473,7 +479,7 @@ def test_a_pr_stuck_in_the_queue_times_out(train: Train) -> None:
     env = {
         **train.env,
         "AC_TRAIN_QUEUE_TIMEOUT_SECS": "0",
-        "AC_TRAIN_TIMEOUT_SECS": "60",
+        "AC_TRAIN_TIMEOUT_SECS": str(10 * HANG_LIMIT),
         "AC_TRAIN_POLL_SECS": "1",
     }
     result = subprocess.run(
@@ -494,7 +500,7 @@ def test_a_queue_that_cant_be_read_is_waited_for_not_taken_as_landed(train: Trai
     env = {
         **train.env,
         "AC_TRAIN_QUEUE_TIMEOUT_SECS": "0",
-        "AC_TRAIN_TIMEOUT_SECS": "60",
+        "AC_TRAIN_TIMEOUT_SECS": str(10 * HANG_LIMIT),
         "AC_TRAIN_POLL_SECS": "1",
     }
     result = subprocess.run(

@@ -561,6 +561,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
         "#!/bin/sh\n"
         'echo "fast-tier $(git rev-parse HEAD)" >>"$FAKE_LOG"\n'
         f'if [ -e "{tmp_path / "fast-tier-fails"}" ]; then\n'
+        f'  cat "{tmp_path / "fast-tier-fails"}"\n'
         '  echo "fast-tests: failed (exit 1)"; exit 1\n'
         "fi\n"
         'echo "fast-tests: passed in 0 s"\n',
@@ -677,6 +678,27 @@ def test_a_train_whose_fast_tier_fails_pushes_nothing(world: World) -> None:
     assert "nothing was pushed" in result.stderr
     assert world.train_branches() == []
     assert world.merged() == []
+
+
+def test_a_failed_tier_shows_what_the_failing_tests_said(world: World) -> None:
+    """A run's summary only names them, and it is all the end of its log holds."""
+    world.prs(1)
+    names = "".join(f"FAILED tests/test_x.py::test_{n}\n" for n in range(30))
+    said = (
+        "=================================== FAILURES ===================================\n"
+        "E       AssertionError: assert 2 == 3\n"
+        "thread 'a_test' panicked at runtime/src/x.rs:1:1:\n"
+        "  left: 1\n"
+        "=========================== short test summary info ============================\n" + names
+    )
+    (world.repo.parent / "fast-tier-fails").write_text(said, encoding="utf-8")
+    result = world.train("--batch", "1", TMPDIR=str(world.repo.parent))
+    assert result.returncode == 1
+    for line in ("assert 2 == 3", "panicked at runtime/src/x.rs", "left: 1", "test_29"):
+        assert line in result.stderr
+    (kept,) = world.repo.parent.glob("ac-train-failed.*")
+    assert f"the whole output: {kept}" in result.stderr
+    assert said in kept.read_text(encoding="utf-8")
 
 
 def test_a_push_the_hooks_refuse_stops_the_train(world: World) -> None:
