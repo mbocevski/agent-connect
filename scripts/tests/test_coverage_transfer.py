@@ -3,6 +3,7 @@ import json
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -106,6 +107,70 @@ def test_writing_again_keeps_what_a_reviewer_wrote(tmp_path: Path) -> None:
     assert out["test_a.py::test_new"]["status"] == "unreviewed"
     assert out["test_a.py::test_new"]["candidates"] == ["runtime/src/b.rs::new"]
     assert out["test_a.py::test_new"]["area"] == "a"
+
+
+def _by_hand() -> dict[str, dict[str, Any]]:
+    return {
+        "test_a_vectors.py::test_kept": {
+            "area": "a_vectors",
+            "by_hand": "a check of the recorded answers",
+            "status": "obsolete",
+            "covered_by": [],
+            "candidates": [],
+            "note": "It goes with its generator.",
+        },
+        "test_a.py::test_moved": {"reaches": "uses Engine", "status": "covered"},
+    }
+
+
+def test_writing_again_keeps_an_entry_marked_as_by_hand_and_no_other() -> None:
+    """An entry without the mark still goes when its test isn't
+    ``python_internal`` any more."""
+    kept = _by_hand()
+    tests = cm.with_by_hand({"test_a.py::test_one": "uses Store"}, kept)
+    out = cm.generate(tests, kept, {"runtime/src/a.rs::kept": {"kept", "vectors"}})
+    assert list(out) == ["test_a.py::test_one", "test_a_vectors.py::test_kept"]
+    entry = out["test_a_vectors.py::test_kept"]
+    assert entry == kept["test_a_vectors.py::test_kept"]
+    assert tomllib.loads(cm.render(out))["test_a_vectors.py::test_kept"] == entry
+    # Marked, it keeps its mark when it does become python_internal.
+    again = cm.with_by_hand({"test_a_vectors.py::test_kept": "uses Store"}, kept)
+    assert cm.generate(again, kept, {})["test_a_vectors.py::test_kept"] == entry
+
+
+def test_an_entry_by_hand_is_checked_and_counted_like_any_other(tmp_path: Path) -> None:
+    kept = _by_hand()
+    kept["test_a_vectors.py::test_kept"] |= {
+        "status": "covered",
+        "covered_by": ["runtime/src/a.rs::gone"],
+    }
+    tests = cm.with_by_hand({}, kept)
+    assert cm.problems(kept, tests, {}, {}, tmp_path) == [
+        "test_a_vectors.py::test_kept: runtime/src/a.rs::gone isn't a Rust test, "
+        "a harness scenario or a testdata case"
+    ]
+    assert cm.counts(cm.current(kept, tests))["covered"] == 1
+
+
+def test_an_entry_by_hand_says_why_it_is_there(tmp_path: Path) -> None:
+    kept = _by_hand()
+    kept["test_a_vectors.py::test_kept"]["by_hand"] = " "
+    tests = cm.with_by_hand({}, kept)
+    assert cm.problems(kept, tests, {}, {}, tmp_path) == [
+        "test_a_vectors.py::test_kept: by_hand doesn't say why the test is in the map"
+    ]
+
+
+def test_an_entry_by_hand_whose_test_is_gone_is_named(tmp_path: Path) -> None:
+    """Renamed or deleted, the test shows: the entry stays, and is listed."""
+    kept = _by_hand()
+    (tmp_path / "test_a_vectors.py").write_text("def test_kept() -> None: ...\n")
+    assert cm.gone_by_hand(kept, tmp_path) == []
+    (tmp_path / "test_a_vectors.py").write_text("def test_renamed() -> None: ...\n")
+    want = ["test_a_vectors.py::test_kept: kept by hand, but the test is gone: fix or remove it"]
+    assert cm.gone_by_hand(kept, tmp_path) == want
+    (tmp_path / "test_a_vectors.py").unlink()
+    assert cm.gone_by_hand(kept, tmp_path) == want
 
 
 def test_writing_again_keeps_the_candidates_of_an_unreviewed_entry_unless_asked() -> None:
@@ -507,8 +572,14 @@ def test_a_file_with_no_area_is_written_unsorted(tmp_path: Path) -> None:
     assert [p.name for p in tmp_path.iterdir()] == ["unsorted.toml"]
 
 
-def test_strict_demands_that_nothing_is_left(capsys: pytest.CaptureFixture[str]) -> None:
-    """The committed maps still have unreviewed scenarios."""
+def test_strict_demands_that_nothing_is_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One entry of the committed map unreviewed again is enough."""
+    text = cm.OUT.read_text(encoding="utf-8")
+    one = tmp_path / "map.toml"
+    one.write_text(text.replace('status = "covered"', 'status = "unreviewed"', 1))
+    monkeypatch.setattr(cm, "OUT", one)
     assert cm.main(["--strict"]) == 1
     assert "still unreviewed or a gap" in capsys.readouterr().err
 
