@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 
 from agentconnect_harness.cluster import WAIT, Cluster, Node
-from agentconnect_harness.crash import until
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError, RustNode
 
@@ -246,7 +245,10 @@ async def test_hoarded_beacons_released_late_dont_count(
         return [f for f in hoard if f["env"].get("kind") == "application"]
 
     # The beacons were sent; the relay may not have got to one yet.
-    await until(lambda: bool(held()))
+    async with asyncio.timeout(WAIT):
+        while not held():
+            proxy.changed.clear()
+            await proxy.changed.wait()
     beacons = held()
     await tick(cluster, nodes, gid, 2 * T + T // 2 + STEP)
     await b.wait(lambda: stale(b, gid))
