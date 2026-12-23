@@ -1341,3 +1341,200 @@ fn a_cancel_addressed_to_another_member_is_ignored() {
     receive(&store, &a, &mut b, &commit);
     assert_eq!(asked(&b), 2);
 }
+
+/// `to` hears `inner` from `sender`'s `instance`, sealed in `to`'s epoch.
+fn hear(
+    store: &Store<SqlCipherStorage>,
+    to: &mut Side,
+    (sender, instance): (&str, &str),
+    inner: &Map<String, Value>,
+) {
+    let epoch = to.group.epoch();
+    let mut runs = std::mem::take(&mut to.runs);
+    act(store, to, |h| {
+        let group_id = h.side.group_id();
+        run::on_message(h, &mut runs, &group_id, sender, instance, epoch, inner).unwrap();
+    });
+    to.runs = runs;
+}
+
+/// `inner` as another instance of its sender would send it.
+fn from_instance(mut inner: Map<String, Value>, instance: &str) -> Map<String, Value> {
+    inner.insert("instance_id".into(), json!(instance));
+    inner
+}
+
+/// The id of another instance of `side`'s identity.
+fn replica_of(side: &Side) -> String {
+    hex16(side.client.instance().instance_id() ^ 1)
+}
+
+/// A's run, which paired with B's commitment and hasn't revealed: the relay
+/// hasn't accepted A's own commitment yet. With B's commitment.
+fn paired_unrevealed(
+    store: &Store<SqlCipherStorage>,
+    human: &Human<'_>,
+    a: &mut Side,
+    b: &Side,
+) -> (String, [u8; 32]) {
+    let run_a = start(store, human, a, &b.identity());
+    let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+    let commit = ceremony(b, "control.sas_commit", &a.identity(), &theirs);
+    hear(store, a, (&b.identity(), &b.instance()), &commit);
+    assert_eq!(view(store, human, a, &run_a)["state"], "exchanging");
+    (run_a, theirs)
+}
+
+/// The kinds of what `side` told its human, in order.
+fn told(side: &Side) -> Vec<&str> {
+    side.told.iter().map(|(kind, _)| kind.as_str()).collect()
+}
+
+/// A run paired with one instance of the peer stays paired with it: a
+/// commitment of another instance is neither paired nor held, and asks the
+/// human nothing. One of the paired instance ends the run.
+#[test]
+fn a_paired_run_ignores_the_peers_other_instances() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (run_a, _) = paired_unrevealed(&store, &human, &mut a, &b);
+    let (b_id, replica) = (b.identity(), replica_of(&b));
+    let other = Rng::for_test("sas-e2e/other").array::<32>().unwrap();
+    let commit = ceremony(&b, "control.sas_commit", &a.identity(), &other);
+    let before = (view(&store, &human, &mut a, &run_a), a.told.len());
+    let theirs = from_instance(commit.clone(), &replica);
+    hear(&store, &mut a, (&b_id, &replica), &theirs);
+    assert_eq!(before, (view(&store, &human, &mut a, &run_a), a.told.len()));
+    hear(&store, &mut a, (&b_id, &b.instance()), &commit);
+    let after = view(&store, &human, &mut a, &run_a);
+    assert_eq!(after["reason"], "peer_restarted", "{after}");
+}
+
+/// A cancel ends a paired run only when it names the paired commitment and
+/// comes from the instance that made it.
+#[test]
+fn a_cancel_ends_only_the_pairing_it_names() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (run_a, theirs) = paired_unrevealed(&store, &human, &mut a, &b);
+    let (a_id, b_id, replica) = (a.identity(), b.identity(), replica_of(&b));
+    let other = Rng::for_test("sas-e2e/other").array::<32>().unwrap();
+    let another = ceremony(&b, "control.sas_cancel", &a_id, &other);
+    hear(&store, &mut a, (&b_id, &b.instance()), &another);
+    let cancel = ceremony(&b, "control.sas_cancel", &a_id, &theirs);
+    let from_replica = from_instance(cancel.clone(), &replica);
+    hear(&store, &mut a, (&b_id, &replica), &from_replica);
+    let still = view(&store, &human, &mut a, &run_a);
+    assert_eq!(still["state"], "exchanging", "{still}");
+    hear(&store, &mut a, (&b_id, &b.instance()), &cancel);
+    let ended = view(&store, &human, &mut a, &run_a);
+    assert_eq!(ended["reason"], "peer_cancelled", "{ended}");
+}
+
+/// A cancel drops a held commitment only when it names it and comes from
+/// the instance that made it: until then a run started here pairs with it.
+#[test]
+fn a_cancel_drops_only_the_held_commitment_it_names() {
+    let rng = Rng::for_test("sas-e2e/held");
+    let (held, other) = (rng.array::<32>().unwrap(), rng.array::<32>().unwrap());
+    for (what, named, by_replica, state) in [
+        ("another commitment", other, false, "exchanging"),
+        ("from another instance", held, true, "exchanging"),
+        ("the one held", held, false, "waiting"),
+    ] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (a_id, b_id) = (a.identity(), b.identity());
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &held);
+        hear(&store, &mut a, (&b_id, &b.instance()), &commit);
+        let from = if by_replica {
+            replica_of(&b)
+        } else {
+            b.instance()
+        };
+        let cancel = from_instance(ceremony(&b, "control.sas_cancel", &a_id, &named), &from);
+        hear(&store, &mut a, (&b_id, &from), &cancel);
+        let run_a = start(&store, &human, &mut a, &b_id);
+        let view = view(&store, &human, &mut a, &run_a);
+        assert_eq!(view["state"], state, "{what}: {view}");
+    }
+}
+
+/// Cancels use the sender's budget as commitments do: once it is spent, a
+/// cancel isn't looked at, and neither is a commitment.
+#[test]
+fn cancels_use_up_the_senders_budget() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    // One of the budget is the paired commitment.
+    let (run_a, theirs) = paired_unrevealed(&store, &human, &mut a, &b);
+    let (a_id, b_id) = (a.identity(), b.identity());
+    let rng = Rng::for_test("sas-e2e/cancels");
+    for _ in 1..BUDGET {
+        let other = rng.array::<32>().unwrap();
+        let cancel = ceremony(&b, "control.sas_cancel", &a_id, &other);
+        hear(&store, &mut a, (&b_id, &b.instance()), &cancel);
+    }
+    let cancel = ceremony(&b, "control.sas_cancel", &a_id, &theirs);
+    hear(&store, &mut a, (&b_id, &b.instance()), &cancel);
+    let commit = ceremony(&b, "control.sas_commit", &a_id, &rng.array().unwrap());
+    hear(&store, &mut a, (&b_id, &b.instance()), &commit);
+    let view = view(&store, &human, &mut a, &run_a);
+    assert_eq!(view["state"], "exchanging", "{view}");
+}
+
+/// A reveal addressed to another member isn't this run's, whatever it
+/// answers: the run neither ends nor warns. Addressed here, one that
+/// comes before the peer's commitment ends the run with a warning.
+#[test]
+fn a_reveal_addressed_to_another_member_is_ignored() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let run_a = start(&store, &human, &mut a, &b.identity());
+    let commitment = a.queued[0].inner["body"]["commitment"].clone();
+    let nonce = Rng::for_test("sas-e2e/early").array::<32>().unwrap();
+    let third = client("c", &clock).instance().identity().to_owned();
+    let reveal = |to: &str| {
+        let mut inner = ceremony(&b, "control.sas_reveal", to, &nonce);
+        inner["body"] =
+            json!({"epoch": b.group.epoch(), "answers": commitment, "nonce": b64(&nonce)});
+        inner
+    };
+    let (a_id, b_id) = (a.identity(), b.identity());
+    hear(&store, &mut a, (&b_id, &b.instance()), &reveal(&third));
+    let still = view(&store, &human, &mut a, &run_a);
+    assert_eq!((&still["state"], a.told.len()), (&json!("waiting"), 0));
+    hear(&store, &mut a, (&b_id, &b.instance()), &reveal(&a_id));
+    let ended = view(&store, &human, &mut a, &run_a);
+    assert_eq!(
+        (&ended["reason"], &ended["warning"]),
+        (&json!("out_of_order"), &json!(true))
+    );
+}
+
+/// The sender a message names inside must be the one that sent it, and the
+/// instance too: another one names nobody, and nothing is held.
+#[test]
+fn a_message_naming_another_sender_inside_is_ignored() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+    let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+    let third = client("c", &clock).instance().identity().to_owned();
+    let (b_id, b_instance) = (b.identity(), b.instance());
+    hear(&store, &mut a, (&b_id, &replica_of(&b)), &commit);
+    hear(&store, &mut a, (&third, &b_instance), &commit);
+    assert!(told(&a).is_empty(), "{:?}", a.told);
+    hear(&store, &mut a, (&b_id, &b_instance), &commit);
+    assert_eq!(told(&a), ["sas_requested"]);
+}
