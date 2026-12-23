@@ -26,7 +26,7 @@ use agentconnect_runtime::platform::{
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
 use agentconnect_runtime::sas::{BUDGET, label};
-use agentconnect_runtime::store::{MemberRow, Store};
+use agentconnect_runtime::store::{self, MemberRow, Store};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -1128,7 +1128,8 @@ fn labels_mirrored_by_a_replica_of_the_peer_are_its_replica() {
 
 /// The human cancelling a run whose epoch has ended sends no cancel: the
 /// epoch's end dropped the commitment everywhere already. In its epoch, a
-/// cancel is sent.
+/// cancel is sent. Either way nothing is left on record as sent, so a
+/// restart cancels nothing a second time.
 #[test]
 fn a_cancel_after_the_epoch_moved_on_sends_nothing() {
     for moved in [false, true] {
@@ -1138,6 +1139,8 @@ fn a_cancel_after_the_epoch_moved_on_sends_nothing() {
         let human = digest.admit(&token).unwrap();
         let run_id = start(&store, &human, &mut a, &b.identity());
         a.queued.clear();
+        let sent = || store.transaction(|tx| store::sas::sent(tx)).unwrap().len();
+        assert_eq!(sent(), 1, "the commitment is on record");
         if moved {
             let c = client("c", &clock);
             let inviter = &a.client;
@@ -1161,6 +1164,7 @@ fn a_cancel_after_the_epoch_moved_on_sends_nothing() {
             .filter(|q| q.inner["kind"] == "control.sas_cancel")
             .count();
         assert_eq!(cancels, usize::from(!moved), "epoch moved: {moved}");
+        assert_eq!(sent(), 0, "epoch moved: {moved}");
     }
 }
 
