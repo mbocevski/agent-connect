@@ -677,7 +677,8 @@ impl Node {
 
     /// **Tests only** (the `test-hooks` build): make the node's next pass of
     /// the failpoint `name` fail (`"raise"`), cut the node off there
-    /// (`"crash"`) or kill this process (`"kill"`).
+    /// (`"crash"`) or kill this process (`"kill"`). `core.<point>` is one of
+    /// its core's: a failure of the store there, or a panic.
     #[cfg(feature = "test-hooks")]
     fn _arm_node_failpoint_for_testing(
         &self,
@@ -685,14 +686,16 @@ impl Node {
         name: &str,
         action: &str,
     ) -> PyResult<()> {
-        testing::arm(&*self.running(py)?, name, action)
+        let node = self.running(py)?;
+        py.detach(|| testing::arm(&node, name, action))
     }
 
     /// **Tests only** (the `test-hooks` build): the node's failpoints that
-    /// fired, in order.
+    /// fired, in order, then its core's as `core.<point>`.
     #[cfg(feature = "test-hooks")]
     fn _node_failpoints_fired_for_testing(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        Ok(self.running(py)?.failpoints_for_tests().fired())
+        let node = self.running(py)?;
+        Ok(py.detach(|| node.fired_for_tests()))
     }
 
     /// **Tests only** (the `test-hooks` build): the state of the inbox row

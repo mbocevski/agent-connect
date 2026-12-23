@@ -216,9 +216,10 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             .stored(|tx| invites::open_registered_invite(tx, invite_id))
     }
 
-    /// The node runs no failpoints.
-    fn hit(&self, _: &str) -> Result<(), GroupError> {
-        Ok(())
+    fn hit(&self, name: &str) -> Result<(), GroupError> {
+        self.node
+            .hit(name)
+            .map_err(|_| GroupError::Failed("FailpointError".into()))
     }
 
     fn register_invite<'a>(&'a self, meta: &'a Json) -> BoxFuture<'a, Result<(), RelayError>> {

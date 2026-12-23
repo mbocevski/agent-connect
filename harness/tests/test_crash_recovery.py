@@ -9,139 +9,43 @@ restart here always finds them untold (:func:`cut_off`)."""
 
 from __future__ import annotations
 
-import asyncio
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.adapter import Event
 from agentconnect.keystore import FileKeystore
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
+from agentconnect_harness.crash import (
+    Advance,
+    arm,
+    confirmed_by_the_answer_only,
+    cut_off,
+    data,
+    fired,
+    holder,
+    info,
+    members,
+    moderated_by,
+    nothing_left,
+    retried,
+    told,
+    until,
+)
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.rust_node import RustNode
 from agentconnect_harness.twin import dump
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "rust")]
 
-Advance = Callable[..., Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
 
 LEAVE_TIMEOUT = 3600  # the lowest groups.leave_timeout_secs
-#: The longest backoff a retried step waits out.
-RETRY_SECS = 60
-
-
-async def until(predicate: Callable[[], bool]) -> None:
-    """Poll until ``predicate`` holds: a crashed node announces nothing."""
-
-    async def loop() -> None:
-        while not predicate():  # noqa: ASYNC110 - nothing to wait on after a crash
-            await asyncio.sleep(0.001)
-
-    await asyncio.wait_for(loop(), WAIT)
-
-
-async def members(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node], str]:
-    """A group of ``n``; each records through a registered adapter, which
-    gets the group's controls too."""
-    nodes = [await cluster.node(python_adapter=True, **overrides) for _ in range(n)]
-    gid = await nodes[0].create_group("Crash", "Cut a member off")
-    await nodes[0].idle()
-    for node in nodes[1:]:
-        await cluster.invite(nodes[0], node, gid)
-    await converged(nodes, gid)
-    return nodes, gid
-
-
-def arm(node: Node, point: str, mode: str = "crash") -> None:
-    """The node's next pass of ``point`` crashes it, or fails (``raise``)."""
-    if isinstance(node, RustNode):
-        assert node.native is not None
-        node.native._arm_node_failpoint_for_testing(point, mode)
-    elif mode == "crash":
-        node.daemon.failpoints.arm(point, "crash")
-    else:
-        node.daemon.failpoints.arm(point, "raise")
-
-
-def fired(node: Node, point: str) -> bool:
-    if isinstance(node, RustNode):
-        assert node.native is not None
-        return point in node.native._node_failpoints_fired_for_testing()
-    return point in node.daemon.failpoints.fired
-
-
-async def cut_off(node: Node, point: str) -> int:
-    """Once ``node`` crashed at ``point``, start it again, with every event
-    it stored untold; how many the agent had heard before."""
-    await until(lambda: fired(node, point))
-    await node.stop()
-    await asyncio.wait_for(node.proxy.wait_no_sessions(), WAIT)
-    db_key = FileKeystore(node.data_dir / "keys").get("db_key")
-    assert db_key is not None
-    db = ac.Database(str(node.data_dir / "daemon.sqlite3"), db_key)
-    db.execute("UPDATE events SET notified = 0")
-    db.close()
-    heard = len(node.adapter.events)
-    await node.start()
-    await node.connected()
-    return heard
-
-
-async def told(
-    node: Node, kind: str, since: int, about: Callable[[Event], bool] = lambda _: True
-) -> dict[str, Any]:
-    """The one event of ``kind`` the agent heard: after the first ``since``
-    it heard at all, and by the same id if it heard it before as well."""
-
-    def those(events: list[Event]) -> list[Event]:
-        return [e for e in events if e.type == kind and about(e)]
-
-    await node.adapter.wait_for(lambda: bool(those(node.adapter.events[since:])), WAIT)
-    await node.idle()
-    assert len({e.event_id for e in those(node.adapter.events)}) == 1
-    return dict(those(node.adapter.events)[0].data)
-
-
-async def nothing_left(node: Node) -> None:
-    """Stop ``node``: its core's journal holds nothing to finish."""
-    await node.stop()
-    keys = FileKeystore(node.data_dir / "keys")
-    instance, db_key = keys.get("instance"), keys.get("db_key")
-    assert instance is not None
-    assert db_key is not None
-    assert ac.Client(str(node.data_dir / "mls.sqlite3"), instance, db_key).journal_pending() == []
-
-
-def data(node: Node, gid: str, kind: str) -> list[dict[str, Any]]:
-    return node.human_events(gid, kind)
-
-
-def info(node: Node, gid: str) -> dict[str, Any]:
-    held = node.group_info(gid)
-    assert held is not None
-    return held
-
-
-def holder(node: Node, gid: str) -> str | None:
-    who = info(node, gid)["floor"]["holder"]
-    return None if who is None else str(who)
 
 
 def owners(node: Node, gid: str) -> list[str]:
     return [m["identity"] for m in info(node, gid)["members"] if m["role"] == "owner"]
-
-
-def confirmed_by_the_answer_only(node: Node) -> None:
-    """The relay's answer confirms the node's commits: their fan-out copies
-    to it are dropped."""
-    mailbox = node.mailbox
-    node.proxy.drop_deliveries(
-        lambda env: env.get("kind") == "commit" and env.get("sender") == mailbox
-    )
 
 
 async def test_a_leave_proposal_survives_a_crash(cluster: Cluster) -> None:
@@ -284,26 +188,6 @@ async def test_departed_roles_are_dropped_once_after_a_crash(cluster: Cluster, s
     ]
     assert [e["by"] for e in data(c, gid, "policy_changed")] == [a.me, a.me]
     await nothing_left(a)
-
-
-async def moderated_by(nodes: list[Node], gid: str, moderator: Node) -> None:
-    changes = {"floor": "moderated", "floor_moderator": moderator.me}
-    assert await nodes[0].change_policy(gid, changes) == "committing"
-    await converged(nodes, gid)
-
-
-async def retried(node: Node, advance: Advance, done: Callable[[], bool]) -> None:
-    """Let the failed step's backoffs run out until ``done``."""
-    async with asyncio.timeout(WAIT):
-        while not done():
-            if isinstance(node, RustNode):
-                assert node.native is not None
-                wake = node.native._next_wake_for_testing()
-            else:
-                wake = node.clock.next_wake()
-            if wake is not None and wake <= RETRY_SECS:
-                await advance(wake)
-            await asyncio.sleep(0.005)
 
 
 @pytest.mark.parametrize("step", ["after_core", "in_tx", "after_tx", "after_consume"])

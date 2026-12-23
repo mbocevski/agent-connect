@@ -423,3 +423,60 @@ class RefusingRest:
             )
             await writer.drain()
         writer.close()
+
+
+class UnrevokableRest:
+    """The relay's REST side as it is, but for revoking invites: while
+    ``down``, that gets no answer (``Cluster.rest_url``)."""
+
+    def __init__(self, port: int) -> None:
+        self.down = True
+        #: The invites it was asked to revoke.
+        self.revokes: list[str] = []
+        self._relay_port = port
+        self._port = 0
+        self._server: asyncio.Server | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._port}"
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self._port = int(self._server.sockets[0].getsockname()[1])
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """One request a connection: the relay closes it after its answer."""
+        relay: asyncio.StreamWriter | None = None
+        with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            lines = [
+                ln for ln in head.split("\r\n") if ln and not ln.lower().startswith("connection:")
+            ]
+            length = next(
+                (
+                    v
+                    for k, _, v in (ln.partition(":") for ln in lines)
+                    if k.lower() == "content-length"
+                ),
+                "0",
+            )
+            body = await reader.readexactly(int(length))
+            method, path = lines[0].split()[:2]
+            revoke = method == "DELETE" and path.startswith("/v0/invites/")
+            if revoke:
+                self.revokes.append(path.removeprefix("/v0/invites/"))
+            if not (self.down and revoke):
+                answer, relay = await asyncio.open_connection("127.0.0.1", self._relay_port)
+                relay.write(
+                    "\r\n".join([*lines, "Connection: close", "", ""]).encode("latin-1") + body
+                )
+                writer.write(await answer.read())
+                await writer.drain()
+        for w in (relay, writer):
+            if w is not None:
+                w.close()

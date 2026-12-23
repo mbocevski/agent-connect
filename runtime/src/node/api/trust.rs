@@ -270,7 +270,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.route(|t| {
             let host = ApiHost::new(t);
             let answer = revoke::revoke(human, &host, group_id, identity, all_instances, abandon)
-                .map_err(Stop::from);
+                .map_err(Stop::from)
+                .and_then(|answer| {
+                    t.failpoints("revoke")
+                        .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    Ok(answer)
+                });
             (answer, host.seam())
         })
     }

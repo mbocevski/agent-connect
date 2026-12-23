@@ -2642,7 +2642,7 @@ covered_by = ["runtime/src/node/group_timer.rs::a_gone_groups_invite_is_revoked_
 candidates = [
     "harness/tests/test_rule_group_close.py::test_an_invite_for_a_group_left_while_it_registered_is_revoked",
     "testdata/runtime-group-invites.json",
-    "harness/tests/test_crash_consistency.py::test_an_invite_whose_registration_crashed_is_revoked",
+    "harness/tests/test_crash_steps.py::test_an_invite_whose_registration_crashed_is_revoked",
 ]
 note = "With the link up, a gone group's open invite is revoked at the relay with its secret already gone, then its row goes and its requests leave the store and the ledger held in memory."
 
@@ -3081,7 +3081,7 @@ status = "covered"
 covered_by = ["runtime/src/node/invites.rs::a_revoke_wins_over_a_registration_still_running"]
 candidates = [
     "runtime/src/node/invites.rs::a_revoke_wins_over_a_registration_still_running",
-    "harness/tests/test_crash_consistency.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
+    "harness/tests/test_crash_steps.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
 ]
 note = ""
 
@@ -3095,8 +3095,8 @@ covered_by = [
 ]
 candidates = [
     "runtime/src/node/invites.rs::a_revoke_wins_over_a_registration_still_running",
-    "harness/tests/test_crash_consistency.py::test_an_invite_whose_registration_crashed_is_revoked",
-    "harness/tests/test_crash_consistency.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
+    "harness/tests/test_crash_steps.py::test_an_invite_whose_registration_crashed_is_revoked",
+    "harness/tests/test_crash_steps.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
 ]
 note = ""
 
@@ -3705,7 +3705,7 @@ covered_by = [
     "runtime/src/node/join_requests/tests.rs::two_joins_under_a_cap_of_one_get_one_approval",
 ]
 candidates = [
-    "harness/tests/test_crash_consistency.py::test_a_welcome_joins_once",
+    "harness/tests/test_crash_steps.py::test_a_welcome_joins_once",
     "harness/tests/test_daemon_flows.py::test_join_approval_rules",
     "testdata/join-requests.json",
 ]
@@ -4280,7 +4280,7 @@ status = "covered"
 covered_by = ["harness/tests/test_knocks.py::test_knock_approve_and_talk"]
 candidates = [
     "harness/tests/test_knocks.py::test_a_knock_welcome_joins_once",
-    "harness/tests/test_crash_consistency.py::test_a_welcome_joins_once",
+    "harness/tests/test_crash_steps.py::test_a_welcome_joins_once",
     "core/src/knock.rs::knock_welcome_wrap",
 ]
 note = ""
@@ -10323,7 +10323,7 @@ covered_by = [
     "runtime/tests/group_invite_api_vectors.rs::invites_are_created_revoked_inspected_and_accepted_as_the_python_does",
 ]
 candidates = [
-    "harness/tests/test_crash_consistency.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
+    "harness/tests/test_crash_steps.py::test_a_failed_registration_the_relay_cant_revoke_is_revoked_later",
     "runtime/src/invites.rs::a_relay_host_that_isnt_one_is_no_relay",
     "runtime/tests/group_invite_api_vectors.rs::the_vectors_reach_every_answer",
 ]
@@ -12569,7 +12569,7 @@ covered_by = [
 candidates = [
     "runtime/tests/trust_service_vectors.rs::a_change_that_fails_part_way_writes_nothing",
     "harness/tests/test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again",
-    "harness/tests/test_crash_consistency.py::test_a_failed_registration_leaves_nothing",
+    "harness/tests/test_crash_steps.py::test_a_failed_registration_leaves_nothing",
 ]
 note = ""
 
@@ -12948,7 +12948,7 @@ status = "covered"
 covered_by = ["runtime/tests/trust_store_vectors.rs::the_rule_tables_are_the_pythons_call_by_call"]
 candidates = [
     "harness/tests/test_commit_wedge.py::test_the_count_survives_a_restart",
-    "harness/tests/test_crash_consistency.py::test_the_floor_holder_survives_a_restart",
+    "harness/tests/test_crash_steps.py::test_the_floor_holder_survives_a_restart",
     "harness/tests/test_task_requests.py::test_the_exemptions_used_survive_a_restart",
 ]
 note = ""

@@ -47,6 +47,7 @@ pub enum Action {
 pub struct Failpoints {
     armed: AtomicBool,
     points: Mutex<HashMap<String, (Action, u32)>>,
+    fired: Mutex<Vec<&'static str>>,
 }
 
 impl Failpoints {
@@ -69,6 +70,15 @@ impl Failpoints {
     pub fn clear(&self) {
         self.lock().clear();
         self.armed.store(false, Ordering::SeqCst);
+    }
+
+    /// The points that fired, in order.
+    #[must_use]
+    pub fn fired(&self) -> Vec<&'static str> {
+        self.fired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Action, u32)>> {
@@ -97,6 +107,10 @@ impl Failpoints {
             }
             action
         };
+        self.fired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name);
         match action {
             Action::Error => Err(Error::Storage(format!("failpoint {name}"))),
             Action::Panic => panic!("failpoint {name}"),
@@ -130,5 +144,9 @@ mod tests {
         f.arm("join.after_stage", Action::Error, 1).unwrap();
         f.clear();
         assert_eq!(f.hit("join.after_stage"), Ok(()));
+        assert_eq!(
+            f.fired(),
+            ["process.after_mls", "process.after_mls", "join.after_stage"]
+        );
     }
 }

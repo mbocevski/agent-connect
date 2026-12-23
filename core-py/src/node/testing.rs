@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use agentconnect_core::clock::FakeClock;
 use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::failpoint::Action as CoreAction;
 use agentconnect_runtime::platform::{Action, ManualTimer};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::receive::Lookups as _;
@@ -88,12 +89,23 @@ pub(super) fn api_clock(now_secs: f64) -> PyResult<Arc<ManualTimer>> {
     Ok(Arc::new(ManualTimer::new(Arc::new(FakeClock::new(start)))))
 }
 
-/// Arm the node's failpoint `name` for one pass ([`Action`]).
+/// Arm the node's failpoint `name` for one pass ([`Action`]); `core.<point>`
+/// is one of its core's, which fails or panics.
 ///
 /// # Errors
 ///
-/// `ValueError` for an action that isn't one.
+/// `ValueError` for an action that isn't one, or a point the core hasn't.
 pub(super) fn arm(node: &Native, name: &str, action: &str) -> PyResult<()> {
+    if let Some(point) = name.strip_prefix("core.") {
+        let action = match action {
+            "raise" => CoreAction::Error,
+            "crash" => CoreAction::Panic,
+            _ => return Err(PyValueError::new_err("a core action is raise or crash")),
+        };
+        return node
+            .arm_core_for_tests(point, action)
+            .map_err(PyValueError::new_err);
+    }
     let action = match action {
         "raise" => Action::Error,
         "crash" => Action::Crash,

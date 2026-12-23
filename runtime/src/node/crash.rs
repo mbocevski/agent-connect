@@ -10,7 +10,7 @@ use crate::inbound::Failure;
 use crate::inbound::Kind;
 #[cfg(any(test, feature = "testing"))]
 use crate::platform::Failpoints as _;
-use crate::platform::{Timer, Transport};
+use crate::platform::{FailpointError, Timer, Transport};
 
 /// A crash at a failpoint is the whole node's, as a killed process's is: its
 /// other workers find the databases gone and write nothing more, instead of
@@ -34,6 +34,64 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self.failpoints
     }
 
+    /// **Tests only**: arm a failpoint of the core ([`agentconnect_core::failpoint`])
+    /// for one pass: its transaction fails with a storage error, or panics.
+    ///
+    /// # Errors
+    ///
+    /// The core has no failpoint of that name; the node is stopped.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn arm_core_for_tests(
+        &self,
+        name: &str,
+        action: agentconnect_core::failpoint::Action,
+    ) -> Result<(), String> {
+        let databases = self.databases().ok_or("stopped")?;
+        databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failpoints()
+            .arm(name, action, 1)
+            .map_err(|e| e.to_string())
+    }
+
+    /// **Tests only**: the failpoints that fired, in order: the node's, then
+    /// its core's as `core.<point>` (none once the node is cut off).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fired_for_tests(&self) -> Vec<String> {
+        let mut fired = self.failpoints.fired();
+        if let Some(databases) = self.databases() {
+            let core = databases
+                .client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .failpoints()
+                .fired();
+            fired.extend(core.into_iter().map(|p| format!("core.{p}")));
+        }
+        fired
+    }
+
+    /// Pass the failpoint `name`.
+    ///
+    /// # Errors
+    ///
+    /// In a test that armed it to fail.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn hit(&self, name: &str) -> Result<(), FailpointError> {
+        let _cut = CutOff(self);
+        self.failpoints.hit(name)
+    }
+
+    /// No failpoints: a native build.
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline]
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+    pub(super) fn hit(&self, _name: &str) -> Result<(), FailpointError> {
+        Ok(())
+    }
+
     /// Pass the failpoint `<path>.<step>`.
     ///
     /// # Errors
@@ -41,14 +99,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// In a test that armed it to fail: a transient failure.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn failpoint(&self, path: &str, step: &str) -> Result<(), Failure> {
-        let _cut = CutOff(self);
-        self.failpoints
-            .hit(&format!("{path}.{step}"))
-            .map_err(|_| Failure {
-                kind: Kind::Transient,
-                group_id: None,
-                reason: "FailpointError".into(),
-            })
+        self.hit(&format!("{path}.{step}")).map_err(|_| Failure {
+            kind: Kind::Transient,
+            group_id: None,
+            reason: "FailpointError".into(),
+        })
     }
 
     /// No failpoints: a native build.
@@ -62,8 +117,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
 impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
     /// The failpoints around the transaction's commit: `<path>.in_tx` now,
-    /// at the end of its body, and `<path>.after_tx` right after the commit,
-    /// before anything that follows it ([`Node::transact`]).
+    /// at the end of its body, and `<path>.after_tx` right after the commit:
+    /// a crash there comes before anything that follows the commit, a
+    /// failure is answered once that has run ([`Node::transact`]).
     ///
     /// # Errors
     ///
@@ -134,6 +190,58 @@ mod tests {
         assert!(crashed.is_err());
         assert!(node.databases().is_none());
         assert_eq!(points.fired(), ["receive.after_tx", "receive.after_tx"]);
+    }
+
+    /// An armed failpoint of the core fires once, in the core's own
+    /// transaction, and is listed after the node's. A name the core doesn't
+    /// have arms nothing, and a stopped node has no core to arm.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failpoint_of_the_core_fires_once_and_is_listed_as_the_cores() {
+        use agentconnect_core::failpoint::Action as CoreAction;
+        const POINT: &str = "confirm.after_merge";
+        let (_dir, node, group) = node();
+        assert!(
+            node.arm_core_for_tests("receive.after_tx", CoreAction::Error)
+                .is_err(),
+            "the node's name, not the core's"
+        );
+        node.arm_core_for_tests(POINT, CoreAction::Error).unwrap();
+        let points = node.failpoints_for_tests();
+        points.arm("receive.after_tx", Action::Error, 1);
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            let out = g.update(&client).unwrap();
+            assert!(g.confirm_pending_commit(&client, &out.msg_id).is_err());
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            assert!(g.has_pending_commit(), "rolled back");
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+        }
+        assert!(node.failpoint("receive", "after_tx").is_err());
+        assert_eq!(
+            node.fired_for_tests(),
+            ["receive.after_tx", "core.confirm.after_merge"]
+        );
+        node.stop().await;
+        assert_eq!(
+            node.arm_core_for_tests(POINT, CoreAction::Error),
+            Err("stopped".into())
+        );
+        assert_eq!(node.fired_for_tests(), ["receive.after_tx"]);
+    }
+
+    /// The invite's failpoint fails its creation where it is armed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failure_armed_after_the_invite_is_registered_is_the_creations() {
+        use crate::invites::{AFTER_REGISTER, InviteApiHost as _};
+        let (_dir, node, _) = node();
+        node.failpoints_for_tests()
+            .arm(AFTER_REGISTER, Action::Error, 1);
+        let host = node.invites_host();
+        assert!(host.hit(AFTER_REGISTER).is_err());
+        assert!(host.hit(AFTER_REGISTER).is_ok());
     }
 
     /// The node starts a crashed worker again by itself only once its clock

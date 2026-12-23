@@ -299,9 +299,11 @@ class Node:
     def _arm_node_failpoint_for_testing(self, name: str, action: str) -> None:
         """**Tests only**: make the next pass of a failpoint fail
         (``"raise"``), cut the node off (``"crash"``) or kill the process
-        (``"kill"``)."""
+        (``"kill"``). ``core.<point>`` is one of its core's: a failure of
+        the store there, or a panic."""
     def _node_failpoints_fired_for_testing(self) -> list[str]:
-        """**Tests only**: the failpoints that fired, in order."""
+        """**Tests only**: the failpoints that fired, in order, then its
+        core's as ``core.<point>``."""
     def _inbox_state_for_testing(self, sender: str, msg_id: str) -> str | None:
         """**Tests only**: the state of the inbox row recorded under
         ``(sender, msg_id)``, or ``None``. A read only."""

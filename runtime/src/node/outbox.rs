@@ -2161,6 +2161,56 @@ pub(super) mod tests {
         );
     }
 
+    /// The refused grant's row fails and its write is taken back in one
+    /// transaction: cut off between the two, both are as they were, and the
+    /// row goes again.
+    #[tokio::test]
+    async fn a_refused_grant_and_its_row_are_taken_back_together() {
+        let (_dir, node, group, mut peer) = connected().await;
+        moderated(&node, &group);
+        let msg_id = grant(&node, &group);
+        write(
+            &node,
+            "CREATE TRIGGER cut BEFORE DELETE ON floor_writes \
+             BEGIN SELECT RAISE(ABORT, 'cut off'); END",
+        );
+        let refusal = async {
+            let frame = next(&mut peer).await;
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": frame["env"]["msg_id"], "code": "forbidden", "detail": ""}),
+            );
+            frame
+        };
+        let mut sched = NodeSched { node: &node };
+        let host = Worker { node: &node };
+        let (stopped, sent) = tokio::join!(worker::step(&host, &mut sched), refusal);
+        assert!(stopped.is_err(), "the worker ends, to be started again");
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("queued".into()));
+        let (state, writes) = register(&node);
+        assert_eq!(state[0][0], SqlValue::Text(node.me()), "still granted");
+        assert!(
+            matches!(&state[0][1], SqlValue::Text(p) if p.contains(&msg_id)),
+            "still pending: {state:?}"
+        );
+        assert_eq!(writes.len(), 1);
+        write(&node, "DROP TRIGGER cut");
+        node.timer.advance(Duration::from_secs(600));
+        let taken = async {
+            let frame = next(&mut peer).await;
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+            frame
+        };
+        let ((), resent) = tokio::join!(step(&node), taken);
+        assert_eq!(resent, sent, "the stored envelope");
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        let (state, _) = register(&node);
+        assert_eq!(
+            state,
+            [vec![SqlValue::Text(node.me()), SqlValue::Text("{}".into())]]
+        );
+    }
+
     /// A grant the relay answers "not now" goes again from its stored
     /// envelope: the same bytes, never sealed a second time, so it takes
     /// no second counter.
