@@ -3,28 +3,26 @@
 ``Node.call`` serves a request as a client on the node's socket sends it,
 through the server's head parsing and the router. A node opens on a fresh
 data directory with volatile keys and starts; the tokens are the ones it
-wrote there. Who a route lets in is the router's table's alone, and each
-refusal for a request's shape is checked against what the Python handler
-answers for the same request."""
+wrote there. Who a route lets in is the router's table's alone."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 from urllib.parse import quote, urlencode
 
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.runtime.api import ROUTE_SPECS, ApiServer
-from agentconnect.runtime.errors import ApiError
 
-SPECS = {spec.handler: spec for spec in ROUTE_SPECS}
+ROUTES = json.loads(
+    (Path(__file__).parents[2] / "runtime/src/api_server/routes.json").read_text(encoding="utf-8")
+)
+SPECS = {route["handler"]: SimpleNamespace(**route) for route in ROUTES}
 
 
 def target(handler: str, params: dict[str, str] | None = None) -> tuple[str, str]:
@@ -34,7 +32,7 @@ def target(handler: str, params: dict[str, str] | None = None) -> tuple[str, str
     params = dict(params or {})
     names = re.findall(r"{(\w+)}", spec.path)
     path = spec.path.format(**{n: quote(params.pop(n), safe="") for n in names})
-    return spec.method, path + (f"?{urlencode(params)}" if params else "")
+    return str(spec.method), str(path) + (f"?{urlencode(params)}" if params else "")
 
 
 class Running:
@@ -86,7 +84,7 @@ async def test_the_agent_token_reaches_no_human_route(running: Running) -> None:
     """Every route the router's table keeps for the human (SAS and verifying
     a member among them) refuses the agent's token through ``Node.call``:
     nothing the caller gives widens a route's access."""
-    human_only = [spec for spec in ROUTE_SPECS if spec.human]
+    human_only = [spec for spec in SPECS.values() if spec.human]
     assert {"_sas_start", "_sas_labels", "_sas_mismatch", "_verify"} <= {
         spec.handler for spec in human_only
     }
@@ -168,49 +166,145 @@ async def test_a_body_is_bounded_on_the_node(
     assert (answered[0], answered[1]["message"]) == (status, message)
 
 
-#: A request each refused for its shape: the handler, its path parameters
-#: and its body.
-SHAPES: list[tuple[str, dict[str, str], dict[str, Any]]] = [
-    ("_rule_disable", {"name": "r"}, {"other": True}),
-    ("_rule_disable", {"name": "r"}, {"withdraw": 1}),
-    ("_rule_disable", {"name": "r"}, {"end_connections": None}),
-    ("_trust_revoke", {}, {}),
-    ("_trust_revoke", {}, {"group_id": "g", "identity": 1}),
-    ("_trust_revoke", {}, {"group_id": "g", "abandon": "yes"}),
-    ("_trust_revoke", {}, {"group_id": "g", "all_instances": None}),
-    ("_trust_revoke_introduced", {}, {"introducer": "a"}),
-    ("_trust_revoke_introduced", {}, {"introducer": "a", "expect": [1]}),
-    ("_trust_revoke_introduced", {}, {"introducer": "a", "expect": [], "more": 1}),
-    ("_agent_introductions", {}, {"group_id": 1, "allow": True}),
-    ("_agent_introductions", {}, {"group_id": "g"}),
-    ("_agent_introductions", {}, {"group_id": "g", "allow": 1}),
-    ("_introduce", {"gid": "g"}, {"identity": 1}),
-    ("_introduce", {"gid": "g"}, {"identity": "i", "more": 1}),
-    ("_introduce", {"gid": "g"}, {"identity": "i", "confirm_stale": "yes"}),
-    ("_floor", {"gid": "g"}, {}),
-    ("_floor", {"gid": "g"}, {"holder": 1}),
-    ("_succession_vote", {"gid": "g"}, {"more": 1}),
-    ("_succession_vote", {"gid": "g"}, {"new_owner": "a", "old_owner": 1}),
-    ("_succession_vote", {"gid": "g"}, {}),
-    ("_sas_start", {"gid": "g", "identity": "i"}, {"instance": 1}),
-    ("_sas_start", {"gid": "g", "identity": "i"}, {"acknowledge": "yes"}),
-    ("_sas_labels", {"gid": "g", "run": "r"}, {"self": "a"}),
-    ("_sas_labels", {"gid": "g", "run": "r"}, {"self": "a", "peer": 1}),
-    ("_verify", {"gid": "g", "identity": "i"}, {"verified": "yes"}),
-    ("_verify", {"gid": "g", "identity": "i"}, {"epoch": 1, "run": "r"}),
-    ("_verify", {"gid": "g", "identity": "i"}, {}),
-    ("_verify", {"gid": "g", "identity": "i"}, {"run": 1}),
-    ("_verify", {"gid": "g", "identity": "i"}, {"verified": True, "run": None}),
+#: A request each refused for its shape: the handler, its path parameters,
+#: its body and what the caller is told.
+SHAPES: list[tuple[str, dict[str, str], dict[str, Any], str]] = [
+    (
+        "_rule_disable",
+        {"name": "r"},
+        {"other": True},
+        "the body takes only end_connections, withdraw_listing and withdraw, booleans",
+    ),
+    (
+        "_rule_disable",
+        {"name": "r"},
+        {"withdraw": 1},
+        "the body takes only end_connections, withdraw_listing and withdraw, booleans",
+    ),
+    (
+        "_rule_disable",
+        {"name": "r"},
+        {"end_connections": None},
+        "the body takes only end_connections, withdraw_listing and withdraw, booleans",
+    ),
+    (
+        "_trust_revoke",
+        {},
+        {},
+        "group_id, optionally identity (strings), all_instances and abandon (booleans)",
+    ),
+    (
+        "_trust_revoke",
+        {},
+        {"group_id": "g", "identity": 1},
+        "group_id, optionally identity (strings), all_instances and abandon (booleans)",
+    ),
+    (
+        "_trust_revoke",
+        {},
+        {"group_id": "g", "abandon": "yes"},
+        "group_id, optionally identity (strings), all_instances and abandon (booleans)",
+    ),
+    (
+        "_trust_revoke",
+        {},
+        {"group_id": "g", "all_instances": None},
+        "group_id, optionally identity (strings), all_instances and abandon (booleans)",
+    ),
+    (
+        "_trust_revoke_introduced",
+        {},
+        {"introducer": "a"},
+        "the body is introducer, a string, and expect, a list of group ids",
+    ),
+    (
+        "_trust_revoke_introduced",
+        {},
+        {"introducer": "a", "expect": [1]},
+        "the body is introducer, a string, and expect, a list of group ids",
+    ),
+    (
+        "_trust_revoke_introduced",
+        {},
+        {"introducer": "a", "expect": [], "more": 1},
+        "the body is introducer, a string, and expect, a list of group ids",
+    ),
+    (
+        "_agent_introductions",
+        {},
+        {"group_id": 1, "allow": True},
+        "the body is group_id, a string, and allow",
+    ),
+    ("_agent_introductions", {}, {"group_id": "g"}, "the body is group_id, a string, and allow"),
+    ("_agent_introductions", {}, {"group_id": "g", "allow": 1}, "allow is true or false"),
+    ("_introduce", {"gid": "g"}, {"identity": 1}, "the body is identity, a string"),
+    ("_introduce", {"gid": "g"}, {"identity": "i", "more": 1}, "the body is identity, a string"),
+    (
+        "_introduce",
+        {"gid": "g"},
+        {"identity": "i", "confirm_stale": "yes"},
+        "confirm_stale is true or false",
+    ),
+    ("_floor", {"gid": "g"}, {}, "holder is required (an identity or null)"),
+    ("_floor", {"gid": "g"}, {"holder": 1}, "holder must be an identity or null"),
+    (
+        "_succession_vote",
+        {"gid": "g"},
+        {"more": 1},
+        "the body is new_owner and, optionally, old_owner",
+    ),
+    (
+        "_succession_vote",
+        {"gid": "g"},
+        {"new_owner": "a", "old_owner": 1},
+        "old_owner must be a string",
+    ),
+    ("_succession_vote", {"gid": "g"}, {}, "new_owner must be a string"),
+    (
+        "_sas_start",
+        {"gid": "g", "identity": "i"},
+        {"instance": 1},
+        "instance must be an instance id",
+    ),
+    (
+        "_sas_start",
+        {"gid": "g", "identity": "i"},
+        {"acknowledge": "yes"},
+        "acknowledge must be a boolean",
+    ),
+    (
+        "_sas_labels",
+        {"gid": "g", "run": "r"},
+        {"self": "a"},
+        "self and peer are the labels the other human reads",
+    ),
+    (
+        "_sas_labels",
+        {"gid": "g", "run": "r"},
+        {"self": "a", "peer": 1},
+        "self and peer are the labels the other human reads",
+    ),
+    ("_verify", {"gid": "g", "identity": "i"}, {"verified": "yes"}, "verified must be a boolean"),
+    (
+        "_verify",
+        {"gid": "g", "identity": "i"},
+        {"epoch": 1, "run": "r"},
+        "verify takes the run compared (`run`), not an epoch: compare again",
+    ),
+    ("_verify", {"gid": "g", "identity": "i"}, {}, "run must name the SAS run the human compared"),
+    (
+        "_verify",
+        {"gid": "g", "identity": "i"},
+        {"run": 1},
+        "run must name the SAS run the human compared",
+    ),
+    (
+        "_verify",
+        {"gid": "g", "identity": "i"},
+        {"verified": True, "run": None},
+        "run must name the SAS run the human compared",
+    ),
 ]
-
-
-def _python_refusal(handler: str, params: dict[str, str], body: dict[str, Any]) -> ApiError:
-    """What the Python handler raises for the request. Each checks its body
-    before it calls the daemon, so a stand-in that answers anything serves."""
-    serve = getattr(ApiServer, handler)
-    with pytest.raises(ApiError) as refused:
-        asyncio.run(serve(MagicMock(), params, body))
-    return refused.value
 
 
 @pytest.fixture
@@ -231,18 +325,17 @@ def started(tmp_path: Path) -> Iterator[Running]:
     del node
 
 
-@pytest.mark.parametrize(("handler", "params", "body"), SHAPES)
-def test_a_request_is_refused_for_its_shape_as_python_refuses_it(
-    started: Running, handler: str, params: dict[str, str], body: dict[str, Any]
+@pytest.mark.parametrize(("handler", "params", "body", "message"), SHAPES)
+def test_a_request_is_refused_for_its_shape(
+    started: Running, handler: str, params: dict[str, str], body: dict[str, Any], message: str
 ) -> None:
-    python = _python_refusal(handler, params, body)
     status, answer = started.call(handler, started.human, params, json.dumps(body).encode())
-    assert (status, answer) == (python.status, {"code": python.code, "message": str(python)})
+    assert (status, answer) == (400, {"code": "bad_request", "message": message})
 
 
 async def test_no_refusal_echoes_a_value_from_the_request(running: Running) -> None:
     secret = "pw-" + "x" * 8
-    for handler, params, body in SHAPES:
+    for handler, params, body, _ in SHAPES:
         refused = {k: secret if isinstance(v, int | str) else v for k, v in body.items()}
         refused[secret] = secret
         _, answer = running.call(handler, running.human, params, json.dumps(refused).encode())

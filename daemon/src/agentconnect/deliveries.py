@@ -36,7 +36,6 @@ webhook adapter (:mod:`agentconnect.payloads`).
 from __future__ import annotations
 
 import asyncio
-import json
 import secrets
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
@@ -52,7 +51,7 @@ from agentconnect.adapter import (
     Sender,
 )
 from agentconnect.clock import Clock
-from agentconnect.payloads import message_payload, withdrawn
+from agentconnect.payloads import LEASE_SECS, delivery_key, message_payload, withdrawn
 
 ADAPTER_NAME = "mcp"
 CONTENT_KINDS = frozenset(
@@ -60,7 +59,6 @@ CONTENT_KINDS = frozenset(
 )
 QUEUE_KEEP = 10_000  # queued messages kept per runtime, the newest
 MAX_BATCH = 50  # messages one take returns at most
-LEASE_SECS = 120.0  # how long a taken, unacknowledged message stays hidden
 MAX_WAIT_SECS = 300.0  # the longest one take waits
 HOLDER_KEEP_SECS = 3600.0  # how long a lease's holder may still ack after it ran out
 
@@ -96,16 +94,6 @@ class QueueStore(Protocol):
         instances: Collection[str] | None = ...,
     ) -> list[tuple[int, dict[str, Any]]]: ...
     def handled_has(self, key: str) -> bool: ...
-
-
-def delivery_key(payload: dict[str, Any]) -> str:
-    """``["msg", group, sender, msg_id]``: each sender picks its own
-    ``msg_id`` (SPEC 8.3), so the key names the sender too, and a peer can't
-    pick an id that hides another sender's message."""
-    group, sender = payload.get("group"), payload.get("sender")
-    group_id = group.get("id") if isinstance(group, dict) else None
-    identity = sender.get("identity") if isinstance(sender, dict) else None
-    return json.dumps(["msg", group_id, identity, payload.get("msg_id")], separators=(",", ":"))
 
 
 @dataclass(frozen=True)

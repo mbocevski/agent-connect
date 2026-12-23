@@ -70,25 +70,13 @@ def test_the_agent_api_is_the_python_runtimes() -> None:
     assert surface(AgentApi) == want
 
 
-async def test_it_answers_as_the_python_runtime_does(
-    tmp_path: Path, sockdir: Path, config: Config, options: Options
-) -> None:
-    async def answers(rt: Any) -> dict[str, Any]:
+async def test_what_the_agent_may_not_do_is_refused(config: Config, options: Options) -> None:
+    """Each refusal as the local API answers it. The shapes of the answers are
+    checked against the table of routes in harness/tests/test_api_shapes.py."""
+    async with made(config, options) as rt:
         gid = (await rt.agent.create_group("Ops", "Plan & ship?", require_verified=True))[
             "group_id"
         ]
-        sent = await rt.agent.send(gid, text="hello")
-        out = {
-            "status": rt.status(),
-            "groups": await rt.agent.list_groups(),
-            "group": await rt.agent.group_info(gid),
-            "sent": sent,
-            "safety": await rt.agent.safety(gid),
-            "policy": await rt.agent.set_policy(gid, require_verified=True),
-            "approvals": await rt.agent.approvals(),
-            "listing": await rt.agent.listing_status(),
-            "events": await rt.agent.events(0, gid),
-        }
         refused = {}
         for name, call in {
             "relax": lambda: rt.agent.set_policy(gid, require_verified=False),
@@ -97,18 +85,16 @@ async def test_it_answers_as_the_python_runtime_does(
             "human's kind": lambda: rt.agent.send(gid, text="x", kind="control.resume"),
             "no moderator": lambda: rt.agent.grant_floor(gid, None),
         }.items():
-            with pytest.raises(Exception) as e:  # noqa: PT011 (compared below)
+            with pytest.raises(ApiError) as e:
                 await call()
-            reply = python.error_reply(e.value)
-            assert reply is not None, name
-            refused[name] = reply[:2]
-        return {"shapes": shape(out), "refused": refused}
-
-    old = config.with_overrides(data_dir=tmp_path / "old", api_socket=sockdir / "o.sock")
-    async with python.Runtime(old, clock=FakeClock(), options=options) as rt:
-        want = await answers(rt)
-    async with made(config, options) as rt:
-        assert await answers(rt) == want
+            refused[name] = (e.value.status, e.value.code)
+    assert refused == {
+        "relax": (403, "human_only"),
+        "unknown group": (404, "not_found"),
+        "not an id": (404, "not_found"),
+        "human's kind": (403, "human_only"),
+        "no moderator": (409, "not_moderated"),
+    }
 
 
 async def test_the_agent_is_answered_while_the_hosts_threads_are_all_busy(
@@ -255,15 +241,6 @@ def test_a_loop_that_ends_stops_the_runtime_left_open_on_it(
     rt._calls.shutdown()  # what the exit waits for
     assert not rt.running
     DataDirLock(config.data_dir).release()  # and it let go of the directory
-
-
-def shape(value: Any) -> Any:
-    """The keys and the types of an answer: the values are each runtime's."""
-    if isinstance(value, dict):
-        return {k: shape(v) for k, v in sorted(value.items())}
-    if isinstance(value, list):
-        return [shape(v) for v in value]
-    return type(value).__name__
 
 
 async def test_the_separate_user_setup_is_checked_before_anything_is_written(

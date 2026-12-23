@@ -44,6 +44,19 @@ MESSAGE_EVENTS = {
     "a2a.agent_card": "agent_card",
 }
 
+# How long a message an MCP session took, but didn't acknowledge, stays hidden.
+LEASE_SECS = 120.0
+
+
+def delivery_key(payload: dict[str, Any]) -> str:
+    """``["msg", group, sender, msg_id]``: each sender picks its own
+    ``msg_id`` (SPEC 8.3), so the key names the sender too, and a peer can't
+    pick an id that hides another sender's message."""
+    group, sender = payload.get("group"), payload.get("sender")
+    group_id = group.get("id") if isinstance(group, dict) else None
+    identity = sender.get("identity") if isinstance(sender, dict) else None
+    return json.dumps(["msg", group_id, identity, payload.get("msg_id")], separators=(",", ":"))
+
 
 def group_json(group: GroupView | None) -> dict[str, Any] | None:
     if group is None:
