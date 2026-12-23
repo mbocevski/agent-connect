@@ -49,9 +49,10 @@ NO_LIMITS = (
     "the rust node's API server takes its connection limits and timeouts from constants a "
     "test can't set"
 )
-NO_DAEMON_RUN = "`agentconnect daemon run` doesn't start a rust node yet"
 LIMITS = pytest.mark.rust_pending(NO_LIMITS)
-DAEMON_RUN = pytest.mark.rust_pending(NO_DAEMON_RUN)
+#: `agentconnect daemon run` itself, on the node it starts: the cluster's only
+#: gives the configuration.
+DAEMON_RUN = pytest.mark.hosts("daemon", "embedded")
 
 
 class RustNodeLacksError(Exception):
@@ -755,7 +756,6 @@ async def _signalled(task: asyncio.Task[None]) -> None:
 
 @DAEMON_RUN
 async def test_daemon_run_serves_until_signalled(cluster: Cluster, sockdir: Path) -> None:
-    lacks(cluster, NO_DAEMON_RUN)
     cfg = (await cluster.node("seed")).config.with_overrides(
         data_dir=cluster.tmp / "run",
         api_socket=sockdir / "run.sock",
@@ -774,7 +774,6 @@ async def test_daemon_run_serves_until_signalled(cluster: Cluster, sockdir: Path
 
 @DAEMON_RUN
 async def test_daemon_run_starts_the_a2a_adapter(cluster: Cluster, sockdir: Path) -> None:
-    lacks(cluster, NO_DAEMON_RUN)
     agent = AgentServer(HelloWorldExecutor(), "local")
     await agent.start()
     try:

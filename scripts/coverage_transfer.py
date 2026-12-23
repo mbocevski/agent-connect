@@ -44,8 +44,8 @@ scenario runs on the node when its file is
 marked ``rust_wired``, its ``hosts`` mark (if any) names ``rust`` and it has
 no ``rust_pending`` mark. So does one about a host itself, which the
 harness lists (``HOST_SCENARIOS`` in ``python_nodes.py``), when it starts a
-node, its ``hosts`` mark (if any) names ``embedded`` and it isn't pending:
-the SDK's embedded agent runs the Rust node. Every other ``test_*`` function has an entry, with
+node, its ``hosts`` mark (if any) names ``daemon`` or ``embedded`` and it
+isn't pending: both run the Rust node. Every other ``test_*`` function has an entry, with
 ``why`` in place of ``reaches``. There, a harness scenario in ``covered_by``
 must be one that runs on the node.
 """
@@ -278,17 +278,17 @@ def host_scenarios(root: Path = ROOT) -> Mapping[str, tuple[str, ...] | None]:
 
 
 def _starts_a_node(test: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Whether the test takes the harness's cluster, or a group made in it,
-    and so runs once per host."""
-    return any(a.arg in {"cluster", "group"} for a in test.args.args)
+    """Whether the test takes a cluster, the harness's or one its file makes
+    (``readme_cluster``), or a group made in it."""
+    return any(a.arg == "group" or a.arg.endswith("cluster") for a in test.args.args)
 
 
-def _embedded(module: Marks, own: Marks) -> bool:
+def _shipped(module: Marks, own: Marks) -> bool:
     """Whether a scenario about a host itself, with these marks, has a case
-    on the SDK's embedded agent, which runs the Rust node."""
+    on the daemon or the SDK's embedded agent, which run the Rust node."""
     hosts = next((args for name, args in [*own, *module] if name == "hosts"), None)
     pending = any(name == "rust_pending" for name, _ in [*module, *own])
-    return not pending and (hosts is None or "embedded" in hosts)
+    return not pending and (hosts is None or not {"daemon", "embedded"}.isdisjoint(hosts))
 
 
 def _why(module: Marks, own: Marks) -> str | None:
@@ -319,7 +319,7 @@ def off_node(
             continue
         parts = [*node.decorator_list, node.args]
         own = [mark for part in parts for mark in _marks(part, aliases)]
-        if about_a_host(node.name) and _starts_a_node(node) and _embedded(module, own):
+        if about_a_host(node.name) and _starts_a_node(node) and _shipped(module, own):
             continue
         why = _why(module, own)
         if why is not None:

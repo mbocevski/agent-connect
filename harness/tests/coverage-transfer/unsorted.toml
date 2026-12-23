@@ -12,6 +12,18 @@
 # candidates: the generator's suggestions, by shared words; check them.
 # why: what keeps the scenario off the node.
 
+["test_crash_is_a_kill.py::test_a_crash_leaves_what_a_kill_leaves"]
+area = "unsorted"
+why = "hosts daemon"
+status = "unreviewed"
+covered_by = []
+candidates = [
+    "harness/tests/test_crash_recovery.py::test_a_leave_proposal_survives_a_crash",
+    "harness/tests/test_crash_recovery.py::test_a_timed_out_leave_survives_a_crash_at_the_deletion",
+    "runtime/src/node/crash.rs::a_crash_leaves_the_other_workers_no_databases",
+]
+note = ""
+
 ["test_daemon_process.py::test_a_daemon_interrupted_twice_as_its_agent_works_exits_cleanly_and_asks_again"]
 area = "unsorted"
 why = "not wired"
@@ -24,26 +36,6 @@ candidates = [
     "runtime/tests/older_daemon_vectors.rs::an_older_daemons_entry_is_told_apart_as_the_python_does",
 ]
 note = "It runs the shipped daemon, so the Rust node, as a process. The scenario covers that the message comes again; daemon/tests/test_daemon_signals.py covers the clean exit."
-
-["test_embedded_killed.py::test_a_kill_after_a_handler_hands_nothing_to_user_code_twice"]
-area = "unsorted"
-why = "not wired"
-status = "rewrite"
-covered_by = []
-candidates = []
-note = "The SDK stays, and its killed agent runs the Rust node: only the peer is a Python one."
-
-["test_embedded_killed.py::test_the_runtime_logs_to_the_agents_stderr"]
-area = "unsorted"
-why = "not wired"
-status = "unreviewed"
-covered_by = []
-candidates = [
-    "testdata/runtime-agent-card.json",
-    "testdata/runtime-agent-card-sig.json",
-    "runtime/src/isolation/tests.rs::the_main_socket_admits_the_runtime_the_agents_and_the_humans_only",
-]
-note = ""
 
 ["test_log_flood.py::test_a_flood_of_one_event_leaves_the_others_in_the_log"]
 area = "unsorted"
@@ -68,6 +60,18 @@ candidates = [
     "runtime/tests/audit_floods.rs::a_flooder_cant_erase_its_own_injection",
 ]
 note = ""
+
+["test_python_nodes.py::test_a_cluster_a_test_makes_itself_is_of_the_shipped_hosts"]
+area = "unsorted"
+why = "not wired"
+status = "obsolete"
+covered_by = []
+candidates = [
+    "harness/tests/test_runtime_over_node.py::test_a_message_and_its_events_reach_the_hosts_adapter",
+    "runtime/tests/node.rs::the_node_hosts_answer_from_its_store_and_core",
+    "runtime/src/node/invites.rs::the_host_is_this_instances",
+]
+note = "It checks which runtime the harness's Python nodes run, and goes with the Python runtime."
 
 ["test_python_nodes.py::test_a_scenarios_name_says_which_runtime_its_nodes_run"]
 area = "unsorted"

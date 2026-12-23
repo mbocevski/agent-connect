@@ -49,6 +49,18 @@ async def test_a_switched_host_reaches_only_the_scenarios_about_it(
         await cluster.close()
 
 
+@pytest.mark.parametrize("host", ["daemon", "embedded"])
+async def test_a_cluster_a_test_makes_itself_is_of_the_shipped_hosts(
+    relay: RelayProcess, tmp_path: Path, rng: random.Random, host: str
+) -> None:
+    """As the README's scenarios make theirs."""
+    cluster = Cluster(relay, tmp_path, rng, host=host)
+    try:
+        assert type((await cluster.node("a")).runtime) is NodeRuntime
+    finally:
+        await cluster.close()
+
+
 def test_a_scenarios_name_says_which_runtime_its_nodes_run(pytester: pytest.Pytester) -> None:
     pytester.makeconftest(
         'pytest_plugins = ["agentconnect_harness.plugin"]\n'

@@ -356,6 +356,11 @@ async def test_daemon_only(cluster):
     pass
 
 
+@pytest.mark.hosts("browser")
+async def test_on_another_host(cluster):
+    pass
+
+
 @pytest.mark.rust_pending("no such command")
 async def test_pending(cluster):
     pass
@@ -370,22 +375,22 @@ async def test_not_listed(cluster):
 """
 
 
-def test_a_host_scenario_with_an_embedded_case_is_on_the_node() -> None:
-    """The SDK's embedded agent runs the Rust node, so a scenario about a host
-    itself runs on it, but for one its marks keep off, one whose cluster isn't
-    the harness's (its nodes are of one host) and one that starts none."""
+def test_a_scenario_about_a_host_is_on_the_node() -> None:
+    """The daemon and the SDK's embedded agent both run the Rust node, so a
+    scenario about a host itself runs on it, but for a pending one, one on
+    neither of the two and one that starts no node."""
     listed = {
         "test_on_the_shipped_hosts",
         "test_by_a_cluster_of_its_own",
         "test_by_a_group",
         "test_embedded_only",
         "test_daemon_only",
+        "test_on_another_host",
         "test_pending",
         "test_without_a_node",
     }
     off = {
-        "test_by_a_cluster_of_its_own": "not wired",
-        "test_daemon_only": "not wired",
+        "test_on_another_host": "not wired",
         "test_pending": "not wired",
         "test_without_a_node": "not wired",
         "test_not_listed": "not wired",
@@ -395,12 +400,12 @@ def test_a_host_scenario_with_an_embedded_case_is_on_the_node() -> None:
     assert whole_file == {k: v for k, v in off.items() if k != "test_not_listed"}
 
 
-def test_a_files_hosts_mark_keeps_its_host_scenarios_off_the_node() -> None:
+def test_a_files_hosts_mark_holds_for_its_host_scenarios() -> None:
     source = (
         "import pytest\n"
-        'pytestmark = pytest.mark.hosts("daemon")\n'
+        'pytestmark = pytest.mark.hosts("browser")\n'
         "def test_a(cluster): pass\n"
-        '@pytest.mark.hosts("embedded")\n'
+        '@pytest.mark.hosts("daemon")\n'
         "def test_b(cluster): pass\n"
     )
     assert cm.off_node(source, lambda _test: True) == {"test_a": "not wired"}
