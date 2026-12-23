@@ -588,7 +588,7 @@ async def test_while_adapters_get_their_queues_the_node_neither_serves_nor_start
         with pytest.raises(RuntimeError, match="serves once it started"):
             node.serve()
         with pytest.raises(RuntimeError, match="starts once"):
-            node.start_with_adapters([cast("Any", Face("another"))])
+            _ = node.start_with_adapters([cast("Any", Face("another"))])  # raises at the call
 
     await _start(node, Binding(serve_and_start))
     assert _dispatchers() == 1

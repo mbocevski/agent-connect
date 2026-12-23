@@ -5,7 +5,7 @@ description = "Multi-node test harness for AgentConnect (relay process, daemons,
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
-    "a2a-sdk[http-server]>=1.3.1",
+    "a2a-sdk[http-server]>=1.4.1",
     "agentconnect-cli",
     "agentconnect-sdk",
     "pytest>=9.2.0",
@@ -18,5 +18,5 @@ agentconnect-cli = { workspace = true }
 agentconnect-sdk = { workspace = true }
 
 [build-system]
-requires = ["uv_build>=0.13.14,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"

@@ -9,10 +9,10 @@ dependencies = [
     "a2a-sdk[http-server,signing]>=1.4.0",
     "agentconnect-core==0.1.0a8.dev0",
     "anyio>=4.16.0",
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
     "httpx>=0.29.0",
     "keyring>=25.7.0",
-    "mcp>=2.3.0",
+    "mcp>=2.4.0",
     "pyjwt[crypto]>=2.15.1",
     "structlog>=26.1.0",
     "typer>=0.28.0",
@@ -31,5 +31,5 @@ agentconnect-core = { workspace = true }
 module-name = "agentconnect"
 
 [build-system]
-requires = ["uv_build>=0.13.14,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
