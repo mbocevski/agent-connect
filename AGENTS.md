@@ -183,7 +183,8 @@ Python. Don't use `pip install` or global venvs.
   lock itself, around `just test` only (`scripts/suite-lock.sh`), and a second
   push waits its turn there and says so. It compiles first (`just test-build`),
   outside that lock, two pushes at a time (the merge train has a slot of its
-  own), and takes its turn at the lock when its build is done. So don't wrap `just pr`,
+  own), and takes its turn at the lock when its build is done; the merge
+  train goes ahead of every waiting push but the one next in line. So don't wrap `just pr`,
   `just update-branch`, `git push` or `just merge-train` in `flock`: that would
   hold the lock through the push and the calls to GitHub as well. For a heavy
   run you start by hand, such as `just test`, `just cov` or `just ci`, use
