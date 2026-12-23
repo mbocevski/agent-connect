@@ -2346,3 +2346,29 @@ async fn a_connection_that_died_while_the_engine_was_full_is_noticed() {
     looks(&w, PING_AFTER + GONE_AFTER + 1).await;
     assert!(!link.connected());
 }
+
+/// A stop and a kick don't wait for a write that is stuck.
+#[tokio::test]
+async fn a_stuck_write_holds_up_neither_a_kick_nor_a_stop() {
+    let w = world("relay-stuck-stop");
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let transport = SlowTransport(transport, Arc::new(tokio::sync::Notify::new()));
+    let (link, _frames) = running_on(&w, transport, FRAME_QUEUE);
+    let _first = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    link.post(&json!({"t": "send", "n": 1})).unwrap();
+    settle().await;
+    link.kick();
+    settle().await;
+    assert!(!link.connected());
+
+    w.timer.advance(Duration::from_secs(8));
+    let mut second = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    link.post(&json!({"t": "send", "n": 2})).unwrap();
+    settle().await;
+    link.stop();
+    // The connection is let go: its end of the channel closes.
+    assert_eq!(second.from_runtime.recv().await, None);
+}

@@ -861,8 +861,12 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 _ = kicked.changed() => return Down::Kicked,
                 out = rx.recv() => {
                     let Some(Outbound { frame, written }) = out else { return Down::Lost };
-                    let Some(sent) = self.while_moving(traffic.as_ref(), conn.send(frame)).await else {
-                        return Down::Silent;
+                    // Cut off, the frame may be out in part: nothing more
+                    // can be written on this connection, so it ends.
+                    let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.send(frame));
+                    let sent = match wrote.await {
+                        Ok(sent) => sent,
+                        Err(down) => return down,
                     };
                     let sent = sent.map_err(|e| RelayError::NotConnected(e.to_string()));
                     let failed = sent.is_err();
@@ -918,11 +922,14 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                     due.set(look());
                     match silence.as_mut().map(|s| s.look(self.timer.now())) {
                         Some(Look::Gone) => return Down::Silent,
-                        Some(Look::Ping) => match self.while_moving(traffic.as_ref(), conn.ping()).await {
-                            Some(Ok(())) => {}
-                            Some(Err(_)) => return Down::Lost,
-                            None => return Down::Silent,
-                        },
+                        Some(Look::Ping) => {
+                            let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.ping());
+                            match wrote.await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => return Down::Lost,
+                                Err(down) => return down,
+                            }
+                        }
                         Some(Look::Wait) | None => {}
                     }
                 }
@@ -930,32 +937,35 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         }
     }
 
-    /// `write` to its end, or `None` once the network has taken nothing for
-    /// as long as a silent connection is given. A long frame on a slow line
-    /// goes on for as long as it moves.
-    async fn while_moving<F: Future>(
+    /// `write` to its end, or why the connection ends instead: a stop, a
+    /// kick, or a network that has taken nothing for as long as a silent
+    /// connection is given (where the host counts, [`Connection::traffic`]).
+    /// A long frame on a slow line goes on for as long as it moves. Nothing
+    /// is read meanwhile: a connection reads and writes with `&mut`.
+    async fn wrote<F: Future>(
         &self,
         traffic: Option<&Traffic>,
+        kicked: &mut watch::Receiver<u64>,
+        stopped: &mut watch::Receiver<bool>,
         write: F,
-    ) -> Option<F::Output> {
+    ) -> Result<F::Output, Down> {
         let mut write = std::pin::pin!(write);
-        let Some(traffic) = traffic else {
-            return Some(write.await);
-        };
-        let mut written = traffic.written();
+        let mut written = traffic.map(Traffic::written);
         let mut looks = 0;
         while looks < PING_AFTER + GONE_AFTER {
             tokio::select! {
                 biased;
-                done = &mut write => return Some(done),
-                () = next_look(self.timer.as_ref()) => {
-                    let now = traffic.written();
+                done = &mut write => return Ok(done),
+                () = until_stopped(stopped) => return Err(Down::Stopped),
+                _ = kicked.changed() => return Err(Down::Kicked),
+                () = next_look(self.timer.as_ref()), if traffic.is_some() => {
+                    let now = traffic.map(Traffic::written);
                     looks = if now == written { looks + 1 } else { 0 };
                     written = now;
                 }
             }
         }
-        None
+        Err(Down::Silent)
     }
 
     /// SPEC §8.2: the challenge, the signed answer and `ready` for this
