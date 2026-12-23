@@ -2209,9 +2209,140 @@ async fn a_slow_write_is_kept_while_it_moves_and_dropped_when_it_doesnt() {
     done.notify_one();
     assert_eq!(next(&mut peer).await["n"], 1);
 
-    link.post(&json!({"t": "send", "n": 2})).unwrap();
+    let ask = |link: &Arc<RelayLink<SlowTransport, ManualTimer>>| {
+        let link = Arc::clone(link);
+        tokio::spawn(async move {
+            let frame = json!({"t": "send", "n": 2, "msg_id": "m2"});
+            link.request(&frame, "m2", || ()).await
+        })
+    };
+    let cut_off = ask(&link);
     looks(&w, PING_AFTER + GONE_AFTER - 1).await;
     assert!(link.connected(), "given up too early");
     looks(&w, 1).await;
+    assert!(!link.connected());
+    assert!(matches!(
+        cut_off.await.unwrap(),
+        Err(RelayError::NotConnected(_))
+    ));
+    assert!(peer.from_runtime.try_recv().is_err(), "the write went out");
+
+    // On the next connection the same frame goes out under the same id.
+    w.timer.advance(Duration::from_secs(8));
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    let again = ask(&link);
+    settle().await;
+    done.notify_one();
+    assert_eq!(next(&mut peer).await["msg_id"], "m2");
+    say(&peer, &json!({"t": "accepted", "msg_id": "m2"}));
+    assert!(again.await.unwrap().is_ok());
+}
+
+/// A laptop's clocks: the wall clock goes on while the machine sleeps, the
+/// monotonic one that waits are measured on (`tokio`'s, paused here) doesn't.
+struct Laptop {
+    started: tokio::time::Instant,
+    booted: SystemTime,
+    slept: Mutex<Duration>,
+}
+
+impl Laptop {
+    fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            booted: UNIX_EPOCH + Duration::from_hours(482_136),
+            slept: Mutex::new(Duration::ZERO),
+        }
+    }
+
+    fn sleep(&self, by: Duration) {
+        *self.slept.lock().unwrap() += by;
+    }
+}
+
+impl Clock for Laptop {
+    fn now(&self) -> SystemTime {
+        self.booted + self.started.elapsed() + *self.slept.lock().unwrap()
+    }
+}
+
+impl Timer for Laptop {
+    fn now(&self) -> SystemTime {
+        Clock::now(self)
+    }
+
+    /// As the native timer: what is left by the wall clock, waited on the
+    /// monotonic one.
+    fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
+        let left = at
+            .duration_since(Clock::now(self))
+            .unwrap_or(Duration::ZERO);
+        tokio::time::sleep(left)
+    }
+}
+
+/// A machine that slept for a night with the lid closed: its waits resume
+/// where they were, so what is left of them says nothing about the night.
+/// The link asks at its first look all the same. An answer keeps the
+/// connection; without one it is dropped within half a minute of waking.
+#[tokio::test(start_paused = true)]
+async fn a_dead_connection_is_noticed_soon_after_waking() {
+    let w = world("relay-laptop");
+    let laptop = Arc::new(Laptop::new());
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (frames_tx, _frames) = frame_channel(FRAME_QUEUE, FRAME_QUEUE_BYTES);
+    let link = Arc::new(
+        RelayLink::new(
+            URL,
+            HOST,
+            Arc::clone(&w.instance),
+            Arc::clone(&laptop) as Arc<dyn Clock>,
+            Arc::clone(&laptop),
+            Arc::new(transport.with_pings()),
+            Backoff::new(1.0, 8.0, 2.0, Rng::for_test("relay-laptop-backoff")).unwrap(),
+            frames_tx,
+        )
+        .unwrap(),
+    );
+    let runner = Arc::clone(&link);
+    tokio::spawn(async move { runner.run().await });
+    let mut peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+
+    for night in ["answered", "dead"] {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        while peer.pings.try_recv().is_ok() {}
+        laptop.sleep(Duration::from_hours(8));
+        let woke = tokio::time::Instant::now();
+        peer.pings.recv().await.unwrap();
+        assert!(woke.elapsed() <= LOOK_EVERY, "asked late, {night}");
+        if night == "answered" {
+            peer.traffic.add_received(2);
+            tokio::time::sleep(LOOK_EVERY * GONE_AFTER).await;
+            assert!(link.connected(), "an answered connection was dropped");
+            peer.traffic.add_received(2);
+        } else {
+            let mut up = link.connected_changes();
+            up.wait_for(|up| !*up).await.unwrap();
+            assert!(woke.elapsed() <= Duration::from_secs(30));
+        }
+    }
+}
+
+/// The engine was full and takes one frame, no more: that is enough for the
+/// link to read again, and to notice that the connection died meanwhile.
+#[tokio::test]
+async fn a_connection_that_died_while_the_engine_was_full_is_noticed() {
+    let w = world("relay-died-full");
+    let (link, mut incoming, mut frames) = pinging(&w, 1);
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    say(&peer, &json!({"t": "deliver", "seq": 0}));
+    looks(&w, 3 * (PING_AFTER + GONE_AFTER)).await;
+    assert!(link.connected());
+    assert_eq!(frames.recv().await.unwrap()["seq"], 0);
+    looks(&w, PING_AFTER + GONE_AFTER + 1).await;
     assert!(!link.connected());
 }
