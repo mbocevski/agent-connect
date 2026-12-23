@@ -26,12 +26,12 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.failpoints import FailpointError, SimulatedCrash
-from agentconnect.relay import b64, unb64
 from agentconnect.runtime import ApiError
 from agentconnect.runtime.engine import DaemonError
-from agentconnect.runtime.knocks import GIVE_UP_SECS, LAPSE_SECS
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.directory import DirectoryProcess
+from agentconnect_harness.limits import KNOCK_GIVE_UP_SECS, KNOCK_LAPSE_SECS
+from agentconnect_harness.wire import b64, unb64
 
 CARD: dict[str, Any] = {
     "name": "Release planner",
@@ -198,7 +198,7 @@ async def test_a_rejected_knock_sends_nothing_and_lapses_as_no_answer(
     seen = len(k.proxy.delivered)
     assert owner.daemon.reject(request["request_id"]) == {"status": "rejected"}
     await owner.idle()
-    await cluster.advance(GIVE_UP_SECS)
+    await cluster.advance(KNOCK_GIVE_UP_SECS)
     await k.wait(lambda: knock_event(k, "knock_lapsed", sent["knock_id"]) is not None)
     # Nothing from the owner reached the knocker's mailbox.
     assert all(f["env"].get("sender") != owner.daemon.mailbox for f in k.proxy.delivered[seen:])
@@ -217,7 +217,7 @@ async def test_an_approval_after_the_lapse_is_refused(
     await k.runtime.agent.knock(ref, note="About the 1.4 release")
     (request,) = await pending(owner)
     assert request["note"] == "About the 1.4 release"
-    await cluster.advance(LAPSE_SECS)
+    await cluster.advance(KNOCK_LAPSE_SECS)
     await owner.wait(lambda: bool(events(owner, "knock_expired")))
     with pytest.raises(DaemonError) as e:
         owner.daemon.approve(request["request_id"])

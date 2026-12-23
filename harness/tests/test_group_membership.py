@@ -12,9 +12,10 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.groups import LEAVE_COMMIT_GRACE_SECS, update_threshold
+from agentconnect.runtime.groups import update_threshold
 from agentconnect.store import OutboxRow
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
+from agentconnect_harness.limits import LEAVE_COMMIT_GRACE_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError
 

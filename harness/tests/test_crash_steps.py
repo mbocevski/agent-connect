@@ -20,7 +20,6 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.failpoints import FailpointError, SimulatedCrash
 from agentconnect.keystore import FileKeystore
-from agentconnect.runtime.engine import APP_HOLD_SECS
 from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
@@ -45,6 +44,7 @@ from agentconnect_harness.crash import (
     retried,
     until,
 )
+from agentconnect_harness.limits import APP_HOLD_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy, UnrevokableRest
 from agentconnect_harness.twin import dump
 

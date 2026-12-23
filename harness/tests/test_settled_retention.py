@@ -9,8 +9,8 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
-from agentconnect.runtime.engine import HOP_MEMORY_SECS
 from agentconnect_harness.cluster import Node
+from agentconnect_harness.limits import HOP_MEMORY_SECS
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]

@@ -10,8 +10,9 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.runtime.engine import MAX_TRANSIENT_RETRIES, _core_error
+from agentconnect.runtime.engine import _core_error
 from agentconnect_harness.cluster import Node, advance_until
+from agentconnect_harness.limits import MAX_TRANSIENT_RETRIES
 
 # These scenarios replace the Python daemon's core client with one that
 # fails on purpose, which goes with the Python runtime. The node's own

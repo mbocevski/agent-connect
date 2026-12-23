@@ -14,11 +14,11 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.adapter import DeliveryResult
 from agentconnect.failpoints import FailpointError, Failpoints
-from agentconnect.relay import unb64
 from agentconnect.runtime import engine as engine_module
 from agentconnect.runtime.engine import Engine, journal_key
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.wire import unb64
 
 from .test_poison_messages import audit_row, events, handled, raw_send, until, unwedged
 

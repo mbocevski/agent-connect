@@ -12,9 +12,12 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.engine import MAX_TRANSIENT_RETRIES
-from agentconnect.runtime.groups import LEAVE_COMMIT_GRACE_SECS, UPDATE_AFTER_SECS
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, converged, status
+from agentconnect_harness.limits import (
+    LEAVE_COMMIT_GRACE_SECS,
+    MAX_TRANSIENT_RETRIES,
+    UPDATE_AFTER_SECS,
+)
 from agentconnect_harness.proxy import Frame, RelayProxy
 
 Advance = Callable[[float], Awaitable[None]]

@@ -11,12 +11,13 @@ import httpx
 import pytest
 
 from agentconnect.deliveries import DeliveryQueue
-from agentconnect.runtime.agent import a2a_text
-from agentconnect.runtime.api import MAX_AGENT_REQUESTS, MAX_POLLS, ROUTE_SPECS
+from agentconnect.runtime.api import MAX_POLLS, ROUTE_SPECS
 from agentconnect.shapes import conforms
 from agentconnect.sockets import bind_path
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.limits import MAX_AGENT_REQUESTS
+from agentconnect_harness.wire import a2a_text
 
 pytestmark = pytest.mark.hosts("daemon")
 

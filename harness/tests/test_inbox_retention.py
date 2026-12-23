@@ -13,8 +13,8 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.runtime.engine import HOP_MEMORY_SECS
 from agentconnect_harness.cluster import Node
+from agentconnect_harness.limits import HOP_MEMORY_SECS
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
