@@ -51,7 +51,6 @@ LEAVES = frozenset(
         "agentconnect.relay",
         "agentconnect.schemas",
         "agentconnect.store",
-        "agentconnect.tasks",
     }
 )
 #: The public names a test builds or inspects a runtime with: the runtime
@@ -67,10 +66,16 @@ ENTRY_POINTS = frozenset(
 #: The fixture that hands a contract test the runtime under test's public
 #: surface (harness/src/agentconnect_harness/plugin.py).
 RUNTIME_FIXTURE = "runtime_api"
-#: Names from a leaf module that are part of the runtime's public test
-#: surface: the public ``Options`` takes ``Seeded`` for deterministic keys and
-#: ids, and a Rust runtime takes its seed the same way (ADR-011, section 2).
-SEAMS = frozenset({("agentconnect.identity", "Seeded")})
+#: Names from a runtime module that stay when the engine goes. ``Seeded`` is
+#: part of the public test surface: ``Options`` takes it for deterministic keys
+#: and ids, and a Rust runtime takes its seed the same way (ADR-011, section
+#: 2). ``DaemonError`` is what a host's adapter gets for a refused send.
+SEAMS = frozenset(
+    {
+        ("agentconnect.identity", "Seeded"),
+        ("agentconnect.runtime.errors", "DaemonError"),
+    }
+)
 #: The runtime over the Rust node: Python code that stays.
 OVER_NODE = "agentconnect.runtime.node"
 PATCHERS = frozenset({"setattr", "delattr", "setitem", "delitem"})

@@ -33,7 +33,7 @@ from agentconnect.policy import (
     drop,
     hold,
 )
-from agentconnect.schemas import CANCEL_FIELDS, CARD_FIELDS, normalize
+from agentconnect.schemas import normalize
 from agentconnect.store import Store, _water_level, audit_class
 from agentconnect_sdk.models import Message, parse_payload
 
@@ -234,13 +234,18 @@ def test_the_sdk_shows_no_text_for_non_content_events() -> None:
 
 
 def test_the_card_and_cancel_schemas_follow_a2a() -> None:
+    """The vectors' lists are the node's (``runtime/tests/schemas_vectors.rs``)."""
+    kept = json.loads(
+        (Path(__file__).parents[2] / "testdata/runtime-schemas.json").read_text(encoding="utf-8")
+    )
+
     def json_names(message: Any) -> set[str]:
         descriptor = message.DESCRIPTOR
         assert descriptor is not None
         return {f.json_name for f in descriptor.fields}
 
-    assert json_names(AgentCard) == CARD_FIELDS
-    assert json_names(CancelTaskRequest) == CANCEL_FIELDS
+    assert sorted(json_names(AgentCard)) == kept["card_fields"]
+    assert sorted(json_names(CancelTaskRequest)) == kept["cancel_fields"]
 
 
 # -- H2: task updates respect the identity and the group caps -------------------------

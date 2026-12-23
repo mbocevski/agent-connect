@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
+import random
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +19,7 @@ from a2a.types import Message, Part, Role
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions, convert
 from agentconnect.a2a_adapter import open_tasks as open_tasks_module
+from agentconnect.a2a_adapter.context import NodeStore
 from agentconnect.a2a_adapter.open_tasks import (
     GONE_SECS,
     PER_GROUP,
@@ -28,8 +29,8 @@ from agentconnect.a2a_adapter.open_tasks import (
     Turn,
 )
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
-from agentconnect.store import GroupRow, Store
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor
+from agentconnect_harness.node_store import node_store
 
 #: More than the connections an HTTP client opens to one agent by default.
 MANY = 101
@@ -300,32 +301,43 @@ async def test_what_a_member_sent_before_it_left_by_itself_still_arrives(
     assert len(host.executor.received) == before + 1
 
 
+class OneMember:
+    """The node's store, for a node in the group ``one`` with ``ac:v0:c``
+    alone: a node without a relay has no group of its own to ask about."""
+
+    def __init__(self, store: NodeStore) -> None:
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def sender_gone(self, group_id: str, identity: str) -> bool:
+        return group_id == "one" and identity != "ac:v0:c"
+
+
 async def test_the_runtime_knows_who_is_gone_when_no_event_said_so(
-    host: Host, tmp_path: Path
+    host: Host, tmp_path: Path, rng: random.Random
 ) -> None:
     """After a restart no event tells of a member that went before it, and a
     returned member's message may be handed over before its return is told."""
-    store = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
-    store.add_group(GroupRow("one", "n", "p", {}, "rec", "active", False, None, 0, 1, 1, 0))
-    store.set_members("one", {"ac:v0:c": ("member", [])})
-    host.adapter.bind_store(store)
-    peer = "ac:v0:busy"
-    try:
-        # Its tasks don't stay open: more of them than a member's come through.
-        await asyncio.wait_for(host.queue("one", peer, PER_PEER + 1), SOON)
-        await _until(lambda: not host.adapter._open._counted)
-        # The other way round: the event that this node and the member are
-        # back is still to come.
-        back = "ac:v0:c"
-        await host.adapter.on_event(None, _gone("one", "member_left", back))
-        await host.adapter.on_event(None, _gone("one", "left"))
-        queue = host.queue("one", back, PER_PEER + 2)
-        await host.full()
-        assert len(host.adapter._open._counted) == PER_PEER
-        await cancelled(queue)
-    finally:
-        await host.adapter.aclose()
-        store.close()
+    async with node_store(tmp_path / "data", rng.getrandbits(63)) as store:
+        host.adapter.bind_node_store(cast("NodeStore", OneMember(store)))
+        peer = "ac:v0:busy"
+        try:
+            # Its tasks don't stay open: more of them than a member's come through.
+            await asyncio.wait_for(host.queue("one", peer, PER_PEER + 1), SOON)
+            await _until(lambda: not host.adapter._open._counted)
+            # The other way round: the event that this node and the member are
+            # back is still to come.
+            back = "ac:v0:c"
+            await host.adapter.on_event(None, _gone("one", "member_left", back))
+            await host.adapter.on_event(None, _gone("one", "left"))
+            queue = host.queue("one", back, PER_PEER + 2)
+            await host.full()
+            assert len(host.adapter._open._counted) == PER_PEER
+            await cancelled(queue)
+        finally:
+            await host.adapter.aclose()
 
 
 @pytest.mark.parametrize("event", ["member_removed", "member_left"])

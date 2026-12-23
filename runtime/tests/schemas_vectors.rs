@@ -4,7 +4,9 @@
 
 use agentconnect_runtime::limits::{Limits, content_problem};
 use agentconnect_runtime::pyjson::{self, Json};
-use agentconnect_runtime::schemas::{normalize, normalize_ordered, schema_ok};
+use agentconnect_runtime::schemas::{
+    CANCEL_FIELDS, CARD_FIELDS, normalize, normalize_ordered, schema_ok,
+};
 use serde_json::{Map, Value, json};
 
 fn text() -> String {
@@ -35,6 +37,21 @@ fn ordered_cases() -> Vec<Json> {
 /// map holds them.
 fn sorted(value: &Value) -> Json {
     pyjson::sorted_value(value)
+}
+
+/// What is kept of a card and of a cancel; the daemon's tests hold the lists
+/// to the A2A SDK's.
+#[test]
+fn the_kept_members_are_the_vectors() {
+    let v = vectors();
+    for (list, fields) in [
+        ("card_fields", &CARD_FIELDS[..]),
+        ("cancel_fields", &CANCEL_FIELDS[..]),
+    ] {
+        let mut fields = fields.to_vec();
+        fields.sort_unstable();
+        assert_eq!(json!(fields), v[list], "{list}");
+    }
 }
 
 #[test]

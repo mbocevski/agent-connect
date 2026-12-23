@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use agentconnect_runtime::agent_card::parse_card;
 use agentconnect_runtime::card_keys::{self, CardKeys, Status};
 use agentconnect_runtime::pyjson::Json;
+use agentconnect_runtime::schemas::normalize;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -148,4 +149,33 @@ fn a_cards_signatures_are_checked_as_the_python_checks_them() {
             "case {i}: {text}"
         );
     }
+}
+
+/// A verified card stays verified once the schemas dropped a member they
+/// don't know: what is kept is as signed.
+#[test]
+fn a_signed_card_verifies_after_it_was_normalised() {
+    let v = vectors();
+    let sets = keysets(&v);
+    let mut checked = 0;
+    for case in v["cases"].as_array().unwrap() {
+        let (Some("verified"), Some(Some(keys))) = (
+            case.get("rust").unwrap_or(case)["status"].as_str(),
+            sets.get(case["keyset"].as_str().unwrap()),
+        ) else {
+            continue;
+        };
+        let signed: Value = serde_json::from_str(case["body"].as_str().unwrap()).unwrap();
+        let mut sent = signed.as_object().unwrap().clone();
+        sent.insert("future".to_owned(), serde_json::json!({"any": 1}));
+        // A card over a cap is refused whole: nothing is left to verify.
+        let Some(kept) = normalize("a2a.agent_card", &sent) else {
+            continue;
+        };
+        assert!(!kept.contains_key("future"));
+        let card = parse_card(&body(&Value::Object(kept).to_string())).unwrap();
+        assert_eq!(status(keys.status(&card)), "verified", "{}", case["body"]);
+        checked += 1;
+    }
+    assert!(checked >= 5, "signed cards went through: {checked}");
 }
