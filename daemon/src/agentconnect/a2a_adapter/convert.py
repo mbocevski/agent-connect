@@ -25,7 +25,7 @@ from a2a.types import (
 from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
 from google.protobuf.message import Message as ProtoMessage
 
-from agentconnect.limits import part_kind
+from agentconnect_core import part_kind
 
 TERMINAL = frozenset(
     {
@@ -55,7 +55,7 @@ def _parse[T: ProtoMessage](body: Any, into: T) -> T | None:
 
 def parse_message(body: dict[str, Any]) -> Message:
     """A peer's ``a2a.message`` body as an A2A ``Message`` (never raises).
-    Malformed parts are left out (agentconnect.limits.part_kind): the daemon
+    Malformed parts are left out (agentconnect_core.part_kind): the daemon
     has dropped any message carrying one, and this keeps it so here too."""
     parts = body.get("parts")
     if isinstance(parts, list):

@@ -120,6 +120,16 @@ async def test_malformed_bodies_are_400(
     assert (await http(receiver, bad, signed(secret, bad)))[0] == 400
 
 
+async def test_a_lone_surrogate_is_a_400_though_a_repeated_key_replaces_it(
+    receiver: WebhookReceiver, secret: str, make_payload: Payload
+) -> None:
+    """As on the runtime (SPEC 7.2): what was replaced is refused too."""
+    payload = json.dumps(make_payload())
+    for value, status in (("x", 200), ("\\ud800", 400)):
+        body = f'{{"extra": "{value}", "extra": 1, {payload[1:]}'.encode()
+        assert (await http(receiver, body, signed(secret, body)))[0] == status, value
+
+
 async def test_only_post_is_served(receiver: WebhookReceiver, secret: str) -> None:
     status, _ = await http(receiver, b"", signed(secret, b""), method="GET")
     assert status == 405
