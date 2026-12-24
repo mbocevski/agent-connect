@@ -119,7 +119,7 @@ def _move_docs(root: Path, version: str) -> list[str]:
     touched: list[str] = []
     if old != version:
         new = text.replace(f"agentconnect-cli=={old}", f"agentconnect-cli=={version}")
-        new = new.replace(f"latest pre-release is {old}", f"latest pre-release is {version}")
+        new = new.replace(f"agentconnect-relay:{old}", f"agentconnect-relay:{version}")
         readme.write_text(new, encoding="utf-8")
         touched.append("README.md")
     for rel in cv.PYPI_READMES:

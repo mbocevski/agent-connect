@@ -140,7 +140,7 @@ def test_a_copy_of_the_tree_passes(tree: Path) -> None:
 
 def test_another_version_fails_everywhere(tree: Path) -> None:
     found = check_version.problems("9.9.9")
-    assert len(found) == 12, found
+    assert len(found) == 13, found
 
 
 # --- development versions ----------------------------------------------------
@@ -372,6 +372,8 @@ def test_tagged_asks_git_for_the_tag(tmp_path: Path, monkeypatch: pytest.MonkeyP
             "\nuv tool install agentconnect-cli\n",
             "README.md",
         ),
+        ("README.md", "agentconnect-relay:{v}\n", "agentconnect-relay:0.0.1\n", "0.0.1"),
+        ("README.md", "agentconnect-relay:{v}\n", "agentconnect-relay:latest\n", "latest"),
         ("daemon/README.md", "/blob/v{v}/SPEC.md", "/blob/main/SPEC.md", "'main'"),
         (
             "sdk/python/README.md",

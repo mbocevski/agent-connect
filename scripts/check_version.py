@@ -8,7 +8,8 @@ defaults to the version in daemon/pyproject.toml. The script checks the
 three published Python packages (their versions, the exact pins between
 them and `__version__`), the Rust workspace version (the SemVer spelling,
 `0.1.0-alpha.1`), the install command in the README, which the release
-verification jobs run verbatim, and the packages' READMEs (their PyPI
+verification jobs run verbatim, the relay image its quickstart runs, and the
+packages' READMEs (their PyPI
 pages), whose links must be absolute and point at a release tag. It prints
 the version and exits 1 on any mismatch.
 
@@ -53,6 +54,8 @@ PYPI_READMES = ("core-py/README.md", "daemon/README.md", "sdk/python/README.md")
 BLOB = re.compile(r"https://github\.com/mbocevski/agent-connect/blob/([^/)\s]+)/")
 RELATIVE_LINK = re.compile(r"\]\((?!https?://|mailto:|#)([^)]*)\)")
 INSTALL = re.compile(r"^uv tool install agentconnect-cli==(\S+)$", re.M)
+# The relay image that the README's quickstart runs.
+RELAY_IMAGE = re.compile(r"agentconnect-relay:([^\s`]+)")
 
 
 def install_command(version: str) -> str:
@@ -148,7 +151,7 @@ def _problems_of_places(version: str, found: list[str]) -> None:
 
 
 def _problems_of_docs(version: str, found: list[str]) -> None:
-    """The README's install command and the PyPI pages' links.
+    """The README's install command and relay image, and the PyPI pages' links.
 
     They name ``version`` itself for a release and the last release (the one
     the README installs, below ``version``) for a development version.
@@ -168,6 +171,10 @@ def _problems_of_docs(version: str, found: list[str]) -> None:
             found.append(f"README.md installs {release}, which is not below {version}")
     if install_command(release) not in readme.splitlines():
         found.append(f"README.md has no line {install_command(release)!r}")
+    found.extend(
+        f"README.md runs agentconnect-relay:{image}, expected {release}"
+        for image in sorted(set(RELAY_IMAGE.findall(readme)) - {release})
+    )
     for rel in PYPI_READMES:
         text = (ROOT / rel).read_text(encoding="utf-8")
         refs = sorted(set(BLOB.findall(text)) - {f"v{release}"})
