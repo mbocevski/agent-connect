@@ -445,6 +445,16 @@ enum Cut {
     Closed,
 }
 
+/// The peer a socket reports, for the gate. Credentials that can't be read are
+/// no peer, never a stand-in for one: the separate-OS-user gate refuses them.
+fn peer_of(read: std::io::Result<tokio::net::unix::UCred>) -> Option<PeerCred> {
+    read.ok().map(|c| PeerCred {
+        uid: c.uid(),
+        gid: c.gid(),
+        pid: c.pid(),
+    })
+}
+
 /// One connection: its request read, routed and answered (`_serve_one`).
 async fn serve<R: Routes, M: Timer>(
     shared: &Shared<R, M>,
@@ -455,11 +465,7 @@ async fn serve<R: Routes, M: Timer>(
         socket::touch(path);
     }
     // The gate first, before a byte is read (`PeerGate.admit`).
-    let peer = stream.peer_cred().ok().map(|c| PeerCred {
-        uid: c.uid(),
-        gid: c.gid(),
-        pid: c.pid(),
-    });
+    let peer = peer_of(stream.peer_cred());
     let Some(admitted) = shared.gate.admit(peer, restricted) else {
         let refused = Answer::error(403, "peer_refused", "user refused");
         let _ = stream
@@ -1253,6 +1259,21 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// The gate gets the user, group and process that the kernel reports, and
+    /// nobody when it reports none.
+    #[tokio::test]
+    async fn a_peer_is_who_the_kernel_says_or_nobody() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let peer = peer_of(ours.peer_cred()).unwrap();
+        assert_eq!(peer.uid, rustix::process::geteuid().as_raw());
+        assert_eq!(peer.gid, rustix::process::getegid().as_raw());
+        // Only the log names it, and not every platform reports it.
+        #[cfg(target_os = "linux")]
+        assert_eq!(peer.pid, i32::try_from(std::process::id()).ok());
+        let unread = std::io::Error::from(std::io::ErrorKind::NotConnected);
+        assert_eq!(peer_of(Err(unread)), None);
     }
 
     /// The gate is asked with the peer's credentials before anything is

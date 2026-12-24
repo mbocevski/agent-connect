@@ -599,12 +599,8 @@ fn tier_tables(root: &Path, gid: u32, tier_gid: u32) -> serde_json::Value {
 /// Two groups this process may give a file to, if it has two.
 fn two_groups(root: &Path) -> Option<(u32, u32)> {
     let own = gid_of(root);
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find_map(|l| l.strip_prefix("Groups:"))?;
-    let other = line
-        .split_whitespace()
-        .filter_map(|g| g.parse::<u32>().ok())
-        .find(|g| *g != own)?;
+    let groups = rustix::process::getgroups().unwrap();
+    let other = groups.iter().map(|g| g.as_raw()).find(|g| *g != own)?;
     Some((own, other))
 }
 
@@ -613,7 +609,12 @@ fn a_checked_setup_with_a_tier_serves_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let Some((gid, tier_gid)) = two_groups(root) else {
-        return; // one group: the vectors' refusals cover the rest
+        // The only test of a complete setup with a tier: CI must run it.
+        assert!(
+            std::env::var_os("CI").is_none_or(|ci| ci.is_empty()),
+            "needs a second group of this user for the restricted directory"
+        );
+        return;
     };
     let cfg = cfg(&tier_tables(root, gid, tier_gid));
     let a = Files::none();
