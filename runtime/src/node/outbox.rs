@@ -966,7 +966,12 @@ pub(super) mod tests {
     ) -> Peer {
         let link = Arc::clone(&node.link);
         tokio::spawn(async move { link.run().await });
-        let (_, mut peer) = incoming.recv().await.unwrap();
+        let (_, peer) = incoming.recv().await.unwrap();
+        greeted(node, peer).await
+    }
+
+    /// The relay's end of a new connection, its handshake answered.
+    async fn greeted(node: &Memory, mut peer: Peer) -> Peer {
         let nonce = Rng::for_test("outbox-relay")
             .array::<{ crate::relay::NONCE_LEN }>()
             .unwrap();
@@ -2556,6 +2561,147 @@ pub(super) mod tests {
             let frame = sent.expect("sent once the drain was handled");
             assert_eq!(frame["t"], "send");
             assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+        };
+        tokio::select! {
+            () = worker => panic!("the worker stopped"),
+            () = body => {}
+        }
+    }
+
+    /// How long (by the node's clock) a message queued on a line that drops
+    /// every `up` seconds waits, or `None` if it isn't sent in 20 minutes.
+    /// With `drained`, each connection's drain is handled at once.
+    async fn wait_on_a_dropping_line(up: u64, drained: bool) -> Option<Duration> {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+        let mut peer = incoming_peer(&node, &mut incoming).await;
+        core_peer(&node, &group);
+        let now = node.now_secs();
+        write(
+            &node,
+            &format!("UPDATE groups SET last_own_commit_at = {now}, msgs_since_commit = 0"),
+        );
+        write(&node, "DELETE FROM outbox");
+        let start = node.clock.now();
+        let msg_id = queue(&node, &group);
+        let worker = node.outbox_worker();
+        let body = async {
+            while node.clock.now().duration_since(start).unwrap() < Duration::from_mins(20) {
+                if drained {
+                    let connection = node.link.connections();
+                    let handled = json!({"t": crate::relay::CAUGHT_UP, "connection": connection});
+                    crate::receive::dispatch_frame(&node, &handled)
+                        .await
+                        .unwrap();
+                }
+                for _ in 0..up {
+                    for _ in 0..200 {
+                        tokio::task::yield_now().await;
+                    }
+                    if let Ok(raw) = peer.from_runtime.try_recv() {
+                        let frame: Value = serde_json::from_str(&raw).unwrap();
+                        assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+                        return Some(node.clock.now().duration_since(start).unwrap());
+                    }
+                    node.timer.advance(Duration::from_secs(1));
+                }
+                // The line drops; the link connects again after its backoff.
+                drop(peer);
+                peer = 'connected: loop {
+                    for _ in 0..200 {
+                        if let Ok((_, next)) = incoming.try_recv() {
+                            break 'connected greeted(&node, next).await;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    node.timer.advance(Duration::from_secs(1));
+                };
+            }
+            None
+        };
+        tokio::select! {
+            () = worker => panic!("the worker stopped"),
+            waited = body => waited,
+        }
+    }
+
+    /// A line that drops again and again before the reconnect's drain is
+    /// handled, as with a relay that never says where the drain ends, doesn't
+    /// hold the messages for ever: the wait doesn't start anew with each
+    /// connection. Regression: nothing went out as long as each connection
+    /// lasted less than `APP_HOLD_SECS`.
+    #[tokio::test]
+    async fn a_line_that_keeps_dropping_holds_no_message_for_ever() {
+        for up in [10, 20, 30, 59] {
+            assert_eq!(
+                wait_on_a_dropping_line(up, true).await,
+                Some(Duration::ZERO),
+                "{up} s: the drain handled"
+            );
+            let waited = wait_on_a_dropping_line(up, false).await;
+            assert!(
+                waited.is_some_and(|w| w <= Duration::from_mins(3)),
+                "{up} s: {waited:?}"
+            );
+        }
+        assert_eq!(
+            wait_on_a_dropping_line(61, false).await,
+            Some(Duration::from_mins(1)),
+            "one connection: the whole wait"
+        );
+    }
+
+    /// The first connection after an hour offline still has the whole wait:
+    /// a message queued meanwhile goes once the drain is handled, not before.
+    #[tokio::test]
+    async fn after_an_hour_offline_the_drain_is_handled_before_a_message_goes() {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (_dir, node, group) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+        let handled = async |connection: u64| {
+            let marker = json!({"t": crate::relay::CAUGHT_UP, "connection": connection});
+            crate::receive::dispatch_frame(&node, &marker)
+                .await
+                .unwrap();
+        };
+        let peer = incoming_peer(&node, &mut incoming).await;
+        core_peer(&node, &group);
+        handled(node.link.connections()).await;
+        drop(peer);
+        clock.advance(Duration::from_hours(1));
+        let now = node.now_secs();
+        write(
+            &node,
+            &format!("UPDATE groups SET last_own_commit_at = {now}, msgs_since_commit = 0"),
+        );
+        write(&node, "DELETE FROM outbox");
+        let msg_id = queue(&node, &group);
+        let worker = node.outbox_worker();
+        let body = async {
+            let mut peer = 'connected: loop {
+                for _ in 0..200 {
+                    if let Ok((_, next)) = incoming.try_recv() {
+                        break 'connected greeted(&node, next).await;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                node.timer.advance(Duration::from_secs(1));
+            };
+            for second in 0..59 {
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                let sent = peer.from_runtime.try_recv();
+                assert!(sent.is_err(), "sent after {second} s: {sent:?}");
+                node.timer.advance(Duration::from_secs(1));
+            }
+            handled(node.link.connections()).await;
+            assert_eq!(next(&mut peer).await["env"]["msg_id"], msg_id.as_str());
         };
         tokio::select! {
             () = worker => panic!("the worker stopped"),
