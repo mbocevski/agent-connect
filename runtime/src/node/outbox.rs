@@ -1943,6 +1943,52 @@ pub(super) mod tests {
         assert_eq!(states, [[SqlValue::Text("failed".into())]]);
     }
 
+    /// The relay takes the removal that undoes a join, and this instance can't
+    /// merge it: the group is out of sync, and the core's view, which still
+    /// has the joiner, is an old one. The event names nobody.
+    #[tokio::test]
+    async fn a_lost_undo_doesnt_name_the_joiner_the_relay_may_have_removed() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let own = node.instance().cert().instance_id_hex();
+        let members = || App::new(&node).core(&group, |_, g| g.members()).unwrap();
+        let there = members()
+            .into_iter()
+            .find(|m| m.instance_id_hex() != own)
+            .unwrap();
+        let (jo, instance) = (there.identity.clone(), there.instance_id_hex());
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', '{group}', '{}', 0)",
+                json!({
+                    "intent": {"type": "remove_instances", "identity": jo, "instances": [instance]},
+                    crate::worker::UNDOES_JOIN: true,
+                })
+            ),
+        );
+        let relay = async {
+            let sent = next(&mut peer).await;
+            assert_eq!(sent["env"]["kind"], "commit");
+            crate::commit::CommitHost::discard_pending_commit(&Committer::new(&node), &group);
+            say(
+                &peer,
+                &json!({"t": "accepted", "msg_id": sent["env"]["msg_id"]}),
+            );
+        };
+        tokio::join!(step(&node), relay);
+        assert!(members().iter().any(|m| m.identity == jo), "the old view");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT data FROM events WHERE type = 'commit_failed'"
+            ),
+            [[SqlValue::Text(
+                r#"{"intent": "remove_instances", "code": "out_of_sync"}"#.into()
+            )]]
+        );
+    }
+
     /// A rule's join whose rule stops approving after its Add is accepted is
     /// undone, and the agent hears nothing of the rule: only that the Add
     /// wasn't built.

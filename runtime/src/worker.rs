@@ -338,6 +338,9 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         let cause = format!("outbox/{}", row.seq);
         let mut data = json_object! {"intent": json_of(kind), "code": code};
         if still_there == Some(true)
+            // The view the group went out of sync with is an old one: the
+            // removal may have landed all the same.
+            && code != "out_of_sync"
             && let Some(identity) = undone.and_then(|i| i.get("identity"))
             && let Json::Object(members) = &mut data
         {
