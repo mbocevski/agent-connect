@@ -1,1 +1,0 @@
-- `--json` output now writes control and text-direction characters from peers as `\u` escapes, so that they can't affect the terminal. The parsed JSON is unchanged.

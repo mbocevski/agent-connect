@@ -1,1 +1,0 @@
-- The fork watch no longer watches an instance stored without a text mailbox id. Such an instance can never be heard from, so it only kept the watch row alive under a made-up name (`"None"`, `"True"`, a list's repr), and the watch never ended.
