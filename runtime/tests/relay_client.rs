@@ -183,7 +183,7 @@ async fn the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_str
     use agentconnect_runtime::platform::{
         Connection, HttpRequest, MAX_BODY, Transport, TransportError,
     };
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let transport = NativeTransport::new().unwrap();
     // A header name the request builder refuses.
@@ -198,11 +198,16 @@ async fn the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_str
         Err(TransportError::Request(_))
     ));
 
-    // A body past the cap is refused, not read into memory.
+    // A body past the cap is refused, not read into memory. The server reads
+    // the request first: closing a socket with bytes unread resets the
+    // connection, which can hide the cap, and macOS doesn't always tell the
+    // client of the reset, so it would wait for ever.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = tcp.read(&mut request).await;
         let head = format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
             MAX_BODY + 1
@@ -216,10 +221,10 @@ async fn the_native_transport_refuses_a_bad_request_a_huge_body_and_a_broken_str
         headers: vec![],
         body: vec![],
     };
-    assert!(matches!(
-        transport.request(huge).await,
-        Err(TransportError::Request(_))
-    ));
+    let Err(TransportError::Request(refused)) = transport.request(huge).await else {
+        panic!("a body past the cap was taken");
+    };
+    assert_eq!(refused, "length limit exceeded");
 
     // Bytes that are no WebSocket frame, after the handshake.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -439,7 +444,7 @@ async fn a_long_frame_is_dropped_on_a_live_connection_and_one_past_the_cap_close
 #[tokio::test]
 async fn the_native_transport_says_why_a_connection_failed() {
     use agentconnect_runtime::platform::{HttpRequest, Transport, TransportError};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let transport = NativeTransport::new().unwrap();
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -468,6 +473,9 @@ async fn the_native_transport_says_why_a_connection_failed() {
             let Ok((mut tcp, _)) = listener.accept().await else {
                 return;
             };
+            // Read first, or the close may reset the connection.
+            let mut hello = [0u8; 4096];
+            let _ = tcp.read(&mut hello).await;
             let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         }
     });
