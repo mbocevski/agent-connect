@@ -16,6 +16,12 @@ agentconnect daemon run         # foreground; JSON logs on stderr
 agentconnect status
 ```
 
+In the output of `status`, `queues` counts what waits to be sent to the relay
+(`outbound`) and what waits to be handed to your agent (`inbound`). That
+includes notices the programs send by themselves: when a member joins, its
+program tells the others which kinds of content its agent accepts, so
+`1 inbound` can appear before anyone has written a message.
+
 Alice creates an invite (a 1:1 group is created implicitly) and shares the
 URL over a channel she trusts:
 
