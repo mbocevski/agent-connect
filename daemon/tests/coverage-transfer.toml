@@ -1,7 +1,9 @@
 # The coverage-transfer map (ADR-011, phase 3): for each python_internal test
 # in daemon/tests, what covers the same behaviour on the Rust runtime.
 # Written by scripts/coverage_transfer.py --write, which keeps each entry's
-# status, covered_by and note; edit those three by hand.
+# status, covered_by and note; edit those three by hand. An entry with
+# by_hand (why the test is here) instead of reaches is one for a test that
+# isn't python_internal: written by hand, and kept as it is.
 #
 # status: unreviewed | covered (covered_by names it) | gap (note: what a new
 # test must show) | rewrite (note: a test of Python code that stays, to
@@ -92,6 +94,14 @@ candidates = [
 ]
 note = ""
 
+["test_api_vectors.py::test_the_api_vectors_are_what_the_python_does"]
+area = "api_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
 ["test_backoff.py::test_delays_grow_with_jitter_and_cap"]
 area = "backoff"
 reaches = "uses Backoff from agentconnect.backoff"
@@ -174,6 +184,14 @@ candidates = [
     "core/src/vectors.rs::introduction_vectors",
 ]
 note = "Every case of base64url.json: the refused texts refused, the others decoded to their bytes, and the encoder writing exactly each case's text for its bytes."
+
+["test_budget_vectors.py::test_the_budget_vectors_are_what_the_python_answers"]
+area = "budget_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
 
 ["test_build_retry.py::test_a_build_that_fails_for_now_once_goes_through"]
 area = "build_retry"
@@ -265,6 +283,49 @@ candidates = [
     "testdata/runtime-events.json",
 ]
 note = "queue::add answers false for an event id queued already and keeps an adapter's newest `keep` (4 in the vectors); another adapter's queue is apart."
+
+["test_check_joins_vectors.py::test_the_python_checks_the_pending_joins_as_recorded"]
+area = "check_joins_vectors"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/tests/check_joins_vectors.rs::the_pending_joins_are_checked_as_the_python_checks_them",
+]
+candidates = [
+    "runtime/tests/check_joins_vectors.rs::the_pending_joins_are_checked_as_the_python_checks_them",
+    "testdata/runtime-check-joins.json",
+    "runtime/tests/approvals_vectors.rs::the_join_approvals_are_the_pythons_call_by_call",
+]
+note = "The Rust test replays the same file, and writes it."
+
+["test_check_joins_vectors.py::test_the_python_stops_at_a_kept_time_that_is_not_a_number"]
+area = "check_joins_vectors"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/src/node/housekeeping/tests.rs::a_wrong_kept_time_counts_from_now_and_the_human_is_warned",
+    "runtime/tests/check_joins_vectors.rs::a_join_with_a_bad_first_sight_holds_up_none_after_it",
+]
+candidates = [
+    "runtime/tests/listing_plans_vectors.rs::a_renewal_stops_as_the_python_stops_it",
+    "runtime/tests/ownerfile_vectors.rs::the_addresses_kept_are_the_pythons",
+    "runtime/tests/file_keystore_vectors.rs::the_rust_reads_what_the_python_kept",
+]
+note = "The engine stops there; the node counts the join from now and checks the ones after it."
+
+["test_check_joins_vectors.py::test_the_python_waits_for_a_kept_time_in_the_future"]
+area = "check_joins_vectors"
+reaches = "uses Engine from agentconnect.runtime.engine"
+status = "covered"
+covered_by = [
+    "runtime/src/node/housekeeping/tests.rs::a_wrong_kept_time_counts_from_now_and_the_human_is_warned",
+]
+candidates = [
+    "runtime/tests/ownerfile_vectors.rs::the_addresses_kept_are_the_pythons",
+    "runtime/tests/file_keystore_vectors.rs::the_rust_reads_what_the_python_kept",
+    "runtime/tests/listing_plans_vectors.rs::the_next_due_time_is_the_pythons",
+]
+note = "The engine waits for that time; the node counts the join from now."
 
 ["test_cli_commands.py::test_a_relays_refusal_is_never_explained_as_our_own"]
 area = "cli_commands"
@@ -692,6 +753,54 @@ candidates = [
 ]
 note = ""
 
+["test_discovery_vectors.py::test_the_discovery_vectors_are_what_the_python_answers"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
+["test_discovery_vectors.py::test_the_knock_add_vectors_leave_the_knock_module_as_they_found_it"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
+["test_discovery_vectors.py::test_the_knock_approve_vectors_leave_the_knock_module_as_they_found_it"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
+["test_discovery_vectors.py::test_the_knock_owner_vectors_leave_the_evaluation_as_they_found_it"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
+["test_discovery_vectors.py::test_the_knock_pass_vectors_leave_the_knock_module_as_they_found_it"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
+["test_discovery_vectors.py::test_the_knock_send_vectors_leave_the_knock_module_as_they_found_it"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
 ["test_discovery_vectors.py::test_the_knock_vectors_leave_the_knock_module_as_they_found_it"]
 area = "discovery_vectors"
 reaches = "uses DirectoryClient from agentconnect.directory_client"
@@ -703,6 +812,33 @@ candidates = [
     "core/src/vectors.rs::introduction_vectors",
 ]
 note = "It checks that the Python vector generator puts the Python knock module's DirectoryClient back after scripting it; that is the generator's hygiene inside the Python process, with no behaviour of either runtime."
+
+["test_discovery_vectors.py::test_the_knock_welcome_vectors_leave_the_core_as_they_found_it"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
+["test_discovery_vectors.py::test_the_script_writes_every_discovery_vector_file"]
+area = "discovery_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
+["test_failpoints.py::test_points_fire_as_armed"]
+area = "failpoints"
+by_hand = "Tests the Python runtime's failpoints."
+status = "covered"
+covered_by = [
+    "runtime/src/platform/failpoints.rs::an_armed_failpoint_fires_its_number_of_times",
+    "runtime/src/platform/failpoints.rs::a_crash_is_a_panic_nothing_handles",
+]
+candidates = []
+note = "Except that the Python refuses a name no point has."
 
 ["test_failure_labels.py::test_a_hostile_sender_is_never_recorded_as_it_came"]
 area = "failure_labels"
@@ -902,6 +1038,14 @@ candidates = [
 ]
 note = "fold over seeded writes in key order, resets and drops included."
 
+["test_floor_vectors.py::test_the_floor_vectors_are_what_the_python_answers"]
+area = "floor_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
 ["test_forkwatch.py::test_an_instance_without_a_text_mailbox_is_never_watched"]
 area = "forkwatch"
 reaches = "uses ForkWatch from agentconnect.runtime.forkwatch"
@@ -946,6 +1090,22 @@ candidates = [
     "runtime/tests/forkwatch_vectors.rs::a_watch_row_the_store_cant_read_is_not_retried",
 ]
 note = "An own commit with no instance it can hear stores no watch."
+
+["test_forkwatch_vectors.py::test_the_forkwatch_vectors_are_what_the_python_answers"]
+area = "forkwatch_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
+["test_group_vectors.py::test_the_group_vectors_are_what_the_python_answers"]
+area = "group_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
 
 ["test_groups.py::test_a_leaf_repeating_an_instance_id_is_a_new_instance"]
 area = "groups"
@@ -1309,9 +1469,17 @@ candidates = [
 ]
 note = "The held timer's pass sets a row that can't be read aside at once, whatever its window: the node's held_step runs expiry before it looks for the next item due."
 
+["test_held_vectors.py::test_the_held_vectors_are_what_the_python_answers"]
+area = "held_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
 ["test_housekeeping.py::test_a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages"]
 area = "housekeeping"
-reaches = "uses cancel_and_wait from agentconnect.tasks"
+reaches = "reads private runtime._engine"
 status = "covered"
 covered_by = [
     "runtime/src/node/frames/tests.rs::a_drain_that_never_ends_holds_a_join_open_only_while_the_relay_keeps_messages",
@@ -1375,36 +1543,6 @@ candidates = [
     "harness/tests/test_replica_provisioning.py::test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite",
 ]
 note = "With the kept list unreadable, an expired invite whose secret the keystore defers stays open while another ends, so its secret is never orphaned; the Rust test also covers a join."
-
-["test_human_only_routes.py::test_every_route_is_classified_and_the_deciding_ones_need_the_human_token"]
-area = "human_only_routes"
-reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "covered"
-covered_by = [
-    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
-    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
-]
-candidates = [
-    "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
-    "testdata/runtime-held-routes.json",
-    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
-]
-note = "Every route the node binds, with each token."
-
-["test_human_only_routes.py::test_role_and_ownership_routes_need_the_human_token"]
-area = "human_only_routes"
-reaches = "uses ROUTE_SPECS from agentconnect.runtime.api"
-status = "covered"
-covered_by = [
-    "runtime/tests/api_routes_vectors.rs::every_bound_route_has_its_admission_cases",
-    "runtime/tests/api_routes_vectors.rs::the_node_answers_each_bound_route_as_the_python_does",
-]
-candidates = [
-    "runtime/src/tokens.rs::only_the_human_token_admits_the_human",
-    "testdata/runtime-held-routes.json",
-    "runtime/tests/held_routes_vectors.rs::the_held_routes_do_what_the_python_does_step_by_step",
-]
-note = ""
 
 ["test_identity.py::test_addressee_names_who_is_triggered"]
 area = "identity"
@@ -1704,6 +1842,14 @@ candidates = [
     "runtime/tests/introductions_store_vectors.rs::a_rule_whose_fields_arent_its_kinds_shape_picks_nothing",
 ]
 note = ""
+
+["test_introductions_vectors.py::test_the_introductions_vectors_are_what_the_python_does"]
+area = "introductions_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
 
 ["test_invite_meta.py::test_a_lone_surrogate_is_no_text"]
 area = "invite_meta"
@@ -3010,6 +3156,14 @@ candidates = [
     "harness/tests/test_join_replay.py::test_a_flooded_invite_tells_the_human_and_not_the_agent",
 ]
 note = "Disabling a rule with withdraw sends back the rule's own approval and leaves a join the human approved approving."
+
+["test_join_vectors.py::test_the_join_vectors_are_what_the_python_answers"]
+area = "join_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
 
 ["test_knocks.py::test_32_knocks_wait_on_a_door_at_most"]
 area = "knocks"
@@ -6116,6 +6270,14 @@ candidates = [
 ]
 note = ""
 
+["test_ledger_vectors.py::test_the_ledger_vectors_are_what_the_python_answers"]
+area = "ledger_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
 ["test_lenient_b64.py::test_any_spelling_of_the_same_bytes_decodes"]
 area = "lenient_b64"
 reaches = "uses b64 from agentconnect.relay"
@@ -8061,6 +8223,92 @@ candidates = [
 ]
 note = "The owner_domain kind's default caps (5, 20, 20, 30 days) and its anchor owner_domain are the Python's constants."
 
+["test_ownerfile.py::test_a_file_is_fetched_from_the_vetted_address_only"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = [
+    "runtime/tests/ownerfile_vectors.rs::owner_files_are_fetched_as_the_python_fetches_them",
+    "runtime/tests/ownerfile_vectors.rs::the_addresses_kept_are_the_pythons",
+]
+candidates = []
+note = "The fetch vectors check the one lookup of the absolute name, the address dialled and the file; the address vectors skip the documentation range and a repeated address."
+
+["test_ownerfile.py::test_a_slow_body_runs_out_of_time"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = [
+    "runtime/tests/pinned_transport.rs::a_server_that_stalls_is_given_up_at_the_deadline",
+    "runtime/tests/ownerfile_vectors.rs::a_transport_timeout_is_a_timeout",
+    "runtime/tests/ownerfile_vectors.rs::a_fetch_or_a_request_that_takes_too_long_times_out",
+]
+candidates = []
+note = "The transport test stops partway through a body; the other two show that the fetch answers timeout, for the transport's deadline and for its own."
+
+["test_ownerfile.py::test_a_streamed_file_within_the_cap_is_read_whole"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = [
+    "runtime/tests/pinned_transport.rs::a_body_within_the_cap_is_whole_and_failures_are_errors",
+]
+candidates = []
+note = ""
+
+["test_ownerfile.py::test_answers_that_count_as_a_failed_fetch"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = [
+    "runtime/tests/ownerfile_vectors.rs::owner_files_are_fetched_as_the_python_fetches_them",
+    "runtime/tests/pinned_transport.rs::a_body_is_cut_one_byte_past_the_cap",
+]
+candidates = []
+note = "The vectors hold a redirect, a status, a content type, an encoding and three bodies over the cap (by length, chunked, and by the header alone); the transport test shows that no more than one byte past the cap is read."
+
+["test_ownerfile.py::test_public_addresses_checks_an_ip_literal_without_resolving"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = ["runtime/tests/ownerfile_vectors.rs::the_addresses_kept_are_the_pythons"]
+candidates = []
+note = "The vectors hold public and refused literals, each with no lookup."
+
+["test_ownerfile.py::test_resolution_failures_and_bad_domains"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = [
+    "runtime/tests/ownerfile_vectors.rs::owner_files_are_fetched_as_the_python_fetches_them",
+]
+candidates = []
+note = "The vectors hold a name that doesn't resolve, and seven bad domains."
+
+["test_ownerfile.py::test_special_use_addresses_are_never_dialled"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = [
+    "core/src/net.rs::only_public_unicast_is_allowed",
+    "runtime/tests/ownerfile_vectors.rs::the_addresses_kept_are_the_pythons",
+    "runtime/tests/ownerfile_vectors.rs::owner_files_are_fetched_as_the_python_fetches_them",
+]
+candidates = []
+note = "testdata/public-addresses.json holds every range of the Python test, 198.51.100.0/24 and unique local included; an address with a zone is in the address vectors, and the fetch vectors show that a blocked name dials nothing."
+
+["test_ownerfile.py::test_the_pinned_transport_dials_the_vetted_address_whatever_the_url"]
+area = "ownerfile"
+by_hand = "Tests the Python runtime's own guard on fetches (agentconnect.ownerfile)."
+status = "covered"
+covered_by = [
+    "runtime/tests/pinned_transport.rs::a_request_goes_to_the_pinned_address_not_where_the_name_points",
+    "runtime/tests/pinned_transport.rs::the_urls_name_is_not_resolved",
+    "runtime/tests/relay_proxy.rs::the_pinned_transport_ignores_every_proxy_variable",
+]
+candidates = []
+note = "What the Python test shows of httpcore's Unix sockets and sleep has no counterpart: the Rust transport opens its own TCP connection."
+
 ["test_policy.py::test_a_drop_beats_a_hold"]
 area = "policy"
 reaches = "uses SafetyPolicy from agentconnect.policy"
@@ -9205,11 +9453,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/group_members_vectors.rs::a_commit_and_a_removal_are_followed_as_the_python_does",
 ]
-candidates = [
-    "core/src/vectors.rs::group_policy_vectors",
-    "harness/tests/test_relay_limits.py::test_a_leave_proposal_queued_as_a_frame_hears_unknown_group_too",
-    "testdata/relay-frames.json",
-]
+candidates = ["core/src/vectors.rs::group_policy_vectors", "testdata/relay-frames.json"]
 note = "Releasing a group queues {t: group.delete, group_id, msg_id} with the msg_id as the queued row's (the followup vectors' enqueue call), the shape of relay-frames.json's case with a msg_id, which the relay's own frame vectors check."
 
 ["test_relay_link.py::test_a_deep_frame_is_dropped_before_it_is_parsed"]
@@ -10251,6 +10495,14 @@ candidates = [
 ]
 note = "The restricted token lists only the tier group and gets not_found for the others."
 
+["test_rule_connections_vectors.py::test_the_rule_connections_vectors_are_what_the_python_does"]
+area = "rule_connections_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
 ["test_rule_evaluation.py::test_a_capped_trusted_anchor_waits_for_the_human"]
 area = "rule_evaluation"
 reaches = "uses KINDS from agentconnect.runtime.trust"
@@ -10580,6 +10832,38 @@ candidates = [
 ]
 note = ""
 
+["test_runtime_vectors.py::test_a_runtime_vector_file_is_what_the_python_answers"]
+area = "runtime_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
+["test_sas_vectors.py::test_the_sas_vectors_are_what_the_python_answers"]
+area = "sas_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
+["test_send_vectors.py::test_the_generator_writes_the_files_the_manifest_says_it_does"]
+area = "send_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It checks the generator, which patches the Python module to record its answers, and goes with it."
+
+["test_send_vectors.py::test_the_send_vectors_are_what_the_python_answers"]
+area = "send_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
+
 ["test_sse.py::test_a_gap_is_signalled_when_the_count_limit_dropped_items"]
 area = "sse"
 reaches = "uses Store from agentconnect.store"
@@ -10644,6 +10928,14 @@ status = "covered"
 covered_by = ["runtime/tests/queue_vectors.rs::the_queue_and_feeds_answer_and_store_as_the_python"]
 candidates = ["core/src/operator.rs::unset_is_empty"]
 note = ""
+
+["test_sse.py::test_an_unbound_hub_refuses_to_run"]
+area = "sse"
+by_hand = "Tests the Python runtime's event stream."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "The Rust runtime's stream reads its own store: there is no hub to run without one."
 
 ["test_sse.py::test_events_are_published_with_their_event_id"]
 area = "sse"
@@ -11529,6 +11821,14 @@ candidates = [
 ]
 note = "The fixture's version and its group row; the directory holds only its README (naming its generator) and the two databases, no key files."
 
+["test_store_schema.py::test_the_data_dir_fixture_is_what_the_generator_makes"]
+area = "store_schema"
+by_hand = "Runs the Python runtime to check a generated fixture."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with scripts/gen_data_dir_fixture.py. The committed directory stays, and runtime/tests/data_dir.rs opens it."
+
 ["test_store_schema.py::test_the_schema_record_is_current"]
 area = "store_schema"
 reaches = "uses SCHEMA_VERSION from agentconnect.store"
@@ -11655,6 +11955,14 @@ candidates = [
     "runtime/src/node/knocker.rs::a_join_may_come_while_the_knocks_cant_be_read",
 ]
 note = "The node's strict read: a transient core failure or a panic is the error, a refusal or a group the core doesn't hold reads 0."
+
+["test_succession_vectors.py::test_the_succession_vectors_are_what_the_python_does"]
+area = "succession_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."
 
 ["test_tasks.py::test_sse_close_lets_the_caller_be_cancelled"]
 area = "tasks"
@@ -12256,3 +12564,11 @@ candidates = [
     "testdata/runtime-floor-rules.json",
 ]
 note = "The node takes no gate from its host: it checks the mode itself, and whether rules count follows from the config alone (core-py/tests/test_node.py, test_whether_rules_count_is_the_configs_to_say)."
+
+["test_trust_vectors.py::test_the_trust_vectors_are_what_the_python_answers"]
+area = "trust_vectors"
+by_hand = "Runs the Python runtime for the recorded answers."
+status = "obsolete"
+covered_by = []
+candidates = []
+note = "It goes with the generator once the Python runtime's answers are frozen: the Rust tests replay the committed vectors."

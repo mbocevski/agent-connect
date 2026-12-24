@@ -22,6 +22,11 @@ tests pin is lost when the Python runtime is deleted (ADR-011, phase 3).
   their names share with the test's. Only a suggestion: computed when a
   test enters the map, and kept as it was after that.
 
+A test that isn't ``python_internal`` can still use the Python runtime and
+go with it. Its entry is written by hand, with ``by_hand``, why the test is
+in the map, in place of ``reaches``. ``--write`` keeps it, and every check
+applies to it. One whose test is gone is listed, never dropped.
+
 ``python scripts/coverage_transfer.py --write`` writes the file again,
 keeping each entry's ``status``, ``covered_by`` and ``note``, adding new
 tests as ``unreviewed`` and dropping those no longer ``python_internal``.
@@ -139,7 +144,9 @@ HEADER = """\
 # The coverage-transfer map (ADR-011, phase 3): for each python_internal test
 # in daemon/tests, what covers the same behaviour on the Rust runtime.
 # Written by scripts/coverage_transfer.py --write, which keeps each entry's
-# status, covered_by and note; edit those three by hand.
+# status, covered_by and note; edit those three by hand. An entry with
+# by_hand (why the test is here) instead of reaches is one for a test that
+# isn't python_internal: written by hand, and kept as it is.
 #
 # status: unreviewed | covered (covered_by names it) | gap (note: what a new
 # test must show) | rewrite (note: a test of Python code that stays, to
@@ -356,6 +363,27 @@ def internal_tests(contract: Path = CONTRACT) -> dict[str, str]:
     return dict(tomllib.loads(contract.read_text(encoding="utf-8"))["python_internal"])
 
 
+def with_by_hand(tests: dict[str, str], kept: dict[str, Entry]) -> dict[str, str]:
+    """``tests``, and those of the entries kept by hand with why each is
+    there."""
+    return tests | {t: str(e["by_hand"]) for t, e in kept.items() if "by_hand" in e}
+
+
+def gone_by_hand(kept: dict[str, Entry], tests: Path = CONTRACT.parent) -> list[str]:
+    """The entries kept by hand whose test doesn't exist, one line each."""
+
+    def there(test: str) -> bool:
+        file, _, name = test.partition("::")
+        path = tests / file
+        return path.exists() and name in PY_TEST.findall(path.read_text(encoding="utf-8"))
+
+    return [
+        f"{t}: kept by hand, but the test is gone: fix or remove it"
+        for t, e in sorted(kept.items())
+        if "by_hand" in e and not there(t)
+    ]
+
+
 def area_of(test: str) -> str:
     return test.split("::", 1)[0].removesuffix(".py").removeprefix("test_")
 
@@ -399,7 +427,7 @@ def generate(
         keep = had is not None and (still or not had) and (reviewed or not refresh_candidates)
         out[test] = {
             "area": area_of(test),
-            why: tests[test],
+            "by_hand" if "by_hand" in old else why: tests[test],
             "status": old.get("status", "unreviewed"),
             "covered_by": list(old.get("covered_by", [])),
             "note": old.get("note", ""),
@@ -412,7 +440,7 @@ def render(entries: dict[str, Entry], header: str = HEADER, why: str = "reaches"
     lines = [header]
     for test, e in entries.items():
         lines.append(f"[{json.dumps(test)}]")
-        for key in ("area", why, "status"):
+        for key in ("area", "by_hand" if "by_hand" in e else why, "status"):
             lines.append(f"{key} = {json.dumps(e[key])}")
         for key in ("covered_by", "candidates"):
             lines.extend(_array(key, e[key]))
@@ -500,6 +528,8 @@ def problems(
             out.append(f"{test}: covered by nothing")
         elif status in NOTED and not note.strip():
             out.append(f"{test}: {status} without a note")
+        if not e.get("by_hand", "why").strip():
+            out.append(f"{test}: by_hand doesn't say why the test is in the map")
         if says_port_status(note):
             out.append(
                 f"{test}: the note says whether a port has merged, which goes stale the day "
@@ -599,8 +629,8 @@ def write_harness(
 
 
 def main(argv: list[str]) -> int:
-    tests = internal_tests()
     kept = tomllib.loads(OUT.read_text(encoding="utf-8")) if OUT.exists() else {}
+    tests = with_by_hand(internal_tests(), kept)
     scenarios = python_only_scenarios()
     rust, harness = rust_tests(), harness_tests()
     strict = "--strict" in argv
@@ -631,6 +661,8 @@ def main(argv: list[str]) -> int:
         )
     for line in unlisted(entries, tests) + unlisted(listed, scenarios):
         print(f"{line} ({WRITE})")
+    for line in gone_by_hand(entries):
+        print(line)
     left = 0
     for half, mapped in (
         ("daemon", current(entries, tests)),
