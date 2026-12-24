@@ -1,7 +1,6 @@
 //! Contract vector `testdata/runtime-expire.json`: the housekeeping pass
 //! (`expire::expire`) makes the calls the Python runtime's `Engine.expire`
-//! makes, in order, and leaves the same key-value entries (ADR-011). The
-//! Python side is `daemon/tests/test_runtime_vectors.py`.
+//! makes, in order, and leaves the same key-value entries (ADR-011).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

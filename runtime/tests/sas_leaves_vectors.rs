@@ -1,8 +1,7 @@
 //! Contract vector `testdata/runtime-sas-leaves.json`: the Rust SAS run's
 //! limits, texts and checks on what a peer sends are the Python's
 //! (`agentconnect.runtime.sas`, SPEC §11): canonical base64url of a given
-//! size, a canonical identity and an instance's label. The Python side is
-//! `daemon/tests/test_sas_vectors.py` (ADR-011).
+//! size, a canonical identity and an instance's label.
 
 use agentconnect_runtime::sas::{
     self, ALWAYS_WARNING, OWN_ENDS, SAS_EVENTS, SAS_KINDS, canonical_b64, canonical_identity, label,

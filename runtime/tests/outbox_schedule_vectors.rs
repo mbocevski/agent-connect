@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-outbox-schedule.json`: [`Scheduler`]
 //! picks the same outbox row, at the same time, as the Python engine's own
-//! methods do (`Engine._next_row`, `_app_messages_held`, `_postpone`, `_requeue`,
-//! `_refused_for_now`, `_pause_outbox`, `_outbox_idle`), step by step over
-//! the same store, with the same jitter draws: every answer and the whole
-//! scheduling state after each step, to the last bit of every time. The
-//! Python side is `daemon/tests/test_send_vectors.py`.
+//! methods do (`Engine._next_row`, `_app_messages_held`, `_postpone`,
+//! `_requeue`, `_refused_for_now`, `_pause_outbox`, `_outbox_idle`), step by
+//! step over the same store, with the same jitter draws: every answer and the
+//! whole scheduling state after each step, to the last bit of every time.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};

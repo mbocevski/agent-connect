@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-outbox.json`: the typed store's outbox
 //! functions answer and store exactly what the Python store's do
 //! (`agentconnect.store`), call by call, on the same copy of the
-//! data-directory fixture: the rows of `outbox` as stored, each payload's
-//! JSON text included (ADR-011: one database for both runtimes). The Python
-//! side is `daemon/tests/test_send_vectors.py`.
+//! data-directory fixture: the rows of `outbox` as stored, each payload's JSON
+//! text included (ADR-011: one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

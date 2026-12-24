@@ -1,8 +1,8 @@
-//! Contract vector `testdata/runtime-knock-owner.json`: the door owner's
-//! side of knocking (`knocks::owner`) receives, drops, holds and decides
-//! knocks as the Python `KnockService` does, step by step on the same copy of
-//! the data-directory fixture, with the same calls to the runtime around it
-//! in the same order. The Python side is `daemon/tests/test_discovery_vectors.py`.
+//! Contract vector `testdata/runtime-knock-owner.json`: the door owner's side
+//! of knocking (`knocks::owner`) receives, drops, holds and decides knocks as
+//! the Python `KnockService` does, step by step on the same copy of the
+//! data-directory fixture, with the same calls to the runtime around it in the
+//! same order.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

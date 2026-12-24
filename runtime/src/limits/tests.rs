@@ -1,4 +1,4 @@
-//! The tests of `daemon/tests/test_limits.py`, ported, and the a2a-parts
+//! The Python runtime's tests of its limits, ported, and the a2a-parts
 //! vectors (testdata/a2a-parts.json).
 
 use std::time::Duration;

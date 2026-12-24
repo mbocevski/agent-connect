@@ -1,6 +1,6 @@
 //! Contract vector `testdata/runtime-leaves.json`: the Rust runtime's leaf
 //! modules answer what the Python runtime's answer for the same inputs
-//! (ADR-011; the Python side is `daemon/tests/test_runtime_vectors.py`).
+//! (ADR-011).
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-api-tcp.json`: what the local API's
 //! server answers on loopback TCP before any route runs, recorded from the
-//! Python server over TLS with its pinned certificate. A `same` case, one
-//! the Python refuses before routing (an `Origin`, a `Host` that doesn't
-//! name the listener), is answered with the same bytes; a `routed` one
-//! reaches the routes. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! Python server over TLS with its pinned certificate. A `same` case, one the
+//! Python refuses before routing (an `Origin`, a `Host` that doesn't name the
+//! listener), is answered with the same bytes; a `routed` one reaches the
+//! routes.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;

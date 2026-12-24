@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-groups.json`: the typed store writes a
 //! group's records exactly as the Python store does (`agentconnect.store`),
-//! call by call, on the same copy of the data-directory fixture with rows
-//! of every table a group's data spans: the `groups` row, `members`,
+//! call by call, on the same copy of the data-directory fixture with rows of
+//! every table a group's data spans: the `groups` row, `members`,
 //! `agent_cards`, and what forgetting a group's data deletes and keeps, as
-//! stored (ADR-011: one database for both runtimes). The Python side is
-//! `daemon/tests/test_group_vectors.py`.
+//! stored (ADR-011: one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

@@ -3,7 +3,7 @@
 //! (`agentconnect.store`), call by call, on the same copy of the
 //! data-directory fixture: the rows of `floor_state` and `floor_writes` as
 //! stored, the state's JSON text included (ADR-011: one database for both
-//! runtimes). The Python side is `daemon/tests/test_floor_vectors.py`.
+//! runtimes).
 
 use std::path::{Path, PathBuf};
 

@@ -1,8 +1,7 @@
 //! Contract vector `testdata/base64url.json`: relay-sent binary fields are
-//! canonical unpadded base64url (SPEC §7.1), and the core's decoder, which
-//! the Rust runtime uses for them, decodes and refuses exactly what the
-//! Python runtime's `unb64` does. The Python side is
-//! `daemon/tests/test_base64url.py`.
+//! canonical unpadded base64url (SPEC §7.1), and the core's decoder, which the
+//! Rust runtime uses for them, decodes and refuses exactly what the Python
+//! runtime's `unb64` does.
 
 use std::fmt::Write as _;
 

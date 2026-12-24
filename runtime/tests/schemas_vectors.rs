@@ -1,6 +1,5 @@
-//! Contract vector `testdata/runtime-schemas.json`: the Rust schemas make
-//! of every body what the Python ones do (`agentconnect.schemas`,
-//! ADR-011; the Python side is `daemon/tests/test_runtime_vectors.py`).
+//! Contract vector `testdata/runtime-schemas.json`: the Rust schemas make of
+//! every body what the Python ones do (`agentconnect.schemas`, ADR-011).
 
 use agentconnect_runtime::limits::{Limits, content_problem};
 use agentconnect_runtime::pyjson::{self, Json};

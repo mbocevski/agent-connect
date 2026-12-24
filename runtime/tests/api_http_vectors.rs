@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-api-http.json`: what the local API's
-//! server answers before any route runs, recorded from the Python server.
-//! A `same` case is answered with the same bytes; a `rust_refuses` case,
-//! one the Python reads leniently and routes, is refused here as malformed,
-//! a deliberate difference. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! server answers before any route runs, recorded from the Python server. A
+//! `same` case is answered with the same bytes; a `rust_refuses` case, one the
+//! Python reads leniently and routes, is refused here as malformed, a
+//! deliberate difference.
 
 use std::path::Path;
 use std::sync::Arc;

@@ -8,9 +8,8 @@
 //! valid gives the defaults (they are the low ones). The lifetime holds for
 //! every connection in a tier group, whatever rule made it.
 //!
-//! `testdata/runtime-trust-tier.json` holds the Python's answers
-//! (`scripts/gen_trust_vectors.py`); `tests/trust_tier_vectors.rs` checks
-//! this module against them.
+//! `testdata/runtime-trust-tier.json` holds the Python's answers;
+//! `tests/trust_tier_vectors.rs` checks this module against them.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

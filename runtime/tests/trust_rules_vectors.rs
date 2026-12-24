@@ -1,11 +1,10 @@
 //! Contract vector `testdata/runtime-trust-rules.json`: a standing rule's
-//! shape in Rust is the Python's (`agentconnect.runtime.trust`, ADR-007):
-//! each kind's fields as validation keeps or refuses them (every message
-//! byte for byte), whether a change narrows or widens a rule, the caps,
-//! profile and purpose checks, a connection's lifetime, the notes, and the
-//! hashes a rule and a change preview are known by, over canonical JSON
-//! spelled as Python spells it. The Python side is
-//! `daemon/tests/test_trust_vectors.py` (ADR-011).
+//! shape in Rust is the Python's (`agentconnect.runtime.trust`, ADR-007): each
+//! kind's fields as validation keeps or refuses them (every message byte for
+//! byte), whether a change narrows or widens a rule, the caps, profile and
+//! purpose checks, a connection's lifetime, the notes, and the hashes a rule
+//! and a change preview are known by, over canonical JSON spelled as Python
+//! spells it.
 //!
 //! The file is read with its objects' members in order: a check's first
 //! refusal and a stored field's text depend on it.

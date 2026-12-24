@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-violations.json`: the safety policy's
 //! violation counters count, alert, evict and forget as the Python's
 //! (`SafetyPolicy.violation`, `.violations`, `.forget_group`, `.purge`). A
-//! counter forgotten early would let a sender start a fresh window, so
-//! every step's whole state is compared. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! counter forgotten early would let a sender start a fresh window, so every
+//! step's whole state is compared.
 
 use std::collections::HashMap;
 

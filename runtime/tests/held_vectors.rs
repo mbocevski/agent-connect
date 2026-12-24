@@ -1,9 +1,7 @@
 //! Contract vector `testdata/runtime-held.json`: held-message expiry
-//! (`held::expire_held`, `held::drop_hold`, `held::set_aside`) makes the
-//! calls the Python
-//! runtime's `Engine.expire_held` makes, in order, transactions included,
-//! and leaves each item with the same status (ADR-011). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! (`held::expire_held`, `held::drop_hold`, `held::set_aside`) makes the calls
+//! the Python runtime's `Engine.expire_held` makes, in order, transactions
+//! included, and leaves each item with the same status (ADR-011).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

@@ -1,7 +1,6 @@
-//! Contract vector `testdata/runtime-emit.json`: recording an event asks
-//! the same of the runtime, in the same order, derives the same stable ids
-//! and batches the same events as the Python runtime (`Engine.emit`). The
-//! Python side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-emit.json`: recording an event asks the
+//! same of the runtime, in the same order, derives the same stable ids and
+//! batches the same events as the Python runtime (`Engine.emit`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;

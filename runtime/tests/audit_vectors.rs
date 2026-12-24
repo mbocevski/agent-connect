@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-audit.json`: the audit log's rows are
 //! written and trimmed as the Python store does it (`Store.audit_add`,
-//! `audit_class`, `_water_level`): each row's class, the per-group trim's
-//! cut per sender, and seeded runs on a copy of the data-directory fixture
-//! whose `audit` and `audit_suppressed` match the Python's after every call.
-//! The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! `audit_class`, `_water_level`): each row's class, the per-group trim's cut
+//! per sender, and seeded runs on a copy of the data-directory fixture whose
+//! `audit` and `audit_suppressed` match the Python's after every call.
 
 use std::path::{Path, PathBuf};
 

@@ -26,8 +26,8 @@ reports them like any other refusal.
 
 Nothing here logs. The secret is zeroized inside the core; in Python it
 passes once as ``bytes`` into the keystore, and the code is a ``str``,
-neither of which can be zeroized (the residual exposure noted in
-:mod:`agentconnect.identity`).
+neither of which can be zeroized: they stay in the Python heap for the life
+of the CLI's process.
 """
 
 from __future__ import annotations

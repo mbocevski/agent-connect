@@ -3,10 +3,9 @@
 //! runtime's `KnockService` answers, case by case on the same copy of the
 //! data-directory fixture, with the directory and the owner-file fetch
 //! scripted: a listing reference, a listing inspected (each check a served
-//! listing can fail, the rollback guard, the owner file's verdicts over
-//! time) and a directory searched. Each step compares the answer or the
-//! error, the calls made, and the listing as seen after. The Python side is
-//! `daemon/tests/test_discovery_vectors.py`.
+//! listing can fail, the rollback guard, the owner file's verdicts over time)
+//! and a directory searched. Each step compares the answer or the error, the
+//! calls made, and the listing as seen after.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

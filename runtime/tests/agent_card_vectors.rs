@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-agent-card.json`: a received Agent
-//! Card's form is read as the Python runtime reads it
-//! (`agent_card::parse_card`): whether its body parses, the canonical text
-//! its signatures cover, and the signatures' parts. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-agent-card.json`: a received Agent Card's
+//! form is read as the Python runtime reads it (`agent_card::parse_card`):
+//! whether its body parses, the canonical text its signatures cover, and the
+//! signatures' parts.
 
 use std::path::{Path, PathBuf};
 

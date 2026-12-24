@@ -2,7 +2,7 @@
 //! (`Inbound::process`) makes the calls the Python runtime's
 //! `Engine._process_frame` makes, in order, for each case of what a frame's
 //! handlings meet and which failure records succeed, and leaves the same
-//! counts (ADR-011). The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! counts (ADR-011).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};

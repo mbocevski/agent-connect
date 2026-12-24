@@ -1,11 +1,10 @@
 //! Contract vector `testdata/runtime-send-app.json`: sealing and sending an
-//! application message's row asks the same of the runtime, in the same
-//! order, with the same arguments, and ends the same way, as the Python
-//! engine's own `_run_app` does, over the same scripted answers: the
-//! cadence Update and its row, the ceremony message checks, the seal
-//! transaction (the floor and beacon fills, the exact plaintext sealed, the
-//! stored payload), each relay answer and the row's "not now" count. The
-//! Python side is `daemon/tests/test_send_vectors.py`.
+//! application message's row asks the same of the runtime, in the same order,
+//! with the same arguments, and ends the same way, as the Python engine's own
+//! `_run_app` does, over the same scripted answers: the cadence Update and its
+//! row, the ceremony message checks, the seal transaction (the floor and
+//! beacon fills, the exact plaintext sealed, the stored payload), each relay
+//! answer and the row's "not now" count.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

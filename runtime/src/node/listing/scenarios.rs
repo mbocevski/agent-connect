@@ -1,5 +1,5 @@
 //! The listing worker over a node, its directory and relay in memory: what
-//! `daemon/tests/test_listing.py` checks of the Python's.
+//! the tests of the Python's checked.
 
 use std::net::{IpAddr, Ipv4Addr};
 

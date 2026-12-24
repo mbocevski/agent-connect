@@ -1,10 +1,8 @@
 //! Contract vector `testdata/runtime-floor-rules.json`: the Rust runtime's
 //! floor rules answer as the Python runtime's (`agentconnect.runtime.floor`,
-//! SPEC §9.3): the effective moderator, an epoch's floor facts, who may
-//! grant, the register write a `control.floor` makes, the fold, the
-//! `floor_changed` data and whom a message triggers
-//! (`engine.addressed_to_me`). The Python side is
-//! `daemon/tests/test_floor_vectors.py` (ADR-011).
+//! SPEC §9.3): the effective moderator, an epoch's floor facts, who may grant,
+//! the register write a `control.floor` makes, the fold, the `floor_changed`
+//! data and whom a message triggers (`engine.addressed_to_me`).
 
 use agentconnect_runtime::floor::{
     FLOOR_KIND, Facts, Grant, Key, MAX_ID_LEN, PAST_EPOCHS, Write, WriteKind, addressed_to_me,

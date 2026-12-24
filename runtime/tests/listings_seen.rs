@@ -1,8 +1,6 @@
 //! The listings this runtime saw (`store::knocks::put_seen`) keep a
 //! rollback mark (SPEC 13.2.2) for as long as a token it could be checked
 //! against can still be live, and the count cap is each directory's own.
-//! The Python store has the same tests
-//! (`daemon/tests/test_store_discovery.py`).
 
 use agentconnect_core::DbKey;
 use agentconnect_core::listing::MAX_TOKEN_LIFETIME_SECS;

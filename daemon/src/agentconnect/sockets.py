@@ -37,8 +37,8 @@ must be the owner of the directory the token was read from
 squatter's socket gets no token and can't forge an answer.
 
 Separate-OS-user mode needs the socket in its agent directory, where agents'
-users can reach it; there the over-long path is refused at startup instead
-(:func:`agentconnect.isolation.check_config`).
+users can reach it; there the runtime refuses the over-long path at startup
+instead.
 """
 
 from __future__ import annotations

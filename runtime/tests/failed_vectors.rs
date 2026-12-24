@@ -1,10 +1,9 @@
-//! Contract vector `testdata/runtime-failed.json`: a message that fails
-//! alone is reported as the Python runtime reports it (`_failure_labels`,
-//! `_failure_sender`, `Engine._failed_report`, `Engine._failed_counted`):
-//! the identity, kind, size and inner message of envelopes and events of
-//! every shape; who a failure is reported against; and when a
-//! `message_failed` event is raised, with the pairs tracked after each
-//! failure. The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-failed.json`: a message that fails alone
+//! is reported as the Python runtime reports it (`_failure_labels`,
+//! `_failure_sender`, `Engine._failed_report`, `Engine._failed_counted`): the
+//! identity, kind, size and inner message of envelopes and events of every
+//! shape; who a failure is reported against; and when a `message_failed` event
+//! is raised, with the pairs tracked after each failure.
 
 use std::path::Path;
 

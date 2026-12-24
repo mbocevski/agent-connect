@@ -1,11 +1,10 @@
-//! Contract vector `testdata/runtime-store-schema.json`: the runtime makes
-//! and migrates `daemon.sqlite3` as the Python store does (ADR-011). Each
-//! case runs its setup on a new file, then `schema::prepare`, and the file
-//! must hold what the Python store left: the same version, the same
-//! `sqlite_master` rows and the same table rows; a newer file is refused
-//! and left as it was. Each case runs twice: on the native SQLCipher file,
-//! and on a storage that is only the `Storage` seam (in memory), as the
-//! browser's is. The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-store-schema.json`: the runtime makes and
+//! migrates `daemon.sqlite3` as the Python store does (ADR-011). Each case
+//! runs its setup on a new file, then `schema::prepare`, and the file must
+//! hold what the Python store left: the same version, the same `sqlite_master`
+//! rows and the same table rows; a newer file is refused and left as it was.
+//! Each case runs twice: on the native SQLCipher file, and on a storage that
+//! is only the `Storage` seam (in memory), as the browser's is.
 
 use std::path::Path;
 

@@ -1,9 +1,7 @@
 //! Contract vector `testdata/runtime-group-events.json`: the events of a
-//! merged commit (who joined, left or was removed, the policy it set and
-//! whose roles it changed) are the Python runtime's
-//! `membership_events` and `policy_events`, in the same order and with the
-//! same data, keys in order. The Python side is
-//! `daemon/tests/test_group_vectors.py`.
+//! merged commit (who joined, left or was removed, the policy it set and whose
+//! roles it changed) are the Python runtime's `membership_events` and
+//! `policy_events`, in the same order and with the same data, keys in order.
 
 use std::path::Path;
 

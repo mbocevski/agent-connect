@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-update-due.json`: this instance renews
-//! its leaf before its next send (SPEC 3.1) when the Python runtime would:
-//! the same drawn message threshold for every group, epoch and instance
+//! its leaf before its next send (SPEC 3.1) when the Python runtime would: the
+//! same drawn message threshold for every group, epoch and instance
 //! (`update_threshold`), and the same answer from a group's last own commit
-//! and its messages since (`GroupService.update_due`). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! and its messages since (`GroupService.update_due`).
 
 use std::path::Path;
 

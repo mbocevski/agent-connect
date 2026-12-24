@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-api.json`, its `trust` section: the
-//! node's trust routes (`agentconnect_runtime::node::api`, ADR-011 §3)
-//! answer as a Python runtime opened on the same data-directory fixture
-//! does, one call after another, and leave the tables they write as the
-//! Python's after every call. The Python side is
-//! `daemon/tests/test_api_vectors.py`.
+//! node's trust routes (`agentconnect_runtime::node::api`, ADR-011 §3) answer
+//! as a Python runtime opened on the same data-directory fixture does, one
+//! call after another, and leave the tables they write as the Python's after
+//! every call.
 //!
 //! A human's introduction in an active group waits for the group's
 //! freshness on the node: it answers `501 not_ported` here where the

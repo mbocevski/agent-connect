@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-receive.json`: the Rust runtime routes
-//! a delivered envelope where the Python runtime does
+//! Contract vector `testdata/runtime-receive.json`: the Rust runtime routes a
+//! delivered envelope where the Python runtime does
 //! (`Engine._handle_env_inner`), and the engine calls that route makes, in
-//! order, are the ones the Python made. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! order, are the ones the Python made.
 
 use std::fmt::Write as _;
 

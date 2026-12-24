@@ -4,7 +4,7 @@
 //! data-directory fixture: each answer, and the `held` and `task_decisions`
 //! tables after it. The human's task decisions are `store::tasks`'s
 //! `set_task_state`, and held items are added and leave the queue through
-//! `store::held`. The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! `store::held`.
 
 use std::path::{Path, PathBuf};
 

@@ -3,8 +3,7 @@
 //! `entered_epoch`, `settle_anchored`, `seal`) answer, write, tell, send,
 //! draw and wake as the Python `FreshnessService` does, step by step on the
 //! same scripted world. Answers and what each step did compare as text, keys
-//! in order. The Python side is
-//! `scripts/runtime_vector_sections/freshness_timer.py`.
+//! in order.
 
 use std::path::Path;
 use std::sync::Mutex;

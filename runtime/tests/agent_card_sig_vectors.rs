@@ -2,7 +2,7 @@
 //! Card's signatures are checked as the Python runtime checks them
 //! (`card_keys`): the keys a JWKS document pins, and each card's status and
 //! problem under them, with the Rust runtime's answer where it deliberately
-//! differs. The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! differs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

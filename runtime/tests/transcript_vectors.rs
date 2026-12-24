@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-transcript.json`: a group's transcript
-//! is written and trimmed as the Python store does it
+//! Contract vector `testdata/runtime-transcript.json`: a group's transcript is
+//! written and trimmed as the Python store does it
 //! (`store::policy::transcript_add`): seeded runs on a copy of the
 //! data-directory fixture whose `transcript` and `transcript_bytes` match the
-//! Python's after every entry, and what the reader answers at the end. The
-//! Python side is `daemon/tests/test_runtime_vectors.py`.
+//! Python's after every entry, and what the reader answers at the end.
 
 use std::path::{Path, PathBuf};
 

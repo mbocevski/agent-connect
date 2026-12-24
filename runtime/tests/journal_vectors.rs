@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-journal.json`: the Rust runtime reads
-//! a journal entry's context into the same step as the Python runtime
-//! (`Engine._replay_entry`): dropped, a knock's Welcome, an invite's
-//! Welcome or a message, with the same arguments. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-journal.json`: the Rust runtime reads a
+//! journal entry's context into the same step as the Python runtime
+//! (`Engine._replay_entry`): dropped, a knock's Welcome, an invite's Welcome
+//! or a message, with the same arguments.
 
 use agentconnect_runtime::journal::{SUMMARY_REPORTS_LEAVES, Step, context, step};
 use agentconnect_runtime::{pyjson, send};

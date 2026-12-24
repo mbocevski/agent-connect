@@ -2,8 +2,7 @@
 //! profile answers as the Python one does (`agentconnect.runtime.tier`,
 //! ADR-007 Decision 6): its limits table, `restricted_limits` over changes in
 //! and out of range (each refusal's message byte for byte), and
-//! `clamp_settings` over groups' settings and their senders' overrides. The
-//! Python side is `daemon/tests/test_trust_vectors.py` (ADR-011).
+//! `clamp_settings` over groups' settings and their senders' overrides.
 
 use agentconnect_runtime::policy::Settings;
 use agentconnect_runtime::pyjson::{self, Json};

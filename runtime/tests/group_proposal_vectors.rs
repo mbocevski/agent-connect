@@ -1,10 +1,9 @@
-//! Contract vector `testdata/runtime-group-proposals.json`: a leave
-//! proposal's outbox row runs as `GroupService.run_proposal` runs it. Over
-//! the same scripted world (the core's epochs, the leave under way or
-//! ended, the owner's hand-over, the members and pending leaves, the
-//! core's and the relay's answers), the Rust runtime asks the same, in the
-//! same order, and answers the same. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-group-proposals.json`: a leave proposal's
+//! outbox row runs as `GroupService.run_proposal` runs it. Over the same
+//! scripted world (the core's epochs, the leave under way or ended, the
+//! owner's hand-over, the members and pending leaves, the core's and the
+//! relay's answers), the Rust runtime asks the same, in the same order, and
+//! answers the same.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

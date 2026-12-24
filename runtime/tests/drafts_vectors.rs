@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-drafts.json`: the Rust runtime checks
-//! a publish request into a draft, previews it, and says what a listing's
-//! text promises, as the Python runtime does (`ListingManager._draft` and
+//! Contract vector `testdata/runtime-drafts.json`: the Rust runtime checks a
+//! publish request into a draft, previews it, and says what a listing's text
+//! promises, as the Python runtime does (`ListingManager._draft` and
 //! `preview`, `trust.says_human_approves`), refusals word for word; and its
-//! API errors have the Python runtime's statuses (`ERROR_STATUS`). The
-//! Python side is `daemon/tests/test_discovery_vectors.py`.
+//! API errors have the Python runtime's statuses (`ERROR_STATUS`).
 
 use agentconnect_core::Identity;
 use agentconnect_core::encoding::{b64, b64_decode};

@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-deliver.json`: a delivery worker and
-//! the start of the workers ask the same of the runtime, in the same order,
-//! hand over the same delivery text, and leave the same cursors and settled
-//! lists, as the Python runtime's (`Engine._deliver_group`,
-//! `Engine._start_deliveries`). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-deliver.json`: a delivery worker and the
+//! start of the workers ask the same of the runtime, in the same order, hand
+//! over the same delivery text, and leave the same cursors and settled lists,
+//! as the Python runtime's (`Engine._deliver_group`,
+//! `Engine._start_deliveries`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;

@@ -17,7 +17,7 @@ use agentconnect_runtime::store::{Store, events, groups, inbox, kv, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The fixture's database key, as `scripts/gen_data_dir_fixture.py` derives it.
+/// The fixture's database key is SHA-256 of this label.
 const DB_KEY_LABEL: &[u8] = b"agentconnect/test/data-dir-db-key";
 
 fn testdata(name: &str) -> PathBuf {

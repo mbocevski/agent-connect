@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-forkwatch.json`: the fork watch
-//! (`forkwatch::others`, `after_commit`, `heard`) keeps, answers and
-//! reports what the Python runtime's `ForkWatch` does, step by step, on a
-//! copy of the data-directory fixture: the same `kv` row text after each
-//! step, the same other instances, and the same `relay_misbehaviour`
-//! events. The Python side is `daemon/tests/test_forkwatch_vectors.py`.
+//! (`forkwatch::others`, `after_commit`, `heard`) keeps, answers and reports
+//! what the Python runtime's `ForkWatch` does, step by step, on a copy of the
+//! data-directory fixture: the same `kv` row text after each step, the same
+//! other instances, and the same `relay_misbehaviour` events.
 
 use std::path::{Path, PathBuf};
 

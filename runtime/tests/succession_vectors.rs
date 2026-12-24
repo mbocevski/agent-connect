@@ -1,12 +1,11 @@
 //! Contract vector `testdata/runtime-succession.json`: the Python runtime's
 //! `SuccessionService` (`agentconnect.runtime.succession`, ADR-008) and
-//! `agentconnect_runtime::succession` answer the same, make the same calls
-//! to the rest of the runtime in the same order, and leave the same
+//! `agentconnect_runtime::succession` answer the same, make the same calls to
+//! the rest of the runtime in the same order, and leave the same
 //! `succession_votes` and `succession/` kv rows, step by step, on the same
 //! copy of the data-directory fixture, with votes signed by real identities
 //! under real policies. The host here answers each call as the Python's
-//! stand-in did, and refuses one it didn't make. The Python side is
-//! `daemon/tests/test_succession_vectors.py`.
+//! stand-in did, and refuses one it didn't make.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

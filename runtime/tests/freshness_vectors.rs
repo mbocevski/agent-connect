@@ -1,8 +1,7 @@
 //! Contract vector `testdata/runtime-freshness.json`: epoch freshness's
 //! rules and its hearing of a beacon (`freshness`) answer, write, tell and
 //! wake as the Python `FreshnessService` does, step by step on the same
-//! scripted world. The Python side is
-//! `scripts/runtime_vector_sections/freshness.py`.
+//! scripted world.
 
 use std::path::Path;
 use std::sync::Mutex;

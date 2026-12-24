@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-group-policy.json`: the policy's
 //! arithmetic answers as the Python runtime's `agentconnect.runtime.groups`
-//! does: the changes a request asks for, the policy an intent makes of the
-//! one in force, and who may invite, remove or holds a role. Values travel
-//! as JSON text, so their keys' order is pinned. The Python side is
-//! `daemon/tests/test_group_vectors.py`.
+//! does: the changes a request asks for, the policy an intent makes of the one
+//! in force, and who may invite, remove or holds a role. Values travel as JSON
+//! text, so their keys' order is pinned.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

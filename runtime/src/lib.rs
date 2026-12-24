@@ -11,8 +11,8 @@
 //!
 //! "The same behaviour" is checked, not only asserted: the Python modules
 //! write their answers for seeded random and edge inputs to
-//! `testdata/runtime-leaves.json` (`scripts/gen_runtime_vectors.py`), and
-//! `tests/leaf_vectors.rs` checks that this crate answers the same.
+//! `testdata/runtime-leaves.json`, and `tests/leaf_vectors.rs` checks that
+//! this crate answers the same.
 //!
 //! # Design rules from spike A
 //!

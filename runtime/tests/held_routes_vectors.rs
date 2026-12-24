@@ -1,12 +1,10 @@
 //! Contract vector `testdata/runtime-held-routes.json`: the human's
 //! held-message routes and holding (`held::hold`, `held_messages`,
-//! `held_message`, `approve_message`, `reject_message`,
-//! `drop_group_holds`) answer, call and store what the Python runtime's
-//! `Engine` methods do, step by step through scripted stories on the same
-//! copy of the data-directory fixture: the same answers and refusals, the
-//! same calls outside the store, in order, the same events to notify, and
-//! the same `held` rows. The Python side is
-//! `daemon/tests/test_held_vectors.py`.
+//! `held_message`, `approve_message`, `reject_message`, `drop_group_holds`)
+//! answer, call and store what the Python runtime's `Engine` methods do, step
+//! by step through scripted stories on the same copy of the data-directory
+//! fixture: the same answers and refusals, the same calls outside the store,
+//! in order, the same events to notify, and the same `held` rows.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

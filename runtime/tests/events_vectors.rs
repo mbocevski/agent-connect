@@ -3,8 +3,7 @@
 //! (`agentconnect.store`), call by call, on the same copy of the
 //! data-directory fixture: the rows of `events` and `event_acks` and the
 //! events' `kv` keys as stored, both agents' sequences and the purge marks
-//! included (ADR-011: one database for both runtimes). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! included (ADR-011: one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

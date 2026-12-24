@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-make.json`: a received application
-//! message gets the same safety decision and becomes the same delivery as
-//! in the Python runtime (`Engine._make_delivery`): the same questions to
-//! the runtime in the same order, the same policy facts, and the same
-//! delivery text, byte for byte, except a body a schema reshaped, whose
-//! keys come in sorted order (see `runtime::make`). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! message gets the same safety decision and becomes the same delivery as in
+//! the Python runtime (`Engine._make_delivery`): the same questions to the
+//! runtime in the same order, the same policy facts, and the same delivery
+//! text, byte for byte, except a body a schema reshaped, whose keys come in
+//! sorted order (see `runtime::make`).
 
 use std::sync::Mutex;
 

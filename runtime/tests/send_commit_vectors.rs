@@ -1,12 +1,11 @@
-//! Contract vector `testdata/runtime-send-commit.json`: building, sending
-//! and confirming a commit's row asks the same of the runtime, in the same
-//! order, with the same arguments, and ends the same way, as the Python
-//! engine's own `_run_commit` and the methods around it do, over the same
-//! scripted answers. That pins whether an own commit merged (from the MLS
-//! state and the recorded confirmation, never the envelope's keys), a
-//! refused commit that merged anyway, an epoch conflict and its no-winner
-//! count, the Welcome and the invite's use. The Python side is
-//! `daemon/tests/test_send_vectors.py`.
+//! Contract vector `testdata/runtime-send-commit.json`: building, sending and
+//! confirming a commit's row asks the same of the runtime, in the same order,
+//! with the same arguments, and ends the same way, as the Python engine's own
+//! `_run_commit` and the methods around it do, over the same scripted answers.
+//! That pins whether an own commit merged (from the MLS state and the recorded
+//! confirmation, never the envelope's keys), a refused commit that merged
+//! anyway, an epoch conflict and its no-winner count, the Welcome and the
+//! invite's use.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

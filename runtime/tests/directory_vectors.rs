@@ -1,7 +1,6 @@
 //! Contract vector `testdata/runtime-directory.json`: the Rust runtime's
 //! directory client answers what the Python runtime's
-//! (`agentconnect.directory_client`) answers for the same inputs (ADR-011;
-//! the Python side is `daemon/tests/test_discovery_vectors.py`).
+//! (`agentconnect.directory_client`) answers for the same inputs (ADR-011).
 
 use agentconnect_runtime::directory::{
     self, DirectoryError, MAX_ANSWER_BYTES, clean_detail, owner_state,
