@@ -326,7 +326,8 @@ class Node:
         hold. A read only."""
     def _next_wake_for_testing(self) -> float | None:
         """**Tests only**: seconds from a test node's clock to its earliest
-        waiting sleeper, or None when nothing waits."""
+        waiting sleeper, or None when nothing waits. The look at the
+        connection and the end of a take's wait aren't counted."""
     @property
     def me(self) -> str: ...
     @property

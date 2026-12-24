@@ -543,7 +543,7 @@ async fn after<M: Timer>(timer: &M, clock: &dyn Clock, by: Duration) {
 /// and nothing waits on the timer until this is polled: a link that can't
 /// ping never looks.
 async fn next_look<M: Timer>(timer: &M) {
-    timer.sleep_until(timer.now() + LOOK_EVERY).await;
+    timer.guard_until(timer.now() + LOOK_EVERY).await;
 }
 
 /// Resolves once the link is stopped (the guard `wait_for` returns is

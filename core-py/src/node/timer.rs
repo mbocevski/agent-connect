@@ -41,4 +41,13 @@ impl Timer for NodeTimer {
         };
         sleep
     }
+
+    fn guard_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
+        let guard: Pin<Box<dyn Future<Output = ()> + Send + '_>> = match self {
+            Self::System(t) => Box::pin(t.guard_until(at)),
+            #[cfg(feature = "test-hooks")]
+            Self::Test(t) => Box::pin(t.guard_until(at)),
+        };
+        guard
+    }
 }

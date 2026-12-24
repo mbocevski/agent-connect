@@ -442,7 +442,7 @@ impl<M: Timer> DeliveryQueue<M> {
                 let _waiting = Waiting::new(&self.waiting);
                 tokio::select! {
                     () = &mut changed => false,
-                    () = self.timer.sleep_until(until) => false,
+                    () = self.timer.guard_until(until) => false,
                     () = &mut stop => true,
                 }
             };
