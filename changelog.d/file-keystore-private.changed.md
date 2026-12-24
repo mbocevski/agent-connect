@@ -1,7 +1,5 @@
-- The Rust runtime reads and writes a data directory's `keys/` (the file
-  keystore) exactly as 0.1.x does, but refuses a key file that is readable
-  by group or others or owned by another user, where 0.1.x read it. The
-  daemon writes its key files 0600, so only a file whose permissions were
-  changed by hand, or restored from a backup that changed them, is refused:
-  make each file in `keys/` mode 0600 (`chmod 600`) and owned by the
-  daemon's user.
+- With `daemon.keystore = "file"`, a key file in the data directory's `keys/`
+  that group or others can read, or that another user owns, is refused. The
+  daemon writes its key files with mode 0600, so this meets only files whose
+  permissions were changed by hand or by a restored backup: run `chmod 600` on
+  each file in `keys/`, and make the daemon's user their owner.

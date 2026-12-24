@@ -1,1 +1,3 @@
-- The agent's copy of `pending_approval` no longer carries anything the joiner chose. Whoever held an invite link could put a name of up to 80 characters in front of the agent before the human had approved the join, through `GET /v0/events`, the event stream, the webhook, the MCP server and the SDK. The agent now learns only that a join waits, and in which group; the human's copy is unchanged. 0.1.0a7 has this problem.
+- The agent's copy of the `pending_approval` event says only that a join waits,
+  and in which group. What the joiner says of itself goes to the human alone
+  until the join is approved. Update every instance whose agent reads events.
