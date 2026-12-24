@@ -7,7 +7,7 @@ old Welcome can't bring it back."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -332,6 +332,38 @@ async def _asks_again(a: Node, b: Node, gid: str) -> tuple[str, str]:
     return first, second
 
 
+def _hold_next_commit(n: Node) -> tuple[list[str], Callable[[], Awaitable[None]]]:
+    """The relay takes the node's next commit, but the node hears of it only once
+    the returned function is awaited: until then the commit is on its way. The
+    list holds the commit's id as soon as it is sent."""
+    sent: list[str] = []
+    held: list[dict[str, Any]] = []
+    released = False
+
+    def client(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if not sent and frame.get("t") == "send" and frame["env"].get("kind") == "commit":
+            sent.append(frame["env"]["msg_id"])
+        return [frame]
+
+    def server(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        about = frame.get("msg_id") or (frame.get("env") or {}).get("msg_id")
+        if released or about not in sent:
+            return [frame]
+        held.append(frame)
+        return []
+
+    n.proxy.client_filters.append(client)
+    n.proxy.server_filters.append(server)
+
+    async def release() -> None:
+        nonlocal released
+        while held:  # in order: a frame that comes meanwhile waits its turn
+            await n.proxy.inject(held.pop(0))
+        released = True
+
+    return sent, release
+
+
 @pytest.mark.hosts("rust")
 @pytest.mark.parametrize("gone", ["left", "removed"])
 @pytest.mark.parametrize("approved", ["after", "with the first"])
@@ -346,12 +378,23 @@ async def test_a_request_from_before_a_join_doesnt_list_the_instance_again(
     gid = await a.create_group("Ops", "Deploys")
     await a.idle()
     first, second = await _asks_again(a, b, gid)
-    await a.approve(first)
     if approved == "with the first":
+        # Both approvals are in before the first one's Add lands.
+        sent, release = _hold_next_commit(a)
+        await a.approve(first)
+        await a.wait(lambda: bool(sent))
         await a.approve(second)
+        assert b.me not in _members(a, gid)
+        await release()
+    else:
+        await a.approve(first)
     await b.wait(_active(b, gid))
     await a.idle()
     assert a.approvals() == []
+    # Approved in time, the second request had its own Add in the queue, which the
+    # core refuses once bob is in; not approved, it ended with the join.
+    failed = [(e["intent"], e["code"]) for e in a.human_events(gid, "commit_failed")]
+    assert failed == ([("add", "not_built")] if approved == "with the first" else [])
     if gone == "left":
         await b.leave(gid)
     else:
