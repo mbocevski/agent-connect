@@ -32,8 +32,9 @@ fn in_both(in_keyring: &str, in_files: &str) -> KeyStoreError {
     KeyStoreError::Backend(format!(
         "the OS keyring and the key files in keys/ each hold an identity for this data directory, \
          and it has no record of which one is its own: the keyring's fingerprint is {in_keyring}, \
-         the key files' is {in_files}. Set AC_KEYSTORE=keyring or AC_KEYSTORE=file to name the \
-         right one; the next start records it"
+         the key files' is {in_files}. Set daemon.keystore to \"keyring\" or \"file\" in a config \
+         file with this data_dir, to name the right one, and pass that file (--config, or config= \
+         in the SDK): the next start records it"
     ))
 }
 

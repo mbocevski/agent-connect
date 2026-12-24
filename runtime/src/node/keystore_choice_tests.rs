@@ -323,7 +323,7 @@ async fn an_identity_in_both_places_is_refused_until_one_is_named() {
             fingerprint(keyring.as_ref())
         ),
         format!("the key files' is {}", fingerprint(&files)),
-        "AC_KEYSTORE=keyring or AC_KEYSTORE=file".to_owned(),
+        "Set daemon.keystore to \"keyring\" or \"file\" in a config file".to_owned(),
     ] {
         assert!(said(&refused).contains(&part), "{refused:?}");
     }

@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
+from agentconnect.keystore import FileKeystore
 
 pytestmark = pytest.mark.skipif(
     "AC_KEYRING_TEST" not in os.environ, reason="needs a keyring made for the test"
@@ -38,7 +39,10 @@ _SDK = """
 import asyncio, sys
 from agentconnect_sdk import AgentConnect
 async def main():
-    agent = AgentConnect.embedded("bot", data_dir=sys.argv[1], relay="ws://127.0.0.1:9")
+    config = {"config": sys.argv[2]} if len(sys.argv) > 2 else {}
+    agent = AgentConnect.embedded(
+        "bot", data_dir=sys.argv[1], relay="ws://127.0.0.1:9", **config
+    )
     await agent.start()
     await agent.aclose()
 asyncio.run(main())
@@ -116,6 +120,15 @@ def start(kind: str, data: Path, config: str, *, keyring: bool) -> Any:
     return run(_CLI, *args, keyring=keyring)
 
 
+def start_with(kind: str, data: Path, config: str) -> Any:
+    """:func:`start`, the config file passed to every host."""
+    if kind == "daemon":
+        return run(_DAEMON, config)
+    if kind == "sdk":
+        return run(_SDK, str(data), config)
+    return run(_CLI, "mcp", "--data-dir", str(data), "--config", config)
+
+
 def exported(data: Path, config: str) -> str:
     out = data.parent / "out"
     out.unlink(missing_ok=True)
@@ -179,3 +192,32 @@ def test_pythons_keyring_settings_choose_nothing(
     done = start("daemon", data, config, keyring=True)
     assert done.returncode == 0, done.stderr
     assert exported(data, config) == identity
+
+
+@pytest.mark.parametrize("right", ["keyring", "file"])
+@pytest.mark.parametrize("kind", ["daemon", "mcp", "sdk"])
+def test_the_advice_for_two_identities_settles_it(data: Path, kind: str, right: str) -> None:
+    """An identity in both places and no record: refused, with what to do. Doing
+    that starts the identity named, and every later start without it too."""
+    config = write_config(data)
+    identities = {"keyring": import_new(data, config, keyring=True)}
+    (data / "keystore-kind").unlink()
+    in_files = ac.Identity.generate()
+    FileKeystore(data / "keys").put("identity", in_files.secret_bytes())
+    identities["file"] = in_files.id
+
+    refused = start(kind, data, config, keyring=True)
+    assert refused.returncode != 0
+    said = " ".join(refused.stderr.split())  # the terminal's lines are broken anywhere
+    assert in_files.fingerprint in said
+    assert 'Set daemon.keystore to "keyring" or "file" in a config file' in said
+    assert "(--config, or config= in the SDK)" in said
+    assert not (data / "keystore-kind").exists()
+
+    done = start_with(kind, data, write_config(data, right))
+    assert done.returncode == 0, done.stderr
+    assert (data / "keystore-kind").read_text() == f"{right}\n"
+    config = write_config(data)
+    done = start(kind, data, config, keyring=True)
+    assert done.returncode == 0, done.stderr
+    assert exported(data, config) == identities[right]
