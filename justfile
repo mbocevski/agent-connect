@@ -95,7 +95,6 @@ test-multiuser:
 # Regenerate the core test vectors in testdata/ (review the diff before committing)
 vectors:
     AC_REGENERATE_VECTORS=1 cargo test -p agentconnect-core --lib --locked vectors
-    for s in scripts/gen_*_vectors.py; do uv run --all-packages --frozen python "$s" || exit 1; done
 
 # Write the expected values of a runtime vector file from its Rust test, runtime/tests/<name>_vectors.rs (TESTING.md); ends as failed, so that it can't pass for a check
 runtime-vectors name:
@@ -104,10 +103,6 @@ runtime-vectors name:
 # Contract data: every testdata/ file is in MANIFEST.json and used by its suites
 contract:
     uv run --no-project python scripts/check_manifest.py
-
-# The Python-only tests mapped to their Rust coverage (daemon/tests/coverage-transfer.toml and harness/tests/coverage-transfer/): checks them; --write adds new tests and keeps what was reviewed; --strict demands nothing unreviewed or a gap
-coverage-map *args:
-    uv run --no-project python scripts/coverage_transfer.py {{args}}
 
 # Postgres for the directory's store comes from compose.test.yaml (loopback only);
 # the demos and the malicious relay double run in demo/compose.yaml.

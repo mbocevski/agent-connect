@@ -12,12 +12,9 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime import engine as engine_mod
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.ids import named_id
 from agentconnect_harness.proxy import RelayProxy
-
-pytestmark = pytest.mark.rust_wired
 
 Proxy = Callable[[Node], RelayProxy]
 
@@ -218,42 +215,3 @@ async def test_a_flood_of_relabelled_copies_raises_one_alert(
     await c.idle()
     alerts = [e for e in c.adapter.unique_events() if e.type == "relay_misbehaviour"]
     assert [e.data["reason"] for e in alerts] == ["sender_mismatch"]
-
-
-# It makes the Python engine's header check fail on purpose, which goes with
-# the Python runtime; the node's unchecked key space is pinned by the
-# runtime's failed-message vectors.
-@pytest.mark.hosts("daemon", "embedded")
-async def test_a_copy_failing_before_the_core_takes_no_key_from_the_real_message(
-    cluster: Cluster, malicious_relay: Proxy, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The last resort: a copy under B's key that fails alone before the
-    core checked its sender (here a bug in the header check) is recorded in
-    the ``unchecked:`` key space, so B's real message is still delivered."""
-    (a, b), gid = await cluster.group(2)
-    doubled: set[str] = set()
-    failed_once: set[str] = set()
-    mismatch = engine_mod._header_mismatch
-
-    def failing(env: dict[str, Any], gid_: bytes, head: dict[str, Any]) -> str | None:
-        if env["msg_id"] in doubled and env["msg_id"] not in failed_once:
-            failed_once.add(env["msg_id"])
-            msg = "a bug a relay's frame reaches, before the core"
-            raise ValueError(msg)
-        return mismatch(env, gid_, head)
-
-    def twice(frame: dict[str, Any]) -> list[dict[str, Any]]:
-        env = frame.get("env") or {}
-        if frame.get("t") != "deliver" or env.get("kind") != "application":
-            return [frame]
-        doubled.add(env["msg_id"])
-        return [frame, frame]
-
-    monkeypatch.setattr(engine_mod, "_header_mismatch", failing)
-    malicious_relay(a).server_filters.append(twice)
-    await b.send(gid, {"text": "from b"})
-    await a.adapter.wait_for(lambda: a.adapter.texts(gid) == ["from b"])
-    assert failed_once
-    for msg_id in failed_once:
-        assert a.inbox_state(f"unchecked:{b.mailbox}", msg_id) == "failed"
-        assert a.inbox_state(b.mailbox, msg_id) == "done"

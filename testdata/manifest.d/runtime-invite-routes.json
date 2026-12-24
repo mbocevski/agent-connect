@@ -1,5 +1,5 @@
 {
-  "description": "What the local API's invite routes take from a request and what they refuse, as the Python server's handlers answer them (_create_invite, _revoke and _inspect): for each token scope, path parameter and JSON body, the call the handler made (the engine's for the human's replica or --pinned-only invite, the agent's API otherwise, with every argument) or its refusal (status, code and message). Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/invite_routes.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/src/node/api/invites.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What the local API's invite routes take from a request and what they refuse, as the Python server's handlers answer them (_create_invite, _revoke and _inspect): for each token scope, path parameter and JSON body, the call the handler made (the engine's for the human's replica or --pinned-only invite, the agent's API otherwise, with every argument) or its refusal (status, code and message). The Rust runtime replays it (runtime/src/node/api/invites.rs).",
+  "suites": ["rust"],
+  "frozen": "68f0ef0e36d4244e87fb979e87f95c1c997db3afa5a3ed86d1be80ab3e5d488b"
 }

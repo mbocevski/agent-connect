@@ -1,5 +1,5 @@
 {
-  "description": "Which proxy, if any, the Python runtime's two relay clients take from the environment: the WebSocket (websockets' get_proxy, proxy_bypass and parse_proxy) and the REST client (httpx with trust_env), with a loopback relay always direct. Each case is an environment, a relay URL and what each client does: direct, the proxy and the Proxy-Authorization it sends, or what it raises. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/relay_proxy.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/relay_proxy_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "Which proxy, if any, the Python runtime's two relay clients take from the environment: the WebSocket (websockets' get_proxy, proxy_bypass and parse_proxy) and the REST client (httpx with trust_env), with a loopback relay always direct. Each case is an environment, a relay URL and what each client does: direct, the proxy and the Proxy-Authorization it sends, or what it raises. The Rust runtime replays it (runtime/tests/relay_proxy_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "e2e00979121139ed71a15f87e021ef70eeb1e52134385006d8b44b111690647f"
 }

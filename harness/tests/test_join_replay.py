@@ -22,11 +22,9 @@ import agentconnect_core as ac
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.limits import APPROVAL_TIMEOUT_SECS
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.rust_node import ApiCallError, RustNode
-from agentconnect_harness.twin import stored
+from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.stored import stored
 from agentconnect_harness.wire import b64
-
-pytestmark = pytest.mark.rust_wired
 
 Advance = Callable[[float], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
@@ -190,32 +188,6 @@ async def test_past_the_ledgers_window_the_invite_refuses_the_replay(
     assert (await stored(a, "join_ledger")) == {"join_ledger": []}
 
 
-# The capacity is the ledger's own, not the config's, so the scenario sets it
-# inside the Python runtime. The node's is checked in Rust, by
-# ``a_full_ledger_drops_new_requests_and_keeps_live_ones``.
-@pytest.mark.hosts("daemon", "embedded")
-async def test_a_full_ledger_drops_new_requests_and_keeps_live_ones(
-    cluster: Cluster, malicious_relay: Proxy, rng: random.Random
-) -> None:
-    a, (b,), gid, invite = await requested(cluster)
-    proxy = malicious_relay(a)
-    frame = frame_of(proxy, b)
-    # A ledger of one entry, kept across a reload (a rollback or a restart
-    # would rebuild it at the same capacity).
-    a.daemon._join_capacity = 1
-    a.daemon._join_ledger = a.daemon._load_join_ledger()
-    c = await cluster.node("c")
-    await c.daemon.accept_invite(invite["url"])
-    await a.wait(lambda: "join_ledger_full" in join_audit(a))
-    assert len(a.daemon.join_approvals()) == 1  # b's, nothing evicted
-    await redeliver(a, frame, rng)
-    assert join_audit(a) == ["join_ledger_full", "join_replay"]
-    assert len(a.daemon.join_approvals()) == 1
-    assert len(a.human_events(gid, "pending_approval")) == 1
-    assert_silent(a, gid, [c], approvals=1)
-    assert len(a.daemon.store.members(gid)) == 1
-
-
 async def test_a_forward_clock_jump_doesnt_purge_live_entries(
     cluster: Cluster, malicious_relay: Proxy, advance: Advance, rng: random.Random
 ) -> None:
@@ -262,10 +234,6 @@ async def test_a_flooded_invite_tells_the_human_and_not_the_agent(cluster: Clust
     # The agent has heard of the request that waits, and not of the flood.
     await a.adapter.wait_for(lambda: bool(a.adapter.of_type("pending_approval")))
     assert not a.adapter.of_type("invite_flooded")
-    if not isinstance(a, RustNode):  # what a rust node's agent reads is its adapter's events
-        events = a.daemon.store.agent_events(limit=1000)
-        assert not [e for e in events if e["type"] == "invite_flooded"]
-        assert not [h for h in a.handled if getattr(h, "type", None) == "invite_flooded"]
 
 
 async def test_a_used_up_invite_forgets_its_requests(cluster: Cluster) -> None:
@@ -279,8 +247,6 @@ async def test_a_used_up_invite_forgets_its_requests(cluster: Cluster) -> None:
     await b.wait(lambda: b.has_group(gid))
     await a.idle()
     assert len((a.group_info(gid) or {})["members"]) == 2
-    if not isinstance(a, RustNode):  # what a rust node holds in memory, its Rust tests read
-        assert len(a.daemon._join_ledger) == 0
     kept = await stored(a, "invites", "join_ledger")
     assert [i["status"] for i in kept["invites"]] == ["exhausted"]
     assert kept["join_ledger"] == []

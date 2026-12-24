@@ -6,17 +6,15 @@ import asyncio
 import contextlib
 import json
 import random
-from collections.abc import Callable, Iterator
-from pathlib import Path
+from collections.abc import Callable
 from typing import Any, cast, override
 
 import pytest
 
 from agentconnect import callback
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
-from agentconnect.callback import GRACE_SECS, CallbackAdapter, StoreEvents
+from agentconnect.callback import GRACE_SECS, CallbackAdapter
 from agentconnect.clock import FakeClock
-from agentconnect.store import Store
 from agentconnect_sdk.dedupe import Deduper
 
 GROUP = GroupView("g1", "Ops", "Deploys", 3, "free")
@@ -49,13 +47,6 @@ async def until(predicate: Callable[[], bool]) -> None:
     await asyncio.wait_for(loop(), 5)
 
 
-@pytest.fixture
-def store(tmp_path: Path, rng: random.Random) -> Iterator[Store]:
-    s = Store(tmp_path / "d.sqlite3", rng.randbytes(32))
-    yield s
-    s.close()
-
-
 class Recorder:
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
@@ -78,12 +69,6 @@ class Recorder:
             self.fail_events -= 1
             raise RuntimeError(BODY_TEXT)
         self.events.append(payload)
-
-
-def queued(store: Store) -> list[tuple[int, dict[str, Any]]]:
-    """Every queued event of the adapter, group by group."""
-    groups = store.adapter_event_groups("sdk")
-    return [row for g in groups for row in store.adapter_events("sdk", group_id=g)]
 
 
 def adapter(rec: Recorder, clock: FakeClock, rng: random.Random) -> CallbackAdapter:
@@ -132,43 +117,6 @@ async def test_events_need_a_queue() -> None:
     a = CallbackAdapter(Recorder().message, Recorder().event, FakeClock())
     with pytest.raises(RuntimeError, match="no event queue"):
         await a.on_event(GROUP, Event("member_joined", "g1", {}, "e1"))
-
-
-async def test_events_are_queued_durably_and_retried_in_order(
-    fake_clock: FakeClock, rng: random.Random, store: Store
-) -> None:
-    rec = Recorder()
-    a = adapter(rec, fake_clock, rng)
-    a.bind_events(StoreEvents(store, "sdk"))
-    await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))
-    await a.on_outbound(lambda *_a, **_k: asyncio.sleep(0, "x"))  # one worker only
-    await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
-    await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))  # a repeat
-    await a.on_event(None, Event("epoch_changed", None, {"n": 2}, "e2"))
-    for _ in range(10):  # loop turns, not a poll: then nothing was handed over
-        await asyncio.sleep(0)
-    assert rec.events == []  # not open yet: they wait in the store
-    assert [p["event_id"] for _, p in queued(store)] == ["e1", "e2"]
-    rec.fail_ids = {"e1"}
-    a.open()
-    # g1's event backs off after its failure; the other group's isn't held up.
-    await until(lambda: fake_clock.sleepers == 1 and len(rec.events) == 1)
-    assert [e["event_id"] for e in rec.events] == ["e2"]
-    assert rec.events[0]["group"] is None
-    fake_clock.advance(10)
-    await until(lambda: len(rec.events) == 2)
-    assert [e["event_id"] for e in rec.events] == ["e2", "e1"]
-    await until(lambda: queued(store) == [])
-    # Paused, a new event waits; reopened, it goes.
-    a.pause()
-    await a.on_event(GROUP, Event("member_left", "g1", {}, "e3"))
-    for _ in range(10):  # loop turns, not a poll: the event workers run
-        await asyncio.sleep(0)
-    assert len(rec.events) == 2
-    a.open()
-    await until(lambda: len(rec.events) == 3)
-    await a.close()
-    await a.close()  # idempotent
 
 
 class FlakyQueue:
@@ -266,21 +214,6 @@ def test_outside_an_event_loop_nothing_is_a_handler(
 ) -> None:
     # The embedded host may ask from a thread with no running loop.
     assert not adapter(Recorder(), fake_clock, rng).in_handler()
-
-
-def test_the_event_queue_is_bounded(store: Store) -> None:
-    for n in range(5):
-        assert store.adapter_event_add("sdk", f"e{n}", {"n": n}, keep=3)
-    assert not store.adapter_event_add("sdk", "e4", {"n": 4}, keep=3)
-    assert [p["n"] for _, p in store.adapter_events("sdk")] == [2, 3, 4]
-    assert store.adapter_events("other") == []
-
-
-def test_handled_ids_are_bounded(store: Store) -> None:
-    for n in range(5):
-        store.handled_add(f"k{n}", keep=3)
-    store.handled_add("k4", keep=3)  # a repeat changes nothing
-    assert [store.handled_has(f"k{n}") for n in range(5)] == [False, False, True, True, True]
 
 
 async def test_a_handler_past_the_timeout_is_cancelled_and_retried(

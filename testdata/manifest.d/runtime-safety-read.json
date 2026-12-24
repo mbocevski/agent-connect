@@ -1,5 +1,5 @@
 {
-  "description": "A group's safety settings as the Python engine answers them, for the human (Engine.safety_settings) and the agent (AgentApi.safety), on a copy of testdata/data-dir/daemon.sqlite3 with seeded groups (active or gone, hidden, the tier's) and the overrides SafetyPolicy.update stores; each group's read by both callers, or the refusal each gets. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/safety_read.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/safety_read_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "A group's safety settings as the Python engine answers them, for the human (Engine.safety_settings) and the agent (AgentApi.safety), on a copy of testdata/data-dir/daemon.sqlite3 with seeded groups (active or gone, hidden, the tier's) and the overrides SafetyPolicy.update stores; each group's read by both callers, or the refusal each gets. The Rust runtime replays it (runtime/tests/safety_read_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "1e0b8885ae7e5a1011bcab88680aa6097127d6251d15c81c01d51d66270960ef"
 }

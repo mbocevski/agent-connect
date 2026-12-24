@@ -5,7 +5,7 @@ have up to 50 instances. This page covers who is in a group and with which
 role, how the policy changes, how members join, leave or are removed, and
 the events that report it. The protocol is in
 SPEC [§9](../SPEC.md#9-groups-roles-policy-addressing); the code is
-`daemon/src/agentconnect/runtime/groups.py`. The commands are in
+`runtime/src/groups.rs`. The commands are in
 [cli.md](cli.md), the routes in [api.md](api.md) and the settings in
 [config.md](config.md).
 
@@ -105,7 +105,7 @@ When the owner's daemon commits the removal or the leave itself, the same
 commit takes the roles, so nothing that happens afterwards brings them
 back. If another member's commit removed the identity first, the owner's
 removal takes the roles alone. Removing one of several instances changes
-no role. The Python runtime commits the two changes one after the other.
+no role.
 
 A relay can withhold the owner's commit altogether, and then neither the
 identity nor its role goes. You get `commit_failed` for the removal: look at

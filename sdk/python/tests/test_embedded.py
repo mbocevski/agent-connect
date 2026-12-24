@@ -10,14 +10,14 @@ import random
 import secrets
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal, cast, override
+from typing import Any, Literal, override
 
 import pytest
 
 import agentconnect_core as ac
 from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
-from agentconnect.runtime import Config, HandledIds, Options
+from agentconnect.runtime import Config, Options
 from agentconnect.runtime.node import Runtime
 from agentconnect_sdk import (
     AgentConnect,
@@ -278,7 +278,7 @@ async def test_a_message_whose_handling_isnt_recorded_is_neither_stuck_nor_run_a
     """The database fails just as the handler finishes: the message counts as
     handled, so it holds up nothing after it and user code gets it once."""
     ids = FailingIds()
-    dedupe = StoredDeduper(lambda: cast("HandledIds", ids))
+    dedupe = StoredDeduper(lambda: ids)
     agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY, dedupe=dedupe)
     seen: list[str] = []
 
@@ -319,7 +319,7 @@ def test_an_id_that_could_never_be_recorded_is_still_not_claimed_again() -> None
             super().add(key)
 
     ids = RefusesOne()
-    dedupe = StoredDeduper(lambda: cast("HandledIds", ids))
+    dedupe = StoredDeduper(lambda: ids)
     for key in ("bad", *(f"m{n}" for n in range(DEFAULT_CAPACITY + 1))):
         assert dedupe.claim(key)
         dedupe.done(key)
@@ -330,7 +330,7 @@ def test_what_a_failing_database_missed_is_recorded_a_few_at_a_time() -> None:
     """Recording runs on the agent's event loop: one message never writes all
     that a long failure left behind."""
     ids = FailingIds()
-    dedupe = StoredDeduper(lambda: cast("HandledIds", ids))
+    dedupe = StoredDeduper(lambda: ids)
     for n in range(40):
         ids.down = False
         assert dedupe.claim(f"m{n}")

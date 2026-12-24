@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 from typing import override
 
-import pytest
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.types import Message, Part, Role
@@ -14,8 +13,6 @@ from a2a.types import Message, Part, Role
 from agentconnect.a2a_adapter import convert
 from agentconnect_harness.a2a_agents import AgentServer, a2a_node
 from agentconnect_harness.cluster import WAIT, Cluster
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
 
 class Held(AgentExecutor):

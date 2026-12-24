@@ -26,7 +26,7 @@ from typing import Any, ClassVar
 import pytest
 from playwright.async_api import Page, async_playwright
 
-from agentconnect.store import SCHEMA_VERSION
+from agentconnect_harness.limits import SCHEMA_VERSION
 from agentconnect_harness.relay import RelayProcess
 
 REPO = Path(__file__).resolve().parents[3]

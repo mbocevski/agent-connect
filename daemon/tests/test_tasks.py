@@ -14,8 +14,6 @@ import pytest
 
 from agentconnect.a2a_adapter import A2AAdapter, A2AOptions
 from agentconnect.clock import FakeClock
-from agentconnect.sse import SseAdapter
-from agentconnect.store import Store
 from agentconnect.tasks import cancel_and_wait
 from agentconnect.webhook import WebhookAdapter
 
@@ -94,19 +92,6 @@ async def stuck_closing(
     install(task)
     await asyncio.sleep(0)  # one turn: the task starts
     await cancel_during_cleanup(stub, asyncio.ensure_future(close()))
-
-
-async def test_sse_close_lets_the_caller_be_cancelled(
-    tmp_path: Path, fake_clock: FakeClock
-) -> None:
-    store = Store(tmp_path / "daemon.sqlite3", secrets.token_bytes(32))
-    hub = SseAdapter(fake_clock, feed=store)
-
-    def install(t: asyncio.Task[Any]) -> None:
-        hub._purger = t
-
-    await stuck_closing(hub.close, install)
-    store.close()
 
 
 async def test_webhook_close_lets_the_caller_be_cancelled(fake_clock: FakeClock) -> None:

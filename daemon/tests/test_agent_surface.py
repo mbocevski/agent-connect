@@ -26,7 +26,7 @@ from agentconnect.config import Config
 from agentconnect.mcp.backend import AttachBackend
 from agentconnect.mcp.session import Session
 from agentconnect.mcp.tools import TOOLS, call
-from agentconnect.runtime import NodeAgentApi
+from agentconnect.runtime import AgentApi
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_sdk import AgentConnect, Group, Message, TaskState, embedded, parse_payload
 
@@ -255,9 +255,9 @@ def runtime() -> Recorder:
 
 
 @pytest.fixture
-def agent_api(runtime: Recorder) -> Iterator[NodeAgentApi]:
+def agent_api(runtime: Recorder) -> Iterator[AgentApi]:
     with ThreadPoolExecutor(1) as threads:
-        yield NodeAgentApi(cast(Any, runtime), "the-agents", threads)
+        yield AgentApi(cast(Any, runtime), "the-agents", threads)
 
 
 def public(cls: type) -> set[str]:
@@ -271,7 +271,7 @@ def test_every_method_and_tool_has_an_entry() -> None:
     # A class exported next to these two would have methods nobody listed.
     assert set(agentconnect_sdk.__all__) == {"AgentConnect", "Group"} | SDK_OTHER
     assert public(embedded.EmbeddedHost) == SDK_HOST
-    assert public(NodeAgentApi) == AGENT_API.keys()
+    assert public(AgentApi) == AGENT_API.keys()
     assert sorted(t.name for t in TOOLS) == sorted(MCP)
 
 
@@ -286,7 +286,7 @@ def test_none_of_them_takes_an_argument_that_is_the_humans() -> None:
     token, so nothing the agent calls offers them."""
     takes = {
         f"{cls.__name__}.{name}": set(inspect.signature(member).parameters)
-        for cls in (AgentConnect, Group, NodeAgentApi)
+        for cls in (AgentConnect, Group, AgentApi)
         for name, member in inspect.getmembers(cls, inspect.isroutine)
         if not name.startswith("_")
     } | {tool.name: set(tool.schema["properties"]) for tool in TOOLS}
@@ -347,7 +347,7 @@ def sdk_calls(client: AgentConnect) -> dict[str, Callable[[], Awaitable[object]]
 
 @pytest.mark.parametrize("mode", ["attach", "embedded"])
 async def test_the_sdks_methods_use_the_routes_in_the_table(
-    mode: str, config: Config, runtime: Recorder, agent_api: NodeAgentApi
+    mode: str, config: Config, runtime: Recorder, agent_api: AgentApi
 ) -> None:
     transport = httpx.MockTransport(runtime.http)
     async with AgentConnect(data_dir=config.data_dir, transport=transport) as client:
@@ -362,7 +362,7 @@ async def test_the_sdks_methods_use_the_routes_in_the_table(
 
 
 async def test_the_embedded_agent_api_uses_the_routes_in_the_table(
-    runtime: Recorder, agent_api: NodeAgentApi
+    runtime: Recorder, agent_api: AgentApi
 ) -> None:
     api = agent_api
     calls: dict[str, Awaitable[object]] = {

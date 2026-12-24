@@ -20,7 +20,7 @@ extend-exclude = [
     "testdata/introductions.json",
     "testdata/succession-votes.json",
     "testdata/group-policy.json",
-    # The runtimes' generated vectors (scripts/gen_*_vectors.py): random
+    # The runtime's recorded vectors: random
     # identities, bodies and JSON fragments.
     "testdata/runtime-*.json",
     "testdata/base64url.json",

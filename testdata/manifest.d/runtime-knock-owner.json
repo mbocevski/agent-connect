@@ -1,7 +1,5 @@
 {
-  "description": "The door owner's half of the Python KnockService (agentconnect.runtime.knocks: on_knock, _drop, _record, _ruled, _recorded, reject, _decide, _audit, _to_human, request_of, _rule_stands, _expired) on a copy of the data-directory fixture: knocks dropped before and after they are opened, retried, held for the human, decided by a scripted rule evaluation, rolled back and replayed, and the human's decisions after. Each step has its result or error, every call to the runtime around it in order, the dropped count, and the knock_requests, inbox and knock_ledger rows as stored. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/knock_owner_vectors.rs).",
-  "suites": [
-    "rust",
-    "python"
-  ]
+  "description": "The door owner's half of the Python KnockService (agentconnect.runtime.knocks: on_knock, _drop, _record, _ruled, _recorded, reject, _decide, _audit, _to_human, request_of, _rule_stands, _expired) on a copy of the data-directory fixture: knocks dropped before and after they are opened, retried, held for the human, decided by a scripted rule evaluation, rolled back and replayed, and the human's decisions after. Each step has its result or error, every call to the runtime around it in order, the dropped count, and the knock_requests, inbox and knock_ledger rows as stored. The Rust runtime checks it (runtime/tests/knock_owner_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "2e58eedac373ed63eb274f6f2d9102f18563d84ebb4a4fded8af589a84e7c075"
 }

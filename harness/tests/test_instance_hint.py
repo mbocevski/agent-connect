@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -20,10 +20,6 @@ from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, inbox_p
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.wire import new_msg_id
 from agentconnect_sdk import AgentConnectError, Message
-
-pytestmark = pytest.mark.rust_wired
-
-GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
 
 async def until(predicate: Callable[[], bool]) -> None:

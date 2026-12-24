@@ -18,8 +18,6 @@ from agentconnect_harness.relay import RelayProcess
 from agentconnect_harness.rust_node import RustNode
 
 # Every node here is a Rust one: the harness's own part, not a scenario.
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
-
 type Taken = tuple[str, list[tuple[int, str]], bool]
 
 
@@ -97,10 +95,9 @@ class StopsBeforeTheAck:
 async def test_a_node_that_stops_before_the_ack_keeps_what_was_taken(
     relay: RelayProcess, tmp_path: Path, rng: random.Random
 ) -> None:
-    c = Cluster(relay, tmp_path, rng, host="rust", rust_wired=True)
+    c = Cluster(relay, tmp_path, rng, host="rust")
     try:
         (a, b), gid = await c.group(2)
-        assert isinstance(b, RustNode)
         assert b.native is not None
         assert b._recording is not None
         queue = b.native.delivery_queue()

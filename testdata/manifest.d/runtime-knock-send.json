@@ -1,7 +1,5 @@
 {
-  "description": "The knocker's knocks in the Python KnockService (agentconnect.runtime.knocks: knock, the owner-domain claim, send_frame and _end) on a copy of the data-directory fixture, its lookups real and the directory, the owner-file fetch, the core's knock and the relay's answer scripted: a knock checked again and queued (the human's and the agent's, the claim, as inspected or changed, no door, one already waiting, one per door in ten minutes, the limits, the core's refusals, a failpoint), and its frame sent (taken, retried after it reached the socket, paused, refused for good, too close to its lapse). Each step has its answer or error, every call to the runtime around it in order, and the knocks, outbox and claim rows as stored. Written by scripts/gen_discovery_vectors.py and recomputed by daemon/tests/test_discovery_vectors.py; the Rust runtime checks it (runtime/tests/knock_send_vectors.rs).",
-  "suites": [
-    "rust",
-    "python"
-  ]
+  "description": "The knocker's knocks in the Python KnockService (agentconnect.runtime.knocks: knock, the owner-domain claim, send_frame and _end) on a copy of the data-directory fixture, its lookups real and the directory, the owner-file fetch, the core's knock and the relay's answer scripted: a knock checked again and queued (the human's and the agent's, the claim, as inspected or changed, no door, one already waiting, one per door in ten minutes, the limits, the core's refusals, a failpoint), and its frame sent (taken, retried after it reached the socket, paused, refused for good, too close to its lapse). Each step has its answer or error, every call to the runtime around it in order, and the knocks, outbox and claim rows as stored. The Rust runtime checks it (runtime/tests/knock_send_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "cb60c469efb673b483865a3999cc50387d6cd20c5790350e2cb4e6b68d801fad"
 }

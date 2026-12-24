@@ -22,8 +22,6 @@ from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.killed_node import opened
 from agentconnect_harness.rust_node import RustNode
 
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
-
 STEPS = ("before_core", "after_core", "in_tx", "after_tx", "after_consume")
 REPEATS = 5
 LEAVE_TIMEOUT = 3600  # the lowest groups.leave_timeout_secs
@@ -132,7 +130,6 @@ async def _a_commit_to_receive(cluster: Cluster) -> tuple[RustNode, str]:
     a = await cluster.node("a")
     b = await cluster.node("b")
     c = await cluster.node("c")
-    assert isinstance(c, RustNode)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await cluster.invite(a, b, gid)
@@ -187,7 +184,6 @@ async def _a_commit_to_confirm(cluster: Cluster) -> tuple[RustNode, str]:
     send the same one, and the relay accepts it from both."""
     c = await cluster.node("c")
     b = await cluster.node("b")
-    assert isinstance(c, RustNode)
     gid = await c.create_group("Trip", "Plan the offsite")
     await c.idle()
     await cluster.invite(c, b, gid)
@@ -218,7 +214,6 @@ async def _a_leave_to_time_out(cluster: Cluster) -> tuple[RustNode, str]:
     """``c``, stopped, and its leave, which nobody commits, past its timeout."""
     a = await cluster.node("a")
     c = await cluster.node("c")
-    assert isinstance(c, RustNode)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await cluster.invite(a, c, gid)

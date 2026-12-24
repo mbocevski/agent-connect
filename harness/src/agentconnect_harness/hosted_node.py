@@ -2,8 +2,7 @@
 (harness/CONTRACT.md).
 
 It offers scenarios what :class:`~agentconnect_harness.rust_node.RustNode`
-does, over the node's local API, and nothing of the Python engine: a
-scenario that needs that can't run on it.
+does, over the node's local API.
 """
 
 from __future__ import annotations
@@ -18,11 +17,9 @@ from typing import Any, override
 from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock
 from agentconnect.config import Config
-from agentconnect.deliveries import DeliveryQueue
 from agentconnect.identity import Seeded
-from agentconnect.runtime import NodeRuntime, Options
+from agentconnect.runtime import Options, Runtime
 from agentconnect.sockets import bind_path
-from agentconnect.sse import SseAdapter
 from agentconnect.tasks import cancel_and_wait
 from agentconnect_harness.relay import on_free_port
 from agentconnect_harness.rust_node import RustNode, _wait
@@ -40,7 +37,7 @@ class HostedNode(RustNode):
     #: The adapters :attr:`make_adapters` built for the running host, by name.
     extra: dict[str, Adapter] = field(default_factory=dict)
     starts: int = 0
-    runtime: NodeRuntime = field(init=False)
+    runtime: Runtime = field(init=False)
     #: Embedded host only: the SDK client, and what reached its handlers.
     sdk: AgentConnect | None = None
     handled: list[Any] = field(default_factory=list)
@@ -84,8 +81,6 @@ class HostedNode(RustNode):
 
     def _extra_adapters(self) -> list[Adapter]:
         made = [] if self.make_adapters is None else self.make_adapters(self.config, self.clock)
-        # Those are the Python runtime's: the node runs its own, as the config lists them.
-        made = [a for a in made if not isinstance(a, (DeliveryQueue, SseAdapter))]
         self.extra = {a.name: a for a in made}
         return made
 
@@ -95,7 +90,7 @@ class HostedNode(RustNode):
         if self.host == "embedded":
             await self._start_embedded()
         else:
-            self.runtime = NodeRuntime(
+            self.runtime = Runtime(
                 self.config,
                 adapters=[self.adapter, *self._extra_adapters()],
                 clock=self.clock,
@@ -160,3 +155,11 @@ class HostedNode(RustNode):
         await self.stop()
         await asyncio.wait_for(self.proxy.wait_no_sessions(), _wait())
         await self.start()
+
+
+def hosted(node: RustNode) -> HostedNode:
+    """``node``, which runs on a host (``daemon`` or ``embedded``)."""
+    if not isinstance(node, HostedNode):
+        msg = f"{node.name} has no host around it"
+        raise TypeError(msg)
+    return node

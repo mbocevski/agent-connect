@@ -1,5 +1,5 @@
 {
-  "description": "What a real Python engine leaves in the store when it ends the rules' connections that are due (RuleService.end_due), over its own copy of the data-directory fixture on the fake clock: a member's connection past its lifetime (ending, its instance's removal queued, its pending deliveries dropped as connection_ending) beside one inside its lifetime; a rule's knock whose Add was never built (its approval failed as lifetime); a rule's join whose Add wasn't built (its approval expired, the connection ended); and nothing due, which writes nothing. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/rule_connections_end.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust node replays it at its start (runtime/src/node/knocks.rs's tests).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What a real Python engine leaves in the store when it ends the rules' connections that are due (RuleService.end_due), over its own copy of the data-directory fixture on the fake clock: a member's connection past its lifetime (ending, its instance's removal queued, its pending deliveries dropped as connection_ending) beside one inside its lifetime; a rule's knock whose Add was never built (its approval failed as lifetime); a rule's join whose Add wasn't built (its approval expired, the connection ended); and nothing due, which writes nothing. The Rust node replays it at its start (runtime/src/node/knocks.rs's tests).",
+  "suites": ["rust"],
+  "frozen": "cbeec5d94d7d0ded2e053fd86e1cf011050bdd50168a2e6812b963947a134aea"
 }

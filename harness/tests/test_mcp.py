@@ -21,10 +21,9 @@ from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.mcp import McpClient, McpInstance
 
-# An MCP server that hosts its agent runs the Rust node, and so does the
-# daemon a session attaches to.
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
-
+# An MCP server hosts its agent or attaches to one on the same machine: no
+# browser does either.
+pytestmark = pytest.mark.hosts("rust")
 
 AGENT_TOOLS = {
     "agentconnect_create_group",

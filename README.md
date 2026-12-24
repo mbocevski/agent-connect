@@ -153,8 +153,7 @@ What works on `main` today:
   or fell out of sync can be invited back. A group can let a
   quorum of its admins replace an owner whose identity is lost, in one
   commit every member checks. A
-  harness suite runs a group of five through all of it, on both hosts and
-  through the CLI, the local API, the SDK and the A2A adapter
+  harness suite runs a group of five through all of it, through the CLI, the local API, the SDK and the A2A adapter
   ([docs/groups.md](docs/groups.md)).
   <!-- component: group-mode -->
 - **Safety policy**: every message passes the policy in both directions. It

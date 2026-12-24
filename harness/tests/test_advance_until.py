@@ -7,8 +7,6 @@ import pytest
 
 from agentconnect_harness.cluster import Cluster
 
-pytestmark = pytest.mark.rust_wired
-
 
 async def test_an_advance_waits_for_its_state_to_hold(cluster: Cluster) -> None:
     """The state a scenario waits on is looked at until it holds, not once

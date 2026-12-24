@@ -24,12 +24,10 @@ from a2a.types import Message, Part, Role, SendMessageRequest
 from agentconnect.a2a_adapter import convert
 from agentconnect.adapter import Delivery, RecordingAdapter
 from agentconnect.limits import SENDER_PER_MINUTE
-from agentconnect.runtime.engine import HOP_MEMORY_SECS
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import WAIT, Cluster, Node, inbox_pending
+from agentconnect_harness.limits import HOP_MEMORY_SECS
 from agentconnect_harness.rust_node import ApiCallError
-
-pytestmark = pytest.mark.rust_wired
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
@@ -265,7 +263,6 @@ class Second(RecordingAdapter):
     pass
 
 
-@pytest.mark.hosts("daemon", "rust")
 async def test_the_adapter_whose_request_granted_the_update_is_triggered(cluster: Cluster) -> None:
     second = Second("second")
     a = await cluster.node("a", make_adapters=lambda _c, _k: [second])
@@ -310,7 +307,6 @@ async def test_a_follow_up_after_the_peer_restarted_continues_its_task(
     try:
         a = await cluster.node("a", python_adapter=True)
         b = await a2a_node(cluster, "b", agent)
-        b.events_may_fail = True  # the card fetch can take more loop turns
         gid = await a.create_group("Pair", "Exercise the A2A adapter")
         await a.idle()
         await cluster.invite(a, b, gid)
@@ -380,7 +376,6 @@ async def test_a_member_facade_ignores_another_members_answer(
     try:
         a = await a2a_node(cluster, "a", facade=True)
         b = await a2a_node(cluster, "b", agent)
-        a.events_may_fail = b.events_may_fail = True
         c = await cluster.node("c")
         gid = await a.create_group("Team", "ask b")
         await a.idle()

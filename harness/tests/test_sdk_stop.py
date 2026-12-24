@@ -6,7 +6,8 @@ import asyncio
 
 import pytest
 
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.cluster import WAIT, Cluster, advance_until
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_sdk import AgentConnectError, Group, Message
 
 pytestmark = pytest.mark.hosts("embedded")
@@ -41,11 +42,11 @@ class Agent:
             raise
 
 
-async def _asked_and_stopped(cluster: Cluster, agent: Agent) -> tuple[Node, str]:
+async def _asked_and_stopped(cluster: Cluster, agent: Agent) -> tuple[HostedNode, str]:
     """The agent has a message as its node stops, which cancels its handler,
     and gets it again after the next start."""
-    a = await cluster.node("a", host="daemon")
-    b = await cluster.node("b")
+    a = await cluster.hosted("a", host="daemon")
+    b = await cluster.hosted("b")
     assert b.sdk is not None
     b.sdk.on_message(agent.handle)
     gid = await a.create_group("Trip", "Plan the offsite")

@@ -11,19 +11,15 @@ from __future__ import annotations
 import json
 import random
 from collections.abc import Callable
-from typing import cast
 
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.relay import b64, unb64
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.rust_node import RustNode
+from agentconnect_harness.wire import b64, unb64
 
 Proxy = Callable[[Node], RelayProxy]
-
-pytestmark = pytest.mark.rust_wired
 
 
 @pytest.mark.parametrize("auto_approve", [True, False])
@@ -97,14 +93,13 @@ async def test_a_request_carrying_someone_elses_key_package_is_dropped(
         assert waiting["identity"] == w.me
 
 
-@pytest.mark.hosts("rust")
 async def test_an_agent_is_told_that_a_join_waits_and_nothing_the_joiner_chose(
     cluster: Cluster,
 ) -> None:
     """Whoever holds the link picks the name, and could put words in front of
     the agent with it before the human let anyone in. The human sees it; the
     agent's events and its adapter say only that a join waits, and where."""
-    a = cast("RustNode", await cluster.node("a", auto_approve=False))
+    a = await cluster.node("a", auto_approve=False)
     gid = await a.create_group("Ops", "")
     await a.idle()
     invite = await a.create_invite(gid)

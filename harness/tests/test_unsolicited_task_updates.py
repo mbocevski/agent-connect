@@ -13,12 +13,8 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import pytest
-
 from agentconnect.limits import SENDER_PER_MINUTE
 from agentconnect_harness.cluster import Cluster, Node
-
-pytestmark = pytest.mark.rust_wired
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 

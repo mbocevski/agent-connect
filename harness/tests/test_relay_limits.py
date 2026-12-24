@@ -16,10 +16,8 @@ import pytest
 
 from agentconnect_harness.cluster import Cluster, Node, advance_until
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.rust_node import ApiCallError, RustNode
-from agentconnect_harness.twin import stored
-
-pytestmark = pytest.mark.rust_wired
+from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.stored import stored
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
@@ -45,9 +43,7 @@ def info_of(node: Node, gid: str) -> dict[str, Any]:
 
 def out_of_sync(node: Node) -> list[str]:
     """The groups the node's status names as out of sync."""
-    if isinstance(node, RustNode):
-        return list((node.api_now("GET", "/v0/status") or {})["out_of_sync"])
-    return list(node.daemon.status()["out_of_sync"])
+    return list((node.api_now("GET", "/v0/status") or {})["out_of_sync"])
 
 
 async def open_invites(node: Node) -> list[dict[str, Any]]:

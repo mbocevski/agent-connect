@@ -46,8 +46,6 @@ from agentconnect_harness.a2a_agents import (
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.rust_node import ApiCallError
 
-pytestmark = pytest.mark.rust_wired
-
 
 def adapter_of(node: Node) -> A2AAdapter:
     return a2a_of(node)

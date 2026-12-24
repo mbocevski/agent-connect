@@ -5,24 +5,17 @@ others go on talking in the old epoch, whatever freshness says."""
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import pytest
-
-from agentconnect.runtime.forkwatch import key
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.limits import FORK_GRACE_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy
-from agentconnect_harness.rust_node import RustNode
 
 from .test_freshness import STEP, T, stale, tick, turn_on
 from .test_freshness_anchored import _anchored
 
 Proxy = Callable[[Node], RelayProxy]
-
-pytestmark = pytest.mark.rust_wired
 
 
 def alerts(node: Node) -> list[dict[str, Any]]:
@@ -31,13 +24,6 @@ def alerts(node: Node) -> list[dict[str, Any]]:
         for e in node.adapter.of_type("relay_misbehaviour")
         if e.data["reason"] == "commit_not_fanned_out"
     ]
-
-
-def watched(node: Node, gid: str) -> list[str] | None:
-    """The mailboxes ``node`` waits for in the group, ``None`` with no watch
-    (a Python node's; a Rust node's isn't readable from outside)."""
-    kept = node.daemon.store.kv_get(key(gid))
-    return None if kept is None else list(json.loads(kept)["survivors"])
 
 
 async def committed(node: Node, gid: str) -> None:
@@ -115,8 +101,6 @@ async def test_a_commit_that_reaches_everyone_raises_nothing(cluster: Cluster) -
         await says(b, a, gid, text)
         assert a.epoch(gid) == epoch + 1, n
     assert not alerts(a)
-    if not isinstance(a, RustNode):
-        assert watched(a, gid) is None  # followed
 
 
 async def test_a_member_kept_back_is_noticed_though_another_followed(
@@ -138,8 +122,6 @@ async def test_a_member_kept_back_is_noticed_though_another_followed(
     await a.wait(lambda: a.epoch(gid) == epoch + 1)
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
     await says(b, a, gid, "bob followed")
-    if not isinstance(a, RustNode):
-        assert watched(a, gid) == [c.mailbox]
     for text in ("carol, old epoch", "carol, still"):
         await cluster.advance(FORK_GRACE_SECS)
         await says(c, a, gid, text)
@@ -230,9 +212,6 @@ async def test_a_member_the_commit_added_is_not_among_those_awaited(
     # The joiner, in the new epoch from its Welcome, is no survivor: nothing it
     # sends there could show the others followed. (This relay never took the
     # Add, so it refuses the Welcome; a forking one would pass it on.)
-    if not isinstance(a, RustNode):
-        assert d.mailbox in a.daemon.forks.others(gid)
-        assert watched(a, gid) == [b.mailbox]
     await cluster.advance(FORK_GRACE_SECS)
     await says(b, a, gid, "old one")
     await cluster.advance(FORK_GRACE_SECS)
@@ -247,8 +226,6 @@ async def test_nobody_left_to_follow_raises_nothing(
     the old epoch is what a removed member says until it learns of it."""
     (a, b), gid = await cluster.group(2)
     await forked(a, gid, malicious_relay(a), a.remove_member(gid, b.me))
-    if not isinstance(a, RustNode):
-        assert watched(a, gid) is None
     await cluster.advance(FORK_GRACE_SECS)
     await b.send(gid, {"text": "one"})
     await b.idle()

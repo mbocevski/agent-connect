@@ -1,8 +1,8 @@
 """A node fails or crashes at every step of publishing a listing and of a
-knock (ADR-004, docs/discovery.md, SPEC 6.6), on both runtimes, against the
-real relay and directory. Nothing is lost and nothing is done twice: one
-listing with one door, one approval, one Welcome and one group, and no
-knock's secret kept once it is over.
+knock (ADR-004, docs/discovery.md, SPEC 6.6), against the real relay and
+directory. Nothing is lost and nothing is done twice: one listing with one
+door, one approval, one Welcome and one group, and no knock's secret kept
+once it is over.
 
 Each scenario reads the node's database where the failure left it, and again
 at the end. The relay and the directory use the system clock and the nodes
@@ -21,15 +21,11 @@ import httpx
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.failpoints import FailpointError, SimulatedCrash
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, core_of, status
 from agentconnect_harness.crash import Advance, arm, fired, retried, until
 from agentconnect_harness.directory import DirectoryProcess
-from agentconnect_harness.rust_node import RustNode
-from agentconnect_harness.twin import dump, stored
+from agentconnect_harness.stored import dump, stored
 from agentconnect_harness.wire import b64
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "rust")]
 
 MODES = ("raise", "crash")
 STEPS = ("before_core", "after_core", "in_tx", "after_tx", "after_consume")
@@ -96,47 +92,35 @@ def world(
     return World(cluster, directory, rng, advance)
 
 
-# What a scenario asks of a node, on either runtime.
+# What a scenario asks of a node.
 
 
 async def publish(node: Node, request: dict[str, Any]) -> dict[str, Any]:
     """The human publishes the listing they were shown."""
-    if isinstance(node, RustNode):
-        shown = await node.api("POST", "/v0/listing/preview", request)
-        body = {**request, "content_sha256": shown["content_sha256"]}
-        return await node.api("POST", "/v0/listing/publish", body)
-    shown = await node.daemon.listings.preview(request)
+    shown = await node.api("POST", "/v0/listing/preview", request)
     body = {**request, "content_sha256": shown["content_sha256"]}
-    return await node.daemon.listings.publish(body)
+    return await node.api("POST", "/v0/listing/publish", body)
 
 
 async def withdraw(node: Node) -> dict[str, Any]:
-    if isinstance(node, RustNode):
-        return await node.api("POST", "/v0/listing/withdraw", {}, scope="agent")
-    return await node.runtime.agent.withdraw_listing()
+    return await node.api("POST", "/v0/listing/withdraw", {}, scope="agent")
 
 
 async def knock(node: Node, ref: str) -> str:
     """The agent knocks on the listing ``ref``; the knock's id."""
-    if isinstance(node, RustNode):
-        sent = await node.api("POST", "/v0/knocks", {"listing": ref}, scope="agent")
-    else:
-        sent = await node.runtime.agent.knock(ref)
+    sent = await node.api("POST", "/v0/knocks", {"listing": ref}, scope="agent")
     assert sent["status"] == "queued"
     return str(sent["knock_id"])
 
 
 def listing_state(node: Node) -> str | None:
-    if isinstance(node, RustNode):
-        row = (node.api_now("GET", "/v0/listing") or {}).get("listing")
-        return None if row is None else str(row["state"])
-    rows = node.daemon.store.listings()
-    return str(rows[0]["state"]) if rows else None
+    row = (node.api_now("GET", "/v0/listing") or {}).get("listing")
+    return None if row is None else str(row["state"])
 
 
 async def fails(node: Node, point: str, asked: Awaitable[Any]) -> None:
     """What was asked fails, and does so at ``point``."""
-    with pytest.raises((FailpointError, SimulatedCrash, Exception)):
+    with pytest.raises(Exception):  # noqa: B017, PT011 - whichever way it was cut off
         await asked
     await until(lambda: fired(node, point))
 

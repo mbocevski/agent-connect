@@ -8,12 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
-import pytest
-
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import Frame, RelayProxy
-
-pytestmark = pytest.mark.rust_wired
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Cut = Callable[[Node], Awaitable[None]]

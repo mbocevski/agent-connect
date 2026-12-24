@@ -58,8 +58,8 @@ async def test_a_slow_webhook_gets_a_message_once_unless_stopped(cluster: Cluste
         transport = httpx.MockTransport(receiver)
         return [WebhookAdapter("http://127.0.0.1:9/", "s", clock, transport=transport)]
 
-    a = await cluster.node("a", host="daemon")
-    b = await cluster.node(
+    a = await cluster.hosted("a", host="daemon")
+    b = await cluster.hosted(
         "b", default_adapter="webhook", make_adapters=make, sdk_handler_timeout=LIMIT
     )
     gid = await a.create_group("Trip", "Plan the offsite")
@@ -106,7 +106,7 @@ async def test_a_slow_a2a_agent_gets_a_message_once_unless_stopped(cluster: Clus
     agent = AgentServer(executor, "slow")
     await agent.start()
     try:
-        a = await cluster.node("a", host="daemon")
+        a = await cluster.hosted("a", host="daemon")
         b = await a2a_node(cluster, "b", agent, sdk_handler_timeout=LIMIT)
         gid = await a.create_group("Trip", "Plan the offsite")
         await a.idle()
@@ -158,7 +158,7 @@ async def test_an_a2a_agents_answer_while_the_node_stops_reaches_the_group_once(
     agent = AgentServer(executor, "slow")
     await agent.start()
     try:
-        a = await cluster.node("a", host="daemon")
+        a = await cluster.hosted("a", host="daemon")
         b = await a2a_node(cluster, "b", agent)
         gid = await a.create_group("Trip", "Plan the offsite")
         await a.idle()

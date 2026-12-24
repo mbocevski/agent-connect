@@ -11,8 +11,9 @@ agentconnect status [--json]                             # reads the local API
 ```
 
 Everything protocol-related is in the runtime, `agentconnect.runtime`
-(`Runtime`, with its engine, local API, adapters and agent-scope
-`AgentApi`). `agentconnectd` (`agentconnect.daemon`) is one host of it; the
+(`Runtime`, its adapters and the agent-scope `AgentApi`). It opens the
+Rust node in `agentconnect-core`, which has the engine and serves the local
+API. `agentconnectd` (`agentconnect.daemon`) is one host of it; the
 Python SDK's embedded mode (`AgentConnect.embedded`, [docs/sdk.md](https://github.com/mbocevski/agent-connect/blob/v0.1.0a7/docs/sdk.md))
 is the other. Both run the same checks, and both serve the local API below.
 

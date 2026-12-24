@@ -32,6 +32,15 @@ FORK_GRACE_SECS = 60
 SAS_COMMIT = "control.sas_commit"
 SAS_REVEAL = "control.sas_reveal"
 SAS_CANCEL = "control.sas_cancel"
+SAS_EVENTS = (
+    "sas_aborted",
+    "sas_code",
+    "sas_paired",
+    "sas_requested",
+    "sas_stopped",
+    "sas_unpaired",
+    "verifications_reset",
+)
 SAS_BUDGET = 12
 SAS_RUN_TIMEOUT_SECS = 600
 SAS_SAME_WINDOW_SECS = 600
@@ -54,7 +63,32 @@ MAX_DEPTH = 64
 MAX_RECIPIENTS = 50
 MAX_SIGNATURES = 4
 
+# invites.rs, relay.rs
+INVITE_WARNING = (
+    "This invite was already used or revoked. If you didn't expect this, "
+    "the link may have been intercepted. Tell the sender."
+)
+RELAY_CODES = (
+    "auth_failed",
+    "epoch_conflict",
+    "not_member",
+    "unknown_group",
+    "invite_not_open",
+    "door_not_open",
+    "rate_limited",
+    "too_large",
+    "quota_exceeded",
+    "storage_full",
+    "over_budget",
+    "bad_request",
+    "internal",
+)
+
+# store/schema.rs
+SCHEMA_VERSION = 4
+
 # api_server
+EVICT_AFTER_MS = 500
 MAX_AGENT_REQUESTS = 48
 MAX_POLLS = 4
 MAX_PENDING = 32

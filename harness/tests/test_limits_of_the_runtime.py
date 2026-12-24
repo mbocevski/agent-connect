@@ -28,13 +28,21 @@ FILES = {
     "knocks/owner/approve.rs": ["KNOCK_GIVE_UP_SECS"],
     "knocks/knocker.rs": ["KNOCK_LAPSE_SECS"],
     "delivery_queue.rs": ["LEASE_SECS"],
+    "store/schema.rs": ["SCHEMA_VERSION"],
+    "invites.rs": ["INVITE_WARNING"],
+    "relay.rs": ["RELAY_CODES"],
     "limits.rs": ["MAX_DEPTH", "MAX_RECIPIENTS"],
     "schemas.rs": ["MAX_SIGNATURES"],
     "api_server/router.rs": ["MAX_AGENT_REQUESTS", "MAX_POLLS"],
-    "api_server/pending.rs": ["MAX_PENDING", "MAX_PENDING_HARD", "MAX_PENDING_PER_PEER_HARD"],
+    "api_server/pending.rs": [
+        "EVICT_AFTER_MS",
+        "MAX_PENDING",
+        "MAX_PENDING_HARD",
+        "MAX_PENDING_PER_PEER_HARD",
+    ],
 }
 PREFIXES = ("FORK_", "SAS_", "VOTE_", "KNOCK_")
-WIRE_NAMES = ("SAS_COMMIT", "SAS_REVEAL", "SAS_CANCEL")
+WIRE_NAMES = ("SAS_EVENTS", "SAS_COMMIT", "SAS_REVEAL", "SAS_CANCEL")
 
 
 def runtimes_name(name: str) -> str:
@@ -44,12 +52,15 @@ def runtimes_name(name: str) -> str:
     return name
 
 
-def constant(path: Path, name: str) -> int | float | str:
-    """``name``'s value in ``path``: a text, or sums and products of numbers
+def constant(path: Path, name: str) -> int | float | str | tuple[str, ...]:
+    """``name``'s value in ``path``: a text, a list of texts, or sums and products of numbers
     and of other constants, which may be in other files of the runtime or the
     core."""
     text = path.read_text(encoding="utf-8")
     (value,) = re.findall(rf"^pub const {name}: [^=]+=\s([^;]+);", text, re.MULTILINE)
+    value = re.sub(r"\\\n\s*", "", value)  # a text goes on on the next line
+    if value.startswith("["):
+        return tuple(str(text) for text in re.findall(r'"([^"]*)"', value))
     if value.startswith('"'):
         return str(value.strip('"'))
 

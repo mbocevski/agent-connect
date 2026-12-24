@@ -6,7 +6,7 @@
   out of scope here, ADR-012).
 - **Progress:** spikes A and B came back go. Phase 0 is done: the `rust`
   host in the harness (every scenario expected to fail on it), the split of
-  `daemon/tests` (`scripts/classify_tests.py`, `daemon/tests/contract.toml`),
+  `daemon/tests` into contract tests and tests of the Python runtime,
   the data-directory compatibility scenario, and spike A's conditions as
   requirements on the Rust runtime, all in
   [harness/CONTRACT.md](../../harness/CONTRACT.md). Phase 1 is done: the
@@ -14,7 +14,10 @@
   runtime's databases, the leaf modules (backoff, limits, the schemas, the
   safety policy's settings and decisions, the config), the identity and the
   data-directory lock, and the relay client, each checked against the
-  Python runtime with shared vectors where the two must agree.
+  Python runtime with shared vectors where the two must agree. Phases 2 and 3
+  are done: every host runs the Rust runtime, and the Python one is deleted,
+  with its generators and the differential checks. The vectors it recorded
+  stay in `testdata/`, frozen, and the Rust tests replay them.
 - **Date:** 2026-11-30
 - **Deciders:** Marko Bocevski
 

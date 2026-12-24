@@ -1,5 +1,5 @@
 {
-  "description": "The groups list as the Python engine answers it, for the human (Engine.list_groups), the agent (AgentApi.list_groups) and the restricted tier's agent, on a copy of testdata/data-dir/daemon.sqlite3 with seeded groups (hidden, the tier's, out of sync, gone, with and without freshness) and members. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/list_groups.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/list_groups_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "The groups list as the Python engine answers it, for the human (Engine.list_groups), the agent (AgentApi.list_groups) and the restricted tier's agent, on a copy of testdata/data-dir/daemon.sqlite3 with seeded groups (hidden, the tier's, out of sync, gone, with and without freshness) and members. The Rust runtime replays it (runtime/tests/list_groups_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "3be29dfa0fe133a4a180a2fefac68e0bdb84de8aca9fe8adbfa5e8140bf83dc3"
 }

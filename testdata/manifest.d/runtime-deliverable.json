@@ -1,5 +1,5 @@
 {
-  "description": "Whether a delivery a waiting adapter holds may still reach its agent, as the Python engine answers it (Engine._deliverable with _ending), over seeded worlds of inbox rows (pending, delivered, dropped) from two senders in two groups, the members and their instances, and rule-made connections open, ending or ended, on the identity or some of its instances. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/deliverable.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/deliverable_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "Whether a delivery a waiting adapter holds may still reach its agent, as the Python engine answers it (Engine._deliverable with _ending), over seeded worlds of inbox rows (pending, delivered, dropped) from two senders in two groups, the members and their instances, and rule-made connections open, ending or ended, on the identity or some of its instances. The Rust runtime replays it (runtime/tests/deliverable_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "00459fb5bc046ae0f0d91cb5a8c037d28c988451004d1f018fcf13b60cee830e"
 }

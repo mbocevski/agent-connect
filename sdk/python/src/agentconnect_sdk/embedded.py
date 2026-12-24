@@ -2,10 +2,10 @@
 
 :meth:`AgentConnect.embedded <agentconnect_sdk.AgentConnect.embedded>` builds
 an :class:`EmbeddedHost`. It runs one
-:class:`agentconnect.runtime.NodeRuntime`, the Rust runtime on threads of its
+:class:`agentconnect.runtime.Runtime`, the Rust runtime on threads of its
 own, with an in-process callback adapter in place of a webhook, whose handlers
 run on the agent's asyncio loop, and answers the SDK's operations through the
-runtime's agent-scope :class:`~agentconnect.runtime.NodeAgentApi`. Every check,
+runtime's agent-scope :class:`~agentconnect.runtime.AgentApi`. Every check,
 limit and approval path is the runtime's own.
 
 What agent code gets here is the agent scope only. The runtime also serves
@@ -32,14 +32,14 @@ from agentconnect.config import named_data_dir
 from agentconnect.runtime import (
     STOP_FLUSH_SECS,
     Adapter,
+    AgentApi,
     CallbackAdapter,
     Clock,
     Config,
     ConfigError,
     DataDirLockedError,
-    NodeAgentApi,
-    NodeRuntime,
     Options,
+    Runtime,
     SchemaTooNewError,
     SystemClock,
     error_reply,
@@ -142,9 +142,7 @@ class _Operations:
     def __init__(self, host: EmbeddedHost) -> None:
         self._host = host
 
-    async def _call(
-        self, call: Callable[[NodeAgentApi], Awaitable[dict[str, Any]]]
-    ) -> dict[str, Any]:
+    async def _call(self, call: Callable[[AgentApi], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
         runtime = self._host.running()
         try:
             return await call(runtime.agent)
@@ -229,7 +227,7 @@ class EmbeddedHost:
         self._clock = clock or SystemClock()
         self._serve_api, self._flush = serve_api, flush
         self._options = replace(host_options(options), lock_owner="embedded")
-        self._runtime: NodeRuntime | None = None
+        self._runtime: Runtime | None = None
         self._adapter: CallbackAdapter | None = None
         self._stopped = asyncio.Event()
         self._starting = asyncio.Lock()  # one start at a time
@@ -304,7 +302,7 @@ class EmbeddedHost:
     def operations(self) -> _Operations:
         return _Operations(self)
 
-    def running(self) -> NodeRuntime:
+    def running(self) -> Runtime:
         """The runtime, or ``not_running`` before the start and after the stop."""
         if self._runtime is None:
             msg = "the embedded runtime isn't running: use async with, or await start()"
@@ -315,7 +313,7 @@ class EmbeddedHost:
         return self.running().handled
 
     @property
-    def runtime(self) -> NodeRuntime | None:
+    def runtime(self) -> Runtime | None:
         """The running runtime, for the host's own use (tests, status)."""
         return self._runtime
 
@@ -357,7 +355,7 @@ class EmbeddedHost:
         # The process's first agent sets it; False when the records go elsewhere already.
         log.forward_node_logs()
         try:
-            runtime = NodeRuntime(
+            runtime = Runtime(
                 config,
                 adapters=[registered, *self._extra],
                 clock=self._clock,

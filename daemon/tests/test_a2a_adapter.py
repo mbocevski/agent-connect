@@ -153,7 +153,7 @@ async def test_redelivery_never_reaches_the_agent_twice(
         again, sent2 = await started(options, store)
         assert await again.deliver(view(), d.sender, d.to, d) is DeliveryResult.ACK
         await again.aclose()
-    assert not (tmp_path / adapter_module.SEEN_FILE).exists()
+    assert not (tmp_path / "a2a-seen.db").exists()
     assert len(received(hello)) == 1
     assert sent2.calls == []
     # The agent's messageId comes from the sender and msg_id, for its own dedup.
@@ -641,95 +641,6 @@ async def test_seen_prunes_old_entries(
     assert not list(tmp_path.glob("*seen*"))  # noqa: ASYNC240 - a test's own directory
 
 
-def _legacy_seen(path: Path, n: int) -> None:
-    import sqlite3  # noqa: PLC0415
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    old = sqlite3.connect(path)
-    old.execute("CREATE TABLE seen (h TEXT PRIMARY KEY, n INTEGER)")
-    old.executemany(
-        "INSERT INTO seen VALUES (?, ?)", ((Seen._h("m", str(i)), i + 1) for i in range(n))
-    )
-    old.commit()
-    old.close()
-
-
-def test_a_full_old_seen_file_imports_in_one_transaction_at_adapter_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A full file (50,000 rows) moves in one transaction when the store is
-    bound, not row by row inside the first delivery: that stalled the event
-    loop for minutes. The directory name has a `#`, which a raw `file:` URI
-    would cut short."""
-    from agentconnect.store import Store  # noqa: PLC0415 - only the Python runtime has the import
-
-    data = tmp_path / "data#dir"
-    legacy = data / adapter_module.SEEN_FILE
-    _legacy_seen(legacy, 50_000)
-    db = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
-    depths: list[int] = []
-    add = db.a2a_seen_add
-
-    def counted(h: str, n: int) -> None:
-        depths.append(db._depth)
-        add(h, n)
-
-    monkeypatch.setattr(db, "a2a_seen_add", counted)
-    adapter = A2AAdapter(A2AOptions(data_dir=data))
-    adapter.bind_store(db)
-    assert not legacy.exists(), "imported when the store is bound"
-    assert len(depths) == 50_000
-    assert set(depths) == {1}, "every row inside one transaction"
-    seen = adapter._seen
-    assert seen.has("m", "0")
-    assert seen.has("m", "49999")
-    assert not (tmp_path / "data").exists(), "no file opened beside the data dir"
-    db.close()
-
-
-def test_an_unreadable_old_seen_file_is_deleted_all_the_same(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from agentconnect.a2a_adapter import seen as seen_module  # noqa: PLC0415
-    from agentconnect.store import Store  # noqa: PLC0415 - only the Python runtime has the import
-
-    legacy = tmp_path / adapter_module.SEEN_FILE
-    legacy.write_bytes(b"not a database")
-    db = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
-    seen = Seen(db, legacy)
-    assert not seen.has("m", "anything")
-    assert not legacy.exists()
-    db.close()
-    # In memory it keeps the newest LIMIT too.
-    monkeypatch.setattr(seen_module, "LIMIT", 2)
-    memory = Seen(None)
-    for key in ("a", "b", "c"):
-        memory.add("m", key)
-    assert (memory.has("m", "a"), memory.has("m", "c")) == (False, True)
-
-
-def test_an_old_plain_seen_file_moves_into_the_encrypted_database(tmp_path: Path) -> None:
-    """Older daemons kept the seen set in a plain SQLite file: its hashes
-    move into the encrypted database and the file is deleted."""
-    import sqlite3  # noqa: PLC0415
-
-    from agentconnect.store import Store  # noqa: PLC0415 - only the Python runtime has the import
-
-    legacy = tmp_path / adapter_module.SEEN_FILE
-    old = sqlite3.connect(legacy)
-    old.execute("CREATE TABLE seen (h TEXT PRIMARY KEY, n INTEGER)")
-    old.execute("INSERT INTO seen VALUES (?, 1)", (Seen._h("m", "before"),))
-    old.commit()
-    old.close()
-    db = Store(tmp_path / "daemon.db", secrets.token_bytes(32))
-    seen = Seen(db, legacy)
-    assert seen.has("m", "before")
-    assert not seen.has("m", "other")
-    assert not legacy.exists()
-    assert not list(tmp_path.glob(f"{adapter_module.SEEN_FILE}*"))
-    db.close()
-
-
 async def test_a_card_that_loads_late_tells_the_host(sockdir: Path, tmp_path: Path) -> None:
     # A host that keeps the adapters' capabilities hears when the local
     # agent's card loads after start, once, and reads the new card then.
@@ -937,30 +848,6 @@ def test_jwks_loading(tmp_path: Path) -> None:
     assert list(cards.load_jwks(path)) == ["good"]
     path.write_text("[]")
     assert cards.load_jwks(path) == {}
-
-
-def test_a_card_over_the_signature_cap_is_invalid_unchecked(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agentconnect.schemas import MAX_SIGNATURES  # noqa: PLC0415 - only the Python runtime's schemas
-
-    k1, public = _es256("k1")
-    signer = create_agent_card_signer(k1, {"kid": "k1", "alg": "ES256", "jku": None, "typ": "JOSE"})
-    card = _signed(k1, "k1")
-    while len(card.signatures) < MAX_SIGNATURES:
-        card = signer(card)
-    assert cards.signature_status(card, {"k1": public}) == "verified"
-    over = signer(card)
-    assert len(over.signatures) == MAX_SIGNATURES + 1
-
-    def unreachable(*_: object) -> None:
-        raise AssertionError("a card over the cap is never verified")
-
-    monkeypatch.setattr(cards, "create_signature_verifier", unreachable)
-    # Every signature is good, and the card is still dropped unchecked.
-    assert cards.signature_status(over, {"k1": public}) == "invalid"
-    # With no pinned key for it, nothing would be verified: as before.
-    assert cards.signature_status(over, {}) == "unverified"
 
 
 def test_signatures_with_unpinned_or_garbled_headers() -> None:
@@ -1374,56 +1261,6 @@ async def test_a_cancel_without_a_local_agent_is_not_retried(
 
 
 # -- R2-2: cards are checked, never rewritten -----------------------------------------
-
-
-def _rich_card() -> AgentCard:
-    card = convert._parse(
-        {
-            "name": "Bob",
-            "description": "Line one.\nLine two.",
-            "version": "1",
-            "skills": [
-                {
-                    "id": "s",
-                    "name": "S",
-                    "description": "d",
-                    "securityRequirements": [{"schemes": {"oauth": {"list": ["r"]}}}],
-                }
-            ],
-            "capabilities": {"streaming": True},
-        },
-        AgentCard(),
-    )
-    assert card is not None
-    return card
-
-
-def test_normalising_a_card_keeps_every_known_field_as_sent() -> None:
-    from agentconnect.schemas import normalize  # noqa: PLC0415 - only the Python runtime's schemas
-
-    body = convert.to_json(_rich_card())
-    shaped = normalize("a2a.agent_card", body | {"future": "x"})
-    assert shaped == body, "known fields as sent, the unknown one left out"
-    loose = body | {"capabilities": {"streaming": True, "anything": "free text " * 300}}
-    assert normalize("a2a.agent_card", loose) == body
-    assert normalize("a2a.agent_card", body | {"description": "x" * 501}) is None, (
-        "over a cap is refused, not cut"
-    )
-
-
-def test_a_signed_card_survives_normalising_and_verifies() -> None:
-    from agentconnect.schemas import normalize  # noqa: PLC0415 - only the Python runtime's schemas
-
-    private, public = _es256("k1")
-    signer = create_agent_card_signer(
-        private, {"kid": "k1", "alg": "ES256", "jku": None, "typ": "JOSE"}
-    )
-    signed = convert.to_json(signer(_rich_card()))
-    shaped = normalize("a2a.agent_card", signed | {"future": 1})
-    assert shaped is not None
-    parsed = convert.parse_card(shaped)
-    assert parsed is not None
-    assert cards.signature_status(parsed, {"k1": public}) == "verified"
 
 
 # -- where messages go: the configured endpoint only (SR-10, SR-30) -----------

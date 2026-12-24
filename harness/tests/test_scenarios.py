@@ -9,17 +9,15 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.engine import REBUILD_WAIT_SECS
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.ids import named_id
+from agentconnect_harness.limits import REBUILD_WAIT_SECS
 from agentconnect_harness.proxy import RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Cut = Callable[[Node], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
 Frame = dict[str, Any]
-
-pytestmark = pytest.mark.rust_wired
 
 
 def _info(node: Node, gid: str) -> dict[str, Any]:
@@ -44,7 +42,7 @@ async def cluster_settle(*nodes: Node, gid: str, epoch: int) -> None:
 
 async def test_one_to_one_lifecycle(cluster: Cluster) -> None:
     a = await cluster.node("alice", auto_approve=False)
-    b = await cluster.node("bob", serve_api=True)
+    b = await cluster.node("bob")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     invite = await a.create_invite(gid)
@@ -155,7 +153,7 @@ async def test_partition_and_heal_drains_in_order(
 
 
 async def test_queue_overflow_marks_out_of_sync(cluster: Cluster, malicious_relay: Proxy) -> None:
-    a, b = await cluster.node(), await cluster.node(serve_api=True)
+    a, b = await cluster.node(), await cluster.node()
     gid = await a.create_group("Harness", "Exercise the daemon")
     await cluster.invite(a, b, gid)
     await malicious_relay(b).inject(

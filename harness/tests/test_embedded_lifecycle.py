@@ -20,7 +20,8 @@ from agentconnect.keystore import DataDirLock
 from agentconnect.runtime import STOP_FLUSH_SECS, Options
 from agentconnect.sockets import MAX_SOCKET_PATH
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.cluster import WAIT, Cluster, advance_until
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk.embedded import EmbeddedHost
 
@@ -28,11 +29,11 @@ from agentconnect_sdk.embedded import EmbeddedHost
 pytestmark = pytest.mark.hosts("daemon")
 
 
-async def pair(cluster: Cluster) -> tuple[Node, Node, str]:
-    a = await cluster.node("a")
+async def pair(cluster: Cluster) -> tuple[HostedNode, HostedNode, str]:
+    a = await cluster.hosted("a")
     gid = await a.create_group("Ops", "")
     await a.idle()
-    b = await cluster.node("b", host="embedded")
+    b = await cluster.hosted("b", host="embedded")
     await cluster.invite(a, b, gid)
     return a, b, gid
 
@@ -48,7 +49,7 @@ async def until(predicate: Callable[[], bool]) -> None:
     await asyncio.wait_for(loop(), WAIT)
 
 
-def sdk_of(node: Node) -> AgentConnect:
+def sdk_of(node: HostedNode) -> AgentConnect:
     assert node.sdk is not None
     return node.sdk
 
@@ -112,7 +113,7 @@ async def test_aclose_from_an_event_handler(cluster: Cluster) -> None:
         await sdk.aclose()
 
     # A third member joins: the event of it reaches the handler.
-    c = await cluster.node("c")
+    c = await cluster.hosted("c")
     await c.accept_invite((await a.create_invite(gid))["url"])
     serving = b._serving
     assert serving is not None
@@ -199,7 +200,7 @@ async def test_a_start_without_the_relay_delivers_once_it_is_back(cluster: Clust
 
 
 async def test_concurrent_start_and_stop_share_one_runtime(cluster: Cluster) -> None:
-    seed = await cluster.node("seed")
+    seed = await cluster.hosted("seed")
     config = seed.config.with_overrides(data_dir=cluster.tmp / "both")
     host = EmbeddedHost(config, clock=cluster.clock, options=seeded(cluster), flush=0)
     sdk = AgentConnect.hosted(host)
@@ -213,7 +214,7 @@ async def test_concurrent_start_and_stop_share_one_runtime(cluster: Cluster) -> 
 
 
 async def test_a_data_dir_too_long_for_a_socket_path(cluster: Cluster) -> None:
-    seed = await cluster.node("seed")
+    seed = await cluster.hosted("seed")
     deep = cluster.tmp / ("d" * 60) / ("e" * 60)
     assert len(str(deep / "agentconnectd.sock")) > MAX_SOCKET_PATH
     config = seed.config.with_overrides(data_dir=deep)
@@ -239,7 +240,7 @@ async def test_a_data_dir_too_long_for_a_socket_path(cluster: Cluster) -> None:
 async def test_the_cli_ignores_the_daemons_config_with_ac_config_dev_null(
     cluster: Cluster, sockdir: Path
 ) -> None:
-    agent = await cluster.node("agent", host="embedded", serve_api=True, data_dir=sockdir / "x")
+    agent = await cluster.hosted("agent", host="embedded", data_dir=sockdir / "x")
     home = sockdir / "cfg"
     (home / "agentconnect").mkdir(parents=True)
     (home / "agentconnect" / "config.toml").write_text("[api]\ntcp_port = 1\n", encoding="utf-8")
@@ -288,12 +289,14 @@ async def test_cancelling_aclose_while_a_handler_runs_still_stops_everything(
     b._serving = None
 
 
-async def two_groups(cluster: Cluster, handler_secs: int = 120) -> tuple[Node, Node, str, str]:
-    a = await cluster.node("a")
+async def two_groups(
+    cluster: Cluster, handler_secs: int = 120
+) -> tuple[HostedNode, HostedNode, str, str]:
+    a = await cluster.hosted("a")
     g1 = await a.create_group("G1", "")
     g2 = await a.create_group("G2", "")
     await a.idle()
-    b = await cluster.node("b", host="embedded", sdk_handler_timeout=handler_secs)
+    b = await cluster.hosted("b", host="embedded", sdk_handler_timeout=handler_secs)
     await cluster.invite(a, b, g1)
     await cluster.invite(a, b, g2)
     return a, b, g1, g2

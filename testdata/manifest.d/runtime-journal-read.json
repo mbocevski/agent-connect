@@ -1,5 +1,5 @@
 {
-  "description": "The human's reads of the audit log (ApiServer._audit) and of a group's transcript (Engine.transcript) as the Python answers them, on a copy of testdata/data-dir/daemon.sqlite3 with seeded audit rows, suppressed counts and transcript entries; each read with its group and after, and its answer or refusal. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/journal_read.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/journal_read_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "The human's reads of the audit log (ApiServer._audit) and of a group's transcript (Engine.transcript) as the Python answers them, on a copy of testdata/data-dir/daemon.sqlite3 with seeded audit rows, suppressed counts and transcript entries; each read with its group and after, and its answer or refusal. The Rust runtime replays it (runtime/tests/journal_read_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "4e673ea496052201ddc8cd639ccfd27ecbfe681092f8632acf3dce1092fbd22b"
 }

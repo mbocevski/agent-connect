@@ -11,8 +11,6 @@ from agentconnect.limits import MAX_MESSAGE_BYTES, SENDER_PER_MINUTE
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.rust_node import ApiCallError
 
-pytestmark = pytest.mark.rust_wired
-
 Advance = Callable[[float], Awaitable[None]]
 
 

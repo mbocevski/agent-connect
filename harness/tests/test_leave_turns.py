@@ -7,12 +7,8 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import pytest
-
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.limits import LEAVE_COMMIT_GRACE_SECS
-
-pytestmark = pytest.mark.rust_wired
 
 Cut = Callable[[Node], Awaitable[None]]
 
@@ -44,12 +40,12 @@ async def test_commits_without_the_leave_dont_restart_the_wait(cluster: Cluster)
     """The lowest leaf never commits d's leave and commits something else
     before each turn is over. The next member still commits the leave in its
     turn, and the one after it doesn't have to."""
-    (a, b, c, d), gid = await cluster.group(4, first_host=cluster.python_host)
+    (a, b, c, d), gid = await cluster.group(4)
     a.proxy.drop_deliveries(lambda env: env.get("kind") == "proposal")
 
     async def a_commits_something_else() -> None:
         epoch = a.epoch(gid)
-        a.daemon.update(gid)
+        assert await a.change_policy(gid, {"max_agent_turns": 7}) == "committing"
         for n in (a, b, c, d):
             await n.wait(lambda n=n: n.epoch(gid) == epoch + 1)
 
@@ -76,15 +72,15 @@ async def test_commits_without_the_leave_dont_restart_the_wait(cluster: Cluster)
 async def test_a_new_leave_of_a_member_that_came_back_waits_its_turns(cluster: Cluster) -> None:
     """What was seen of a leave goes with the leaf: once c has left and
     joined again, its next leave waits from its own first sight."""
-    (a, b), gid = await cluster.group(2, first_host=cluster.python_host)
-    c = await cluster.node(host=cluster.python_host)  # it rejoins by the group's id
+    (a, b), gid = await cluster.group(2)
+    c = await cluster.node()
     await cluster.invite(a, c, gid)
     await c.leave(gid)
     for n in (a, b):
         await n.wait(lambda n=n: c.me not in _listed(n, gid))
     await c.wait(lambda: _info(c, gid)["status"] == "left")
     invite = await a.create_invite(gid)
-    await c.daemon.accept_invite(invite["url"], rejoin=gid)
+    await c.accept_invite(invite["url"], rejoin=gid)
     for n in (a, b):
         await n.wait(lambda n=n: c.me in _listed(n, gid))
     # They list it from the commit that adds it; c joins by the Welcome, later.

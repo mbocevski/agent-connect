@@ -9,6 +9,11 @@
   internal review and does not replace the external review recommended in
   [External review](#external-review).
 
+The review describes the code as it was reviewed, on the Python runtime.
+That runtime is gone ([ADR-011](adr/011-runtime-in-rust.md)): the modules
+under `runtime/*.py`, and many of the Python tests named here, are in the
+history only. The Rust runtime in `runtime/` has tests of its own.
+
 The review measures the code against the canonical claim of
 [SPEC §1](../SPEC.md#1-overview):
 

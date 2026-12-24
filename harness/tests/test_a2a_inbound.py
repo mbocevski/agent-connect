@@ -18,7 +18,6 @@ from agentconnect.a2a_adapter.adapter import CANCEL_TRIES
 from agentconnect.adapter import Delivery
 from agentconnect.limits import SENDER_PER_MINUTE
 from agentconnect.runtime import ApiError
-from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.a2a_agents import (
     AgentServer,
     HelloWorldExecutor,
@@ -27,8 +26,6 @@ from agentconnect_harness.a2a_agents import (
     a2a_of,
 )
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
-
-pytestmark = pytest.mark.rust_wired
 
 
 def body(
@@ -180,7 +177,7 @@ async def test_a_long_stream_is_not_cut_off_but_a_flood_is(
         for i in range(SENDER_PER_MINUTE + 1):
             await send(gid, body(f"flood {i}", gid))
             sent += 1
-    except (ApiError, DaemonError) as e:  # the Rust node's, the daemon's
+    except ApiError as e:
         code = e.code
     assert code == "rate_limited"
     # a's own messages so far this minute: the request, then the flood.

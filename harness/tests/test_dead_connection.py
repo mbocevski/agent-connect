@@ -11,15 +11,11 @@ import pytest
 
 from agentconnect_harness.cluster import Cluster, Node, advance_until
 
-pytestmark = pytest.mark.rust_wired
-
-
 Frame = dict[str, Any]
 
 
 # The Python daemon's pings are its WebSocket library's, on the system's
 # clock, which no scenario moves.
-@pytest.mark.hosts("rust")
 @pytest.mark.parametrize("lost", ["the message", "the relay's answer"])
 async def test_a_node_notices_a_connection_that_went_silent(
     cluster: Cluster, group: Callable[..., Awaitable[tuple[list[Node], str]]], lost: str

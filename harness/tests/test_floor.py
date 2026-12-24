@@ -18,9 +18,7 @@ import pytest
 from agentconnect.adapter import Delivery
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, inbox_pending, status
 from agentconnect_harness.rust_node import ApiCallError
-from agentconnect_harness.twin import kept_until, stored
-
-pytestmark = pytest.mark.rust_wired
+from agentconnect_harness.stored import kept_until, stored
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
@@ -603,29 +601,7 @@ async def test_an_agents_grants_count_against_its_send_rate(group: GroupFixture)
         await b.grant_floor(gid, (a.me, c.me)[i % 2], scope="human")
 
 
-# It edits the running store. On the node, runtime/tests/floor_register_vectors.rs
-# (the_register_does_what_the_python_does_step_by_step) covers a group without floor
-# state.
-@pytest.mark.hosts("daemon", "embedded")
-async def test_a_group_without_floor_state_takes_grants(group: GroupFixture) -> None:
-    """A member whose database predates floor control has no floor row, or
-    a row without the current epoch's facts: it takes them from the group
-    when a grant arrives, and agrees with the others."""
-    (a, b, c), gid = await group(3)
-    await moderated([a, b, c], gid, floor_moderator=b.me)
-    c.daemon.store._db.execute("DELETE FROM floor_state WHERE group_id = ?", (gid,))
-    row = a.daemon.store.floor(gid)
-    assert row is not None
-    a.daemon.store.set_floor(gid, row[0], {**row[1], "facts": {}})
-    await b.grant_floor(gid, c.me)
-    await a.wait(lambda: holder(a, gid) == holder(b, gid) == holder(c, gid) == c.me)
-
-
 # -- convergence whatever each member's own policy and links ----------------------------------
-
-
-def views(nodes: list[Node], gid: str) -> dict[str, str | None]:
-    return {n.name: holder(n, gid) for n in nodes}
 
 
 def hold_deliveries(node: Node) -> tuple[list[dict[str, Any]], dict[str, bool]]:

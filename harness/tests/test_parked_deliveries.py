@@ -23,7 +23,6 @@ from agentconnect_harness.a2a_agents import (
 from agentconnect_harness.cluster import WAIT, Cluster, EmbeddedTap, Node
 
 pytestmark = [
-    pytest.mark.rust_wired,
     pytest.mark.hosts("rust"),
     pytest.mark.skipif(os.geteuid() == 0, reason="the separate-OS-user mode refuses root"),
 ]

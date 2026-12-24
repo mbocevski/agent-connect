@@ -25,10 +25,9 @@ import agentconnect_core as ac
 from agentconnect_harness.cluster import WAIT, Cluster, Node, core_of, group_state, status
 from agentconnect_harness.crash import arm, fired, members
 from agentconnect_harness.rust_node import ApiCallError, RustNode
-from agentconnect_harness.twin import dump
+from agentconnect_harness.stored import dump
 
 pytestmark = [
-    pytest.mark.rust_wired,
     pytest.mark.hosts("rust"),
     pytest.mark.timeout(200),
     pytest.mark.skipif("AC_RANDOM_CRASHES" not in os.environ, reason="the nightly's random runs"),

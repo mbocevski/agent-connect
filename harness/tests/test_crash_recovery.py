@@ -36,9 +36,7 @@ from agentconnect_harness.crash import (
     until,
 )
 from agentconnect_harness.proxy import Frame, RelayProxy
-from agentconnect_harness.twin import dump
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "rust")]
+from agentconnect_harness.stored import dump
 
 Proxy = Callable[[Node], RelayProxy]
 

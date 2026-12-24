@@ -9,7 +9,7 @@ import contextlib
 import fcntl
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, override
 
 import pytest
 
@@ -23,7 +23,6 @@ from agentconnect.adapter import (
     Sender,
 )
 from agentconnect.callback import CallbackAdapter
-from agentconnect.runtime.engine import UPDATE_AFTER_SECS
 from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
@@ -33,13 +32,12 @@ from agentconnect_harness.cluster import (
     converged,
     verify,
 )
+from agentconnect_harness.limits import UPDATE_AFTER_SECS
 from agentconnect_harness.rust_node import ApiCallError, RustNode
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
 
 async def test_the_rust_node_runs_on_the_clusters_clock(cluster: Cluster) -> None:
-    node = cast("RustNode", await cluster.node("a"))
+    node = await cluster.node("a")
     start = int(cluster.clock.now().timestamp())
     status = await node.status()
     assert status["identity"] == node.me
@@ -48,10 +46,10 @@ async def test_the_rust_node_runs_on_the_clusters_clock(cluster: Cluster) -> Non
     assert (await node.status())["offline"]["last_online_at"] == start + 30
 
 
-async def test_a_rust_node_joins_a_python_nodes_group_and_records_its_message(
+async def test_a_node_joins_a_group_and_records_its_message(
     cluster: Cluster,
 ) -> None:
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
@@ -68,9 +66,9 @@ async def test_a_rust_node_joins_a_python_nodes_group_and_records_its_message(
 
 
 async def test_a_rust_node_records_its_events_as_the_agent_reads_them(cluster: Cluster) -> None:
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b")
-    c = await cluster.node("c", host="daemon")
+    c = await cluster.node("c")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await cluster.invite(a, b, gid)
@@ -85,9 +83,9 @@ async def test_a_rust_node_records_its_events_as_the_agent_reads_them(cluster: C
 
 
 async def test_a_wait_on_a_rust_nodes_events_sees_one_that_lands_later(cluster: Cluster) -> None:
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b")
-    c = await cluster.node("c", host="daemon")
+    c = await cluster.node("c")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await cluster.invite(a, b, gid)
@@ -101,28 +99,10 @@ async def test_a_wait_on_a_rust_nodes_events_sees_one_that_lands_later(cluster: 
     await asyncio.wait_for(joined, 2)
 
 
-async def test_a_group_whose_first_member_is_on_another_host(cluster: Cluster) -> None:
-    """``group(first_host=cluster.python_host)``: the first member, which
-    creates the group and invites the others, is a Python node, and the
-    others are on the Rust node. Each node's mailbox is its status's
-    ``mailbox_id``."""
-    assert cluster.python_host == "daemon"
-    (a, b), gid = await cluster.group(2, first_host=cluster.python_host)
-    assert not isinstance(a, RustNode)
-    assert isinstance(b, RustNode)
-    assert a.mailbox == a.daemon.status()["mailbox_id"]
-    assert b.mailbox == (await b.status())["mailbox_id"]
-    assert a.mailbox != b.mailbox
-    await a.send(gid, {"text": "hi b"})
-    assert await b.wait_texts(gid, 1) == ["hi b"]
-
-
 async def test_a_rust_member_leaves_through_the_local_api(cluster: Cluster) -> None:
     """``leave`` on the rust host's node: the route answers ``leaving``, the
-    Python member commits the leave, and the node's group ends as left.
-    The Python node's ``leave`` answers the same way: a Python first
-    member, so the one scenario covers both node kinds."""
-    (a, b), gid = await cluster.group(2, first_host="daemon")
+    other member commits the leave, and the node's group ends as left."""
+    (a, b), gid = await cluster.group(2)
     assert await b.leave(gid) == {"status": "leaving"}
     await b.wait(lambda: (b.group_info(gid) or {"status": "gone"})["status"] != "active")
     # a, the lowest leaf not leaving, commits the leave at once: the
@@ -134,12 +114,9 @@ async def test_a_rust_member_leaves_through_the_local_api(cluster: Cluster) -> N
 
 
 async def _rejoin(node: Any, url: str, gid: str) -> None:
-    """The human accepts an invite back into ``gid``, on either runtime; a
-    refusal raises."""
-    if isinstance(node, RustNode):
-        await node.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid})
-    else:
-        await node.daemon.accept_invite(url, rejoin=gid)
+    """The human accepts an invite back into ``gid``; a refusal
+    raises."""
+    await node.api("POST", "/v0/invites/accept", {"url": url, "rejoin": gid})
 
 
 def _state(node: Any, gid: str) -> str:
@@ -148,27 +125,21 @@ def _state(node: Any, gid: str) -> str:
 
 def _events(node: Any) -> list[str]:
     """The types of the events the node's human can read."""
-    if isinstance(node, RustNode):
-        page = node.api_now("GET", "/v0/events?after=0") or {"events": []}
-        return [e["type"] for e in page["events"]]
-    return [e["type"] for e in node.daemon.store.events(limit=1000)]
+    page = node.api_now("GET", "/v0/events?after=0") or {"events": []}
+    return [e["type"] for e in page["events"]]
 
 
-@pytest.mark.parametrize("host", ["daemon", "rust"])
 async def test_a_groups_creator_removed_from_it_rejoins_with_a_new_invite(
-    cluster: Cluster, host: str
+    cluster: Cluster,
 ) -> None:
     """The creator hands its group over and is removed. It kept who created
     the group from the start, so it can check an invite back into it."""
-    a = await cluster.node("a", host=host)
-    b = await cluster.node("b", host="daemon")
+    a = await cluster.node("a")
+    b = await cluster.node("b")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await cluster.invite(a, b, gid)
-    if isinstance(a, RustNode):
-        await a.api("POST", f"/v0/groups/{gid}/owner", {"identity": b.me})
-    else:
-        a.daemon.transfer_ownership(gid, b.me)
+    await a.api("POST", f"/v0/groups/{gid}/owner", {"identity": b.me})
     await b.wait(lambda: (b.group_info(gid) or {})["policy"]["owner"] == b.me)
     await cluster.settle(gid, b.epoch(gid))
     await b.remove_member(gid, a.me)
@@ -180,15 +151,14 @@ async def test_a_groups_creator_removed_from_it_rejoins_with_a_new_invite(
     assert await a.wait_texts(gid, 1) == ["welcome back"]
 
 
-@pytest.mark.parametrize("host", ["daemon", "rust"])
 async def test_a_group_nobody_joined_is_rejoined_only_as_itself(
-    cluster: Cluster, host: str
+    cluster: Cluster,
 ) -> None:
     """The creator of a group nobody joined leaves it, then accepts an
     invite to another member's group as that one: it is asked for, as it can
     be checked, and the Welcome for the other group is refused."""
-    a = await cluster.node("a", host=host)
-    b = await cluster.node("b", host="daemon")
+    a = await cluster.node("a")
+    b = await cluster.node("b")
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
     await a.leave(gid)
@@ -212,7 +182,7 @@ async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) 
         info = node.group_info(gid) or {"members": []}
         return any(m["identity"] == identity and m["verified"] for m in info["members"])
 
-    assert verified(cast("RustNode", a), b.me)
+    assert verified(a, b.me)
     # Read before the removal: b can see it before a has merged its own, and
     # c, which reports below, has to be past it, or its leave is for an epoch
     # that has ended.
@@ -234,7 +204,7 @@ async def test_rust_humans_verify_remove_and_say_codes_differ(cluster: Cluster) 
 async def test_a_rust_node_hands_a_message_and_its_events_to_a_python_adapter(
     cluster: Cluster,
 ) -> None:
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b", python_adapter=True)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
@@ -263,7 +233,7 @@ async def test_the_callback_adapter_hands_a_rust_nodes_messages_and_events_to_it
     tap = EmbeddedTap()
     callback = CallbackAdapter(on_message, on_event, cluster.clock)
     tap.attach(callback)
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b", python_adapter=tap)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
@@ -505,7 +475,7 @@ async def test_a_message_and_an_event_beside_a_stuck_callback_never_make_three(
     tap.attach(callback)
     callback.open()
     a, b, gid = await _joined(cluster, tap)
-    c = await cluster.node("c", host="daemon")
+    c = await cluster.node("c")
     armed = True
     try:
         await a.send(gid, {"text": "hi b"}, to=[b.me])
@@ -558,7 +528,7 @@ async def test_a_message_in_line_arrives_though_the_owner_asks_to_close_the_grou
     tap.attach(callback)
     callback.open()
     a, b, gid = await _joined(cluster, tap)
-    c = await cluster.node("c", host="daemon")
+    c = await cluster.node("c")
     asked: list[str] = []
 
     async def poll(_seconds: float) -> None:
@@ -572,7 +542,7 @@ async def test_a_message_in_line_arrives_though_the_owner_asks_to_close_the_grou
         await cluster.invite(a, c, gid)
         await a.wait(lambda: "member_joined" in started)
         await advance_until(cluster.advance, 2, lambda: callback.waiting == 1)
-        a.daemon.send_message(gid, {"reason": "done"}, kind="control.close", origin="human")
+        a.queue_inner(gid, "control.close", {"reason": "done"}, origin="human")
         await a.send(gid, {"text": "after"}, to=[b.me])
         await advance_until(poll, 0, lambda: "close_requested" in asked)
         assert callback.waiting == 1
@@ -614,8 +584,8 @@ async def test_a_reply_to_a_python_adapters_message_triggers_that_adapter(
     assert (question.msg_id, question.origin) == (asked, "agent")
     # From the human: what the agent sends now names the question it was
     # asked by itself.
-    a.daemon.send_message(gid, {"text": "hello"}, to=[b.me], origin="human")
-    a.daemon.send_message(gid, {"text": "Friday"}, to=[b.me], reply_to=[asked])
+    await a.post(gid, scope="human", text="hello", to=[b.me])
+    await a.post(gid, text="Friday", to=[b.me], reply_to=[asked])
     assert await b.wait_texts(gid, 2) == ["hello", "Friday"]
     assert [d.addressed_to_me for d in adapter.deliveries] == [False, True]
 
@@ -693,7 +663,7 @@ class Gated(RecordingAdapter):
 async def _joined(
     cluster: Cluster, adapter: RecordingAdapter, handler_timeout: int = 120
 ) -> tuple[Node, Node, str]:
-    a = await cluster.node("a", host="daemon")
+    a = await cluster.node("a")
     b = await cluster.node("b", python_adapter=adapter, sdk_handler_timeout=handler_timeout)
     gid = await a.create_group("Trip", "Plan the offsite")
     await a.idle()
@@ -704,7 +674,7 @@ async def _joined(
 async def _stop_advancing(b: Node) -> None:
     """Stop ``b`` from this loop, the one its adapter's handlers run on,
     moving its clock through the adapters' grace until the stop returns."""
-    native = cast("RustNode", b).native
+    native = b.native
     assert native is not None
     stopping = asyncio.ensure_future(b.stop())
 
@@ -737,7 +707,7 @@ async def test_an_approved_held_message_reaches_an_adapter_that_was_mid_delivery
         await b.api("POST", f"/v0/groups/{gid}/safety", changed)
 
     def held() -> list[dict[str, Any]]:
-        answer = cast("RustNode", b).api_now("GET", "/v0/approvals")
+        answer = b.api_now("GET", "/v0/approvals")
         return list((answer or {})["messages"])
 
     await approval("inbound")
@@ -854,7 +824,7 @@ async def test_a_message_that_waits_at_the_start_reaches_a_python_adapter_once_i
     a, b, gid = await _joined(cluster, adapter)
     me = b.me
     await b.stop()
-    msg_id = a.daemon.send_message(gid, {"text": "hi b"}, to=[me])
+    msg_id = await a.send(gid, {"text": "hi b"}, to=[me])
     await a.idle()
     adapter.starting.clear()
     adapter.release.clear()
@@ -1014,7 +984,7 @@ async def test_rust_nodes_make_receive_and_finish_each_kind_of_commit(
     of a group's members, an Update, a removal, and a group's close, whose
     last member leaves and releases the group at the relay."""
     nodes, gid = await cluster.group(3)
-    a, b, c = (cast("RustNode", n) for n in nodes)
+    a, b, c = (n for n in nodes)
 
     def members(node: RustNode) -> list[str]:
         return sorted(m["identity"] for m in (node.group_info(gid) or {"members": []})["members"])
@@ -1068,12 +1038,11 @@ async def test_a_rust_nodes_event_reader_raises_on_a_404(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The events route reads a group's events whether or not the node
-    still holds it (a leaver's ``left`` stays readable), as the Python
-    runtime's store does: a group with none reads as an empty list. A 404
-    from the route is an error, never an empty list, so a check that an
+    still holds it (a leaver's ``left`` stays readable): a group with none reads as an
+    empty list. A 404 from the route is an error, never an empty list, so a check that an
     event is absent can't pass on an answer that wasn't the events."""
-    a = cast("RustNode", await cluster.node("a"))
-    b = cast("RustNode", await cluster.node("b"))
+    a = await cluster.node("a")
+    b = await cluster.node("b")
     gid = await b.create_group("g")
     assert a.human_events(gid, "pending_approval") == []
     monkeypatch.setattr(a, "api_now", lambda *_args, **_kwargs: None)
@@ -1082,7 +1051,7 @@ async def test_a_rust_nodes_event_reader_raises_on_a_404(
 
 
 async def test_the_rust_nodes_api_takes_only_its_tokens(cluster: Cluster) -> None:
-    node = cast("RustNode", await cluster.node("a"))
+    node = await cluster.node("a")
     agent = await node.api("GET", "/v0/groups", scope="agent")
     assert agent == {"groups": []}
     # A token of the right shape that isn't one of the node's.
@@ -1125,7 +1094,7 @@ async def _stopping_with_a_send_unanswered(
     """A node whose stop waits for a send the relay took but whose answer
     is held back."""
     (first, b), gid = await cluster.group(2)
-    a = cast("RustNode", first)
+    a = first
     await a.idle()
     held, release = _hold_accepted(a)
     await a.send(gid, {"text": "last words"})

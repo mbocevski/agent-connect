@@ -7,16 +7,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 
-import pytest
-
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
 from agentconnect_harness.crash import members
 from agentconnect_harness.proxy import Frame
 
 Advance = Callable[[float], Awaitable[None]]
-
-# The Python runtime gives such a message up.
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
 COMMITS = 3
 #: How long a message waits for one commit, and a little more.

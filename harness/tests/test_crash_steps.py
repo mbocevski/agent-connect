@@ -18,7 +18,6 @@ import httpx
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.failpoints import FailpointError, SimulatedCrash
 from agentconnect.keystore import FileKeystore
 from agentconnect_harness.cluster import (
     WAIT,
@@ -46,9 +45,7 @@ from agentconnect_harness.crash import (
 )
 from agentconnect_harness.limits import APP_HOLD_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy, UnrevokableRest
-from agentconnect_harness.twin import dump
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "rust")]
+from agentconnect_harness.stored import dump
 
 Proxy = Callable[[Node], RelayProxy]
 Cut = Callable[[Node], Awaitable[None]]
@@ -240,7 +237,6 @@ async def test_a_failing_adapter_hears_about_events_again(
     cluster: Cluster, partition: Cut, heal: Cut
 ) -> None:
     (a, b), gid = await members(cluster, 2)
-    b.events_may_fail = True  # until the reconnect
     epoch, refused = b.epoch(gid), []
     hear = b.adapter.on_event
 
@@ -279,7 +275,7 @@ async def test_a_removal_survives_a_crash_before_the_core_state_goes(cluster: Cl
 async def registration_fails(node: Node, gid: str, mode: str) -> None:
     """The node fails or crashes just after the relay took an invite."""
     arm(node, "invite.after_register", mode)
-    with pytest.raises((FailpointError, SimulatedCrash, Exception)):
+    with pytest.raises(Exception):  # noqa: B017, PT011 - whichever way it was cut off
         await node.create_invite(gid)
     await until(lambda: fired(node, "invite.after_register"))
 

@@ -96,7 +96,7 @@ def _face(adapter: object) -> NodeAdapter:
 def test_an_adapter_the_node_cant_run_is_refused_by_name_and_hook(hook: str) -> None:
     adapter = Receiver()
     setattr(adapter, hook, lambda *_: None)
-    with pytest.raises(ValueError, match=f"adapter 'receiver' has {hook}: .*Rust node yet"):
+    with pytest.raises(ValueError, match=f"adapter 'receiver' has {hook}: .*can.t run on the node"):
         _face(adapter)
 
 

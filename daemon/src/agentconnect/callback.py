@@ -84,41 +84,6 @@ class EventQueue(Protocol):
     def done(self, seq: int) -> None: ...
 
 
-class EventStore(Protocol):
-    """The Python runtime's store, as :class:`StoreEvents` uses it."""
-
-    def adapter_event_add(self, adapter: str, event_id: str, payload: dict[str, Any]) -> bool: ...
-    def adapter_events(
-        self, adapter: str, group_id: str | None = None, limit: int = 100
-    ) -> list[tuple[int, dict[str, Any]]]: ...
-    def adapter_event_groups(self, adapter: str) -> list[str | None]: ...
-    def adapter_event_done(self, seq: int) -> None: ...
-
-
-class StoreEvents:
-    """The :class:`EventQueue` of the adapter ``adapter`` in the Python
-    runtime's store. The Rust node gives an adapter its own."""
-
-    __slots__ = ("_adapter", "_store")
-
-    def __init__(self, store: EventStore, adapter: str) -> None:
-        self._store, self._adapter = store, adapter
-
-    def add(self, event_id: str, payload: dict[str, Any]) -> bool:
-        return self._store.adapter_event_add(self._adapter, event_id, payload)
-
-    def events(
-        self, group_id: str | None = None, limit: int = 100
-    ) -> list[tuple[int, dict[str, Any]]]:
-        return self._store.adapter_events(self._adapter, group_id, limit)
-
-    def groups(self) -> list[str | None]:
-        return self._store.adapter_event_groups(self._adapter)
-
-    def done(self, seq: int) -> None:
-        self._store.adapter_event_done(seq)
-
-
 class HandlerCancelledError(Exception):
     """A handler ended with ``CancelledError`` although nothing cancelled it
     (it awaited a task or future something else cancelled): a failure of

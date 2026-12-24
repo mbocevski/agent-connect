@@ -9,25 +9,19 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
-import pytest_asyncio
 
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.cli_json import SCHEMAS
 from agentconnect.config import load_config
-from agentconnect.runtime.api import ApiServer
 from agentconnect.shapes import conforms
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
-from agentconnect_harness.relay import on_free_port
-from agentconnect_harness.rust_node import RustNode
-from agentconnect_harness.twin import kept_until, stored
-
-pytestmark = pytest.mark.rust_wired
+from agentconnect_harness.stored import kept_until, stored
 
 Kept = dict[str, list[dict[str, Any]]]
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -58,30 +52,14 @@ def data(node: Node, kind: str) -> list[dict[str, Any]]:
     return [e.data for e in node.adapter.unique_events() if e.type == kind]
 
 
-@pytest_asyncio.fixture
-async def serve() -> AsyncIterator[Callable[[Node], Awaitable[Path]]]:
-    """Serve a node's local API, on a loopback port (a rust node already
-    serves it on its socket); the config for its CLI."""
-    servers: list[ApiServer] = []
+@pytest.fixture
+def serve() -> Callable[[Node], Awaitable[Path]]:
+    """The config for a node's CLI, over its socket."""
 
     async def start(node: Node) -> Path:
-        if isinstance(node, RustNode):
-            return config_for(node.data_dir, node.proxy.url, f'socket = "{node.socket}"')
+        return config_for(node.data_dir, node.proxy.url, f'socket = "{node.socket}"')
 
-        async def tcp_api(port: int) -> ApiServer:
-            node.daemon.config = node.config.with_overrides(api_tcp_port=port)
-            server = ApiServer(node.daemon)
-            await server.start()
-            return server
-
-        server = await on_free_port(tcp_api)
-        servers.append(server)
-        port = node.daemon.config.api_tcp_port
-        return config_for(node.data_dir, node.proxy.url, f"tcp_port = {port}")
-
-    yield start
-    for s in servers:
-        await s.stop()
+    return start
 
 
 async def stopped(node: Node) -> None:

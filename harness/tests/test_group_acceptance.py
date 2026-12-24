@@ -17,7 +17,6 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.adapter import Delivery
-from agentconnect.relay import b64, unb64
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import (
@@ -35,16 +34,15 @@ from agentconnect_harness.cluster import (
 )
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay_link import relay_request
-from agentconnect_harness.rust_node import ApiCallError, RustNode
-from agentconnect_sdk import AgentConnect, Message
+from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.wire import b64, unb64
+from agentconnect_sdk import AgentConnect
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
 Advance = Callable[[float], Awaitable[None]]
 
 UPDATE_AFTER_SECS = 24 * 3600  # SPEC 3.1
-
-pytestmark = pytest.mark.rust_wired
 
 
 async def until(predicate: Callable[[], bool]) -> None:
@@ -265,13 +263,11 @@ def seen(kind: str, data: dict[str, Any]) -> Seen:
     return kind, json.dumps(data, sort_keys=True)
 
 
-def told(node: Node, events: Expect) -> list[Seen]:
-    """What ``node``'s agent is told of ``events``. On the Rust runtime a
-    join that waits is all it hears of one: who asks is for the human."""
-    bare = isinstance(node, RustNode)
+def told(events: Expect) -> list[Seen]:
+    """What an agent is told of ``events``: a join that waits is all it hears
+    of one, as who asks is for the human."""
     return sorted(
-        seen(kind, d) if kind != "pending_approval" or not bare else (kind, "{}")
-        for kind, d in events
+        seen(kind, d) if kind != "pending_approval" else (kind, "{}") for kind, d in events
     )
 
 
@@ -358,21 +354,12 @@ class Member:
 
     @contextlib.asynccontextmanager
     async def sdk(self) -> AsyncGenerator[AgentConnect]:
-        """The agent's SDK client: the embedded host's own, or one attached
-        to the daemon's local API."""
-        if (own := embedded(self.node)) is not None:
-            yield own
-            return
+        """The agent's SDK client, attached to the node's local API."""
         client = AgentConnect.attach(data_dir=self.node.data_dir, config_path=self.config)
         try:
             yield client
         finally:
             await client.aclose()
-
-
-def embedded(node: Node) -> AgentConnect | None:
-    """The SDK client the node runs in, if it is embedded in one."""
-    return None if isinstance(node, RustNode) else node.sdk
 
 
 async def member(cluster: Cluster, node: Node, *, bridged: bool = False) -> Member:
@@ -402,7 +389,7 @@ async def saw(gid: str, expected: dict[Member, Expect]) -> None:
         await m.node.wait(lambda m=m, n=n: m.pending(gid) >= n)
         await m.node.idle()
         assert sorted(await m.human(gid)) == want, m.node.name
-        want = told(m.node, events)
+        want = told(events)
         assert sorted(await m.agent(gid)) == want, m.node.name
         if (recorded := m.adapter(gid)) is not None:
             if len(recorded) < len(want):
@@ -502,10 +489,10 @@ async def settled(cluster: Cluster, members: list[Member], gid: str) -> None:
 async def lifecycle(  # noqa: PLR0915
     cluster: Cluster, server: AgentServer, executor: HelloWorldExecutor
 ) -> None:
-    a = await member(cluster, await cluster.node("a", auto_approve=False, serve_api=True))
+    a = await member(cluster, await cluster.node("a", auto_approve=False))
     # b's group messages go to a local A2A agent.
-    b = await member(cluster, await a2a_node(cluster, "b", server, serve_api=True), bridged=True)
-    c, d, e = [await member(cluster, await cluster.node(n, serve_api=True)) for n in "cde"]
+    b = await member(cluster, await a2a_node(cluster, "b", server), bridged=True)
+    c, d, e = [await member(cluster, await cluster.node(n)) for n in "cde"]
     mallory = await cluster.node("mallory", auto_approve=False)
 
     # 1. a's human creates a group with a policy (the human token: it isn't
@@ -673,7 +660,7 @@ async def lifecycle(  # noqa: PLR0915
     importer = Member(c.node, replica_config)  # the CLI only, on the new directory
     imported = await importer.cli("identity", "import", str(export), input=made["code"] + "\n")
     assert imported["identity"] == c.me
-    c2 = await member(cluster, await cluster.node("c2", data_dir=replica_dir, serve_api=True))
+    c2 = await member(cluster, await cluster.node("c2", data_dir=replica_dir))
     assert (c2.me, c2.instance) == (c.me, imported["instance_id"])
     replica = await c.cli(
         "invite", "create", "--group", gid, "--replica", "--instance", c2.instance
@@ -841,11 +828,6 @@ async def lifecycle(  # noqa: PLR0915
     await c.node.wait(lambda: inbox_pending(c.node) == 0)
     assert a2a_messages(c.node, d.node) == stream
     assert all(the.addressed_to_me for i in stream for the in deliveries(c.node, i))
-    if embedded(c.node) is not None:
-        handled = [
-            x.msg_id for x in c.node.handled if isinstance(x, Message) and x.msg_id in stream
-        ]
-        assert handled == stream
     # The moderator's agent was asked each one too, and answered d's
     # instance, which isn't triggered: d neither moderates nor holds the floor.
     await executor.wait_for(1 + len(stream))

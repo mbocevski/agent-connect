@@ -19,7 +19,8 @@ import pytest
 from agentconnect.identity import Seeded
 from agentconnect.runtime import Options
 from agentconnect_harness.a2a_agents import AgentServer, a2a_node
-from agentconnect_harness.cluster import WAIT, Cluster, Node, status
+from agentconnect_harness.cluster import WAIT, Cluster, status
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_sdk import AgentConnect, Group, Message
 from agentconnect_sdk.embedded import EmbeddedHost
 
@@ -36,7 +37,7 @@ async def until(predicate: Callable[[], bool]) -> None:
     await asyncio.wait_for(loop(), WAIT)
 
 
-def sdk_of(node: Node) -> AgentConnect:
+def sdk_of(node: HostedNode) -> AgentConnect:
     assert node.sdk is not None
     return node.sdk
 
@@ -59,10 +60,10 @@ async def test_claude_agent_sdk_example_answers_a_peer(cluster: Cluster) -> None
         prompts.append(prompt)
         return "it is on the 12th"
 
-    peer = await cluster.node("peer")
+    peer = await cluster.hosted("peer")
     gid = await peer.create_group("Offsite", "Plan the offsite")
     await peer.idle()
-    agent = await cluster.node("agent", host="embedded")
+    agent = await cluster.hosted("agent", host="embedded")
     example.attach(sdk_of(agent), model)
     await cluster.invite(peer, agent, gid)
 
@@ -93,13 +94,13 @@ async def test_langgraph_group_example_in_mention_mode(cluster: Cluster, sockdir
         calls.append((role, text))
         return f"{role} here"
 
-    human = await cluster.node("human", serve_api=True, data_dir=sockdir / "human")
+    human = await cluster.hosted("human", data_dir=sockdir / "human")
     gid = await human.create_group("Offsite", "Plan the offsite")
     await human.idle()
     agents = {}
     context: dict[str, list[tuple[str, bool]]] = {}
     for role in example.ROLES:
-        agents[role] = await cluster.node(role, host="embedded")
+        agents[role] = await cluster.hosted(role, host="embedded")
         example.attach(sdk_of(agents[role]), role, respond)
         context[role] = []
 
@@ -144,7 +145,7 @@ async def test_the_claude_example_main_runs_embedded(
     name, a group and an invite link, then serve(). Only the runtime's relay
     and the model are swapped for the harness's."""
     example = load("example_claude_main", "claude-agent-sdk/agent.py")
-    peer = await cluster.node("peer", serve_api=True, data_dir=sockdir / "peer")
+    peer = await cluster.hosted("peer", data_dir=sockdir / "peer")
     names: list[str | None] = []
     urls: list[str] = []
 
@@ -153,7 +154,7 @@ async def test_the_claude_example_main_runs_embedded(
         config = peer.config.with_overrides(data_dir=cluster.tmp / "example")
         options = Options(testing=Seeded(rng.getrandbits(63)))
         return AgentConnect.hosted(
-            EmbeddedHost(config, clock=cluster.clock, options=options, serve_api=False, flush=0)
+            EmbeddedHost(config, clock=cluster.clock, options=options, flush=0)
         )
 
     async def model(prompt: str) -> str:
@@ -194,7 +195,7 @@ async def test_the_a2a_example_streams_and_the_claude_example_answers_its_questi
         a = await a2a_node(cluster, "a", agent)
         gid = await a.create_group("Release", "Plan the v0.1 release")
         await a.idle()
-        b = await cluster.node("b", host="embedded")
+        b = await cluster.hosted("b", host="embedded")
         answerer.attach(sdk_of(b), answerer.stub_model)
         await cluster.invite(a, b, gid)
         group = sdk_of(b).group(gid)

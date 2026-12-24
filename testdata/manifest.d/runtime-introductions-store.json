@@ -1,4 +1,5 @@
 {
-  "description": "The Python store's calls on the introductions table (agentconnect.store, ADR-007 Decision 5), call by call on a copy of testdata/data-dir/daemon.sqlite3: add_introduction (with an intro_id already kept, refused), introduction, introductions_count, next_introduction_purge, unused_introductions, introductions_from, unused_from, set_introduction_status, void_introductions over every filter and purge_introductions, with what each answered and the table as stored now and then. Written by scripts/gen_introductions_vectors.py and recomputed by daemon/tests/test_introductions_vectors.py; the Rust runtime replays it (runtime/tests/introductions_store_vectors.rs).",
-  "suites": ["rust", "python"]
+  "description": "The Python store's calls on the introductions table (agentconnect.store, ADR-007 Decision 5), call by call on a copy of testdata/data-dir/daemon.sqlite3: add_introduction (with an intro_id already kept, refused), introduction, introductions_count, next_introduction_purge, unused_introductions, introductions_from, unused_from, set_introduction_status, void_introductions over every filter and purge_introductions, with what each answered and the table as stored now and then. The Rust runtime replays it (runtime/tests/introductions_store_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "5f85f69b44b73f6b703d8a79232d454439b349d9c31ac32cf67b52c2dca1d933"
 }

@@ -19,17 +19,11 @@ from agentconnect_harness.cluster import (
     core_of,
     on_the_store,
 )
-from agentconnect_harness.rust_node import RustNode
-
-pytestmark = pytest.mark.rust_wired
 
 
 def _status(node: Node, group_id: str) -> str | None:
-    if isinstance(node, RustNode):
-        info = node.group_info(group_id)
-        return None if info is None else str(info["status"])
-    group = node.daemon.store.group(group_id)
-    return None if group is None else group.status
+    info = node.group_info(group_id)
+    return None if info is None else str(info["status"])
 
 
 async def test_a_commit_built_and_never_recorded_blocks_nothing_after_a_restart(

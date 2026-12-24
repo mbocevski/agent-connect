@@ -1,5 +1,5 @@
 {
-  "description": "A received Agent Card's form as the Python runtime reads it (convert.parse_card, protobuf ParseDict into AgentCard with unknown fields ignored; a2a.utils.signing._canonicalize_agent_card): whether a card body, as received text, parses, the canonical text its signatures cover, and its signatures' parts. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/agent_card.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/agent_card_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "A received Agent Card's form as the Python runtime reads it (convert.parse_card, protobuf ParseDict into AgentCard with unknown fields ignored; a2a.utils.signing._canonicalize_agent_card): whether a card body, as received text, parses, the canonical text its signatures cover, and its signatures' parts. The Rust runtime replays it (runtime/tests/agent_card_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "5c3635d990afceac4c85d9182de2640a716801d741a796e4d82ca8f110609668"
 }

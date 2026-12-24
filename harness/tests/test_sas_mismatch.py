@@ -12,8 +12,6 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect.adapter import Delivery, DeliveryResult, GroupView, RecordingAdapter, Sender
-from agentconnect.deliveries import DeliveryQueue
-from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.cluster import Cluster, Node, advance_until, core_of
 from agentconnect_harness.limits import LEASE_SECS, TRANSFER_TIMEOUT_SECS
 from agentconnect_harness.proxy import RelayProxy
@@ -22,8 +20,6 @@ from agentconnect_harness.wire import unb64
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
-
-pytestmark = pytest.mark.rust_wired
 
 
 def _info(node: Node, gid: str) -> dict[str, Any]:
@@ -59,7 +55,7 @@ async def test_a_mismatch_leaves_and_alerts(
     assert alert.data == {"epoch": epoch, "run": "no-such-run"}
     assert _info(c, gid)["status"] == "left"
     assert _info(c, gid)["out_of_sync_reason"] == "sas_mismatch"
-    with pytest.raises((DaemonError, ApiCallError)):
+    with pytest.raises(ApiCallError):
         await c.send(gid, {"text": "gone"})
 
 
@@ -160,8 +156,6 @@ def _reported(a: Node, gid: str, cut: str) -> asyncio.Future[Any]:
     path = f"/v0/groups/{gid}/sas/mismatch"
     if cut != "call":
         return asyncio.ensure_future(a.api("POST", path, {}))
-    if not isinstance(a, RustNode):
-        return asyncio.ensure_future(a.sas_mismatch(gid))
     native, token = a.native, a.token()
     assert native is not None
     return asyncio.ensure_future(
@@ -180,7 +174,7 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
     crashes meanwhile. The mismatch was recorded before the wait: nothing
     passes from then on, and after a restart the group is left, the human
     told once and the agent still cut off."""
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     b = await cluster.node("b")
     gid = await a.create_group("Suspect", "")
     other = await a.create_group("Other", "")
@@ -203,22 +197,15 @@ async def test_a_mismatch_holds_when_its_hand_over_is_cut_off(
     assert (info["status"], info["out_of_sync_reason"]) == ("left", "sas_mismatch")
     await _nothing_passes(a, b, gid, other, "during")
 
-    data = a.data_dir if isinstance(a, RustNode) else a.config.data_dir
+    data = a.data_dir
     crashed = cluster.tmp / "crashed"
     if cut == "crash":  # what a crash now would leave on disk
         # Its socket lies there too when the path is short enough for one.
         no_socket = shutil.ignore_patterns("*.sock")
         await asyncio.to_thread(shutil.copytree, data, crashed, ignore=no_socket)
-    if isinstance(a, RustNode):
-        # The clock stands still, so the wait doesn't run out first: a request
-        # over the socket is dropped after the server's own 5 s, in real time.
-        await a.stop()
-    else:
-        # A Python host's stop lets the request finish: its wait runs on the
-        # test clock.
-        stopping = asyncio.ensure_future(a.stop())
-        await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, stopping.done)
-        await stopping
+    # The clock stands still, so the wait doesn't run out first: a request
+    # over the socket is dropped after the server's own 5 s, in real time.
+    await a.stop()
     (answer,) = await asyncio.gather(request, return_exceptions=True)
     if cut == "call" and isinstance(a, RustNode):
         assert isinstance(answer, ac.CallInterruptedError), "dropped where it waited"
@@ -244,7 +231,7 @@ async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
     new owner removes this instance and invites it again, and it rejoins
     while it still waits: the alert is raised once, and neither the wait's
     end nor a restart before it touches the new membership."""
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     b, gid = await _pair(cluster, a, owns=False)
     # b made the group: a rust node doesn't rejoin one it made itself.
     await b.transfer_ownership(gid, a.me)
@@ -284,8 +271,6 @@ async def test_a_rejoin_during_the_hand_over_still_raises_the_alert(
         assert await request == {"status": "left"}
     else:
         stopping = asyncio.ensure_future(a.stop())
-        if not isinstance(a, RustNode):  # its stop lets the request finish
-            await advance_until(cluster.advance, TRANSFER_TIMEOUT_SECS, stopping.done)
         await stopping
         await asyncio.gather(request, return_exceptions=True)
         await a.start()
@@ -317,35 +302,22 @@ def _handled(a: Node, b: Node, msg_id: str, state: str = "done") -> Callable[[],
 
 async def _take(node: Node, queue: Any) -> tuple[Any, list[int]]:
     """What a session's take gets now: its lease and the messages' ids."""
-    if isinstance(node, RustNode):
-        lease, items, _more = (await queue.take(wait_secs=0.0)).claim()
-        return lease, [i for i, _ in items]
-    batch = await queue.take()
-    return batch.lease, [t.delivery_id for t in batch.items]
+    lease, items, _more = (await queue.take(wait_secs=0.0)).claim()
+    return lease, [i for i, _ in items]
 
 
 async def _with_a_queue(cluster: Cluster) -> Node:
     """A node whose agent pulls from the delivery queue, itself: nothing in
     the harness takes from it."""
-    if cluster.host == "rust":
-        a = await cluster.node("a", serve_api=True)
-        assert isinstance(a, RustNode)
-        return a
-    return await cluster.node(
-        "a",
-        serve_api=True,
-        default_adapter="mcp",
-        make_adapters=lambda _cfg, clock: [DeliveryQueue(clock)],
-    )
+    a = await cluster.node("a")
+    return a
 
 
 def _queue_of(a: Node) -> Any:
-    if isinstance(a, RustNode):
-        assert a.native is not None
-        assert a._recording is not None
-        a._recording.cancel()
-        return a.native.delivery_queue()
-    return a.daemon.adapters["mcp"]
+    assert a.native is not None
+    assert a._recording is not None
+    a._recording.cancel()
+    return a.native.delivery_queue()
 
 
 @pytest.mark.parametrize("owns", [True, False], ids=["owner", "member"])
@@ -391,54 +363,11 @@ async def test_an_ordinary_leave_keeps_what_was_queued(cluster: Cluster) -> None
     assert queue.ack(lease, held) == held
 
 
-@pytest.mark.hosts("daemon")
-async def test_nothing_the_store_keeps_for_the_agent_outlasts_a_mismatch(
-    cluster: Cluster,
-) -> None:
-    """From a former member too, and for an adapter that isn't registered
-    now. A delivery that can't be read is dropped and doesn't fail the
-    mismatch; another group's messages and the group's own events stay.
-    (The node's counterpart is a unit test of the runtime crate.)"""
-    a = await cluster.node("a", serve_api=True)
-    _b, gid = await _pair(cluster, a, owns=True)
-    store, former = a.daemon.store, "ac:v0:former"
-
-    def message(group: str, msg_id: str) -> dict[str, Any]:
-        sender = {"identity": former, "instance_id": "00"}
-        return {"event": "message", "msg_id": msg_id, "sender": sender, "group": {"id": group}}
-
-    # One step, so no delivery worker sees the rows before the mismatch.
-    store.record_inbox("m", "x-bad", gid, "pending", 0, delivery={"sender": {}})
-    for group, tag in ((gid, "x"), ("another", "y")):
-        store.adapter_event_add("not-registered", tag, message(group, f"{tag}-queued"))
-        for audience in ("agent", "restricted"):
-            feed = message(group, f"{tag}-{audience}")
-            store.feed_add(f"{tag}-{audience}", group, feed, 0, audience=audience)
-    store.feed_add("x-event", gid, {"event": "joined"}, 0)
-    with store.tx():
-        a.daemon.drop_waiting(gid, "sas_mismatch")
-    assert store.inbox_state("m", "x-bad") == "dropped"
-    assert [p["msg_id"] for p in store.kept_withdraw("another", former)] == [
-        "y-queued",
-        "y-agent",
-        "y-restricted",
-    ]
-    assert store.kept_withdraw(gid, former) == []
-    assert "x-event" in str(store._all("SELECT key FROM feed WHERE group_id = ?", gid)[0][0])
-    audit = [(r["msg_id"], r["reason"]) for r in store.audit(gid) if r["sender"] in ("", former)]
-    assert audit == [
-        ("x-bad", "unreadable_delivery"),
-        ("x-queued", "sas_mismatch"),
-        ("x-agent", "sas_mismatch"),
-        ("x-restricted", "sas_mismatch"),
-    ]
-
-
 async def test_a_message_held_for_approval_cant_be_approved_after_a_mismatch(
     cluster: Cluster,
 ) -> None:
     """Its approval is refused, after a restart as well."""
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     b, gid = await _pair(cluster, a, owns=True)
     changes = {"set": {"require_approval": "inbound"}}
     await a.api("POST", f"/v0/groups/{gid}/safety", changes)
@@ -475,21 +404,12 @@ class _Later(RecordingAdapter):
 
 async def test_a_delivery_an_adapter_put_off_isnt_made_after_a_mismatch(cluster: Cluster) -> None:
     later = _Later("later")
-    if cluster.host == "rust":
-        a = await cluster.node("a", serve_api=True, python_adapter=later)
-    else:
-        a = await cluster.node(
-            "a", serve_api=True, default_adapter=later.name, make_adapters=lambda *_: [later]
-        )
+    a = await cluster.node("a", python_adapter=later)
     b, gid = await _pair(cluster, a, owns=True)
     await b.send(gid, {"text": "suspect"})
     await a.wait(lambda: later.given is not None)
     await a.api("POST", f"/v0/groups/{gid}/sas/mismatch", {})
     later.ready = True
-    if not isinstance(a, RustNode):
-        # What an adapter that waits before it hands over asks.
-        assert later.given is not None
-        assert not a.daemon._deliverable(later.given)
     await cluster.advance(600)  # past any backoff
     # An event still being handed over as the clock moved has timed out, and
     # the ones after it wait for its backoff: the clock moves on until then.
@@ -517,7 +437,7 @@ async def test_a_sole_owner_just_deletes(cluster: Cluster) -> None:
 
 # The route is called with each token over the node's own socket.
 async def test_the_api_operation_is_human_only(cluster: Cluster) -> None:
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     b = await cluster.node("b")
     gid = await a.create_group("Harness", "Exercise the daemon")
     await a.idle()

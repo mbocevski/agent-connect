@@ -322,7 +322,7 @@ that describe it, for example:
 | Code | Docs (any one) |
 |---|---|
 | `daemon/src/agentconnect/cli.py` | `docs/cli.md` |
-| `daemon/src/agentconnect/runtime/api.py` (local API routes) | `docs/api.md` |
+| `runtime/src/api_server/routes.json` (local API routes) | `docs/api.md` |
 | `daemon/src/agentconnect/config.py` | `docs/config.md` |
 | `daemon/src/agentconnect/isolation.py` | `docs/isolation.md` |
 | `core/src/listing/`, `core/src/knock*` | `SPEC.md` |
@@ -380,8 +380,7 @@ them is yours.
 
 After you change a CLI command or option, a local API route
 (`routes.json` in `runtime/src/api_server/`, errors in `errors.json` beside
-it, and the same in the Python runtime's `ROUTE_SPECS` and `API_ERRORS` in
-`daemon/src/agentconnect/runtime/api.py`), a config key
+it), a config key
 (`CONFIG_KEYS` in `config.py`), an exit code (`EXIT_CODES` in
 `cli_support.py`) or a `--json` shape (`cli_json.py`), run:
 

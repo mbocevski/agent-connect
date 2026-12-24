@@ -1,21 +1,17 @@
 """Knocks between two Rust nodes as core-py starts them, over the real relay
 and directory: each side's rows go out by themselves, with nothing else
-queued to wake the outbox. The full scenarios are in ``test_knocks.py``."""
+queued to wake the outbox."""
 
 from __future__ import annotations
 
 import json
 import random
 from pathlib import Path
-from typing import Any, cast
-
-import pytest
+from typing import Any
 
 from agentconnect_harness.cluster import Cluster
 from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.rust_node import RustNode
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
 
 CARD: dict[str, Any] = {
     "name": "Release planner",
@@ -41,7 +37,7 @@ async def listed(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> tuple[RustNode, str]:
     """An owner with a published listing, and its reference."""
-    owner = cast("RustNode", await cluster.node("owner", directories=(directory.config,)))
+    owner = await cluster.node("owner", directories=(directory.config,))
     name, request = listing_request(cluster, directory, rng, owner.me)
     shown = await owner.api("POST", "/v0/listing/preview", request)
     content = {"content_sha256": shown["content_sha256"]}
@@ -56,7 +52,7 @@ async def pending(owner: RustNode) -> list[dict[str, Any]]:
 
 
 async def knocker(cluster: Cluster, directory: DirectoryProcess) -> RustNode:
-    return cast("RustNode", await cluster.node("knocker", directories=(directory.config,)))
+    return await cluster.node("knocker", directories=(directory.config,))
 
 
 async def knock_status(k: RustNode) -> str:
@@ -109,7 +105,7 @@ async def test_the_relay_holds_no_knock_in_clear(
     owner, ref = await listed(cluster, directory, rng)
     mailbox = owner.mailbox
     name = f"kn-{rng.getrandbits(48):012x}"
-    k = cast("RustNode", await cluster.node(name, directories=(directory.config,)))
+    k = await cluster.node(name, directories=(directory.config,))
     await owner.stop()
     await k.api("POST", "/v0/knocks", {"listing": ref}, scope="agent")
     await k.wait(lambda: k.outbox_queued == 0)
@@ -187,8 +183,7 @@ async def test_a_knock_queued_offline_goes_once_the_relay_is_back(
 async def test_a_knock_the_relay_refuses_fails_and_says_why(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> None:
-    """As on a Python knocker (``test_knocks.py``): the door closed since
-    the listing was looked at."""
+    """The door closed since the listing was looked at."""
     owner, ref = await listed(cluster, directory, rng)
     k = await knocker(cluster, directory)
     shown = await k.api("POST", "/v0/knocks/inspect", {"listing": ref})
