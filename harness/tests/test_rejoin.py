@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import WAIT, Cluster, Node, verify
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.stored import stored
 from agentconnect_harness.wire import new_msg_id
@@ -457,6 +457,86 @@ async def test_a_join_ends_the_instances_requests_to_others_and_no_one_elses(
     with pytest.raises(ApiCallError) as e:
         await c.approve(bobs)
     assert e.value.code == "not_found"
+
+
+@pytest.mark.hosts("rust")
+async def test_a_request_ends_only_once_the_other_ones_add_has_landed(cluster: Cluster) -> None:
+    """While the relay refuses the first request's Add, the other request is
+    still there; it ends when the Add is taken."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    first, second = await _asks_again(a, b, gid)
+    epoch = a.epoch(gid)
+    refused: list[str] = []
+    rebuilt: list[list[str]] = []  # the requests open as the next Add is sent
+
+    def refuse(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") != "send" or frame["env"].get("kind") != "commit":
+            return [frame]
+        if refused:
+            rebuilt.append([r["request_id"] for r in a.approvals()])
+            return [frame]
+        refused.append(frame["env"]["msg_id"])
+        return []
+
+    a.proxy.client_filters.append(refuse)
+    await a.approve(first)
+    await a.wait(lambda: len(refused) == 1)
+    assert [r["request_id"] for r in a.approvals()] == [second]
+    answer = {"t": "error", "code": "epoch_conflict", "msg_id": refused[0]}
+    await a.proxy.inject({**answer, "detail": "forged", "current_epoch": epoch + 1})
+    await advance_until(cluster.advance, 11, _active(b, gid))
+    assert rebuilt == [[second]]
+    await a.idle()
+    assert a.approvals() == []
+
+
+@pytest.mark.hosts("rust")
+async def test_an_instance_whose_welcome_was_lost_gets_in_with_a_new_invite(
+    cluster: Cluster,
+) -> None:
+    """Bob asked twice, and the Welcome for the first request never reached
+    him. The other request ended all the same; removed and invited again, he
+    joins."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    first, _ = await _asks_again(a, b, gid)
+    lost: list[str] = []
+
+    def lose(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") != "deliver" or frame["env"].get("kind") != "welcome_wrapped":
+            return [frame]
+        lost.append(frame["env"]["msg_id"])
+        return [] if lost[-1] == lost[0] else [frame]
+
+    b.proxy.server_filters.append(lose)
+    await a.approve(first)
+    await b.wait(lambda: bool(lost))
+    await a.idle()
+    assert b.me in _members(a, gid)
+    assert a.approvals() == []
+    assert not b.has_group(gid)
+
+    url = (await a.create_invite(gid))["url"]
+    with pytest.raises(ApiCallError) as e:
+        await b.accept_invite(url, rejoin=gid)
+    assert e.value.code == "not_rejoinable"  # he never had it: a plain accept
+    await b.accept_invite(url)
+    await a.wait(lambda: len(a.approvals()) == 1)
+    (asked,) = a.approvals()
+    with pytest.raises(ApiCallError) as e:
+        await a.approve(asked["request_id"])
+    assert e.value.code == "already_member"
+    await a.remove_member(gid, b.me)
+    await a.wait(lambda: b.me not in _members(a, gid))
+    await a.approve(asked["request_id"])
+    await b.wait(_active(b, gid))
+    await cluster.settle(gid, a.epoch(gid))
+    await _talk(a, b, gid, "after")
 
 
 async def _asked_pair(cluster: Cluster) -> tuple[Node, Node, str]:

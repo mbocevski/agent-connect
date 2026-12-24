@@ -216,6 +216,17 @@ the person which one is theirs, when they sent it and under which name,
 and reject the others. Rejecting one makes room for the identity's next
 request.
 
+Once an instance has joined, or has left, its other open requests to that
+group end: a second invite it accepted earlier can't bring it back. The
+joiner isn't told, and gives up that join when its invite expires. Approving
+the request of an instance that the group still lists is refused with `409
+already_member`, and it stays pending, auto-approve or not. If that instance
+can't use the group, remove it, then approve the request or send a new
+invite. The invite is accepted with `--rejoin` if the instance was in the
+group before ([Removing](#removing)), and without it if its Welcome never
+arrived. The Python runtime reports `commit_failed` instead, and keeps the
+earlier requests.
+
 An approval whose Add would take the group past its `max_members` is
 refused with `409 group_full` and stays pending, auto-approve or not. A
 restricted tier's group has room for two at most, whatever its policy says
@@ -225,14 +236,6 @@ arrived). Until this daemon has merged the removal, the group is still
 full in its view, and an approval is refused with `409 removal_pending`
 instead: the request stays pending, and approving again once the removal
 is merged succeeds.
-
-Once an instance has joined, or has left, its other open requests to that
-group end: a second invite it accepted earlier can't bring it back. Approving
-the request of an instance that the group still lists is refused with `409
-already_member`, and it stays pending, auto-approve or not. If that person
-can't use the group, remove the member, then approve the request, or send a
-new invite to accept with `--rejoin` ([Removing](#removing)). The Python
-runtime reports `commit_failed` instead, and keeps the earlier requests.
 
 A joiner whose clock runs more than 30 seconds ahead of the inviter's can
 give up on an expiring invite before the inviter's last Welcome. Its join
