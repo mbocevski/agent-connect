@@ -1956,17 +1956,21 @@ pub(super) mod tests {
     /// merge it: the group is out of sync, and the core's view, which still
     /// has the joiner, is an old one. The event names nobody, whatever its
     /// code: that of the last try, which finds nothing more to do, is another.
+    /// Nor if the relay doesn't know the group: nobody could remove the joiner
+    /// through it.
     #[tokio::test]
     async fn a_lost_undo_doesnt_name_the_joiner_the_relay_may_have_removed() {
         for (refused, code) in [
             (0, "out_of_sync"),
             (crate::outbox::MAX_COMMIT_ATTEMPTS - 1, "attempts_exhausted"),
+            (0, "unknown_group"),
         ] {
             undo_lost_after(refused, code).await;
         }
     }
 
-    /// The relay refuses `refused` tries, then takes the next, which is lost.
+    /// The relay refuses `refused` tries, then takes the next, which is lost,
+    /// or answers `unknown_group` if that is the `code` expected.
     async fn undo_lost_after(refused: u32, code: &str) {
         let (_dir, node, group, mut peer) = connected_to_peer().await;
         let own = node.instance().cert().instance_id_hex();
@@ -2001,13 +2005,22 @@ pub(super) mod tests {
             }
             let sent = next(&mut peer).await;
             assert_eq!(sent["env"]["kind"], "commit");
+            let msg_id = &sent["env"]["msg_id"];
+            if code == "unknown_group" {
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": msg_id, "code": code, "detail": ""}),
+                );
+                return;
+            }
             crate::commit::CommitHost::discard_pending_commit(&Committer::new(&node), &group);
-            say(
-                &peer,
-                &json!({"t": "accepted", "msg_id": sent["env"]["msg_id"]}),
-            );
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
         };
         tokio::join!(step(&node), relay);
+        assert_eq!(
+            query(&node, "SELECT out_of_sync FROM groups"),
+            [[SqlValue::Integer(1)]]
+        );
         assert!(members().iter().any(|m| m.identity == jo), "the old view");
         assert_eq!(
             query(
