@@ -1711,3 +1711,122 @@ async fn invites_that_expire_together_are_all_forgotten() {
     assert_eq!(ledger(), (0, 1));
     w.node.stop().await;
 }
+
+/// The human approves the request; the code of a refusal.
+fn approve(w: &World, request_id: &str) -> Result<(), String> {
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    let approved = w.node.approve(&human, request_id, None);
+    approved.map(drop).map_err(|e| e.code)
+}
+
+/// The requests and their status, in the order of `ids`.
+fn statuses(w: &World, ids: &[&str]) -> Vec<String> {
+    ids.iter()
+        .map(|id| {
+            let row = w.node.tx(|tx| invites::approval(tx, id)).unwrap();
+            row.unwrap().status
+        })
+        .collect()
+}
+
+/// An instance the group still lists is approved neither by `auto_approve`
+/// nor by the human, who is told why. The request waits, and is good once the
+/// member is gone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_listed_instances_request_waits_until_it_is_removed() {
+    let w = world("listed", |c| c.auto_approve = true);
+    let secret = invite(&w, 2);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let instances = json!([{"instance_id": "0011223344556677", "mailbox_id": mailbox}]);
+    let member = [
+        text(&w.group),
+        text(w.joiner.instance().identity()),
+        text(&instances.to_string()),
+    ];
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, role, instances) \
+                 VALUES (?, ?, 'member', ?)",
+                &member,
+            )
+        })
+        .unwrap();
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    let id = env["msg_id"].as_str().unwrap();
+    assert_eq!(statuses(&w, &[id]), ["pending"], "not approved unasked");
+
+    assert_eq!(approve(&w, id), Err("already_member".into()));
+    let removal = crate::pyjson::loads(br#"{"intent": {"type": "remove"}}"#, 4).unwrap();
+    w.node
+        .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&w.group), &removal, 0))
+        .unwrap();
+    assert_eq!(approve(&w, id), Err("removal_pending".into()));
+    assert_eq!(statuses(&w, &[id]), ["pending"]);
+
+    w.node
+        .tx(|tx| {
+            tx.execute("DELETE FROM outbox", &[])?;
+            tx.execute(
+                "DELETE FROM members WHERE group_id = ? AND identity = ?",
+                &member[..2],
+            )
+        })
+        .unwrap();
+    assert_eq!(approve(&w, id), Ok(()));
+    assert_eq!(statuses(&w, &[id]), ["approving"]);
+    w.node.stop().await;
+}
+
+/// Once an instance is added, its other requests to the group end, waiting
+/// for the human or for their Add to be built. The one whose commit is built
+/// goes on, and so do the other joiners' and those to another group.
+#[tokio::test(flavor = "current_thread")]
+async fn an_added_instances_other_requests_end() {
+    let w = world("others-end", |_| {});
+    let carol = joiner(&w.clock, "node-join-request/others-end/carol");
+    let (mut ids, mut joined) = (Vec::new(), Vec::new());
+    for from in [&w.joiner, &w.joiner, &w.joiner, &carol] {
+        let secret = invite(&w, 1);
+        let (raw, mailbox) = request(from, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        ids.push(env["msg_id"].as_str().unwrap().to_owned());
+        joined.push(mailbox);
+    }
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let [built, queued, ..] = ids[..] else {
+        unreachable!("four requests")
+    };
+    approve(&w, built).unwrap();
+    approve(&w, queued).unwrap();
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE outbox SET payload = json_set(payload, '$.env', json('{}')) \
+                 WHERE json_extract(payload, '$.intent.request_id') = ?",
+                &[text(built)],
+            )
+        })
+        .unwrap();
+    let before = ["approving", "approving", "pending", "pending"];
+    assert_eq!(statuses(&w, &ids), before);
+
+    let joined = &joined[..1];
+    let end = |group: &str, mailboxes: &[String]| {
+        w.node
+            .tx(|tx| crate::approvals::end_requests_of(tx, group, mailboxes))
+            .unwrap();
+    };
+    end(&w.group, &[]);
+    end("another group", joined);
+    assert_eq!(statuses(&w, &ids), before);
+    end(&w.group, joined);
+    assert_eq!(
+        statuses(&w, &ids),
+        ["approving", "expired", "expired", "pending"]
+    );
+    w.node.stop().await;
+}

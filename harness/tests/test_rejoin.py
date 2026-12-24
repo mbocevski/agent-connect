@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import WAIT, Cluster, Node, verify
+from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.stored import stored
 from agentconnect_harness.wire import new_msg_id
@@ -317,4 +317,251 @@ async def test_an_invite_to_a_group_bob_was_in_is_refused_unless_he_rejoins_it(
     await _talk(a, b, gid, "after")
 
 
-# -- a pinned peer the human revoked from a group (ADR-007 Decision 4) -------------
+# -- the join requests of an instance that joined, left or is still listed ----------
+
+
+async def _asks_again(a: Node, b: Node, gid: str) -> tuple[str, str]:
+    """Bob accepts two invites to alice's group: the requests, oldest first."""
+    asked: list[str] = []
+    for n in (1, 2):
+        await b.accept_invite((await a.create_invite(gid))["url"])
+        await a.wait(lambda n=n: len(a.approvals()) == n)
+        now = [str(r["request_id"]) for r in a.approvals()]
+        asked.extend(request_id for request_id in now if request_id not in asked)
+    first, second = asked
+    return first, second
+
+
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("gone", ["left", "removed"])
+@pytest.mark.parametrize("approved", ["after", "with the first"])
+async def test_a_request_from_before_a_join_doesnt_list_the_instance_again(
+    cluster: Cluster, gone: str, approved: str
+) -> None:
+    """Bob asked twice, joined with one request, and went. The other request
+    can't bring him back, since his node takes no Welcome for a group it
+    knows: it ended with the join, and a new invite works at once."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    first, second = await _asks_again(a, b, gid)
+    await a.approve(first)
+    if approved == "with the first":
+        await a.approve(second)
+    await b.wait(_active(b, gid))
+    await a.idle()
+    assert a.approvals() == []
+    if gone == "left":
+        await b.leave(gid)
+    else:
+        await a.remove_member(gid, b.me)
+    await b.wait(lambda: _status(b, gid) == gone)
+    await a.wait(lambda: b.me not in _members(a, gid))
+    with pytest.raises(ApiCallError) as e:
+        await a.approve(second)
+    assert e.value.code == "not_found"
+    await a.idle()
+    assert set(_members(a, gid)) == {a.me}
+
+    await b.accept_invite((await a.create_invite(gid))["url"], rejoin=gid)
+    await a.wait(lambda: len(a.approvals()) == 1)
+    await a.approve(a.approvals()[0]["request_id"])
+    await b.wait(_active(b, gid))
+    await cluster.settle(gid, a.epoch(gid))
+    await _talk(a, b, gid, "after")
+
+
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("auto_approve", [False, True])
+async def test_a_request_of_an_instance_still_listed_waits_for_its_removal(
+    cluster: Cluster, auto_approve: bool
+) -> None:
+    """Bob lost sync and asks to rejoin while alice's group still lists him:
+    the approval says what to do, and the request is good once it's done."""
+    a, b, gid = await _pair(cluster) if auto_approve else await _asked_pair(cluster)
+    await _lose_a_commit(b, gid)
+    epoch = a.epoch(gid)
+    await b.accept_invite((await a.create_invite(gid))["url"], rejoin=gid)
+    await a.wait(lambda: len(a.approvals()) == 1)
+    (asked,) = a.approvals()
+    with pytest.raises(ApiCallError) as e:
+        await a.approve(asked["request_id"])
+    assert e.value.code == "already_member"
+    assert [r["request_id"] for r in a.approvals()] == [asked["request_id"]]
+    await a.idle()
+    assert a.epoch(gid) == epoch
+    assert a.human_events(gid, "commit_failed") == []
+    await a.remove_member(gid, b.me)
+    await a.wait(lambda: b.me not in _members(a, gid))
+    await a.approve(asked["request_id"])
+    await b.wait(_active(b, gid))
+    await cluster.settle(gid, a.epoch(gid))
+    await _talk(a, b, gid, "after")
+
+
+@pytest.mark.hosts("rust")
+async def test_a_join_ends_the_instances_requests_to_others_and_no_one_elses(
+    cluster: Cluster,
+) -> None:
+    """Bob asked carol too, and so did another instance of his and dave:
+    once alice's Add of bob lands, only his own request at carol's ends."""
+    a = await cluster.node("alice", auto_approve=False)
+    c = await cluster.node("carol", auto_approve=False)
+    b = await cluster.node("bob")
+    b2 = await cluster.node("bob2", identity_of=b)
+    d = await cluster.node("dave")
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
+    await a.idle()
+    await c.accept_invite((await a.create_invite(gid))["url"])
+    await a.wait(lambda: len(a.approvals()) == 1)
+    await a.approve(a.approvals()[0]["request_id"])
+    await c.wait(_active(c, gid))
+    await a.idle()
+    for n, joiner in enumerate((b, b2, d), 1):
+        await joiner.accept_invite((await c.create_invite(gid))["url"])
+        await c.wait(lambda n=n: len(c.approvals()) == n)
+    (bobs, *others) = (r["request_id"] for r in c.approvals())
+
+    await b.accept_invite((await a.create_invite(gid))["url"])
+    await a.wait(lambda: len(a.approvals()) == 1)
+    await a.approve(a.approvals()[0]["request_id"])
+    await c.wait(lambda: b.me in _members(c, gid))
+    assert [r["request_id"] for r in c.approvals()] == others
+    with pytest.raises(ApiCallError) as e:
+        await c.approve(bobs)
+    assert e.value.code == "not_found"
+
+
+@pytest.mark.hosts("rust")
+async def test_a_request_ends_only_once_the_other_ones_add_has_landed(cluster: Cluster) -> None:
+    """While the relay refuses the first request's Add, the other request is
+    still there; it ends when the Add is taken."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    first, second = await _asks_again(a, b, gid)
+    epoch = a.epoch(gid)
+    refused: list[str] = []
+    rebuilt: list[list[str]] = []  # the requests open as the next Add is sent
+
+    def refuse(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") != "send" or frame["env"].get("kind") != "commit":
+            return [frame]
+        if refused:
+            rebuilt.append([r["request_id"] for r in a.approvals()])
+            return [frame]
+        refused.append(frame["env"]["msg_id"])
+        return []
+
+    a.proxy.client_filters.append(refuse)
+    await a.approve(first)
+    await a.wait(lambda: len(refused) == 1)
+    assert [r["request_id"] for r in a.approvals()] == [second]
+    answer = {"t": "error", "code": "epoch_conflict", "msg_id": refused[0]}
+    await a.proxy.inject({**answer, "detail": "forged", "current_epoch": epoch + 1})
+    await advance_until(cluster.advance, 11, _active(b, gid))
+    assert rebuilt == [[second]]
+    await a.idle()
+    assert a.approvals() == []
+
+
+@pytest.mark.hosts("rust")
+async def test_an_instance_whose_welcome_was_lost_gets_in_with_a_new_invite(
+    cluster: Cluster,
+) -> None:
+    """Bob asked twice, and the Welcome for the first request never reached
+    him. The other request ended all the same; removed and invited again, he
+    joins."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    first, _ = await _asks_again(a, b, gid)
+    lost: list[str] = []
+
+    def lose(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") != "deliver" or frame["env"].get("kind") != "welcome_wrapped":
+            return [frame]
+        lost.append(frame["env"]["msg_id"])
+        return [] if lost[-1] == lost[0] else [frame]
+
+    b.proxy.server_filters.append(lose)
+    await a.approve(first)
+    await b.wait(lambda: bool(lost))
+    await a.idle()
+    assert b.me in _members(a, gid)
+    assert a.approvals() == []
+    assert not b.has_group(gid)
+
+    url = (await a.create_invite(gid))["url"]
+    with pytest.raises(ApiCallError) as e:
+        await b.accept_invite(url, rejoin=gid)
+    assert e.value.code == "not_rejoinable"  # he never had it: a plain accept
+    await b.accept_invite(url)
+    await a.wait(lambda: len(a.approvals()) == 1)
+    (asked,) = a.approvals()
+    with pytest.raises(ApiCallError) as e:
+        await a.approve(asked["request_id"])
+    assert e.value.code == "already_member"
+    await a.remove_member(gid, b.me)
+    await a.wait(lambda: b.me not in _members(a, gid))
+    await a.approve(asked["request_id"])
+    await b.wait(_active(b, gid))
+    await cluster.settle(gid, a.epoch(gid))
+    await _talk(a, b, gid, "after")
+
+
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("offline", ["inviter", "owner"])
+async def test_a_rejoin_asked_for_before_the_leave_is_committed_isnt_lost(
+    cluster: Cluster, offline: str
+) -> None:
+    """Bob leaves at once over a mismatch, and asks to rejoin. The request
+    reaches the inviter before the commit that carries his leave."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    c = await cluster.node("carol", auto_approve=False)
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
+    await a.idle()
+    for n in (b, c) if offline == "owner" else (b,):
+        await n.accept_invite((await a.create_invite(gid))["url"])
+        await a.wait(lambda: len(a.approvals()) == 1)
+        await a.approve(a.approvals()[0]["request_id"])
+        await n.wait(_active(n, gid))
+        await a.idle()
+    await cluster.settle(gid, a.epoch(gid))
+    inviter = c if offline == "owner" else a
+    url = (await inviter.create_invite(gid))["url"]
+    await a.stop()
+    assert await b.sas_mismatch(gid) == {"status": "left"}
+    await b.idle()
+    await b.accept_invite(url, rejoin=gid)
+    await b.idle()
+    if offline == "inviter":
+        await a.start()
+    await inviter.wait(lambda: len(inviter.approvals()) == 1)
+    await advance_until(cluster.advance, 20, lambda: b.me not in _members(inviter, gid))
+    await inviter.idle()
+    (asked,) = inviter.approvals()
+    await inviter.approve(asked["request_id"])
+    await b.wait(_active(b, gid))
+
+
+async def _asked_pair(cluster: Cluster) -> tuple[Node, Node, str]:
+    """:func:`_pair`, whose alice approves each join by hand."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    await b.accept_invite((await a.create_invite(gid))["url"])
+    await a.wait(lambda: len(a.approvals()) == 1)
+    await a.approve(a.approvals()[0]["request_id"])
+    await b.wait(_active(b, gid))
+    await cluster.settle(gid, a.epoch(gid))
+    return a, b, gid

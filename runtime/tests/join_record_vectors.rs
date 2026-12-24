@@ -302,6 +302,11 @@ impl RecordHost for Host<'_> {
         Ok(answer)
     }
 
+    /// Not in the vectors: the Python doesn't ask.
+    fn listed(&self, _: &dyn Tx, _: &str, _: &str) -> Result<bool, GroupError> {
+        Ok(false)
+    }
+
     fn group(&self, _: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
         self.fail()?;
         self.call(format!("group:{group_id}"));

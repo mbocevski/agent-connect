@@ -711,6 +711,10 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
         self.connections(|h, tx| connections::instances_gone(h, tx, group_id, &leaves))
     }
 
+    fn end_join_requests(&self, group_id: &str, mailboxes: &[String]) -> Result<(), GroupError> {
+        self.stored(|tx| crate::approvals::end_requests_of(tx, group_id, mailboxes))
+    }
+
     /// A newcomer gets this instance's Agent Card (`_send_card`), queued
     /// in the commit's own transaction, so it commits with the commit. A
     /// failure that would fail alone still does.

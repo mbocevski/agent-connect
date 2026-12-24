@@ -76,6 +76,14 @@ pub trait RecordHost: ApproveHost {
         invite_id: &str,
     ) -> Result<Option<String>, GroupError>;
 
+    /// Whether the group lists the instance with this mailbox already
+    /// (`approvals::listed`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn listed(&self, tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, GroupError>;
+
     /// The group, as stored.
     ///
     /// # Errors
@@ -386,7 +394,14 @@ fn body<H: RecordHost + ?Sized>(
         }
         return drop_it(host, tx, r, &refused);
     }
-    let ruled = rule_decision(host, tx, invite, verified)?;
+    // An instance the group lists already can't be added: the human removes
+    // it first, if it lost the group.
+    let listed = host.listed(tx, group_id, &verified.mailbox_id)?;
+    let ruled = if listed {
+        None
+    } else {
+        rule_decision(host, tx, invite, verified)?
+    };
     let taken = match join_taken(host, tx, request_id, &kp_ref, invite_id, &verified.identity)? {
         Some(taken) => Some(taken),
         None => not_pinned(invite, ruled.as_ref(), capped),
@@ -440,6 +455,7 @@ fn body<H: RecordHost + ?Sized>(
     let unpinned_replica = invite.replica && invite.instance.is_none();
     if !rule_approves(host, tx, r, ruled, capped)?
         && host.auto_approve()
+        && !listed
         && !unpinned_replica
         // Only the pinned rule decides on a --pinned-only invite.
         && !invite.pinned_only

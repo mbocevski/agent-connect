@@ -191,8 +191,13 @@
   },
   {
     "status": 409,
+    "code": "already_member",
+    "meaning": "Approve: the instance that asks is still listed as a member of the group. The request stays pending; if it can't use the group any more, remove the member, then approve again."
+  },
+  {
+    "status": 409,
     "code": "removal_pending",
-    "meaning": "Approve: the group is full, but a removal this daemon queued isn't merged yet. The request stays pending; approve again once the removal is."
+    "meaning": "Approve: the group is full, or still lists the instance that asks, but a removal this daemon queued isn't merged yet. The request stays pending; approve again once the removal is."
   },
   {
     "status": 409,

@@ -2033,6 +2033,14 @@ pub trait FollowupHost: MemberHost {
     /// The store's.
     fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Json>, GroupError>;
 
+    /// End the open join requests of the instances with these mailboxes
+    /// (`approvals::end_requests_of`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn end_join_requests(&self, group_id: &str, mailboxes: &[String]) -> Result<(), GroupError>;
+
     /// Send this instance's Agent Card to `to` (`_send_card`).
     fn send_card<'a>(&'a self, group_id: &'a str, to: Vec<String>) -> Followup<'a>;
 
@@ -2796,6 +2804,11 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
             ],
         )?;
     }
+    let joined: Vec<String> = list(summary, "added")
+        .iter()
+        .map(|m| text_of(m, "mailbox_id"))
+        .collect();
+    host.end_join_requests(group_id, &joined)?;
     // A rule's connection ends once the instances it brought in are gone.
     let events = host.instances_gone(group_id, list(summary, "removed"))?;
     host.notify_soon(events);
