@@ -1138,8 +1138,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// for a host that has waited for its own already.
     pub async fn stop_within(&self, grace: Option<Duration>) {
         self.stop.send_replace(true);
-        // Before the link goes down: online until now.
-        self.note_drained();
+        // While the link still counts as up: online until it last heard the
+        // relay.
+        self.note_heard();
         self.link.stop();
         // Waiting takes answer now, empty.
         self.delivery_queue.close();

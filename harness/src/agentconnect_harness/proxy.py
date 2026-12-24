@@ -13,11 +13,13 @@ import asyncio
 import contextlib
 import json
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, override
 
 import websockets
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.frames import Frame as WireFrame
+from websockets.frames import Opcode
 
 # How long a connection of the proxy waits for the other side's close frame
 # (websockets' default is 10 s). A relay that answers late would hold up a
@@ -62,6 +64,8 @@ class RelayProxy:
         self.forked: list[Frame] = []  # the daemon's commits withheld by fork_own_commits
         self._forged: list[Frame] = []  # replies forged to the daemon
         self._sessions: set[_Session] = set()
+        #: The daemon's pings, each answered as it is counted.
+        self.pings = 0
         self._gone = asyncio.Event()
         self._server: Server | None = None
         self.port = 0
@@ -78,8 +82,22 @@ class RelayProxy:
             max_size=4 << 20,
             compression=None,
             close_timeout=CLOSE_WAIT,
+            create_connection=self._counting(),
         )
         self.port = int(next(iter(self._server.sockets)).getsockname()[1])
+
+    def _counting(self) -> type[ServerConnection]:
+        """The daemon's side of a connection, whose pings are counted."""
+        proxy = self
+
+        class Counting(ServerConnection):
+            @override
+            def process_event(self, event: Any) -> None:
+                super().process_event(event)
+                if isinstance(event, WireFrame) and event.opcode is Opcode.PING:
+                    proxy.pings += 1
+
+        return Counting
 
     async def wait_no_sessions(self) -> None:
         """Wait until every session has finished unwinding (for tests)."""

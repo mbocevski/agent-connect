@@ -235,7 +235,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Note the mailbox as read every [`ONLINE_EVERY`] while it is
-    /// ([`Self::note_drained`]): without it, a node that was connected and
+    /// ([`Self::note_heard`]): without it, a node that was connected and
     /// idle for days, then killed or cut off, would count as offline since
     /// its last frame.
     pub(super) async fn online_worker(&self) {
@@ -243,19 +243,41 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.timer
                 .sleep_until(self.clock.now() + ONLINE_EVERY)
                 .await;
-            self.note_drained();
+            self.note_heard();
         }
     }
 
-    /// Note the mailbox as read now, if it is: the link is up and its
-    /// reconnect's drain handled. A failure is logged.
-    pub(super) fn note_drained(&self) {
+    /// Note the mailbox as read until the relay was last heard, if the link
+    /// is up and its reconnect's drain handled. Not until now: a machine that
+    /// slept for days wakes with its link still up, and what the relay
+    /// dropped meanwhile must be warned of. A failure is logged.
+    pub(super) fn note_heard(&self) {
         if !self.link_drained() {
             return;
         }
-        if let Err(failure) = self.note_online(true) {
+        let Some(heard) = self.link.heard() else {
+            return;
+        };
+        let at = heard.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let at = i64::try_from(at.as_secs()).unwrap_or(i64::MAX);
+        {
+            let mut noted = self.online_noted();
+            if at <= *noted {
+                return;
+            }
+            *noted = at;
+        }
+        if let Err(failure) = self.tx(|tx| kv::set(tx, LAST_ONLINE, &at.to_string())) {
             tracing::warn!(reason = %failure.reason, "note_online_failed");
         }
+    }
+
+    /// The time last noted.
+    fn online_noted(&self) -> MutexGuard<'_, i64> {
+        self.housekeeping
+            .online_noted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The join secrets' lock, for a sweep: a join being started is waited
@@ -319,8 +341,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Note the mailbox as read now (`_note_online`): at most once a
-    /// [`ONLINE_NOTE_SECS`] unless `force`d (a reconnect's drain completed,
-    /// or [`Self::note_drained`]).
+    /// [`ONLINE_NOTE_SECS`] unless `force`d (a reconnect's drain completed).
     ///
     /// # Errors
     ///
@@ -328,11 +349,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     pub(super) fn note_online(&self, force: bool) -> Result<(), Failure> {
         let now = self.now_secs();
         {
-            let mut noted = self
-                .housekeeping
-                .online_noted
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut noted = self.online_noted();
             if !force && now - *noted < ONLINE_NOTE_SECS {
                 return Ok(());
             }
