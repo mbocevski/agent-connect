@@ -209,6 +209,33 @@ async def readme_cluster(
         await c.close()
 
 
+async def start_interruptible(*argv: str, **options: Any) -> asyncio.subprocess.Process:
+    """Start a process that Ctrl+C interrupts, as in a terminal. One started by a
+    process that ignores SIGINT, as a shell script's background jobs do, ignores
+    it too: a test run started that way would wait for the agent in vain."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return await asyncio.create_subprocess_exec(*argv, **options)
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+async def test_ctrl_c_reaches_the_agent_of_a_run_that_ignores_it() -> None:
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        proc = await start_interruptible(
+            sys.executable,
+            "-c",
+            "import signal; print(signal.getsignal(signal.SIGINT) is signal.default_int_handler)",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN  # the run's own is back
+        out, _ = await asyncio.wait_for(proc.communicate(), WAIT)
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert out.decode().strip() == "True"
+
+
 class Quickstart:
     def __init__(self, cluster: Cluster, home: Path) -> None:
         self.cluster = cluster
@@ -239,7 +266,7 @@ class Quickstart:
     async def run_agent(self, node: HostedNode) -> None:
         (block,) = PYTHON.findall(README.read_text(encoding="utf-8"))
         (self.home / "bob.py").write_text(block, encoding="utf-8")
-        self.agent = await asyncio.create_subprocess_exec(
+        self.agent = await start_interruptible(
             sys.executable,
             "-u",
             "bob.py",
