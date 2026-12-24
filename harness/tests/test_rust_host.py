@@ -23,6 +23,7 @@ from agentconnect.adapter import (
     Sender,
 )
 from agentconnect.callback import CallbackAdapter
+from agentconnect_harness import rust_node
 from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
@@ -33,7 +34,7 @@ from agentconnect_harness.cluster import (
     verify,
 )
 from agentconnect_harness.limits import UPDATE_AFTER_SECS
-from agentconnect_harness.rust_node import ApiCallError, RustNode
+from agentconnect_harness.rust_node import ApiCallError, RustNode, socket_request
 
 
 async def test_the_rust_node_runs_on_the_clusters_clock(cluster: Cluster) -> None:
@@ -1160,3 +1161,28 @@ async def test_a_stop_after_a_cancelled_one_ends_once_the_rust_node_has_stopped(
     assert _lock_free(a.data_dir)
     await a.native.stop()  # a stopped node's: nothing to wait for
     await asyncio.wait_for(a.proxy.wait_no_sessions(), 10)
+
+
+async def test_a_wait_for_the_relay_asks_again_after_a_reset(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The node closes a connection whose request doesn't come within 2 s. A
+    test process that stalled longer is told of a reset, which says nothing
+    of the node: the wait asks again. No other request is sent twice."""
+    a = await cluster.node("a")
+    asked = 0
+
+    async def reset_once(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+        nonlocal asked
+        asked += 1
+        if asked == 1:
+            raise ConnectionResetError
+        return await socket_request(*args, **kwargs)
+
+    monkeypatch.setattr(rust_node, "socket_request", reset_once)
+    await a.connected()
+    assert asked == 2
+    asked = 0
+    with pytest.raises(ConnectionResetError):
+        await a.api("POST", "/v0/groups", {})
+    assert asked == 1
