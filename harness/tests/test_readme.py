@@ -8,7 +8,10 @@ test owns the environment, so a few lines are interpreted, not executed:
   and sets the same variables to its own values (the variables the README
   exports must be the ones it sets);
 * ``agentconnect daemon run ...``: starts that actor's daemon in-process, on
-  the harness relay, with the local API on its Unix socket.
+  the harness relay, with the local API on its Unix socket and the adapters
+  that the actor's config file lists;
+* ``uv run ... bob.py``: runs the README's Python block with the workspace's
+  SDK, in the background.
 
 Every other line runs in bash as the actor, with ``<url>`` replaced by the
 last invite URL printed, ``<request_id>`` by the actor's pending approval
@@ -19,14 +22,15 @@ background, as in a separate terminal; the actor's next step waits for them.
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import os
 import random
 import re
 import shutil
+import signal
 import sys
 import tempfile
+import tomllib
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,10 +41,9 @@ import pytest_asyncio
 import typer.main
 
 from agentconnect.cli import app
-from agentconnect_harness.cluster import WAIT, Cluster
+from agentconnect_harness.cluster import WAIT, Cluster, advance_until
 from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.relay import REPO, RelayProcess
-from agentconnect_sdk import AgentConnect, Group
 
 README = REPO / "README.md"
 MARKER = re.compile(r"^<!-- runnable: ([a-z]+) -->$")
@@ -49,7 +52,10 @@ EXPORT = re.compile(r"^export (AC_[A-Z_]+)=")
 PLACEHOLDER = re.compile(r"<(url|request_id|group)>")
 INVITE_URL = re.compile(r"https?://\S+/i/[A-Za-z0-9_-]+#\S+")
 DAEMON = "agentconnect daemon run"
-README_ENV = {"AC_RELAY_URL", "AC_DATA_DIR"}
+CONFIG = re.compile(r"^echo '[^']+' > (alice|bob)\.toml$")
+AGENT = re.compile(r"^uv run --no-project --with agentconnect-sdk==\S+ bob\.py$")
+PYTHON = re.compile(r"```python\n(.*?)```", re.DOTALL)
+README_ENV = {"AC_RELAY_URL", "AC_DATA_DIR", "AC_CONFIG"}
 # CLI commands the quickstart may use (docs/cli.md).
 KNOWN = {"daemon", "invite", "accept", "approvals", "groups", "verify", "send", "status"}
 # Commands that block until another actor acts: accept waits for the
@@ -133,26 +139,6 @@ def test_parser_reads_markers_continuations_and_comments() -> None:
     ]
 
 
-def test_the_embedded_snippet_uses_the_sdk_as_it_is() -> None:
-    """The README's embedded-agent block compiles (with top-level await, as
-    in ``python -m asyncio``) and calls only what the SDK has."""
-    text = README.read_text(encoding="utf-8")
-    (block,) = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
-    code = compile(block, "README.md", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-    assert "embedded" in code.co_names
-    tree = ast.parse(block)
-    called = {
-        node.func.attr
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-    }
-    assert called <= {"embedded", "create_group", "invite", "reply", "serve"}
-    assert {"embedded", "serve"} <= called
-    assert all(hasattr(AgentConnect, name) for name in ("embedded", "create_group", "serve"))
-    assert hasattr(Group, "invite")
-    assert hasattr(Group, "reply")
-
-
 @pytest.mark.parametrize(
     "text",
     ["<!-- runnable: a -->\ntext\n", "<!-- runnable: a -->\n```sh\nls\n", "<!-- runnable: a -->"],
@@ -176,7 +162,7 @@ def test_readme_quickstart_is_well_formed() -> None:
         assert {m.group(1) for line in mine if (m := EXPORT.match(line))} == README_ENV
         started = next(i for i, line in enumerate(mine) if line.startswith(DAEMON))
         for i, line in enumerate(mine):
-            if EXPORT.match(line):
+            if EXPORT.match(line) or CONFIG.match(line) or AGENT.match(line):
                 continue
             assert line.startswith("agentconnect "), line
             assert line.split()[1] in known, line
@@ -231,16 +217,53 @@ class Quickstart:
         self.url: str | None = None
         self.sent: list[str] = []
         self.pending: dict[str, asyncio.Task[None]] = {}
+        self.agent: asyncio.subprocess.Process | None = None
 
     async def start(self, actor: str) -> None:
-        self.nodes[actor] = await self.cluster.hosted(actor, auto_approve=False)
+        listed: list[str] = []
+        if (config := self.config(actor)).exists():
+            daemon = tomllib.loads(config.read_text(encoding="utf-8"))["daemon"]
+            # Cleaning up deletes the data directory, and the keys with it.
+            assert daemon.pop("keystore") == "file"
+            listed = [str(a) for a in daemon.pop("adapters", [])]
+            assert not daemon
+        self.nodes[actor] = await self.cluster.hosted(
+            actor,
+            auto_approve=False,
+            **({"default_adapter": "none", "adapters": tuple(listed)} if listed else {}),
+        )
+
+    def config(self, actor: str) -> Path:
+        return self.home / f"{actor}.toml"
+
+    async def run_agent(self, node: HostedNode) -> None:
+        (block,) = PYTHON.findall(README.read_text(encoding="utf-8"))
+        (self.home / "bob.py").write_text(block, encoding="utf-8")
+        self.agent = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-u",
+            "bob.py",
+            cwd=self.home,
+            env=self.env(node),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    async def agent_prints(self) -> str:
+        """The agent's first line. The clock moves on meanwhile: a message that came
+        before the agent listened is handed over at the daemon's next try."""
+        assert self.agent is not None
+        assert self.agent.stdout is not None
+        line = asyncio.ensure_future(self.agent.stdout.readline())
+        await advance_until(self.cluster.advance, 11, line.done)
+        return line.result().decode().strip()
 
     def env(self, node: HostedNode) -> dict[str, str]:
         bin_dir = str(Path(sys.executable).parent)
         return {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             "HOME": str(self.home),
-            "AC_CONFIG": str(self.home / "absent.toml"),
+            "AC_CONFIG": str(self.config(node.name)),
             "AC_DATA_DIR": str(node.config.data_dir),
             "AC_RELAY_URL": node.config.relay_url,
             "AC_RELAY_HOST": node.config.relay_host,
@@ -287,10 +310,17 @@ class Quickstart:
         if EXPORT.match(step.line):
             return
         await self.wait_for(step.actor)
+        if (m := CONFIG.match(step.line)) is not None:
+            assert m.group(1) == step.actor
+            await self.shell(step, step.line, {"PATH": os.environ.get("PATH", "")})
+            return
         if step.line.startswith(DAEMON):
             await self.start(step.actor)
             return
         node = self.nodes[step.actor]
+        if AGENT.match(step.line):
+            await self.run_agent(node)
+            return
         line = await self.fill(node, step.line)
         if line.split()[0] == "agentconnect" and line.split()[1] in BACKGROUND:
             self.pending[step.actor] = asyncio.create_task(self.execute(step, node, line))
@@ -304,7 +334,7 @@ class Quickstart:
         if task is not None:
             await task
 
-    async def execute(self, step: Step, node: HostedNode, line: str) -> None:
+    async def shell(self, step: Step, line: str, env: dict[str, str]) -> str:
         proc = await asyncio.create_subprocess_exec(
             "bash",
             "-euo",
@@ -312,7 +342,7 @@ class Quickstart:
             "-c",
             line,
             cwd=self.home,
-            env=self.env(node),
+            env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -320,6 +350,10 @@ class Quickstart:
         out, err = await asyncio.wait_for(proc.communicate(YES), COMMAND_TIMEOUT)
         text = out.decode()
         assert proc.returncode == 0, f"{step.actor}: {step.line}\n{text}\n{err.decode()}"
+        return text
+
+    async def execute(self, step: Step, node: HostedNode, line: str) -> None:
+        text = await self.shell(step, line, self.env(node))
         if (m := INVITE_URL.search(text)) is not None:
             self.url = m.group(0)
         if line.split()[:2] == ["agentconnect", "send"]:
@@ -333,6 +367,9 @@ class Quickstart:
     async def close(self) -> None:
         for task in self.pending.values():
             task.cancel()
+        if self.agent is not None and self.agent.returncode is None:
+            self.agent.kill()
+            await self.agent.communicate()
 
 
 async def test_runner_drives_the_cli_against_harness_daemons(
@@ -372,8 +409,12 @@ async def test_readme_quickstart_runs(readme_cluster: Cluster, shortdir: Path) -
         alice, bob = qs.nodes["alice"], qs.nodes["bob"]
         gid = await qs.group_of(alice)
         assert await qs.group_of(bob) == gid
-        texts = await bob.wait_texts(gid, 1)
-        assert "Hello from Alice" in texts
+        assert await qs.agent_prints() == "Hello from Alice"
+        assert "Hello from Bob's agent" in await alice.wait_texts(gid, 1)
+        assert qs.agent is not None
+        qs.agent.send_signal(signal.SIGINT)  # Ctrl+C
+        _, err = await asyncio.wait_for(qs.agent.communicate(), WAIT)
+        assert err.decode().rstrip().endswith("KeyboardInterrupt")
         for node in (alice, bob):
             members = (await node.api("GET", f"/v0/groups/{gid}"))["members"]
             assert all(m["verified"] for m in members if not m["self"]), members

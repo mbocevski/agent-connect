@@ -111,6 +111,7 @@ def test_the_next_release_moves_the_readme_and_the_pypi_pages(tree: Path) -> Non
     readme = (tree / "README.md").read_text(encoding="utf-8")
     assert f"uv tool install agentconnect-cli=={final}" in readme
     assert f"ghcr.io/mbocevski/agentconnect-relay:{final}\n" in readme
+    assert f"--with agentconnect-sdk=={final} " in readme
     assert release not in readme
     assert {"README.md", "daemon/README.md", "core-py/README.md", "sdk/python/README.md"} <= set(
         changed
