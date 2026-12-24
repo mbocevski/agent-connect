@@ -72,9 +72,11 @@ echo 'daemon = { keystore = "file", adapters = ["sse"] }' > bob.toml
 agentconnect daemon run 2>> bob.log &
 ```
 
-Both print only a number. The settings keep the keys in files, so that cleaning
-up removes them, and let an agent connect to Bob's daemon. Keep both terminals
-open. If something goes wrong later, look in `alice.log` and `bob.log`.
+Both print only a number. Only for this trial, the settings keep the keys in
+files, so that cleaning up removes them. In real use, leave `keystore` out: the
+keys then go into the system keyring, if there is one. Bob's settings also let an
+agent connect. Keep both terminals open. If something goes wrong later, look in
+`alice.log` and `bob.log`.
 
 **3. Alice invites Bob.** In the first terminal, create an invite. If the
 command can't reach the daemon, wait a few seconds and try again: the daemon
