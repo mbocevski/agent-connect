@@ -487,6 +487,96 @@ async fn a_sleep_isnt_noted_as_online() {
     }
 }
 
+/// What came before a machine slept for days, but is handled only once it is
+/// awake, says that the relay was heard before the sleep, not after it: the
+/// end of the reconnect's drain, and a frame on a connection long up.
+#[tokio::test(flavor = "current_thread")]
+async fn what_came_before_a_sleep_isnt_noted_as_online_after_it() {
+    use crate::node::outbox::tests::{greeted, say};
+
+    for drained_before in [true, false] {
+        let clock = Arc::new(FakeClock::new(START));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let transport = Arc::new(transport.with_pings());
+        let (_dir, node, _group) = node_with(clock, Arc::clone(&timer), transport);
+        let node = Arc::new(node);
+        let databases = node.databases().unwrap();
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        let (_, relay) = incoming.recv().await.unwrap();
+        let mut relay = greeted(&node, relay).await;
+        let drained = serde_json::json!({"t": "drained"});
+        if drained_before {
+            say(&relay, &drained);
+            idle(&timer, &mut relay, 300).await;
+            assert!(node.link_drained());
+            say(&relay, &serde_json::json!({"t": "unknown"}));
+        } else {
+            settle().await;
+            say(&relay, &drained);
+        }
+        relay.traffic.add_received(1);
+        let asleep = node.now_secs() - i64::try_from(START.as_secs()).unwrap();
+        timer.advance(Duration::from_hours(8 * 24));
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(node.link_drained(), "nothing closed the link");
+        let noted = online_after_start(&databases);
+        assert!(
+            shortly_before(noted, asleep),
+            "drained before: {drained_before}, asleep at {asleep}: {noted}"
+        );
+        node.stop().await;
+    }
+}
+
+/// A node that keeps getting frames never has to ping, and its
+/// mailbox is noted as read all the same; also on a host that can't ping,
+/// where the link doesn't know when the relay was last heard.
+#[tokio::test(flavor = "current_thread")]
+async fn a_busy_node_notes_the_mailbox_as_it_goes() {
+    use crate::node::outbox::tests::{greeted, say};
+
+    for pings in [true, false] {
+        let clock = Arc::new(FakeClock::new(START));
+        let (transport, mut incoming) =
+            MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let transport = if pings {
+            transport.with_pings()
+        } else {
+            transport
+        };
+        let (_dir, node, _group) = node_with(clock, Arc::clone(&timer), Arc::new(transport));
+        let node = Arc::new(node);
+        let databases = node.databases().unwrap();
+        node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+        let (_, relay) = incoming.recv().await.unwrap();
+        let mut relay = greeted(&node, relay).await;
+        say(&relay, &serde_json::json!({"t": "drained"}));
+        for _ in 0..360 {
+            settle().await;
+            say(&relay, &serde_json::json!({"t": "unknown"}));
+            relay.traffic.add_received(1);
+            settle().await;
+            timer.advance(LOOK_EVERY);
+        }
+        settle().await;
+        assert!(relay.pings.try_recv().is_err(), "no need to ask");
+        let noted = online_after_start(&databases);
+        assert!(
+            (1800 - 90..=1800).contains(&noted),
+            "pings: {pings}: {noted}"
+        );
+        node.stop().await;
+        let late = if pings { 30 } else { 90 };
+        let noted = online_after_start(&databases);
+        assert!((1800 - late..=1800).contains(&noted), "the stop: {noted}");
+    }
+}
+
 /// A clean stop notes the mailbox as read, however long ago the last frame
 /// came; a second stop, its link down, notes nothing.
 #[tokio::test(flavor = "current_thread")]

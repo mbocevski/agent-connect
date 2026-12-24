@@ -25,7 +25,7 @@
 //! unacked), so the parked step has nothing to drop.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -258,8 +258,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(heard) = self.link.heard() else {
             return;
         };
-        let at = heard.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let at = i64::try_from(at.as_secs()).unwrap_or(i64::MAX);
+        let at = unix_secs(heard);
         {
             let mut noted = self.online_noted();
             if at <= *noted {
@@ -340,14 +339,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(())
     }
 
-    /// Note the mailbox as read now (`_note_online`): at most once a
+    /// Note the mailbox as read (`_note_online`): at most once a
     /// [`ONLINE_NOTE_SECS`] unless `force`d (a reconnect's drain completed).
+    /// Read until the relay was last heard, as in [`Self::note_heard`]: what
+    /// came before the machine slept may be handled only once it is awake.
+    /// Until now where the host can't tell.
     ///
     /// # Errors
     ///
     /// The store's failure.
     pub(super) fn note_online(&self, force: bool) -> Result<(), Failure> {
         let now = self.now_secs();
+        let heard = self.link.heard().map(unix_secs);
+        let now = heard.map_or(now, |at| at.min(now));
         {
             let mut noted = self.online_noted();
             if !force && now - *noted < ONLINE_NOTE_SECS {
@@ -357,6 +361,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         self.tx(|tx| kv::set(tx, LAST_ONLINE, &now.to_string()))
     }
+}
+
+/// `at` in unix seconds.
+fn unix_secs(at: SystemTime) -> i64 {
+    let at = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(at.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// The pass's host over the node.

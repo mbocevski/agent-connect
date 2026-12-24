@@ -705,12 +705,6 @@ impl Silence {
         *self = Self::new(self.traffic.clone(), now);
     }
 
-    /// Whether something came since the last look, and when that was: it came
-    /// after that, however long ago now.
-    fn heard(&self) -> Option<SystemTime> {
-        (self.traffic.received() != self.received).then_some(self.looked)
-    }
-
     /// Look at the connection, [`LOOK_EVERY`] after the last time.
     fn look(&mut self, now: SystemTime) -> Look {
         // The clock moved much further than the timer waited: the machine
@@ -737,6 +731,37 @@ impl Silence {
             return Look::Ping;
         }
         Look::Wait
+    }
+}
+
+/// When the relay was last heard ([`RelayLink::heard`]), from the bytes
+/// received at each look. Not part of [`Silence`], which every frame starts
+/// again: after a sleep, that would count what had arrived before it as heard
+/// at the wake-up, and on a busy connection it would find nothing new.
+struct Hearing {
+    traffic: Traffic,
+    /// The bytes received at the last look, and when that was.
+    received: u64,
+    looked: SystemTime,
+}
+
+impl Hearing {
+    fn new(traffic: Traffic, now: SystemTime) -> Self {
+        Self {
+            received: traffic.received(),
+            traffic,
+            looked: now,
+        }
+    }
+
+    /// Whether something came since the last look, and when that was: it came
+    /// after that, however long ago now. What has arrived is read before the
+    /// look, so nothing from before a sleep is left for the next one.
+    fn look(&mut self, now: SystemTime) -> Option<SystemTime> {
+        let received = self.traffic.received();
+        let heard = (received != self.received).then_some(self.looked);
+        (self.received, self.looked) = (received, now);
+        heard
     }
 }
 
@@ -841,8 +866,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     /// or the look before the one that found new bytes ([`LOOK_EVERY`]). An
     /// idle connection is pinged, so this stays within half a minute of now
     /// while the relay answers. A machine that slept wakes with its link
-    /// still up and this as it was, where the clock says days later. Where
-    /// the host can't ping it stays at the connect.
+    /// still up and this as it was, where the clock says days later. `None`
+    /// where the host can't ping, and before the first connect.
     #[must_use]
     pub fn heard(&self) -> Option<SystemTime> {
         self.link().heard
@@ -909,7 +934,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             link.outbound = Some(tx);
             link.draining = true;
             link.connections += 1;
-            link.heard = Some(self.timer.now());
+            link.heard = conn.traffic().map(|_| self.timer.now());
             link.connections
         };
         self.backoff
@@ -944,6 +969,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         let mut silence = traffic
             .clone()
             .map(|traffic| Silence::new(traffic, self.timer.now()));
+        let mut hearing = traffic
+            .clone()
+            .map(|traffic| Hearing::new(traffic, self.timer.now()));
         let look = || next_look(self.timer.as_ref());
         let mut due = std::pin::pin!(look());
         loop {
@@ -1016,10 +1044,11 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 // judged. Not while the engine is full, as nothing is read.
                 () = &mut due, if can_read && silence.is_some() => {
                     due.set(look());
-                    if let Some(at) = silence.as_ref().and_then(Silence::heard) {
+                    let now = self.timer.now();
+                    if let Some(at) = hearing.as_mut().and_then(|h| h.look(now)) {
                         self.link().heard = Some(at);
                     }
-                    match silence.as_mut().map(|s| s.look(self.timer.now())) {
+                    match silence.as_mut().map(|s| s.look(now)) {
                         Some(Look::Gone) => return Down::Silent,
                         Some(Look::Ping) => {
                             let wrote = self.wrote(traffic.as_ref(), kicked, stopped, conn.ping());
