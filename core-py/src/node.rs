@@ -184,7 +184,13 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
             )
         }
         // Why, with the file in place of "the database".
-        NodeError::Storage(old @ StorageError::RetiredSchema { found }) => {
+        NodeError::Storage(
+            old @ (StorageError::RetiredSchema { .. } | StorageError::RetiredKeys { .. }),
+        ) => {
+            let found = match old {
+                StorageError::RetiredSchema { found } => Some(*found),
+                _ => None,
+            };
             let path = dir.join(DAEMON_DB);
             let why = old
                 .to_string()

@@ -264,12 +264,29 @@ async def test_an_identity_leaves_a_directory_that_an_older_release_wrote(
     imported = provision.import_identity(new, provision.read_export(out), made["code"])
     assert imported["identity"] == made["identity"]
     await Runtime(new).stop()  # the new directory opens
-    # The lock's note names its last holder, and the refused start recorded
-    # which keystore it opened: the databases, the keys and the tokens stay.
+    # The lock's note names its last holder; nothing else changed or appeared.
     after = files()
-    assert after.pop("keystore-kind") == b"file\n"
     del after["daemon.lock"], before["daemon.lock"]
     assert after == before
+
+
+async def test_an_old_directory_without_its_keys_gives_no_new_identity_to_export(
+    tmp_path: Path,
+) -> None:
+    """Its keys in a keyring this session can't reach: neither the refused
+    start nor the export makes an identity up."""
+    old = Config(
+        relay_url="wss://relay.invalid", relay_host="", data_dir=tmp_path / "old", keystore="file"
+    )
+    await Runtime(old).stop()  # makes the databases; it never connects
+    (old.data_dir / "keystore-kind").unlink()
+    (old.data_dir / "keys").rename(tmp_path / "keyring")
+    with pytest.raises(SchemaTooOldError, match="aren't in key files") as e:
+        Runtime(old)
+    assert e.value.found is None
+    out = tmp_path / "id.export"
+    assert refusal(lambda: provision.export_identity(old, out)) == "no_identity"
+    assert not out.exists()
 
 
 # -- the CLI ---------------------------------------------------------------------------

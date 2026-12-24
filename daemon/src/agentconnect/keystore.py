@@ -97,7 +97,7 @@ class SchemaTooOldError(Exception):
     over. It wasn't changed, so 0.1.x can still open it. The message, the
     node's, says how to keep the identity."""
 
-    def __init__(self, message: str, found: int) -> None:
+    def __init__(self, message: str, found: int | None) -> None:
         super().__init__(message)
         self.found = found
 

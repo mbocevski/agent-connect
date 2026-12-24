@@ -82,8 +82,8 @@ create_exception!(
     SchemaTooOldError,
     PyRuntimeError,
     "A database was written by AgentConnect 0.1.x, which this runtime doesn't \
-     take over: `path` is the file, `found` its schema version. Nothing was \
-     written to it."
+     take over: `path` is the file, `found` its schema version (None if its key \
+     isn't where this start looks). Nothing was written to it."
 );
 
 create_exception!(

@@ -274,8 +274,11 @@ groups don't come along: ask for a new invite to each, and compare the short
 codes again. The old instance stays a member of its groups until it leaves with
 0.1.x or somebody removes it.
 
-A directory from 0.1.0a4 or earlier isn't recognised, because its database has
-no version number: don't start this version on one.
+If the message says that the keys aren't where this start looks for them, 0.1.x
+kept them in the system keyring and this session can't reach it, over SSH for
+example, or your `keystore` setting names key files. Run the export in a session
+that can reach the keyring, with `keystore` at `auto`. Before you import, compare
+the fingerprint that `identity export` prints with the one your contacts know.
 
 ## Commands
 

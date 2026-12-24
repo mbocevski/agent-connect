@@ -538,6 +538,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             keyring_usable,
             keyring,
         )?;
+        crate::data_dir::refuse_unrecorded(&keys, &config.data_dir)?;
         // Before anything is written: an identity made beside databases that
         // can't be opened would be a second one, which an export would take.
         if keys.db_key_is_missing()? {
@@ -608,9 +609,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         crate::tokens::remove_leftovers(&config.data_dir);
         let url = config.relay_ws().ok_or(NodeError::NoRelay)?;
         let rest_base = config.relay_http().ok_or(NodeError::NoRelay)?;
+        let dir: &Path = &config.data_dir;
         let identity = load_identity(keys.as_ref(), options.testing)?;
         let instance = load_instance(keys.as_ref(), &identity, options.testing, clock.as_ref())?;
-        let dir: &Path = &config.data_dir;
         load_db_key(keys.as_ref(), &[&dir.join(MLS_DB), &dir.join(DAEMON_DB)])?;
         // Before the databases: a refused token file releases the lock as a
         // failed database does.

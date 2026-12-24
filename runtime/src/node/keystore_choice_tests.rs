@@ -14,7 +14,7 @@ use crate::identity::{IdentityError, Seeded};
 use crate::platform::keystore_record::RECORD;
 use crate::platform::{
     Clock, DirectoryKeys, FakeClock, FileKeyStore, KeyStore, KeyStoreError, MemoryKeyStore,
-    NativeTransport, TokioTimer,
+    NativeTransport, StorageError, TokioTimer,
 };
 
 pub(super) type Native = Node<NativeTransport, TokioTimer>;
@@ -422,7 +422,12 @@ async fn databases_without_their_key_get_no_new_identity() {
     for kind in ["auto", "file"] {
         let refused = open(dir.path(), kind, false, &keyring).err().unwrap();
         assert!(
-            matches!(refused, NodeError::Identity(IdentityError::DbKeyMissing)),
+            matches!(
+                refused,
+                NodeError::Storage(StorageError::RetiredKeys {
+                    looked_in: "key files"
+                })
+            ),
             "{refused:?}"
         );
         assert_eq!(names(dir.path()), before, "{kind}");
@@ -460,4 +465,129 @@ fn looking_at_the_keys_writes_nothing() {
     assert_eq!(keys.kind(), "file");
     assert!(keys.get("identity").unwrap().is_none());
     assert_eq!(names(dir.path()), [RECORD]);
+}
+
+/// Every file in `dir` but the lock, whose note names its last holder.
+fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(at) = dirs.pop() {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if !path.ends_with(crate::data_dir::LOCK_FILE) {
+                found.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// The database of `dir`, whose key is in `keys`, at schema `version`, and
+/// the directory without a keystore record: as 0.1.x left it.
+fn as_an_old_release_left_it(dir: &Path, keys: &dyn KeyStore, version: i64) {
+    let raw = keys.get(crate::data_dir::DB_KEY).unwrap().unwrap();
+    let key = agentconnect_core::DbKey::from_bytes(&raw).unwrap();
+    crate::platform::SqlCipherStorage::open(
+        &dir.join(crate::data_dir::DAEMON_DB),
+        &key.derive(agentconnect_core::db::DAEMON_DB_INFO),
+    )
+    .unwrap()
+    .execute_batch(&format!("PRAGMA user_version = {version}"))
+    .unwrap();
+    std::fs::remove_file(dir.join(RECORD)).unwrap();
+}
+
+/// A data directory of 0.1.x is refused before anything is written: no
+/// keystore record appears. 0.1.0a1 to a4 stamped no version (0).
+#[tokio::test]
+async fn an_old_releases_directory_is_refused_with_nothing_written() {
+    for version in 0..4 {
+        for (usable, kind) in [(false, "file"), (true, "auto")] {
+            let dir = tempfile::tempdir().unwrap();
+            let keyring = Arc::new(MemoryKeyStore::new());
+            let node = open(dir.path(), kind, usable, &keyring).unwrap();
+            node.stop().await;
+            if usable {
+                as_an_old_release_left_it(dir.path(), keyring.as_ref(), version);
+            } else {
+                let keys = crate::platform::FileKeyStore::open(&dir.path().join("keys")).unwrap();
+                as_an_old_release_left_it(dir.path(), &keys, version);
+            }
+            let before = files(dir.path());
+            let refused = open(dir.path(), kind, usable, &keyring).err().unwrap();
+            assert!(
+                matches!(refused, NodeError::Storage(StorageError::RetiredSchema { found }) if found == version),
+                "{refused:?}"
+            );
+            assert_eq!(files(dir.path()), before, "{kind}, schema {version}");
+        }
+    }
+}
+
+/// Its keys in a keyring that this session can't reach: no second identity is
+/// made in key files, which an export would then take for the real one.
+#[tokio::test]
+async fn an_old_directory_whose_keyring_is_out_of_reach_gets_no_new_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    node.stop().await;
+    as_an_old_release_left_it(dir.path(), keyring.as_ref(), 2);
+    let before = files(dir.path());
+    let refused = open(dir.path(), "auto", false, &keyring).err().unwrap();
+    assert!(
+        matches!(
+            refused,
+            NodeError::Storage(StorageError::RetiredKeys {
+                looked_in: "key files"
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(files(dir.path()), before);
+    assert!(!dir.path().join("keys").exists());
+    // Within reach again, it is still recognised.
+    let refused = open(dir.path(), "auto", true, &keyring).err().unwrap();
+    assert!(
+        matches!(
+            refused,
+            NodeError::Storage(StorageError::RetiredSchema { found: 2 })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// This version's own directory that lost its record is no old one: it opens
+/// as the same identity, and the record is written again.
+#[tokio::test]
+async fn a_lost_record_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let node = open(dir.path(), "file", false, &keyring).unwrap();
+    let me = node.me();
+    node.stop().await;
+    std::fs::remove_file(dir.path().join(RECORD)).unwrap();
+    let node = open(dir.path(), "file", false, &keyring).unwrap();
+    assert_eq!(node.me(), me);
+    node.stop().await;
+    assert!(dir.path().join(RECORD).exists());
+}
+
+/// A database whose key is gone from the recorded keystore: refused before an
+/// identity is made beside it.
+#[tokio::test]
+async fn a_missing_database_key_makes_no_new_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let node = open(dir.path(), "file", false, &keyring).unwrap();
+    node.stop().await;
+    std::fs::remove_dir_all(dir.path().join("keys")).unwrap();
+    let refused = open(dir.path(), "file", false, &keyring).err().unwrap();
+    assert!(
+        matches!(refused, NodeError::Identity(IdentityError::DbKeyMissing)),
+        "{refused:?}"
+    );
+    assert!(!has_key_files(dir.path()));
 }

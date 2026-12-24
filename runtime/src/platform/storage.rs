@@ -62,6 +62,21 @@ pub enum StorageError {
         /// The file's version (`PRAGMA user_version`).
         found: i64,
     },
+    /// The file is from such a release ([`StorageError::RetiredSchema`]), by
+    /// its directory's missing keystore record, and its key isn't where this
+    /// start looks. Nothing was written, no key either: a new identity here
+    /// would be what an export takes.
+    #[error(
+        "the database was written by AgentConnect 0.1.x, and this version doesn't take it over. \
+         Its keys aren't in {looked_in}, where this start looks for them: they may be in an OS \
+         keyring that this session can't reach or that daemon.keystore rules out. Your data wasn't changed. To keep your identity, run \
+         `agentconnect identity export` in a session that reaches the keys, then import it into a \
+         new data directory at another path"
+    )]
+    RetiredKeys {
+        /// The keystore this start would open: `key files` or `the OS keyring`.
+        looked_in: &'static str,
+    },
     /// Part of a data directory is gone, or its database key is: the member
     /// can't go on, and rejoins (`vfs_data_dir`). Nothing was created.
     #[error("lost state: {0}")]

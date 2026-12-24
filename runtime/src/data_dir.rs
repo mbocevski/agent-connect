@@ -84,6 +84,45 @@ impl DataDir {
     }
 }
 
+/// Refuse a data directory of 0.1.x before anything is written to it, its
+/// keystore record and keys included. This version records the keystore
+/// (`keystore-kind`) before it makes a database, and 0.1.x never did: a
+/// database with content and no record is one of 0.1.x, whatever its version
+/// says (0.1.0a1 to a4 stamped none). One at a version of this release has
+/// only lost its record. Call it holding the data directory's lock.
+///
+/// # Errors
+///
+/// [`StorageError::RetiredSchema`]; [`StorageError::RetiredKeys`] if the
+/// database's key isn't among `keys`; or the keystore's or the database's
+/// failure.
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn refuse_unrecorded(
+    keys: &crate::platform::DirectoryKeys,
+    dir: &Path,
+) -> Result<(), crate::node::NodeError> {
+    let path = dir.join(DAEMON_DB);
+    let has_content = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+    if keys.is_recorded() || !has_content {
+        return Ok(());
+    }
+    let Some(raw) = keys.get(DB_KEY)? else {
+        return Err(StorageError::RetiredKeys {
+            looked_in: keys.place(),
+        }
+        .into());
+    };
+    let root = DbKey::from_bytes(&raw).map_err(backend)?;
+    let found = schema::version(&SqlCipherStorage::open(
+        &path,
+        &root.derive(DAEMON_DB_INFO),
+    )?)?;
+    if found < schema::FIRST_KEPT_VERSION {
+        return Err(StorageError::RetiredSchema { found }.into());
+    }
+    Ok(())
+}
+
 /// The data directory's lock file.
 pub const LOCK_FILE: &str = "daemon.lock";
 

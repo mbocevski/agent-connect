@@ -40,7 +40,7 @@ class SchemaTooNewError(RuntimeError):
 
 class SchemaTooOldError(RuntimeError):
     path: Path
-    found: int
+    found: int | None
 
 class IsolationError(ValueError): ...
 

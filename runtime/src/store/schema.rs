@@ -24,7 +24,7 @@ pub const SCHEMA_VERSION: i64 = 4;
 
 /// The first version of 0.2.0. A lower one is a database of 0.1.x
 /// ([`refuse_retired`]).
-const FIRST_KEPT_VERSION: i64 = 4;
+pub(crate) const FIRST_KEPT_VERSION: i64 = 4;
 
 /// The one-time reset of verified flags (SPEC §11.8): its kv marker.
 pub const SAS_RUN_MARKER: (&str, &str) = ("schema/sas_run", "1");

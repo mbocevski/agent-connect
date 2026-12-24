@@ -847,7 +847,8 @@ def test_python_exiting_with_a_test_node_open_stops_it_cleanly(tmp_path: Path) -
         check=False,
     )
     assert (done.returncode, done.stdout.strip()) == (0, "started"), done.stderr
-    with pytest.raises(ValueError, match="database key"):
+    # Its keys were in memory: the databases it left have no key.
+    with pytest.raises(ac.SchemaTooOldError, match="keys aren't in key files"):
         _open(data)
 
 
