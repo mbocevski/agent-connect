@@ -52,15 +52,17 @@ fn backend(e: impl std::fmt::Display) -> StorageError {
 
 impl DataDir {
     /// Opens the data directory `dir` with the keys in `keys`, as the Python
-    /// runtime opens it: a missing database is created (mode 0600), and an
-    /// older `daemon.sqlite3` is migrated to [`DAEMON_SCHEMA_VERSION`]
-    /// ([`schema::prepare`]). The daemon database comes first, so a
-    /// directory refused for its version is left as it was.
+    /// runtime opens it: a missing database is created (mode 0600), and a
+    /// `daemon.sqlite3` that isn't finished is brought to
+    /// [`DAEMON_SCHEMA_VERSION`] ([`schema::prepare`]). The daemon database
+    /// comes first, so a directory refused for its version is left as it was.
     ///
     /// # Errors
     ///
     /// - [`StorageError::UnknownSchema`] if `daemon.sqlite3` is at a newer
     ///   version than [`DAEMON_SCHEMA_VERSION`] (a downgrade since).
+    /// - [`StorageError::RetiredSchema`] if 0.1.x wrote it
+    ///   ([`schema::refuse_retired`]).
     /// - [`StorageError::WrongKey`] if `db_key` doesn't open the files.
     /// - [`StorageError::Backend`] if the key is missing, a file can't be
     ///   made, or the MLS store's migrations refuse the file.
@@ -70,6 +72,7 @@ impl DataDir {
         })?;
         let root = DbKey::from_bytes(&raw).map_err(backend)?;
         let daemon = SqlCipherStorage::create(&dir.join(DAEMON_DB), &root.derive(DAEMON_DB_INFO))?;
+        schema::refuse_retired(&daemon)?;
         schema::prepare(&daemon)?;
         let mls_path = dir.join(MLS_DB);
         private_file(&mls_path).map_err(backend)?;
@@ -79,6 +82,45 @@ impl DataDir {
         })?;
         Ok(Self { mls, daemon })
     }
+}
+
+/// Refuse a data directory of 0.1.x before anything is written to it, its
+/// keystore record and keys included. This version records the keystore
+/// (`keystore-kind`) before it makes a database, and 0.1.x never did: a
+/// database with content and no record is one of 0.1.x, whatever its version
+/// says (0.1.0a1 to a4 stamped none). One at a version of this release has
+/// only lost its record. Call it holding the data directory's lock.
+///
+/// # Errors
+///
+/// [`StorageError::RetiredSchema`]; [`StorageError::RetiredKeys`] if the
+/// database's key isn't among `keys`; or the keystore's or the database's
+/// failure.
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn refuse_unrecorded(
+    keys: &crate::platform::DirectoryKeys,
+    dir: &Path,
+) -> Result<(), crate::node::NodeError> {
+    let path = dir.join(DAEMON_DB);
+    let has_content = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+    if keys.is_recorded() || !has_content {
+        return Ok(());
+    }
+    let Some(raw) = keys.get(DB_KEY)? else {
+        return Err(StorageError::RetiredKeys {
+            looked_in: keys.place(),
+        }
+        .into());
+    };
+    let root = DbKey::from_bytes(&raw).map_err(backend)?;
+    let found = schema::version(&SqlCipherStorage::open(
+        &path,
+        &root.derive(DAEMON_DB_INFO),
+    )?)?;
+    if found < schema::FIRST_KEPT_VERSION {
+        return Err(StorageError::RetiredSchema { found }.into());
+    }
+    Ok(())
 }
 
 /// The data directory's lock file.

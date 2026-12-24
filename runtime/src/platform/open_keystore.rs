@@ -220,6 +220,16 @@ impl DirectoryKeys {
         self.kind
     }
 
+    /// [`DirectoryKeys::kind`] in words: `key files` or `the OS keyring`.
+    pub(crate) fn place(&self) -> &'static str {
+        named(self.kind)
+    }
+
+    /// Whether the data directory had a record when these keys were opened.
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.recorded
+    }
+
     /// The secret kept under `name`, if any. It writes nothing.
     ///
     /// # Errors

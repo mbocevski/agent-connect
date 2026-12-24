@@ -73,7 +73,7 @@ from agentconnect.cli_support import (
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirAccessError, DataDirLockedError, KeystoreError
-from agentconnect.runtime import SchemaTooNewError
+from agentconnect.runtime import SchemaTooNewError, SchemaTooOldError
 from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
 
 # Pretty tracebacks with locals would print envelopes, plaintext and secrets.
@@ -280,6 +280,9 @@ def daemon_run(
         except SchemaTooNewError as e:
             # A newer version migrated the data directory (a downgrade since).
             raise CliError("schema_too_new", f"refusing to start: {e}", EXIT_USAGE) from None
+        except SchemaTooOldError as e:
+            # 0.1.x wrote the data directory: left as it is.
+            raise CliError("schema_too_old", f"refusing to start: {e}", EXIT_USAGE) from None
         except (PermissionError, DataDirAccessError) as e:
             # Another user's data directory, or a token file others can read.
             raise CliError("not_private", f"refusing to start: {e}", EXIT_USAGE) from None

@@ -27,6 +27,7 @@ from agentconnect.cli_json import SCHEMAS
 from agentconnect.config import Config
 from agentconnect.keystore import DataDirLock, FileKeystore, KeystoreError
 from agentconnect.provision import ProvisionError
+from agentconnect.runtime import Runtime, SchemaTooOldError
 from agentconnect.shapes import conforms
 
 runner = CliRunner()
@@ -234,6 +235,58 @@ def test_an_export_file_is_read_up_to_the_limit(tmp_path: Path) -> None:
     big.write_bytes(b" " * (ac.MAX_IDENTITY_EXPORT_LEN + 1))
     assert refusal(lambda: provision.read_export(big)) == "bad_export"
     assert refusal(lambda: provision.read_export(tmp_path / "missing")) == "bad_export"
+
+
+async def test_an_identity_leaves_a_directory_that_an_older_release_wrote(
+    tmp_path: Path,
+) -> None:
+    """A start on it is refused and names this way out: the export must work
+    there, change neither database, and import into a new directory."""
+    old = Config(
+        relay_url="wss://relay.invalid", relay_host="", data_dir=tmp_path / "old", keystore="file"
+    )
+    await Runtime(old).stop()  # makes the databases; it never connects
+    db = ac.Database(str(old.data_dir / "daemon.sqlite3"), keys(old.data_dir).get("db_key") or b"")
+    db.execute_script("PRAGMA user_version = 2;")
+    db.close()
+    (old.data_dir / "keystore-kind").unlink()  # 0.1.x kept no such record
+
+    def files() -> dict[str, bytes]:
+        found = (p for p in old.data_dir.rglob("*") if p.is_file())
+        return {str(p.relative_to(old.data_dir)): p.read_bytes() for p in found}
+
+    before = files()
+    with pytest.raises(SchemaTooOldError, match="Your data wasn't changed"):
+        Runtime(old)
+    out = tmp_path / "id.export"
+    made = provision.export_identity(old, out)
+    new = old.with_overrides(data_dir=tmp_path / "new")
+    imported = provision.import_identity(new, provision.read_export(out), made["code"])
+    assert imported["identity"] == made["identity"]
+    await Runtime(new).stop()  # the new directory opens
+    # The lock's note names its last holder; nothing else changed or appeared.
+    after = files()
+    del after["daemon.lock"], before["daemon.lock"]
+    assert after == before
+
+
+async def test_an_old_directory_without_its_keys_gives_no_new_identity_to_export(
+    tmp_path: Path,
+) -> None:
+    """Its keys in a keyring this session can't reach: neither the refused
+    start nor the export makes an identity up."""
+    old = Config(
+        relay_url="wss://relay.invalid", relay_host="", data_dir=tmp_path / "old", keystore="file"
+    )
+    await Runtime(old).stop()  # makes the databases; it never connects
+    (old.data_dir / "keystore-kind").unlink()
+    (old.data_dir / "keys").rename(tmp_path / "keyring")
+    with pytest.raises(SchemaTooOldError, match="aren't in key files") as e:
+        Runtime(old)
+    assert e.value.found is None
+    out = tmp_path / "id.export"
+    assert refusal(lambda: provision.export_identity(old, out)) == "no_identity"
+    assert not out.exists()
 
 
 # -- the CLI ---------------------------------------------------------------------------
@@ -564,6 +617,31 @@ def test_an_import_goes_into_a_directory_that_holds_only_the_record(
     imported = provision.import_identity(target, data, made["code"])
     assert imported["identity"] == made["identity"]
     assert record.read_text() == "file\n"
+
+
+def test_an_import_that_cant_write_to_the_keyring_says_what_to_do(
+    source: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The directory keeps to the keyring, so naming key files there is
+    refused: the way out is the keyring unlocked, or another directory."""
+    data, made = exported(source, tmp_path)
+
+    class Locked:
+        kind = "keyring"
+
+        def holds(self, _name: str) -> bool:
+            return False
+
+        def put(self, _name: str, _secret: bytes) -> None:
+            msg = "keystore: keyring: the keyring is locked or unavailable"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(provision, "_open_keys", lambda _config: Locked())
+    with pytest.raises(ProvisionError) as e:
+        provision.import_identity(config(tmp_path / "replica"), data, made["code"])
+    assert e.value.code == "cannot_write"
+    assert "the keyring is locked or unavailable. Unlock the keyring" in e.value.message
+    assert 'another new data directory with keystore = "file"' in e.value.message
 
 
 def test_a_refused_import_records_no_keystore(source: Config, tmp_path: Path) -> None:

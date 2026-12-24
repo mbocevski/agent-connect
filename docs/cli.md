@@ -210,7 +210,10 @@ instance of its own, so you move the key, never the data directory:
    file and code; it finishes it. The import records in the data directory
    whether the keys went to the system keyring or to key files, and every
    start uses the same place. If they are in the keyring, a start in a session
-   that can't reach it, over SSH for example, is refused.
+   that can't reach it, over SSH for example, is refused. An import that fails
+   because the keyring is locked keeps to it too: open the keyring and import
+   again, or use another new data directory with `keystore = "file"` in the
+   config file.
 
 4. Start the runtime on the new data directory, and check that `agentconnect
    status` shows the fingerprint that the import printed. Then delete the
@@ -253,6 +256,38 @@ run both as the daemon's OS user, as the other human commands
 (`sudo -u agentconnect agentconnect identity export --out ... --config
 /etc/agentconnect/config.toml`): an import run as another user would write
 keys the daemon can't read.
+
+## A data directory from 0.1.x
+
+This version doesn't take over a data directory that 0.1.x wrote. The daemon,
+`agentconnect mcp` and an embedded agent refuse to start on one (exit 2,
+`schema_too_old`). They leave its database as it is, so 0.1.x can still open it.
+
+To keep your identity, export it from the old directory and import it into a new
+one at another path:
+
+```sh
+AC_DATA_DIR=~/.local/share/agentconnect agentconnect identity export --out agent.export
+AC_DATA_DIR=~/.local/share/agentconnect-new agentconnect identity import agent.export
+```
+
+Then set `daemon.data_dir` in `config.toml` to the new directory, or
+`AC_DATA_DIR` in your shell's start-up file, so that every command uses it. Your
+groups don't come along: ask for a new invite to each, and compare the short
+codes again. The old instance stays a member of its groups until it leaves with
+0.1.x or somebody removes it.
+
+If the message says that the keys aren't where this start looks for them, 0.1.x
+kept them in the system keyring and this session can't reach it, over SSH for
+example, or your `keystore` setting names key files. Run the export in a session
+that can reach the keyring, with `keystore` at `auto`. Before you import, compare
+the fingerprint that `identity export` prints with the one your contacts know.
+
+If the export says that the keyring and the key files each hold an identity,
+name the one with the right fingerprint: set `keystore` to `keyring` or `file`
+under `[daemon]` in a config file that has this directory as `data_dir`, and pass
+the file with `--config`. `agentconnect --agent <name>` reads no config file, so
+use `--config` instead of it here.
 
 ## Commands
 

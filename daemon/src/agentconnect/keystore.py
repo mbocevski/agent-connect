@@ -92,6 +92,16 @@ class SchemaTooNewError(Exception):
         self.found, self.known = found, known
 
 
+class SchemaTooOldError(Exception):
+    """AgentConnect 0.1.x wrote the file, and this version doesn't take it
+    over. It wasn't changed, so 0.1.x can still open it. The message, the
+    node's, says how to keep the identity."""
+
+    def __init__(self, message: str, found: int | None) -> None:
+        super().__init__(message)
+        self.found = found
+
+
 LOCK_HOLDERS = {"daemon": "a daemon", "embedded": "an embedded agent", "mcp": "an MCP server"}
 
 

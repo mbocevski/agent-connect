@@ -27,6 +27,7 @@ from agentconnect_sdk.errors import (
     PayloadError,
     ReplayError,
     SchemaTooNewError,
+    SchemaTooOldError,
     SignatureError,
     SkewError,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "PayloadError",
     "ReplayError",
     "SchemaTooNewError",
+    "SchemaTooOldError",
     "Sender",
     "SignatureError",
     "SkewError",

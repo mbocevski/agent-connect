@@ -33,6 +33,7 @@ from agentconnect.mcp.server import LineReader, call_tool, mcp_tools
 from agentconnect.mcp.session import Session
 from agentconnect.mcp.tools import BY_NAME, TOOLS, check_args, message_view
 from agentconnect.payloads import LEASE_SECS
+from agentconnect.runtime import Runtime
 from agentconnect.tokens import API_TOKEN_FILE
 
 ENV = {"HOME": "/home/u", "XDG_DATA_HOME": "/data"}
@@ -919,6 +920,25 @@ async def test_a_database_a_newer_version_migrated_is_a_clear_error(
     assert e.value.code == "schema_too_new"
     assert "schema version 9" in str(e.value)
     assert "run the newer version" in str(e.value)
+
+
+async def test_a_database_an_older_release_wrote_is_a_clear_error(tmp_path: Path) -> None:
+    """The real node refuses it, and the session says so as a tool error."""
+    tables = {
+        "relay": {"url": "wss://relay.invalid"},
+        "daemon": {"data_dir": str(tmp_path / "data"), "keystore": "file"},
+    }
+    config = config_from_tables(tables, False, tmp_path / "config.toml", {})
+    await Runtime(config).stop()  # makes the databases; it never connects
+    data = config.data_dir
+    db = ac.Database(str(data / "daemon.sqlite3"), (data / "keys" / "db_key").read_bytes())
+    db.execute_script("PRAGMA user_version = 2;")
+    db.close()
+    source = ConfigSource(tables, tmp_path / "config.toml", root_owned=False, environ={})
+    with pytest.raises(ToolError) as e:
+        await Session(config, FakeClock(), source=source).open()
+    assert e.value.code == "schema_too_old"
+    assert "identity export" in str(e.value)
 
 
 async def test_a_search_result_keeps_its_own_notice_ahead_of_the_general_one() -> None:

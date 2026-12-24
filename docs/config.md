@@ -32,6 +32,9 @@ or surrounding whitespace. An error about a URL shows its scheme, host and port
 only, or `<redacted>` when that part could hold a password or a token: the URL
 has an `@`, its host isn't a plain host and port, or a relay URL has a `%`.
 
+A `daemon.data_dir` that 0.1.x wrote is refused at the start, and its database is
+left as it is ([cli.md](cli.md#a-data-directory-from-01x)).
+
 ```toml
 [relay]
 url = "wss://relay.example.org"

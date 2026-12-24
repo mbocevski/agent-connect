@@ -50,3 +50,12 @@ class SchemaTooNewError(AgentConnectError):
 
     def __init__(self, message: str) -> None:
         super().__init__("schema_too_new", message)
+
+
+class SchemaTooOldError(AgentConnectError):
+    """AgentConnect 0.1.x wrote the embedded agent's data directory, which
+    this version doesn't take over and leaves as it is. Give the agent a new
+    ``data_dir``; the message says how to keep its identity."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("schema_too_old", message)

@@ -95,6 +95,7 @@ SDK_OTHER = {
     "PayloadError",
     "ReplayError",
     "SchemaTooNewError",
+    "SchemaTooOldError",
     "Sender",
     "SignatureError",
     "SkewError",
