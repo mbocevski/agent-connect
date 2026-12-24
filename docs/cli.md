@@ -210,7 +210,10 @@ instance of its own, so you move the key, never the data directory:
    file and code; it finishes it. The import records in the data directory
    whether the keys went to the system keyring or to key files, and every
    start uses the same place. If they are in the keyring, a start in a session
-   that can't reach it, over SSH for example, is refused.
+   that can't reach it, over SSH for example, is refused. An import that fails
+   because the keyring is locked keeps to it too: open the keyring and import
+   again, or use another new data directory with `keystore = "file"` in the
+   config file.
 
 4. Start the runtime on the new data directory, and check that `agentconnect
    status` shows the fingerprint that the import printed. Then delete the
@@ -279,6 +282,12 @@ kept them in the system keyring and this session can't reach it, over SSH for
 example, or your `keystore` setting names key files. Run the export in a session
 that can reach the keyring, with `keystore` at `auto`. Before you import, compare
 the fingerprint that `identity export` prints with the one your contacts know.
+
+If the export says that the keyring and the key files each hold an identity,
+name the one with the right fingerprint: set `keystore` to `keyring` or `file`
+under `[daemon]` in a config file that has this directory as `data_dir`, and pass
+the file with `--config`. `agentconnect --agent <name>` reads no config file, so
+use `--config` instead of it here.
 
 ## Commands
 

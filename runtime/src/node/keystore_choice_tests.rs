@@ -437,6 +437,23 @@ async fn databases_without_their_key_get_no_new_identity() {
     node.stop().await;
 }
 
+/// Either database with content needs the key; empty ones don't.
+#[test]
+fn either_database_with_content_needs_its_key() {
+    use crate::data_dir::{DAEMON_DB, DB_KEY, MLS_DB};
+    for db in [DAEMON_DB, MLS_DB] {
+        let dir = tempfile::tempdir().unwrap();
+        let look = || DirectoryKeys::open("file", dir.path()).unwrap();
+        std::fs::write(dir.path().join(db), "").unwrap();
+        assert!(!look().db_key_is_missing().unwrap(), "{db}");
+        std::fs::write(dir.path().join(db), "x").unwrap();
+        assert!(look().db_key_is_missing().unwrap(), "{db}");
+        let files = FileKeyStore::open(&dir.path().join("keys")).unwrap();
+        files.put(DB_KEY, b"placeholder").unwrap();
+        assert!(!look().db_key_is_missing().unwrap(), "{db}");
+    }
+}
+
 /// Looking at a directory's keys, as an export does, changes nothing in it.
 #[test]
 fn looking_at_the_keys_writes_nothing() {

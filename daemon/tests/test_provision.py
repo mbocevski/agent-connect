@@ -619,6 +619,31 @@ def test_an_import_goes_into_a_directory_that_holds_only_the_record(
     assert record.read_text() == "file\n"
 
 
+def test_an_import_that_cant_write_to_the_keyring_says_what_to_do(
+    source: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The directory keeps to the keyring, so naming key files there is
+    refused: the way out is the keyring unlocked, or another directory."""
+    data, made = exported(source, tmp_path)
+
+    class Locked:
+        kind = "keyring"
+
+        def holds(self, _name: str) -> bool:
+            return False
+
+        def put(self, _name: str, _secret: bytes) -> None:
+            msg = "keystore: keyring: the keyring is locked or unavailable"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(provision, "_open_keys", lambda _config: Locked())
+    with pytest.raises(ProvisionError) as e:
+        provision.import_identity(config(tmp_path / "replica"), data, made["code"])
+    assert e.value.code == "cannot_write"
+    assert "the keyring is locked or unavailable. Unlock the keyring" in e.value.message
+    assert 'another new data directory with keystore = "file"' in e.value.message
+
+
 def test_a_refused_import_records_no_keystore(source: Config, tmp_path: Path) -> None:
     data, _ = exported(source, tmp_path)
     target = config(tmp_path / "replica")

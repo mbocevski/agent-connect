@@ -270,7 +270,13 @@ def import_identity(config: Config, data: bytes, code: str) -> dict[str, Any]:
                     store.put("identity", identity.secret_bytes())
                 store.put("instance", instance.to_secret_bytes())
         except KeystoreError as e:
-            msg = f"can't write the keys in {config.data_dir}: {e}"
+            msg = f"can't write the keys of {config.data_dir}: {e}"
+            if store.kind == "keyring":
+                msg += (
+                    ". Unlock the keyring and import again, or import into another new data "
+                    'directory with keystore = "file" under [daemon] in the config file: this '
+                    "one keeps to the keyring"
+                )
             raise ProvisionError("cannot_write", msg) from None
     return {
         "identity": identity.id,
