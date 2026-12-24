@@ -71,6 +71,10 @@ pub(super) struct OutboxState {
     /// test to move the group on before the message is sealed.
     #[cfg(test)]
     pub(super) epoch_read: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Called each time a message's run is about to seal it, all its looks
+    /// at the group done.
+    #[cfg(test)]
+    before_seal: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl OutboxState {
@@ -80,6 +84,8 @@ impl OutboxState {
             sched: Mutex::new(Scheduler::new(Box::new(move || unit(&rng)))),
             #[cfg(test)]
             epoch_read: Mutex::new(None),
+            #[cfg(test)]
+            before_seal: Mutex::new(None),
         }
     }
 }
@@ -732,6 +738,10 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         if self.hit_any() {
             return Err(Stop::Transient);
         }
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.node.outbox.before_seal).as_ref() {
+            hook();
+        }
         let stopped = Mutex::new(None);
         let done = self.node.transact(None, |t| {
             let mut steps = Seal { app: self, t };
@@ -901,15 +911,19 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
 
     /// Sealed in the group's current epoch, read with the ciphertext under
     /// the one client lock. A group that a commit has just removed this
-    /// instance from seals nothing any more: no later try would.
+    /// instance from seals nothing any more: no later try would. Nor does
+    /// one where a leave came since the run looked for one: MLS would refuse.
     fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop> {
         let sealed = self.app.core(group_id, |client, g| {
             if !g.is_active() {
-                return Ok(None);
+                return Ok(Err(Stop::LeftMeanwhile));
             }
-            Ok(Some((g.seal(client, plaintext)?, g.epoch())))
-        })?;
-        sealed.ok_or(Stop::LeftMeanwhile)
+            if g.has_pending_proposals() {
+                return Ok(Err(Stop::ProposalPending));
+            }
+            Ok(Ok((g.seal(client, plaintext)?, g.epoch())))
+        });
+        sealed?
     }
 
     fn store_payload(&mut self, seq: i64, payload: &Json) -> Result<(), Stop> {
@@ -929,7 +943,9 @@ pub(super) mod tests {
     use crate::json_object;
     use crate::node::Queued;
     use crate::node::api::Caller;
-    use crate::node::group_timer::tests::{core_instance, core_peer, peer_leaving};
+    use crate::node::group_timer::tests::{
+        core_instance, core_peer, peer_about_to_leave, peer_leaving, take_leave,
+    };
     use crate::node::test_support::node_with;
     use crate::platform::{
         FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError,
@@ -1389,6 +1405,105 @@ pub(super) mod tests {
             [SqlValue::Text("queued".into()), SqlValue::Integer(0)]
         );
         assert_eq!(node.outbox_postponed().len(), 1);
+    }
+
+    /// A new member's leave comes just before the next seal, after the
+    /// message's run looked for one, in the group's epoch as it is now.
+    fn leave_before_the_next_seal(node: &Arc<Memory>, group: &str) {
+        let leave = Mutex::new(Some(peer_about_to_leave(node, group)));
+        let (weak, group) = (Arc::downgrade(node), group.to_owned());
+        *lock(&node.outbox.before_seal) = Some(Box::new(move || {
+            if let Some(leave) = lock(&leave).take() {
+                take_leave(&weak.upgrade().unwrap(), &group, &leave);
+            }
+        }));
+    }
+
+    /// A leave that comes between the look for one and the seal: the message
+    /// waits for its commit, as one that finds the leave does, and goes out
+    /// once, after it, with the clock not moved. Regression: it waited out a
+    /// backoff.
+    #[tokio::test]
+    async fn a_leave_just_before_the_seal_doesnt_put_the_message_off() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        leave_before_the_next_seal(&node, &group);
+        step(&node).await;
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+            "nothing sealed"
+        );
+        assert!(node.outbox_postponed().is_empty(), "no backoff");
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        let sent = drained(&node, &mut peer).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["kind"], "commit");
+        assert_eq!(sent[1]["msg_id"], msg_id.as_str());
+        assert_eq!(
+            sent[1]["epoch"].as_u64(),
+            sent[0]["epoch"].as_u64().map(|e| e + 1),
+            "in the epoch the commit made"
+        );
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+    }
+
+    /// The same for a message the relay refused for its epoch: the refused
+    /// envelope isn't kept, so it doesn't go out again after the commit.
+    #[tokio::test]
+    async fn a_leave_before_a_refused_message_is_sealed_again_drops_its_envelope() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        let relay = async {
+            next(&mut peer).await;
+            next_epoch(&node, &group);
+            leave_before_the_next_seal(&node, &group);
+            say(
+                &peer,
+                &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": 9}),
+            );
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+            "no envelope kept"
+        );
+        assert!(node.outbox_postponed().is_empty(), "no backoff");
+    }
+
+    /// A short-code message doesn't wait for the leave's commit: it fails,
+    /// as one that finds the leave does.
+    #[tokio::test]
+    async fn a_leave_just_before_the_seal_fails_a_short_code_message() {
+        let (_dir, node, group, _peer) = connected_to_peer().await;
+        let node = Arc::new(node);
+        let msg_id = queue(&node, &group);
+        leave_before_the_next_seal(&node, &group);
+        let epoch = App::new(&node).epoch(&group).unwrap();
+        write(
+            &node,
+            &format!(
+                "UPDATE outbox SET payload = json_set(payload, '$.sas', json('{{\"epoch\": {epoch}}}'))"
+            ),
+        );
+        let app = App::new(&node);
+        let seq = query(&node, "SELECT seq FROM outbox WHERE kind = 'app'");
+        let [[SqlValue::Integer(seq)]] = seq.iter().map(Vec::as_slice).collect::<Vec<_>>()[..]
+        else {
+            panic!("one row")
+        };
+        let queued = app.outbox_row(*seq).unwrap().unwrap();
+        let stored = app.group(&group).unwrap().unwrap();
+        let ran = crate::send::run_app(&app, &queued, stored).await;
+        assert!(
+            matches!(&ran, Ok(Ran::Failed(code)) if code == "proposal_pending"),
+            "{ran:?}"
+        );
+        assert_eq!(row(&node, &msg_id)[1], SqlValue::Integer(0), "not sealed");
     }
 
     /// With nothing queued the worker waits until a row is queued; a store

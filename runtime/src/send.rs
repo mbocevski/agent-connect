@@ -139,7 +139,7 @@ pub trait SealTx {
     ///
     /// # Errors
     ///
-    /// The core's.
+    /// The core's; [`Stop::ProposalPending`] if a leave waits for its commit.
     fn seal(&mut self, group_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, u64), Stop>;
 
     /// Store the row's payload, its envelope included.
@@ -504,9 +504,9 @@ fn check_sealable<H: AppHost + ?Sized>(
     Ok(None)
 }
 
-/// How many commits may merge just before a message is sealed, in one run,
-/// until the run puts it off. They aren't tries of the message: they never
-/// fail it.
+/// How many commits may merge, or leaves come, just before a message is
+/// sealed, in one run, until the run puts it off. They aren't tries of the
+/// message: they never fail it.
 const MAX_OVERTAKEN: u32 = 8;
 
 /// Seal and send an application message's row (`_run_app`).
@@ -562,7 +562,15 @@ pub async fn run_app<H: AppHost + ?Sized>(
                     .ok_or_else(|| Stop::Error("inner".into()))?;
                 tx.freshness_seal(&mut inner, epoch);
                 set(&mut p, "inner", inner.clone());
-                let (ct, sealed_in) = tx.seal(&group_id, &canonical(&inner))?;
+                let (ct, sealed_in) = match tx.seal(&group_id, &canonical(&inner)) {
+                    Err(Stop::ProposalPending) => {
+                        // A leave came since the run looked for one. Nothing
+                        // is sealed or stored, and the next look finds it.
+                        moved = true;
+                        return Err(Stop::Transient);
+                    }
+                    sealed => sealed?,
+                };
                 if sealed_in != epoch {
                     // A commit merged since the epoch was read: the floor's
                     // and the beacon's fills name the old one. Nothing is
@@ -594,8 +602,9 @@ pub async fn run_app<H: AppHost + ?Sized>(
             if moved {
                 overtaken += 1;
                 if overtaken < MAX_OVERTAKEN {
-                    // Nothing is in the way: at once, in the new epoch, with
-                    // the group as it is now, as a new run would read it.
+                    // At once, with the group as it is now, as a new run
+                    // would read it: sealed in the new epoch, unless a leave
+                    // is in the way.
                     let now = host.group(&group.group_id)?;
                     let Some(now) = now.filter(|g| g.status == "active") else {
                         return Ok(Ran::Failed("failed".into()));

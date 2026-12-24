@@ -543,6 +543,30 @@ pub(super) mod tests {
         node: &Node<T, M>,
         group: &str,
     ) {
+        take_leave(node, group, &peer_about_to_leave(node, group));
+    }
+
+    /// This instance's core takes `leave`, a peer's proposal.
+    pub(in crate::node) fn take_leave<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        leave: &[u8],
+    ) {
+        let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let mut g = client.load_group(&gid).unwrap().unwrap();
+        g.process(&client, leave).unwrap();
+        assert!(g.has_pending_proposals());
+    }
+
+    /// A peer that joins the group's core through an invite of this
+    /// instance's, then proposes its leave: the proposal, for
+    /// [`take_leave`] in the same epoch.
+    pub(in crate::node) fn peer_about_to_leave<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+    ) -> Vec<u8> {
         use agentconnect_core::group::Client;
         use agentconnect_core::invite::InviteMeta;
         use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
@@ -578,9 +602,7 @@ pub(super) mod tests {
         let mut theirs = joiner
             .join_from_wrapped_welcome(invite.secret(), &expected, out.welcome.as_ref().unwrap())
             .unwrap();
-        let leave = theirs.propose_leave(&joiner).unwrap();
-        g.process(&client, &leave).unwrap();
-        assert!(g.has_pending_proposals());
+        theirs.propose_leave(&joiner).unwrap()
     }
 
     /// The pass commits another member's pending leave once this instance
