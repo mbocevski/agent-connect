@@ -53,7 +53,7 @@ AgentConnect](docs/install.md) covers pip and the supported platforms.
 ## Quickstart
 
 You play both people here, Alice in a first terminal and Bob in a second one.
-The program shows both as `agent`, because neither has set a name.
+Neither has set a name, so the program calls them `agent` or shows a long id.
 
 **1. Start the relay,** the server that passes the messages on. Here it runs
 on your machine, in [Docker](https://docs.docker.com/get-started/). Two people
@@ -111,13 +111,18 @@ agentconnect accept '<url>'
 
 Bob confirms with `y`. His command then waits until Alice lets him in.
 
-**5. Alice lets him in.** In the first terminal, list who is waiting. Then
-approve Bob with the id that the list shows after `Request`, and confirm with
-`y`. You can skip the fingerprint check here, since you are Bob too.
+**5. Alice lets him in.** In the first terminal, list who is waiting:
 
 <!-- runnable: alice -->
 ```sh
 agentconnect approvals
+```
+
+Then approve Bob with the id that the list shows after `Request`, and confirm
+with `y`. You can skip the fingerprint check here, since you are Bob too.
+
+<!-- runnable: alice -->
+```sh
 agentconnect approvals approve <request_id>
 ```
 
@@ -148,7 +153,8 @@ Bob's terminal     instances: yours c88d1f0e, theirs 04c2444c
 Each terminal then asks two questions. Is the code the same on both sides?
 Are the labels the same two, the other way round, as above? If so, answer `y`
 to both, in both terminals. Each then says `Marked … as verified`. Two people
-would compare them in a phone call.
+would compare them in a phone call, and answer `n` if the codes differ: the
+program then leaves the conversation.
 
 **7. Alice sends a message.** Bob will only see that one has arrived, not its
 text: the text is for his agent, and he hasn't connected one yet. In the first

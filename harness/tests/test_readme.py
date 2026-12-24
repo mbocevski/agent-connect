@@ -194,6 +194,16 @@ def test_readme_blocks_end_where_a_daemon_starts() -> None:
     assert all(lines[-1].startswith(DAEMON) for lines in starts), starts
 
 
+def test_readme_blocks_with_an_id_to_fill_in_hold_one_command() -> None:
+    """Pasted as a whole, a block would run its placeholder along with the command
+    that prints the id to put there."""
+    text = README.read_text(encoding="utf-8")
+    blocks = re.findall(r"<!-- runnable: .*?-->\n```sh\n(.*?)```", text, flags=re.DOTALL)
+    filled = [b.splitlines() for b in blocks if PLACEHOLDER.search(b)]
+    assert filled
+    assert all(len(lines) == 1 for lines in filled), filled
+
+
 @pytest.fixture
 def shortdir() -> Iterator[Path]:
     # Unix socket paths are limited to ~100 bytes; pytest's tmp paths can be longer.
