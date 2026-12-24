@@ -161,6 +161,7 @@ async def test_an_envelope_whose_id_is_no_id_is_dropped_and_acked(
     await a.send(gid, {"text": "from a"})
     await b.adapter.wait_for(lambda: b.adapter.texts(gid) == ["from a"])
     await b.idle()
+    await b.wait(lambda: len(acks) >= len(odd))  # an ack may still be on its way
     assert acks[: len(odd)] == planted_ids
     assert logins == []
     told = b.adapter.of_type("relay_misbehaviour")
