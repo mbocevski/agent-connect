@@ -978,6 +978,23 @@ async def test_labels_for_a_forgotten_run_without_a_code_never_leave(
     await refused_and_stays(a, gid, run_id)
 
 
+# The Python runtime forgets it only when something else wakes its timer.
+@pytest.mark.hosts("rust")
+async def test_an_ended_run_is_forgotten_after_a_commit_too(
+    cluster: Cluster, advance: Advance
+) -> None:
+    """A commit that wakes the SAS timer between a run's end and the time it
+    is forgotten doesn't make the timer lose that time."""
+    (a, b), gid = await cluster.group(2)
+    run_id = await sent_out(a, gid, b)
+    await act(a, gid, run_id, "cancel")
+    epoch = a.epoch(gid)
+    await committed(a, gid)
+    await cluster.settle(gid, epoch + 1)
+    await advance(FORGOTTEN)
+    await a.wait(lambda: forgotten(a, gid, run_id))
+
+
 async def test_labels_naming_another_groups_run_never_leave(
     cluster: Cluster, advance: Advance
 ) -> None:

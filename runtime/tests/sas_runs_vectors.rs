@@ -6,7 +6,8 @@
 //! arguments, in the same order (the core's answers are replayed from the
 //! recording), and so are the random ids drawn, the messages queued and
 //! the events told (their JSON text byte for byte), and the rows of the
-//! SAS tables after each step. The Python side is
+//! SAS tables after each step. Only when the timer's pass is due again
+//! differs in places ([`FORGET_DUE`]). The Python side is
 //! `daemon/tests/test_sas_vectors.py`.
 
 use std::collections::VecDeque;
@@ -23,6 +24,51 @@ use agentconnect_runtime::store::{MemberRow, Store};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+/// Where the runtime differs: the Python's timer leaves out when an ended run
+/// is to be forgotten, 1800 s after it started, so it can sleep past that
+/// time. The scenario and step of each pass that answers this time instead of
+/// the recorded one (none, or later), and when the run started, in seconds
+/// after the scenarios' start.
+const FORGET_DUE: [(usize, usize, i64); 20] = [
+    (2, 2, 0),
+    (4, 10, 0),
+    (4, 15, 0),
+    (4, 22, 0),
+    (4, 27, 0),
+    (6, 18, 0),
+    (6, 27, 600),
+    (7, 16, 0),
+    (7, 17, 0),
+    (8, 14, 0),
+    (11, 29, 0),
+    (11, 34, 0),
+    (12, 34, 0),
+    (13, 19, 0),
+    (13, 21, 0),
+    (18, 9, 0),
+    (19, 9, 0),
+    (22, 6, 600),
+    (44, 5, 0),
+    (50, 21, 0),
+];
+
+/// When the scenarios start, and how long after its start a run is forgotten.
+const START: i64 = 1_735_689_600;
+const FORGOTTEN_AFTER: i64 = 1800;
+
+/// What step `i` of scenario `n` answers: as recorded, but for [`FORGET_DUE`].
+fn answered(n: usize, i: usize, recorded: &Value) -> Value {
+    let Some((.., started)) = FORGET_DUE.iter().find(|(s, at, _)| (*s, *at) == (n, i)) else {
+        return recorded.clone();
+    };
+    let due = START + started + FORGOTTEN_AFTER;
+    assert!(
+        recorded.as_i64().is_none_or(|at| at > due),
+        "scenario {n} step {i}: recorded as due at {recorded}, before {due}"
+    );
+    due.into()
+}
 
 const TABLES: [(&str, &str); 3] = [
     ("sas_answered", "group_id, epoch, commitment"),
@@ -556,7 +602,7 @@ fn replay<'v>(
                 Ok((result, calls, tables(host.tx)))
             })
             .unwrap();
-        assert_eq!(result, st["result"], "{at}: result");
+        assert_eq!(result, answered(n, i, &st["result"]), "{at}: result");
         assert_eq!(Value::from(calls), st["calls"], "{at}: calls");
         assert_eq!(rows, expected, "{at}: tables");
     }
