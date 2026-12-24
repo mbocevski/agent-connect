@@ -5,11 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
+use agentconnect_core::db::DAEMON_DB_INFO;
+use agentconnect_core::provider::DbKey;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
 use agentconnect_runtime::store::queue::{self, Audience};
+use agentconnect_runtime::store::schema::{SAS_RESET_NOTICE, SAS_RUN_MARKER};
 use agentconnect_runtime::store::{Store, events, groups, inbox, kv, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,10 +36,15 @@ fn open() -> (tempfile::TempDir, Store<SqlCipherStorage>) {
     for name in ["mls.sqlite3", "daemon.sqlite3"] {
         std::fs::copy(testdata("data-dir").join(name), dir.path().join(name)).unwrap();
     }
+    let store = Store::new(start(dir.path()).unwrap());
+    (dir, store)
+}
+
+/// The daemon database in `dir`, opened as a start of the node opens it.
+fn start(dir: &Path) -> Result<SqlCipherStorage, StorageError> {
     let keys = MemoryKeyStore::new();
     keys.put(DB_KEY, &Sha256::digest(DB_KEY_LABEL)).unwrap();
-    let data = DataDir::open(dir.path(), &keys).unwrap();
-    (dir, Store::new(data.daemon))
+    DataDir::open(dir, &keys).map(|data| data.daemon)
 }
 
 fn columns(store: &Store<SqlCipherStorage>, table: &str) -> Vec<String> {
@@ -190,6 +198,56 @@ fn table_functions_compose_in_one_transaction() {
     assert!(group.is_some());
     assert_eq!(owner.len(), 1);
     assert_eq!(store.kv_get("phase2/seen").unwrap().as_deref(), Some("1"));
+}
+
+/// The one-time reset of verified flags (SPEC 11.8) and its marker are one
+/// transaction: a start cut off between them leaves neither, so the next one
+/// resets.
+#[test]
+fn a_reset_of_the_verified_flags_that_is_cut_off_is_done_at_the_next_start() {
+    let (dir, store) = open();
+    let gid = expected()["group_id"].as_str().unwrap().to_owned();
+    let run = |db: &SqlCipherStorage, sql: &str| {
+        db.transaction(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    };
+    let flags = |db: &SqlCipherStorage| {
+        db.transaction(|tx| {
+            let verified = members::of(tx, &gid)?.iter().filter(|m| m.verified).count();
+            let notice = kv::get(tx, SAS_RESET_NOTICE)?;
+            Ok((verified, kv::get(tx, SAS_RUN_MARKER.0)?, notice))
+        })
+        .unwrap()
+    };
+    // A database from before the marker, with a verified member, in which
+    // writing the marker fails.
+    let db = store.storage();
+    run(db, "UPDATE members SET verified = 1, verified_epoch = 3");
+    run(
+        db,
+        "DELETE FROM kv WHERE key IN ('schema/sas_run', 'notice/sas_reset')",
+    );
+    run(
+        db,
+        "CREATE TRIGGER cut_off BEFORE INSERT ON kv WHEN NEW.key = 'schema/sas_run' \
+         BEGIN SELECT RAISE(ABORT, 'cut off'); END",
+    );
+    let (verified, _, _) = flags(db);
+    assert!(verified > 0);
+    drop(store);
+
+    assert!(start(dir.path()).is_err());
+
+    let key = DbKey::from_bytes(&Sha256::digest(DB_KEY_LABEL))
+        .unwrap()
+        .derive(DAEMON_DB_INFO);
+    let db = SqlCipherStorage::open(&dir.path().join("daemon.sqlite3"), &key).unwrap();
+    assert_eq!(flags(&db), (verified, None, None));
+    run(&db, "DROP TRIGGER cut_off");
+    drop(db);
+
+    let db = start(dir.path()).unwrap();
+    let marked = Some(SAS_RUN_MARKER.1.to_owned());
+    assert_eq!(flags(&db), (0, marked, Some(verified.to_string())));
 }
 
 #[test]
