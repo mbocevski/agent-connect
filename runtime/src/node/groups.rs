@@ -525,6 +525,10 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
             .collect())
     }
 
+    fn members_followed(&self, group_id: &str) -> Result<Vec<MemberRow>, GroupError> {
+        PolicyHost::members(self, group_id)
+    }
+
     fn set_members(
         &self,
         group_id: &str,

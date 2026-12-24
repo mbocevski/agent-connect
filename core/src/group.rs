@@ -1678,7 +1678,25 @@ impl Group {
     /// [`Error::UnknownMember`], [`Error::NotPermitted`],
     /// [`Error::CommitPending`], or an MLS error.
     pub fn remove<S: Store>(&mut self, client: &Client<S>, identity: &str) -> Result<CommitOut> {
-        self.atomically(client, |g| g.remove_inner(client, identity))
+        self.atomically(client, |g| g.remove_inner(client, identity, false))
+    }
+
+    /// [`Group::remove`], and if this identity is the owner, the same commit
+    /// takes `admins` and `floor_moderator` away from every identity it
+    /// leaves with no instance (SPEC §9.2, "Departed roles"), so no epoch has
+    /// it gone and its role left. If `identity` has no instance any more but
+    /// still a role, the commit takes the role alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::remove`]; [`Error::UnknownMember`] only for an identity
+    /// with neither an instance nor a role this instance can take.
+    pub fn remove_and_drop_roles<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        identity: &str,
+    ) -> Result<CommitOut> {
+        self.atomically(client, |g| g.remove_inner(client, identity, true))
     }
 
     /// Commits the removal of the instances at `leaves` (leaf indices,
@@ -1696,7 +1714,22 @@ impl Group {
         client: &Client<S>,
         leaves: &[u32],
     ) -> Result<CommitOut> {
-        self.atomically(client, |g| g.remove_instances_inner(client, leaves))
+        self.atomically(client, |g| g.remove_instances_inner(client, leaves, false))
+    }
+
+    /// [`Group::remove_instances`] that takes roles as
+    /// [`Group::remove_and_drop_roles`] does: an identity that keeps an
+    /// instance keeps its roles.
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::remove_instances`].
+    pub fn remove_instances_and_drop_roles<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        leaves: &[u32],
+    ) -> Result<CommitOut> {
+        self.atomically(client, |g| g.remove_instances_inner(client, leaves, true))
     }
 
     /// Commits an Update of this instance's leaf (fresh HPKE keys; SPEC §3.1
@@ -1842,7 +1875,20 @@ impl Group {
     /// [`Error::NothingToCommit`] if none are pending, [`Error::CommitPending`],
     /// or an MLS error.
     pub fn commit_pending_proposals<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
-        self.atomically(client, |g| g.commit_pending_proposals_inner(client))
+        self.atomically(client, |g| g.commit_pending_proposals_inner(client, false))
+    }
+
+    /// [`Group::commit_pending_proposals`] that takes the roles of those
+    /// that leave as [`Group::remove_and_drop_roles`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::commit_pending_proposals`].
+    pub fn commit_pending_proposals_and_drop_roles<S: Store>(
+        &mut self,
+        client: &Client<S>,
+    ) -> Result<CommitOut> {
+        self.atomically(client, |g| g.commit_pending_proposals_inner(client, true))
     }
 
     /// Proposes this instance's own removal, as a `PrivateMessage` Remove
@@ -2922,7 +2968,43 @@ impl Group {
         )
     }
 
-    fn remove_inner<S: Store>(&mut self, client: &Client<S>, identity: &str) -> Result<CommitOut> {
+    /// The policy without the roles of `gone`, if it has no instance, and of
+    /// every identity that loses its last one with the leaves in `removed`
+    /// and the pending leaves; `None` if there are none, or this instance
+    /// isn't the owner's, who alone may change them. Any other identity
+    /// without an instance keeps its role: the owner may name a moderator
+    /// that hasn't joined yet.
+    fn roles_dropped<S: Store>(
+        &self,
+        client: &Client<S>,
+        removed: &BTreeSet<u32>,
+        gone: Option<&str>,
+    ) -> Result<Option<GroupPolicy>> {
+        let current = self.policy()?;
+        if current.role_of(client.instance.identity()) != Role::Owner {
+            return Ok(None);
+        }
+        let leaving = self.pending_leave_leaves()?;
+        let (go, stay): (Vec<MemberInfo>, Vec<MemberInfo>) = self
+            .members()?
+            .into_iter()
+            .partition(|m| removed.contains(&m.leaf_index) || leaving.contains(&m.leaf_index));
+        let keeps = |identity: &str| {
+            stay.iter().any(|m| m.identity == identity)
+                || !(gone == Some(identity) || go.iter().any(|m| m.identity == identity))
+        };
+        let mut new = current.clone();
+        new.admins.retain(|a| keeps(a));
+        new.floor_moderator = new.floor_moderator.filter(|m| keeps(m));
+        Ok((new != current).then_some(new))
+    }
+
+    fn remove_inner<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        identity: &str,
+        drop_roles: bool,
+    ) -> Result<CommitOut> {
         let own = self.mls.own_leaf_index();
         let leaves: Vec<LeafNodeIndex> = self
             .members()?
@@ -2930,9 +3012,25 @@ impl Group {
             .filter(|m| m.identity == identity && m.leaf_index != own.u32())
             .map(|m| LeafNodeIndex::new(m.leaf_index))
             .collect();
+        let policy = self.policy()?;
+        let me = client.instance.identity();
         if leaves.is_empty() {
-            return Err(Error::UnknownMember);
+            // Gone already, by another commit: its role may be left.
+            let holds = policy.admins.iter().any(|a| a == identity)
+                || policy.floor_moderator.as_deref() == Some(identity);
+            if !(drop_roles && holds && policy.role_of(me) == Role::Owner) || identity == me {
+                return Err(Error::UnknownMember);
+            }
         }
+        let new = if drop_roles {
+            self.roles_dropped(
+                client,
+                &leaves.iter().map(LeafNodeIndex::u32).collect(),
+                Some(identity),
+            )?
+        } else {
+            None
+        };
         // A leaf whose leave is pending goes by that proposal, which the
         // commit carries anyway, so every member reports it as a leave.
         let leaving = self.pending_leave_leaves()?;
@@ -2940,12 +3038,10 @@ impl Group {
             .into_iter()
             .filter(|l| !leaving.contains(&l.u32()))
             .collect();
-        let policy = self.policy()?;
-        let me = client.instance.identity();
         if identity != me && !leaves.is_empty() && !policy.may_remove(me) {
             return Err(Error::NotPermitted("this identity may not remove members"));
         }
-        let gce = self.commit_gce(client, None)?;
+        let gce = self.commit_gce(client, new)?;
         commit!(self, client, None, |b| with_gce!(
             b.propose_removals(leaves),
             gce
@@ -2956,6 +3052,7 @@ impl Group {
         &mut self,
         client: &Client<S>,
         leaves: &[u32],
+        drop_roles: bool,
     ) -> Result<CommitOut> {
         let wanted: BTreeSet<u32> = leaves.iter().copied().collect();
         if wanted.is_empty() {
@@ -2997,7 +3094,12 @@ impl Group {
             .iter()
             .map(|m| LeafNodeIndex::new(m.leaf_index))
             .collect();
-        let gce = self.commit_gce(client, None)?;
+        let new = if drop_roles {
+            self.roles_dropped(client, &wanted, None)?
+        } else {
+            None
+        };
+        let gce = self.commit_gce(client, new)?;
         commit!(self, client, None, |b| with_gce!(
             b.propose_removals(by_value),
             gce
@@ -3283,11 +3385,17 @@ impl Group {
     fn commit_pending_proposals_inner<S: Store>(
         &mut self,
         client: &Client<S>,
+        drop_roles: bool,
     ) -> Result<CommitOut> {
         if self.pending_leave_leaves()?.is_empty() {
             return Err(Error::NothingToCommit);
         }
-        let gce = self.commit_gce(client, None)?;
+        let new = if drop_roles {
+            self.roles_dropped(client, &BTreeSet::new(), None)?
+        } else {
+            None
+        };
+        let gce = self.commit_gce(client, new)?;
         commit!(self, client, None, |b| with_gce!(b, gce))
     }
 

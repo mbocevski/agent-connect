@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentconnect_core::group::Client;
+use agentconnect_core::group::{Client, CommitOut};
 use agentconnect_core::policy::{Floor, InvitePermission, RemovePermission};
 use agentconnect_core::{GroupPolicy, Identity, Invite, MemoryStore, Rng};
 
@@ -41,7 +41,9 @@ impl World {
     /// Build the node's `intent` while `commit` is applied.
     fn intent_while_applying(&self, intent: &str, commit: Vec<u8>) -> Result<Built, NotBuilt> {
         let (databases, id) = (self.node.databases().unwrap(), self.id.clone());
-        PLANNED.set(Some(Box::new(move || applied(&databases, &id, &commit))));
+        PLANNED.set(Some(Box::new(move || {
+            drop(applied(&databases, &id, &commit));
+        })));
         let intent = pyjson::loads(intent.as_bytes(), 16).unwrap();
         let built = Committer::new(&self.node).build(&self.id, &intent);
         assert!(PLANNED.take().is_none(), "the commit was applied meanwhile");
@@ -51,26 +53,22 @@ impl World {
     /// The other member adds a third one, which the node's core applies: its
     /// identity.
     fn they_add_a_third(&mut self) -> String {
-        let rng = Rng::for_test("node/policy commit third");
-        let third = Client::new(
-            MemoryStore::new(),
-            Rng::for_test("node/policy commit third client"),
-            Identity::generate(&rng)
-                .unwrap()
-                .create_instance(&rng, self.them.clock())
-                .unwrap(),
-            Arc::new(agentconnect_core::clock::FakeClock::new(
-                Duration::from_hours(482_136),
-            )),
-        )
-        .unwrap();
-        let invite = Invite::create(
-            self.them.rng(),
-            self.them.clock(),
-            "relay.example.org",
-            Duration::from_hours(1),
-        )
-        .unwrap();
+        let (third, out) = self.their_add(1);
+        applied(&self.node.databases().unwrap(), &self.id, &out.commit);
+        third
+    }
+
+    /// The commit that adds instance `n` of a third member, merged on their
+    /// side only, and its identity.
+    pub(super) fn their_add(&mut self, n: u8) -> (String, CommitOut) {
+        let id = Identity::generate(&Rng::for_test("node/policy commit third")).unwrap();
+        let rng = Rng::for_test(&format!("node/policy commit third {n}"));
+        let instance = id.create_instance(&rng, self.them.clock()).unwrap();
+        let clock = agentconnect_core::clock::FakeClock::new(Duration::from_hours(482_136));
+        let third = Client::new(MemoryStore::new(), rng, instance, Arc::new(clock)).unwrap();
+        let (rng, clock) = (self.them.rng(), self.them.clock());
+        let hour = Duration::from_hours(1);
+        let invite = Invite::create(rng, clock, "relay.example.org", hour).unwrap();
         let request = third.create_join_request(invite.secret(), "third").unwrap();
         let verified = self
             .them
@@ -83,23 +81,22 @@ impl World {
         self.theirs
             .confirm_pending_commit(&self.them, &out.msg_id)
             .unwrap();
-        applied(&self.node.databases().unwrap(), &self.id, &out.commit);
-        third.instance().identity().to_owned()
+        (third.instance().identity().to_owned(), out)
     }
 
     /// The other member applies the node's commit: the policy it leaves.
-    fn after(&mut self, built: &Built) -> GroupPolicy {
+    pub(super) fn after(&mut self, built: &Built) -> GroupPolicy {
         self.theirs.process(&self.them, &built.commit).unwrap();
         self.theirs.policy().unwrap()
     }
 }
 
 /// The node's core applies a member's commit, as its inbound worker does.
-fn applied(databases: &Arc<Databases>, id: &str, commit: &[u8]) {
+fn applied(databases: &Arc<Databases>, id: &str, commit: &[u8]) -> Event {
     let client = databases.client().lock().unwrap();
     let gid = b64_decode(id, "group_id").unwrap();
     let mut group = client.load_group(&gid).unwrap().unwrap();
-    group.process(&client, commit).unwrap();
+    group.process(&client, commit).unwrap()
 }
 
 /// An admin's change is built while the owner's commit is applied: it goes on
@@ -172,7 +169,9 @@ async fn a_hand_over_keeps_the_commit_applied_meanwhile() {
     });
     let commit = w.their_change(|p| p.floor = Floor::Moderated);
     let (databases, id) = (w.node.databases().unwrap(), w.id.clone());
-    PLANNED.set(Some(Box::new(move || applied(&databases, &id, &commit))));
+    PLANNED.set(Some(Box::new(move || {
+        drop(applied(&databases, &id, &commit));
+    })));
     let them = w.them.instance().identity().to_owned();
     let hand_over = w
         .node

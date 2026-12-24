@@ -2176,7 +2176,11 @@ Notes on the table:
 - **Departed roles.** Roles name identities. When a commit leaves an
   identity listed in `admins` or as `floor_moderator` with no instance, the
   owner's instance SHOULD commit a policy change that only removes it from
-  those roles; otherwise it regains them if it rejoins.
+  those roles; otherwise it regains them if it rejoins. When the owner's
+  instance itself commits the removal or the leave, that commit SHOULD carry
+  the policy change, so there is no epoch in which the identity is gone and
+  its role is left. This is for the sender alone: receivers MUST NOT reject
+  a commit because it leaves such a role in place.
 - Each proposal of a commit is authorised against the policy in force at
   the commit's epoch, not the policy the commit introduces. The group after
   the commit MUST fit the `max_members` of the policy the commit ends with.

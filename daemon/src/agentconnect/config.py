@@ -878,9 +878,10 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "groups.cleanup_departed_roles",
         "groups_cleanup_departed_roles",
         "`true`",
-        "Whether the owner's instance drops an identity that left the group from `admins` and "
-        "`floor_moderator`, with a policy change that only narrows roles (SPEC 9.2). `false` "
-        "leaves the roles in place, and the identity gets them back if it rejoins "
+        "Whether the owner's instance drops an identity that left the group or was removed from "
+        "`admins` and `floor_moderator`, with a policy change that only narrows roles (SPEC "
+        "9.2), in the same commit if it commits the removal itself. `false` leaves the roles in "
+        "place in both cases, and the identity gets them back if it rejoins "
         "([groups.md](groups.md#departed-roles)).",
     ),
 )

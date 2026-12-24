@@ -9,6 +9,7 @@ restart here always finds them untold (:func:`cut_off`)."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Callable
 from typing import Any
@@ -34,7 +35,7 @@ from agentconnect_harness.crash import (
     told,
     until,
 )
-from agentconnect_harness.proxy import RelayProxy
+from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.twin import dump
 
 pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "rust")]
@@ -187,6 +188,181 @@ async def test_departed_roles_are_dropped_once_after_a_crash(cluster: Cluster, s
         }
     ]
     assert [e["by"] for e in data(c, gid, "policy_changed")] == [a.me, a.me]
+    await nothing_left(a)
+
+
+async def two_admins(cluster: Cluster) -> tuple[list[Node], str]:
+    """The owner a and the admins b and c."""
+    (a, b, c), gid = await members(cluster, 3)
+    assert await a.change_policy(gid, {"invite": "admins", "remove": "admins"}) == "committing"
+    await converged([a, b, c], gid)
+    for who in (b, c):
+        assert await a.set_role(gid, who.me, "admin") == "committing"
+        await converged([a, b, c], gid)
+    return [a, b, c], gid
+
+
+async def removes_an_admin(cluster: Cluster, point: str, mode: str) -> tuple[list[Node], str]:
+    """The owner a removes the admin c, and is cut off or fails at ``point``,
+    around recording what follows from that; b is an admin too."""
+    (a, b, c), gid = await two_admins(cluster)
+    confirmed_by_the_answer_only(a)
+    arm(a, point, mode)
+    await a.remove_member(gid, c.me)
+    await until(lambda: fired(a, point))
+    return [a, b, c], gid
+
+
+async def comes_back(cluster: Cluster, by: Node, gone: Node, gid: str) -> Node:
+    await gone.wait(lambda: status(gone, gid) == "removed")
+    back = await cluster.node(identity_of=gone)
+    await cluster.invite(by, back, gid, approve=False)
+    await back.wait(lambda: back.has_group(gid))
+    return back
+
+
+@pytest.mark.parametrize("step", ["after_core", "in_tx", "after_tx"])
+async def test_an_admin_added_back_while_the_owner_is_down_loses_the_role(
+    cluster: Cluster, step: str
+) -> None:
+    """The owner crashes before it recorded an admin's removal. Another admin
+    adds the removed one again, and the Add waits at the relay for the
+    restart: the removal is recorded first, so the role goes."""
+    (a, b, c), gid = await removes_an_admin(cluster, f"confirm.{step}", "crash")
+    await a.stop()  # nothing of it runs any more
+    back = await comes_back(cluster, b, c, gid)
+    await a.start()
+    await b.wait(lambda: c.me not in info(b, gid)["policy"]["admins"])
+    await converged([a, b, back], gid)
+    assert info(back, gid)["policy"]["admins"] == [b.me]
+    await nothing_left(a)
+
+
+# The Python runtime reads the departure from the group as it is by then, and
+# keeps the role.
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("step", ["after_core", "in_tx", "after_tx"])
+async def test_an_admin_added_back_before_the_removal_is_tried_again_loses_the_role(
+    cluster: Cluster, advance: Advance, step: str
+) -> None:
+    """Recording an admin's removal fails, and the Add that brings it back
+    comes before the next try: the role is gone all the same."""
+    (a, b, c), gid = await removes_an_admin(cluster, f"confirm.{step}", "raise")
+    back = await comes_back(cluster, b, c, gid)
+    await retried(a, advance, lambda: a.outbox_queued == 0 and a.epoch(gid) == b.epoch(gid))
+    await converged([a, b, back], gid)
+    assert info(back, gid)["policy"]["admins"] == [b.me]
+    await nothing_left(a)
+
+
+def identities(node: Node, gid: str) -> set[str]:
+    return {m["identity"] for m in info(node, gid)["members"]}
+
+
+def member_and_admin(node: Node, gid: str, who: str) -> tuple[bool, bool]:
+    """Whether ``who`` is a member and whether it is an admin, in one view:
+    the node may go on between two."""
+    seen = info(node, gid)
+    return who in {m["identity"] for m in seen["members"]}, who in seen["policy"]["admins"]
+
+
+# The Python runtime takes the role with a second commit.
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize(
+    "point",
+    [
+        "confirm.before_core",
+        "core.confirm.after_merge",
+        "core.confirm.before_commit",
+        "confirm.after_core",
+        "confirm.in_tx",
+        "confirm.after_tx",
+        "confirm.after_consume",
+    ],
+)
+async def test_an_owners_removal_takes_member_and_role_together_after_a_crash(
+    cluster: Cluster, point: str
+) -> None:
+    """The owner crashes as it confirms its removal of an admin. Before the
+    restart and after it, a member's view has both the member and its role
+    or neither, and one commit did it."""
+    (a, b, c), gid = await two_admins(cluster)
+    epoch = a.epoch(gid)
+    confirmed_by_the_answer_only(a)
+    arm(a, point)
+    await a.remove_member(gid, c.me)
+    await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    assert member_and_admin(b, gid, c.me) == (False, False)
+    await cut_off(a, point)
+    assert member_and_admin(a, gid, c.me) in {(True, True), (False, False)}
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    await converged([a, b], gid)
+    assert a.epoch(gid) == epoch + 1
+    assert identities(a, gid) == {a.me, b.me}
+    assert info(a, gid)["policy"]["admins"] == [b.me]
+    assert data(a, gid, "commit_failed") == []
+    await nothing_left(a)
+
+
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("meanwhile", ["nothing", "removal", "removal and return"])
+@pytest.mark.parametrize("taken", [False, True])
+async def test_an_owner_that_crashed_with_its_removal_unanswered_takes_the_role(
+    cluster: Cluster, malicious_relay: Proxy, taken: bool, meanwhile: str
+) -> None:
+    """The owner built its removal of an admin, and dies before the relay
+    took it, or after that and before it knows (``taken``). Whatever another
+    admin does until the restart, the member's old role is gone after it."""
+    if taken and meanwhile == "removal":
+        pytest.skip("the owner's own commit removed it")
+    (a, b, c), gid = await two_admins(cluster)
+    epoch = a.epoch(gid)
+    proxy = malicious_relay(a)
+    kept: list[Frame] = []
+
+    def is_commit(frame: Frame) -> bool:
+        return bool((frame.get("env") or {}).get("kind") == "commit")
+
+    def send(frame: Frame) -> list[Frame]:
+        if not taken and frame.get("t") == "send" and is_commit(frame):
+            kept.append(frame)
+            return []
+        return [frame]
+
+    def answer(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "accepted" or is_commit(frame):
+            kept.append(frame)
+            return []
+        return [frame]
+
+    proxy.client_filters.append(send)
+    proxy.server_filters.append(answer)
+    await a.remove_member(gid, c.me)
+    await until(lambda: bool(kept))
+    if taken:
+        await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    assert a.epoch(gid) == epoch
+    await a.stop()
+    await asyncio.wait_for(proxy.wait_no_sessions(), WAIT)
+    proxy.client_filters.remove(send)
+    proxy.server_filters.remove(answer)
+
+    others = [b]
+    if meanwhile != "nothing" and not taken:
+        await b.remove_member(gid, c.me)
+    if meanwhile == "removal and return":
+        others.append(await comes_back(cluster, b, c, gid))
+    await converged(others, gid)
+    await a.start()
+    await b.wait(lambda: c.me not in info(b, gid)["policy"]["admins"])
+    await a.idle()
+    # Taken by the relay, the removal was over before the member came back.
+    # Built again, it removes the one that came back too.
+    left = others if taken else [b]
+    await converged([a, *left], gid)
+    assert identities(a, gid) == {a.me, *(n.me for n in left)}
+    assert info(a, gid)["policy"]["admins"] == [b.me]
+    assert data(a, gid, "commit_failed") == []
     await nothing_left(a)
 
 
