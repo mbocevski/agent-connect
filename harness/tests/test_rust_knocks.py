@@ -219,11 +219,45 @@ async def approved_knock(
 async def test_the_joined_group_says_which_listing_it_came_from(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> None:
-    _, k, gid, name = await approved_knock(cluster, directory, rng)
+    owner, k, gid, name = await approved_knock(cluster, directory, rng)
     assert await knock_status(k) == "joined"
     group = k.group_info(gid)
     assert group is not None
     assert group["origin"]["name"] == name
+    # Approving a knock verifies nobody, and the group starts without
+    # succession (SPEC 9.2).
+    for node, other in ((owner, k), (k, owner)):
+        await node.wait(lambda n=node: len((n.group_info(gid) or {"members": []})["members"]) == 2)
+        info = node.group_info(gid)
+        assert info is not None
+        assert {m["identity"]: m["verified"] for m in info["members"]}[other.me] is False
+        assert info["trust_state"]["self"] == "unverified"
+        assert "succession" not in info["policy"]
+
+
+async def test_an_approval_whose_group_the_relay_refuses_fails_and_tells_the_human(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random
+) -> None:
+    """The group the approval makes is refused, so the knocker's Add never
+    goes out: the approval fails, once, and no group is left behind."""
+    owner, ref = await listed(cluster, directory, rng)
+    k = await knocker(cluster, directory)
+    await k.api("POST", "/v0/knocks", {"listing": ref}, scope="agent")
+    (request,) = await pending(owner)
+    owner.proxy.fail_next("group.create", "quota_exceeded")
+    gid = (await owner.approve(request["request_id"]))["group_id"]
+
+    def failed() -> list[dict[str, Any]]:
+        events = (owner.api_now("GET", "/v0/events") or {})["events"]
+        return [e["data"] for e in events if e["type"] == "knock_approval_failed"]
+
+    await owner.wait(lambda: failed() != [])
+    await owner.wait(lambda: (owner.api_now("GET", "/v0/status") or {})["outbox_queued"] == 0)
+    (told,) = failed()
+    assert (told["request_id"], told["code"]) == (request["request_id"], "not_created")
+    assert owner.group_info(gid) is None
+    assert k.group_info(gid) is None
+    assert await knock_status(k) == "sent"
 
 
 async def test_the_owner_a_knock_was_approved_by_rejoins_the_group_it_made(

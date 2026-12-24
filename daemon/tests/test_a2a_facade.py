@@ -866,6 +866,24 @@ async def test_a_symlinked_socket_directory_is_refused(sockdir: Path) -> None:
         await server.start()
 
 
+async def test_a_file_in_the_place_of_the_socket_directory_is_refused(sockdir: Path) -> None:
+    (sockdir / "file").write_bytes(b"")
+    (sockdir / "file").chmod(0o600)
+    server = serve_module.UnixServer(_reached_app, sockdir / "file" / "f.sock", lambda _s: True)
+    with pytest.raises(PermissionError, match="only it can write"):
+        await server.start()
+
+
+async def test_a_socket_directory_of_another_user_is_refused(
+    sockdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = os.geteuid() + 1
+    monkeypatch.setattr(os, "geteuid", lambda: other)
+    server = serve_module.UnixServer(_reached_app, sockdir / "f.sock", lambda _s: True)
+    with pytest.raises(PermissionError, match="only it can write"):
+        await server.start()
+
+
 async def test_a_running_server_at_the_path_is_not_replaced(sockdir: Path) -> None:
     first = serve_module.UnixServer(_reached_app, sockdir / "f.sock", lambda _s: True)
     await first.start()

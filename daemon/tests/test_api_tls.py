@@ -336,6 +336,20 @@ def test_only_the_configured_port_is_dialled(pinned: Path, rng: random.Random) -
     assert server.done() == [b""]
 
 
+def test_only_the_loopback_address_is_dialled(pinned: Path, rng: random.Random) -> None:
+    """By its number: a name is looked up, and what answers may be elsewhere."""
+    server = Server(pinned)
+    transport = local_tcp_transport(server.port, pinned)
+    with (
+        httpx.Client(transport=transport, base_url=f"https://localhost:{server.port}") as c,
+        pytest.raises(httpx.ConnectError, match="is dialled"),
+    ):
+        c.get("/v0/status", headers={"authorization": f"Bearer {token(rng)}"})
+    with socket.create_connection(("127.0.0.1", server.port)):
+        pass
+    assert server.done() == [b""]
+
+
 # The SDK and MCP attach take the async transport: the same refusals there.
 
 

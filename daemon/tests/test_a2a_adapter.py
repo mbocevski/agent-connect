@@ -12,6 +12,7 @@ import secrets
 import socket
 import threading
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -768,7 +769,7 @@ async def test_replies_over_the_limits_are_dropped(hello: AgentServer, tmp_path:
     await adapter.aclose()
 
 
-async def test_task_memory_is_bounded_and_strangers_cannot_cancel(
+async def test_task_memory_is_bounded_and_a_cancel_must_name_a_known_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(adapter_module, "MAX_TASKS", 1)
@@ -785,16 +786,9 @@ async def test_task_memory_is_bounded_and_strangers_cannot_cancel(
         assert len(tasks) == 2
         assert len(adapter._tasks) == 1
         first = calls[0]["body"]["taskId"]
-        # Forgotten (bounded memory), another member's, or malformed: ignored.
-        for i, (body, who) in enumerate(
-            [
-                (convert.cancel_body(first), PEER),
-                (convert.cancel_body(calls[-1]["body"]["taskId"]), "ac:v0:x"),
-                ({"id": {"not": "a string"}}, PEER),
-                ({}, PEER),
-            ]
-        ):
-            c = delivery(f"c{i}", body, kind="a2a.task_cancel", sender=who)
+        # Forgotten (bounded memory) or malformed: ignored.
+        for i, body in enumerate([convert.cancel_body(first), {"id": {"not": "a string"}}, {}]):
+            c = delivery(f"c{i}", body, kind="a2a.task_cancel")
             assert await adapter.deliver(view(), c.sender, c.to, c) is DeliveryResult.ACK
         assert executor.canceled == []
         await adapter.aclose()
@@ -919,6 +913,36 @@ async def test_a_cancel_delivered_as_context_does_not_cancel(tmp_path: Path) -> 
         )
         assert executor.canceled == []
         cancel = delivery("c1", convert.cancel_body(task), kind="a2a.task_cancel")
+        await adapter.deliver(view(), cancel.sender, cancel.to, cancel)
+        await executor.wait_canceled(1)
+        await adapter.aclose()
+    finally:
+        await agent.stop()
+
+
+@pytest.mark.parametrize("wrong", ["member", "group"])
+async def test_only_the_requester_cancels_a_running_task(tmp_path: Path, wrong: str) -> None:
+    """The node hands such a cancel over as context. The adapter doesn't
+    rely on it: here the cancel is addressed to the agent, and the task
+    still runs, so that the agent itself would cancel it."""
+    executor = ScriptedExecutor()
+    agent = AgentServer(executor, "tasks")
+    await agent.start()
+    try:
+        adapter, sent = await started(A2AOptions(local_agent_url=agent.url, data_dir=tmp_path))
+        d = delivery("m0", text("wait here"))
+        await adapter.deliver(view(), d.sender, d.to, d)
+        (*_, working) = await sent.wait_for(2)
+        body = convert.cancel_body(working["body"]["taskId"])
+        group = view()
+        if wrong == "member":
+            stray = delivery("c0", body, kind="a2a.task_cancel", sender="ac:v0:stranger")
+        else:
+            stray = replace(delivery("c0", body, kind="a2a.task_cancel"), group_id="b3RoZXI")
+            group = replace(group, group_id="b3RoZXI")
+        assert await adapter.deliver(group, stray.sender, stray.to, stray) is DeliveryResult.ACK
+        assert executor.canceled == []
+        cancel = delivery("c1", body, kind="a2a.task_cancel")
         await adapter.deliver(view(), cancel.sender, cancel.to, cancel)
         await executor.wait_canceled(1)
         await adapter.aclose()

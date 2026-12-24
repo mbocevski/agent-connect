@@ -199,8 +199,8 @@
       "frozen": "3cfc2a8d42c6d729a15ce5dafe09fe843b368d1f37f9c6cf7134160ffe2cb788"
     },
     "runtime-policy.json": {
-      "description": "What the Python runtime's safety policy (agentconnect.policy) answers, the held queue left out: setting checks with their messages, override and settings sequences with the limits they make, task-state helpers, knock verdicts, and inbound and outbound decision sequences with their rate windows. The Rust runtime checks it (runtime/tests/policy_vectors.rs).",
-      "suites": ["rust"],
+      "description": "What the Python runtime's safety policy (agentconnect.policy) answers, the held queue left out: setting checks with their messages, override and settings sequences with the limits they make, task-state helpers, knock verdicts, and inbound and outbound decision sequences with their rate windows. The Rust runtime checks it (runtime/tests/policy_vectors.rs), and the Python config the setting checks (daemon/tests/test_policy.py).",
+      "suites": ["rust", "python"],
       "frozen": "5f52868ad023493e70d47aa5338c99a210221911810a55611b09b23a87527f9e"
     },
     "runtime-queue.json": {
