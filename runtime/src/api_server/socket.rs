@@ -119,11 +119,16 @@ pub fn prepare_bind_dir(socket: &Path) -> io::Result<()> {
 /// The file system's, or [`io::ErrorKind::AlreadyExists`] for a file there
 /// that isn't a socket.
 pub fn bind(configured: &Path) -> io::Result<(UnixListener, PathBuf)> {
-    let path = bind_path(configured);
+    bind_mapped(configured, &bind_path(configured))
+}
+
+/// Bind the socket configured at `configured` at `path`, where [`bind_path`]
+/// puts it: a directory it was mapped to is made or checked first.
+fn bind_mapped(configured: &Path, path: &Path) -> io::Result<(UnixListener, PathBuf)> {
     if path != configured {
-        prepare_bind_dir(&path)?;
+        prepare_bind_dir(path)?;
     }
-    bind_exactly(&path)
+    bind_exactly(path)
 }
 
 /// Bind a socket at `path` itself, as [`bind`] does after mapping a long
@@ -397,9 +402,86 @@ mod tests {
         let e = prepare_bind_dir(&short.join("s.sock")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert!(e.to_string().ends_with("must have mode 0700"), "{e}");
+        // A link in its place, even to a private directory of this user's.
+        let own = dir.path().join("own");
+        std::fs::DirBuilder::new()
+            .mode(PRIVATE_DIR)
+            .create(&own)
+            .unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        let e = prepare_bind_dir(&link.join("s.sock")).unwrap_err();
+        assert!(e.to_string().ends_with("not a symlink or a file"), "{e}");
         let file = dir.path().join("file");
         std::fs::write(&file, b"").unwrap();
         let e = prepare_bind_dir(&file.join("s.sock")).unwrap_err();
         assert!(e.to_string().ends_with("not a symlink or a file"), "{e}");
+    }
+
+    /// A socket mapped to the short directory binds there only if the
+    /// directory is private; one that is missing is made.
+    #[tokio::test]
+    async fn a_mapped_socket_binds_only_in_a_private_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let configured = root.path().join("configured.sock");
+        let short = root.path().join("short");
+        let path = short.join("s.sock");
+        let (listener, bound) = bind_mapped(&configured, &path).unwrap();
+        assert_eq!(bound, path);
+        assert_served(&path, 0);
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = bind_mapped(&configured, &path).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!path.exists(), "nothing bound");
+    }
+
+    /// Set in the child a test starts under a strict umask: the directory
+    /// it works in.
+    const STRICT_UMASK: &str = "AC_TEST_STRICT_UMASK_DIR";
+
+    /// The umask is the whole process's, so a child runs under it.
+    #[test]
+    fn a_strict_umask_doesnt_break_the_short_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 277 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "api_server::socket::tests::a_child_under_a_strict_umask",
+            ])
+            .env(STRICT_UMASK, root.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // It ran the check, not only the filter.
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
+    /// Not a test of its own: the child
+    /// [`a_strict_umask_doesnt_break_the_short_directory`] starts.
+    #[test]
+    fn a_child_under_a_strict_umask() {
+        let Some(root) = std::env::var_os(STRICT_UMASK) else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        // The umask is in force: a directory made without more is 0500.
+        std::fs::create_dir(root.join("plain")).unwrap();
+        let plain = std::fs::metadata(root.join("plain")).unwrap();
+        assert_eq!(plain.mode() & 0o7777, 0o500);
+        let short = root.join("short");
+        prepare_bind_dir(&short.join("s.sock")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&short).unwrap().mode() & 0o7777,
+            PRIVATE_DIR
+        );
     }
 }
