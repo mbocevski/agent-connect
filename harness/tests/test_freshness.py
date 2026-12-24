@@ -241,11 +241,19 @@ async def test_hoarded_beacons_released_late_dont_count(
 
     proxy.drop_deliveries(keep)
     await tick(cluster, nodes, gid, T)
-    held = [f for f in hoard if f["env"].get("kind") == "application"]
-    assert held
+
+    def held() -> list[Frame]:
+        return [f for f in hoard if f["env"].get("kind") == "application"]
+
+    # The beacons were sent; the relay may not have got to one yet.
+    async with asyncio.timeout(WAIT):
+        while not held():
+            proxy.changed.clear()
+            await proxy.changed.wait()
+    beacons = held()
     await tick(cluster, nodes, gid, 2 * T + T // 2 + STEP)
     await b.wait(lambda: stale(b, gid))
-    for frame in held:
+    for frame in beacons:
         await proxy.replay(frame)
     await tick(cluster, nodes, gid, STEP)
     assert stale(b, gid)
