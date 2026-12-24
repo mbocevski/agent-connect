@@ -9,7 +9,7 @@
 # REAL_MODELS=1 also installs the Claude Agent SDK and LangGraph, for
 # AC_EXAMPLE_MODEL=real (see the README).
 
-FROM rust:1.100.0-bookworm AS build
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
 COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /usr/local/bin/uv
 # rust-toolchain.toml asks for clippy and llvm-tools, which a build doesn't need.
 ENV RUSTUP_TOOLCHAIN=1.100.0 \
@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       uv pip install --python /opt/venv/bin/python claude-agent-sdk==0.2.168 langgraph==1.2.16; \
     fi
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*

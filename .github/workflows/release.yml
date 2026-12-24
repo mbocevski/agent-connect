@@ -326,9 +326,14 @@ jobs:
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/agentconnect-$COMPONENT" >> "$GITHUB_ENV"
           # The source revision /metrics reports (build_info).
           echo "REVISION=${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/docker-mirror
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -536,9 +541,14 @@ jobs:
           pattern: digest-${{ matrix.component }}-*
           merge-multiple: true
           path: digests
+      - uses: ./.github/actions/docker-mirror
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -659,10 +669,14 @@ jobs:
             os: ubuntu-24.04
           - arch: arm64
             os: ubuntu-24.04-arm
+          - python: "python:3.12-slim"
+            image: "python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76"
+          - python: "python:3.13-slim"
+            image: "python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f"
     env:
       PUBLISH: ${{ needs.version.outputs.publish }}
       VERSION: ${{ needs.version.outputs.version }}
-      PYTHON_IMAGE: ${{ matrix.python }}
+      PYTHON_IMAGE: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -672,6 +686,7 @@ jobs:
         with:
           name: pypi-dist
           path: pypi
+      - uses: ./.github/actions/docker-mirror
       - name: Install and check in a fresh container
         run: |
           local_files=()

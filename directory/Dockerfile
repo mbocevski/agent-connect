@@ -1,6 +1,6 @@
 # Build from the repository root:  docker build -f directory/Dockerfile -t agentconnect-directory .
 
-FROM rust:1.100.1-bookworm AS build
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 # The openmls git dependency is fetched with the git CLI, and network
 # operations are retried (a build stage only: nothing of it is in the image).
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10
