@@ -113,7 +113,9 @@ notes the `fingerprint` line. He reads it to Alice on a call, and she compares i
 with the one in her list before she approves. Compare the short code on the call
 too.
 
-A daemon started in a terminal with `&` can end when the terminal closes.
+To keep using it afterwards, leave `keystore = "file"` out from the start: the
+daemon then uses the system keyring, if there is one. A daemon started in a
+terminal with `&` can end when the terminal closes.
 
 ## Upgrades
 

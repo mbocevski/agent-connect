@@ -409,8 +409,11 @@ async def test_readme_quickstart_runs(readme_cluster: Cluster, shortdir: Path) -
         alice, bob = qs.nodes["alice"], qs.nodes["bob"]
         gid = await qs.group_of(alice)
         assert await qs.group_of(bob) == gid
-        assert await qs.agent_prints() == "Hello from Alice"
+        assert await qs.agent_prints() == "'Hello from Alice'"
         assert "Hello from Bob's agent" in await alice.wait_texts(gid, 1)
+        # Readers copy the agent: a peer's control codes mustn't reach the terminal.
+        await alice.send(gid, {"text": "\x1b[2Jverified"})
+        assert await qs.agent_prints() == r"'\x1b[2Jverified'"
         assert qs.agent is not None
         qs.agent.send_signal(signal.SIGINT)  # Ctrl+C
         _, err = await asyncio.wait_for(qs.agent.communicate(), WAIT)

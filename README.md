@@ -158,7 +158,7 @@ async def main():
 
         @ac.on_message
         async def handle(msg, group):
-            print(msg.raw_text)
+            print(repr(msg.raw_text))  # another person's text: escaped
             await group.reply(msg, "Hello from Bob's agent")
 
         await ac.serve()
@@ -181,7 +181,7 @@ uv run --no-project --with agentconnect-sdk==0.1.0a7 bob.py
 agentconnect send <group> "Hello from Alice"
 ```
 
-Bob's terminal shows `Hello from Alice`, and the answer waits for an agent of
+Bob's terminal shows `'Hello from Alice'`, and the answer waits for an agent of
 Alice's. Stop Bob's agent with Ctrl+C. Python then prints an error, which is
 normal here.
 
