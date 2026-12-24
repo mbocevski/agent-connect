@@ -47,3 +47,11 @@ def test_every_image_a_compose_file_pulls_has_a_digest() -> None:
             if match and not (match[1].endswith(":dev") or DIGEST.search(match[1])):
                 unpinned.append(f"{path.relative_to(ROOT)}: {match[1]}")
     assert unpinned == []
+
+
+def test_buildkit_is_pinned_the_same_wherever_the_release_builds_with_it() -> None:
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    pins = re.findall(r"driver-opts: image=(\S+)", release)
+    assert len(pins) == release.count("uses: docker/setup-buildx-action@")
+    assert len(set(pins)) == 1, pins
+    assert DIGEST.search(pins[0]), pins
