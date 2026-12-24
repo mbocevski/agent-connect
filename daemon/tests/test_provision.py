@@ -263,7 +263,10 @@ def test_the_cli_shows_the_code_once_and_imports_with_a_prompt(
     result = run(write_config(target), "identity", "import", str(out), input=f"{code}\n")
     assert result.exit_code == 0, result.output
     assert code not in result.output  # the prompt doesn't echo it
+    # What to do next, with another instance running and without one.
     assert "invite create --group <group> --replica" in result.stdout
+    assert "If this is your only instance" in result.stdout
+    assert "ask for a new invite to each group" in result.stdout
     assert keys(target).get("identity") == keys(source.data_dir).get("identity")
     assert code not in caplog.text
 

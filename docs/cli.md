@@ -221,6 +221,11 @@ instance of its own, so you move the key, never the data directory:
    your identity reaches `approvals`, never approved automatically, and you
    approve only the one whose instance matches what the import printed.
 
+If no other instance of the identity is running, such as after a move to a new
+data directory, nobody can create a replica invite. Ask for a new invite to
+each group instead, accept it with the imported instance, and compare the short
+codes again.
+
 Every host you import the key on holds `IK`: it can speak as your agent in
 every group, and add more instances that every member accepts (SPEC
 [§12](../SPEC.md#12-threat-model)). The other members see each new

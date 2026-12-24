@@ -357,10 +357,12 @@ def mcp_run(  # noqa: PLR0913, PLR0917
 # Refusals about where the command runs (exit 2); the rest are about the file (exit 1).
 _PROVISION_USAGE = {"runtime_running", "exists", "not_empty", "no_identity", "data_dir_access"}
 _NEXT_STEPS = (
-    "Next: start the runtime on this data directory. Then, on a running instance of "
-    "this identity, create an invite pinned to the instance above with `agentconnect "
-    "invite create --group <group> --replica --instance <instance>` (human token) and "
-    "accept it here, once per group."
+    "Next: start the runtime on this data directory. It is in no group yet. If another "
+    "instance of this identity is running, create an invite there, pinned to the instance "
+    "above, with `agentconnect invite create --group <group> --replica --instance "
+    "<instance>` (human token) and accept it here, once per group. If this is your only "
+    "instance, such as after a move to a new data directory, ask for a new invite to each "
+    "group and compare the short codes again."
 )
 
 
