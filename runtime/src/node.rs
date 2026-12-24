@@ -109,6 +109,12 @@ mod keystore_choice_tests;
 mod knocker;
 #[allow(dead_code, reason = "the node's commit worker calls the knock hooks")]
 mod knocks;
+#[cfg(all(
+    test,
+    feature = "native",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod leftover_tests;
 mod listing;
 mod mismatch;
 mod mismatch_leave;
@@ -592,6 +598,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         options: Options,
         (held, gate): (DataDirLock, Option<PeerGate>),
     ) -> Result<Self, NodeError> {
+        // Under the lock, before anything is written.
+        crate::tokens::remove_leftovers(&config.data_dir);
         let url = config.relay_ws().ok_or(NodeError::NoRelay)?;
         let rest_base = config.relay_http().ok_or(NodeError::NoRelay)?;
         let identity = load_identity(keys.as_ref(), options.testing)?;

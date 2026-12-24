@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 use crate::api_server::gate::{Admitted, Gate, OpenGate, PeerCred};
 use crate::api_server::socket::MAX_SOCKET_PATH;
 use crate::config::{Config, py_repr};
+use crate::leftovers;
 
 /// Files in the data directory that must stay private to the runtime's
 /// user (`PRIVATE_FILES`).
@@ -656,11 +657,21 @@ fn write_shared(path: &Path, data: &[u8], gid: u32) -> io::Result<()> {
 }
 
 /// Open `socket` to `gid`, then copy each of `names` from `from` into `to`
-/// for that group; a file that isn't there is skipped.
+/// for that group; a file that isn't there is skipped. First, the temporary
+/// files a crash left of such copies ([`write_shared`]) go from `to`: only
+/// the runtime's user can write there ([`check_agent_dir`]), and it holds the
+/// data directory's lock.
 fn open_to(socket: &Path, gid: u32, from: &Path, to: &Path, names: &[&str]) -> io::Result<()> {
     // The group first, then the wider mode.
     std::os::unix::fs::chown(socket, None, Some(gid))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(SOCKET_MODE))?;
+    let ours = |file: &str| {
+        leftovers::parts(file)
+            .is_some_and(|(name, run)| names.contains(&name) && leftovers::is_numbered(run))
+    };
+    leftovers::remove(to, ours, |e| {
+        tracing::warn!(error = ?e.kind(), "agent_leftovers_not_removed");
+    });
     for name in names {
         let copied = std::fs::read(from.join(name))
             .map(Zeroizing::new)

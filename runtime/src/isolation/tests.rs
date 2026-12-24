@@ -778,6 +778,81 @@ fn publish_restricted_copies_the_tiers_files_only() {
     assert_eq!(std::fs::metadata(&socket).unwrap().mode() & 0o7777, 0o600);
 }
 
+/// A crash while a copy for the agent's user was written leaves it beside the
+/// copy, under whatever process id: the next start removes it, and nothing
+/// that isn't exactly such a file, nor what a symlink points to. Regression:
+/// it stayed there for good.
+#[test]
+fn publish_removes_the_copies_a_crash_left_and_nothing_else() {
+    let tmp = published_layout(&["api-token", "restricted-token"]);
+    let root = tmp.path();
+    let gid = gid_of(root);
+    let gate = PeerGate::new(users(), dirs(root, gid, Some(gid)));
+    for (dir, copied, other) in [
+        ("agent", AGENT_FILES, "restricted-token"),
+        ("restricted", RESTRICTED_FILES, "api-token"),
+    ] {
+        let dir = root.join(dir);
+        let elsewhere = root.join("data").join(copied[0]);
+        let [first, second] = copied;
+        for name in [
+            format!("{first}.12-0.tmp"),
+            format!(".{first}.12-0"),
+            format!(".{first}.12.tmp"),
+            format!(".{first}.12-.tmp"),
+            format!(".{first}.-0.tmp"),
+            format!(".{first}.012-0.tmp"),
+            format!(".{first}.12-00.tmp"),
+            format!(".{first}.12-0-0.tmp"),
+            format!(".{first}.4294967296-0.tmp"),
+            format!(".{first}.a1b2c3d4.tmp"),
+            format!(".{other}.12-0.tmp"),
+            ".human-token.12-0.tmp".to_owned(),
+            ".notes.12-0.tmp".to_owned(),
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        symlink(&elsewhere, dir.join(format!(".{first}.12-1.tmp"))).unwrap();
+        std::fs::create_dir(dir.join(format!(".{first}.12-2.tmp"))).unwrap();
+        let mut kept = listing(&dir);
+        kept.push(first.to_owned()); // the copy itself
+        kept.sort();
+        for name in [first, second] {
+            std::fs::write(dir.join(format!(".{name}.12-3.tmp")), b"left").unwrap();
+        }
+
+        let socket = root.join("s.sock");
+        if first == AGENT_FILES[0] {
+            gate.publish(&socket).unwrap();
+        } else {
+            gate.publish_restricted(&socket).unwrap();
+        }
+        assert_eq!(listing(&dir), kept);
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), derived(first));
+    }
+}
+
+/// A leftover that can't be removed doesn't stop the start, and what is logged
+/// is the kind of the error only.
+#[test]
+fn a_directory_whose_leftovers_cant_be_listed_is_logged_and_published() {
+    if is_root() {
+        return; // root lists anything
+    }
+    let tmp = published_layout(&["api-token"]);
+    let root = tmp.path();
+    let gate = PeerGate::new(users(), dirs(root, gid_of(root), None));
+    mode(&root.join("agent"), 0o300);
+    let ((), records) = captured(|| gate.publish(&root.join("s.sock")).unwrap());
+    mode(&root.join("agent"), 0o700);
+    assert_eq!(listing(&root.join("agent")), ["api-token"]);
+    assert_eq!(records[0].event, "agent_leftovers_not_removed");
+    assert_eq!(
+        records[0].fields,
+        [("error".to_owned(), serde_json::json!("PermissionDenied"))]
+    );
+}
+
 #[test]
 fn a_missing_directory_to_copy_into_is_skipped_and_a_failed_copy_leaves_nothing() {
     let tmp = published_layout(&["api-token"]);
