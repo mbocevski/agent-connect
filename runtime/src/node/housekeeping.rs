@@ -17,7 +17,9 @@
 //!
 //! The mailbox is noted as read (`last_online`) at most once a minute from
 //! here, and at once when a reconnect's drain completes
-//! ([`Node::note_online`]).
+//! ([`Node::note_online`]). A node that stays connected and gets no frame
+//! runs no pass, so an hourly worker ([`Node::online_worker`]) and the stop
+//! note it too.
 //!
 //! The node parks no frame (a message for a group it doesn't hold is left
 //! unacked), so the parked step has nothing to drop.
@@ -46,6 +48,10 @@ use crate::violations::{self, Purging};
 /// How often, at most, a pass notes the mailbox as read
 /// (`ONLINE_NOTE_SECS`).
 pub(super) const ONLINE_NOTE_SECS: i64 = 60;
+
+/// How often a connected node notes the mailbox as read whatever arrives:
+/// how old, at most, the time is that a kill leaves behind.
+const ONLINE_EVERY: Duration = Duration::from_hours(1);
 
 /// Where the time the mailbox was last read is kept (`LAST_ONLINE`).
 const LAST_ONLINE: &str = super::api::status::LAST_ONLINE;
@@ -228,6 +234,30 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// Note the mailbox as read every [`ONLINE_EVERY`] while it is
+    /// ([`Self::note_drained`]): without it, a node that was connected and
+    /// idle for days, then killed or cut off, would count as offline since
+    /// its last frame.
+    pub(super) async fn online_worker(&self) {
+        loop {
+            self.timer
+                .sleep_until(self.clock.now() + ONLINE_EVERY)
+                .await;
+            self.note_drained();
+        }
+    }
+
+    /// Note the mailbox as read now, if it is: the link is up and its
+    /// reconnect's drain handled. A failure is logged.
+    pub(super) fn note_drained(&self) {
+        if !self.link_drained() {
+            return;
+        }
+        if let Err(failure) = self.note_online(true) {
+            tracing::warn!(reason = %failure.reason, "note_online_failed");
+        }
+    }
+
     /// The join secrets' lock, for a sweep: a join being started is waited
     /// for.
     pub(super) fn sweeping_join_secrets(&self) -> MutexGuard<'_, ()> {
@@ -289,7 +319,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Note the mailbox as read now (`_note_online`): at most once a
-    /// [`ONLINE_NOTE_SECS`] unless `force`d (a reconnect's drain completed).
+    /// [`ONLINE_NOTE_SECS`] unless `force`d (a reconnect's drain completed,
+    /// or [`Self::note_drained`]).
     ///
     /// # Errors
     ///

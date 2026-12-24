@@ -46,3 +46,20 @@ async def test_status_warns_before_and_after_the_mailbox_ttl(
     await heal(a)
     await a.connected()
     assert (await offline(a))["warning"] is None
+
+
+async def test_a_long_idle_node_isnt_called_offline_for_that_time_after_a_stop(
+    cluster: Cluster,
+) -> None:
+    """Eight days connected without a frame, then a clean stop and a start
+    without the relay: the node was online until the stop, so nothing is
+    lost and ``status`` warns of nothing."""
+    a = await cluster.node("a")
+    await a.connected()
+    await cluster.advance(8 * DAY)
+    stopped = now(cluster)
+    await a.stop()
+    await a.proxy.cut()  # the relay is out of reach from here on
+    await cluster.advance(3600)
+    await a.start(offline=True)
+    assert await offline(a) == {"last_online_at": stopped, "warning": None}

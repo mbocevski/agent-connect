@@ -968,6 +968,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let node = Arc::clone(&node);
             Box::pin(async move { node.connect_worker().await })
         });
+        // The mailbox noted as read each hour, whether a frame comes or not.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "online_timer", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.online_worker().await })
+        });
         // The membership timer: the invites closed meanwhile revoked first.
         let node = Arc::clone(self);
         self.spawn_worker(spawn, "group_timer", move || {
@@ -1132,6 +1138,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// for a host that has waited for its own already.
     pub async fn stop_within(&self, grace: Option<Duration>) {
         self.stop.send_replace(true);
+        // Before the link goes down: online until now.
+        self.note_drained();
         self.link.stop();
         // Waiting takes answer now, empty.
         self.delivery_queue.close();

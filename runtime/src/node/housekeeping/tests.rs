@@ -14,7 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::node::test_support::{Native, node_on_keys, node_with, query};
 use crate::platform::{
-    FakeClock, KeyStore, KeyStoreError, MemoryKeyStore, SqlValue, Storage as _, TokioTimer,
+    FakeClock, KeyStore, KeyStoreError, ManualTimer, MemoryKeyStore, MemoryTransport, SqlValue,
+    Storage as _, TokioSpawn, TokioTimer, TransportError,
 };
 
 /// The fixture's clock (`gen.START`).
@@ -290,7 +291,6 @@ async fn the_mailbox_is_noted_as_read_at_most_once_a_minute() {
 async fn a_pass_while_connected_notes_the_mailbox_once_a_minute() {
     use crate::inbound::Frames;
     use crate::node::outbox::tests::{incoming_peer, query};
-    use crate::platform::{ManualTimer, MemoryTransport, TransportError};
 
     let clock = Arc::new(FakeClock::new(START));
     let (transport, mut incoming) =
@@ -310,6 +310,137 @@ async fn a_pass_while_connected_notes_the_mailbox_once_a_minute() {
     Frames::housekeeping(&node).await;
     assert_eq!(last(), at(noted + 60), "a minute on");
     node.stop().await;
+}
+
+/// A node on a clock and a timer the test moves, connected, its mailbox
+/// noted as read at [`START`] and, if `drained`, the reconnect's drain
+/// handled. The last part is the relay's end, which ends the link when
+/// dropped.
+async fn online(
+    drained: bool,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::node::outbox::tests::Memory>,
+    Arc<ManualTimer>,
+    impl Sized,
+) {
+    let clock = Arc::new(FakeClock::new(START));
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, _group) = node_with(clock, Arc::clone(&timer), Arc::new(transport));
+    let peer = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+    node.note_online(true).unwrap();
+    if drained {
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+    }
+    assert_eq!(node.link_drained(), drained);
+    (dir, Arc::new(node), timer, (peer, incoming))
+}
+
+/// When `databases` say the mailbox was last read, in seconds after
+/// [`START`].
+fn online_after_start(databases: &crate::node::Databases) -> i64 {
+    let rows = databases
+        .store()
+        .transaction(|tx| tx.query("SELECT value FROM kv WHERE key = 'last_online'", &[]))
+        .unwrap();
+    let SqlValue::Text(at) = &rows[0][0] else {
+        panic!("{rows:?}")
+    };
+    at.parse::<i64>().unwrap() - i64::try_from(START.as_secs()).unwrap()
+}
+
+/// Poll `worker` once: whether it still runs.
+fn runs<F: Future<Output = ()>>(worker: std::pin::Pin<&mut F>) -> bool {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    worker.poll(&mut cx).is_pending()
+}
+
+/// A node that stays connected and gets nothing notes the mailbox as read
+/// every hour all the same: a kill leaves a time at most that old.
+#[tokio::test(flavor = "current_thread")]
+async fn an_idle_connected_node_notes_the_mailbox_every_hour() {
+    let (_dir, node, timer, _relay) = online(true).await;
+    let databases = node.databases().unwrap();
+    let mut worker = std::pin::pin!(node.online_worker());
+    assert!(runs(worker.as_mut()));
+    timer.advance(Duration::from_secs(3599));
+    assert!(runs(worker.as_mut()));
+    assert_eq!(online_after_start(&databases), 0, "within the hour");
+    timer.advance(Duration::from_secs(1));
+    assert!(runs(worker.as_mut()));
+    assert_eq!(online_after_start(&databases), 3600);
+    timer.advance(Duration::from_hours(1));
+    assert!(runs(worker.as_mut()));
+    assert_eq!(online_after_start(&databases), 7200, "and every hour");
+}
+
+/// [`Node::start`] runs that worker: a started node, connected and idle,
+/// has the note in its store without having been stopped.
+#[tokio::test(flavor = "current_thread")]
+async fn a_started_idle_node_has_its_note_before_any_stop() {
+    use crate::node::outbox::tests::{greeted, say};
+
+    let clock = Arc::new(FakeClock::new(START));
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _group) = node_with(clock, Arc::clone(&timer), Arc::new(transport));
+    let node = Arc::new(node);
+    let databases = node.databases().unwrap();
+    node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+    let (_, peer) = incoming.recv().await.unwrap();
+    let peer = greeted(&node, peer).await;
+    say(&peer, &serde_json::json!({"t": "drained"}));
+    // The workers run on this thread: each yield lets them go on.
+    for _ in 0..1000 {
+        if node.link_drained() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(online_after_start(&databases), 0, "the drain's note");
+    timer.advance(Duration::from_hours(1));
+    for _ in 0..1000 {
+        if online_after_start(&databases) == 3600 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(online_after_start(&databases), 3600);
+    node.stop().await;
+}
+
+/// A connection whose drain isn't handled hasn't read the mailbox: neither
+/// the hour nor the stop notes it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undrained_mailbox_isnt_noted_as_read() {
+    let (_dir, node, timer, _relay) = online(false).await;
+    let databases = node.databases().unwrap();
+    {
+        let mut worker = std::pin::pin!(node.online_worker());
+        assert!(runs(worker.as_mut()));
+        timer.advance(Duration::from_hours(1));
+        assert!(runs(worker.as_mut()));
+    }
+    assert_eq!(online_after_start(&databases), 0, "the hour");
+    node.stop().await;
+    assert_eq!(online_after_start(&databases), 0, "the stop");
+}
+
+/// A clean stop notes the mailbox as read, however long ago the last frame
+/// came; a second stop, its link down, notes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_notes_the_mailbox_as_read() {
+    let (_dir, node, timer, _relay) = online(true).await;
+    let databases = node.databases().unwrap();
+    timer.advance(Duration::from_mins(50));
+    node.stop().await;
+    assert_eq!(online_after_start(&databases), 3000);
+    timer.advance(Duration::from_mins(5));
+    node.stop().await;
+    assert_eq!(online_after_start(&databases), 3000, "already stopped");
 }
 
 /// The join ledger's expired entries go from the ledger held in memory
