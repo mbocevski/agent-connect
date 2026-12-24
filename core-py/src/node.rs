@@ -184,6 +184,8 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
         // What isn't safe, in the Python runtime's words.
         NodeError::Isolation(e) => IsolationError::new_err(e.to_string()),
         NodeError::NoRelay => PyValueError::new_err("the config names no relay"),
+        // The keystore's own words, as below.
+        NodeError::Identity(IdentityError::KeyStore(e)) => PyRuntimeError::new_err(e.to_string()),
         NodeError::Identity(_) => PyRuntimeError::new_err("the identity didn't load"),
         NodeError::Storage(_) => PyRuntimeError::new_err("a database didn't open"),
         NodeError::Core(e) => PyRuntimeError::new_err(format!("core: {}", e.kind().as_str())),
@@ -199,7 +201,8 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
             path.display(),
             card_keys_reason(reason)
         )),
-        // The keystore's own words: its kind, never a key, a name or a path.
+        // The keystore's own words: what is wrong and what to do, never a
+        // key, what an entry holds or a path.
         NodeError::Keystore(e) => PyRuntimeError::new_err(e.to_string()),
     }
 }

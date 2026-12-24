@@ -69,10 +69,16 @@ fn a_refused_read_never_makes_new_keys() {
         Arc::clone(&refusing) as Arc<dyn Credentials>,
     );
     let read = store.get(crate::identity::IDENTITY).unwrap_err();
-    assert!(read.to_string().contains("Always Allow"), "{read}");
+    assert!(
+        read.to_string().contains("a data directory of its own"),
+        "{read}"
+    );
     assert!(store.put_new(crate::identity::IDENTITY, b"new").is_err());
     let identity = crate::identity::load_identity(&store, None).unwrap_err();
-    assert!(identity.to_string().contains("Always Allow"), "{identity}");
+    assert!(
+        identity.to_string().contains("a data directory of its own"),
+        "{identity}"
+    );
     assert_eq!(*refusing.writes.lock().unwrap(), 0, "nothing written");
 }
 
@@ -328,7 +334,7 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
         // delete it either, and it must go whatever the assertions find.
         python(&format!("{open} k.delete('instance')"));
         let refused = read.unwrap_err().to_string();
-        assert!(refused.contains("Always Allow"), "{refused}");
+        assert!(refused.contains("a data directory of its own"), "{refused}");
         // Its own entries it reads and deletes as ever.
         store.put("identity", &secret).unwrap();
         assert_eq!(
