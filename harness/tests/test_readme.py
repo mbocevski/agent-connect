@@ -19,6 +19,7 @@ background, as in a separate terminal; the actor's next step waits for them.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import os
 import random
@@ -33,10 +34,13 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+import typer.main
 
+from agentconnect.cli import app
 from agentconnect_harness.cluster import WAIT, Cluster
 from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.relay import REPO, RelayProcess
+from agentconnect_sdk import AgentConnect, Group
 
 README = REPO / "README.md"
 MARKER = re.compile(r"^<!-- runnable: ([a-z]+) -->$")
@@ -46,6 +50,9 @@ PLACEHOLDER = re.compile(r"<(url|request_id|group)>")
 INVITE_URL = re.compile(r"https?://\S+/i/[A-Za-z0-9_-]+#\S+")
 ACTIVATE = "source .venv/bin/activate"
 DAEMON = "agentconnect daemon run"
+README_ENV = {"AC_RELAY_URL", "AC_DATA_DIR"}
+# CLI commands the quickstart may use (docs/cli.md).
+KNOWN = {"daemon", "invite", "accept", "approvals", "groups", "verify", "send", "status"}
 # Commands that block until another actor acts: accept waits for the
 # approval, and verify for the other human's side of the SAS run.
 BACKGROUND = {"accept", "verify"}
@@ -94,6 +101,88 @@ def runnable_steps(text: str) -> list[Step]:
             msg = "README: unterminated runnable block"
             raise ValueError(msg)
     return steps
+
+
+def cli_commands() -> set[str]:
+    group = typer.main.get_command(app)
+    return set(getattr(group, "commands", {}))
+
+
+def test_parser_reads_markers_continuations_and_comments() -> None:
+    text = "\n".join(
+        [
+            "intro",
+            "```sh",
+            "not runnable",
+            "```",
+            "<!-- runnable: alice -->",
+            "```sh",
+            "# a comment",
+            "",
+            "agentconnect send x \\",
+            '  "hi"',
+            "```",
+            "<!-- runnable: bob -->",
+            "```bash",
+            "agentconnect status",
+            "```",
+        ]
+    )
+    assert runnable_steps(text) == [
+        Step("alice", 'agentconnect send x "hi"'),
+        Step("bob", "agentconnect status"),
+    ]
+
+
+def test_the_embedded_snippet_uses_the_sdk_as_it_is() -> None:
+    """The README's embedded-agent block compiles (with top-level await, as
+    in ``python -m asyncio``) and calls only what the SDK has."""
+    text = README.read_text(encoding="utf-8")
+    (block,) = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
+    code = compile(block, "README.md", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    assert "embedded" in code.co_names
+    tree = ast.parse(block)
+    called = {
+        node.func.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert called <= {"embedded", "create_group", "invite", "reply", "serve"}
+    assert {"embedded", "serve"} <= called
+    assert all(hasattr(AgentConnect, name) for name in ("embedded", "create_group", "serve"))
+    assert hasattr(Group, "invite")
+    assert hasattr(Group, "reply")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["<!-- runnable: a -->\ntext\n", "<!-- runnable: a -->\n```sh\nls\n", "<!-- runnable: a -->"],
+)
+def test_parser_rejects_malformed_blocks(text: str) -> None:
+    with pytest.raises(ValueError, match="runnable"):
+        runnable_steps(text)
+
+
+def test_readme_quickstart_is_well_formed() -> None:
+    """Every actor activates the venv, exports exactly the variables
+    the test provides, starts a daemon before using it, and uses only known
+    commands and placeholders."""
+    steps = runnable_steps(README.read_text(encoding="utf-8"))
+    actors = {s.actor for s in steps}
+    assert actors == {"alice", "bob"}
+    assert cli_commands() >= KNOWN
+    known = KNOWN
+    for actor in actors:
+        mine = [s.line for s in steps if s.actor == actor]
+        assert mine[0] == ACTIVATE
+        assert {m.group(1) for line in mine if (m := EXPORT.match(line))} == README_ENV
+        started = next(i for i, line in enumerate(mine) if line.startswith(DAEMON))
+        for i, line in enumerate(mine):
+            if line == ACTIVATE or EXPORT.match(line):
+                continue
+            assert line.startswith("agentconnect "), line
+            assert line.split()[1] in known, line
+            assert i >= started, f"{actor} runs {line!r} before starting a daemon"
 
 
 @pytest.fixture

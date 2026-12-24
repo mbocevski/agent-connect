@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from agentconnect.base64url import b64
 from agentconnect.config import (
     CONFIG_KEYS,
     Config,
@@ -42,6 +43,47 @@ def test_every_recorded_config_is_made_again() -> None:
         assert config_from_tables(tables, locked, path, environ) == config, case["name"]
         made += 1
     assert made == valid > 0
+
+
+def _recorded(config: Config) -> dict[str, Any]:
+    """``config`` as the vectors have one."""
+
+    def plain(value: Any) -> Any:
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, bytes):
+            return b64(value)
+        if isinstance(value, tuple | list):
+            return [plain(v) for v in value]
+        if isinstance(value, dict):
+            return {str(k): plain(v) for k, v in value.items()}
+        return value
+
+    derived: dict[str, Any] = {
+        "adapter_names": list(config.adapter_names),
+        "a2a_enabled": config.a2a_enabled,
+        "socket_path": str(config.socket_path),
+    }
+    if config.relay_url:
+        derived |= {"relay_http": config.relay_http, "relay_ws": config.relay_ws}
+    return {"fields": plain(dataclasses.asdict(config)), "derived": derived}
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
+def test_a_config_is_read_as_recorded(
+    case: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every default, setting and refusal. A host hands each default to the
+    node as if the file had set it, so a wrong one here is what the daemon
+    would run with."""
+    monkeypatch.setenv("HOME", case["environ"]["HOME"])
+    read = (case["tables"], case["root_owned"], Path(case["file"]), case["environ"])
+    if "error" in case:
+        with pytest.raises(ConfigError) as e:
+            config_from_tables(*read)
+        assert str(e.value) == case["error"]
+    else:
+        assert _recorded(config_from_tables(*read)) == case["config"]
 
 
 def test_every_field_of_a_config_has_a_key() -> None:

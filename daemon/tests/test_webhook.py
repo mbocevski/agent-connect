@@ -7,6 +7,7 @@ import contextlib
 import json
 import secrets
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -385,6 +386,11 @@ def test_build_adapters_runs_a2a_next_to_webhook_or_sse(
     sse_cfg = base.with_overrides(default_adapter="sse", a2a_facade_port=1)
     (facade,) = build_adapters(sse_cfg, fake_clock)
     assert isinstance(facade, A2AAdapter)
+
+
+def test_a_restricted_tiers_payload_says_so() -> None:
+    assert message_payload(GROUP, replace(delivery(), tier="restricted"))["tier"] == "restricted"
+    assert "tier" not in message_payload(GROUP, delivery())
 
 
 def test_payloads_carry_addressee_and_name_task_cancel() -> None:

@@ -7,8 +7,8 @@
       "suites": ["rust", "python"]
     },
     "base64url.json": {
-      "description": "Canonical unpadded base64url (SPEC section 7.1), as receivers decode relay-sent binary fields: canonical texts of every length up to 40 bytes and their bytes, and texts refused as malformed (padding, + and /, whitespace and other characters, a length one over a multiple of four, non-zero unused bits), including every text a lenient decoder accepts. runtime/tests/base64url_vectors.rs checks them.",
-      "suites": ["rust"],
+      "description": "Canonical unpadded base64url (SPEC section 7.1), as receivers decode relay-sent binary fields: canonical texts of every length up to 40 bytes and their bytes, and texts refused as malformed (padding, + and /, whitespace and other characters, a length one over a multiple of four, non-zero unused bits), including every text a lenient decoder accepts. runtime/tests/base64url_vectors.rs and daemon/tests/test_base64url.py check them.",
+      "suites": ["rust", "python"],
       "frozen": "b8050e6d2ce9a4e2fcb46be1a0fcda4dd7cb4046b243ff2d730a4c1074a2d1fb"
     },
     "client-entry.json": {
