@@ -1,1 +1,0 @@
-- The daemon now needs `cryptography` 51.0.1 and `mcp` 2.4.0 or newer. `mcp` 2.4.0 writes tool results as compact JSON and leaves titles out of the schemas it generates.

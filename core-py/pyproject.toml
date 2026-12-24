@@ -1,6 +1,6 @@
 [project]
 name = "agentconnect-core"
-version = "0.1.0a8.dev0"
+version = "0.2.0"
 description = "Python bindings for the AgentConnect protocol core and runtime"
 readme = "README.md"
 license = "Apache-2.0"

@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-core"
-version = "0.1.0-alpha.8.dev.0"
+version = "0.2.0"
 dependencies = [
  "base64ct",
  "ed25519-dalek",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-core-py"
-version = "0.1.0-alpha.8.dev.0"
+version = "0.2.0"
 dependencies = [
  "agentconnect-core",
  "agentconnect-runtime",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-directory"
-version = "0.1.0-alpha.8.dev.0"
+version = "0.2.0"
 dependencies = [
  "agentconnect-core",
  "axum",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-relay"
-version = "0.1.0-alpha.8.dev.0"
+version = "0.2.0"
 dependencies = [
  "agentconnect-core",
  "axum",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-runtime"
-version = "0.1.0-alpha.8.dev.0"
+version = "0.2.0"
 dependencies = [
  "agentconnect-core",
  "agentconnect-relay",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "agentconnect-runtime-wasm"
-version = "0.1.0-alpha.8.dev.0"
+version = "0.2.0"
 dependencies = [
  "agentconnect-core",
  "agentconnect-runtime",
