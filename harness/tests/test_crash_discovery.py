@@ -22,7 +22,7 @@ import pytest
 
 import agentconnect_core as ac
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, core_of, status
-from agentconnect_harness.crash import Advance, arm, fired, retried, until
+from agentconnect_harness.crash import Advance, arm, fired, retried, started, until
 from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.stored import dump, stored
 from agentconnect_harness.wire import b64
@@ -39,6 +39,9 @@ CARD: dict[str, Any] = {
     "skills": [{"id": "plan", "name": "Planning", "description": "Plans.", "tags": ["planning"]}],
 }
 
+#: How long before a token expires the human is warned (SPEC 13.2.1).
+TOKEN_WARNING = 14 * 86_400
+
 Rows = list[dict[str, Any]]
 
 
@@ -54,12 +57,13 @@ class World:
     async def node(self, name: str) -> Node:
         return await self.cluster.node(name, directories=(self.directory.config,))
 
-    def request(self, node: Node) -> tuple[str, dict[str, Any]]:
+    def request(self, node: Node, lifetime: int = 30 * 86_400) -> tuple[str, dict[str, Any]]:
         """A listing name of this scenario's own (the directory is shared),
-        and the request that publishes it."""
+        and the request that publishes it, with a token for ``lifetime``
+        seconds."""
         name = f"c{self.rng.getrandbits(48):012x}"
         now = int(self.cluster.clock.now().timestamp())
-        token = json.loads(self.directory.token(name, node.me, now))
+        token = json.loads(self.directory.token(name, node.me, now, lifetime))
         return name, {"directory": self.directory.host, "card": CARD, "token": token}
 
     async def pair(self) -> tuple[Node, Node, str]:
@@ -69,6 +73,31 @@ class World:
         name, request = self.request(owner)
         assert (await publish(owner, request))["state"] == "published"
         return owner, k, f"{self.directory.host}/a/{name}"
+
+    async def published_and_quiet(self, node: Node) -> str:
+        """Publish a listing, and wait until nothing wakes the node's listing
+        worker any more; the listing's name. A pass the publish woke would
+        take up a withdrawal asked for meanwhile, before the request does.
+
+        The token's warning is due a second after the publish. The worker
+        sleeps until then once a pass is over; the warning comes from a pass
+        that began after that, and a withdrawal is only looked for as a pass
+        begins."""
+        name, request = self.request(node, TOKEN_WARNING + 1)
+        assert (await publish(node, request))["state"] == "published"
+
+        def asleep() -> bool:
+            wake = started(node)._next_wake_for_testing()
+            return wake is not None and 0 < wake <= 1
+
+        def warned() -> bool:
+            page = node.api_now("GET", "/v0/events?after=0") or {"events": []}
+            return any(e["type"] == "listing_token_expiring" for e in page["events"])
+
+        await until(asleep)
+        await self.advance(1.001)
+        await node.wait(warned)
+        return name
 
     async def listed(self, name: str) -> httpx.Response:
         """The directory's answer for the listing ``name``."""
@@ -186,8 +215,7 @@ async def test_a_listing_is_published_once(world: World, point: str, mode: str) 
 @pytest.mark.parametrize("mode", MODES)
 async def test_a_listing_is_withdrawn_once(world: World, mode: str) -> None:
     node = await world.node("owner")
-    name, request = world.request(node)
-    await publish(node, request)
+    name = await world.published_and_quiet(node)
     arm(node, "withdraw.after_close", mode)
     await fails(node, "withdraw.after_close", withdraw(node))
     if mode == "crash":
