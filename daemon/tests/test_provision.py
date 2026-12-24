@@ -249,8 +249,14 @@ async def test_an_identity_leaves_a_directory_that_an_older_release_wrote(
     db = ac.Database(str(old.data_dir / "daemon.sqlite3"), keys(old.data_dir).get("db_key") or b"")
     db.execute_script("PRAGMA user_version = 2;")
     db.close()
-    files = {p: p.read_bytes() for p in old.data_dir.rglob("*") if p.is_file()}
-    with pytest.raises(SchemaTooOldError):
+    (old.data_dir / "keystore-kind").unlink()  # 0.1.x kept no such record
+
+    def files() -> dict[str, bytes]:
+        found = (p for p in old.data_dir.rglob("*") if p.is_file())
+        return {str(p.relative_to(old.data_dir)): p.read_bytes() for p in found}
+
+    before = files()
+    with pytest.raises(SchemaTooOldError, match="Your data wasn't changed"):
         Runtime(old)
     out = tmp_path / "id.export"
     made = provision.export_identity(old, out)
@@ -258,10 +264,12 @@ async def test_an_identity_leaves_a_directory_that_an_older_release_wrote(
     imported = provision.import_identity(new, provision.read_export(out), made["code"])
     assert imported["identity"] == made["identity"]
     await Runtime(new).stop()  # the new directory opens
-    now = {p: p.read_bytes() for p in old.data_dir.rglob("*") if p.is_file()}
-    # The lock's note names its last holder; everything else is as it was.
-    note = old.data_dir / "daemon.lock"
-    assert {**now, note: b""} == {**files, note: b""}
+    # The lock's note names its last holder, and the refused start recorded
+    # which keystore it opened: the databases, the keys and the tokens stay.
+    after = files()
+    assert after.pop("keystore-kind") == b"file\n"
+    del after["daemon.lock"], before["daemon.lock"]
+    assert after == before
 
 
 # -- the CLI ---------------------------------------------------------------------------

@@ -504,7 +504,7 @@ async def test_a_database_an_older_release_wrote_is_refused(
         _open(data)
     assert str(e.value) == (
         f"{path} was written by AgentConnect 0.1.x (database schema 2), and this version "
-        "doesn't take it over. The database wasn't changed. To keep your identity, run "
+        "doesn't take it over. Your data wasn't changed. To keep your identity, run "
         "`agentconnect identity export`, then import it into a new data directory at another "
         "path"
     )
