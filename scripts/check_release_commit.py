@@ -143,7 +143,7 @@ def beyond_release_set(sha: str) -> list[str]:
     the commit's code. A release's own changes are:
 
     * the version, exactly as `set_version.py` writes it on the parent, in the
-      files it edits (the README's install command and sentence, and the
+      files it edits (the README's install command and relay image, and the
       links of the PyPI pages, among them);
     * the lock files' versions of the repository's own packages, and nothing
       else in them;
