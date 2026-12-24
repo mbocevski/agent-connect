@@ -151,3 +151,23 @@ def test_a_file_without_the_expected_line_is_an_error(
     path.write_text('"""No version here."""\n', encoding="utf-8")
     assert set_version.main(["0.1.0a9"], tree) == 1
     assert "__init__.py" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("rel", [f for f in FILES if f.endswith(".toml")])
+def test_no_comment_is_aligned_with_a_line_that_carries_the_version(tree: Path, rel: str) -> None:
+    """The TOML formatter aligns the comments at the end of neighbouring lines,
+    so a version of another length would move them: the release commit would be
+    either badly formatted or more than the version."""
+    before = (tree / rel).read_text(encoding="utf-8").splitlines()
+    set_version.set_version(tree, "10.20.30rc40")
+    after = (tree / rel).read_text(encoding="utf-8").splitlines()
+    changed = [i for i, (a, b) in enumerate(zip(before, after, strict=True)) if a != b]
+    assert changed
+    for i in changed:
+        start, end = i, i
+        while start and after[start - 1].strip():
+            start -= 1
+        while end + 1 < len(after) and after[end + 1].strip():
+            end += 1
+        block = after[start : end + 1]
+        assert [n for n in block if "#" in n and not n.lstrip().startswith("#")] == []
