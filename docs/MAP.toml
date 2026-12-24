@@ -59,24 +59,20 @@ internal = [
     # daemon: plumbing behind the CLI, the API and the adapters.
     "daemon/src/agentconnect/__init__.py",
     "daemon/src/agentconnect/adapter.py",
-    # daemon: an adapter's face for the Rust node, cut-over glue with no
-    # user API yet.
+    # daemon: an adapter's face for the node.
     "daemon/src/agentconnect/_node_adapter.py",
-    # daemon: opening and stopping the Rust node for a host, cut-over glue.
+    # daemon: opening and stopping the node for a host.
     "daemon/src/agentconnect/_node.py",
     "daemon/src/agentconnect/apiclient.py",
     "daemon/src/agentconnect/backoff.py",
     "daemon/src/agentconnect/base64url.py",
     "daemon/src/agentconnect/clock.py",
-    "daemon/src/agentconnect/failpoints.py",
     "daemon/src/agentconnect/identity.py",
     "daemon/src/agentconnect/log.py",
     "daemon/src/agentconnect/log_limit.py",
-    "daemon/src/agentconnect/relay.py",
     "daemon/src/agentconnect/sas_emoji.py",
     "daemon/src/agentconnect/shapes.py",
     "daemon/src/agentconnect/sockets.py",
-    "daemon/src/agentconnect/store.py",
     "daemon/src/agentconnect/tasks.py",
     # harness: test tooling.
     "harness/src/**",
@@ -97,7 +93,12 @@ docs = ["docs/cli.md"]
 
 [[rule]]
 name = "local-api"
-code = ["daemon/src/agentconnect/runtime/api.py", "daemon/src/agentconnect/api_tls.py"]
+code = [
+    "runtime/src/api_server/errors.json",
+    "runtime/src/api_server/routes.json",
+    "runtime/src/api_server/tls.rs",
+    "daemon/src/agentconnect/api_tls.py",
+]
 docs = ["docs/api.md"]
 
 [[rule]]
@@ -109,7 +110,7 @@ docs = ["docs/config.md"]
 name = "webhook-adapter"
 code = [
     "daemon/src/agentconnect/webhook.py",
-    "daemon/src/agentconnect/sse.py",
+    "runtime/src/sse.rs",
     "daemon/src/agentconnect/payloads.py",
     "daemon/src/agentconnect/adapters.py",
 ]
@@ -120,7 +121,8 @@ name = "safety-policy"
 code = [
     "daemon/src/agentconnect/policy.py",
     "daemon/src/agentconnect/limits.py",
-    "daemon/src/agentconnect/schemas.py",
+    "runtime/src/policy.rs",
+    "runtime/src/schemas.rs",
 ]
 docs = ["docs/safety.md"]
 
@@ -131,22 +133,6 @@ code = [
     "daemon/src/agentconnect/callback.py",
     "daemon/src/agentconnect/daemon/*.py",
 ]
-# The local API's routes are documented in docs/api.md (rule local-api), the
-# listing in docs/discovery.md (rule discovery), membership in docs/groups.md
-# (rule group-mode).
-exclude = [
-    "daemon/src/agentconnect/runtime/api.py",
-    "daemon/src/agentconnect/runtime/listing.py",
-    "daemon/src/agentconnect/runtime/knocks.py",
-    "daemon/src/agentconnect/runtime/owner_domains.py",
-    "daemon/src/agentconnect/runtime/introductions.py",
-    "daemon/src/agentconnect/runtime/groups.py",
-    "daemon/src/agentconnect/runtime/succession.py",
-    "daemon/src/agentconnect/runtime/forkwatch.py",
-    "daemon/src/agentconnect/runtime/floor.py",
-    "daemon/src/agentconnect/runtime/sas.py",
-    "daemon/src/agentconnect/runtime/mismatch_leave.py",
-]
 docs = ["docs/sdk.md", "docs/adr/005-deployment-modes.md"]
 
 [[rule]]
@@ -154,12 +140,12 @@ name = "discovery"
 # The owner's listing, its doors and renewal, knocking and knock approvals,
 # and the fetches to directories and owner domains.
 code = [
-    "daemon/src/agentconnect/runtime/listing.py",
-    "daemon/src/agentconnect/runtime/knocks.py",
-    "daemon/src/agentconnect/runtime/owner_domains.py",
-    "daemon/src/agentconnect/runtime/introductions.py",
-    "daemon/src/agentconnect/directory_client.py",
-    "daemon/src/agentconnect/ownerfile.py",
+    "runtime/src/directory.rs",
+    "runtime/src/introductions.rs",
+    "runtime/src/knocks.rs",
+    "runtime/src/listing.rs",
+    "runtime/src/owner_domains.rs",
+    "runtime/src/ownerfile.rs",
 ]
 docs = ["docs/discovery.md"]
 
@@ -168,12 +154,12 @@ name = "group-mode"
 # Membership: leaves, removals, the events they raise, the update cadence;
 # floor control in moderated groups; SAS runs.
 code = [
-    "daemon/src/agentconnect/runtime/groups.py",
-    "daemon/src/agentconnect/runtime/succession.py",
-    "daemon/src/agentconnect/runtime/forkwatch.py",
-    "daemon/src/agentconnect/runtime/floor.py",
-    "daemon/src/agentconnect/runtime/sas.py",
-    "daemon/src/agentconnect/runtime/mismatch_leave.py",
+    "runtime/src/floor.rs",
+    "runtime/src/forkwatch.rs",
+    "runtime/src/groups.rs",
+    "runtime/src/node/mismatch_leave.rs",
+    "runtime/src/sas.rs",
+    "runtime/src/succession.rs",
     "daemon/src/agentconnect/succession_notices.py",
 ]
 docs = ["docs/groups.md"]
@@ -197,7 +183,7 @@ docs = ["docs/sdk.md"]
 [[rule]]
 name = "mcp-adapter"
 # The MCP server (agentconnect mcp) and the delivery queue its sessions pull.
-code = ["daemon/src/agentconnect/mcp/*.py", "daemon/src/agentconnect/deliveries.py"]
+code = ["daemon/src/agentconnect/mcp/*.py", "runtime/src/delivery_queue.rs"]
 docs = ["docs/adapters/mcp.md"]
 
 [[rule]]
@@ -266,8 +252,8 @@ docs = ["SPEC.md", "directory/README.md"]
 name = "wire-formats"
 code = ["testdata/*.json"]
 # The manifest lists files; it isn't a wire format. Nor are the runtime's
-# vectors and its data directory: what the Python and Rust runtimes answer
-# and keep on disk (ADR-011), not what goes on the wire.
+# vectors and its data directory: what the runtime answers and keeps on
+# disk (ADR-011), not what goes on the wire.
 exclude = [
     "testdata/MANIFEST.json",
     "testdata/manifest.d/*",
@@ -299,24 +285,24 @@ paths = [
     "core/src/knock*",
     "core/src/net.rs",
     "core-py/src/discovery.rs",
-    "daemon/src/agentconnect/runtime/listing.py",
-    "daemon/src/agentconnect/runtime/knocks.py",
-    "daemon/src/agentconnect/runtime/owner_domains.py",
-    "daemon/src/agentconnect/runtime/introductions.py",
-    "daemon/src/agentconnect/directory_client.py",
-    "daemon/src/agentconnect/ownerfile.py",
+    "runtime/src/directory.rs",
+    "runtime/src/introductions.rs",
+    "runtime/src/knocks.rs",
+    "runtime/src/listing.rs",
+    "runtime/src/owner_domains.rs",
+    "runtime/src/ownerfile.rs",
 ]
 doc = "docs/adr/006-discovery.md"
 
 [[component]]
 name = "group-mode"
 paths = [
-    "daemon/src/agentconnect/runtime/groups.py",
-    "daemon/src/agentconnect/runtime/succession.py",
-    "daemon/src/agentconnect/runtime/forkwatch.py",
-    "daemon/src/agentconnect/runtime/floor.py",
-    "daemon/src/agentconnect/runtime/sas.py",
-    "daemon/src/agentconnect/runtime/mismatch_leave.py",
+    "runtime/src/floor.rs",
+    "runtime/src/forkwatch.rs",
+    "runtime/src/groups.rs",
+    "runtime/src/node/mismatch_leave.rs",
+    "runtime/src/sas.rs",
+    "runtime/src/succession.rs",
     "daemon/src/agentconnect/succession_notices.py",
     "core/src/policy.rs",
 ]
@@ -343,7 +329,8 @@ name = "safety-policy"
 paths = [
     "daemon/src/agentconnect/policy.py",
     "daemon/src/agentconnect/limits.py",
-    "daemon/src/agentconnect/schemas.py",
+    "runtime/src/policy.rs",
+    "runtime/src/schemas.rs",
 ]
 doc = "docs/safety.md"
 
@@ -370,7 +357,7 @@ doc = "docs/adapters/a2a.md"
 name = "webhook-adapter"
 paths = [
     "daemon/src/agentconnect/webhook.py",
-    "daemon/src/agentconnect/sse.py",
+    "runtime/src/sse.rs",
     "daemon/src/agentconnect/payloads.py",
     "daemon/src/agentconnect/adapters.py",
 ]
@@ -378,7 +365,7 @@ doc = "docs/adapters/webhook.md"
 
 [[component]]
 name = "mcp-adapter"
-paths = ["daemon/src/agentconnect/mcp/**", "daemon/src/agentconnect/deliveries.py"]
+paths = ["daemon/src/agentconnect/mcp/**", "runtime/src/delivery_queue.rs"]
 doc = "docs/adapters/mcp.md"
 
 [[component]]
@@ -387,8 +374,8 @@ paths = ["harness/**"]
 doc = "TESTING.md"
 readme = false
 
-# The Rust runtime of ADR-011, and its browser build (runtime-wasm): not
-# wired to any host yet, so not in the README's Status section.
+# The runtime itself (ADR-011) and its browser build (runtime-wasm). What it
+# does for a user is under the components above.
 [[component]]
 name = "rust-runtime"
 paths = ["runtime/**", "runtime-wasm/**"]

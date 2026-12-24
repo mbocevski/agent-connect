@@ -9,7 +9,6 @@ import gc
 import json
 import os
 from pathlib import Path
-from typing import cast
 
 import pytest
 
@@ -17,17 +16,15 @@ import agentconnect_core as ac
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.rust_node import RustNode
 
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
-
 
 async def queue_of(cluster: Cluster) -> tuple[RustNode, ac.DeliveryQueue, Node, str]:
     """A Rust node in a group, one message sent to it, and its queue, which
     nothing but the scenario takes from."""
     peer = await cluster.node("peer")
-    node = cast("RustNode", await cluster.node("node"))
+    node = await cluster.node("node")
     gid = await peer.create_group("Trip", "Plan the offsite")
     await peer.idle()
-    await cluster.invite(peer, cast("Node", node), gid)
+    await cluster.invite(peer, node, gid)
     recording, node._recording = node._recording, None
     assert recording is not None
     recording.cancel()

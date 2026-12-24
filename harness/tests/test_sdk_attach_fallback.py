@@ -36,7 +36,7 @@ async def _held(cluster: Cluster, sockdir: Path, tmp_path: Path) -> tuple[Headle
 async def test_an_embedded_agent_attaches_to_the_daemon_holding_its_directory(
     cluster: Cluster, sockdir: Path, tmp_path: Path
 ) -> None:
-    peer = await cluster.node("peer")
+    peer = await cluster.hosted("peer")
     held, config = await _held(cluster, sockdir, tmp_path)
     settings = EmbeddedHost.configure(
         None, data_dir=held.node.config.data_dir, relay=None, config=config, display_name=None
@@ -102,7 +102,7 @@ async def test_an_embedded_agent_doesnt_attach_to_another_embedded_agent(
     """Another embedded agent (or an MCP server) delivers to its own
     handlers only, so a second agent attached to it would get nothing: it
     refuses, naming what holds the directory."""
-    owner = await cluster.node("agent", host="embedded", serve_api=True, data_dir=sockdir / "agent")
+    owner = await cluster.hosted("agent", host="embedded", data_dir=sockdir / "agent")
     config = tmp_path / "config.toml"
     config.write_text(
         f'[relay]\nurl = "{owner.config.relay_url}"\n[daemon]\nkeystore = "file"\n',

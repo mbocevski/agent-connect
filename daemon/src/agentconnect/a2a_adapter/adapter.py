@@ -82,7 +82,6 @@ from agentconnect.adapter import (
     OutboundSend,
     Sender,
 )
-from agentconnect.clock import Clock, unix_seconds
 from agentconnect.config import ConfigError
 from agentconnect.isolation import facade_uids, receiver_uids, resolve_gid, restricted_receiver_uids
 from agentconnect.sockets import PeerMismatchError, receiver_async_transport
@@ -90,13 +89,9 @@ from agentconnect.tasks import cancel_and_wait
 
 if TYPE_CHECKING:
     from agentconnect.config import Config
-    from agentconnect.store import Store  # noqa: TID251 - the type bind_store gives it
 
 LOG = log.get("a2a")
 FACADE_TOKEN_FILE = "a2a-facade-token"  # noqa: S105 - a file name
-# Where older daemons kept the seen set, in plain SQLite: moved into the
-# encrypted database and deleted on first use.
-SEEN_FILE = "a2a-seen.db"
 MAX_CONTEXT_ENTRY = 64 * 1024  # bytes of JSON; bigger context entries are summarised
 MAX_TASKS = 1024  # local agent tasks kept in memory (a cache of the database's)
 TASKS_PER_PEER = 64  # tasks kept per requesting instance in the database
@@ -266,7 +261,7 @@ class A2AAdapter:
         self._tasks: OrderedDict[str, TaskRef] = OrderedDict()
         # The daemon's encrypted store, or the Rust node's, where the task map
         # outlives a restart, and the runtime's time for its entries.
-        self._store: Store | NodeStore | None = None
+        self._store: NodeStore | None = None
         self._now: Callable[[], int] | None = None
         # Per group: the cancel being delivered and how often it was sent.
         self._cancel_tries: dict[str, tuple[str, int]] = {}
@@ -287,24 +282,9 @@ class A2AAdapter:
         The host reads :meth:`capabilities` then."""
         self._capabilities_changed = notify
 
-    def bind_store(self, store: Store) -> None:
-        """The daemon's database: the local agent's tasks are kept there,
-        so a follow-up or a cancel after a restart still finds its task, and
-        so is the seen set. An older daemon's plain seen file is taken over
-        here, at start, rather than inside the first delivery."""
-        self._store = store
-        data_dir = self.options.data_dir
-        legacy = None if data_dir is None else data_dir / SEEN_FILE
-        self._seen_store = Seen(store, legacy)
-
-    def bind_clock(self, clock: Clock) -> None:
-        """The runtime's clock, which stamps the task map's entries."""
-        self._now = lambda: unix_seconds(clock)
-
     def bind_node_store(self, store: NodeStore) -> None:
-        """Called instead of :meth:`bind_store` and :meth:`bind_clock` when the
-        adapter runs on the Rust node: the node's store keeps the context
-        too, and the node withdraws from it itself, so it never calls
+        """The node's store, which keeps the seen set, the task map and the
+        context, and the node withdraws from it itself, so it never calls
         :meth:`withdraw`. The entries are stamped with the node's time."""
         self._store = store
         self._seen_store = Seen(store)
@@ -358,7 +338,7 @@ class A2AAdapter:
 
     @property
     def _seen(self) -> Seen:
-        # In the daemon's encrypted database once it is bound (bind_store);
+        # In the daemon's encrypted database once it is bound (bind_node_store);
         # in memory without it (unit use).
         if self._seen_store is None:
             self._seen_store = Seen(self._store)

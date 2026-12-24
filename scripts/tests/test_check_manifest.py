@@ -46,24 +46,6 @@ def test_real_repository_is_consistent() -> None:
     assert check_manifest.check(REPO) == []
 
 
-def test_what_a_generator_writes_is_worked_out_once_per_check(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Parsing every section module for each entry listed took most of the check's time
-    (over ten seconds on a loaded CI runner)."""
-    calls: list[str] = []
-    real = check_manifest._written
-
-    def counting(root: Path, script: str) -> set[str]:
-        calls.append(script)
-        return set(real(root, script))
-
-    monkeypatch.setattr(check_manifest, "_written", counting)
-    assert check_manifest.check(REPO) == []
-    assert calls
-    assert len(calls) == len(set(calls))
-
-
 def test_consistent_repo_passes(repo: Path) -> None:
     assert check_manifest.check(repo) == []
 
@@ -117,104 +99,6 @@ def test_python_non_test_files_do_not_count(repo: Path) -> None:
 NAMES = """def output_names(sections):
     return {names}
 """
-
-
-def _generated(repo: Path, monkeypatch: pytest.MonkeyPatch, **entry: object) -> None:
-    """``runtime-a.json``, written by ``scripts/gen.py``, a registered generator."""
-    monkeypatch.setattr(
-        check_manifest, "GENERATORS", {"scripts/gen.py": ("scripts/names.py", "scripts/sections")}
-    )
-    _write(repo / "testdata" / "runtime-a.json", "[]")
-    _write(repo / "scripts" / "gen.py", "")
-    _write(repo / "scripts" / "names.py", NAMES.format(names={"runtime-a.json"}))
-    _write(repo / "scripts" / "sections" / "one.py", "")
-    _write(repo / "daemon" / "tests" / "test_gen.py", "SCRIPT = 'scripts/gen.py'")
-    _manifest(
-        repo,
-        {
-            "vec.json": {"suites": ["rust", "python"]},
-            "runtime-a.json": {"generated_by": ["scripts/gen.py"], "suites": ["python"]} | entry,
-        },
-    )
-
-
-@pytest.mark.parametrize("paths", [["scripts/gen.py"], ["scripts/gen.py", "scripts/sections"]])
-def test_a_generated_file_is_referenced_by_the_test_that_loads_its_script(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str]
-) -> None:
-    _generated(repo, monkeypatch, generated_by=paths)
-    assert check_manifest.check(repo) == []
-
-
-def test_a_generated_file_its_script_doesnt_write_is_refused(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _generated(repo, monkeypatch)
-    _write(repo / "scripts" / "names.py", NAMES.format(names={"runtime-b.json"}))
-    assert check_manifest.check(repo) == ["runtime-a.json: scripts/gen.py doesn't write it"]
-
-
-def test_a_note_that_names_the_file_doesnt_make_it_written(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _generated(repo, monkeypatch, generated_by=["scripts/gen.py", "scripts/sections"])
-    _write(repo / "scripts" / "gen.py", "# runtime-a.json\n")
-    _write(repo / "scripts" / "names.py", NAMES.format(names=set()) + "# runtime-a.json\n")
-    _write(repo / "scripts" / "sections" / "_note.py", "# runtime-a.json")
-    _write(repo / "scripts" / "sections" / "note.py", "# runtime-a.json")
-    assert check_manifest.check(repo) == ["runtime-a.json: scripts/gen.py doesn't write it"]
-
-
-def test_a_generated_file_needs_a_test_that_loads_the_script(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _generated(repo, monkeypatch)
-    _write(repo / "daemon" / "tests" / "test_gen.py", "")
-    assert check_manifest.check(repo) == ["runtime-a.json: no python test references it"]
-
-
-def test_a_generated_files_rust_suite_still_needs_its_name(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _generated(repo, monkeypatch, suites=["rust", "python"])
-    assert check_manifest.check(repo) == ["runtime-a.json: no rust test references it"]
-
-
-@pytest.mark.parametrize(
-    "paths",
-    [
-        [],
-        "scripts/gen.py",
-        [""],
-        [3],
-        ["../gen.py"],
-        ["/etc/passwd"],
-        ["scripts/missing.py"],
-        # A real script that doesn't write it, or not a script, with a note naming the file.
-        ["scripts/check_manifest.py", "scripts/probe_note.py"],
-        ["daemon", "scripts/probe_note.py"],
-        ["scripts/gen.py", "scripts/probe_note.py"],
-        ["scripts/gen.py", "daemon/tests"],
-        ["scripts/gen.py", "scripts/sections", "scripts/probe_note.py"],
-    ],
-)
-def test_generated_by_names_a_listed_generator_and_its_sections_only(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, paths: object
-) -> None:
-    _generated(repo, monkeypatch, generated_by=paths)
-    _write(repo / "scripts" / "probe_note.py", "# runtime-a.json")
-    problems = check_manifest.check(repo)
-    assert len(problems) == 1
-    assert problems[0].startswith("runtime-a.json: 'generated_by' must be one of")
-
-
-def test_a_generator_that_cant_say_what_it_writes_is_reported(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _generated(repo, monkeypatch)
-    _write(repo / "scripts" / "names.py", "raise RuntimeError('boom')")
-    (problem,) = check_manifest.check(repo)
-    assert problem.startswith("runtime-a.json: scripts/names.py can't list the files")
 
 
 @pytest.mark.parametrize("where", ["test", "comment", "fixture"])
@@ -405,13 +289,12 @@ def test_a_frozen_file_changed_by_hand_is_reported(repo: Path) -> None:
     assert _frozen(repo)["frozen"] != before
 
 
-@pytest.mark.parametrize("other", ["written_by", "generated_by"])
-def test_a_frozen_file_has_no_writer(repo: Path, other: str) -> None:
+def test_a_frozen_file_has_no_writer(repo: Path) -> None:
     check_manifest.freeze(repo, ["vec.json"])
-    entry = _frozen(repo) | {other: WRITER}
+    entry = _frozen(repo) | {"written_by": WRITER}
     _manifest(repo, {"vec.json": entry})
     problems = check_manifest.check(repo)
-    assert f"vec.json: only one of 'frozen', {other!r} can hold" in problems
+    assert "vec.json: only one of 'frozen', 'written_by' can hold" in problems
 
 
 @pytest.mark.parametrize("digest", ["", "00", 5, None])
@@ -420,12 +303,12 @@ def test_a_frozen_mark_is_a_checksum(repo: Path, digest: object) -> None:
     assert len(check_manifest.check(repo)) == 1
 
 
-def test_freezing_drops_the_generator_and_the_suites_that_read_the_file_no_more(
+def test_freezing_drops_the_writer_and_the_suites_that_read_the_file_no_more(
     sidecar_repo: Path,
 ) -> None:
-    """What stays of a sidecar once the script that wrote its file is gone."""
+    """What stays of a sidecar once the test that wrote its file is gone."""
     sidecar = sidecar_repo / "testdata/manifest.d/vec.json"
-    entry = {"description": "What é is.", "suites": ["rust", "python"], "generated_by": ["gone.py"]}
+    entry = {"description": "What é is.", "suites": ["rust", "python"], "written_by": "gone.rs"}
     _write(sidecar, json.dumps(entry))
     (sidecar_repo / "daemon/tests/test_vec.py").unlink()
     check_manifest.freeze(sidecar_repo, ["vec.json"])

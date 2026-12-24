@@ -41,33 +41,12 @@ known-first-party = [
 # ADR-005: everything outside the runtime (the CLI, agentconnectd, the SDK,
 # the MCP host, the safety policy) uses it through its package root only.
 # The runtime itself, tests, the harness and the reference generator may
-# reach into it. The Python store is the runtime's too: an adapter or a host
-# that opened daemon.sqlite3 itself would write past the runtime that owns it.
+# reach into it.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"agentconnect.runtime.agent".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.api".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.engine".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.errors".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.evaluation".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.floor".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.forkwatch".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.freshness".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.groups".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.introductions".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.knocks".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.ledger".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.listing".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.mismatch_leave".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.node".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.options".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.owner_domains".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
 "agentconnect.runtime.registry".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.runtime".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.sas".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.succession".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.tier".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.runtime.trust".msg = "import from agentconnect.runtime, not its submodules (ADR-005)"
-"agentconnect.store".msg = "the store is the runtime's: an adapter takes what it needs through its hooks, a host from agentconnect.runtime"
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S101", "S603", "S607", "PLR2004", "TID251"]
@@ -120,10 +99,7 @@ tmp_path_retention_policy = "failed"
 markers = [
     "quarantine: known-flaky test; excluded from gating runs (see TESTING.md)",
     "multiuser: needs root and a second OS user; integration tier only (AC_RUN_MULTIUSER=1)",
-    "hosts(*names): run a harness scenario on these runtime hosts only (daemon, embedded)",
-    "differential: compares a twin scenario's traces on the daemon and rust hosts (harness/CONTRACT.md)",
-    "rust_wired: a harness scenario file whose rust items run on the Rust node (harness/CONTRACT.md)",
-    "rust_pending(reason): a wired scenario expected to fail on rust until what the reason names is ported",
+    "hosts(*names): run a harness scenario on these hosts only (harness/CONTRACT.md)",
 ]
 
 [tool.coverage.run]

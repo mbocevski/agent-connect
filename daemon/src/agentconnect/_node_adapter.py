@@ -135,7 +135,7 @@ class NodeAdapter:
         in_the_node = hasattr(adapter, "bind_node_store")
         for hook, why in REFUSED.items():
             if hasattr(adapter, hook) and not in_the_node:
-                msg = f"adapter {name!r} has {hook}: it {why}, so it can't run on the Rust node yet"
+                msg = f"adapter {name!r} has {hook}: it {why}, so it can't run on the node"
                 raise ValueError(msg)
         self._adapter = adapter
         self.name = name

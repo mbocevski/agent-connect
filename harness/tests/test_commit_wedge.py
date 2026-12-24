@@ -8,18 +8,14 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import pytest
-
-from agentconnect.runtime.engine import NO_WINNER_LIMIT, REBUILD_WAIT_SECS
 from agentconnect_harness.cluster import Cluster, Node, advance_until
 from agentconnect_harness.ids import named_id
+from agentconnect_harness.limits import NO_WINNER_LIMIT, REBUILD_WAIT_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
-
-pytestmark = pytest.mark.rust_wired
 
 
 def reason(node: Node, gid: str) -> str | None:

@@ -1,5 +1,5 @@
 {
-  "description": "What the local API's member removal route does for a request, as the Python runtime decides it (ApiServer._remove, GroupService.remove_member and remove_instances): the refusal or the commit queued. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_remove_routes.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/group_remove_routes_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What the local API's member removal route does for a request, as the Python runtime decides it (ApiServer._remove, GroupService.remove_member and remove_instances): the refusal or the commit queued. The Rust runtime replays it (runtime/tests/group_remove_routes_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "f5140257bb858de90ccfa3cb75d3b3b7a2c5ebd606d0bd4f240f370b8a2561d7"
 }

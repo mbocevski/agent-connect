@@ -434,9 +434,7 @@ The daemon hands deliveries and events to the adapter at least once
 and `msg_id` (a `msg_id` is its sender's, so another member can't reuse one
 to hide a message), and every `event_id`, as SHA-256 hashes in the daemon's
 encrypted database (the most recent 50,000), and skips repeats, so the
-agent never sees a message twice. An older daemon's plain `a2a-seen.db` in
-the data directory is moved into the database and deleted the first time
-the adapter needs it.
+agent never sees a message twice.
 If the daemon stops after the agent accepted a message but before the
 adapter recorded it, the agent can get it again with the same `messageId`.
 The same happens when the database can't take the record at that moment;

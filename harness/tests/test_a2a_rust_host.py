@@ -28,10 +28,7 @@ from agentconnect_harness.a2a_agents import (
 )
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, converged, on_the_store
 from agentconnect_harness.crash import arm, fired, until
-from agentconnect_harness.rust_node import RustNode
-from agentconnect_harness.twin import dump
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
+from agentconnect_harness.stored import dump
 
 
 def body(text: str, task_id: str = "") -> dict[str, Any]:
@@ -67,7 +64,6 @@ async def with_agent(cluster: Cluster, agent: AgentServer) -> tuple[Node, Node, 
     adapter: a delivery queue is given no agent cards."""
     a = await cluster.node("a", python_adapter=True)
     b = await a2a_node(cluster, "b", agent)
-    assert isinstance(b, RustNode)
     gid = await a.create_group("Pair", "Exercise the A2A adapter")
     await a.idle()
     await cluster.invite(a, b, gid)
@@ -132,7 +128,6 @@ async def test_an_adapter_reads_only_the_context_it_kept(cluster: Cluster) -> No
     await cluster.invite(a, b, gid)
     await cluster.invite(a, c, gid)
     await a.send(gid, body("for c only"), to=[c.me])
-    assert isinstance(b, RustNode)
     one, other = (cast("A2AAdapter", b.extra[n])._context for n in ("a2a", "other-a2a"))
     await b.wait(lambda: bool(one.entries(gid)))
     assert [e["parts"][-1]["text"] for e in one.entries(gid)] == ["for c only"]
@@ -183,7 +178,6 @@ async def test_the_requester_cancels_a_task_after_the_node_started_again(cluster
         await b.start()
         assert a2a_of(b) is not before
         cancel = convert.cancel_body(task_id)
-        assert isinstance(a, RustNode)
         ask = {"body": cancel, "to": [b.me], "kind": "a2a.task_cancel"}
         await a.api("POST", f"/v0/groups/{gid}/messages", ask, scope="agent")
         await b.wait(lambda: executor.canceled == [task_id])
@@ -319,7 +313,7 @@ async def test_what_the_adapter_holds_of_a_revoked_peer_is_gone_after_a_crash(
     agent = AgentServer(executor, "bee")
     await agent.start()
     try:
-        b = await a2a_node(cluster, "b", agent, serve_api=True)
+        b = await a2a_node(cluster, "b", agent)
         a = await cluster.node("a", host="daemon")
         c = await cluster.node("c", host="daemon")
         gid = await b.create_group("Trio", "End a connection")

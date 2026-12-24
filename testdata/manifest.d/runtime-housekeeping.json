@@ -1,5 +1,5 @@
 {
-  "description": "What a real Python engine's housekeeping pass (Engine.expire) leaves in the store, over its own copy of the data-directory fixture on the fake clock: a pass over nothing to expire writes nothing; open invites, kept secrets (one the keystore can't delete yet), pending joins, hops, attempts, events, settled inbox rows, approvals, outbox rows, audit and transcript rows and join-ledger entries on each side of their horizons, through passes inside and past the once-a-minute gates; a Welcome waiting for a locked keystore holding the pending joins until the mark is stale. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/housekeeping.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust node replays it (runtime/src/node/housekeeping/tests.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What a real Python engine's housekeeping pass (Engine.expire) leaves in the store, over its own copy of the data-directory fixture on the fake clock: a pass over nothing to expire writes nothing; open invites, kept secrets (one the keystore can't delete yet), pending joins, hops, attempts, events, settled inbox rows, approvals, outbox rows, audit and transcript rows and join-ledger entries on each side of their horizons, through passes inside and past the once-a-minute gates; a Welcome waiting for a locked keystore holding the pending joins until the mark is stale. The Rust node replays it (runtime/src/node/housekeeping/tests.rs).",
+  "suites": ["rust"],
+  "frozen": "b5db24370f27d06e68176f62eac19963149b8100688f52f5245d82931c60c0cc"
 }

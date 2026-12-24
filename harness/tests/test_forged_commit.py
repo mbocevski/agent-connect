@@ -6,13 +6,8 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
-from agentconnect.relay import unb64
-from agentconnect.runtime.engine import canonical
 from agentconnect_harness.cluster import Cluster, core_of, send_as
-
-pytestmark = pytest.mark.rust_wired
+from agentconnect_harness.wire import canonical, unb64
 
 
 async def test_members_refuse_a_commit_that_makes_its_sender_the_owner(cluster: Cluster) -> None:

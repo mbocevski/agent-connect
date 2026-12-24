@@ -17,10 +17,7 @@ import agentconnect_core as ac
 from agentconnect.adapter import RecordingAdapter
 from agentconnect.keystore import DataDirLockedError, FileKeystore, KeystoreError
 from agentconnect_harness.cluster import Cluster, Node
-from agentconnect_harness.rust_node import RustNode
 from agentconnect_sdk import errors as sdk_errors
-
-pytestmark = pytest.mark.rust_wired
 
 MARKERS = (
     "PLAINTEXT-MARKER-message",
@@ -42,16 +39,12 @@ def data_bytes(node: Node) -> bytes:
 
 def inbox_pending(node: Node) -> int:
     """How many inbound messages ``node`` holds for later."""
-    if isinstance(node, RustNode):
-        return int((node.api_now("GET", "/v0/status") or {})["inbox_pending"])
-    return len(node.daemon.store.pending_deliveries())
+    return int((node.api_now("GET", "/v0/status") or {})["inbox_pending"])
 
 
 async def groups(node: Node) -> list[dict[str, Any]]:
     """The groups ``node`` holds."""
-    if isinstance(node, RustNode):
-        return list((await node.api("GET", "/v0/groups"))["groups"])
-    return node.daemon.list_groups()
+    return list((await node.api("GET", "/v0/groups"))["groups"])
 
 
 async def test_the_data_directory_holds_no_plaintext(cluster: Cluster, tmp_path: Path) -> None:
@@ -74,13 +67,6 @@ async def test_the_data_directory_holds_no_plaintext(cluster: Cluster, tmp_path:
     # everyone, say) stays pending until its adapter has taken it.
     for node in (a, b):
         await node.wait(lambda node=node: not inbox_pending(node))
-    # Plaintext retention: answered outbox rows and delivered inbox rows
-    # keep only their ids. The Rust node's rows can't be read from here: its
-    # own tests check them.
-    for node in (n for n in (a, b) if not isinstance(n, RustNode)):
-        for row in node.daemon.store.outbox("done") + node.daemon.store.outbox("failed"):
-            assert set(row.payload) <= {"msg_id", "t"}, row.payload
-        assert node.daemon.store.pending_deliveries() == []
     for node in (a, b):
         raw = data_bytes(node)
         assert len(raw) > 8192, "the databases were written"
@@ -129,7 +115,7 @@ async def test_a_wrong_or_missing_key_fails_cleanly(cluster: Cluster, rng: rando
 
 async def test_a_second_daemon_on_the_same_data_dir_fails_fast(cluster: Cluster) -> None:
     node = await cluster.node("solo")
-    second = replace(node, native=None) if isinstance(node, RustNode) else replace(node)
+    second = replace(node, native=None)
     with pytest.raises(
         (DataDirLockedError, ac.DataDirLockedError, sdk_errors.DataDirLockedError),
         match=r"another (agentconnect )?runtime",

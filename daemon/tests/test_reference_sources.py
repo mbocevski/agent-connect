@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from agentconnect import cli_json, cli_support, config
-from agentconnect.runtime import api, errors
+from agentconnect.runtime import errors
 from agentconnect.shapes import Opt, conforms
 
 
@@ -75,23 +75,8 @@ def test_config_env_overrides_are_read_by_the_loader() -> None:
         assert f'"{name}"' in source
 
 
-def test_every_route_spec_has_a_handler_and_is_unique() -> None:
-    seen = set()
-    for spec in api.ROUTE_SPECS:
-        assert callable(getattr(api.ApiServer, spec.handler))
-        assert (spec.method, spec.path) not in seen
-        seen.add((spec.method, spec.path))
-        assert spec.summary
-        assert spec.path.startswith("/v0/")
-
-
-def test_error_table_lists_every_status_the_server_maps() -> None:
-    documented = {(status, code) for status, code, _ in api.API_ERRORS}
-    for code, status in errors.ERROR_STATUS.items():
-        assert (status, code) in documented
-    for status, code, meaning in api.API_ERRORS:
-        assert meaning
-        assert status in api.STATUS_TEXT, code
+def test_the_error_table_has_every_status_a_host_answers_with() -> None:
+    assert {(status, code) for code, status in errors.ERROR_STATUS.items()} <= documented_errors()
 
 
 RUST_SOURCES = Path(__file__).resolve().parents[2] / "runtime" / "src"

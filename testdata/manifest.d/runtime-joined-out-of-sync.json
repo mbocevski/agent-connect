@@ -1,5 +1,5 @@
 {
-  "description": "The group of a Welcome the core joined but whose bookkeeping failed, as the Python engine records it (Engine._joined_out_of_sync), over a copy of testdata/data-dir/daemon.sqlite3: the store holding the group or not, the core holding it or not, the join's invite pending or none; the group's row, the joins, the events and the secrets deleted after the commit. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/joined_out_of_sync.py) and recomputed by daemon/tests/test_runtime_vectors.py; the node replays it (runtime/src/node/joined/tests.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "The group of a Welcome the core joined but whose bookkeeping failed, as the Python engine records it (Engine._joined_out_of_sync), over a copy of testdata/data-dir/daemon.sqlite3: the store holding the group or not, the core holding it or not, the join's invite pending or none; the group's row, the joins, the events and the secrets deleted after the commit. The node replays it (runtime/src/node/joined/tests.rs).",
+  "suites": ["rust"],
+  "frozen": "dcefd7b7b1783af288b93b17bd2b3938c8d37160527f9528cfa93587e5b2c535"
 }

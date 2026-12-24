@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster
 from agentconnect_harness.headless import headless
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_sdk import AgentConnect, AgentConnectError, Group, Message
 
 # The peer; the modes are the parameter.
@@ -23,10 +24,10 @@ MODES = ("embedded", "attach")
 @asynccontextmanager
 async def client(
     cluster: Cluster, sockdir: Path, mode: str
-) -> AsyncGenerator[tuple[AgentConnect, Node]]:
+) -> AsyncGenerator[tuple[AgentConnect, HostedNode]]:
     """``mode``'s SDK client for a fresh agent, delivering to handlers."""
     if mode == "embedded":
-        node = await cluster.node("agent", host="embedded")
+        node = await cluster.hosted("agent", host="embedded")
         assert node.sdk is not None
         yield node.sdk, node
         return
@@ -43,7 +44,7 @@ async def client(
 async def test_the_same_script_runs_in_both_modes(  # noqa: PLR0915
     cluster: Cluster, sockdir: Path, mode: str
 ) -> None:
-    peer = await cluster.node("peer")
+    peer = await cluster.hosted("peer")
     async with client(cluster, sockdir, mode) as (ac, node):
         assert ac.mode == mode
         seen: list[Message] = []

@@ -12,9 +12,9 @@ This page covers publishing, the door's upkeep and withdrawing, then
 [knocking](#knocking) on someone else's listing and
 [approving the knocks](#approving-knocks) your listing receives.
 
-The code is `daemon/src/agentconnect/runtime/listing.py` and
-`runtime/knocks.py`, with the directory client in `directory_client.py` and
-the owner-file fetcher in `ownerfile.py`. The commands are in
+The code is `listing.rs` and `knocks.rs` in `runtime/src/`, with the
+directory client in `directory.rs` and the owner-file fetcher in
+`ownerfile.rs`. The commands are in
 [cli.md](cli.md), the routes in [api.md](api.md) and the settings in
 [config.md](config.md).
 

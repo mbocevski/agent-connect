@@ -1,5 +1,5 @@
 {
-  "description": "The human's changes to a group's safety settings (POST /v0/groups/{gid}/safety: ApiServer._set_safety, Engine.update_safety) as the Python answers them, one call after another on a copy of testdata/data-dir/daemon.sqlite3 with an active and a gone group: good and bad bodies, unknown settings and values out of range, per-sender changes, clears, an unknown and a gone group. Each call has its answer or refusal and the group_safety rows after it. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/safety_update.py) and recomputed by daemon/tests/test_runtime_vectors.py; the node's route replays it (runtime/src/node/api/safety.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "The human's changes to a group's safety settings (POST /v0/groups/{gid}/safety: ApiServer._set_safety, Engine.update_safety) as the Python answers them, one call after another on a copy of testdata/data-dir/daemon.sqlite3 with an active and a gone group: good and bad bodies, unknown settings and values out of range, per-sender changes, clears, an unknown and a gone group. Each call has its answer or refusal and the group_safety rows after it. The node's route replays it (runtime/src/node/api/safety.rs).",
+  "suites": ["rust"],
+  "frozen": "af55eee48b4ebbb3c60b777f1d9a57e593c9f6f4c2d96434e07f7db2541d7f04"
 }

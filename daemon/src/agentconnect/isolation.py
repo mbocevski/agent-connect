@@ -25,9 +25,9 @@ as the daemon's user, reads ``human-token`` from the data directory and
 connects with the daemon's UID. There is no second socket and no second copy
 of the human token.
 
-:class:`PeerGate` is the hook the API server calls; it is disabled (every
-check passes) unless the mode is on. The credential provider is injectable,
-so tests need no second OS user.
+The node enforces the mode (``runtime/src/isolation.rs``): its checks at the
+start and its API server's check of every peer. :class:`PeerGate` and the
+``check_*`` functions here are the same rules in Python, which no host calls.
 """
 
 from __future__ import annotations

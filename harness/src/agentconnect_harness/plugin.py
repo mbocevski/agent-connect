@@ -2,19 +2,11 @@
 
 * ``relay``: the real relay binary on a random port (one per session);
 * ``directory``: the real directory binary, listing that relay (one per module);
-* ``cluster``: runtimes with recording adapters on a shared FakeClock,
-  once per host (``daemon``, ``embedded``, ``rust``, ``browser``:
-  harness/CONTRACT.md); the scenario's name says ``python-daemon`` or
-  ``python-embedded`` where the harness builds the node on the Python runtime
-  itself (:mod:`agentconnect_harness.python_nodes`);
-  ``@pytest.mark.hosts(...)`` keeps a scenario to some; a file marked
-  ``rust_wired`` runs its ``rust`` items on the Rust node, and
-  ``@pytest.mark.rust_pending(reason)`` expects one to fail there;
-* ``runtime_api``: the public surface of the runtime under test, once per
-  runtime (``python``, ``rust``), for daemon/tests' contract tests;
-* ``twin``: :class:`~agentconnect_harness.twin.Twin`, which runs a scenario
-  on two hosts with the same seed and compares their traces; a test that
-  compares with ``rust`` carries ``@pytest.mark.differential``;
+* ``cluster``: nodes with recording adapters on a shared FakeClock: a scenario
+  about a host itself runs once per host (``daemon``, ``embedded``;
+  :mod:`agentconnect_harness.host_scenarios`), every other on ``rust`` and
+  ``browser`` (harness/CONTRACT.md); ``@pytest.mark.hosts(...)`` keeps a
+  scenario to some;
 * ``sockdir``: a short temp directory for API sockets;
 * ``group``: ``await group(n, mode)`` -> ``(nodes, group_id)``;
 * ``invite``: ``await invite(inviter, joiner, group_id)``;
@@ -26,33 +18,26 @@
 
 from __future__ import annotations
 
-import importlib
 import random
 import shutil
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from datetime import UTC, datetime
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 import pytest_asyncio
 
 from agentconnect import log
 from agentconnect_harness.cluster import (
-    HOSTS,
     BrowserRuntimeMissingError,
     Cluster,
     Node,
-    RustRuntimeMissingError,
     advance_until,
 )
 from agentconnect_harness.directory import DirectoryProcess, run_directory
+from agentconnect_harness.host_scenarios import on_shipped_hosts
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.python_nodes import host_label, on_shipped_hosts
 from agentconnect_harness.relay import RelayProcess, run_relay
-from agentconnect_harness.rust_node import RustNode
-from agentconnect_harness.twin import Twin
 
 # Harness tests start and stop a real relay process and several daemons, so
 # setup and teardown alone can take seconds on a loaded CI runner. They get a
@@ -62,8 +47,8 @@ HARNESS_TIMEOUT_SECS = 30
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    """Runs each ``cluster`` scenario once per host, named after the runtime
-    its nodes run. A ``cluster`` fixture with params of its own keeps them."""
+    """Runs each ``cluster`` scenario once per host it is for. A
+    ``cluster`` fixture with params of its own keeps them."""
     if "cluster" not in metafunc.fixturenames:
         return
     fixtures = metafunc._arg2fixturedefs.get("cluster", ())
@@ -71,9 +56,8 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         return
     module = "" if metafunc.module is None else metafunc.module.__name__
     shipped = on_shipped_hosts(module, metafunc.function.__name__)
-    metafunc.parametrize(
-        "cluster", HOSTS, indirect=True, ids=[host_label(h, shipped=shipped) for h in HOSTS]
-    )
+    hosts = ("daemon", "embedded") if shipped else ("rust", "browser")
+    metafunc.parametrize("cluster", hosts, indirect=True, ids=hosts)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -93,58 +77,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                     reason="ADR-011: the browser member isn't built yet",
                 )
             )
-        elif _host_of(item) == "rust" and (pending := item.get_closest_marker("rust_pending")):
-            # Wired, and expected to fail until the path its mark names is
-            # ported: a pass shows.
-            item.add_marker(
-                pytest.mark.xfail(strict=True, reason=f"rust: {_pending_reason(item, pending)}")
-            )
-        elif (
-            _host_of(item) == "rust"
-            and not _is_contract_test(item)  # its Rust runtime is there
-            and item.get_closest_marker("rust_wired") is None
-        ) or item.get_closest_marker("differential") is not None:
-            # A file not wired to the rust node yet: expected to fail, and
-            # only for the missing runtime: another failure, or a pass, shows.
-            item.add_marker(
-                pytest.mark.xfail(
-                    raises=RustRuntimeMissingError,
-                    strict=True,
-                    reason="ADR-011: not run on the Rust node yet",
-                )
-            )
     if deselected:
         config.hook.pytest_deselected(items=deselected)
         items[:] = kept
-
-
-def _pending_reason(item: pytest.Item, marker: pytest.Mark) -> str:
-    """What a ``rust_pending`` mark waits on: its one argument, required.
-    It goes only on a scenario in a wired file and not on a differential
-    one: there its expected failure, which takes any error, would hide one
-    that isn't the missing runtime."""
-    if (
-        item.get_closest_marker("rust_wired") is None
-        or item.get_closest_marker("differential") is not None
-    ):
-        msg = "rust_pending goes only on a scenario in a rust_wired file, never a differential one"
-        raise pytest.UsageError(msg)
-    if len(marker.args) != 1 or not str(marker.args[0]).strip():
-        msg = "rust_pending needs one reason: the difference or port it waits on"
-        raise pytest.UsageError(msg)
-    return str(marker.args[0])
-
-
-def _is_contract_test(item: pytest.Item) -> bool:
-    callspec = getattr(item, "callspec", None)
-    return callspec is not None and "runtime_api" in callspec.params
 
 
 def _host_of(item: pytest.Item) -> str | None:
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return None
-    host = callspec.params.get("cluster", callspec.params.get("runtime_api"))
+    host = callspec.params.get("cluster")
     return None if host is None else str(host)
 
 
@@ -187,46 +129,13 @@ def directory(relay: RelayProcess, session_seed: int) -> Iterator[DirectoryProce
 async def cluster(
     request: pytest.FixtureRequest, relay: RelayProcess, tmp_path: Path, rng: random.Random
 ) -> AsyncIterator[Cluster]:
-    """Runs each scenario once per host: ``daemon``, ``embedded``, ``rust``
-    (expected to fail until ADR-011 ports the runtime) and ``browser``
-    (expected to fail until the browser member runs it)."""
-    wired = request.node.get_closest_marker("rust_wired") is not None
-    shipped = on_shipped_hosts(request.module.__name__, request.function.__name__)
-    c = Cluster(
-        relay,
-        tmp_path,
-        rng,
-        host=str(request.param),
-        rust_wired=wired,
-        python_nodes=not shipped,
-    )
+    """The nodes of a scenario, on the host the test is for (``browser`` is
+    expected to fail until the browser member runs it)."""
+    c = Cluster(relay, tmp_path, rng, host=str(request.param))
     try:
         yield c
     finally:
         await c.close()
-
-
-#: The runtimes a contract test in daemon/tests runs on (harness/CONTRACT.md).
-RUNTIMES = ("python", "rust")
-
-
-@pytest.fixture(params=RUNTIMES)
-def runtime_api(request: pytest.FixtureRequest) -> ModuleType:
-    """The public surface of the runtime under test (``agentconnect.runtime``
-    for the Python runtime, ``agentconnect.runtime.node`` for the Rust one),
-    for a contract test in daemon/tests: it reads ``Runtime``, ``AgentApi``
-    and the rest from here, never from the Python runtime's modules."""
-    module = "agentconnect.runtime.node" if request.param == "rust" else "agentconnect.runtime"
-    return importlib.import_module(module)
-
-
-@pytest.fixture
-def twin(tmp_path: Path, rng: random.Random) -> Twin:
-    """Runs a scenario on two hosts (``daemon`` and ``rust`` by default) with
-    the same seed, seeded keys and fake clock start, and fails with the diff
-    of their traces (harness/CONTRACT.md). On ``rust`` it is expected to fail
-    until ADR-011 ports the runtime: mark the test ``differential``."""
-    return Twin(tmp_path, rng.getrandbits(63), datetime.now(UTC).replace(microsecond=0))
 
 
 @pytest.fixture
@@ -265,18 +174,9 @@ def partition() -> Callable[[Node], Awaitable[None]]:
 def heal(advance: Callable[[float], Awaitable[None]]) -> Callable[[Node], Awaitable[None]]:
     async def fix(node: Node) -> None:
         node.proxy.heal()
-        if isinstance(node, RustNode):
-            # A rust node's backoff sleeps on its own test timer, which the
-            # shared clock's sleepers don't count: advance until it is back.
-            await advance_until(advance, 60, lambda: node.link_connected)
-            return
-        # The daemon waits out its reconnect backoff on the fake clock.
-        for _ in range(20):
-            if node.link_connected:
-                return
-            await node.wait(lambda: node.link_connected or node.clock.sleepers > 0)
-            await advance(60)
-        await node.connected()
+        # A node's backoff sleeps on its own test timer, which the shared
+        # clock's sleepers don't count: advance until it is back.
+        await advance_until(advance, 60, lambda: node.link_connected)
 
     return fix
 

@@ -24,13 +24,11 @@ from agentconnect._node_adapter import NodeAdapter
 from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock, SystemClock
 from agentconnect.config import ADAPTER_NAMES, Config, ConfigError, ConfigSource, config_tables
-from agentconnect.deliveries import DeliveryQueue
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import FileKeystore, Keystore, SchemaTooNewError
 from agentconnect.runtime.errors import ApiError, error_reply
 from agentconnect.runtime.options import STOP_FLUSH_SECS, Options, host_options
 from agentconnect.runtime.registry import AdapterRegistry
-from agentconnect.sse import SseAdapter
 from agentconnect.tokens import API_TOKEN_FILE
 
 __all__ = [
@@ -255,16 +253,7 @@ NODES_OWN = ("mcp", "sse")
 
 def _faces(adapters: AdapterRegistry) -> list[NodeAdapter]:
     """The host's adapters as the node takes them. ``ValueError`` for one it
-    can't run, the Python runtime's delivery queue and event stream among
-    them: the node would never deliver to those."""
-    for name, adapter in adapters.items():
-        if isinstance(adapter, (DeliveryQueue, SseAdapter)):
-            listed = "sse" if isinstance(adapter, SseAdapter) else "mcp"
-            msg = (
-                f"adapter {name!r} can't be passed in: the node runs its own "
-                f"when daemon.adapters lists {listed!r}"
-            )
-            raise ValueError(msg)
+    can't run."""
     return [NodeAdapter(a) for a in adapters.values()]
 
 

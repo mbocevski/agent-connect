@@ -9,36 +9,29 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.keystore import FileKeystore
-from agentconnect.runtime.engine import DaemonError
-from agentconnect.runtime.succession import KIND, LIFETIME_SECS, VOTES_PER_MINUTE
 from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
     Node,
-    advance_until,
     converged,
     core_of,
     send_as,
-    serve_api,
 )
+from agentconnect_harness.limits import VOTE_KIND, VOTE_LIFETIME_SECS, VOTES_PER_MINUTE
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.rust_node import ApiCallError, RustNode
+from agentconnect_harness.rust_node import ApiCallError
 
 Cut = Callable[[Node], Awaitable[None]]
 Advance = Callable[[float], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
 
 UPDATE_AFTER_SECS = 24 * 3600  # SPEC 3.1
-
-pytestmark = pytest.mark.rust_wired
 
 # An admin whose succession commit was refused tries again later: refused
 # this often, another admin's timer is the one that commits it.
@@ -97,7 +90,7 @@ def kept(node: Node, gid: str) -> list[tuple[str, str]]:
 def stored_votes(node: Node, gid: str) -> dict[str, bytes]:
     """The signed votes in the stopped ``node``'s store, by voter: what a
     member with a changed runtime has to forge with."""
-    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    data_dir = node.data_dir
     db_key = FileKeystore(data_dir / "keys").get("db_key")
     assert db_key is not None
     store = ac.Database(str(data_dir / "daemon.sqlite3"), db_key)
@@ -108,7 +101,7 @@ def stored_votes(node: Node, gid: str) -> dict[str, bytes]:
 
 def identity_of(node: Node) -> ac.Identity:
     """The stopped ``node``'s identity, read from its keys."""
-    data_dir = node.data_dir if isinstance(node, RustNode) else node.config.data_dir
+    data_dir = node.data_dir
     secret = FileKeystore(data_dir / "keys").get("identity")
     assert secret is not None
     return ac.Identity.from_secret_bytes(secret)
@@ -189,33 +182,6 @@ async def test_two_admins_replace_a_lost_owner(cluster: Cluster, partition: Cut,
     assert {d["voter"] for d in human(c, gid, "succession_vote")} == {a.me, b.me}
     await heal(o)
     await o.wait(lambda: held(o, gid)["status"] != "active")
-
-
-@pytest.mark.rust_pending("the Rust node has no daemon failpoints")
-async def test_the_voters_are_told_when_the_follow_up_runs_late(
-    cluster: Cluster, partition: Cut, advance: Callable[[float], Awaitable[None]]
-) -> None:
-    """The core has the new owner before the daemon has followed the commit.
-    Reading the succession in between drops the kept votes, which no longer
-    pass; the event names the voters all the same."""
-    (o, a, b, c), gid = await succession_group(cluster)
-    await partition(o)
-    await a.succession_vote(gid, c.me)
-    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    # b commits, and its follow-up of the commit fails once: whichever
-    # comes first, the relay's acceptance or the commit's fan-out copy.
-    points = ("confirm.after_core", "receive.after_core")
-    for point in points:
-        b.daemon.failpoints.arm(point, "raise")
-    await b.succession_vote(gid, c.me, old_owner=o.me)
-    await b.wait(lambda: any(p in b.daemon.failpoints.fired for p in points))
-    assert kept(b, gid) == []  # read in between: the votes are gone
-    assert human(b, gid, "owner_succeeded") == []
-    # The retry may be planned, and the second point fire, only after a move
-    # of the clock: move it until the event is there.
-    await advance_until(advance, 300, lambda: bool(human(b, gid, "owner_succeeded")))
-    (succeeded,) = human(b, gid, "owner_succeeded")
-    assert succeeded["voters"] == sorted([a.me, b.me])
 
 
 async def test_other_commits_keep_votes_and_the_owners_end_them(
@@ -544,90 +510,6 @@ async def test_a_pair_that_reaches_the_quorum_late_waits_its_own_delay(
     await taken_over([a, b, c, d], gid, c)
 
 
-async def quorum_waiting_at_c(
-    cluster: Cluster, malicious_relay: Proxy, partition: Cut
-) -> tuple[list[Node], str]:
-    """a and b reach the quorum for o -> c, and b's own commit fails: c waits
-    out its delay for that pair."""
-    (o, a, b, c), gid = await succession_group(cluster)
-    await partition(o)
-    await a.succession_vote(gid, c.me)
-    await b.wait(lambda: kept(b, gid) == [(a.me, c.me)])
-    malicious_relay(b).fail_next("send", "not_member", kind="commit", times=EVERY)
-    await b.succession_vote(gid, c.me)
-    await refused(b, gid)
-    await c.wait(lambda: c.succession(gid)["commit_due"] is not None)
-    return [o, a, b, c], gid
-
-
-async def commits_after_its_delay(nodes: list[Node], gid: str, advance: Advance) -> None:
-    _, a, b, c = nodes
-    for _ in range(6):
-        if policy(c, gid)["owner"] == c.me:
-            break
-        await advance(30)
-    await converged([a, b, c], gid)
-    assert policy(a, gid)["owner"] == c.me
-
-
-# The next two write the succession's markers into a Python node's store; a
-# node's are held by runtime/tests/succession_vectors.rs.
-@pytest.mark.parametrize("pair", [False, True], ids=["pairless", "pair_without_quorum"])
-@pytest.mark.hosts("daemon", "embedded")
-async def test_a_queued_commit_with_nothing_to_commit_frees_the_round(
-    cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut, pair: bool
-) -> None:
-    nodes, gid = await quorum_waiting_at_c(cluster, malicious_relay, partition)
-    o, a, _, c = nodes
-    # A commit queued for this round that builds nothing: one an older
-    # daemon queued without a pair, or one for a pair that lost its quorum.
-    round_ = int(policy(c, gid).get("succession_round", 0))
-    intent: dict[str, Any] = {"type": "succession"}
-    if pair:
-        intent |= {"old_owner": o.me, "new_owner": a.me}
-    queued = f"succession/queued/{gid}"
-    c.daemon.store.kv_set(queued, json.dumps({"round": round_}))
-    c.daemon._enqueue("commit", gid, {"intent": intent})
-    # It commits nothing, and its round's marker goes: the pair at the
-    # quorum still commits, after its own delay.
-    await c.wait(lambda: c.daemon.store.kv_get(queued) is None)
-    assert policy(c, gid)["owner"] == o.me
-    await commits_after_its_delay(nodes, gid, advance)
-
-
-@pytest.mark.hosts("daemon", "embedded")
-async def test_a_due_row_an_older_daemon_kept_reads_as_none(
-    cluster: Cluster, malicious_relay: Proxy, advance: Advance, partition: Cut
-) -> None:
-    nodes, gid = await quorum_waiting_at_c(cluster, malicious_relay, partition)
-    c = nodes[3]
-    # One due time for the whole group, as an older daemon kept it: read as
-    # no row, so the timer starts the pair's delay again, and it commits.
-    round_ = int(policy(c, gid).get("succession_round", 0))
-    row = {"round": round_, "due": now(cluster) + 60}
-    c.daemon.store.kv_set(f"succession/due/{gid}", json.dumps(row))
-    assert c.succession(gid)["commit_due"] is None
-    assert c.daemon.succession.check(gid) is not None
-    assert c.succession(gid)["commit_due"] is not None
-    await commits_after_its_delay(nodes, gid, advance)
-
-
-# On the node: runtime/src/node/group_timer.rs
-# (one_groups_failed_check_never_stops_another_groups_succession).
-@pytest.mark.hosts("daemon", "embedded")
-async def test_one_groups_failing_timer_doesnt_stop_the_pass(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (o, *_), _ = await succession_group(cluster)
-
-    def broken(group_id: str) -> float | None:
-        raise KeyError(group_id)
-
-    monkeypatch.setattr(o.daemon.succession, "check", broken)
-    # The pass logs the group and goes on: it doesn't raise.
-    await o.daemon.groups.step()
-
-
 async def test_a_stolen_owner_wins_by_removing_a_voter_first(cluster: Cluster) -> None:
     """The limit ADR-008 accepts: whoever holds the owner's identity can act
     first. Here it removes a voting admin, and its commit ends the round:
@@ -655,70 +537,56 @@ async def request(
 ) -> dict[str, Any]:
     """Call the node's local API with the scope's token, as a client does; a
     refusal raises :class:`ApiCallError`."""
-    if isinstance(node, RustNode):
-        return await node.api(method, path, body, scope=scope)
-    client = ApiClient(node.daemon.config, human=scope == "human")
-    try:
-        return dict(await asyncio.to_thread(client.request, method, path, body))
-    except ApiClientError as e:
-        raise ApiCallError(e.status, {"code": e.code, "message": str(e)}) from e
+    return await node.api(method, path, body, scope=scope)
 
 
-async def test_the_human_api_votes_withdraws_and_shows_votes(
-    cluster: Cluster, sockdir: Path
-) -> None:
+async def test_the_human_api_votes_withdraws_and_shows_votes(cluster: Cluster) -> None:
     (o, a, b, c), gid = await succession_group(cluster)
-    # A rust node serves its own API.
-    servers = [await serve_api(x, sockdir) for x in (o, a) if not isinstance(x, RustNode)]
-    try:
-        path = f"/v0/groups/{gid}/succession"
-        with pytest.raises(ApiCallError) as refused:
-            await request(
-                a, scope="agent", method="POST", path=f"{path}/vote", body={"new_owner": c.me}
-            )
-        assert refused.value.code == "human_only"
-        out = await request(a, "POST", f"{path}/vote", {"new_owner": c.me})
-        assert (out["old_owner"], out["new_owner"]) == (o.me, c.me)
-        assert "until you withdraw it" in out["notice"]
-        status = await request(a, "GET", path)
-        assert status["succession"] == {"quorum": 2}
-        assert [v["voter"] for v in status["votes"]] == [a.me]
+    path = f"/v0/groups/{gid}/succession"
+    with pytest.raises(ApiCallError) as refused:
+        await request(
+            a, scope="agent", method="POST", path=f"{path}/vote", body={"new_owner": c.me}
+        )
+    assert refused.value.code == "human_only"
+    out = await request(a, "POST", f"{path}/vote", {"new_owner": c.me})
+    assert (out["old_owner"], out["new_owner"]) == (o.me, c.me)
+    assert "until you withdraw it" in out["notice"]
+    status = await request(a, "GET", path)
+    assert status["succession"] == {"quorum": 2}
+    assert [v["voter"] for v in status["votes"]] == [a.me]
+    with pytest.raises(ApiCallError) as e:
+        await request(a, "POST", f"{path}/vote", {"new_owner": o.me})
+    assert e.value.code == "not_permitted"
+    for bad in ({"new_owner": c.me, "x": 1}, {"new_owner": c.me, "old_owner": 1}):
         with pytest.raises(ApiCallError) as e:
-            await request(a, "POST", f"{path}/vote", {"new_owner": o.me})
-        assert e.value.code == "not_permitted"
-        for bad in ({"new_owner": c.me, "x": 1}, {"new_owner": c.me, "old_owner": 1}):
-            with pytest.raises(ApiCallError) as e:
-                await request(a, "POST", f"{path}/vote", bad)
-            assert e.value.code == "bad_request"
+            await request(a, "POST", f"{path}/vote", bad)
+        assert e.value.code == "bad_request"
+    with pytest.raises(ApiCallError) as e:
+        await request(a, "POST", f"{path}/vote", {"new_owner": b.me, "old_owner": c.me})
+    assert e.value.code == "not_permitted"
+    with pytest.raises(ApiCallError) as e:
+        await request(a, "POST", f"{path}/present")
+    assert e.value.code == "not_permitted"
+    assert await request(a, "POST", f"{path}/withdraw") == {"status": "committing"}
+    await converged([o, a, b, c], gid)
+    assert kept(c, gid) == []
+    with pytest.raises(ApiCallError) as e:
+        await request(o, "POST", f"{path}/withdraw")
+    assert e.value.code == "not_permitted"
+    with pytest.raises(ApiCallError) as e:
+        await request(o, "POST", f"{path}/vote", {"new_owner": c.me})
+    assert e.value.code == "not_permitted"
+    assert await request(o, "POST", f"{path}/present") == {"status": "committing"}
+    await converged([o, a, b, c], gid)
+    # Off, nothing about succession goes.
+    assert await o.change_policy(gid, {"succession": None}) == "committing"
+    await converged([o, a, b, c], gid)
+    assert "succession" not in policy(o, gid)
+    for route in ("vote", "withdraw"):
+        body = {"new_owner": c.me} if route == "vote" else None
         with pytest.raises(ApiCallError) as e:
-            await request(a, "POST", f"{path}/vote", {"new_owner": b.me, "old_owner": c.me})
+            await request(a, "POST", f"{path}/{route}", body)
         assert e.value.code == "not_permitted"
-        with pytest.raises(ApiCallError) as e:
-            await request(a, "POST", f"{path}/present")
-        assert e.value.code == "not_permitted"
-        assert await request(a, "POST", f"{path}/withdraw") == {"status": "committing"}
-        await converged([o, a, b, c], gid)
-        assert kept(c, gid) == []
-        with pytest.raises(ApiCallError) as e:
-            await request(o, "POST", f"{path}/withdraw")
-        assert e.value.code == "not_permitted"
-        with pytest.raises(ApiCallError) as e:
-            await request(o, "POST", f"{path}/vote", {"new_owner": c.me})
-        assert e.value.code == "not_permitted"
-        assert await request(o, "POST", f"{path}/present") == {"status": "committing"}
-        await converged([o, a, b, c], gid)
-        # Off, nothing about succession goes.
-        assert await o.change_policy(gid, {"succession": None}) == "committing"
-        await converged([o, a, b, c], gid)
-        assert "succession" not in policy(o, gid)
-        for route in ("vote", "withdraw"):
-            body = {"new_owner": c.me} if route == "vote" else None
-            with pytest.raises(ApiCallError) as e:
-                await request(a, "POST", f"{path}/{route}", body)
-            assert e.value.code == "not_permitted"
-    finally:
-        for server in servers:
-            await server.stop()
 
 
 async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
@@ -731,7 +599,7 @@ async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
     real = json.loads((await votes_of(b, gid))[a.me])
 
     def send(body: dict[str, Any]) -> None:
-        b.queue_inner(gid, KIND, body, origin="human")
+        b.queue_inner(gid, VOTE_KIND, body, origin="human")
 
     send({"vote": real})  # a's vote, sent by b
     send({"note": "no vote"})
@@ -754,7 +622,7 @@ async def test_a_vote_that_fails_a_check_is_dropped_with_an_audit_row(
 async def test_a_new_group_never_starts_with_succession(cluster: Cluster) -> None:
     """Its owner turns succession on by a commit, which starts a round."""
     (a, _), _ = await cluster.group(2)
-    with pytest.raises((ApiCallError, DaemonError), match="after the group is created") as e:
+    with pytest.raises(ApiCallError, match="after the group is created") as e:
         await a.create_group("Fleet", "Devices", {"succession": {"quorum": 2}})
     assert e.value.code == "bad_request"
 
@@ -773,7 +641,7 @@ async def test_an_older_vote_delivered_late_doesnt_replace_a_newer_one(
     await a.succession_vote(gid, b.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, b.me)])
     # The first vote, arriving again from a, as a relay delivering it late would.
-    a.queue_inner(gid, KIND, {"vote": first}, origin="human")
+    a.queue_inner(gid, VOTE_KIND, {"vote": first}, origin="human")
     await c.wait(lambda: ("drop", "succession:stale") in audit(c))
     await b.wait(lambda: ("drop", "succession:stale") in audit(b))
     assert kept(c, gid) == kept(b, gid) == [(a.me, b.me)]
@@ -811,7 +679,7 @@ async def test_two_instances_votes_in_one_second_keep_the_same_one_everywhere(
                     gid_raw,
                     new,
                     issued_at=now(cluster),
-                    lifetime_secs=LIFETIME_SECS,
+                    lifetime_secs=VOTE_LIFETIME_SECS,
                 )
             )
             for new in (b.me, c.me)
@@ -823,7 +691,7 @@ async def test_two_instances_votes_in_one_second_keep_the_same_one_everywhere(
     await a.start()
 
     def send(vote: dict[str, Any]) -> None:
-        a.queue_inner(gid, KIND, {"vote": vote}, origin="human")
+        a.queue_inner(gid, VOTE_KIND, {"vote": vote}, origin="human")
 
     send(low)
     await c.wait(lambda: kept(c, gid) == [(a.me, low["new_owner"])])

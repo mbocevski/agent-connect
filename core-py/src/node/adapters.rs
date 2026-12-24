@@ -435,7 +435,7 @@ impl PyNodeAdapter {
         for (hook, why) in REFUSED {
             if obj.hasattr(*hook)? {
                 return Err(PyValueError::new_err(format!(
-                    "adapter {} has {hook}: it {why}, so it can't run on the Rust node yet",
+                    "adapter {} has {hook}: it {why}, so it can't run on the node",
                     py_repr(&name)
                 )));
             }

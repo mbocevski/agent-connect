@@ -6,16 +6,12 @@ member, the leaver included, reports what the commit says."""
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import Awaitable, Callable
 from typing import Any
-
-import pytest
 
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, converged, status
 from agentconnect_harness.limits import (
     LEAVE_COMMIT_GRACE_SECS,
-    MAX_TRANSIENT_RETRIES,
     UPDATE_AFTER_SECS,
 )
 from agentconnect_harness.proxy import Frame, RelayProxy
@@ -25,10 +21,6 @@ Cut = Callable[[Node], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
 
 LEAVE_TIMEOUT = 3600  # the lowest groups.leave_timeout_secs
-
-pytestmark = pytest.mark.rust_wired
-
-PYTHON = pytest.mark.hosts("daemon", "embedded")
 
 
 async def until(predicate: Callable[[], bool]) -> None:
@@ -40,10 +32,6 @@ async def until(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
-
-
-def raw(gid: str) -> bytes:
-    return base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
 
 
 def data(node: Node, kind: str) -> list[dict[str, Any]]:
@@ -102,7 +90,7 @@ def hold_first_proposal(held: list[Frame]) -> Callable[[Frame], list[Frame]]:
 
 
 async def build(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node], str]:
-    first = await cluster.node(host=cluster.python_host, **overrides)
+    first = await cluster.node(**overrides)
     gid = await first.create_group("Leaves", "Leaves under a stale view")
     await first.idle()
     nodes = [first]
@@ -125,7 +113,7 @@ async def test_an_offline_leaver_handed_ownership_keeps_its_state(
     assert (await b.leave(gid))["status"] == "leaving"
     await b.idle()
     await partition(b)
-    a.daemon.set_policy(gid, owner=b.me, admins=[])
+    await a.transfer_ownership(gid, b.me, keep_admin=False)
     await c.wait(lambda: owner(c, gid) == b.me)
     await advance(LEAVE_TIMEOUT + 60)  # past the deadline, still asleep
     assert status(b, gid) == "active"
@@ -143,15 +131,12 @@ async def test_an_offline_kept_owner_instance_never_times_out(
     """The lowest owner instance leaves and sleeps; its sibling's leave is
     committed meanwhile, so it is the owner's only instance. It never saw
     that, but as an instance of the owner its leave never times out."""
-    a1 = await cluster.node(
-        "owner", host=cluster.python_host, groups_leave_timeout_secs=LEAVE_TIMEOUT
-    )
+    a1 = await cluster.node("owner", groups_leave_timeout_secs=LEAVE_TIMEOUT)
     gid = await a1.create_group("Owners", "Kept owner instance offline")
     await a1.idle()
     a2 = await cluster.node(
         "replica",
         identity_of=a1,
-        host=cluster.python_host,
         groups_leave_timeout_secs=LEAVE_TIMEOUT,
     )
     await cluster.invite(a1, a2, gid)
@@ -203,9 +188,14 @@ async def test_a_sleeping_leaver_times_out_only_once_it_caught_up(
 async def test_an_out_of_sync_group_does_not_retry_a_leave_commit(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy
 ) -> None:
-    (a, b, c), gid = await cluster.group(3, python=[0])
+    (a, b, c), gid = await cluster.group(3)
     malicious_relay(b).drop_deliveries(proposal)
-    await a.daemon.mark_out_of_sync(gid, "commit_rejected")
+    # The relay says it dropped control messages of a's.
+    await malicious_relay(a).inject(
+        {"t": "queue_overflow", "group_id": gid, "msg_id": "A" * 22, "epoch": a.epoch(gid)}
+    )
+    await a.wait(lambda: view(a, gid)["out_of_sync"])
+    commits = sent(malicious_relay(a), "commit")
     await c.leave(gid)
     await a.wait(lambda: len(view(a, gid)["pending_leaves"]) == 1)
     await a.idle()
@@ -213,7 +203,7 @@ async def test_an_out_of_sync_group_does_not_retry_a_leave_commit(
         await advance(LEAVE_COMMIT_GRACE_SECS)
         await a.idle()
     assert data(a, "commit_failed") == []
-    assert not [r for r in a.daemon.store.outbox("failed") if r.kind == "commit"]
+    assert commits == []
 
 
 async def test_a_leave_proposes_once_when_an_update_comes_first(
@@ -221,7 +211,7 @@ async def test_a_leave_proposes_once_when_an_update_comes_first(
 ) -> None:
     """The notice runs the cadence update first: its commit doesn't queue a
     second proposal, so every member reports the leave once."""
-    (a, b, c), gid = await cluster.group(3, python=[0])
+    (a, b, c), gid = await cluster.group(3)
     await advance(UPDATE_AFTER_SECS)  # c's next send renews its leaf first
     epoch = c.epoch(gid)
     commits, proposals = sent(malicious_relay(c), "commit"), sent(malicious_relay(c), "proposal")
@@ -237,7 +227,7 @@ async def test_a_leave_proposes_once_when_an_update_comes_first(
 async def test_a_leave_proposes_once_when_a_commit_lands_first(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy
 ) -> None:
-    (a, b, c), gid = await cluster.group(3, python=[0])
+    (a, b, c), gid = await cluster.group(3)
     # The notice can't go out yet, so the proposal row waits behind it.
     malicious_relay(c).fail_next("send", "rate_limited", kind="application")
     notices = sent(malicious_relay(c), "application")
@@ -245,7 +235,7 @@ async def test_a_leave_proposes_once_when_a_commit_lands_first(
     epoch = c.epoch(gid)
     await c.leave(gid)
     await until(lambda: bool(notices))
-    a.daemon.update(gid)
+    assert await a.change_policy(gid, {"max_agent_turns": 7}) == "committing"
     await c.wait(lambda: c.epoch(gid) == epoch + 1)
     assert proposals == [], "it waits behind the notice"
     await advance_until(advance, 1, lambda: status(c, gid) == "left")
@@ -258,7 +248,7 @@ async def test_a_leave_proposes_once_when_a_commit_lands_first(
 async def test_a_removal_racing_a_leave_is_a_removal_for_the_leaver_too(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
-    (a, b, c), gid = await cluster.group(3, python=[0])
+    (a, b, c), gid = await cluster.group(3)
     for n in (a, b):
         malicious_relay(n).drop_deliveries(proposal)
     await c.leave(gid)
@@ -271,29 +261,15 @@ async def test_a_removal_racing_a_leave_is_a_removal_for_the_leaver_too(
     assert data(b, "member_left") == []
 
 
-@PYTHON
-async def test_a_removal_journalled_by_an_older_daemon_falls_back_to_the_leave(
-    cluster: Cluster,
-) -> None:
-    """A summary replayed from a journal entry an older daemon wrote may
-    predate the core's `left`: a leaving instance then reports a leave."""
-    (a, b), gid = await cluster.group(2, python=[0])
-    b.daemon.store.kv_set(f"leaving/{gid}", "1")
-    summary = {"committer": {"identity": a.me}, "removed": [], "left": []}
-    await b.daemon.groups.on_removed(gid, summary, legacy=True)
-    await b.wait(lambda: bool(data(b, "left")))
-    assert data(b, "left") == [{"confirmed": True, "by": a.me}]
-
-
 async def test_a_leaver_is_never_the_one_to_commit_leaves(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy
 ) -> None:
     """The lowest leaf has just asked to leave when another member's leave
     arrives: it doesn't build a commit the core would refuse."""
-    a = await cluster.node("owner", host=cluster.python_host)
+    a = await cluster.node("owner")
     gid = await a.create_group("Leaves", "The lowest leaf leaves")
     await a.idle()
-    a2 = await cluster.node("replica", identity_of=a, host=cluster.python_host)
+    a2 = await cluster.node("replica", identity_of=a)
     await cluster.invite(a, a2, gid)
     c = await cluster.node("member")
     await cluster.invite(a, c, gid)
@@ -311,75 +287,6 @@ async def test_a_leaver_is_never_the_one_to_commit_leaves(
     await a2.wait(lambda: {"identity": c.me, "by": a.me} in data(a2, "member_left"))
 
 
-async def until_owner(node: Node, gid: str, advance: Advance) -> None:
-    """Drive the retries and the reconnect on the fake clock, one pause at
-    a time, until the redelivered commit makes ``node`` the owner; the group
-    stays active all along."""
-    for _ in range(40):
-        await node.wait(lambda: owner(node, gid) == node.me or node.clock.sleepers > 0)
-        if owner(node, gid) == node.me:
-            return
-        assert status(node, gid) == "active"
-        await advance(300)
-    raise AssertionError("the commit was never redelivered")
-
-
-def give_up_next_frame(node: Node) -> None:
-    """Arm the next received frame to fail transiently until the inbound
-    worker gives it up (unacked), and drive its retries."""
-    node.daemon.failpoints.arm("receive.before_core", "raise", times=MAX_TRANSIENT_RETRIES)
-
-
-@PYTHON
-async def test_a_frame_given_up_in_the_drain_is_not_caught_up(
-    cluster: Cluster, advance: Advance, malicious_relay: Proxy, partition: Cut, heal: Cut
-) -> None:
-    """The transfer commit reaches the sleeping leaver in its reconnect
-    drain, but processing it fails until the inbound worker gives it up: the
-    leaver hasn't caught up, so it doesn't time out, and once the commit is
-    redelivered it finds itself the owner."""
-    (a, b, c), gid = await build(cluster, 3, groups_leave_timeout_secs=LEAVE_TIMEOUT)
-    for n in (a, c):
-        malicious_relay(n).drop_deliveries(proposal)
-    assert (await b.leave(gid))["status"] == "leaving"
-    await b.idle()
-    await partition(b)
-    a.daemon.set_policy(gid, owner=b.me, admins=[])
-    await a.wait(lambda: owner(a, gid) == b.me)
-    await advance(LEAVE_TIMEOUT + 60)
-    give_up_next_frame(b)
-    await heal(b)
-    await until_owner(b, gid, advance)
-    await b.wait(lambda: any(d["timed_out"] for d in data(b, "leave_blocked")))
-    assert data(b, "processing_failed")
-    assert status(b, gid) == "active"
-    assert data(b, "left") == []
-
-
-@PYTHON
-async def test_a_live_frame_given_up_after_catching_up_is_not_caught_up(
-    cluster: Cluster, advance: Advance, malicious_relay: Proxy
-) -> None:
-    """Caught up, the leaver fails to process the live commit that hands it
-    the group: its view misses it again, so the deadline deletes nothing."""
-    (a, b, c), gid = await build(cluster, 3, groups_leave_timeout_secs=LEAVE_TIMEOUT)
-    for n in (a, c):
-        malicious_relay(n).drop_deliveries(proposal)
-    assert (await b.leave(gid))["status"] == "leaving"
-    await b.idle()
-    assert b.daemon.caught_up()
-    give_up_next_frame(b)
-    a.daemon.set_policy(gid, owner=b.me, admins=[])
-    await a.wait(lambda: owner(a, gid) == b.me)
-    await until(lambda: "receive.before_core" in b.daemon.failpoints.fired)
-    await until_owner(b, gid, advance)
-    await advance(LEAVE_TIMEOUT)
-    await b.wait(lambda: any(d["timed_out"] for d in data(b, "leave_blocked")))
-    assert data(b, "processing_failed")
-    assert status(b, gid) == "active"
-    assert data(b, "left") == []
-
-
 async def test_a_commit_during_the_proposal_send_still_ends_the_leave(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
@@ -387,7 +294,7 @@ async def test_a_commit_during_the_proposal_send_still_ends_the_leave(
     `accepted`: that proposal is for the epoch that ended, so the leaver
     proposes again in the new one, and the leave completes with no other
     commit and no timeout."""
-    (a, b, c), gid = await cluster.group(3, python=[0, 1])
+    (a, b, c), gid = await cluster.group(3)
     dropped = {"a": 0, "b": 0}
     for name, n in (("a", a), ("b", b)):
 
@@ -419,7 +326,7 @@ async def test_a_commit_during_the_proposal_send_still_ends_the_leave(
     await c.leave(gid)
     await until(lambda: bool(held))
     epoch = c.epoch(gid)
-    b.daemon.update(gid)
+    assert await a.change_policy(gid, {"max_agent_turns": 7}) == "committing"
     await c.wait(lambda: c.epoch(gid) == epoch + 1)
     await malicious_relay(c).inject(held[0])
     await c.wait(lambda: status(c, gid) == "left")

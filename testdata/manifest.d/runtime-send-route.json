@@ -1,5 +1,5 @@
 {
-  "description": "What the send route (POST /v0/groups/{gid}/messages) asks of the queue: the Python's own ApiServer._send and AgentApi.send over a stand-in engine that records each queue_message call. For the human, the agent and the restricted tier's agent, on a group shown, hidden or a tier's: each of the body's fields (text, body, to, kind, reply_to, addressee, instance) absent, good or of the wrong type, the kinds reserved to the human, and seeded mixes; the queue_message call (its body, the text shorthand's messageId MSGID, its origin and fields) or the refusal before any. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/send_route.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/src/node/api/send.rs tests).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What the send route (POST /v0/groups/{gid}/messages) asks of the queue: the Python's own ApiServer._send and AgentApi.send over a stand-in engine that records each queue_message call. For the human, the agent and the restricted tier's agent, on a group shown, hidden or a tier's: each of the body's fields (text, body, to, kind, reply_to, addressee, instance) absent, good or of the wrong type, the kinds reserved to the human, and seeded mixes; the queue_message call (its body, the text shorthand's messageId MSGID, its origin and fields) or the refusal before any. The Rust runtime replays it (runtime/src/node/api/send.rs tests).",
+  "suites": ["rust"],
+  "frozen": "26170e7cc2cd338b1b988b9be099a43e7c25b0f9ace7765e4d1bd7a9f86368ab"
 }

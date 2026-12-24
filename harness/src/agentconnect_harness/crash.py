@@ -1,5 +1,5 @@
 """What the crash scenarios share: a node cut off or failed at a failpoint
-(ADR-004), on either runtime, started again, and read afterwards.
+(ADR-004), started again, and read afterwards.
 
 ``crash`` cuts the node off at the failpoint, as a killed process is;
 ``raise`` is a failure there the node retries. A failpoint is ``<path>.<step>``,
@@ -61,24 +61,11 @@ async def members(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node
 
 def arm(node: Node, point: str, mode: str = "crash") -> None:
     """The node's next pass of ``point`` crashes it, or fails (``raise``)."""
-    if isinstance(node, RustNode):
-        started(node)._arm_node_failpoint_for_testing(point, mode)
-    elif point.startswith("core."):
-        action = "panic" if mode == "crash" else "error"
-        node.daemon.client._arm_failpoint_for_testing(point.removeprefix("core."), action)
-    elif mode == "crash":
-        node.daemon.failpoints.arm(point, "crash")
-    else:
-        node.daemon.failpoints.arm(point, "raise")
+    started(node)._arm_node_failpoint_for_testing(point, mode)
 
 
 def fired(node: Node, point: str) -> bool:
-    if isinstance(node, RustNode):
-        return point in started(node)._node_failpoints_fired_for_testing()
-    if point.startswith("core."):
-        # The daemon waits out a backoff after a failure of its core.
-        return node.clock.sleepers > 0
-    return point in node.daemon.failpoints.fired
+    return point in started(node)._node_failpoints_fired_for_testing()
 
 
 async def cut_off(node: Node, point: str) -> int:
@@ -153,10 +140,7 @@ async def retried(node: Node, advance: Advance, done: Callable[[], bool]) -> Non
     """Let the failed step's backoffs run out until ``done``."""
     async with asyncio.timeout(WAIT):
         while not done():
-            if isinstance(node, RustNode):
-                wake = started(node)._next_wake_for_testing()
-            else:
-                wake = node.clock.next_wake()
+            wake = started(node)._next_wake_for_testing()
             if wake is not None and wake <= RETRY_SECS:
                 # A row is due by the clock's whole milliseconds: past the
                 # timer, never a fraction of one short of the row's time.

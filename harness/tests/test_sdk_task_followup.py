@@ -15,8 +15,9 @@ from typing import Any
 import pytest
 
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor, a2a_node
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster
 from agentconnect_harness.headless import headless
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_sdk import AgentConnect, AgentConnectError, Group, Message, TaskState
 
 # The peers; the SDK modes are the parameter.
@@ -27,10 +28,10 @@ MODES = ("embedded", "attach")
 @asynccontextmanager
 async def client(
     cluster: Cluster, sockdir: Path, mode: str
-) -> AsyncGenerator[tuple[AgentConnect, Node]]:
+) -> AsyncGenerator[tuple[AgentConnect, HostedNode]]:
     """``mode``'s SDK client for a fresh agent, delivering to handlers."""
     if mode == "embedded":
-        node = await cluster.node("agent", host="embedded")
+        node = await cluster.hosted("agent", host="embedded")
         assert node.sdk is not None
         yield node.sdk, node
         return
@@ -82,7 +83,7 @@ async def test_which_replies_name_a_task(cluster: Cluster, sockdir: Path, mode: 
     names none; ``send(task_id=)`` names the one given. Only an update
     answering the agent's own request, and asking it for input, triggers it
     (SPEC 9.3): a stray one is context, and the agent doesn't answer it."""
-    peer = await cluster.node("peer", serve_api=True, data_dir=sockdir / "peer")
+    peer = await cluster.hosted("peer", data_dir=sockdir / "peer")
     gid = await peer.create_group("Pair", "Answer a task")
     await peer.idle()
     async with client(cluster, sockdir, mode) as (ac, node):

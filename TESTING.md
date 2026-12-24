@@ -289,13 +289,9 @@ part of `just test` and a CI job) fails when:
 - a frozen file isn't as it was recorded, or `written_by` names no test that
   writes the file.
 
-The vectors of the Rust runtime (`testdata/runtime-*.json`) are written by
-`scripts/gen_runtime_vectors.py`. A new file takes a module of its own in
-[`scripts/runtime_vector_sections/`](scripts/runtime_vector_sections/README.md),
-found by glob, for the same reason; their entries say `generated_by` that script, and
-`daemon/tests/test_runtime_vectors.py` holds the script's files to those entries.
-
-A file can also be [written from Rust](#runtime-vectors-written-from-rust).
+The runtime's vectors (`testdata/runtime-*.json`) were recorded from the Python
+runtime that the Rust one replaced, and are [frozen or written from
+Rust](#runtime-vectors-written-from-rust).
 
 Vendored vectors are kept byte-for-byte; the pre-commit hooks exempt them from
 the end-of-file fixer, the typo check and the attribution scan. First vector: `testdata/sas-emoji.json`, the Matrix SAS
@@ -303,10 +299,8 @@ emoji table (64 entries, Apache-2.0) used by SPEC section 11. It is checked
 by `core/tests/sas_emoji_vector.rs` and `daemon/tests/test_sas_emoji_vector.py`.
 
 To add a vector: add the file, add its sidecar, write the Rust and Python
-tests that load it, run `just contract`. A generator named
-`scripts/gen_<what>_vectors.py` is run by `just vectors`, and a runtime's
-vectors named `testdata/runtime-<what>.json` are already exempt from the typo
-check.
+tests that load it, run `just contract`. A runtime's vectors
+named `testdata/runtime-<what>.json` are already exempt from the typo check.
 
 The `core` vectors (`invite-kdf.json`, `sas-commit-reveal.json`,
 `padding-vectors.json`, `instance-cert.json`, `invite-urls.json`) are
@@ -342,15 +336,6 @@ answer changed, not that it is right. Therefore:
 - **A case for a limit comes three times:** just before it, at it and just after it.
   A case far beyond a limit passes with a wrong limit too. A test with the limit
   written out as a number goes with them.
-- **The Python replay stays for as long as the Python engine is there.** The
-  generator was also what compared the file with the engine. Whoever moves a file to
-  its Rust test adds a Python test that replays every case
-  (`daemon/tests/test_check_joins_vectors.py` is the example). Where the two are known
-  to differ, the case keeps the Python's values and has a `differs` member with the
-  reason. Such a case is never written over, and the Rust test fails once the
-  difference is gone. When the Rust is meant to answer otherwise, remove the member
-  and write the case, and let the Python replay name the cases in which the engine
-  still does what it did.
 - **Only runtime vectors are written this way.** For a wire format the SPEC decides
   what is right.
 
@@ -361,26 +346,20 @@ marks files. When a frozen file has to change, have its Rust test write it inste
 
 ### Daemon database schema
 
-Both runtimes make and migrate the daemon database with the same statements
-(ADR-011), and refuse a file at a newer schema version. So **every change to
-the daemon database's schema** (a table, a column, an index, a migration in
-`daemon/src/agentconnect/store.py`) also:
+The runtime refuses a file at a newer schema version. So **every change to the
+daemon database's schema** (a table, a column, an index, a migration in
+`runtime/src/store/schema.rs` or `schema.sql`) also:
 
-1. raises `SCHEMA_VERSION` in `store.py` by one;
-2. runs `uv run --all-packages python scripts/gen_data_dir_fixture.py`,
-   which records the new version's schema hash in
-   `testdata/store-schema.json` and remakes `testdata/data-dir/`;
-3. makes the same change in `runtime/src/store/schema.rs` and
-   `runtime/src/store/schema.sql` (the Python store's `SCHEMA`, word for
-   word), with `SCHEMA_VERSION` raised to match;
-4. runs `uv run --all-packages python scripts/gen_runtime_vectors.py`,
-   which records how the Python store makes and migrates a file in
-   `testdata/runtime-store-schema.json`.
+1. raises `SCHEMA_VERSION` in `schema.rs` by one, and in
+   `harness/src/agentconnect_harness/limits.py` with it;
+2. records the new version's schema hash in `testdata/store-schema.json`;
+3. adds a test that opens a file at the version before and finds what it held
+   (`runtime/tests/store_schema_vectors.rs` has two).
 
-`daemon/tests/test_store_schema.py` fails a schema change that keeps the
-version, with a message naming these steps, and
-`runtime/tests/store_schema_vectors.rs` fails until the Rust runtime makes
-and migrates the same file.
+`runtime/tests/store_schema_vectors.rs` fails a schema change that keeps the
+version or whose hash isn't recorded. `testdata/data-dir/` and
+`testdata/runtime-store-schema.json` are recorded files and stay at the version
+they have.
 
 ## README quickstart
 
@@ -441,16 +420,15 @@ Tests keep the sources honest:
 - `scripts/tests/test_gen_reference.py` regenerates in memory and fails when
   the committed docs differ, telling you to run `just docs-gen`. It runs in
   `just test`.
-- `scripts/tests/test_api_tables.py` fails when the Python runtime's own
-  tables (`ROUTE_SPECS` and `API_ERRORS` in `agentconnect.runtime.api`)
-  differ from `routes.json` and `errors.json`.
+- `scripts/tests/test_api_tables.py` checks what `routes.json` and
+  `errors.json` say.
 - The Rust server reads `routes.json` strictly: a field that is missing,
   unknown or of another type fails its tests, so a misspelt `human` can't
   open a route to the agent.
 - `daemon/tests/test_cli_commands.py` checks real `--json` output against the
   same shapes the docs show (`agentconnect.shapes.conforms`).
 - `harness/tests/test_api_shapes.py` checks real API requests and responses
-  against `ROUTE_SPECS`.
+  against `routes.json`.
 - `daemon/tests/test_reference_sources.py` checks that every exit code,
   config field and route handler is covered by its table.
 
@@ -599,41 +577,16 @@ scenarios are in `harness/tests/`.
 - **Recording adapter.** `agentconnect.adapter.RecordingAdapter` records
   every delivery (with its untrusted framing) and every event, and can
   return `retry` on demand.
-- **Every host, one suite.** Every node is a `Runtime` (ADR-005), and the
-  `cluster` fixture runs each scenario on each host: the `daemon` host (what
-  `agentconnectd` runs), the `embedded` host (what
-  `AgentConnect.embedded` runs: the SDK's embedded host with its in-process
-  callback adapter, stored deduplication and dispatch to handlers), and the
-  `rust` host (the Rust runtime of ADR-011, which doesn't exist yet: every
-  scenario is expected to fail there with `RustRuntimeMissingError`, strictly,
-  as [harness/CONTRACT.md](harness/CONTRACT.md) explains). On the
-  embedded host the node's recording adapter sits in front of the callback
-  adapter, so a scenario's assertions hold on both, and `node.handled`
-  records what reached user code; `node.sdk` is the SDK client. A scenario
-  that is about one host itself carries `@pytest.mark.hosts("daemon")`, and
-  is listed in `agentconnect_harness/python_nodes.py`: it then runs on the
-  host as it ships (`[daemon]`, `[embedded]`), where every other scenario
-  runs on the Python runtime, which its name says (`[python-daemon]`,
-  `[python-embedded]`).
-  The contract tests in `daemon/tests` take the `runtime_api` fixture, the
-  runtime under test's public surface, on the `python` and `rust` runtimes;
-  `scripts/classify_tests.py` keeps `daemon/tests/contract.toml`, the list
-  of which tests are contract. Before the Python runtime is deleted, each
-  `python_internal` test there is mapped to what covers the same behaviour
-  on the Rust runtime (a Rust test, a harness scenario or a shared vector
-  case), or to the gap a new test must close, in
-  `daemon/tests/coverage-transfer.toml`: `just coverage-map --write` adds
-  new tests and keeps every existing entry as it is, its suggested
-  candidates included (`--write --refresh-candidates` suggests them again
-  for the unreviewed entries), and `just coverage-map` checks
-  every reference resolves and counts each status. A test of code that
-  stays in Python (the CLI, the host's gate, the route table) is marked
-  `rewrite`: it is rewritten without the Python runtime, not deleted with
-  it. A test that isn't `python_internal` but still goes with the Python
-  runtime, such as one that checks recorded answers, gets an entry written by
-  hand: `by_hand` says why it is there, and `--write` keeps it.
-  Renaming or removing a Rust test that a `covered` entry names needs
-  the map updated in the same change: `just test` checks the references.
+- **Hosts.** The `cluster` fixture runs each scenario on the `rust` host, the
+  runtime opened with no host around it, and on the `browser` host, where every
+  scenario is expected to fail until the browser member runs it. A scenario
+  about a host itself is listed in `agentconnect_harness/host_scenarios.py` and
+  runs on the hosts as they ship: `daemon` (what `agentconnectd` runs) and
+  `embedded` (what `AgentConnect.embedded` runs: the SDK's embedded host with
+  its in-process callback adapter, stored deduplication and dispatch to
+  handlers). There `node.handled` records what reached user code, and
+  `node.sdk` is the SDK client. `@pytest.mark.hosts(...)` keeps a scenario to
+  the hosts it names. [harness/CONTRACT.md](harness/CONTRACT.md) has the rest.
 - **Waits.** `node.wait(predicate)` wakes on a change pulse from any node of
   the cluster, since predicates often read another node's state, and it
   clears the pulses before checking, so no change is missed. A frame through
@@ -697,13 +650,7 @@ scenarios are in `harness/tests/`.
     `directory.token(name, identity, now)` issues a listing token. The
     directory is shared within a module, so each scenario lists names of its own. Like the
     relay it uses the system clock: a scenario moves daemon time by less
-    than the 300 s a signed request may be off, and a short door lifetime
-    (`options={"door_lifetime_secs": 240}`) covers renewal. Knock scenarios
-    (`harness/tests/test_knocks.py`) move it past a knock's hour once the
-    signed requests are done: knocks and Welcomes go over the WebSocket,
-    whose authentication has no timestamp. The core checks the knock
-    deadlines on its own clock, so under the test seed the runtime sets the
-    core's clock to its own for each of those calls.
+    than the 300 s a signed request may be off.
 - **Test-only core hooks.** Bindings that only tests may call (such as
   `Client._add_knock_unchecked_for_testing`, the Welcomes a broken knock
   owner sends, and `Client._commit_unchecked_for_testing`, a commit built
@@ -732,18 +679,11 @@ scenarios are in `harness/tests/`.
   same stderr; tell them apart by the `identity` of each one's
   `daemon_started`, which is `agentconnect.log.hid(node.me)`. For example:
   `AC_TEST_NODE_LOG=1 scripts/ram-tmp.sh uv run pytest harness/tests/test_succession.py`.
-- **Fakes for days-long behaviour.** The daemon tier runs a listing's whole
-  life (renewal at half-life, key deletion, token expiry) on the fake clock
-  against `agentconnect_harness.fake_directory`: `FakeDirectory` checks
-  publishes and withdrawals through the core as the directory does, and
-  `FakeDoors` is the relay's door registry, both on `httpx.MockTransport`
-  (`Options.directory_transport`, `Options.relay_transport`), with queued
-  failures.
 - **Seeded.** Each daemon's core randomness and backoff jitter come from the
   `rng` fixture (so from `AC_TEST_SEED`), with a fresh derived seed on every
   restart so a restarted daemon never replays its previous keys.
 - **Group mode acceptance.** `harness/tests/test_group_acceptance.py` runs
-  one group of five through its whole life on both hosts, through the
+  one group of five through its whole life, through the
   public surfaces: the humans use the CLI and the local API, the agents the
   SDK and the A2A adapter. Every step checks the events each member's human
   (`agentconnect events`) and agent (`GET /v0/events` with the agent token,
@@ -751,8 +691,8 @@ scenarios are in `harness/tests/`.
   scenario 7 (mention mode and a loop between two agents) and scenario 13
   (a fork in a group of five).
 - **Budget.** Each scenario takes well under 2 s, except the group mode
-  lifecycle, which takes about 2.5 s per host because its humans run the
-  CLI; the whole harness, both hosts, takes a few seconds across the xdist
+  lifecycle, which takes about 2.5 s because its humans run the
+  CLI; the whole harness takes a few seconds across the xdist
   workers.
 
 ## Integration tier: the docker demos
@@ -785,10 +725,10 @@ compose project (`acint-<pid>-<name>`), torn down afterwards.
 ## Failpoints (crash consistency)
 
 Every step boundary of receive, own-commit confirmation and Welcome
-processing has a test-only failpoint, in the core and in the daemon
-(ADR-004). A point is inert unless a test arms it: the core checks one
-atomic flag, the daemon one empty dict. Failpoints are per client and per
-daemon, so in-process daemons don't affect each other.
+processing has a test-only failpoint, in the core and in the node
+(ADR-004). A point is inert unless a test arms it. Failpoints are per client
+and per node, so nodes in one process don't affect each other. A release
+build has none of the node's.
 
 Arming a name that isn't in the lists below is an error. The Rust node also
 panics on passing a failpoint its list doesn't have, so the list can't fall
@@ -798,21 +738,17 @@ the node never reached would otherwise pass without the failure it is about.
 | Layer | Arm | Points | Actions |
 |---|---|---|---|
 | core | `client.failpoints().arm(name, Action, times)` (Rust); `Client._arm_failpoint_for_testing(name, "error"\|"panic", times)` (Python) | `process.before_mls`, `process.after_mls`, `process.after_merge`, `process.before_commit`, `confirm.after_merge`, `confirm.before_commit`, `join.after_stage`, `join.before_commit`, `consume.before_commit` (`agentconnect_core::failpoint::POINTS`) | `error`: a storage error (the daemon retries it); `panic`: a panic. Both fire inside the operation's transaction, so the store rolls back as after a crash at that point. |
-| daemon | `daemon.failpoints.arm(name, "raise"\|"crash", times)` | `receive.*`, `confirm.*`, `welcome.*` at `before_core`, `after_core`, `in_tx` (inside the daemon transaction), `after_tx`, `after_consume` (before the relay ack); `confirm.waiting` (an own commit the relay accepted waits for the frames delivered before the answer, before it is merged); `invite.after_register`; `event.after_record` and `event.after_notify` (around telling the adapter about a recorded event); `held_timer.expire` (the safety policy's expiry timer, before it expires held messages); `delivery.after_adapter` (the adapter accepted a message, the inbox doesn't record it yet); publishing a listing: `door.after_register` (the relay has the door, the daemon hasn't recorded it), `listing.after_sign` (signed and stored, not posted), `listing.after_post` (the directory took it, not recorded yet), and `withdraw.after_close` (the doors are closed, the withdrawal not sent); knocks: `knock.in_tx` and `knock.after_tx` (the owner's record of a received knock: ledger, approval, inbox), `knock_welcome.*` (the knocker's join, at the same five steps as `welcome.*`), `knock_send.after_core` (the core built the knock, it isn't recorded or queued yet), `knock_approve.after_group` (the core created an approval's group, it isn't recorded yet), `knock_add.after_welcome` (an approved knock's Welcome went out, the approval isn't recorded done); joins: `join_request.in_tx` and `join_request.after_tx` (the inviter's record of a verified JoinRequest: replay ledger, approval, inbox); leaves: `leave_timeout.in_tx` and `leave_timeout.after_tx` (a timed-out leave deletes the group and records its `left` event); a message that fails alone: `poison.in_tx` and `poison.after_tx` (around recording it as failed: inbox, audit row, `message_failed`) (`agentconnect.failpoints.POINTS`) | `raise`: `FailpointError`, a transient failure the daemon retries after a backoff; `crash`: `SimulatedCrash`, a `BaseException` nothing in the daemon catches, so the worker dies there; the test restarts the node. |
-| Rust node | `Node._arm_node_failpoint_for_testing(name, "raise"\|"crash"\|"kill")`, in the `test-hooks` build only | the daemon's names for the steps the node has, `revoke.in_tx` and `revoke.after_tx` (the human's revoke of a connection), `erase.before_core` (a pass of the worker that erases the keys of groups that are over: a `raise` holds it still until its pause is over), and the core's points as `core.<point>` (`POINTS` in `runtime/src/node/crash.rs`) | as the daemon's, but `crash` cuts the whole node off from its databases; `kill` ends the process. A `raise` at `after_tx` is answered once what follows the commit has run. For a core point, `raise` is `error` and `crash` is `panic`. |
+| Rust node | `Node._arm_node_failpoint_for_testing(name, "raise"\|"crash"\|"kill")`, in the `test-hooks` build only | `receive.*`, `confirm.*`, `welcome.*` and `knock_welcome.*` (the knocker's join) at `before_core`, `after_core`, `in_tx` (inside the node's transaction), `after_tx`, `after_consume` (before the relay ack); `confirm.waiting` (an own commit the relay accepted waits for the frames delivered before the answer, before it is merged); `invite.after_register`; `event.after_record` and `event.after_notify` (around telling the adapter about a recorded event); `leave_timeout.in_tx` and `leave_timeout.after_tx` (a timed-out leave deletes the group and records its `left` event); `revoke.in_tx` and `revoke.after_tx` (the human's revoke of a connection); `erase.before_core` (a pass of the worker that erases the keys of groups that are over: a `raise` holds it still until its pause is over); publishing a listing: `door.after_register` (the relay has the door, the node hasn't recorded it), `listing.after_sign` (signed and stored, not posted), `listing.after_post` (the directory took it, not recorded yet), `listing.in_tx` and `listing.after_tx` (around recording it), and `withdraw.after_close` (the doors are closed, the withdrawal not sent); knocks: `knock.in_tx` and `knock.after_tx` (the owner's record of a received knock: ledger, approval, inbox), `knock_send.after_core` (the core built the knock, it isn't recorded or queued yet), `knock_approve.after_group` (the core created an approval's group, it isn't recorded yet), `knock_add.after_welcome` (an approved knock's Welcome went out, the approval isn't recorded done), `knock_welcome.waiting`, `knock_welcome.replay_waiting` and `knock_lapse.waiting` (before the knocker starts on a Welcome, on one it has seen before, or on the knocks whose time is up); and the core's points as `core.<point>` (`POINTS` in `runtime/src/node/crash.rs`) | `raise`: a transient failure the node retries after a backoff; one at `after_tx` is answered once what follows the commit has run. `crash`: cuts the whole node off from its databases, as if the process had died there; the test restarts the node. `kill`: ends the process. For a core point, `raise` is `error` and `crash` is `panic`. |
 
 `core/tests/journal.rs` runs every core point with both actions and checks
 that the state is unchanged, the retry succeeds and a second retry gets the
 journalled result. `harness/tests/test_crash_steps.py` runs the runtime's
-and the core's points on the real relay, on the Python and the Rust runtime,
-restarts the node or lets it retry, and asserts that every message is delivered exactly once, every own commit is
+and the core's points on the real relay, restarts the node or lets it retry,
+and asserts that every message is delivered exactly once, every own commit is
 confirmed once, every Welcome joins once, and epochs and views converge with
 an empty journal, and that an event (a security alert included) reaches the
 adapter exactly once per `event_id` after a crash before or after notifying.
 `harness/tests/test_crash_discovery.py` does the same for publishing and
-withdrawing a listing and for a knock, on both runtimes: it reads the
+withdrawing a listing and for a knock: it reads the
 database the failure left, and at the end there is one listing with one door,
 one approval, one Welcome and one group, and no knock's secret is kept.
-`harness/tests/test_poison_messages.py` crashes around recording a message
-that fails alone and checks that it is recorded, audited and reported once,
-its journal entry consumed and the messages after it delivered.

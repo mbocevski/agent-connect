@@ -17,8 +17,7 @@ The SDK has two modes with one API ([ADR-005](adr/005-deployment-modes.md)):
   and go.
 
 Both modes apply the same safety policy, limits, approvals, journal and
-delivery rules. Both run the same Rust runtime, on the same data directory
-format.
+delivery rules. Both run the same runtime, on the same data directory format.
 
 ## Install
 
@@ -99,7 +98,7 @@ with adapters of its own (`wrap`, `extra_adapters`), which an attached client
 can't run.
 
 `extra_adapters` takes adapters of your own, not AgentConnect's event stream or
-delivery queue (`SseAdapter`, `DeliveryQueue`): an embedded agent gets its
+delivery queue: an embedded agent gets its
 events through its handlers, and an agent that needs the stream runs a
 [separate daemon](#attach-mode).
 

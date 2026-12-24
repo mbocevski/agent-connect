@@ -12,11 +12,15 @@ from agentconnect.identity import Seeded
 from agentconnect.runtime import Options
 from agentconnect.runtime.node import Runtime
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.hosted_node import HostedNode
 
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
+# A host in this process.
+pytestmark = pytest.mark.hosts("rust")
 
 
-def over_node(cluster: Cluster, peer: Node, default: str, *recording: RecordingAdapter) -> Runtime:
+def over_node(
+    cluster: Cluster, peer: HostedNode, default: str, *recording: RecordingAdapter
+) -> Runtime:
     config = replace(
         peer.config, data_dir=cluster.tmp / "own", display_name="own", default_adapter=default
     )
@@ -37,7 +41,7 @@ async def joined(peer: Node, runtime: Runtime) -> str:
 
 
 async def test_a_message_and_its_events_reach_the_hosts_adapter(cluster: Cluster) -> None:
-    peer = await cluster.node("peer", host="daemon")
+    peer = await cluster.hosted("peer", host="daemon")
     own = RecordingAdapter("own")
     async with over_node(cluster, peer, "own", own) as runtime:
         gid = await joined(peer, runtime)

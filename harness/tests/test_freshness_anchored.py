@@ -18,8 +18,6 @@ from .test_freshness import FRESHNESS, T, members, said, stale, tick
 
 Proxy = Callable[[Node], RelayProxy]
 
-pytestmark = pytest.mark.rust_wired
-
 
 async def told(node: Node, gid: str, reason: str) -> dict[str, Any]:
     """What the human of ``node`` is told once its anchor makes the group
@@ -33,7 +31,7 @@ async def told(node: Node, gid: str, reason: str) -> dict[str, Any]:
 
 
 async def _anchored(cluster: Cluster) -> tuple[list[Node], str, str]:
-    s = await cluster.node(serve_api=True)
+    s = await cluster.node()
     nodes = [s, *[await cluster.node() for _ in range(3)]]
     _, h, d1, d2 = nodes
     fleet = await s.create_group("Fleet", "Every device")

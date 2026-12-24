@@ -645,9 +645,9 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "a2a.card_keys_file",
         "a2a_card_keys_file",
         "none",
-        "A JWKS file with the public keys you trust to sign Agent Cards. On the Rust runtime"
-        " (ADR-011), a file without a usable key stops the start: remove the setting to pin no"
-        " keys. An entry it can't use next to a usable key is logged (`card_key_not_used`).",
+        "A JWKS file with the public keys you trust to sign Agent Cards. A file"
+        " without a usable key stops the start: remove the setting to pin no keys."
+        " An entry it can't use next to a usable key is logged (`card_key_not_used`).",
     ),
     ConfigKey(
         "a2a.facade_port",
@@ -1263,7 +1263,7 @@ def _directory_url(url: str, host: str) -> str:
         msg = f"directory.url for {host} must not have a path"
         raise ConfigError(msg)
     if parts.scheme == "https" and _never_dialled(str(parts.hostname)):
-        # The client dials public addresses only (agentconnect.ownerfile);
+        # The client dials public addresses only (the runtime does the fetching);
         # a name must resolve to one too, or requests fail as `blocked`.
         msg = (
             f"directory.url for {host} names a loopback or private address; an https "

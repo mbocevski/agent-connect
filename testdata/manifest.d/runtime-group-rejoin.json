@@ -1,5 +1,5 @@
 {
-  "description": "What joining again a group this instance has a row for does to its record (GroupService.rejoined, Engine._refresh, GroupService.tell_rejoined), recorded by a real Python engine on copies of testdata/data-dir after each case's setup SQL: the owner and members before, the group's row, its members and their verification, what is left of the old membership's data, the invites, the outbox rows, the per-group keys and the events written. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/group_rejoin.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust node replays it (runtime/src/node/groups/rejoin_tests.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What joining again a group this instance has a row for does to its record (GroupService.rejoined, Engine._refresh, GroupService.tell_rejoined), recorded by a real Python engine on copies of testdata/data-dir after each case's setup SQL: the owner and members before, the group's row, its members and their verification, what is left of the old membership's data, the invites, the outbox rows, the per-group keys and the events written. The Rust node replays it (runtime/src/node/groups/rejoin_tests.rs).",
+  "suites": ["rust"],
+  "frozen": "eeda6d633837ebc88367455ed9c932f40243b5d8c3ae9fd7710d55ef78609798"
 }

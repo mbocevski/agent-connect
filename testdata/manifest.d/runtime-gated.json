@@ -1,5 +1,5 @@
 {
-  "description": "SPEC 10.4's gate on deliveries as the Python engine decides it (Engine._gated), on a copy of testdata/data-dir/daemon.sqlite3 with seeded groups (active or gone, hidden, the tier's, require_verified of any JSON value) and members: for each group, the core's policy answer (or that it can't be read), its trust state, and whether its deliveries wait. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/gated.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/gated_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "SPEC 10.4's gate on deliveries as the Python engine decides it (Engine._gated), on a copy of testdata/data-dir/daemon.sqlite3 with seeded groups (active or gone, hidden, the tier's, require_verified of any JSON value) and members: for each group, the core's policy answer (or that it can't be read), its trust state, and whether its deliveries wait. The Rust runtime replays it (runtime/tests/gated_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "63866cffef7e6aa39cd00bfed7ecddc9e386324725e5cee68e5caeeaa883ae57"
 }

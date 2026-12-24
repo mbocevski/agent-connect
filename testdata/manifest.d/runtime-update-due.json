@@ -1,5 +1,5 @@
 {
-  "description": "When this instance renews its leaf before its next send (SPEC 3.1), as the Python runtime decides it: update_threshold and GroupService.update_due in agentconnect.runtime.groups, for seeded groups, epochs, instances, last own commits and message counts. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/update_due.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/update_due_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "When this instance renews its leaf before its next send (SPEC 3.1), as the Python runtime decides it: update_threshold and GroupService.update_due in agentconnect.runtime.groups, for seeded groups, epochs, instances, last own commits and message counts. The Rust runtime replays it (runtime/tests/update_due_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "bdce14865585c9a41bbb85e282d9ed5e76dabf135a735edaff1d5a2c9f30858f"
 }

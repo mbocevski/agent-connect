@@ -1,5 +1,5 @@
 {
-  "description": "What the local API's knock routes take from a request and refuse, as the Python server's handlers answer them (_listings_search, _knock_inspect, _knock, _knocks, _claimed_domain, _claim_domain): each case's route, token scope and JSON body, with the call the handler made of the knock service or the refusal it answered. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/knock_routes.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/knock_routes_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What the local API's knock routes take from a request and refuse, as the Python server's handlers answer them (_listings_search, _knock_inspect, _knock, _knocks, _claimed_domain, _claim_domain): each case's route, token scope and JSON body, with the call the handler made of the knock service or the refusal it answered. The Rust runtime replays it (runtime/tests/knock_routes_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "6f0d44068f146495d436abb4b88607708c27fca1493c01a9b1fc2e6f599d8deb"
 }

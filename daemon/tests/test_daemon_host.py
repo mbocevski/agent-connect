@@ -35,9 +35,9 @@ PANICS = """
 import random, threading
 import agentconnect_core as ac
 from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
+from agentconnect.runtime import Runtime
 
-start = NodeRuntime.start
+start = Runtime.start
 
 def panic():
     bits = random.SystemRandom().getrandbits
@@ -55,7 +55,7 @@ async def start_then_panic(self):
     thread.start()
     thread.join()
 
-NodeRuntime.start = start_then_panic
+Runtime.start = start_then_panic
 app()
 """
 
@@ -229,15 +229,15 @@ def test_a_local_agents_file_that_cant_be_used_is_one_line_and_exit_2(
 RUNS_ONCE = """
 import asyncio, os, signal
 from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
+from agentconnect.runtime import Runtime
 
-start = NodeRuntime.start
+start = Runtime.start
 
 async def start_then_signalled(self):
     await start(self)
     asyncio.get_running_loop().call_soon(os.kill, os.getpid(), signal.SIGTERM)
 
-NodeRuntime.start = start_then_signalled
+Runtime.start = start_then_signalled
 app()
 """
 

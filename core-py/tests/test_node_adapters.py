@@ -128,7 +128,7 @@ async def test_an_adapter_with_a_hook_the_node_cant_honour_is_refused_by_name(
     face = Face("keeper")
     setattr(face, hook, lambda *_: None)
     node = _open(tmp_path / "data")
-    with pytest.raises(ValueError, match=f"adapter 'keeper' has {hook}: .*Rust node"):
+    with pytest.raises(ValueError, match=f"adapter 'keeper' has {hook}: .*can.t run on the node"):
         await _start(node, Face(), face)
     assert _dispatchers() == 0
     # Refused before anything started: the node starts as it was.

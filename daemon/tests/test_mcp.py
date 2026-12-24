@@ -10,7 +10,7 @@ import os
 import secrets
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -183,9 +183,6 @@ async def test_unknown_tools_and_refusals_are_error_results(tmp_path: Path) -> N
 
 
 # -- attach and switching --------------------------------------------------------------
-
-
-Route = Callable[[httpx.Request], httpx.Response]
 
 
 class Owner:
@@ -874,7 +871,7 @@ async def test_an_unreadable_data_directory_is_a_clear_error(tmp_path: Path) -> 
 async def test_a_database_a_newer_version_migrated_is_a_clear_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """After a downgrade the store refuses the file (test_store_schema.py):
+    """After a downgrade the store refuses the file (runtime/tests/store.rs):
     the session says so as a tool error, which `agentconnect mcp` prints as
     one line."""
     from agentconnect.mcp import session as session_module  # noqa: PLC0415

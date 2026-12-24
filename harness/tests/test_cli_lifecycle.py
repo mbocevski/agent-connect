@@ -7,35 +7,47 @@ import asyncio
 import json
 import ssl
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 import pytest
-import pytest_asyncio
 
+import agentconnect_core as ac
 from agentconnect import cli_support
 from agentconnect.api_tls import CERT_FILE
-from agentconnect.identity import Seeded, load_identity, load_instance
+from agentconnect.identity import Seeded
 from agentconnect.keystore import FileKeystore
-from agentconnect.runtime.api import ApiServer
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import WAIT, Cluster, Node, compare, status
+from agentconnect_harness.cluster import WAIT, Cluster, compare, status
 from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.limits import UPDATE_AFTER_SECS
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.relay import on_free_port
-from agentconnect_harness.twin import dump
+from agentconnect_harness.stored import dump
 
-GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
+GroupFixture = Callable[..., Awaitable[tuple[list[HostedNode], str]]]
+
+
+def stored_instance(keys: FileKeystore, seed: Seeded) -> ac.Instance:
+    """An instance made from ``seed`` in ``keys``, for the identity there or
+    one from the same seed."""
+    secret = keys.get("identity")
+    if secret is None:
+        identity = ac.Identity._generate_for_testing(seed.derive("identity"))
+        keys.put("identity", identity.secret_bytes())
+    else:
+        identity = ac.Identity.from_secret_bytes(secret)
+    instance = identity._create_instance_for_testing(seed=seed.derive("instance"))
+    keys.put("instance", instance.to_secret_bytes())
+    return instance
 
 
 @dataclass
 class Cli:
     """Runs `agentconnect ...` against one node's daemon."""
 
-    node: Node
+    node: HostedNode
     config: str
     tcp_port: int | None  # None: the API is on the node's socket
 
@@ -78,29 +90,15 @@ class Cli:
             return (await http.post(path, json=body, headers=headers)).status_code
 
 
-@pytest_asyncio.fixture
-async def serve() -> AsyncIterator[Callable[..., Awaitable[Cli]]]:
-    servers: list[ApiServer] = []
+@pytest.fixture
+def serve() -> Callable[..., Awaitable[Cli]]:
+    async def start(node: HostedNode, *, tcp: bool = False) -> Cli:
+        """``node``'s CLI, over its socket, or over loopback TCP."""
 
-    async def start(node: Node, *, tcp: bool = False) -> Cli:
-        """``node``'s CLI, over loopback TCP on a Python runtime, and on a node
-        over its socket unless ``tcp``."""
-
-        async def tcp_api(port: int) -> ApiServer:
-            node.daemon.config = node.config.with_overrides(api_tcp_port=port)
-            server = ApiServer(node.daemon)
-            await server.start()
-            return server
-
-        if isinstance(node, HostedNode):  # it serves its API itself
-            if tcp:
-                await node.serve_tcp()
-            port = node.config.api_tcp_port if tcp else None
-            api = f"tcp_port = {port}" if tcp else f'socket = "{node.socket}"'
-        else:
-            servers.append(await on_free_port(tcp_api))
-            port = node.daemon.config.api_tcp_port
-            api = f"tcp_port = {port}"
+        if tcp:
+            await node.serve_tcp()
+        port = node.config.api_tcp_port if tcp else None
+        api = f"tcp_port = {port}" if tcp else f'socket = "{node.socket}"'
         cfg = node.config.data_dir / "config.toml"
         cfg.write_text(
             f'[relay]\nurl = "{node.config.relay_url}"\n'
@@ -110,9 +108,7 @@ async def serve() -> AsyncIterator[Callable[..., Awaitable[Cli]]]:
         )
         return Cli(node, str(cfg), port)
 
-    yield start
-    for s in servers:
-        await s.stop()
+    return start
 
 
 def in_thread(read: Callable[[], Any]) -> Any:
@@ -131,7 +127,7 @@ def approvals(cli: Cli) -> list[dict[str, Any]]:
     return list(json.loads(listed)["approvals"])
 
 
-def instance_id(node: Node, gid: str) -> str:
+def instance_id(node: HostedNode, gid: str) -> str:
     """The id of ``node``'s own instance, as its view of the group has it."""
     shown = (node.group_info(gid) or {"members": []})["members"]
     (own,) = [i for m in shown for i in m["instances"] if i["self"]]
@@ -145,8 +141,8 @@ def host_of(url: str) -> str:
 async def test_two_daemons_create_accept_approve_verify_send_leave(  # noqa: PLR0915
     cluster: Cluster, serve: Callable[..., Awaitable[Cli]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    alice = await serve(await cluster.node("alice", auto_approve=False))
-    bob = await serve(await cluster.node("bob", auto_approve=False))
+    alice = await serve(await cluster.hosted("alice", auto_approve=False))
+    bob = await serve(await cluster.hosted("bob", auto_approve=False))
 
     code, made = await alice.json("invite", "create", "--purpose", "Deploys", "--max-uses", "1")
     assert code == 0
@@ -223,11 +219,11 @@ async def test_a_used_invite_raises_the_interception_warning(
 ) -> None:
     (a, _b), gid = await cluster.group(2)
     alice = await serve(a)
-    mallory = await serve(await cluster.node("mallory"))
+    mallory = await serve(await cluster.hosted("mallory"))
     # `cluster.group` redeemed its own invite; make one more and use it up.
     code, made = await alice.json("invite", "create", f"--group={gid}")
     assert code == 0
-    joiner = await serve(await cluster.node("carol"))
+    joiner = await serve(await cluster.hosted("carol"))
     code, _ = await joiner.json("accept", made["url"], "--yes", "--wait", "0")
     assert code == 0
     await joiner.node.wait(lambda: joiner.node.has_group(gid))
@@ -242,8 +238,8 @@ async def test_a_used_invite_raises_the_interception_warning(
 async def test_a_revoked_invite_raises_the_same_warning(
     cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
-    alice = await serve(await cluster.node("alice"))
-    bob = await serve(await cluster.node("bob"))
+    alice = await serve(await cluster.hosted("alice"))
+    bob = await serve(await cluster.hosted("bob"))
     code, made = await alice.json("invite", "create", "--purpose", "Temp")
     assert code == 0
     assert (await alice.json("invite", "revoke", made["invite_id"]))[1] == {
@@ -257,8 +253,8 @@ async def test_a_revoked_invite_raises_the_same_warning(
 async def test_an_invite_for_another_relay_is_refused_before_anything_is_sent(
     cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
-    alice = await serve(await cluster.node("alice"))
-    bob = await serve(await cluster.node("bob"))
+    alice = await serve(await cluster.hosted("alice"))
+    bob = await serve(await cluster.hosted("bob"))
     _, made = await alice.json("invite", "create", "--purpose", "Elsewhere")
     other = made["url"].replace("http://" + host_of(made["url"]), "https://other.example", 1)
     joins: list[dict[str, Any]] = []
@@ -284,8 +280,8 @@ async def test_an_invite_for_another_relay_is_refused_before_anything_is_sent(
 async def test_reject_leaves_the_joiner_out(
     cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
-    alice = await serve(await cluster.node("alice", auto_approve=False))
-    bob = await serve(await cluster.node("bob"))
+    alice = await serve(await cluster.hosted("alice", auto_approve=False))
+    bob = await serve(await cluster.hosted("bob"))
     _, made = await alice.json("invite", "create", "--purpose", "Closed")
     await alice.node.idle()
     code, pending = await bob.json("accept", made["url"], "--yes", "--wait", "0")
@@ -302,7 +298,7 @@ async def test_verify_cannot_start_without_the_human_token_file(
 ) -> None:
     (a, _b), gid = await cluster.group(2)
     alice = await serve(a)
-    (a.config.data_dir / "human-token").unlink()
+    (a.data_dir / "human-token").unlink()
     code, err = await alice.json("verify", gid, input="y\n")
     assert code == 3  # no human token on disk: the command can't even start
     assert err["error"]["code"] == "human_only"
@@ -330,7 +326,7 @@ async def test_verify_no_after_a_fork_for_a_plain_member(
     cluster: Cluster,
     group: GroupFixture,
     serve: Callable[..., Awaitable[Cli]],
-    malicious_relay: Callable[[Node], RelayProxy],
+    malicious_relay: Callable[[HostedNode], RelayProxy],
 ) -> None:
     """A forked view shows as a run that never pairs (SPEC 12): here the
     relay refuses the forked member's messages, the run ends unpaired, and
@@ -339,16 +335,11 @@ async def test_verify_no_after_a_fork_for_a_plain_member(
     (a, _b, c), gid = await group(3)
     cli_c = await serve(c)
     malicious_relay(c).fork_own_commits()
-    if isinstance(c, HostedNode):
-        # No route sends an Update: its cadence does, before a message (SPEC 3.1).
-        await cluster.advance(UPDATE_AFTER_SECS)
-        await c.send(gid, {"text": "hi"})
-    else:
-        c.daemon.update(gid)
+    # No route sends an Update: its cadence does, before a message (SPEC 3.1).
+    await cluster.advance(UPDATE_AFTER_SECS)
+    await c.send(gid, {"text": "hi"})
     # An epoch of its own: nobody else got the commit.
     await c.wait(lambda: c.epoch(gid) == a.epoch(gid) + 1)
-    if not isinstance(c, HostedNode):  # a node's view isn't readable
-        assert c.state(gid) != a.state(gid)
     await a.sas_start(gid, c.me)
     code, out = await cli_c.json("verify", gid, a.me, input="y\n")
     assert (code, out["status"], out["ownership_transfer"]) == (6, "left", None)
@@ -379,7 +370,7 @@ async def test_policy_route_only_tightens_for_agents(
 async def test_invite_create_require_verified_sets_the_policy(
     cluster: Cluster, serve: Callable[..., Awaitable[Cli]]
 ) -> None:
-    alice = await serve(await cluster.node("alice"))
+    alice = await serve(await cluster.hosted("alice"))
     code, made = await alice.json("invite", "create", "--purpose", "Strict", "--require-verified")
     assert (code, made["require_verified"]) == (0, True)
     await alice.node.idle()
@@ -398,10 +389,10 @@ async def test_one_attacker_in_two_forked_groups_ends_in_a_mismatch(
     labels on the call. Whether or not the human takes the codes for the same,
     the labels don't mirror, and the comparison ends in the mismatch: the
     group is left. Never a silent retry."""
-    alice = await serve(await cluster.node("alice"))
-    m1 = await cluster.node("m1")
-    m2 = await cluster.node("m2", identity_of=m1)
-    bob = await cluster.node("bob")
+    alice = await serve(await cluster.hosted("alice"))
+    m1 = await cluster.hosted("m1")
+    m2 = await cluster.hosted("m2", identity_of=m1)
+    bob = await cluster.hosted("bob")
     g1 = await alice.node.create_group("Plans", "p")
     await alice.node.idle()
     await cluster.invite(alice.node, m1, g1)
@@ -433,20 +424,20 @@ async def test_twin_instance_ids_never_turn_codes_that_differ_into_a_restart(
     reads labels (bob, alice) that Alice's daemon explains as replicas paired
     crosswise. "Codes differ" is still the mismatch; only "same code" with
     those labels is the restart, and it counts a warning."""
-    alice = await serve(await cluster.node("alice"))
-    m1 = await cluster.node("m1")
+    alice = await serve(await cluster.hosted("alice"))
+    m1 = await cluster.hosted("m1")
     # The same seed for both instances' keys, so the same instance id.
     seed = Seeded(cluster.rng.getrandbits(63))
     keys = FileKeystore(cluster.tmp / "bob" / "keys")
-    b_id = load_instance(keys, load_identity(keys, seed), seed).instance_id_hex
+    b_id = stored_instance(keys, seed).instance_id_hex
     secret = FileKeystore(m1.config.data_dir / "keys").get("identity")
     assert secret is not None
     keys = FileKeystore(cluster.tmp / "m1-twin" / "keys")
     keys.put("identity", secret)
-    load_instance(keys, load_identity(keys), seed)
+    stored_instance(keys, seed)
     # Bob himself stays offline: the same seed is the same mailbox too, and the
     # relay would hand one of the two what is for the other.
-    twin = await cluster.node("m1-twin", identity_of=m1)
+    twin = await cluster.hosted("m1-twin", identity_of=m1)
     g1 = await alice.node.create_group("Plans", "p")
     await alice.node.idle()
     await cluster.invite(alice.node, m1, g1)

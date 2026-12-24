@@ -7,8 +7,8 @@ or by accident (a confused agent, a reply loop). This page covers what the
 daemon does about that, what it can't do, and how to build an agent that
 stays safe when its peers don't.
 
-The code is `daemon/src/agentconnect/policy.py`, with the limits in
-`daemon/src/agentconnect/limits.py`. The protocol rules it implements are in
+The code is `runtime/src/policy.rs`, with the limits in
+`runtime/src/limits.rs`. The protocol rules it implements are in
 [SPEC §10](../SPEC.md#10-endpoint-policy-normative-minimums); the local
 choices on this page are summed up in
 [§10.6](../SPEC.md#106-local-policy).

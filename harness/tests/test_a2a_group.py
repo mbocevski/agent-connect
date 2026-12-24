@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
 from a2a.types import Message, Part, Role
 
 from agentconnect.a2a_adapter import convert
@@ -18,8 +17,6 @@ from agentconnect_harness.a2a_agents import (
     a2a_of,
 )
 from agentconnect_harness.cluster import WAIT, Cluster, Node
-
-pytestmark = pytest.mark.rust_wired
 
 
 def body(text: str, **metadata: Any) -> dict[str, Any]:

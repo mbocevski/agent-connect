@@ -1,6 +1,6 @@
 """The local API's tables (``runtime/src/api_server/routes.json``, which the
-Rust server is built from, and ``errors.json`` beside it) are the source. While
-the Python runtime lives, its own tables say the same."""
+Rust server is built from, and ``errors.json`` beside it) are the source of
+the API reference."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from agentconnect.runtime.api import API_ERRORS, ROUTE_SPECS
 from agentconnect.shapes import Opt, conforms
 
 _spec = importlib.util.spec_from_file_location(
@@ -26,15 +25,10 @@ sys.modules["gen_reference_tables"] = ref
 _spec.loader.exec_module(ref)
 
 
-def test_the_pythons_routes_are_the_tables() -> None:
-    fields = [vars(route) for route in ref.routes()]
-    assert fields == [vars(spec) for spec in ROUTE_SPECS], (
-        "routes.json and ROUTE_SPECS differ: change both"
-    )
-
-
-def test_the_pythons_errors_are_the_tables() -> None:
-    assert ref.errors() == list(API_ERRORS), "errors.json and API_ERRORS differ: change both"
+def test_every_route_is_there_once_and_says_what_it_does() -> None:
+    routes = ref.routes()
+    assert len({(r.method, r.path) for r in routes}) == len(routes)
+    assert all(r.summary and r.path.startswith("/v0/") for r in routes)
 
 
 @pytest.mark.parametrize("path", [ref.ROUTES, ref.ERRORS], ids=["routes", "errors"])

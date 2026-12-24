@@ -12,16 +12,12 @@ from typing import Any
 import pytest
 
 from agentconnect.keystore import FileKeystore
-from agentconnect.relay import RelayError
-from agentconnect.runtime.engine import INVITE_WARNING
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
-from agentconnect_harness.limits import HOP_MEMORY_SECS, JOIN_CLOSED_GRACE_SECS
+from agentconnect_harness.limits import HOP_MEMORY_SECS, INVITE_WARNING, JOIN_CLOSED_GRACE_SECS
 from agentconnect_harness.proxy import Frame
-from agentconnect_harness.rust_node import ApiCallError, RustNode
-from agentconnect_harness.twin import stored
+from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.stored import stored
 from agentconnect_harness.wire import new_msg_id
-
-pytestmark = pytest.mark.rust_wired
 
 Advance = Callable[[float], Awaitable[None]]
 
@@ -33,11 +29,8 @@ async def seen_closed(node: Node, invite: dict[str, Any]) -> dict[str, list[dict
     there, each time asking the relay about the invite as the check does."""
     async with asyncio.timeout(WAIT):
         while True:
-            if isinstance(node, RustNode):
-                await node.restart()
-                await node.api("POST", "/v0/invites/inspect", {"url": invite["url"]})
-            else:
-                await node.daemon.check_joins(ends=node.daemon.now())
+            await node.restart()
+            await node.api("POST", "/v0/invites/inspect", {"url": invite["url"]})
             kept = await stored(node, "kv", "joins")
             if any(r["key"] == f"join_closed/{invite['invite_id']}" for r in kept["kv"]):
                 return kept
@@ -187,10 +180,7 @@ async def test_a_welcome_late_in_the_drain_still_completes_the_join(
     if not reconnects:
         await advance(JOIN_CLOSED_GRACE_SECS + 10)
     for _ in range(3):  # time for a check, which asks the relay as this does
-        if isinstance(b, RustNode):
-            await b.api("POST", "/v0/invites/inspect", {"url": invite["url"]})
-        else:
-            await b.daemon.rest.invite_meta(invite["invite_id"])
+        await b.api("POST", "/v0/invites/inspect", {"url": invite["url"]})
     assert not b.adapter.of_type("join_failed")
     b.proxy.server_filters.remove(drain)
     for frame in held:
@@ -361,50 +351,6 @@ async def test_a_human_cannot_approve_more_than_max_uses(cluster: Cluster) -> No
     assert member_ids(a, gid) == {a.me, first["identity"]}
     status = {r["request_id"]: r["status"] for r in (await stored(a, "approvals"))["approvals"]}
     assert status[second["request_id"]] == "rejected"
-
-
-# The relay's answers are put in the Python client's place, which a node has
-# no seam for. The node's check is held to the same answers by the cases of
-# ``testdata/runtime-check-joins.json`` (``another_refusal_skips``,
-# ``refused_not_open_reads_revoked``, ``inside_the_grace``,
-# ``past_the_grace_fails``).
-@pytest.mark.hosts("daemon", "embedded")
-async def test_check_joins_tolerates_relay_trouble(
-    cluster: Cluster, advance: Advance, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    a = await cluster.node("a", auto_approve=False)
-    gid = a.daemon.create_group("Slow", "")
-    await a.idle()
-    b = await cluster.node("b")
-    invite = await a.daemon.create_invite(gid)
-    await b.daemon.accept_invite(invite["url"])
-    answers: list[Any] = [
-        RelayError("relay_unreachable"),
-        RelayError("internal"),
-        {"status": "open"},
-        RelayError("invite_not_open"),
-    ]
-
-    async def meta(_invite_id: str) -> dict[str, Any]:
-        answer = answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(b.daemon.rest, "invite_meta", meta)
-    for _ in range(3):
-        await b.daemon.check_joins(ends=b.daemon.now())
-    assert b.daemon.store.join_status(invite["invite_id"]) == ("pending", None)
-    # Unknown at the relay counts as closed: seen once, then failed after the grace.
-    await b.daemon.check_joins(ends=b.daemon.now())
-    answers.append({"status": "revoked"})
-    await advance(JOIN_CLOSED_GRACE_SECS - 1)
-    await b.daemon.check_joins(ends=b.daemon.now())
-    assert b.daemon.store.join_status(invite["invite_id"]) == ("pending", None)
-    answers.append({"status": "revoked"})
-    await advance(1)
-    await b.daemon.check_joins(ends=b.daemon.now())
-    assert b.daemon.store.join_status(invite["invite_id"]) == ("failed", None)
 
 
 async def test_a_replayed_join_request_yields_one_approval(cluster: Cluster) -> None:

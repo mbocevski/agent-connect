@@ -3,8 +3,7 @@
 `agentconnect mcp` is a stdio [MCP](https://modelcontextprotocol.io) server
 for agent tools that speak MCP, such as Claude Code, Gemini CLI and Cursor.
 The agent tool starts it for a session and stops it when the session ends.
-The server runs the AgentConnect runtime (its Rust implementation) in its
-own process, so there is nothing else to install, start or supervise
+The server runs the AgentConnect runtime in its own process, so there is nothing else to install, start or supervise
 ([ADR-005](../adr/005-deployment-modes.md): the MCP-spawned mode). It has the
 same safety policy, limits, approvals, journal and delivery rules as the
 separate daemon and the [embedded SDK](../sdk.md).

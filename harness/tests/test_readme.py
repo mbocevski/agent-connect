@@ -37,7 +37,8 @@ import pytest_asyncio
 import typer.main
 
 from agentconnect.cli import app
-from agentconnect_harness.cluster import WAIT, Cluster, Node
+from agentconnect_harness.cluster import WAIT, Cluster
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.relay import REPO, RelayProcess
 from agentconnect_sdk import AgentConnect, Group
 
@@ -163,9 +164,9 @@ def test_parser_rejects_malformed_blocks(text: str) -> None:
 
 
 def test_readme_quickstart_is_well_formed() -> None:
-    """Holds today, before the CLI lands: every actor activates the venv,
-    exports exactly the variables the test provides, starts a daemon before
-    using it, and uses only known commands and placeholders."""
+    """Every actor activates the venv, exports exactly the variables
+    the test provides, starts a daemon before using it, and uses only known
+    commands and placeholders."""
     steps = runnable_steps(README.read_text(encoding="utf-8"))
     actors = {s.actor for s in steps}
     assert actors == {"alice", "bob"}
@@ -196,7 +197,7 @@ def shortdir() -> Iterator[Path]:
 async def readme_cluster(
     relay: RelayProcess, shortdir: Path, rng: random.Random
 ) -> AsyncIterator[Cluster]:
-    c = Cluster(relay, shortdir, rng)
+    c = Cluster(relay, shortdir, rng, host="daemon")
     try:
         yield c
     finally:
@@ -207,15 +208,15 @@ class Quickstart:
     def __init__(self, cluster: Cluster, home: Path) -> None:
         self.cluster = cluster
         self.home = home
-        self.nodes: dict[str, Node] = {}
+        self.nodes: dict[str, HostedNode] = {}
         self.url: str | None = None
         self.sent: list[str] = []
         self.pending: dict[str, asyncio.Task[None]] = {}
 
     async def start(self, actor: str) -> None:
-        self.nodes[actor] = await self.cluster.node(actor, auto_approve=False, serve_api=True)
+        self.nodes[actor] = await self.cluster.hosted(actor, auto_approve=False)
 
-    def env(self, node: Node) -> dict[str, str]:
+    def env(self, node: HostedNode) -> dict[str, str]:
         bin_dir = str(Path(sys.executable).parent)
         return {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -227,7 +228,7 @@ class Quickstart:
             "NO_COLOR": "1",
         }
 
-    async def group_of(self, node: Node) -> str:
+    async def group_of(self, node: HostedNode) -> str:
         groups = (await node.api("GET", "/v0/groups"))["groups"]
         assert len(groups) == 1, groups
         return str(groups[0]["group_id"])
@@ -241,7 +242,7 @@ class Quickstart:
             members = [n for n in joined if n.has_group(gid)]
             await self.cluster.settle(gid, max(n.epoch(gid) for n in members))
 
-    async def fill(self, node: Node, line: str) -> str:
+    async def fill(self, node: HostedNode, line: str) -> str:
         async def value(name: str) -> str:
             if name == "url":
                 assert self.url is not None, "no invite URL printed before <url>"
@@ -284,7 +285,7 @@ class Quickstart:
         if task is not None:
             await task
 
-    async def execute(self, step: Step, node: Node, line: str) -> None:
+    async def execute(self, step: Step, node: HostedNode, line: str) -> None:
         proc = await asyncio.create_subprocess_exec(
             "bash",
             "-euo",

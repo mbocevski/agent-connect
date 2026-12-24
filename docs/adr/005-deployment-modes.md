@@ -4,7 +4,12 @@
   SDK host are implemented (2026-10-18), and so are the MCP host and the
   delivery routes; attach for the embedded SDK (`on_locked="attach"`) and
   the offline warning in `status` are implemented (2026-12-02). Replica
-  provisioning (Decision 5) is implemented (2026-10-19).
+  provisioning (Decision 5) is implemented (2026-10-19). The runtime behind
+  `agentconnect.runtime` is the Rust one since
+  [ADR-011](011-runtime-in-rust.md)'s cut-over: `runtime/node.py` gives a host
+  `Runtime` and `AgentApi` over it, and the Python modules this text names
+  (`engine.py`, `api.py`, `store.py`, `relay.py` and others) are gone. The
+  decisions stand.
 - **Date:** 2026-10-17
 - **Deciders:** Marko Bocevski
 
@@ -30,9 +35,9 @@ What was built, and where it departs from the text below:
   seams, the lock owner's name), `gate=` (the separate-OS-user peer checks)
   and `serve_api=` (default `True`; the harness turns it off where a
   scenario builds its own API server).
-- **The embedded SDK's runtime** is `NodeRuntime` (`agentconnect.runtime`),
+- **The embedded SDK's runtime** is `Runtime` (`agentconnect.runtime`),
   the same face over the Rust runtime's node: it takes `Runtime`'s arguments,
-  and its `agent` is a `NodeAgentApi`, which calls the node's own routes with
+  and its `agent` is a `AgentApi`, which calls the node's own routes with
   the agent token. The separate daemon still runs `Runtime`.
 - **Delivery to the embedded agent** is `agentconnect.callback.CallbackAdapter`.
   Every handler call runs in a task of its own, bounded by
@@ -86,8 +91,7 @@ below ([adapters/mcp.md](../adapters/mcp.md)):
   (the tool table). It uses the official MCP Python SDK (`mcp`, MIT), its
   low-level server, over stdio. The command is `agentconnect mcp`.
 - **Delivery.** The adapter is a delivery queue (`mcp`): the Rust runtime's
-  own when this server hosts it, `agentconnect.deliveries.DeliveryQueue` in
-  a separate daemon. An MCP client pulls, so the queue answers the runtime
+  own, whether this server hosts it or a separate daemon does. An MCP client pulls, so the queue answers the runtime
   `ACK` at once and keeps each message in the encrypted database (the in-process
   adapters' queue table) until a tool call returned it; then the key goes into
   the handled ids the embedded SDK uses. Decision 3 says the delivery stays

@@ -10,8 +10,6 @@ import pytest
 
 from agentconnect_harness.cluster import RETRY_HORIZON, Cluster
 
-pytestmark = pytest.mark.rust_wired
-
 
 async def test_a_wait_on_a_delivery_lets_its_retry_run(cluster: Cluster) -> None:
     a = await cluster.node("a")

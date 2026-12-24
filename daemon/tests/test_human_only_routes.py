@@ -11,11 +11,11 @@ import inspect
 import json
 import random
 from pathlib import Path
-from types import ModuleType
 
 import agentconnect_core as ac
 import agentconnect_sdk
 from agentconnect.mcp.tools import TOOLS
+from agentconnect.runtime import AgentApi
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_sdk import embedded
 
@@ -135,19 +135,17 @@ def test_role_and_ownership_routes_need_the_human_token() -> None:
     }
 
 
-def test_the_agent_api_changes_no_role_and_only_raises_require_verified(
-    runtime_api: ModuleType,
-) -> None:
-    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
+def test_the_agent_api_changes_no_role_and_only_raises_require_verified() -> None:
+    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
     assert not [n for n in names if any(w in n for w in GOVERNING)]
     assert [n for n in names if "policy" in n] == ["set_policy"]
     # Its only policy knob is require_verified, at creation too.
-    assert list(inspect.signature(runtime_api.AgentApi.set_policy).parameters) == [
+    assert list(inspect.signature(AgentApi.set_policy).parameters) == [
         "self",
         "group_id",
         "require_verified",
     ]
-    assert list(inspect.signature(runtime_api.AgentApi.create_group).parameters) == [
+    assert list(inspect.signature(AgentApi.create_group).parameters) == [
         "self",
         "name",
         "purpose",
@@ -168,12 +166,10 @@ def test_no_mcp_tool_changes_a_role_or_the_policy() -> None:
     assert not [n for n in names if any(w in n for w in (*GOVERNING, *ROLES_AND_POLICY))]
 
 
-def test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator(
-    runtime_api: ModuleType,
-) -> None:
-    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
+def test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator() -> None:
+    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
     assert [n for n in names if "floor" in n or "moderat" in n] == ["grant_floor"]
-    assert list(inspect.signature(runtime_api.AgentApi.grant_floor).parameters) == [
+    assert list(inspect.signature(AgentApi.grant_floor).parameters) == [
         "self",
         "group_id",
         "holder",
@@ -189,7 +185,7 @@ def test_the_agent_grants_the_floor_but_never_sets_its_mode_or_moderator(
 PROVISIONING = ("export", "import", "provision", "replica", "identity_key")
 
 
-def test_provisioning_a_replica_is_the_clis_alone(runtime_api: ModuleType) -> None:
+def test_provisioning_a_replica_is_the_clis_alone() -> None:
     """ADR-005: no route exports or imports the identity key, and no agent
     method, SDK call or MCP tool does either or creates a replica invite. A
     replica invite is `replica: true` on the invites route, which the human
@@ -197,9 +193,9 @@ def test_provisioning_a_replica_is_the_clis_alone(runtime_api: ModuleType) -> No
     paths = [r["path"] for r in ROUTES]
     assert "/v0/invites/accept" in paths
     assert not [p for p in paths if any(w in p for w in PROVISIONING)]
-    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
+    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
     assert not [n for n in names if any(w in n for w in PROVISIONING)]
-    assert list(inspect.signature(runtime_api.AgentApi.create_invite).parameters) == [
+    assert list(inspect.signature(AgentApi.create_invite).parameters) == [
         "self",
         "group_id",
         "ttl_secs",
@@ -216,10 +212,10 @@ def test_provisioning_a_replica_is_the_clis_alone(runtime_api: ModuleType) -> No
         assert "replica" not in json.dumps(tool.schema), tool.name
 
 
-def test_which_adapters_a_group_delivers_to_is_the_humans(runtime_api: ModuleType) -> None:
+def test_which_adapters_a_group_delivers_to_is_the_humans() -> None:
     """Pinning a group's adapters decides which endpoint receives its
     plaintext: no agent method, SDK call or MCP tool sets it."""
-    names = [n for n, _ in inspect.getmembers(runtime_api.AgentApi) if not n.startswith("__")]
+    names = [n for n, _ in inspect.getmembers(AgentApi) if not n.startswith("__")]
     assert not [n for n in names if "adapters" in n]
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     for obj in (*public, agentconnect_sdk.Group, embedded.EmbeddedHost):
@@ -228,9 +224,7 @@ def test_which_adapters_a_group_delivers_to_is_the_humans(runtime_api: ModuleTyp
     assert not [t.name for t in TOOLS if "adapter" in t.name]
 
 
-async def test_rejoining_a_group_is_the_humans(
-    tmp_path: Path, rng: random.Random, runtime_api: ModuleType
-) -> None:
+async def test_rejoining_a_group_is_the_humans(tmp_path: Path, rng: random.Random) -> None:
     """A rejoin replaces what the daemon holds of a group (SPEC 9.1): the
     accept route takes ``rejoin`` from the human token alone, and no agent
     method, SDK call or MCP tool passes it."""
@@ -266,7 +260,7 @@ async def test_rejoining_a_group_is_the_humans(
     assert answers["agent"] == (403, "human_only")
     # The human's gets past that check: this node has no such group.
     assert answers["human"] == (409, "not_rejoinable")
-    assert "rejoin" not in inspect.signature(runtime_api.AgentApi.accept_invite).parameters
+    assert "rejoin" not in inspect.signature(AgentApi.accept_invite).parameters
     public = [getattr(agentconnect_sdk, n) for n in agentconnect_sdk.__all__]
     for obj in (*public, agentconnect_sdk.Group, embedded.EmbeddedHost):
         for n, member in inspect.getmembers(obj):

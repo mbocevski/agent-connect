@@ -13,8 +13,6 @@ from typer.testing import CliRunner
 from agentconnect import cli, cli_support
 from agentconnect.apiclient import ApiClientError
 from agentconnect.cli_json import SCHEMAS
-from agentconnect.relay import RELAY_CODES, RelayError
-from agentconnect.runtime.errors import error_reply
 from agentconnect.sas_emoji import SAS_EMOJI
 from agentconnect.shapes import conforms
 
@@ -1165,16 +1163,18 @@ def test_clean_strips_control_characters() -> None:
     assert cli_support.clean("a\x1b[31mb" + BIDI + "c\n") == "a?[31mb?c?"
 
 
-@pytest.mark.parametrize("code", [*sorted(RELAY_CODES), "other", "relay_unreachable"])
+def test_a_preview_shows_every_member_of_a_part() -> None:
+    part = {"kind": "text", "text": "hello", "data": {"cmd": "ls"}, "extra": "seen"}
+    shown = "\n".join(cli._preview_lines({"body": {"parts": [part]}}))
+    assert all(text in shown for text in ("hello", "ls", "seen"))
+
+
+@pytest.mark.parametrize("code", ["relay", "relay_unreachable"])
 def test_a_relays_refusal_is_never_explained_as_our_own(code: str) -> None:
-    # Whatever code a relay gives, the API's answer has none the CLI or the
-    # MCP server has an explanation or an exit code of its own for.
-    answered = error_reply(RelayError(code, "detail"))
-    assert answered is not None
-    status, told, message = answered
-    assert (status, told in {"relay", "relay_unreachable"}) == (502, True)
-    shown = cli_support.map_api_error(ApiClientError(status, told, message))
-    assert (shown.code, shown.message, shown.exit_code) == (told, message, 1)
+    # The only codes an API answer has for a relay's refusal: neither the CLI
+    # nor the MCP server has an explanation or an exit code of its own for one.
+    shown = cli_support.map_api_error(ApiClientError(502, code, "detail"))
+    assert (shown.code, shown.message, shown.exit_code) == (code, "detail", 1)
 
 
 def test_an_error_line_cant_drive_the_terminal(fake: Fake) -> None:

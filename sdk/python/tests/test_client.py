@@ -12,7 +12,6 @@ import httpx
 import pytest
 
 import agentconnect_sdk
-from agentconnect.limits import MAX_PAYLOAD_DEPTH
 from agentconnect_sdk import (
     AgentConnect,
     AgentConnectError,
@@ -407,7 +406,7 @@ async def test_receive_refuses_deep_json_before_parsing_it(
         return real(text, *args, **kwargs)
 
     monkeypatch.setattr(json, "loads", counting)
-    depth = MAX_PAYLOAD_DEPTH + 1
+    depth = 129  # one past the limit (`MAX_PAYLOAD_DEPTH` in runtime/src/limits.rs)
     body = b'{"event": "message", "a2a": ' + b"[" * depth + b"]" * depth + b"}"
     stamp = str(int(agent._clock()))
     headers = {

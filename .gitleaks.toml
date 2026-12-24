@@ -24,7 +24,7 @@ paths = [
 # The listing drafts', steps', rounds', worker's and publish's vectors, and the
 # knocker's lookups, hold signed listing tokens, issued by a directory key and
 # with token ids from the seeds the files record
-# (scripts/gen_discovery_vectors.py): test inputs, not credentials. Without an
+# (recorded, frozen): test inputs, not credentials. Without an
 # exemption these files trip one rule, generic-api-key, on two shapes only:
 # - a `token_id` (22 base64url characters; 20 where the match is cut at a
 #   backslash), in the files and in tokens that gitleaks decodes from them;
@@ -53,7 +53,7 @@ paths = ['''^testdata/runtime-listing-worker\.json$''']
 
 # The knocker's knocks sent and Welcomes keep each knock's listing, with its
 # listing token's id, drawn from the generator's seeded RNG
-# (scripts/gen_discovery_vectors.py). Only that id trips the generic-api-key
+# (recorded, frozen). Only that id trips the generic-api-key
 # rule, so only it is allowed, in these two files and for that rule alone.
 [[allowlists]]
 description = "knocker vectors' listing token ids"
@@ -65,14 +65,14 @@ paths = ['''^testdata/runtime-knock-(send|welcome)\.json$''']
 
 # The standing rules' store, evaluation and service vectors hold the open rules' MAC
 # key and the HMACs under it, drawn from the generator's seeded RNG, and rule and
-# preview hashes of seeded bytes (scripts/gen_trust_vectors.py): test inputs, not
+# preview hashes of seeded bytes: test inputs, not
 # credentials.
 [[allowlists]]
 description = "runtime trust store, evaluation and service vectors"
 paths = ['''^testdata/runtime-trust-(store|evaluation|service)\.json$''']
 
 # The replay ledgers' vectors hold KeyPackageRefs and knock ids drawn from
-# the generator's seeded RNG (scripts/gen_ledger_vectors.py): test inputs,
+# the generator's seeded RNG: test inputs,
 # not credentials.
 [[allowlists]]
 description = "runtime replay ledger vectors"
@@ -80,7 +80,7 @@ paths = ['''^testdata/runtime-ledger\.json$''']
 
 # The invite operations' vectors hold invite ids, invite secrets and the URLs
 # made of them, drawn from the generator's seeded RNG
-# (scripts/gen_group_vectors.py): test inputs, not credentials.
+# (recorded, frozen): test inputs, not credentials.
 [[allowlists]]
 description = "runtime invite operation vectors"
 paths = ['''^testdata/runtime-group-invite-api\.json$''']

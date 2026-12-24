@@ -633,7 +633,7 @@ def test_daemon_run_refuses_a_newer_database_without_a_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The store refuses a file a newer version migrated
-    (``test_store_schema.py``): the CLI says so in one line, with the exit
+    (``runtime/tests/store.rs``): the CLI says so in one line, with the exit
     code of a refused start."""
     from agentconnect import daemon as daemon_host  # noqa: PLC0415 - patched here only
     from agentconnect.runtime import SchemaTooNewError  # noqa: PLC0415

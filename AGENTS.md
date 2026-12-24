@@ -28,8 +28,8 @@ and knocks, and the daemon and CLI publish and withdraw a listing, register
 and renew its doors, knock on a listing and let the human approve knocks.
 Group mode is implemented: roles and the policy, multi-use invites with
 approvals, leaves, removals, ownership transfers, replica provisioning,
-floor control and the instance hint (`runtime/groups.py`,
-`runtime/floor.py`, `docs/groups.md`), with an acceptance suite in the
+floor control and the instance hint (`runtime/src/groups.rs`,
+`runtime/src/floor.rs`, `docs/groups.md`), with an acceptance suite in the
 harness (`harness/tests/test_group_acceptance.py`).
 The README's Status section lists what works; `docs/MAP.toml` keeps it in step.
 
@@ -38,11 +38,12 @@ The README's Status section lists what works; `docs/MAP.toml` keeps it in step.
 | Path | What | Lang |
 |---|---|---|
 | `core/` | OpenMLS groups (ML-KEM-768 + X25519 PQ hybrid suite), invite binding, SAS, envelopes; signed listings, owner verification, doors and knocks | Rust |
-| `core-py/` | PyO3 bindings for `core` (maturin) | Rust |
+| `core-py/` | PyO3 bindings for `core` and `runtime` (maturin) | Rust |
+| `runtime/` | The runtime (ADR-011): the node, its store, the local API, groups, listings, the safety policy; the daemon, the SDK and the MCP server run it | Rust |
 | `relay/` | MLS Delivery Service: commit ordering, fan-out, invites, doors and knock forwarding; serves `web/` | Rust (axum) |
 | `directory/` | The directory of signed listings (discovery, ADR-006): search, cards, owner verification, MCP | Rust (axum) |
 | `runtime-wasm/` | The Rust runtime built for the browser (`wasm32-unknown-unknown`, ADR-011 phase 4), without its `native` feature | Rust (wasm-bindgen) |
-| `daemon/` | The runtime (`runtime/`), `agentconnectd` + `agentconnect` CLI, the MCP server (`mcp/`), adapters (A2A, webhook, SSE, MCP delivery queue), safety policy, separate-OS-user mode, group mode | Python |
+| `daemon/` | `agentconnectd`, the runtime's Python surface (`runtime/`), the `agentconnect` CLI, the MCP server (`mcp/`), the A2A and webhook adapters, separate-OS-user mode | Python |
 | `harness/` | Multi-node test harness: relay process, daemons, malicious relay proxy | Python |
 | `sdk/python/` | Python SDK for headless agents: embedded runtime by default, attach to a daemon | Python |
 | `examples/` | Runnable agent examples (Claude Agent SDK, LangGraph) | Python |
@@ -128,8 +129,8 @@ Python. Don't use `pip install` or global venvs.
 - Wire formats live in `testdata/` (vectors and JSON schemas). Rust and Python
   must both pass them, so change both sides together. Every file is listed in
   `testdata/MANIFEST.json` or a sidecar under `testdata/manifest.d/` (`just
-  contract` checks it). A new generated runtime vector file has a module in
-  `scripts/runtime_vector_sections/`.
+  contract` checks it). A new runtime vector file is written by its Rust
+  test (`TESTING.md`).
 - Coverage may not drop below the floors in `TESTING.md` (`core/` ≥ 90%) or
   more than a component's tolerance (0.25 to 0.5 pp, `TESTING.md`) below
   `coverage-baseline.json`.

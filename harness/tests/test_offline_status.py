@@ -7,11 +7,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import pytest
-
 from agentconnect_harness.cluster import Cluster, Node
-
-pytestmark = pytest.mark.rust_wired
 
 DAY = 86_400
 
@@ -30,7 +26,7 @@ async def test_status_warns_before_and_after_the_mailbox_ttl(
     partition: Callable[[Node], Awaitable[None]],
     heal: Callable[[Node], Awaitable[None]],
 ) -> None:
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     await a.connected()
     online = await offline(a)
     assert online["warning"] is None
@@ -50,21 +46,3 @@ async def test_status_warns_before_and_after_the_mailbox_ttl(
     await heal(a)
     await a.connected()
     assert (await offline(a))["warning"] is None
-
-
-@pytest.mark.hosts("daemon", "embedded")
-async def test_being_online_is_recorded_at_most_once_a_minute(cluster: Cluster) -> None:
-    """Housekeeping runs before every inbound frame: recording that the
-    instance is online is throttled to a write a minute. The stored note is
-    read from the daemon: no route shows it (status says now while the node
-    is connected). The node's own throttle is its unit tests'."""
-    (a, b), gid = await cluster.group(2)
-    noted = a.daemon.store.kv_get("last_online")
-    await cluster.advance(10)
-    b.daemon.send_message(gid, {"text": "one"})
-    await a.wait_texts(gid, 1)
-    assert a.daemon.store.kv_get("last_online") == noted
-    await cluster.advance(61)
-    b.daemon.send_message(gid, {"text": "two"})
-    await a.wait_texts(gid, 2)
-    assert int(a.daemon.store.kv_get("last_online") or 0) == a.daemon.now()

@@ -1,6 +1,5 @@
 //! The Rust runtime opens a data directory the Python runtime made
-//! (`testdata/data-dir/`, written by `scripts/gen_data_dir_fixture.py`)
-//! with the same keys, makes a new one, migrates an older daemon database
+//! (`testdata/data-dir/`) with the same keys, makes a new one, migrates an older daemon database
 //! and refuses a newer one (ADR-011, phase 1b). `testdata/data-dir.json` lists what is in it.
 
 use std::path::{Path, PathBuf};
@@ -19,8 +18,7 @@ use rusqlite::OpenFlags;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The fixture's database key: SHA-256 of this label, as
-/// `scripts/gen_data_dir_fixture.py` derives it. No key is committed.
+/// The fixture's database key: SHA-256 of this label. No key is committed.
 const DB_KEY_LABEL: &[u8] = b"agentconnect/test/data-dir-db-key";
 
 fn testdata(name: &str) -> PathBuf {
@@ -194,7 +192,7 @@ fn listing(dir: &Path) -> Vec<String> {
 }
 
 /// No key is kept beside the databases: the committed fixture holds them
-/// and its README (which names its generator) only, and a data directory
+/// and its README (which says how to derive the key) only, and a data directory
 /// this runtime makes holds the two databases only, its key in the key
 /// store.
 #[test]
@@ -206,7 +204,7 @@ fn a_data_directory_holds_no_key_files() {
         "no key files in the fixture"
     );
     let readme = std::fs::read_to_string(fixture.join("README.md")).unwrap();
-    assert!(readme.contains("gen_data_dir_fixture.py"), "{readme}");
+    assert!(readme.contains("Their key is SHA-256"), "{readme}");
 
     let dir = tempfile::tempdir().unwrap();
     let keys = MemoryKeyStore::new();

@@ -1,11 +1,9 @@
 """The runtime over the Rust node (agentconnect.runtime.node), without a
-relay: what it adds to the node, and that it answers as the Python runtime
-does. The contract tests (contract.toml) run on both runtimes too."""
+relay: what it adds to the node, and what it answers."""
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import math
 import random
@@ -18,7 +16,6 @@ from typing import Any
 
 import pytest
 
-import agentconnect.runtime as python
 import agentconnect_core as ac
 from agentconnect.adapter import Adapter, RecordingAdapter
 from agentconnect.adapters import build_adapters
@@ -27,9 +24,8 @@ from agentconnect.clock import FakeClock, SystemClock
 from agentconnect.config import ADAPTER_NAMES, Config, ConfigError
 from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock, FileKeystore, SchemaTooNewError
-from agentconnect.runtime import DataDirLockedError, DeliveryQueue, IsolationError, Options
+from agentconnect.runtime import DataDirLockedError, IsolationError, Options
 from agentconnect.runtime.node import AgentApi, ApiError, Runtime
-from agentconnect.sse import SseAdapter
 from agentconnect.tokens import HUMAN_TOKEN_FILE
 
 
@@ -51,22 +47,6 @@ def options(rng: random.Random) -> Options:
 
 def made(config: Config, options: Options, *adapters: Adapter) -> Runtime:
     return Runtime(config, adapters=adapters, clock=FakeClock(), options=options)
-
-
-def test_the_agent_api_is_the_python_runtimes() -> None:
-    """Same methods and parameters, but one: ``leave(human=True)`` is the
-    human's route, and this API holds the agent token only."""
-
-    def surface(api: type) -> dict[str, list[str]]:
-        return {
-            n: list(inspect.signature(f).parameters)
-            for n, f in inspect.getmembers(api, inspect.isfunction)
-            if not n.startswith("_")
-        }
-
-    want = surface(python.AgentApi)
-    want["leave"].remove("human")
-    assert surface(AgentApi) == want
 
 
 async def test_what_the_agent_may_not_do_is_refused(config: Config, options: Options) -> None:
@@ -344,32 +324,6 @@ async def test_the_daemon_runs_the_adapters_its_config_lists(
         assert pinned == {n: 200 if n in runs else 400 for n in pinned}
         status, answer = call("GET", "/v0/deliveries", rt.agent._token)
         assert (status == 200) is ("mcp" in runs), answer
-
-
-@pytest.mark.parametrize(
-    ("adapter", "listed"),
-    [
-        (DeliveryQueue(FakeClock()), "mcp"),
-        (SseAdapter(FakeClock()), "sse"),
-        (SseAdapter(FakeClock(), restricted=True), "sse"),
-    ],
-    ids=["queue", "stream", "the tier's stream"],
-)
-async def test_the_python_runtimes_queue_and_stream_are_refused(
-    config: Config, options: Options, adapter: Adapter, listed: str
-) -> None:
-    """The node would never deliver to one, so it says what to do instead:
-    at once, or at the start if it was registered later."""
-    config = config.with_overrides(default_adapter=listed)
-    refused = f"adapter '{adapter.name}' can't be passed in: .* lists '{listed}'"
-    with pytest.raises(ValueError, match=refused):
-        made(config, options, adapter)
-    assert not config.data_dir.exists()
-    rt = made(config, options)
-    rt.adapters.register(adapter)
-    with pytest.raises(ValueError, match=refused):
-        await rt.start()
-    DataDirLock(config.data_dir).release()
 
 
 @pytest.mark.parametrize(

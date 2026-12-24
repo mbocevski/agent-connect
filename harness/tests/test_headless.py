@@ -17,36 +17,35 @@ import httpx
 import pytest
 
 from agentconnect.adapter import Delivery
-from agentconnect.relay import b64, unb64
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.cluster import WAIT, Cluster, advance_until
 from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.headless import Headless, headless
 from agentconnect_harness.hosted_node import HostedNode
+from agentconnect_harness.routes import ROUTES
 from agentconnect_harness.rust_node import socket_request
-from agentconnect_harness.twin import dump
+from agentconnect_harness.stored import dump
+from agentconnect_harness.wire import b64, unb64
 from agentconnect_sdk import AgentConnect, AgentConnectError, Event, Group, Message, TaskState
 
 
-async def pair(cluster: Cluster, sockdir: Path, **kw: Any) -> tuple[Node, Headless, str]:
+async def pair(cluster: Cluster, sockdir: Path, **kw: Any) -> tuple[HostedNode, Headless, str]:
     """Alice (plain daemon) and Bob (headless), joined in one group."""
-    alice = await cluster.node("alice", serve_api=True, data_dir=sockdir / "alice")
+    alice = await cluster.hosted("alice", data_dir=sockdir / "alice")
     gid = await alice.create_group("Ops", "Plan the offsite")
     await alice.idle()
     bob = await headless(cluster, "bob", sockdir, **kw)
-    # Bob's webhook may be down (started=False): its events wait.
-    bob.node.events_may_fail = not kw.get("started", True)
     await cluster.invite(alice, bob.node, gid)
     return alice, bob, gid
 
 
-async def say(alice: Node, gid: str, text: str, **more: Any) -> str:
+async def say(alice: HostedNode, gid: str, text: str, **more: Any) -> str:
     """Send as Alice's agent; the message's id."""
     body = {"body": {"text": text}, **more}
     sent = await alice.api("POST", f"/v0/groups/{gid}/messages", body, scope="agent")
     return str(sent["msg_id"])
 
 
-def received(node: Node, kind: str = "a2a.message") -> list[Delivery]:
+def received(node: HostedNode, kind: str = "a2a.message") -> list[Delivery]:
     return [d for d in node.adapter.deliveries if d.kind == kind]
 
 
@@ -92,7 +91,7 @@ async def test_addressee_reaches_the_sdk_and_triggers_only_who_it_names(
     cluster: Cluster, sockdir: Path
 ) -> None:
     alice, bob, gid = await pair(cluster, sockdir)
-    carol = await cluster.node("carol")
+    carol = await cluster.hosted("carol")
     await cluster.invite(alice, carol, gid)
     seen: list[Message] = []
 
@@ -187,7 +186,7 @@ async def test_events_reach_the_sdk_once_with_their_ids(cluster: Cluster, sockdi
     async def on_event(event: Event, group: Group | None) -> None:
         events.append(event)
 
-    carol = await cluster.node("carol")
+    carol = await cluster.hosted("carol")
     await cluster.invite(alice, carol, gid)
     await bob.node.wait(lambda: any(e.type == "member_joined" for e in events))
     ids = [e.event_id for e in events]
@@ -215,22 +214,15 @@ async def test_sse_streams_resume_after_a_disconnect(
         handled.append(msg.raw_text)
 
     stream = asyncio.create_task(bob.sdk.stream())
-    await bob.listening(1)
     await say(alice, gid, "m1")
     await say(alice, gid, "m2")
     await advance_until(cluster.advance, 1, lambda: len(handled) == 2)
     stream.cancel()
     await asyncio.gather(stream, return_exceptions=True)
-    await bob.listening(0)
 
     # Nobody listens: the daemon keeps m3 in its queue and retries.
     await say(alice, gid, "m3")
-    if not isinstance(
-        bob.node, HostedNode
-    ):  # there it may still go to the closed stream, for the resume
-        await bob.node.wait(lambda: bob.node.runtime.status()["inbox_pending"] == 1)
     stream = asyncio.create_task(bob.sdk.stream())  # resumes with Last-Event-ID
-    await bob.listening(1)
     await advance_until(cluster.advance, 300, lambda: len(handled) == 3)
     assert handled == ["m1", "m2", "m3"]
 
@@ -273,17 +265,15 @@ async def test_sse_resume_survives_a_daemon_restart(cluster: Cluster, sockdir: P
         handled.append(msg.raw_text)
 
     stream = asyncio.create_task(bob.sdk.stream())
-    await bob.listening(1)
     await say(alice, gid, "m1")
     await say(alice, gid, "m2")
     await advance_until(cluster.advance, 1, lambda: len(handled) == 2)
     stream.cancel()
     await asyncio.gather(stream, return_exceptions=True)
-    await bob.listening(0)
 
     # The daemon goes down and comes back; the feed is in its database.
     await bob.stop()
-    await bob.start(sockdir)
+    await bob.start()
 
     resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
     replayed: list[str] = []
@@ -325,7 +315,6 @@ async def test_sse_filters_by_group_and_refuses_without_the_adapter(
         got.set()
 
     stream = asyncio.create_task(bob.sdk.stream(gid))
-    await bob.listening(1)
     await say(alice, gid, "for the stream")
     await advance_until(cluster.advance, 1, got.is_set)
     assert seen == ["for the stream"]
@@ -334,7 +323,7 @@ async def test_sse_filters_by_group_and_refuses_without_the_adapter(
     assert other != gid
     await bob.close()
 
-    plain = await cluster.node("plain")
+    plain = await cluster.hosted("plain")
     server_sdk = await headless(cluster, "hook", sockdir)
     with pytest.raises(AgentConnectError) as info:
         await server_sdk.sdk.stream()
@@ -462,7 +451,6 @@ async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
         handled.append(msg.raw_text)
 
     stream = asyncio.create_task(bob.sdk.stream())
-    await bob.listening(1)
     await say(alice, gid, "m1")
     await advance_until(
         cluster.advance, 1, lambda: bool(handled) and bob.sdk.last_event_id != before[0]
@@ -470,11 +458,10 @@ async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
     first_id = int(bob.sdk.last_event_id or 0)
     stream.cancel()
     await asyncio.gather(stream, return_exceptions=True)
-    await bob.listening(0)
 
     # Inside the window the items survive a restart.
     await bob.stop()
-    await bob.start(sockdir)
+    await bob.start()
     within = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
     replayed: list[str] = []
     again = asyncio.Event()
@@ -494,7 +481,7 @@ async def test_sse_resume_past_the_retention_window_gets_a_gap_event(
     # Past the window they are purged when the daemon comes back.
     await bob.stop()
     await cluster.advance(bob.node.config.sse_retention + 1)
-    await bob.start(sockdir)
+    await bob.start()
 
     resumed = AgentConnect(data_dir=bob.node.config.data_dir, socket=bob.socket)
     gaps: list[Event] = []
@@ -580,8 +567,8 @@ async def approved_knock(
     request["content_sha256"] = shown["content_sha256"]
     published = await ask(h, "POST", "/v0/listing/publish", request)
     assert published["state"] == "published"
-    k = await cluster.node(
-        "knocker", serve_api=True, data_dir=sockdir / "knocker", directories=(directory.config,)
+    k = await cluster.hosted(
+        "knocker", data_dir=sockdir / "knocker", directories=(directory.config,)
     )
     await k.api("POST", "/v0/knocks", {"listing": f"{directory.host}/a/{name}"}, scope="agent")
     async with asyncio.timeout(WAIT):
@@ -637,8 +624,6 @@ async def test_every_agent_route_answers_a_hidden_group_as_an_unknown_one(
     """SR-32: every agent-token route that takes a group answers a group
     hidden from the agent byte for byte as it answers one that doesn't
     exist, so the agent can't tell an approved knock's group is there."""
-    from agentconnect.runtime.api import ROUTE_SPECS  # noqa: PLC0415
-
     h = await headless(cluster, "hide3", sockdir, mode="sse", directories=(directory.config,))
     keep_commits(h)
     gid = await approved_knock(cluster, directory, rng, h, sockdir)
@@ -664,7 +649,7 @@ async def test_every_agent_route_answers_a_hidden_group_as_an_unknown_one(
     # Human routes too: with the agent token they must not tell either.
     routes = [
         (spec.method, spec.path, b"{}" if spec.request is not None else b"")
-        for spec in ROUTE_SPECS
+        for spec in ROUTES
         if "{gid}" in spec.path
     ]
     routes += [("GET", "/v0/events?group={gid}", b""), ("GET", "/v0/deliveries?group={gid}", b"")]

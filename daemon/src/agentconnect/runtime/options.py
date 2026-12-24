@@ -24,8 +24,8 @@ class Options:
     # Who holds the data-directory lock, as told to a second runtime.
     lock_owner: str = "daemon"
     # Discovery (docs/discovery.md): an httpx transport for every directory
-    # request and one for the relay's REST calls, an owner-file fetcher
-    # (agentconnect.ownerfile.Fetcher), and a door lifetime below the
+    # request and one for the relay's REST calls, an owner-file fetcher,
+    # and a door lifetime below the
     # config's minimum.
     directory_transport: Any = None
     relay_transport: Any = None

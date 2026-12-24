@@ -1,5 +1,5 @@
 {
-  "description": "What the owner's listing routes ask of the listing manager: the Python's own ApiServer handlers (_listing_preview, _listing_publish, _listing_withdraw) over a stand-in manager that records each call. For the human and the agent, withdraw with no force and with force true, false, null and values that aren't a boolean: the call the manager got (withdraw's force and human) or the refusal before any; preview and publish taking the body as it came. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/listing_routes.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/src/node/api/listing.rs tests).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "What the owner's listing routes ask of the listing manager: the Python's own ApiServer handlers (_listing_preview, _listing_publish, _listing_withdraw) over a stand-in manager that records each call. For the human and the agent, withdraw with no force and with force true, false, null and values that aren't a boolean: the call the manager got (withdraw's force and human) or the refusal before any; preview and publish taking the body as it came. The Rust runtime replays it (runtime/src/node/api/listing.rs tests).",
+  "suites": ["rust"],
+  "frozen": "f63964cf0dd8ef889bb22c9a8335e441ccceefe279c655825caf9c78c55dd1b4"
 }

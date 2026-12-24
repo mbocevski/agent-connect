@@ -1,5 +1,5 @@
 """Relay-sent binary fields are canonical unpadded base64url (SPEC 7.1):
-``agentconnect.relay.unb64`` decodes exactly those and refuses any other
+``agentconnect.base64url.unb64`` decodes exactly those and refuses any other
 spelling, as the Rust runtime does (``testdata/base64url.json``)."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from agentconnect.relay import b64, unb64
+from agentconnect.base64url import b64, unb64
 
 VECTORS = Path(__file__).resolve().parents[2] / "testdata" / "base64url.json"
 

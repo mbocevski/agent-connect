@@ -1,5 +1,5 @@
 {
-  "description": "Which of a group's pending deliveries the end of a sender's connection drops, and the audit fields of each, as the Python engine decides it (Engine.drop_pending_from, _drop_if_ending with sent_by), over seeded inbox rows, identities and instance sets. Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/drop_pending.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/drop_pending_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "Which of a group's pending deliveries the end of a sender's connection drops, and the audit fields of each, as the Python engine decides it (Engine.drop_pending_from, _drop_if_ending with sent_by), over seeded inbox rows, identities and instance sets. The Rust runtime replays it (runtime/tests/drop_pending_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "94fbf89e95adf54d2720ea07ec97ceee8f612d6366d1445dd4443c985e4112be"
 }

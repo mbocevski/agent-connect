@@ -6,20 +6,15 @@ cadence's threshold."""
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
 
-from agentconnect.runtime.groups import update_threshold
-from agentconnect.store import OutboxRow
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
 from agentconnect_harness.limits import LEAVE_COMMIT_GRACE_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError
-
-pytestmark = pytest.mark.rust_wired
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
@@ -38,10 +33,6 @@ async def until(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
-
-
-def raw(gid: str) -> bytes:
-    return base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
 
 
 def data(node: Node, kind: str) -> list[dict[str, Any]]:
@@ -308,68 +299,3 @@ async def test_a_dead_replica_is_removed_by_its_own_identity(
         assert data(n, "instance_removed") == [{"identity": b.me, "instance_id": dead, "by": b.me}]
         assert data(n, "member_removed") == []
     assert dead not in instance_ids(a, gid)
-
-
-# It sets the message count in the running store; a node's threshold is held by
-# runtime/tests/update_due_vectors.rs.
-@pytest.mark.hosts("daemon", "embedded")
-async def test_the_update_threshold_is_drawn_per_instance_and_epoch(group: GroupFixture) -> None:
-    (a, b), gid = await group(2)
-    # b's control.capabilities, sent as it joined, counts toward the
-    # threshold: let it arrive before the count is set.
-    await a.wait(
-        lambda: any(
-            r["kind"] == "control.capabilities" and r["sender"] == b.me
-            for r in a.daemon.store.audit(gid)
-        )
-    )
-    epoch = a.epoch(gid)
-    threshold = update_threshold(gid, epoch, a.instance_id)
-    assert 900 <= threshold <= 1000
-    a.daemon.store.update_group(gid, msgs_since_commit=threshold - 1)
-    a.daemon.send_message(gid, {"text": "below"})
-    assert await b.wait_texts(gid, 1) == ["below"]
-    assert a.epoch(gid) == epoch
-    a.daemon.send_message(gid, {"text": "at it"})
-    await b.wait_texts(gid, 2)
-    assert a.epoch(gid) == epoch + 1
-
-
-# It runs the Python runtime's own outbox step; a node's is held by
-# runtime/tests/group_proposal_vectors.rs, and its timer going on past a group
-# it can't check by runtime/src/node/group_timer.rs.
-@pytest.mark.hosts("daemon", "embedded")
-async def test_a_queued_proposal_that_can_no_longer_go_out_is_dropped(
-    cluster: Cluster, group: GroupFixture
-) -> None:
-    (a, b), gid = await group(2)
-    group_a, group_b = a.daemon.store.group(gid), b.daemon.store.group(gid)
-    assert group_a is not None
-    assert group_b is not None
-    row = OutboxRow(0, "proposal", gid, {}, "queued")
-    # The leave ended meanwhile.
-    assert await b.daemon.groups.run_proposal(row, group_b) == "failed"
-    # The owner's last instance: the leave waits for a transfer.
-    a.daemon.store.kv_set(f"leaving/{gid}", "1")
-    assert await a.daemon.groups.run_proposal(row, group_a) == "failed"
-    await a.wait(lambda: bool(data(a, "leave_blocked")))
-    assert [d["reason"] for d in data(a, "leave_blocked")] == ["owner_must_transfer"]
-    # The core refuses for another reason (a commit of its own is pending).
-    b.daemon.store.kv_set(f"leaving/{gid}", "1")
-    b.daemon.client.update(raw(gid))
-    assert await b.daemon.groups.run_proposal(row, group_b) == "failed"
-    assert data(b, "leave_blocked") == []
-    b.daemon.client.discard_pending_commit(raw(gid))
-    # A leave recorded before its start time was kept starts its timeout on restart.
-    b.daemon.store.kv_set(f"leaving_since/{gid}", "")
-    await b.restart()
-    since = b.daemon.groups.leave_state(gid)
-    assert since is not None
-    assert since["since"] == b.daemon.now()
-
-    # The timer skips a group whose MLS state is gone, and goes on.
-    solo = await cluster.node("solo")
-    sgid = solo.daemon.create_group("Solo", "")
-    await solo.idle()
-    solo.daemon.client.delete_group(raw(sgid))
-    assert await solo.daemon.groups.step() is None

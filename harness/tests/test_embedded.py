@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, override
 
@@ -25,11 +25,11 @@ from agentconnect.adapter import OutboundSend, RecordingAdapter
 from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.keystore import DataDirLockedError as RuntimeLockedError
-from agentconnect.runtime import ApiError, NodeAgentApi, NodeRuntime, Options
-from agentconnect.runtime.runtime import STOP_FLUSH_SECS
+from agentconnect.runtime import STOP_FLUSH_SECS, AgentApi, ApiError, Options, Runtime
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.cluster import WAIT, Cluster, advance_until
+from agentconnect_harness.hosted_node import HostedNode
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_sdk import (
     AgentConnect,
@@ -44,7 +44,6 @@ from agentconnect_sdk.models import idempotency_key
 # The peers; the agent here is always embedded.
 pytestmark = pytest.mark.hosts("daemon")
 
-GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 # Substrings no agent-facing name may contain (SPEC 6.2, 10.4, 11).
 HUMAN_ONLY = ("approve", "reject", "verif", "mismatch", "remove", "audit", "transcript", "human")
 HUMAN_ROUTES = (
@@ -68,13 +67,13 @@ def cli(data_dir: Path, *args: str, input: str | None = None) -> tuple[int, str]
     return result.exit_code, result.stdout
 
 
-async def embedded(cluster: Cluster, name: str, sockdir: Path, **kw: Any) -> Node:
+async def embedded(cluster: Cluster, name: str, sockdir: Path, **kw: Any) -> HostedNode:
     """An embedded agent that serves its local API in its data directory, as
     ``AgentConnect.embedded`` does (the socket path must be short)."""
-    return await cluster.node(name, host="embedded", serve_api=True, data_dir=sockdir / name, **kw)
+    return await cluster.hosted(name, host="embedded", data_dir=sockdir / name, **kw)
 
 
-def sdk_of(node: Node) -> AgentConnect:
+def sdk_of(node: HostedNode) -> AgentConnect:
     assert node.sdk is not None
     return node.sdk
 
@@ -83,7 +82,7 @@ async def test_the_human_runs_the_cli_against_an_embedded_agent(
     cluster: Cluster, sockdir: Path
 ) -> None:
     agent = await embedded(cluster, "agent", sockdir, auto_approve=False)
-    peer = await cluster.node("peer")
+    peer = await cluster.hosted("peer")
     sdk = sdk_of(agent)
     group = await sdk.create_group(purpose="plan the offsite")
     url = await group.invite()
@@ -137,13 +136,13 @@ async def test_agent_code_has_no_way_to_the_human_operations(
     cluster: Cluster, sockdir: Path
 ) -> None:
     agent = await embedded(cluster, "agent", sockdir)
-    peer = await cluster.node("peer")
+    peer = await cluster.hosted("peer")
     gid = await agent.create_group("Ops", "deploys")
     await agent.idle()
     await cluster.invite(agent, peer, gid)
 
     # No SDK or runtime surface names a human operation.
-    for surface in (AgentConnect, Group, NodeAgentApi, EmbeddedHost, NodeRuntime):
+    for surface in (AgentConnect, Group, AgentApi, EmbeddedHost, Runtime):
         public = [n for n, _ in inspect.getmembers(surface) if not n.startswith("_")]
         assert not [n for n in public if any(w in n for w in HUMAN_ONLY)], surface
 
@@ -180,7 +179,7 @@ async def test_agent_code_has_no_way_to_the_human_operations(
 async def test_one_runtime_per_data_directory(cluster: Cluster, tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     config.write_text('[daemon]\nkeystore = "file"\n', encoding="utf-8")
-    daemon = await cluster.node("d")
+    daemon = await cluster.hosted("d")
     # An embedded agent can't take a running daemon's directory.
     second = AgentConnect.embedded(
         data_dir=daemon.config.data_dir, relay=daemon.config.relay_url, config=config
@@ -191,7 +190,7 @@ async def test_one_runtime_per_data_directory(cluster: Cluster, tmp_path: Path) 
     assert daemon.runtime.running
 
     # Nor a second embedded agent an embedded one's.
-    first = await cluster.node("e", host="embedded")
+    first = await cluster.hosted("e", host="embedded")
     again = AgentConnect.embedded(
         data_dir=first.config.data_dir, relay=first.config.relay_url, config=config
     )
@@ -220,7 +219,7 @@ class Blocker(RecordingAdapter):
 
 
 async def test_cancelling_during_startup_releases_everything(cluster: Cluster) -> None:
-    seed = await cluster.node("seed")
+    seed = await cluster.hosted("seed")
     config = seed.config.with_overrides(data_dir=cluster.tmp / "starting")
     blocker = Blocker()
     host = EmbeddedHost(
@@ -228,7 +227,6 @@ async def test_cancelling_during_startup_releases_everything(cluster: Cluster) -
         extra_adapters=[blocker],
         clock=cluster.clock,
         options=Options(testing=Seeded(cluster.rng.getrandbits(63))),
-        serve_api=False,
         flush=0,
     )
     sdk = AgentConnect.hosted(host)
@@ -245,8 +243,8 @@ async def test_cancelling_during_startup_releases_everything(cluster: Cluster) -
 
 
 async def test_cancelling_serve_pauses_and_the_context_stops(cluster: Cluster) -> None:
-    peer = await cluster.node("peer")
-    agent = await cluster.node("agent", host="embedded")
+    peer = await cluster.hosted("peer")
+    agent = await cluster.hosted("agent", host="embedded")
     gid = await peer.create_group("Ops", "")
     await peer.idle()
     await cluster.invite(peer, agent, gid)
@@ -271,7 +269,6 @@ async def test_cancelling_serve_pauses_and_the_context_stops(cluster: Cluster) -
         config,
         clock=cluster.clock,
         options=Options(testing=Seeded(cluster.rng.getrandbits(63))),
-        serve_api=False,
         flush=0,
     )
     entered = asyncio.Event()
@@ -291,10 +288,10 @@ async def test_cancelling_serve_pauses_and_the_context_stops(cluster: Cluster) -
 
 
 async def test_cancelling_during_shutdown_still_releases_the_lock(
-    cluster: Cluster, malicious_relay: Callable[[Node], RelayProxy]
+    cluster: Cluster, malicious_relay: Callable[[HostedNode], RelayProxy]
 ) -> None:
-    peer = await cluster.node("peer")
-    agent = await cluster.node("agent", host="embedded")
+    peer = await cluster.hosted("peer")
+    agent = await cluster.hosted("agent", host="embedded")
     gid = await peer.create_group("Ops", "")
     await peer.idle()
     await cluster.invite(peer, agent, gid)
@@ -372,7 +369,7 @@ async def test_a_stop_waits_for_handlers_no_longer_than_the_sdk_says(
     assert cancelled == (["take your time"] if serving else [])
 
 
-async def until_approvals(agent: Node, n: int) -> None:
+async def until_approvals(agent: HostedNode, n: int) -> None:
     """Until ``n`` requests wait for the human, as the human's route lists
     them (polled: the route is the only place on every runtime)."""
     async with asyncio.timeout(WAIT):
@@ -380,12 +377,12 @@ async def until_approvals(agent: Node, n: int) -> None:
             await asyncio.sleep(0.02)
 
 
-async def pair(cluster: Cluster) -> tuple[Node, Node, str]:
+async def pair(cluster: Cluster) -> tuple[HostedNode, HostedNode, str]:
     """A peer ``a`` and an embedded agent ``b`` in one group."""
-    a = await cluster.node("a")
+    a = await cluster.hosted("a")
     gid = await a.create_group("Ops", "")
     await a.idle()
-    b = await cluster.node("b", host="embedded")
+    b = await cluster.hosted("b", host="embedded")
     await cluster.invite(a, b, gid)
     return a, b, gid
 
@@ -416,9 +413,9 @@ async def test_a_message_not_recorded_as_handled_is_recorded_with_the_next(
     recorded there, for the next run of the agent."""
     a, b, gid = await pair(cluster)
     sdk = sdk_of(b)
-    real = NodeRuntime.handled.fget
+    real = Runtime.handled.fget
     assert real is not None
-    monkeypatch.setattr(NodeRuntime, "handled", property(lambda rt: FailingWrites(real(rt))))
+    monkeypatch.setattr(Runtime, "handled", property(lambda rt: FailingWrites(real(rt))))
     monkeypatch.setattr(FailingWrites, "down", False)
     calls: list[Message] = []
 
@@ -485,9 +482,7 @@ async def test_the_human_names_the_embedded_agent_with_agent(
     socket as the SDK does, and reads no config file: one that would send
     the CLI elsewhere (a separate daemon's ``api.tcp_port``) is ignored.
     Commands with the human token work too."""
-    agent = await cluster.node(
-        "agent", host="embedded", serve_api=True, data_dir=sockdir / "agentconnect-agent"
-    )
+    agent = await cluster.hosted("agent", host="embedded", data_dir=sockdir / "agentconnect-agent")
     elsewhere = sockdir / "daemon-config.toml"
     elsewhere.write_text("[api]\ntcp_port = 1\n", encoding="utf-8")
     env = {"XDG_DATA_HOME": str(sockdir), "AC_CONFIG": str(elsewhere)}

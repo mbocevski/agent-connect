@@ -25,8 +25,6 @@ Advance = Callable[[float], Awaitable[None]]
 # messages of the smallest padded size.
 QUEUE_BYTES = 64 * 1024
 
-pytestmark = pytest.mark.rust_wired
-
 
 def held(node: Node, gid: str) -> dict[str, Any]:
     """The group as ``node`` holds it: it must hold it."""

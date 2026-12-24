@@ -26,7 +26,6 @@ from agentconnect_harness.limits import UPDATE_AFTER_SECS
 from agentconnect_harness.wire import canonical, unb64
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
-pytestmark = pytest.mark.rust_wired
 
 
 class Held:
@@ -554,54 +553,6 @@ async def test_other_content_labelled_a_commit_ends_the_leave(cluster: Cluster) 
     proposal = core.propose_leave(unb64(gid))
     await send_as(cluster, m, gid, proposal, kind="commit", epoch=core.epoch(unb64(gid)))
     await c.wait(lambda: _told(c, gid) == ["cannot_follow"])
-
-
-@pytest.mark.hosts("embedded", "daemon")  # it fails a call of the Python engine's core
-@pytest.mark.parametrize("merged", [False, True], ids=["before", "right after the removal"])
-async def test_a_core_that_cant_be_read_isnt_a_removal(cluster: Cluster, merged: bool) -> None:
-    """A failure that may pass says nothing about the membership: the human
-    isn't told the leave went through until it did."""
-    a = await cluster.node()
-    gid = await a.create_group("Harness", "Exercise the daemon")
-    await a.idle()
-    c = await cluster.node()
-    await cluster.invite(a, c, gid)
-    await c.proxy.cut()
-    await c.proxy.wait_no_sessions()
-    await _leave(c, gid, "mismatch")
-    real = c.daemon.client
-
-    class Failing:
-        """The core, whose list of members can't be read once."""
-
-        armed = not merged
-        failed = False
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(real, name)
-
-        def process(self, *args: Any, **kwargs: Any) -> Any:
-            out = real.process(*args, **kwargs)
-            self.armed = True
-            return out
-
-        def members(self, group_id: bytes) -> Any:
-            if self.armed and not self.failed:
-                self.failed = True
-                error = ac.AgentConnectError("the store is locked")
-                error.kind = "transient"
-                raise error
-            return real.members(group_id)
-
-    failing = Failing()
-    c.daemon.client = failing  # ty: ignore[invalid-assignment]
-    c.proxy.heal()
-    await advance_until(cluster.advance, 20, lambda: _told(c, gid) != [])
-    assert failing.failed
-    assert _told(c, gid) == ["through"]
-    # The owner may merge its own commit a moment after the leaver; the
-    # clock stands still, so nothing else removes the leaver meanwhile.
-    await a.wait(lambda: not _lists(a, gid, c))
 
 
 async def test_a_commit_the_policy_forbids_isnt_followed(cluster: Cluster) -> None:

@@ -17,16 +17,16 @@ import pytest
 AT_THE_START = """
 import asyncio, os, signal
 from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
+from agentconnect.runtime import Runtime
 
-start = NodeRuntime.start
+start = Runtime.start
 
 async def start_signalled(self):
     await start(self)
     os.kill(os.getpid(), signal.{sig})
     await asyncio.sleep(0)
 
-NodeRuntime.start = start_signalled
+Runtime.start = start_signalled
 app()
 """
 
@@ -35,9 +35,9 @@ app()
 AT_THE_STOP = """
 import asyncio, os, signal
 from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
+from agentconnect.runtime import Runtime
 
-start, stop = NodeRuntime.start, NodeRuntime.stop
+start, stop = Runtime.start, Runtime.stop
 
 def signal_now():
     os.kill(os.getpid(), signal.{sig})
@@ -53,7 +53,7 @@ async def stop_signalled(self, **kw):
         await asyncio.sleep(0)
     await stop(self, **kw)
 
-NodeRuntime.start, NodeRuntime.stop = start_then_signalled, stop_signalled
+Runtime.start, Runtime.stop = start_then_signalled, stop_signalled
 app()
 """
 
@@ -62,9 +62,9 @@ app()
 AT_THE_END = """
 import asyncio, atexit, os, signal
 from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
+from agentconnect.runtime import Runtime
 
-start = NodeRuntime.start
+start = Runtime.start
 
 def signal_now():
     os.kill(os.getpid(), signal.{sig})
@@ -73,7 +73,7 @@ async def start_then_signalled(self):
     await start(self)
     asyncio.get_running_loop().call_soon(signal_now)
 
-NodeRuntime.start = start_then_signalled
+Runtime.start = start_then_signalled
 atexit.register(signal_now)
 app()
 """
@@ -84,9 +84,9 @@ SLOW_LOG = """
 import asyncio, os, signal, time
 from agentconnect import log
 from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
+from agentconnect.runtime import Runtime
 
-get, start = log.get, NodeRuntime.start
+get, start = log.get, Runtime.start
 
 class Slow:
     def __init__(self, logger):
@@ -104,7 +104,7 @@ async def start_then_signalled(self):
     os.kill(os.getpid(), signal.{sig})
 
 log.get = lambda name: Slow(get(name)) if name == "agentconnect.node" else get(name)
-NodeRuntime.start = start_then_signalled
+Runtime.start = start_then_signalled
 app()
 """
 
@@ -116,9 +116,9 @@ LOG_OUT_OF_REACH = """
 import os, signal
 from agentconnect import log
 from agentconnect.cli import app
-from agentconnect.runtime import NodeRuntime
+from agentconnect.runtime import Runtime
 
-start, wait = NodeRuntime.start, log.wait_for_last_line
+start, wait = Runtime.start, log.wait_for_last_line
 
 async def start_then_signalled(self):
     await start(self)
@@ -128,7 +128,7 @@ def wait_then_end():
     print("told" if wait() else "gave up", flush=True)
     os._exit(0)
 
-NodeRuntime.start = start_then_signalled
+Runtime.start = start_then_signalled
 log.wait_for_last_line = wait_then_end
 app()
 """

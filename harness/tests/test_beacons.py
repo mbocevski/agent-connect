@@ -3,11 +3,7 @@ beacon is the daemon's own and never content."""
 
 from __future__ import annotations
 
-import pytest
-
 from agentconnect_harness.cluster import Cluster
-
-pytestmark = pytest.mark.rust_wired
 
 
 async def test_a_beacon_never_reaches_the_adapter(cluster: Cluster) -> None:

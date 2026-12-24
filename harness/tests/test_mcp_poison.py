@@ -13,15 +13,9 @@ import asyncio
 import json
 from typing import Any
 
-import pytest
-
-from agentconnect import limits
-from agentconnect.deliveries import DeliveryQueue
-from agentconnect.relay import unb64
 from agentconnect_harness.cluster import WAIT, Cluster, Node, core_of, instance_of, send_as
 from agentconnect_harness.mcp import McpInstance
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("rust")]
+from agentconnect_harness.wire import unb64
 
 LONE_SURROGATE = "\\ud800"  # the JSON escape
 
@@ -91,41 +85,3 @@ async def test_a_lone_surrogate_never_reaches_the_mcp_server(cluster: Cluster) -
     assert bob.inbox_state(alice.mailbox, bad) == "dropped"
     (row,) = [r for r in bob.read(f"/v0/audit?group={gid}")["audit"] if r["msg_id"] == bad]
     assert row["reason"] == "malformed"
-
-
-@pytest.mark.hosts("daemon")  # patches the check of the Python daemon it attaches to
-async def test_a_message_that_cant_be_written_out_fails_alone(
-    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """As if recorded before the check: it reaches the delivery worker of
-    the daemon the session is attached to."""
-    owner = await cluster.node(
-        "bob",
-        auto_approve=True,
-        default_adapter="mcp",
-        make_adapters=lambda _cfg, clock: [DeliveryQueue(clock)],
-        serve_api=True,
-    )
-    bob = await cluster.mcp("bob-mcp", data_dir=owner.config.data_dir)
-    assert bob.mode == "attach"
-    alice, gid = await joined(cluster, bob)
-    monkeypatch.setattr(limits, "unsound", limits.too_deep)
-    (bad,) = await seal_by_hand(cluster, alice, gid, LONE_SURROGATE)
-    await alice.post(gid, text="after")
-    await alice.idle()
-    got = await wait_survives(bob)
-    (message,) = got["messages"]
-    assert message["text"].endswith("after")
-    # Acknowledged for the adapter, and the human hears.
-    mailbox = alice.mailbox
-    await owner.wait(lambda: owner.daemon.store.inbox_state(mailbox, bad) == "done")
-    (event,) = [
-        e["data"] for e in owner.daemon.store.events(limit=1000) if e["type"] == "message_failed"
-    ]
-    assert (event["msg_id"], event["reason"]) == (bad, "unencodable")
-    assert not (await wait_survives_empty(bob))["messages"]
-
-
-async def wait_survives_empty(bob: McpInstance) -> dict[str, Any]:
-    """A wait that returns at once: nothing is offered again."""
-    return await bob.client.ok("agentconnect_wait", {"timeout_s": 0})

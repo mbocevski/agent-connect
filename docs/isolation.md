@@ -437,7 +437,8 @@ token anyway.
 ## Tests
 
 The fast tier injects the peer's credentials, so it needs no second OS user
-(`daemon/tests/test_isolation.py`, `harness/tests/test_isolation_api.py`).
+(`daemon/tests/test_isolation.py`, `runtime/tests/isolation_vectors.rs`,
+`runtime/tests/api_restricted_tier.rs`).
 A test with a real second user runs as root, behind a marker:
 
 ```sh

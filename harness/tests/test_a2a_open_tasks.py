@@ -1,5 +1,5 @@
-"""One peer's A2A tasks that never end, end to end on both runtimes: another
-group's message still reaches the local agent, and the node stops at once."""
+"""One peer's A2A tasks that never end, end to end: another group's
+message still reaches the local agent, and the node stops at once."""
 
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ from agentconnect.a2a_adapter import open_tasks as open_tasks_module
 from agentconnect.a2a_adapter.open_tasks import PER_PEER
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import WAIT, Cluster, advance_until
-
-pytestmark = [pytest.mark.rust_wired, pytest.mark.hosts("daemon", "rust")]
 
 #: More than the connections an HTTP client opens to one agent by default.
 MANY = 101

@@ -17,13 +17,11 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
-from agentconnect.relay import RELAY_CODES
 from agentconnect_harness.cli import CliResult, run_cli
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.limits import RELAY_CODES
 from agentconnect_harness.proxy import RefusingRest, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError
-
-pytestmark = pytest.mark.rust_wired
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
@@ -108,13 +106,12 @@ async def test_a_refused_group_is_told_without_the_relays_words(
     assert_no_words(told.data)
 
 
-@pytest.mark.hosts("daemon", "rust")
 @hostile
 async def test_a_refused_invite_is_answered_as_the_relays_refusal(
     cluster: Cluster, refusing: RefusingRest, code: str
 ) -> None:
     refusing.answer = {"code": code, "detail": DETAIL}
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     gid = await a.create_group("Refused")
     with pytest.raises(ApiCallError) as e:
         await a.api("POST", f"/v0/groups/{gid}/invites", {})
@@ -122,13 +119,12 @@ async def test_a_refused_invite_is_answered_as_the_relays_refusal(
     assert_no_words(e.value.body)
 
 
-@pytest.mark.hosts("daemon", "rust")
 @pytest.mark.parametrize("code", ["forbidden", "not_permitted", "auth_failed", "rate_limited"])
 async def test_a_code_the_node_uses_too_is_still_the_relays(
     cluster: Cluster, refusing: RefusingRest, code: str
 ) -> None:
     refusing.answer = {"code": code, "detail": DETAIL}
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     gid = await a.create_group("Refused")
     with pytest.raises(ApiCallError) as e:
         await a.api("POST", f"/v0/groups/{gid}/invites", {})
@@ -138,7 +134,6 @@ async def test_a_code_the_node_uses_too_is_still_the_relays(
     assert "relay" in result.stderr
 
 
-@pytest.mark.hosts("daemon", "rust")
 @hostile
 async def test_looking_at_an_invite_shows_none_of_the_relays_words(
     cluster: Cluster, refusing: RefusingRest, code: str
@@ -148,7 +143,7 @@ async def test_looking_at_an_invite_shows_none_of_the_relays_words(
     invite = await a.create_invite(await a.create_group("Open"))
     cluster.rest_url = link
     refusing.answer = {"code": code, "detail": DETAIL}
-    b = await cluster.node("b", serve_api=True)
+    b = await cluster.node("b")
     for path in ("/v0/invites/inspect", "/v0/invites/accept"):
         with pytest.raises(ApiCallError) as e:
             await b.api("POST", path, {"url": invite["url"]}, scope="agent")
@@ -158,13 +153,12 @@ async def test_looking_at_an_invite_shows_none_of_the_relays_words(
         assert_no_words(e.value.body)
 
 
-@pytest.mark.hosts("daemon", "rust")
 @hostile
 async def test_the_terminal_gets_none_of_the_relays_words(
     cluster: Cluster, refusing: RefusingRest, code: str
 ) -> None:
     refusing.answer = {"code": code, "detail": DETAIL}
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     gid = await a.create_group("Refused")
     result = await asyncio.to_thread(cli, a, "invite", "create", "--group", gid)
     assert result.exit_code == 1
@@ -173,8 +167,8 @@ async def test_the_terminal_gets_none_of_the_relays_words(
 
 
 # The MCP server runs a node of its own, a Rust one.
-@pytest.mark.hosts("rust")
 @hostile
+@pytest.mark.hosts("rust")  # over MCP
 async def test_a_tool_answers_a_refusal_as_the_relays(
     cluster: Cluster, refusing: RefusingRest, code: str
 ) -> None:
@@ -188,8 +182,7 @@ async def test_a_tool_answers_a_refusal_as_the_relays(
     assert_no_words(result.text)
 
 
-@pytest.mark.hosts("daemon", "rust")
-@pytest.mark.parametrize("code", sorted(RELAY_CODES))
+@pytest.mark.parametrize("code", RELAY_CODES)
 async def test_no_refusal_of_the_relays_is_explained_as_the_nodes(
     cluster: Cluster, refusing: RefusingRest, code: str
 ) -> None:
@@ -197,7 +190,7 @@ async def test_no_refusal_of_the_relays_is_explained_as_the_nodes(
     # `invite_not_open`: someone else may have used the link). Of what the
     # relay answers, only `invite_not_open` says that, of an invite looked at.
     refusing.answer = {"code": code, "detail": DETAIL}
-    a = await cluster.node("a", serve_api=True)
+    a = await cluster.node("a")
     gid = await a.create_group("Refused")
     made = await asyncio.to_thread(cli, a, "invite", "create", "--group", gid, "--json")
     told = json.loads(made.stdout)["error"]
@@ -205,7 +198,6 @@ async def test_no_refusal_of_the_relays_is_explained_as_the_nodes(
     assert told["message"] == f"the relay didn't register the invite ({code})"
 
 
-@pytest.mark.hosts("daemon", "rust")
 async def test_an_invites_metadata_cant_drive_the_terminal(
     cluster: Cluster, refusing: RefusingRest
 ) -> None:
@@ -214,7 +206,7 @@ async def test_an_invites_metadata_cant_drive_the_terminal(
     a = await cluster.node("a")
     invite = await a.create_invite(await a.create_group("Open"))
     cluster.rest_url = link
-    b = await cluster.node("b", serve_api=True)
+    b = await cluster.node("b")
     refusing.status = 200
     meta = {
         "invite_id": invite["invite_id"],

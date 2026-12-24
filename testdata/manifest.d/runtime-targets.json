@@ -1,5 +1,5 @@
 {
-  "description": "Which adapters a group's messages and events go to, as the Python engine answers it (Engine.listed_adapters, adapter_names and unavailable), over seeded registrations, config lists and groups (pinned, empty, tier, and one with no row). Written by scripts/gen_runtime_vectors.py (scripts/runtime_vector_sections/targets.py) and recomputed by daemon/tests/test_runtime_vectors.py; the Rust runtime replays it (runtime/tests/targets_vectors.rs).",
-  "suites": ["rust", "python"],
-  "generated_by": ["scripts/gen_runtime_vectors.py", "scripts/runtime_vector_sections"]
+  "description": "Which adapters a group's messages and events go to, as the Python engine answers it (Engine.listed_adapters, adapter_names and unavailable), over seeded registrations, config lists and groups (pinned, empty, tier, and one with no row). The Rust runtime replays it (runtime/tests/targets_vectors.rs).",
+  "suites": ["rust"],
+  "frozen": "c8f4fd778fd1efeff53db0fff114f61ccf81afcc1a750f2fbfa5b3a96ff10099"
 }

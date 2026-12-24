@@ -1,4 +1,4 @@
-"""The request and response shapes in ``api.ROUTE_SPECS`` (which generate
+"""The request and response shapes in ``routes.json`` (which generate
 docs/api.md) against a real node, over its local API's socket: the Python
 daemon's, and the Rust node's, which serves the same table."""
 
@@ -11,15 +11,12 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import pytest
-
-from agentconnect.runtime.api import ROUTE_SPECS, ApiServer, RouteSpec
 from agentconnect.shapes import conforms
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.directory import DirectoryProcess
+from agentconnect_harness.routes import ROUTES as SPECS
+from agentconnect_harness.routes import Route
 from agentconnect_harness.rust_node import POLL
-
-pytestmark = pytest.mark.rust_wired
 
 CARD: dict[str, Any] = {
     "name": "Release planner",
@@ -33,7 +30,7 @@ CARD: dict[str, Any] = {
 # Each declared route, matched as the server matches it.
 ROUTES = [
     (spec, re.compile("^" + re.sub(r"{(\w+)}", r"(?P<\1>[A-Za-z0-9_:.-]+)", spec.path) + "$"))
-    for spec in ROUTE_SPECS
+    for spec in SPECS
 ]
 
 
@@ -46,7 +43,7 @@ class Recorder:
         self.seen: set[str] = set()
 
     @staticmethod
-    def spec_for(method: str, path: str) -> RouteSpec:
+    def spec_for(method: str, path: str) -> Route:
         bare = path.partition("?")[0]
         for spec, regex in ROUTES:
             if spec.method == method and regex.match(bare):
@@ -66,19 +63,8 @@ class Recorder:
         return data
 
 
-def assert_the_python_server_serves_the_specs(node: Node) -> None:
-    """The Python server's routes are ``ROUTE_SPECS``, one each, in order:
-    a route it serves that the table doesn't declare would go unchecked."""
-    server = ApiServer(node.daemon)
-    for route, spec in zip(server.routes, ROUTE_SPECS, strict=True):
-        assert (route.method, route.regex.pattern) == (
-            spec.method,
-            next(r for sp, r in ROUTES if sp is spec).pattern,
-        )
-
-
 async def serve(cluster: Cluster, name: str, auto_approve: bool) -> Recorder:
-    return Recorder(await cluster.node(name, auto_approve=auto_approve, serve_api=True))
+    return Recorder(await cluster.node(name, auto_approve=auto_approve))
 
 
 async def until(check: Callable[[], Awaitable[bool]]) -> None:
@@ -96,8 +82,6 @@ async def until(check: Callable[[], Awaitable[bool]]) -> None:
 async def test_responses_and_requests_match_the_declared_shapes(cluster: Cluster) -> None:
     alice = await serve(cluster, "alice", auto_approve=False)
     bob = await serve(cluster, "bob", auto_approve=True)
-    if alice.node.host != "rust":
-        assert_the_python_server_serves_the_specs(alice.node)
     await alice.call("GET", "/v0/status")
     gid = (await alice.call("POST", "/v0/groups", {"name": "Ops", "purpose": "Deploys"}))[
         "group_id"
@@ -396,7 +380,7 @@ async def test_the_succession_routes_match_the_declared_shapes(cluster: Cluster)
 async def test_the_listing_routes_match_the_declared_shapes(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> None:
-    owner = Recorder(await cluster.node("owner", serve_api=True, directories=(directory.config,)))
+    owner = Recorder(await cluster.node("owner", directories=(directory.config,)))
     # The directory is shared: a name of this scenario's own.
     name = f"h{rng.getrandbits(48):012x}"
     now = int(cluster.clock.now().timestamp())
