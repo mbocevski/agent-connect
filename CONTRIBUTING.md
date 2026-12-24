@@ -443,6 +443,13 @@ writes it, the lock files' versions of this repository's packages,
 the next release, and so is a fix found while the release is made: it goes to
 `main`, and a release branch takes no second commit.
 
+Before step 1, bring the two kinds of image digest in `release.yml` up to date,
+in a pull request to `main`: BuildKit (`driver-opts`, which builds the released
+images) and the Python images the packages are verified in. Dependabot doesn't
+follow either. `docker buildx imagetools inspect <image>:<tag>` prints the
+digest of the multi-arch index, which is the one to pin, and
+`scripts/tests/test_wheel_build_guard.py --write` records the new lines.
+
 1. `just release-branch X.Y.Z` finds the newest commit on `main` whose files
    have a completed nightly, the latest of which succeeded and started in the
    last seven days (`scripts/release_base.py`), and says how many commits of

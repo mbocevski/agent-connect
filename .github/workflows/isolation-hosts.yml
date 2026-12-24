@@ -12,6 +12,14 @@ on:
       - .github/workflows/isolation-hosts.yml
       - scripts/isolation-host-check.sh
       - packaging/**
+      # The protection itself and its tests with real users: nothing else runs
+      # them on macOS. Kept short, as the Intel job takes over half an hour.
+      - daemon/tests/*multiuser*.py
+      - daemon/src/agentconnect/isolation.py
+      - runtime/src/isolation.rs
+      - runtime/src/isolation/**
+      - runtime/src/api_server.rs
+      - runtime/src/api_server/gate.rs
 
 permissions:
   contents: read

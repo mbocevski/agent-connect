@@ -68,6 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/docker-mirror
       - run: docker buildx build --load --pull --platform linux/amd64 -t ac-${{ matrix.component }}:nightly -f ${{ matrix.component }}/Dockerfile .
         timeout-minutes: 12
       - uses: ./.github/actions/scan-image

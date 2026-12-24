@@ -1,0 +1,23 @@
+name: docker-mirror
+description: >-
+  Pulls Docker Hub images through mirror.gcr.io on this runner: Docker Hub
+  refuses some runners. Docker asks Docker Hub itself for what the mirror
+  lacks or cannot serve. The images are pinned by digest, so the mirror cannot
+  give another. Restarts Docker: use it before anything starts a container.
+  Never fails the job.
+runs:
+  using: composite
+  steps:
+    - name: Set the registry mirror
+      shell: bash
+      run: |
+        config=/etc/docker/daemon.json
+        before=$(mktemp)
+        cat "$config" > "$before" 2>/dev/null || echo "{}" > "$before"
+        if jq '."registry-mirrors" = ["https://mirror.gcr.io"]' "$before" > "$before.new" &&
+          sudo cp "$before.new" "$config" && sudo systemctl restart docker; then
+          docker info --format 'registry mirrors: {{json .RegistryConfig.Mirrors}}' || true
+        else
+          echo "::warning::the registry mirror was not set; pulls go to Docker Hub"
+          sudo cp "$before" "$config" && sudo systemctl restart docker || true
+        fi
