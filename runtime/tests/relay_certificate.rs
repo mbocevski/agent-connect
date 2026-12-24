@@ -261,14 +261,18 @@ async fn the_link_says_why_the_certificate_was_refused() {
         tokio::select! {
             () = link.run() => panic!("the link stopped"),
             () = async {
+                let mut moved = 0;
                 while tries().len() < 3 {
-                    // Only the wait for the next try, never the time a
-                    // connection may take to open.
-                    let waits = logged.lock().unwrap().last().is_some_and(|e| {
-                        e.1 == "relay_reconnect_scheduled"
-                    });
-                    if waits && w.timer.waiting() > 0 {
+                    // Once for each wait for the next try: the log still says
+                    // the wait while the next connection opens, and that has a
+                    // timeout on this timer too.
+                    let waits = {
+                        let logged = logged.lock().unwrap();
+                        logged.iter().filter(|e| e.1 == "relay_reconnect_scheduled").count()
+                    };
+                    if waits > moved && w.timer.waiting() > 0 {
                         w.timer.advance(Duration::from_secs(1));
+                        moved = waits;
                     }
                     tokio::task::yield_now().await;
                 }

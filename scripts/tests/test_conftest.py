@@ -60,6 +60,9 @@ def test_xdist_workers_share_the_run_seed(
         "        f.write(f'{test_seed}\\n')\n"
     )
     result = project.runpytest_subprocess("-n", "2")
+    # A run that was killed prints no summary to count: say how it ended.
+    # A negative exit code is the signal that ended it.
+    assert result.ret == 0, f"exit {result.ret}\n{result.stdout.str()}\n{result.stderr.str()}"
     result.assert_outcomes(passed=8)
     workers = list(out.iterdir())
     seeds = {line for path in workers for line in path.read_text().split()}

@@ -21,7 +21,15 @@ import httpx
 import pytest
 
 import agentconnect_core as ac
-from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, core_of, status
+from agentconnect_harness.cluster import (
+    WAIT,
+    Cluster,
+    Node,
+    advance_until,
+    converged,
+    core_of,
+    status,
+)
 from agentconnect_harness.crash import Advance, arm, fired, retried, started, until
 from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.stored import dump, stored
@@ -165,6 +173,19 @@ async def waiting(owner: Node) -> str:
     return str(request["request_id"])
 
 
+def acks(node: Node) -> set[str]:
+    """The ``msg_id`` of every frame ``node`` acks from here on."""
+    acked: set[str] = set()
+
+    def note(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack":
+            acked.add(frame["msg_id"])
+        return [frame]
+
+    node.proxy.client_filters.append(note)
+    return acked
+
+
 def told(rows: dict[str, Rows], kind: str) -> Rows:
     return [e for e in rows["events"] if e["type"] == kind]
 
@@ -256,6 +277,7 @@ async def test_a_knock_that_wasnt_recorded_leaves_nothing(world: World, mode: st
 async def test_a_received_knock_is_recorded_once(world: World, step: str, mode: str) -> None:
     owner, k, ref = await world.pair()
     point = f"knock.{step}"
+    acked = acks(owner)
     arm(owner, point, mode)
     await knock(k, ref)
     await until(lambda: fired(owner, point))
@@ -269,7 +291,12 @@ async def test_a_received_knock_is_recorded_once(world: World, step: str, mode: 
         assert len([r for r in left["inbox"] if str(r["sender"]).startswith("knock:")]) == kept
     await world.goes_on(owner, mode, lambda: bool(owner.approvals()))
     request = await waiting(owner)
-    # A knock recorded before the failure comes again and changes nothing.
+    # A knock recorded before the failure comes again and changes nothing. Its
+    # frame is acked once that has happened, and the retry's timer may not be
+    # set yet: move the clock until it is.
+    await advance_until(
+        world.advance, 1, lambda: {f["env"]["msg_id"] for f in owner.proxy.delivered} <= acked
+    )
     await world.advance(60)
     await owner.idle()
     gid = (await owner.approve(request))["group_id"]
