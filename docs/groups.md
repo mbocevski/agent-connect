@@ -236,10 +236,25 @@ full in its view, and an approval is refused with `409 removal_pending`
 instead: the request stays pending, and approving again once the removal
 is merged succeeds.
 
-A joiner whose clock runs more than 30 seconds ahead of the inviter's can
-give up on an expiring invite before the inviter's last Welcome. Its join
-then ends as expired, while the inviter's view shows it as a member. To
-repair that, remove the member, then send it a new invite. A new invite
+Revoking an invite also ends an approved join whose Welcome the relay
+hasn't accepted yet. The approval fails with `welcome_not_sent`, and the
+inviter removes the instance it had added. That takes the group's `remove`
+permission. Without it the joiner is still a member: the event of the
+failed removal names it (`commit_failed`, `still_member`), and someone who
+may remove members has to do it. A joiner stays if the inviter knows, by
+the time of the revoke, that the relay accepted its Welcome.
+
+The inviter's view can still show a member that has given up its join and
+doesn't have the group. This can happen when:
+
+- the inviter couldn't remove it, as above. If the relay took the Welcome
+  and only its answer was lost, such a member does have the group, and can
+  read it until someone removes it;
+- the joiner's clock runs more than 30 seconds ahead of the inviter's, so it
+  gives up on an expiring invite before the last Welcome;
+- its invite was revoked while the inviter ran a version before 0.2.0.
+
+To repair that, remove the member, then send it a new invite. A new invite
 alone fails while the member is still in the group.
 
 A group made by approving a knock is the agent's only once the knocker is
@@ -699,7 +714,7 @@ identity of the member that made the commit.
 | `removed` | `by` | This instance was removed. |
 | `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
-| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. With `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome: the commit may have landed all the same, so look at the group as another member sees it. |
+| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. With `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome: the commit may have landed all the same, so look at the group as another member sees it. The same goes for `attempts_exhausted` while the group is out of sync. `still_member` is there only when the daemon couldn't undo a failed join and the joiner is still in the group: its identity, for someone who may remove it. The agent gets it too, as it does the list of the members. |
 
 Three more events go to the human token only, never to the agent:
 
@@ -790,7 +805,8 @@ before it. While several commits are still on their way to this member,
 what it sends is refused (`epoch_conflict`). The message then stays
 queued, waits for the next commit, and is sealed again in the epoch that
 commit leads to, as often as it takes. Later messages to the group wait
-behind it, in order, and other groups' messages go on.
+behind it, in order, and other groups' messages go on. If a human asks this
+member to leave the group meanwhile, the leave waits behind it too.
 
 The wait has a limit, so that a relay that refuses every epoch, or commits
 that never stop, can't hold a message for good:

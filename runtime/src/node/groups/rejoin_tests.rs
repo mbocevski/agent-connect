@@ -217,6 +217,37 @@ fn a_rejoin_fails_the_old_memberships_succession_commit() {
     assert_eq!(left, [json!(["commit", "failed"])]);
 }
 
+/// So does the removal that was to undo a join in the old membership. Whether
+/// its joiner is still a member of the old group isn't known here, so the
+/// human hears of the failure alone.
+#[test]
+fn a_rejoin_fails_the_undo_of_an_old_join_and_names_nobody() {
+    let (_dir, node, group) = node();
+    let undo = json!({
+        "intent": {"type": "remove_instances", "identity": "ac:v0:jo", "instances": ["jo-1"]},
+        crate::worker::UNDOES_JOIN: true,
+    });
+    set_up(
+        &node,
+        &json!([
+            ["DELETE FROM outbox", []],
+            [
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', ?, ?, 0)",
+                [group, undo.to_string()]
+            ]
+        ]),
+    );
+    rejoin(&node, &group, "Again", "", "");
+    let told = rows(
+        &node,
+        "SELECT data FROM events WHERE type = 'commit_failed'",
+        &[],
+    );
+    let failed = r#"{"intent": "remove_instances", "code": "rejoined"}"#;
+    assert_eq!(told, [json!([failed])]);
+}
+
 /// A rejoin that can't store when that commit is due again fails whole: the
 /// old membership's record and its queued commit stay.
 #[test]

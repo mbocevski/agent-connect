@@ -137,7 +137,9 @@ pub fn build_add<H: AddHost>(
     let invite = match &approval {
         Some(a) => invites::invite(&*tx, &a.invite_id).map_err(|e| failed(&e))?,
         None => None,
-    };
+    }
+    // Its secret goes only after the revoke is stored.
+    .filter(|i| !i.revoked());
     let obj = match &invite {
         Some(i) => host.invite_object(i)?,
         None => None,

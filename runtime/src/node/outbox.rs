@@ -548,6 +548,33 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         self.node.outbox_succession_failed(group_id, intent)
     }
 
+    /// As the core has the group now. A group this instance is no longer in
+    /// shows only who was there when it went.
+    fn still_there(&self, group_id: &str, intent: &Json) -> Option<bool> {
+        let Some(Json::Array(instances)) = intent.get("instances") else {
+            return None;
+        };
+        let stored = self
+            .node
+            .outbox_stored(|tx| store::groups::get(tx, group_id))
+            .ok()??;
+        if stored.out_of_sync {
+            // The view it went out of sync with is an old one: the removal
+            // may have landed all the same.
+            return None;
+        }
+        let members = App::new(self.node)
+            .core(group_id, |_, g| {
+                g.is_active().then(|| g.members()).transpose()
+            })
+            .ok()??;
+        Some(
+            members
+                .iter()
+                .any(|m| instances.contains(&Json::String(m.instance_id_hex()))),
+        )
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -1840,6 +1867,169 @@ pub(super) mod tests {
                 SqlValue::Integer(1),
                 SqlValue::Text("failed".into()),
             ]]
+        );
+    }
+
+    /// A removal that undoes a join fails in a group the core doesn't have:
+    /// the human hears of the failure, and not that the joiner is still there,
+    /// which nobody can tell.
+    #[tokio::test]
+    async fn a_failed_undo_claims_no_member_it_cant_see() {
+        let (_dir, node, _, _peer) = connected().await;
+        let gone = agentconnect_core::encoding::b64(b"a group the core never had");
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', '{gone}', '{}', 0)",
+                json!({
+                    "intent": {"type": "remove_instances", "identity": "joiner", "instances": ["jo-1"]},
+                    crate::worker::UNDOES_JOIN: true,
+                })
+            ),
+        );
+        step(&node).await;
+        assert_eq!(
+            query(
+                &node,
+                "SELECT data FROM events WHERE type = 'commit_failed'"
+            ),
+            [[SqlValue::Text(
+                r#"{"intent": "remove_instances", "code": "failed"}"#.into()
+            )]]
+        );
+    }
+
+    /// A removal that undoes a join fails for good: the event names the joiner
+    /// while the core has it in the group. If it is gone already, nothing
+    /// failed, and a row that doesn't say which instance it was names nobody.
+    #[tokio::test]
+    async fn a_failed_undo_names_the_joiner_only_while_it_is_a_member() {
+        let (_dir, node, group, _peer) = connected_to_peer().await;
+        let own = node.instance().cert().instance_id_hex();
+        let there = App::new(&node)
+            .core(&group, |_, g| g.members())
+            .unwrap()
+            .iter()
+            .map(agentconnect_core::group::MemberInfo::instance_id_hex)
+            .find(|id| *id != own)
+            .unwrap();
+        // The store's view ended, the core's didn't: no commit is built.
+        write(&node, "UPDATE groups SET status = 'left'");
+        let mut intent =
+            json!({"type": "remove_instances", "identity": "ac:v0:jo", "instances": [there]});
+        let mut undo = |instances: Option<Value>| {
+            match instances {
+                Some(ids) => intent["instances"] = ids,
+                None => drop(intent.as_object_mut().unwrap().remove("instances")),
+            }
+            let payload = json!({"intent": intent, crate::worker::UNDOES_JOIN: true});
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                     VALUES ('commit', '{group}', '{payload}', 0)"
+                ),
+            );
+        };
+        let events = || {
+            let sql = "SELECT data FROM events WHERE type = 'commit_failed' ORDER BY seq";
+            query(&node, sql)
+        };
+        undo(Some(json!([there])));
+        step(&node).await;
+        let named =
+            r#"{"intent": "remove_instances", "code": "failed", "still_member": "ac:v0:jo"}"#;
+        assert_eq!(events(), [[SqlValue::Text(named.into())]]);
+        undo(Some(json!(["ffffffffffffffff"])));
+        step(&node).await;
+        assert_eq!(events().len(), 1, "gone already");
+        undo(None);
+        step(&node).await;
+        let unnamed = r#"{"intent": "remove_instances", "code": "failed"}"#;
+        assert_eq!(events()[1..], [[SqlValue::Text(unnamed.into())]]);
+        let states = query(&node, "SELECT DISTINCT state FROM outbox");
+        assert_eq!(states, [[SqlValue::Text("failed".into())]]);
+    }
+
+    /// The relay takes the removal that undoes a join, and this instance can't
+    /// merge it: the group is out of sync, and the core's view, which still
+    /// has the joiner, is an old one. The event names nobody, whatever its
+    /// code: that of the last try, which finds nothing more to do, is another.
+    /// Nor if the relay doesn't know the group: nobody could remove the joiner
+    /// through it.
+    #[tokio::test]
+    async fn a_lost_undo_doesnt_name_the_joiner_the_relay_may_have_removed() {
+        for (refused, code) in [
+            (0, "out_of_sync"),
+            (crate::outbox::MAX_COMMIT_ATTEMPTS - 1, "attempts_exhausted"),
+            (0, "unknown_group"),
+        ] {
+            undo_lost_after(refused, code).await;
+        }
+    }
+
+    /// The relay refuses `refused` tries, then takes the next, which is lost,
+    /// or answers `unknown_group` if that is the `code` expected.
+    async fn undo_lost_after(refused: u32, code: &str) {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let own = node.instance().cert().instance_id_hex();
+        let members = || App::new(&node).core(&group, |_, g| g.members()).unwrap();
+        let there = members()
+            .into_iter()
+            .find(|m| m.instance_id_hex() != own)
+            .unwrap();
+        let (jo, instance) = (there.identity.clone(), there.instance_id_hex());
+        write(
+            &node,
+            &format!(
+                "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                 VALUES ('commit', '{group}', '{}', 0)",
+                json!({
+                    "intent": {"type": "remove_instances", "identity": jo, "instances": [instance]},
+                    crate::worker::UNDOES_JOIN: true,
+                })
+            ),
+        );
+        let relay = async {
+            if refused > 0 {
+                // Ahead of every try, so the next follows at once.
+                write(&node, "UPDATE groups SET epoch = 99");
+            }
+            for _ in 0..refused {
+                let sent = next(&mut peer).await;
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": sent["env"]["msg_id"], "code": "epoch_conflict", "detail": ""}),
+                );
+            }
+            let sent = next(&mut peer).await;
+            assert_eq!(sent["env"]["kind"], "commit");
+            let msg_id = &sent["env"]["msg_id"];
+            if code == "unknown_group" {
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": msg_id, "code": code, "detail": ""}),
+                );
+                return;
+            }
+            crate::commit::CommitHost::discard_pending_commit(&Committer::new(&node), &group);
+            say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+        };
+        tokio::join!(step(&node), relay);
+        assert_eq!(
+            query(&node, "SELECT out_of_sync FROM groups"),
+            [[SqlValue::Integer(1)]]
+        );
+        assert!(members().iter().any(|m| m.identity == jo), "the old view");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT data FROM events WHERE type = 'commit_failed'"
+            ),
+            [[SqlValue::Text(format!(
+                r#"{{"intent": "remove_instances", "code": "{code}"}}"#
+            ))]]
         );
     }
 
