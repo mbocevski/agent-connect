@@ -7,7 +7,8 @@ license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "agentconnect-cli==0.1.0a8.dev0",
-    "agentconnect-core",              # the version that agentconnect-cli pins
+    # The version that agentconnect-cli pins.
+    "agentconnect-core",
     "anyio>=4.16.0",
     "httpx>=0.29.0",
 ]
