@@ -649,6 +649,30 @@ async fn the_pinned_rule_approves_a_pinned_join() {
     w.node.stop().await;
 }
 
+/// A pin is authority for joins only on an invite made `--pinned-only`
+/// (ADR-007 Decision 4): on an ordinary one the pinned identity's request
+/// waits for the human, and no rule is used.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pinned_identitys_join_on_an_ordinary_invite_waits_for_the_human() {
+    let w = world("pinned-ordinary", |_| {});
+    let identity = w.joiner.instance().identity().to_owned();
+    pin(&w, &identity);
+    let secret = invite_pinned(&w, 1, false);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    w.node
+        .route_env(&envelope(&w, &mailbox, &raw))
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT identity, status FROM approvals"),
+        [[text(&identity), text("pending")]]
+    );
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM auto_connections"), 0);
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM rule_uses"), 0);
+    assert_eq!(events(&w, "auto_approved").len(), 0);
+    w.node.stop().await;
+}
+
 /// A rule at its cap approves nothing: the request waits for the human,
 /// who is told of the cap once the request commits.
 #[tokio::test(flavor = "current_thread")]
