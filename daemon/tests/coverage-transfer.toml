@@ -5065,7 +5065,7 @@ area = "knocks"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
-    "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
+    "harness/tests/test_crash_discovery.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
 ]
 candidates = [
@@ -5935,7 +5935,7 @@ reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
     "harness/tests/test_knocks.py::test_knock_approve_and_talk",
-    "harness/tests/test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
+    "harness/tests/test_crash_discovery.py::test_a_message_in_the_hidden_window_waits_for_the_agent",
 ]
 candidates = [
     "core/src/group/knock_tests.rs::add_knocker_needs_a_fresh_group_of_this_identity",
@@ -6519,7 +6519,7 @@ area = "listing"
 reaches = "uses Engine from agentconnect.runtime.engine"
 status = "covered"
 covered_by = [
-    "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
+    "harness/tests/test_crash_discovery.py::test_a_listing_is_published_once",
     "testdata/runtime-listing-rounds.json#already_registered",
     "testdata/runtime-listing-rounds.json#pending_registering",
     "testdata/runtime-listing-rounds.json#pending_registered",
@@ -7434,7 +7434,7 @@ status = "covered"
 covered_by = [
     "runtime/tests/node.rs::the_rest_clients_last_ts_outlives_a_restart",
     "runtime/src/relay/tests.rs::rest_ts_is_strictly_increasing_stored_and_reset_when_far_ahead",
-    "harness/tests/test_listing.py::test_a_crash_while_publishing_converges_after_a_restart",
+    "harness/tests/test_crash_discovery.py::test_a_listing_is_published_once",
 ]
 candidates = [
     "core/tests/listing_props.rs::renewal_never_changes_the_content",

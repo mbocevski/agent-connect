@@ -50,22 +50,36 @@ impl Failpoints for NoFailpoints {
 }
 
 /// Failpoints a test arms by name, each for a number of hits.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArmedFailpoints {
+    points: &'static [&'static str],
     armed: Mutex<HashMap<String, (Action, u32)>>,
     fired: Mutex<Vec<String>>,
 }
 
 impl ArmedFailpoints {
-    /// None armed.
+    /// None armed, of the failpoints `points` that the code under test has.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(points: &'static [&'static str]) -> Self {
+        Self {
+            points,
+            armed: Mutex::default(),
+            fired: Mutex::default(),
+        }
     }
 
     /// Arm `name` to do `action` on its next `times` hits.
-    pub fn arm(&self, name: &str, action: Action, times: u32) {
+    ///
+    /// # Errors
+    ///
+    /// The code under test has no failpoint of that name: armed, it would
+    /// never fire, and its test would pass without the failure it is about.
+    pub fn arm(&self, name: &str, action: Action, times: u32) -> Result<(), String> {
+        if !self.points.contains(&name) {
+            return Err(format!("no failpoint {name}"));
+        }
         lock(&self.armed).insert(name.to_owned(), (action, times));
+        Ok(())
     }
 
     /// The failpoints that fired, in order.
@@ -80,7 +94,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Failpoints for ArmedFailpoints {
+    /// # Panics
+    ///
+    /// Also when `name` isn't one of its points, armed or not: a new
+    /// failpoint is listed before a test can arm it.
     fn hit(&self, name: &str) -> Result<(), FailpointError> {
+        assert!(
+            self.points.contains(&name),
+            "the failpoint {name} isn't listed"
+        );
         let action = {
             let mut armed = lock(&self.armed);
             let Some((action, left)) = armed.get_mut(name) else {
@@ -114,9 +136,9 @@ mod tests {
 
     #[test]
     fn an_armed_failpoint_fires_its_number_of_times() {
-        let f = ArmedFailpoints::new();
+        let f = ArmedFailpoints::new(&["receive.in_tx", "other"]);
         assert_eq!(f.hit("receive.in_tx"), Ok(()));
-        f.arm("receive.in_tx", Action::Error, 2);
+        f.arm("receive.in_tx", Action::Error, 2).unwrap();
         assert_eq!(f.hit("other"), Ok(()));
         assert_eq!(
             f.hit("receive.in_tx"),
@@ -130,10 +152,30 @@ mod tests {
 
     #[test]
     fn a_crash_is_a_panic_nothing_handles() {
-        let f = ArmedFailpoints::new();
-        f.arm("confirm.after_tx", Action::Crash, 1);
+        let f = ArmedFailpoints::new(&["confirm.after_tx"]);
+        f.arm("confirm.after_tx", Action::Crash, 1).unwrap();
         let crashed = std::panic::catch_unwind(|| f.hit("confirm.after_tx"));
         assert!(crashed.is_err());
         assert_eq!(f.hit("confirm.after_tx"), Ok(()));
+    }
+
+    /// A name no failpoint has is refused and arms nothing.
+    #[test]
+    fn an_unknown_failpoint_isnt_armed() {
+        let f = ArmedFailpoints::new(&["confirm.after_tx"]);
+        assert_eq!(
+            f.arm("confirm.after_txn", Action::Error, 1),
+            Err("no failpoint confirm.after_txn".into())
+        );
+        assert!(lock(&f.armed).is_empty());
+    }
+
+    /// The list can't fall behind the code: passing a failpoint that isn't
+    /// listed fails the test that does, whatever it armed.
+    #[test]
+    #[should_panic(expected = "the failpoint confirm.new isn't listed")]
+    fn a_failpoint_that_isnt_listed_fails_the_test_that_passes_it() {
+        let f = ArmedFailpoints::new(&["confirm.after_tx"]);
+        let _ = f.hit("confirm.new");
     }
 }

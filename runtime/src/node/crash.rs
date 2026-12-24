@@ -9,8 +9,59 @@ use crate::inbound::Failure;
 #[cfg(any(test, feature = "testing"))]
 use crate::inbound::Kind;
 #[cfg(any(test, feature = "testing"))]
+use crate::invites::AFTER_REGISTER;
+#[cfg(any(test, feature = "testing"))]
 use crate::platform::Failpoints as _;
 use crate::platform::{FailpointError, Timer, Transport};
+
+/// The node's failpoints. [`Node::hit`] takes no other name, so one added to
+/// the code is added here.
+#[cfg(any(test, feature = "testing"))]
+pub(super) const POINTS: &[&str] = &[
+    "receive.before_core",
+    "receive.after_core",
+    "receive.in_tx",
+    "receive.after_tx",
+    "receive.after_consume",
+    "confirm.waiting",
+    "confirm.before_core",
+    "confirm.after_core",
+    "confirm.in_tx",
+    "confirm.after_tx",
+    "confirm.after_consume",
+    "welcome.before_core",
+    "welcome.after_core",
+    "welcome.in_tx",
+    "welcome.after_tx",
+    "welcome.after_consume",
+    "leave_timeout.in_tx",
+    "leave_timeout.after_tx",
+    "revoke.in_tx",
+    "revoke.after_tx",
+    "erase.before_core",
+    AFTER_REGISTER,
+    "door.after_register",
+    "listing.after_sign",
+    "listing.after_post",
+    "listing.in_tx",
+    "listing.after_tx",
+    "withdraw.after_close",
+    "knock.in_tx",
+    "knock.after_tx",
+    "knock_send.after_core",
+    "knock_approve.after_group",
+    "knock_add.after_welcome",
+    "knock_welcome.waiting",
+    "knock_welcome.replay_waiting",
+    "knock_lapse.waiting",
+    "knock_welcome.before_core",
+    "knock_welcome.after_core",
+    "knock_welcome.in_tx",
+    "knock_welcome.after_tx",
+    "knock_welcome.after_consume",
+    "event.after_record",
+    "event.after_notify",
+];
 
 /// A crash at a failpoint is the whole node's, as a killed process's is: its
 /// other workers find the databases gone and write nothing more, instead of
@@ -180,10 +231,10 @@ mod tests {
     async fn a_crash_leaves_the_other_workers_no_databases() {
         let (_dir, node, _) = node();
         let points = node.failpoints_for_tests();
-        points.arm("receive.after_tx", Action::Error, 1);
+        points.arm("receive.after_tx", Action::Error, 1).unwrap();
         assert!(node.failpoint("receive", "after_tx").is_err());
         assert!(node.databases().is_some());
-        points.arm("receive.after_tx", Action::Crash, 1);
+        points.arm("receive.after_tx", Action::Crash, 1).unwrap();
         assert!(node.failpoint("receive", "after_core").is_ok());
         assert!(node.databases().is_some());
         let crashed = catch_unwind(AssertUnwindSafe(|| node.failpoint("receive", "after_tx")));
@@ -207,7 +258,7 @@ mod tests {
         );
         node.arm_core_for_tests(POINT, CoreAction::Error).unwrap();
         let points = node.failpoints_for_tests();
-        points.arm("receive.after_tx", Action::Error, 1);
+        points.arm("receive.after_tx", Action::Error, 1).unwrap();
         {
             let databases = node.databases().unwrap();
             let client = databases.client().lock().unwrap();
@@ -238,7 +289,8 @@ mod tests {
         use crate::invites::{AFTER_REGISTER, InviteApiHost as _};
         let (_dir, node, _) = node();
         node.failpoints_for_tests()
-            .arm(AFTER_REGISTER, Action::Error, 1);
+            .arm(AFTER_REGISTER, Action::Error, 1)
+            .unwrap();
         let host = node.invites_host();
         assert!(host.hit(AFTER_REGISTER).is_err());
         assert!(host.hit(AFTER_REGISTER).is_ok());
@@ -254,7 +306,8 @@ mod tests {
         let (_dir, node, _) = node_on(clock, Arc::clone(&timer));
         let node = Arc::new(node);
         node.failpoints_for_tests()
-            .arm("receive.after_core", Action::Crash, 1);
+            .arm("receive.after_core", Action::Crash, 1)
+            .unwrap();
         let starts = Arc::new(AtomicUsize::new(0));
         let (counted, crashing) = (Arc::clone(&starts), Arc::clone(&node));
         node.spawn_worker(

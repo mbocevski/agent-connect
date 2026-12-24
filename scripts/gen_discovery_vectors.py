@@ -106,6 +106,7 @@ from agentconnect.directory_client import (
     clean_detail,
     owner_state,
 )
+from agentconnect.failpoints import FailpointError
 from agentconnect.ownerfile import (
     FETCH_TIMEOUT_SECS,
     HTTPS_PORT,
@@ -3018,6 +3019,12 @@ class _AddWorld(_ApproveWorld):
         async def notify(event: Any) -> None:
             log.append(["notify_now", event])
 
+        def hit(name: str) -> None:
+            if world.step.get("failpoint") == name:
+                log.append(["failpoint", name])
+                raise FailpointError(name)
+
+        engine.failpoints = types.SimpleNamespace(hit=hit)
         engine.client.restore_knock = restore_knock
         engine.client.add_knock = add_knock
         engine.options = types.SimpleNamespace(testing=None)
@@ -3087,6 +3094,10 @@ def _run_add_step(world: _AddWorld, step: dict[str, Any]) -> dict[str, Any]:
         out["error"] = {"code": e.code, "message": str(e)}
     except TransientError as e:
         out["error"] = {"stop": type(e).__name__}
+    except FailpointError:
+        # The outbox tries the row again, as after a TransientError
+        # (engine.TransientFailure).
+        out["error"] = {"stop": TransientError.__name__}
     except ac.AgentConnectError as e:
         out["error"] = {"core": str(getattr(e, "kind", ""))}
     except RuntimeError as e:

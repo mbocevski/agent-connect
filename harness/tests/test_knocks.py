@@ -6,11 +6,7 @@ cluster's fake clock, which starts at the real time. A knock's lapse (an
 hour) is reached by moving the fake clock: the WebSocket and the knock's own
 checks follow it, and no signed REST request is made after that.
 
-The crash scenarios at the end follow ``test_crash_steps.py``: a
-failure or a crash at every new step boundary, on the knocker and on the
-owner, loses nothing and duplicates nothing. At most one approval is made,
-one Welcome sent and one group joined, and the replay ledger keeps its
-entries.
+A failure or a crash at each step is ``test_crash_discovery.py``.
 """
 
 from __future__ import annotations
@@ -25,7 +21,6 @@ import httpx
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.failpoints import FailpointError, SimulatedCrash
 from agentconnect.runtime import ApiError
 from agentconnect.runtime.engine import DaemonError
 from agentconnect_harness.cluster import WAIT, Cluster, Node
@@ -408,10 +403,7 @@ async def test_a_knock_on_the_old_door_lands_after_a_renewal(
     await joined(k, sent["knock_id"])
 
 
-# -- crashes (ADR-004) ------------------------------------------------------------
-
-MODES = ("raise", "crash")
-STEPS = ("before_core", "after_core", "in_tx", "after_tx", "after_consume")
+# -- a restart ----------------------------------------------------------------------
 
 
 async def until(predicate: Callable[[], bool]) -> None:
@@ -422,127 +414,6 @@ async def until(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.001)
 
     await asyncio.wait_for(loop(), WAIT)
-
-
-def arm(node: Node, point: str, mode: str) -> Callable[[], bool]:
-    node.daemon.failpoints.arm(point, "crash" if mode == "crash" else "raise")
-    return lambda: point in node.daemon.failpoints.fired
-
-
-async def recover(cluster: Cluster, node: Node, mode: str, fired: Callable[[], bool]) -> None:
-    await until(fired)
-    if mode == "crash":
-        await node.restart()
-        return
-    await until(lambda: node.clock.sleepers > 0)
-    await cluster.advance(300)
-
-
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("point", ["knock.in_tx", "knock.after_tx"])
-async def test_a_received_knock_is_recorded_once(
-    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, point: str, mode: str
-) -> None:
-    owner, ref = await listed(cluster, directory, rng)
-    k = await knocker(cluster, directory)
-    fired = arm(owner, point, mode)
-    await k.runtime.agent.knock(ref)
-    await recover(cluster, owner, mode, fired)
-    (request,) = await pending(owner)
-    await owner.idle()
-    assert len(owner.daemon.store.ledger_rows(owner.daemon.now())) == 1
-    assert len(events(owner, "knock_received")) == 1
-    owner.daemon.approve(request["request_id"])
-    await joined(k, k.daemon.knocks.knocks()[0]["knock_id"])
-
-
-@pytest.mark.parametrize("mode", MODES)
-async def test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again(
-    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, mode: str
-) -> None:
-    owner, ref = await listed(cluster, directory, rng)
-    k = await knocker(cluster, directory)
-    arm(k, "knock_send.after_core", mode)
-    with pytest.raises(SimulatedCrash if mode == "crash" else FailpointError):
-        await k.runtime.agent.knock(ref)
-    if mode == "crash":
-        await k.restart()
-    assert k.daemon.knocks.knocks() == []
-    assert k.daemon.store.outbox() == []
-    sent = await k.runtime.agent.knock(ref)
-    (request,) = await pending(owner)
-    owner.daemon.approve(request["request_id"])
-    await joined(k, sent["knock_id"])
-
-
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("step", STEPS)
-async def test_a_knock_welcome_joins_once(
-    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, step: str, mode: str
-) -> None:
-    owner, ref = await listed(cluster, directory, rng)
-    k = await knocker(cluster, directory)
-    sent = await k.runtime.agent.knock(ref)
-    (request,) = await pending(owner)
-    fired = arm(k, f"knock_welcome.{step}", mode)
-    owner.daemon.approve(request["request_id"])
-    await recover(cluster, k, mode, fired)
-    gid = await joined(k, sent["knock_id"])
-    await cluster.settle(gid, 1)
-    # The welcome's journal entry is cleared by a retry, which may still run.
-    await cluster.until_passing(lambda: not k.daemon.client.journal_pending())
-    assert [g.group_id for g in k.daemon.store.groups() if g.status == "active"] == [gid]
-    assert len(events(k, "joined")) == 1
-    assert k.daemon.client.journal_pending() == []
-    assert k.daemon.store.knock_secret(sent["knock_id"]) is None
-    assert owner.state(gid) == k.state(gid)
-
-
-@pytest.mark.parametrize("mode", MODES)
-async def test_an_approval_whose_group_wasnt_recorded_can_be_made_again(
-    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, mode: str
-) -> None:
-    owner, ref = await listed(cluster, directory, rng)
-    k = await knocker(cluster, directory)
-    sent = await k.runtime.agent.knock(ref)
-    (request,) = await pending(owner)
-    arm(owner, "knock_approve.after_group", mode)
-    with pytest.raises(SimulatedCrash if mode == "crash" else FailpointError):
-        owner.daemon.approve(request["request_id"])
-    if mode == "crash":
-        await owner.restart()
-    # Still the human's to decide: the request waits, with its secret.
-    (again,) = owner.daemon.knocks.approvals()
-    assert again["request_id"] == request["request_id"]
-    assert not [g for g in owner.daemon.store.groups() if g.status == "active"]
-    gid = owner.daemon.approve(request["request_id"])["group_id"]
-    assert await joined(k, sent["knock_id"]) == gid
-    assert len(events(owner, "knock_approved")) == 1
-
-
-@pytest.mark.parametrize("mode", MODES)
-async def test_the_welcome_of_an_approval_goes_once(
-    cluster: Cluster, directory: DirectoryProcess, rng: random.Random, mode: str
-) -> None:
-    owner, ref = await listed(cluster, directory, rng)
-    k = await knocker(cluster, directory)
-    sent = await k.runtime.agent.knock(ref)
-    (request,) = await pending(owner)
-    fired = arm(owner, "knock_add.after_welcome", mode)
-    gid = owner.daemon.approve(request["request_id"])["group_id"]
-    await recover(cluster, owner, mode, fired)
-    assert await joined(k, sent["knock_id"]) == gid
-    await owner.wait(
-        lambda: (
-            (r := owner.daemon.store.knock_request(request["request_id"])) is not None
-            and r["status"] == "approved"
-        )
-    )
-    await cluster.settle(gid, 1)
-    welcomes = [f for f in k.proxy.delivered if f["env"].get("kind") == "welcome_wrapped"]
-    assert len({f["env"]["msg_id"] for f in welcomes}) == 1
-    assert owner.daemon.store.knock_request_secret(request["request_id"]) is None
-    assert len(events(k, "joined")) == 1
 
 
 async def test_an_approved_knock_finishes_after_a_restart(
@@ -559,38 +430,6 @@ async def test_an_approved_knock_finishes_after_a_restart(
     await owner.restart()
     assert await joined(k, sent["knock_id"]) == gid
     assert knock_event(k, "joined", sent["knock_id"]) is not None
-
-
-async def test_a_message_in_the_hidden_window_waits_for_the_agent(
-    cluster: Cluster, directory: DirectoryProcess, rng: random.Random
-) -> None:
-    """N1: the Welcome went out but the approval isn't recorded done yet (the
-    failpoint raises, the outbox waits out its backoff). A message the
-    knocker sends meanwhile waits in the owner's inbox, and reaches the agent
-    once the group is the agent's, after its events."""
-    owner, ref = await listed(cluster, directory, rng)
-    k = await knocker(cluster, directory)
-    sent = await k.runtime.agent.knock(ref)
-    (request,) = await pending(owner)
-    fired = arm(owner, "knock_add.after_welcome", "raise")
-    gid = owner.daemon.approve(request["request_id"])["group_id"]
-    await until(fired)
-    assert await joined(k, sent["knock_id"]) == gid
-    k.daemon.send_message(gid, {"text": "early"})
-    store = owner.daemon.store
-    await owner.wait(lambda: any(r.group_id == gid for r in store.pending_deliveries()))
-    assert owner.daemon.hidden_from_agent(gid)
-    assert owner.adapter.texts(gid) == []
-    assert not [e for e in (await owner.runtime.agent.events())["events"] if e["group_id"] == gid]
-    await until(lambda: owner.clock.sleepers > 0)
-    await cluster.advance(300)
-    assert await owner.wait_texts(gid, 1) == ["early"]
-    assert not owner.daemon.hidden_from_agent(gid)
-    seen = (await owner.runtime.agent.events())["events"]
-    assert [e["seq"] for e in seen] == list(range(1, len(seen) + 1))
-    mine = [e["type"] for e in seen if e["group_id"] == gid]
-    assert mine[0] == "member_joined"
-    assert mine.count("member_joined") == 1
 
 
 # -- a Welcome the relay refuses for now -----------------------------------------

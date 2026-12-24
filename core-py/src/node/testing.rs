@@ -113,6 +113,7 @@ pub(super) fn arm(node: &Native, name: &str, action: &str) -> PyResult<()> {
         "kill" => Action::Kill,
         _ => return Err(PyValueError::new_err("an action is raise, crash or kill")),
     };
-    node.failpoints_for_tests().arm(name, action, 1);
-    Ok(())
+    node.failpoints_for_tests()
+        .arm(name, action, 1)
+        .map_err(PyValueError::new_err)
 }

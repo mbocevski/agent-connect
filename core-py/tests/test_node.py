@@ -1028,3 +1028,24 @@ async def test_a_wait_that_is_no_length_of_time_is_refused(
     assert node.is_open
     await node.stop(flush=-1, grace=-1)
     assert not node.is_open
+
+
+@pytest.mark.parametrize("action", ["raise", "crash"])
+@pytest.mark.parametrize(
+    ("name", "refusal"),
+    [
+        ("receive.after_txn", "no failpoint receive.after_txn"),
+        ("core.receive.after_tx", "failpoint name"),
+    ],
+)
+async def test_a_failpoint_the_node_doesnt_have_isnt_armed(
+    tmp_path: Path, name: str, refusal: str, action: str
+) -> None:
+    """A test that armed one would wait for nothing, or pass for nothing."""
+    node = _open(tmp_path / "data")
+    try:
+        with pytest.raises(ValueError, match=re.escape(refusal)):
+            node._arm_node_failpoint_for_testing(name, action)
+        node._arm_node_failpoint_for_testing("receive.after_tx", action)
+    finally:
+        await node.stop()

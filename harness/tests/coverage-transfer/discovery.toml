@@ -27,33 +27,6 @@ candidates = [
 ]
 note = ""
 
-["test_knocks.py::test_a_knock_welcome_joins_once"]
-area = "discovery"
-why = "not wired"
-status = "covered"
-covered_by = [
-    "runtime/src/node/knocker.rs::an_approved_knocks_welcome_is_joined_on_the_node",
-    "runtime/tests/knock_welcome_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do",
-]
-candidates = [
-    "core/src/group/knock_tests.rs::a_forgotten_knocks_welcome_does_not_join",
-    "core/src/knock.rs::knock_welcome_wrap",
-    "testdata/runtime-knock-welcome.json",
-]
-note = ""
-
-["test_knocks.py::test_a_knock_whose_record_failed_leaves_nothing_and_can_be_sent_again"]
-area = "discovery"
-why = "not wired"
-status = "covered"
-covered_by = ["runtime/tests/knock_send_vectors.rs::the_knockers_knocks_answer_as_the_pythons_do"]
-candidates = [
-    "testdata/knocks.json",
-    "core/src/knock.rs::a_door_key_that_does_not_seal_leaves_nothing_behind",
-    "runtime/src/node/knocks.rs::an_unreadable_ledger_leaves_the_knock_service_unstarted",
-]
-note = ""
-
 ["test_knocks.py::test_a_malicious_relay_cant_get_a_knock_through"]
 area = "discovery"
 why = "not wired"
@@ -70,21 +43,6 @@ candidates = [
 ]
 note = ""
 
-["test_knocks.py::test_a_message_in_the_hidden_window_waits_for_the_agent"]
-area = "discovery"
-why = "not wired"
-status = "covered"
-covered_by = [
-    "runtime/src/node/deliveries/tests.rs::a_hidden_groups_deliveries_wait",
-    "runtime/src/node/knocks.rs::a_welcome_sent_shows_the_group_to_the_agent",
-]
-candidates = [
-    "runtime/src/node/api/group_admin/tests.rs::the_agents_leave_waits_for_the_human_and_hidden_groups_arent_there",
-    "runtime/src/node/deliveries/tests.rs::a_hidden_groups_deliveries_wait",
-    "runtime/src/node/knocks.rs::a_tier_group_is_shown_to_the_tier_agent",
-]
-note = ""
-
 ["test_knocks.py::test_a_rate_limited_welcome_pauses_every_group"]
 area = "discovery"
 why = "not wired"
@@ -97,20 +55,6 @@ candidates = [
     "runtime/src/policy/tests.rs::the_group_rate",
     "core/src/group/knock_tests.rs::a_knock_welcome_into_a_group_with_history_is_refused",
     "runtime/src/node/knocks.rs::a_welcome_sent_shows_the_group_to_the_agent",
-]
-note = ""
-
-["test_knocks.py::test_a_received_knock_is_recorded_once"]
-area = "discovery"
-why = "not wired"
-status = "covered"
-covered_by = [
-    "runtime/tests/knock_owner_vectors.rs::the_owner_receives_and_decides_knocks_as_the_python_does",
-]
-candidates = [
-    "testdata/knocks.json",
-    "harness/tests/test_rust_knocks.py::test_a_knock_queued_offline_goes_once_the_relay_is_back",
-    "core/src/knock.rs::a_knock_opens_and_verifies",
 ]
 note = ""
 
@@ -235,21 +179,6 @@ candidates = [
 ]
 note = ""
 
-["test_knocks.py::test_an_approval_whose_group_wasnt_recorded_can_be_made_again"]
-area = "discovery"
-why = "not wired"
-status = "covered"
-covered_by = [
-    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
-    "runtime/tests/knock_approve_vectors.rs::the_owner_approves_knocks_as_the_python_does",
-]
-candidates = [
-    "runtime/src/node/knocks.rs::a_failed_approval_ends_its_group_after_the_commit",
-    "runtime/tests/knock_approve_vectors.rs::an_approval_that_fails_is_all_or_nothing",
-    "runtime/src/node/api/group_create/tests.rs::a_created_group_is_in_the_core_and_recorded",
-]
-note = ""
-
 ["test_knocks.py::test_an_approved_knock_finishes_after_a_restart"]
 area = "discovery"
 why = "not wired"
@@ -325,29 +254,6 @@ candidates = [
     "runtime/tests/knock_owner_vectors.rs::only_the_humans_proof_rejects_a_knock",
     "runtime/tests/node_api_knocks.rs::only_the_human_reaches_the_claim_routes",
 ]
-note = ""
-
-["test_knocks.py::test_the_welcome_of_an_approval_goes_once"]
-area = "discovery"
-why = "not wired"
-status = "covered"
-covered_by = ["runtime/tests/knock_add_vectors.rs::an_approved_knocks_add_is_the_pythons"]
-candidates = [
-    "runtime/src/node/knocks.rs::a_rules_approval_falls_once_the_rules_dont_count",
-    "harness/tests/test_rust_knocks.py::test_a_knock_queued_offline_goes_once_the_relay_is_back",
-    "runtime/src/node/knocks.rs::a_group_deleted_soon_goes_once_the_host_flushes",
-]
-note = ""
-
-["test_listing.py::test_a_crash_while_publishing_converges_after_a_restart"]
-area = "discovery"
-why = "not wired"
-status = "covered"
-covered_by = [
-    "runtime/tests/listing_rounds_vectors.rs::a_round_goes_as_the_python_round_goes",
-    "runtime/tests/listing_rounds_vectors.rs::a_failed_step_leaves_the_row_as_it_was",
-]
-candidates = []
 note = ""
 
 ["test_listing.py::test_publish_then_withdraw_with_the_agent_token"]

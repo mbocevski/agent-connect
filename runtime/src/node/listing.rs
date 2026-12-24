@@ -239,9 +239,6 @@ pub(crate) struct NodeListingHost<T: Transport + 'static, M: Timer + 'static> {
     transport: Arc<T>,
     rest: Arc<RelayRest<T, M>>,
     events: NodeEvents<T, M>,
-    /// The failpoint a test armed, which fails once.
-    #[cfg(test)]
-    armed: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> NodeListingHost<T, M> {
@@ -297,15 +294,12 @@ where
         Door::generate(&self.rng, expires_at)
     }
 
-    /// The node arms no failpoint; a test may.
+    /// The node's failpoint ([`super::Node::hit`]); none once it stopped.
     fn failpoint(&self, name: &str) -> Result<(), FailpointError> {
-        #[cfg(test)]
-        if self.armed.lock().unwrap().take_if(|a| *a == name).is_some() {
-            return Err(FailpointError(name.into()));
-        }
-        #[cfg(not(test))]
-        let _ = name;
-        Ok(())
+        self.events
+            .node
+            .upgrade()
+            .map_or(Ok(()), |node| node.hit(name))
     }
 
     fn events(&self) -> &dyn Recording {
@@ -426,8 +420,6 @@ where
                 node: Arc::downgrade(self),
                 clock: Arc::clone(&self.clock),
             },
-            #[cfg(test)]
-            armed: std::sync::Mutex::new(None),
         };
         Ok(host)
     }

@@ -363,7 +363,10 @@ async fn a_transient_failure_while_renewing_is_retried() {
     ] {
         let w = world();
         w.publish(NAME).await.unwrap();
-        *w.manager.host().armed.lock().unwrap() = Some(point);
+        w.node
+            .failpoints_for_tests()
+            .arm(point, crate::platform::Action::Error, 1)
+            .unwrap();
         let by = u64::try_from(w.int("next_renewal_at") - w.now()).unwrap();
         w.clock.advance(Duration::from_secs(by));
         let cut = w.manager.step().await;

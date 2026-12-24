@@ -300,7 +300,9 @@ pub trait KnockOwnerHost: Send + Sync {
     ///
     /// The store's.
     fn audit_knock(&self, tx: &mut dyn Tx, audit: &KnockAudit<'_>) -> Result<(), StorageError>;
-    /// The `knock.in_tx` failpoint (`failpoints.hit`), for tests.
+    /// A failpoint (`failpoints.hit`), for tests: `knock.in_tx` and
+    /// `knock.after_tx` around the record of a received knock, and the
+    /// approval's.
     ///
     /// # Errors
     ///
@@ -1025,6 +1027,8 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                 return Err(e);
             }
         };
+        host.failpoint("knock.after_tx")
+            .map_err(|e| emit::stored(StorageError::Backend(e.to_string())))?;
         self.recorded(&msg_id, &request_id, outcome, &capped).await;
         Ok(())
     }

@@ -129,7 +129,7 @@ async fn a_pass_failed_at_its_failpoint_leaves_the_group_until_the_next() {
     let w = World::new();
     w.node.tx(|tx| note(tx, &w.group, true)).unwrap();
     let points = w.node.failpoints_for_tests();
-    points.arm("erase.before_core", Action::Error, 1);
+    points.arm("erase.before_core", Action::Error, 1).unwrap();
     let timer = w.run();
     settle().await;
     assert_eq!(points.fired(), ["erase.before_core"]);
@@ -156,16 +156,16 @@ async fn a_crash_before_the_first_try_leaves_the_note() {
         .unwrap_err();
     assert_eq!(w.noted(), Vec::<String>::new());
     let points = w.node.failpoints_for_tests();
-    points.arm("ended.after_tx", Action::Crash, 1);
+    points.arm("receive.after_tx", Action::Crash, 1).unwrap();
     let crashed = catch_unwind(AssertUnwindSafe(|| {
         w.node.transact(None, |t| {
             t.stored(|tx| tx.execute("DELETE FROM groups", &[]).map(drop))?;
             t.forget_group_later(&w.group);
-            t.failpoints("ended")
+            t.failpoints("receive")
         })
     }));
     assert!(crashed.is_err());
-    assert_eq!(points.fired(), ["ended.after_tx"]);
+    assert_eq!(points.fired(), ["receive.after_tx"]);
     let w = w.restarted();
     assert!(w.held(), "not tried yet");
     assert_eq!(w.noted(), [w.group.as_str()]);

@@ -704,7 +704,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             #[cfg(any(test, feature = "testing"))]
             isolation: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "testing"))]
-            failpoints: crate::platform::ArmedFailpoints::new(),
+            failpoints: crate::platform::ArmedFailpoints::new(crash::POINTS),
             rules_inert_told: std::sync::atomic::AtomicBool::new(false),
             sas: Mutex::new(crate::sas::run::Runs::new()),
             sas_ids: rng(options.testing, "sas-ids")?,

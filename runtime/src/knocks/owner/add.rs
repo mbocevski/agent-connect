@@ -182,7 +182,7 @@ pub async fn after_add<H: KnockOwnerHost + ?Sized>(
             return failed(host, rid, code);
         }
         host.failpoint("knock_add.after_welcome")
-            .map_err(|e| Stop::Error(e.to_string()))?;
+            .map_err(|_| Stop::Transient)?;
         set(&mut payload, "welcome_sent", Json::Bool(true));
         store_payload(host, seq, &payload)?;
     }
