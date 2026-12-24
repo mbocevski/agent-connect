@@ -554,6 +554,15 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         let Some(Json::Array(instances)) = intent.get("instances") else {
             return None;
         };
+        let stored = self
+            .node
+            .outbox_stored(|tx| store::groups::get(tx, group_id))
+            .ok()??;
+        if stored.out_of_sync {
+            // The view it went out of sync with is an old one: the removal
+            // may have landed all the same.
+            return None;
+        }
         let members = App::new(self.node)
             .core(group_id, |_, g| {
                 g.is_active().then(|| g.members()).transpose()
@@ -1945,9 +1954,20 @@ pub(super) mod tests {
 
     /// The relay takes the removal that undoes a join, and this instance can't
     /// merge it: the group is out of sync, and the core's view, which still
-    /// has the joiner, is an old one. The event names nobody.
+    /// has the joiner, is an old one. The event names nobody, whatever its
+    /// code: that of the last try, which finds nothing more to do, is another.
     #[tokio::test]
     async fn a_lost_undo_doesnt_name_the_joiner_the_relay_may_have_removed() {
+        for (refused, code) in [
+            (0, "out_of_sync"),
+            (crate::outbox::MAX_COMMIT_ATTEMPTS - 1, "attempts_exhausted"),
+        ] {
+            undo_lost_after(refused, code).await;
+        }
+    }
+
+    /// The relay refuses `refused` tries, then takes the next, which is lost.
+    async fn undo_lost_after(refused: u32, code: &str) {
         let (_dir, node, group, mut peer) = connected_to_peer().await;
         let own = node.instance().cert().instance_id_hex();
         let members = || App::new(&node).core(&group, |_, g| g.members()).unwrap();
@@ -1968,6 +1988,17 @@ pub(super) mod tests {
             ),
         );
         let relay = async {
+            if refused > 0 {
+                // Ahead of every try, so the next follows at once.
+                write(&node, "UPDATE groups SET epoch = 99");
+            }
+            for _ in 0..refused {
+                let sent = next(&mut peer).await;
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": sent["env"]["msg_id"], "code": "epoch_conflict", "detail": ""}),
+                );
+            }
             let sent = next(&mut peer).await;
             assert_eq!(sent["env"]["kind"], "commit");
             crate::commit::CommitHost::discard_pending_commit(&Committer::new(&node), &group);
@@ -1983,9 +2014,9 @@ pub(super) mod tests {
                 &node,
                 "SELECT data FROM events WHERE type = 'commit_failed'"
             ),
-            [[SqlValue::Text(
-                r#"{"intent": "remove_instances", "code": "out_of_sync"}"#.into()
-            )]]
+            [[SqlValue::Text(format!(
+                r#"{{"intent": "remove_instances", "code": "{code}"}}"#
+            ))]]
         );
     }
 
