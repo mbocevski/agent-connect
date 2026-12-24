@@ -41,6 +41,23 @@ class SchemaTooNewError(RuntimeError):
 class IsolationError(ValueError): ...
 
 @final
+class IdentityKeys:
+    """The keys of the data directory ``data_dir`` with ``keystore`` configured,
+    in the keystore every start of it uses. Opening and reading them writes
+    nothing. Hold the directory's lock. A keystore that fails or can't be told
+    apart is a ``RuntimeError`` in its own words."""
+
+    def __new__(cls, keystore: str, data_dir: str | os.PathLike[str]) -> IdentityKeys: ...
+    @property
+    def kind(self) -> str: ...
+    def identity(self) -> bytes | None: ...
+    def holds(self, name: str) -> bool: ...
+    def db_key_is_missing(self) -> bool: ...
+    def put(self, name: str, secret: bytes) -> None:
+        """Keep the ``identity`` or the ``instance``, once the keystore is
+        recorded in the data directory."""
+
+@final
 class Identity:
     @staticmethod
     def generate() -> Identity: ...

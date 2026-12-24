@@ -11,6 +11,9 @@ import logging
 import os
 import random
 import stat
+import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -263,7 +266,12 @@ def test_the_cli_shows_the_code_once_and_imports_with_a_prompt(
     result = run(write_config(target), "identity", "import", str(out), input=f"{code}\n")
     assert result.exit_code == 0, result.output
     assert code not in result.output  # the prompt doesn't echo it
+    # What to do next, with another instance running and without one.
     assert "invite create --group <group> --replica" in result.stdout
+    assert "If this is your only instance" in result.stdout
+    assert "ask for a new invite to each group" in result.stdout
+    # The file goes only once the first start shows the same identity.
+    assert f"Delete {out} once `agentconnect status` shows this fingerprint" in result.stdout
     assert keys(target).get("identity") == keys(source.data_dir).get("identity")
     assert code not in caplog.text
 
@@ -369,6 +377,23 @@ class PowerCut(BaseException):
     """A crash between two keystore writes."""
 
 
+def failing_writes(before_put: Callable[[str], None]) -> Callable[[Config], Any]:
+    """``provision._open_keys`` with ``before_put`` called before each write."""
+
+    class Keys:
+        def __init__(self, config: Config) -> None:
+            self._keys = ac.IdentityKeys(config.keystore, config.data_dir)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._keys, name)
+
+        def put(self, name: str, secret: bytes) -> None:
+            before_put(name)
+            self._keys.put(name, secret)
+
+    return Keys
+
+
 def test_an_import_cut_between_its_writes_resumes_on_retry(
     source: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -377,18 +402,18 @@ def test_an_import_cut_between_its_writes_resumes_on_retry(
     same export finishes the import instead of refusing it."""
     data, made = exported(source, tmp_path)
     target = config(tmp_path / "replica")
-    real_put = FileKeystore.put
 
-    def cut_before_instance(self: FileKeystore, name: str, value: bytes) -> None:
+    def cut_before_instance(name: str) -> None:
         if name == "instance":
             raise PowerCut
-        real_put(self, name, value)
 
-    monkeypatch.setattr(FileKeystore, "put", cut_before_instance)
+    monkeypatch.setattr(provision, "_open_keys", failing_writes(cut_before_instance))
     with pytest.raises(PowerCut):
         provision.import_identity(target, data, made["code"])
     assert sorted(p.name for p in (target.data_dir / "keys").iterdir()) == ["identity"]
-    monkeypatch.setattr(FileKeystore, "put", real_put)
+    # Recorded already, so the retry and every start use the same keystore.
+    assert (target.data_dir / "keystore-kind").read_text() == "file\n"
+    monkeypatch.undo()
     imported = provision.import_identity(target, data, made["code"])
     instance = ac.Instance.from_secret_bytes(keys(target.data_dir).get("instance") or b"")
     assert instance.instance_id_hex == imported["instance_id"]
@@ -441,7 +466,7 @@ def test_a_data_directory_this_user_cannot_open_is_a_clean_error(
     data, made = exported(source, tmp_path)
     (tmp_path / "file").write_bytes(data)
     closed = tmp_path / "closed"
-    closed.mkdir(mode=0o500)
+    closed.mkdir(mode=0o000)
     cfg = tmp_path / "closed.toml"
     cfg.write_text(
         f'[daemon]\ndata_dir = "{closed / "data"}"\nkeystore = "file"\n', encoding="utf-8"
@@ -466,10 +491,11 @@ def test_a_keystore_write_that_fails_is_a_clean_error(
     data, made = exported(source, tmp_path)
     (tmp_path / "file").write_bytes(data)
 
-    def full(_self: FileKeystore, _name: str, _value: bytes) -> None:
-        raise OSError(28, "No space left on device")
+    def full(_name: str) -> None:
+        msg = "keystore: No space left on device"
+        raise RuntimeError(msg)
 
-    monkeypatch.setattr(FileKeystore, "put", full)
+    monkeypatch.setattr(provision, "_open_keys", failing_writes(full))
     cfg = write_config(tmp_path / "replica")
     result = run(
         cfg, "identity", "import", str(tmp_path / "file"), "--code", made["code"], "--json"
@@ -478,3 +504,149 @@ def test_a_keystore_write_that_fails_is_a_clean_error(
     assert (result.exit_code, error["code"]) == (1, "cannot_write")
     assert "No space" in error["message"]
     assert made["code"] not in result.output
+
+
+# -- one keystore for the import, the export and every start --------------------------
+
+_START = {
+    "daemon": "from agentconnect.cli import app; app(['daemon', 'run', '--config', {config!r}])",
+    "mcp": (
+        "from agentconnect.cli import app; "
+        "app(['mcp', '--data-dir', {data!r}, '--relay', 'ws://127.0.0.1:9'])"
+    ),
+    "sdk": (
+        "import asyncio; from agentconnect_sdk import AgentConnect; "
+        "asyncio.run(AgentConnect.embedded('bot', data_dir={data!r}, "
+        "relay='ws://127.0.0.1:9').start())"
+    ),
+}
+
+
+def without_a_keyring(code: str, tmp_path: Path, input: str = "") -> Any:
+    """Run ``code`` in a session of its own that has no keyring service."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+    env |= {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path / 'no-bus'}", "HOME": str(tmp_path)}
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        input=input,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=env,
+    )
+
+
+def tree(data_dir: Path) -> dict[str, bytes]:
+    """The files of ``data_dir`` but the lock, whose note names its holder."""
+    files = (p for p in data_dir.rglob("*") if p.is_file() and p.name != "daemon.lock")
+    return {str(p.relative_to(data_dir)): p.read_bytes() for p in files}
+
+
+def test_an_import_records_its_keystore(source: Config, tmp_path: Path) -> None:
+    data, made = exported(source, tmp_path)
+    target = config(tmp_path / "replica")
+    provision.import_identity(target, data, made["code"])
+    record = target.data_dir / "keystore-kind"
+    assert (record.read_text(), record.stat().st_mode & 0o777) == ("file\n", 0o600)
+
+
+def test_an_import_goes_into_a_directory_that_holds_only_the_record(
+    source: Config, tmp_path: Path
+) -> None:
+    """What an import cut before its first key leaves: it still counts as new."""
+    data, made = exported(source, tmp_path)
+    target = Config(relay_url="", relay_host="", data_dir=tmp_path / "replica", keystore="file")
+    target.data_dir.mkdir()
+    record = target.data_dir / "keystore-kind"
+    record.write_text("file\n")
+    record.chmod(0o600)
+    imported = provision.import_identity(target, data, made["code"])
+    assert imported["identity"] == made["identity"]
+    assert record.read_text() == "file\n"
+
+
+def test_a_refused_import_records_no_keystore(source: Config, tmp_path: Path) -> None:
+    data, _ = exported(source, tmp_path)
+    target = config(tmp_path / "replica")
+    assert refusal(lambda: provision.import_identity(target, data, "x" * 43)) == "bad_code"
+    assert tree(target.data_dir) == {}
+    assert not (target.data_dir / "keys").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux's keyring can be out of reach")
+@pytest.mark.parametrize("start", ["daemon", "mcp", "sdk"])
+def test_a_start_that_cant_reach_the_imports_keyring_makes_no_identity(
+    tmp_path: Path, start: str
+) -> None:
+    """The import put the keys into the keyring; the start's session has none."""
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    record = data / "keystore-kind"
+    record.write_text("keyring\n")
+    record.chmod(0o600)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[relay]\nurl = "ws://127.0.0.1:9"\n[daemon]\ndata_dir = "{data}"\n', encoding="utf-8"
+    )
+    done = without_a_keyring(_START[start].format(config=str(path), data=str(data)), tmp_path)
+    assert done.returncode != 0
+    assert "keeps its keys in the OS keyring" in done.stderr
+    assert tree(data) == {"keystore-kind": b"keyring\n"}
+    assert not (data / "keys").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux's keyring can be out of reach")
+@pytest.mark.parametrize("command", ["export", "import"])
+def test_export_and_import_follow_the_recorded_keystore(
+    source: Config, tmp_path: Path, command: str
+) -> None:
+    """Neither falls back to key files, where the export would take another
+    identity and the import would make one the next start doesn't see."""
+    file, made = exported(source, tmp_path)
+    (tmp_path / "file").write_bytes(file)
+    data = tmp_path / "data"
+    keys(data).put("identity", keys(source.data_dir).get("identity") or b"")
+    record = data / "keystore-kind"
+    record.write_text("keyring\n")
+    record.chmod(0o600)
+    before = tree(data)
+    path = tmp_path / "config.toml"
+    path.write_text(f'[daemon]\ndata_dir = "{data}"\n', encoding="utf-8")
+    out = tmp_path / "out"
+    args = (
+        ["export", "--out", str(out)] if command == "export" else ["import", str(tmp_path / "file")]
+    )
+    args = ["identity", *args, "--config", str(path), "--json"]
+    code = f"from agentconnect.cli import app; app({args!r})"
+    done = without_a_keyring(code, tmp_path, input=f"{made['code']}\n")
+    error = json.loads(done.stdout)["error"]
+    assert (done.returncode, error["code"]) == (1, "keystore")
+    assert "keeps its keys in the OS keyring" in error["message"]
+    assert tree(data) == before
+    assert not out.exists()
+
+
+def test_an_export_makes_nothing_in_the_data_directory(tmp_path: Path) -> None:
+    missing = config(tmp_path / "missing")
+    assert refusal(lambda: provision.export_identity(missing, tmp_path / "x")) == "no_identity"
+    assert not missing.data_dir.exists()
+    empty = config(tmp_path / "empty")
+    empty.data_dir.mkdir()
+    assert refusal(lambda: provision.export_identity(empty, tmp_path / "x")) == "no_identity"
+    assert [p.name for p in empty.data_dir.iterdir()] == ["daemon.lock"]
+
+
+def test_an_identity_beside_databases_without_their_key_isnt_exported(
+    source: Config, tmp_path: Path
+) -> None:
+    """A start that couldn't reach the real keys made that identity: the
+    export says so rather than save it."""
+    (source.data_dir / "daemon.sqlite3").write_bytes(b"x")
+    out = tmp_path / "id.export"
+    with pytest.raises(ProvisionError, match="isn't in its key files") as e:
+        provision.export_identity(source, out)
+    assert e.value.code == "no_identity"
+    assert not out.exists()
+    keys(source.data_dir).put("db_key", os.urandom(32))
+    provision.export_identity(source, out)

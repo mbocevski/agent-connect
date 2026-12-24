@@ -11,3 +11,6 @@ set -euo pipefail
 printf %s "$KEYRING_PW" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 AC_KEYRING_TEST=1 cargo nextest run -p agentconnect-runtime --locked \
   -E 'test(the_os_keyring_shares_entries_with_the_python_runtime)'
+# An import and a start use the same keystore, whichever sees the keyring.
+AC_KEYRING_TEST=1 AC_KEYRING_TEST_BUS="$DBUS_SESSION_BUS_ADDRESS" \
+  uv run --all-packages pytest -p no:cacheprovider daemon/tests/test_keyring_import.py

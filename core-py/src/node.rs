@@ -55,6 +55,10 @@ use crate::{
     CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError, SchemaTooNewError,
 };
 
+/// What a data directory whose databases have no key is refused with.
+const DB_KEY_GONE: &str = "the database key isn't among the keys: they may be in an OS keyring \
+     that this session can't reach";
+
 mod a2a;
 pub(crate) mod adapters;
 mod calls;
@@ -178,9 +182,7 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
                 ],
             )
         }
-        NodeError::Identity(IdentityError::DbKeyMissing) => {
-            PyValueError::new_err("the database key isn't among the keys")
-        }
+        NodeError::Identity(IdentityError::DbKeyMissing) => PyValueError::new_err(DB_KEY_GONE),
         // What isn't safe, in the Python runtime's words.
         NodeError::Isolation(e) => IsolationError::new_err(e.to_string()),
         NodeError::NoRelay => PyValueError::new_err("the config names no relay"),

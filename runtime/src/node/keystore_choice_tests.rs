@@ -10,9 +10,11 @@ use std::time::Duration;
 use super::{Node, NodeError, Options};
 use crate::config::Config;
 use crate::data_dir::DataDirLock;
-use crate::identity::Seeded;
+use crate::identity::{IdentityError, Seeded};
+use crate::platform::keystore_record::RECORD;
 use crate::platform::{
-    Clock, FakeClock, KeyStore, KeyStoreError, MemoryKeyStore, NativeTransport, TokioTimer,
+    Clock, DirectoryKeys, FakeClock, FileKeyStore, KeyStore, KeyStoreError, MemoryKeyStore,
+    NativeTransport, TokioTimer,
 };
 
 pub(super) type Native = Node<NativeTransport, TokioTimer>;
@@ -202,4 +204,260 @@ async fn the_configured_open_keeps_its_keys_in_the_files_it_was_told_to() {
     let node = open();
     assert_eq!(node.me(), me);
     node.stop().await;
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// What an import leaves: `identity` in one keystore, and no node yet.
+fn put_identity(keys: &dyn KeyStore, seed: u64) -> String {
+    let rng = agentconnect_core::rng::Rng::for_test(&format!("imported/{seed}"));
+    let identity = agentconnect_core::Identity::generate(&rng).unwrap();
+    keys.put("identity", &*identity.secret_bytes()).unwrap();
+    identity.id().clone()
+}
+
+fn imported(
+    dir: &Path,
+    kind: &str,
+    usable: bool,
+    keyring: &Arc<MemoryKeyStore>,
+) -> Result<String, KeyStoreError> {
+    let keys = DirectoryKeys::open_with(kind, dir, usable, &|_| {
+        Ok(Arc::clone(keyring) as Arc<dyn KeyStore>)
+    })?;
+    let store = keys.recorded()?;
+    Ok(put_identity(store.as_ref(), 1))
+}
+
+fn said(refused: &NodeError) -> &str {
+    match refused {
+        NodeError::Keystore(KeyStoreError::Backend(m)) => m,
+        _ => panic!("{refused:?}"),
+    }
+}
+
+/// An import records its keystore, so the first start uses the same one:
+/// imported without a keyring, it starts from the key files when one is there.
+#[tokio::test]
+async fn a_start_after_an_import_without_a_keyring_uses_the_key_files() {
+    for first_config in ["auto", "file"] {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MemoryKeyStore::new());
+        let me = imported(dir.path(), first_config, false, &keyring).unwrap();
+        let node = open(dir.path(), "auto", true, &keyring).unwrap();
+        assert_eq!(node.me(), me);
+        node.stop().await;
+        assert!(keyring.get("identity").unwrap().is_none());
+    }
+}
+
+/// The other way round: imported into the keyring, a start without one is
+/// refused and makes nothing, and one with the keyring is the same identity.
+#[tokio::test]
+async fn a_start_after_an_import_into_the_keyring_needs_the_keyring() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let me = imported(dir.path(), "auto", true, &keyring).unwrap();
+    let refused = open(dir.path(), "auto", false, &keyring).err().unwrap();
+    assert_eq!(said(&refused), crate::platform::open_keystore::KEYRING_GONE);
+    assert_eq!(names(dir.path()), ["daemon.lock", RECORD]);
+    // So is an import cut short, finished in such a session.
+    assert!(imported(dir.path(), "auto", false, &keyring).is_err());
+    assert_eq!(names(dir.path()), ["daemon.lock", RECORD]);
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    assert_eq!(node.me(), me);
+    node.stop().await;
+}
+
+/// Keys without a record: `auto` takes the place that holds the identity,
+/// and a kind that names the other place is refused, with nothing made.
+#[tokio::test]
+async fn without_a_record_the_place_that_holds_the_identity_is_used() {
+    // In key files, with a keyring usable.
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let files = FileKeyStore::open(&dir.path().join("keys")).unwrap();
+    let me = put_identity(&files, 2);
+    let refused = open(dir.path(), "keyring", true, &keyring).err().unwrap();
+    assert!(said(&refused).contains("keeps its keys in key files"));
+    assert!(keyring.get("identity").unwrap().is_none());
+    assert_eq!(names(dir.path()), ["daemon.lock", "keys"]);
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    assert_eq!(node.me(), me);
+    node.stop().await;
+    // In the keyring.
+    let dir = tempfile::tempdir().unwrap();
+    let me = put_identity(keyring.as_ref(), 3);
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    assert_eq!(node.me(), me);
+    node.stop().await;
+    assert!(!has_key_files(dir.path()));
+}
+
+/// An identity in both places and no record: neither is guessed. Naming one
+/// settles it.
+#[tokio::test]
+async fn an_identity_in_both_places_is_refused_until_one_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let files = FileKeyStore::open(&dir.path().join("keys")).unwrap();
+    let (in_files, in_keyring) = (put_identity(&files, 4), put_identity(keyring.as_ref(), 5));
+    assert_ne!(in_files, in_keyring);
+    let refused = open(dir.path(), "auto", true, &keyring).err().unwrap();
+    // Both by their fingerprints, and never a secret.
+    let fingerprint = |keys: &dyn KeyStore| {
+        let secret = keys.get("identity").unwrap().unwrap();
+        agentconnect_core::Identity::from_secret_bytes(secret.as_slice().try_into().unwrap())
+            .fingerprint()
+    };
+    for part in [
+        format!(
+            "the keyring's fingerprint is {}",
+            fingerprint(keyring.as_ref())
+        ),
+        format!("the key files' is {}", fingerprint(&files)),
+        "Set daemon.keystore to \"keyring\" or \"file\" in a config file".to_owned(),
+    ] {
+        assert!(said(&refused).contains(&part), "{refused:?}");
+    }
+    assert_eq!(names(dir.path()), ["daemon.lock", "keys"]);
+    let node = open(dir.path(), "keyring", true, &keyring).unwrap();
+    assert_eq!(node.me(), in_keyring);
+    node.stop().await;
+    // Recorded now: nobody needs to name it again.
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    assert_eq!(node.me(), in_keyring);
+    node.stop().await;
+}
+
+/// A keyring that is there and fails, as a locked one does.
+struct Locked;
+
+impl KeyStore for Locked {
+    fn get(&self, _: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+    fn put(&self, _: &str, _: &[u8]) -> Result<(), KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+    fn put_new(&self, _: &str, _: &[u8]) -> Result<bool, KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+    fn delete(&self, _: &str) -> Result<bool, KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+}
+
+/// A place that can't be read isn't one without an identity: the other place
+/// isn't used instead, and nothing is written.
+#[test]
+fn a_place_that_cant_be_read_is_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileKeyStore::open(&dir.path().join("keys")).unwrap();
+    put_identity(&files, 7);
+    for kind in ["auto", "keyring"] {
+        let refused = DirectoryKeys::open_with(kind, dir.path(), true, &|_| Ok(Arc::new(Locked)));
+        let KeyStoreError::Backend(said) = refused.err().unwrap() else {
+            panic!("{kind}")
+        };
+        assert_eq!(said, "the keyring is locked", "{kind}");
+    }
+    assert_eq!(names(dir.path()), ["keys"]);
+    // `keys` that isn't a directory, with the identity in the keyring.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("keys"), "").unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    put_identity(keyring.as_ref(), 8);
+    let refused = DirectoryKeys::open_with("auto", dir.path(), true, &|_| {
+        Ok(Arc::clone(&keyring) as Arc<dyn KeyStore>)
+    });
+    assert!(refused.is_err());
+    assert_eq!(names(dir.path()), ["keys"]);
+}
+
+/// An import cut after each of its writes goes on in the place it recorded:
+/// refused while the keyring is out of reach, finished once it is back.
+#[tokio::test]
+async fn a_cut_import_goes_on_where_it_began() {
+    for written in 0..=2 {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MemoryKeyStore::new());
+        let look = |usable: bool| {
+            DirectoryKeys::open_with("auto", dir.path(), usable, &|_| {
+                Ok(Arc::clone(&keyring) as Arc<dyn KeyStore>)
+            })
+        };
+        let store = look(true).unwrap().recorded().unwrap();
+        for name in ["identity", "instance"].into_iter().take(written) {
+            store.put(name, b"placeholder").unwrap();
+        }
+        assert_eq!(names(dir.path()), [RECORD]);
+        assert!(look(false).is_err(), "{written}");
+        assert_eq!(names(dir.path()), [RECORD]);
+        let again = look(true).unwrap();
+        assert_eq!(again.kind(), "keyring");
+        assert_eq!(again.get("identity").unwrap().is_some(), written >= 1);
+        assert_eq!(again.get("instance").unwrap().is_some(), written >= 2);
+    }
+}
+
+/// Databases whose key isn't where the start looks: refused before a record,
+/// a key directory or an identity is made. With the keyring back, it opens.
+#[tokio::test]
+async fn databases_without_their_key_get_no_new_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    let me = node.me();
+    node.stop().await;
+    std::fs::remove_file(dir.path().join(RECORD)).unwrap();
+    let before = names(dir.path());
+    for kind in ["auto", "file"] {
+        let refused = open(dir.path(), kind, false, &keyring).err().unwrap();
+        assert!(
+            matches!(refused, NodeError::Identity(IdentityError::DbKeyMissing)),
+            "{refused:?}"
+        );
+        assert_eq!(names(dir.path()), before, "{kind}");
+    }
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    assert_eq!(node.me(), me);
+    node.stop().await;
+}
+
+/// Looking at a directory's keys, as an export does, changes nothing in it.
+#[test]
+fn looking_at_the_keys_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    let look = |kind: &str, usable: bool| {
+        DirectoryKeys::open_with(kind, dir.path(), usable, &|_| {
+            Ok(Arc::clone(&keyring) as Arc<dyn KeyStore>)
+        })
+    };
+    for (kind, usable, picked) in [
+        ("file", true, "file"),
+        ("auto", false, "file"),
+        ("auto", true, "keyring"),
+    ] {
+        let keys = look(kind, usable).unwrap();
+        assert_eq!(keys.kind(), picked);
+        assert!(keys.get("identity").unwrap().is_none());
+    }
+    assert_eq!(names(dir.path()), Vec::<String>::new());
+    // A record made meanwhile is followed: a stale keyring entry of a
+    // directory once at this path isn't taken for its identity.
+    put_identity(keyring.as_ref(), 6);
+    crate::platform::keystore_record::write(dir.path(), "file").unwrap();
+    let keys = look("auto", true).unwrap();
+    assert_eq!(keys.kind(), "file");
+    assert!(keys.get("identity").unwrap().is_none());
+    assert_eq!(names(dir.path()), [RECORD]);
 }

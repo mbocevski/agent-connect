@@ -21,6 +21,10 @@ runtime (a daemon, an embedded agent, an MCP server) holds it, and nothing
 starts on the directory meanwhile. An import cut between its two keystore
 writes (the identity, then the instance) leaves a directory that holds that
 identity and nothing else; importing the same export again finishes it.
+
+The core decides where the keys are, as it does for every start of the data
+directory. An import records its keystore there before it writes a key, so the
+first start uses the same one. An export only reads.
 File errors are :class:`ProvisionError` too, naming the path, so the CLI
 reports them like any other refusal.
 
@@ -40,11 +44,12 @@ from typing import Any
 
 import agentconnect_core as ac
 from agentconnect.config import Config
-from agentconnect.keystore import DataDirLock, DataDirLockedError, Keystore, open_keystore
+from agentconnect.keystore import DataDirLock, DataDirLockedError, KeystoreError
 
 # What makes a data directory an instance already: its keys and databases.
 STATE_KEYS = ("identity", "instance", "db_key")
 STATE_FILES = ("mls.sqlite3", "daemon.sqlite3")
+_PLACES = {"file": "its key files", "keyring": "the OS keyring"}
 ISOLATION_HINT = (
     "in separate-OS-user mode, run `identity export` and `identity import` as the "
     "daemon's OS user (docs/isolation.md)"
@@ -53,8 +58,8 @@ ISOLATION_HINT = (
 EXPORT_WARNING = (
     "Whoever has both this file and the code holds the identity: every host you "
     "import it on can speak as this agent in every group. Carry the code apart "
-    "from the file (not in the same message or folder), import it once, then "
-    "delete the file."
+    "from the file (not in the same message or folder), import it once, and "
+    "delete the file when the import tells you to."
 )
 
 
@@ -119,16 +124,45 @@ def _write_new(path: Path, data: bytes) -> None:
         raise
 
 
-def export_identity(config: Config, out: Path, keystore: Keystore | None = None) -> dict[str, Any]:
+@contextlib.contextmanager
+def _keystore_errors() -> Generator[None]:
+    """The core's keystore failure as :class:`KeystoreError`."""
+    try:
+        yield
+    except RuntimeError as e:
+        raise KeystoreError(str(e).removeprefix("keystore: ")) from None
+
+
+def _open_keys(config: Config) -> ac.IdentityKeys:
+    return ac.IdentityKeys(config.keystore, config.data_dir)
+
+
+def export_identity(config: Config, out: Path) -> dict[str, Any]:
     """Wrap this data directory's identity into ``out``: the file's path,
-    the identity, its fingerprint and the code (to show once)."""
+    the identity, its fingerprint and the code (to show once). Nothing in
+    the data directory changes."""
+    none = ProvisionError("no_identity", f"{config.data_dir} has no identity to export")
+    with _os_errors("data_dir_access", f"can't open the data directory {config.data_dir}"):
+        try:
+            config.data_dir.stat()
+        except FileNotFoundError:
+            raise none from None  # the lock would make the directory
     with _locked(config.data_dir):
-        with _os_errors("data_dir_access", f"can't read the keys in {config.data_dir}"):
-            store = keystore or open_keystore(config.keystore, config.data_dir)
-            secret = store.get("identity")
+        with _keystore_errors():
+            store = _open_keys(config)
+            secret = store.identity()
+            # An identity beside databases it has no key for isn't theirs:
+            # a start that couldn't reach the real keys made it.
+            if store.db_key_is_missing():
+                msg = (
+                    f"the database key of {config.data_dir} isn't in "
+                    f"{_PLACES[store.kind]}, so its identity isn't there either: export it "
+                    "in a session that reaches the OS keyring it is in, or with the "
+                    "version of agentconnect that made the directory"
+                )
+                raise ProvisionError("no_identity", msg)
         if secret is None:
-            msg = f"{config.data_dir} has no identity to export"
-            raise ProvisionError("no_identity", msg)
+            raise none
         identity = ac.Identity.from_secret_bytes(secret)
         file, code = ac.wrap_identity_export(identity)
         _write_new(out, file)
@@ -188,13 +222,16 @@ def _not_empty(config: Config, found: list[str]) -> ProvisionError:
     return ProvisionError("not_empty", msg)
 
 
-def _check_fresh(config: Config, store: Keystore) -> bytes | None:
+def _check_fresh(config: Config) -> tuple[ac.IdentityKeys, bytes | None]:
     """Refuse a data directory that is an instance already, or a copy of one.
     One that holds an identity and nothing else is what an import cut
-    between its writes leaves: its secret is returned, for the caller to
-    resume only an import of that same identity."""
-    found = [name for name in STATE_KEYS if store.get(name) is not None]
-    found += [name for name in STATE_FILES if (config.data_dir / name).exists()]
+    between its writes leaves: its secret is returned with the keys, for the
+    caller to resume only an import of that same identity."""
+    databases = [name for name in STATE_FILES if (config.data_dir / name).exists()]
+    if databases:
+        raise _not_empty(config, databases)
+    store = _open_keys(config)
+    found = [name for name in STATE_KEYS if store.holds(name)]
     keys = config.data_dir / "keys"
     # A dot file is a temporary of a write that was cut (keystore.write_private).
     other_keys = keys.is_dir() and any(
@@ -203,23 +240,23 @@ def _check_fresh(config: Config, store: Keystore) -> bytes | None:
     if other_keys and found in ([], ["identity"]):
         found.append("keys/")
     if found == ["identity"]:
-        return store.get("identity")
+        return store, store.identity()
     if found:
         raise _not_empty(config, found)
-    return None
+    return store, None
 
 
-def import_identity(
-    config: Config, data: bytes, code: str, keystore: Keystore | None = None
-) -> dict[str, Any]:
+def import_identity(config: Config, data: bytes, code: str) -> dict[str, Any]:
     """Open an export into this fresh data directory and create a new
     instance for it: the identity, its fingerprint and the new
     ``instance_id``. A directory that holds the same identity and nothing
     else (an import cut before its second write) is finished."""
     with _locked(config.data_dir):
-        with _os_errors("data_dir_access", f"can't read the keys in {config.data_dir}"):
-            store = keystore or open_keystore(config.keystore, config.data_dir)
-            resumed = _check_fresh(config, store)
+        with (
+            _os_errors("data_dir_access", f"can't read the keys in {config.data_dir}"),
+            _keystore_errors(),
+        ):
+            store, resumed = _check_fresh(config)
         try:
             identity = ac.unwrap_identity_export(data, code)
         except ac.AgentConnectError as e:
@@ -227,10 +264,14 @@ def import_identity(
         if resumed is not None and resumed != identity.secret_bytes():
             raise _not_empty(config, ["identity"])
         instance = identity.create_instance()
-        with _os_errors("cannot_write", f"can't write the keys in {config.data_dir}"):
-            if resumed is None:
-                store.put("identity", identity.secret_bytes())
-            store.put("instance", instance.to_secret_bytes())
+        try:
+            with _keystore_errors():
+                if resumed is None:
+                    store.put("identity", identity.secret_bytes())
+                store.put("instance", instance.to_secret_bytes())
+        except KeystoreError as e:
+            msg = f"can't write the keys in {config.data_dir}: {e}"
+            raise ProvisionError("cannot_write", msg) from None
     return {
         "identity": identity.id,
         "fingerprint": identity.fingerprint,

@@ -213,7 +213,9 @@ root. A release always runs it, on the commit being released.
   socket of its own at `DBUS_SESSION_BUS_ADDRESS`, which refuses every
   connection, and fails the Python test that made one (the first in each process).
   Nothing stands in the way of the macOS Keychain. The keyring's own
-  round trip runs in a job of its own (`AC_KEYRING_TEST=1`).
+  round trip runs in a job of its own (`AC_KEYRING_TEST=1`), and so does an
+  import followed by a start (`daemon/tests/test_keyring_import.py`), whose
+  processes get the address of a keyring made for the test.
 
 ## Determinism
 

@@ -35,6 +35,7 @@ use zeroize::Zeroizing;
 mod discovery;
 mod exit;
 mod json;
+mod keys;
 mod node;
 mod runtime;
 
@@ -2508,6 +2509,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<node::Node>()?;
+    m.add_class::<keys::IdentityKeys>()?;
     m.add_class::<node::DeliveryQueue>()?;
     m.add_class::<node::A2AStore>()?;
     m.add_class::<node::CapabilitiesChanged>()?;
