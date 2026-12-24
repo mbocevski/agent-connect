@@ -110,6 +110,28 @@ def test_a_keystore_that_cant_open_fails_the_node(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("name", ["db_key", "identity", "instance"])
+async def test_a_key_that_cant_be_read_fails_the_node_in_the_keystores_words(
+    tmp_path: Path, name: str
+) -> None:
+    """A keystore that opens and then refuses a key fails the open with its
+    own words, which say what to do, and with no key, file name or path in
+    them. The key is left as it is."""
+    data = tmp_path / "data"
+    node = _open(data)
+    await node.stop()
+    key = data / "keys" / name
+    secret = key.read_bytes()
+    key.chmod(0o644)
+    with pytest.raises(RuntimeError, match=r"^keystore: .*chmod 600") as refused:
+        _open(data)
+    said = str(refused.value)
+    assert str(tmp_path) not in said
+    assert name not in said
+    assert secret.hex() not in said
+    assert key.read_bytes() == secret
+
+
 def _isolated(data: Path, **isolation: Any) -> dict[str, Any]:
     """``_tables`` with the separate-OS-user mode on: agents under a UID that
     isn't this process's, in this process's own group."""

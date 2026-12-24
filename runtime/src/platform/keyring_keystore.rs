@@ -157,11 +157,12 @@ struct Native;
 
 /// What a refused access to an entry says: the Keychain would ask the human
 /// to allow this program to read an entry another program wrote, or to
-/// unlock the Keychain, and nobody can be asked ([`no_prompt`]).
-const ACCESS_REFUSED: &str = "the Keychain would ask before this program reads the entry: \
-     unlock the Keychain if it is locked, or allow this program access in Keychain Access, \
-     or run the daemon once interactively and choose Always Allow \
-     (the daemon configuration guide, Keys)";
+/// unlock the Keychain, and it never gets to ask ([`no_prompt`]). So it
+/// doesn't advise to answer that question.
+const ACCESS_REFUSED: &str = "the Keychain refused this program access to the entry: \
+     unlock the Keychain if it is locked; if another program made these keys, start with \
+     that program, or give this one a data directory of its own \
+     (the daemon configuration guide, The keyring on macOS)";
 
 /// Run a keyring call with the Keychain's prompts off, so a call that
 /// would wait on one fails at once (`errSecInteractionNotAllowed`) rather
