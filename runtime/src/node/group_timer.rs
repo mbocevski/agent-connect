@@ -574,11 +574,14 @@ pub(super) mod tests {
         let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
         let databases = node.databases().unwrap();
         let client = databases.client().lock().unwrap();
-        let rng = Rng::for_test("node/timer leaver");
+        let mut g = client.load_group(&gid).unwrap().unwrap();
+        // Another one in each epoch: several can leave one after the other.
+        let label = format!("node/timer leaver {}", g.epoch());
+        let rng = Rng::for_test(&label);
         let id = Identity::generate(&rng).unwrap();
         let joiner = Client::new(
             MemoryStore::new(),
-            Rng::for_test("node/timer leaver client"),
+            Rng::for_test(&format!("{label} client")),
             id.create_instance(&rng, client.clock()).unwrap(),
             Arc::new(FakeClock::new(Duration::from_hours(482_136))),
         )
@@ -594,7 +597,6 @@ pub(super) mod tests {
         let verified = client
             .verify_join_request(&request, &invite, &request.mailbox_id)
             .unwrap();
-        let mut g = client.load_group(&gid).unwrap().unwrap();
         let out = g.add_member(&client, &verified, &invite, true).unwrap();
         g.confirm_pending_commit(&client, &out.msg_id).unwrap();
         let meta = g.meta().unwrap();

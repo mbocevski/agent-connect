@@ -1533,6 +1533,154 @@ pub(super) mod tests {
         assert_eq!(row(&node, &msg_id)[1], SqlValue::Integer(0), "not sealed");
     }
 
+    /// `times` leaves in a row: each comes just before a seal, and its commit
+    /// just after the next read of the epoch, before the look for a leave.
+    fn leave_before_each_seal(node: &Arc<Memory>, group: &str, times: u32) {
+        let next_leave = Arc::new(Mutex::new(Some(peer_about_to_leave(node, group))));
+        let (weak, gid, leave) = (
+            Arc::downgrade(node),
+            group.to_owned(),
+            Arc::clone(&next_leave),
+        );
+        *lock(&node.outbox.before_seal) = Some(Box::new(move || {
+            if let Some(leave) = lock(&leave).take() {
+                take_leave(&weak.upgrade().unwrap(), &gid, &leave);
+            }
+        }));
+        let (weak, gid) = (Arc::downgrade(node), group.to_owned());
+        let left = std::sync::atomic::AtomicU32::new(times - 1);
+        *lock(&node.outbox.epoch_read) = Some(Box::new(move || {
+            use std::sync::atomic::Ordering::SeqCst;
+            let node = weak.upgrade().unwrap();
+            if App::new(&node).has_pending_proposals(&gid).unwrap() {
+                next_epoch(&node, &gid);
+                if left
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    *lock(&next_leave) = Some(peer_about_to_leave(&node, &gid));
+                }
+            }
+        }));
+    }
+
+    /// Leaves that overtake every seal don't keep the run going for good: the
+    /// last round it has still sends the message, once and in the epoch of
+    /// then. One leave more, and the message is put off, not failed, with the
+    /// envelope that the relay refused before them gone.
+    #[tokio::test]
+    async fn leaves_before_every_seal_put_the_message_off_in_the_end() {
+        // The last leave's commit takes a round too.
+        let most = crate::send::MAX_OVERTAKEN - 2;
+        for (leaves, goes) in [(most, true), (most + 1, false)] {
+            let (_dir, node, group, mut peer) = connected_to_peer().await;
+            let node = Arc::new(node);
+            let msg_id = queue(&node, &group);
+            let mut again = Vec::new();
+            {
+                let run = step(&node);
+                tokio::pin!(run);
+                let mut refused = false;
+                loop {
+                    tokio::select! {
+                        () = &mut run => break,
+                        frame = next(&mut peer) => {
+                            assert_eq!(frame["env"]["msg_id"], msg_id.as_str());
+                            if refused {
+                                again.push(frame["env"]["epoch"].as_u64().unwrap());
+                                say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+                            } else {
+                                refused = true;
+                                next_epoch(&node, &group);
+                                leave_before_each_seal(&node, &group, leaves);
+                                say(&peer, &json!({"t": "error", "msg_id": msg_id, "code": "epoch_conflict", "detail": "", "current_epoch": 9}));
+                            }
+                        }
+                    }
+                }
+            }
+            let failed = query(&node, "SELECT data FROM events WHERE type = 'send_failed'");
+            assert!(failed.is_empty(), "{leaves}: {failed:?}");
+            if goes {
+                let epoch = App::new(&node).epoch(&group).unwrap();
+                assert_eq!(again, [epoch], "{leaves}");
+                assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+                assert!(node.outbox_postponed().is_empty(), "{leaves}");
+            } else {
+                assert_eq!(again, Vec::<u64>::new(), "{leaves}");
+                assert_eq!(
+                    row(&node, &msg_id),
+                    [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
+                    "{leaves}: no envelope kept"
+                );
+                assert_eq!(node.outbox_postponed().len(), 1, "{leaves}");
+            }
+        }
+    }
+
+    /// A grant of the floor that a leave overtakes takes nothing yet: the
+    /// register, its counter and what is told stay as they were. After the
+    /// leave's commit it goes out once, as the new epoch's first write.
+    #[tokio::test]
+    async fn a_leave_just_before_the_seal_takes_no_floor() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        moderated(&node, &group);
+        let node = Arc::new(node);
+        let msg_id = grant(&node, &group);
+        let counter = || {
+            query(
+                &node,
+                "SELECT json_extract(payload, '$.inner.body.counter') FROM outbox \
+                 WHERE kind = 'app'",
+            )
+        };
+        leave_before_the_next_seal(&node, &group);
+        let before = (register(&node), floor_changed(&node), counter());
+        step(&node).await;
+        assert!(App::new(&node).has_pending_proposals(&group).unwrap());
+        assert_eq!(
+            (register(&node), floor_changed(&node), counter()),
+            before,
+            "nothing taken, nothing told"
+        );
+        assert_eq!(
+            row(&node, &msg_id),
+            [SqlValue::Text("queued".into()), SqlValue::Integer(0)]
+        );
+        assert!(node.outbox_postponed().is_empty(), "no backoff");
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        let sent = drained(&node, &mut peer).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["kind"], "commit");
+        assert_eq!(sent[1]["msg_id"], msg_id.as_str());
+        let epoch = App::new(&node).epoch(&group).unwrap();
+        assert_eq!(sent[1]["epoch"], epoch);
+        assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
+        let me = SqlValue::Text(node.me());
+        let (state, writes) = register(&node);
+        assert_eq!(state, [[me.clone(), SqlValue::Text("{}".into())]]);
+        let kinds: Vec<_> = writes.iter().map(|w| &w[..3]).collect();
+        let write = |counter, kind: &str| {
+            [
+                SqlValue::Integer(i64::try_from(epoch).unwrap()),
+                SqlValue::Integer(counter),
+                SqlValue::Text(kind.into()),
+            ]
+        };
+        // The commit's own, for the member that left, and the grant.
+        assert_eq!(kinds, [write(0, "drop"), write(1, "grant")]);
+        assert_eq!(writes[1][3], me);
+        // The commit tells of the moderator that the fixture wrote unheard.
+        let told = query(
+            &node,
+            "SELECT json_extract(data, '$.reason') FROM events \
+             WHERE type = 'floor_changed' ORDER BY rowid",
+        );
+        let why = |reason: &str| [SqlValue::Text(reason.into())];
+        assert_eq!(told, [why("moderator"), why("grant")], "told once");
+    }
+
     /// With nothing queued the worker waits until a row is queued; a store
     /// it can't read at all ends the worker (its supervisor starts it again
     /// after a backoff).
