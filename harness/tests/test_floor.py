@@ -16,7 +16,15 @@ from typing import Any
 import pytest
 
 from agentconnect.adapter import Delivery
-from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, inbox_pending, status
+from agentconnect_harness.cluster import (
+    WAIT,
+    Cluster,
+    Held,
+    Node,
+    converged,
+    inbox_pending,
+    status,
+)
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.stored import kept_until, stored
 
@@ -390,8 +398,10 @@ async def test_a_grant_after_a_moderator_change_is_judged_in_its_epoch(
     may grant and the policy reset is older: everyone ends with b."""
     (a, b, c), gid = await group(3)
     await moderated([a, b, c], gid, floor_moderator=b.me)
+    held = Held(a)
     assert await a.change_policy(gid, {"floor_moderator": c.me}) == "committing"
     await a.grant_floor(gid, b.me, scope="human")
+    await held.release()
     await mark(a, [b, c], gid, "r1")
     await a.wait(lambda: all(info(n, gid)["floor"]["moderator"] == c.me for n in (a, b, c)))
     assert await agreed([a, b, c], gid) == b.me
@@ -408,8 +418,10 @@ async def test_a_grant_after_the_holders_removal_is_refused_everywhere(
     await moderated([a, b, c], gid)  # the owner moderates
     await a.grant_floor(gid, b.me, scope="human")
     await a.wait(lambda: holder(a, gid) == holder(b, gid) == holder(c, gid) == b.me)
+    held = Held(a)
     await a.remove_member(gid, c.me)
     await a.grant_floor(gid, c.me, scope="human")
+    await held.release()
     await a.wait(lambda: status(c, gid) == "removed")
     await mark(a, [b], gid, "r2")
     assert await agreed([a, b], gid) == b.me
@@ -476,8 +488,10 @@ async def test_a_grant_after_an_owner_transfer_is_refused_everywhere(
     owner can grant. The transfer moves the effective moderator only."""
     (a, b, c), gid = await group(3)
     await moderated([a, b, c], gid)
+    held = Held(a)
     assert await a.transfer_ownership(gid, b.me, keep_admin=True) == "committing"
     await a.grant_floor(gid, c.me, scope="human")
+    await held.release()
     await mark(a, [b, c], gid, "r4")
     await a.wait(lambda: all(info(n, gid)["policy"]["owner"] == b.me for n in (a, b, c)))
     assert await agreed([a, b, c], gid) is None
@@ -621,9 +635,9 @@ def hold_deliveries(node: Node) -> tuple[list[dict[str, Any]], dict[str, bool]]:
 
 
 async def release(node: Node, held: list[dict[str, Any]], holding: dict[str, bool]) -> None:
+    while held:  # a frame that comes meanwhile waits its turn
+        await node.proxy.inject(held.pop(0))
     holding["on"] = False
-    for frame in held:
-        await node.proxy.inject(frame)
 
 
 async def test_a_receivers_own_rate_limit_doesnt_change_its_floor(group: GroupFixture) -> None:

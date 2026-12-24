@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from agentconnect.keystore import FileKeystore
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.cluster import WAIT, Cluster, Held, Node, advance_until
 from agentconnect_harness.limits import HOP_MEMORY_SECS, INVITE_WARNING, JOIN_CLOSED_GRACE_SECS
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.rust_node import ApiCallError
@@ -51,8 +51,11 @@ async def test_two_concurrent_redemptions_of_a_single_use_link(
     c = await cluster.node("c")
     invite = await a.create_invite(gid, max_uses=1)
     invite_id = invite["invite_id"]
-    # The legitimate joiner and a link thief redeem it at the same time.
+    # The legitimate joiner and a link thief redeem it at the same time: both
+    # requests are out before the owner hears of either.
+    held = Held(a)
     await asyncio.gather(b.accept_invite(invite["url"]), c.accept_invite(invite["url"]))
+    await held.release()
     await a.wait(lambda: len(member_ids(a, gid)) == 2)
     winner, loser = (b, c) if b.me in member_ids(a, gid) else (c, b)
     won = winner.me
