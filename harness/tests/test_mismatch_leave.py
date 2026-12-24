@@ -545,7 +545,7 @@ async def test_a_commit_the_policy_forbids_isnt_followed(cluster: Cluster) -> No
 
 
 async def test_a_rejoin_ends_the_leave_and_isnt_left(cluster: Cluster, group: GroupFixture) -> None:
-    (a, _b, c), gid = await group(3)
+    (a, b, c), gid = await group(3)
     held = Held(a)
     await _leave(c, gid, "mismatch")
     await c.wait(lambda: held.has("proposal"))
@@ -557,11 +557,17 @@ async def test_a_rejoin_ends_the_leave_and_isnt_left(cluster: Cluster, group: Gr
     await c.accept_invite(url, rejoin=gid)
     await c.wait(lambda: (c.group_info(gid) or {}).get("status") == "active")
     assert _leave_state(c, gid) is None
-    await cluster.advance(DAY + 1)
-    await c.idle()
-    assert _lists(a, gid, c), "the new membership stays"
-    await a.send(gid, {"text": "welcome back"}, to=[c.me])
-    assert await c.wait_texts(gid, 1) == ["welcome back"]
+    # Past the leave's limit, and past the others' waits after it. A message
+    # each way has everyone act on what the timers did before the next look.
+    for n, secs in enumerate((DAY + 1, 20, DAY)):
+        await cluster.advance(secs)
+        for sender, others in ((a, (b, c)), (c, (a, b))):
+            text = f"round {n} from {sender.me}"
+            await sender.send(gid, {"text": text}, to=["*"])
+            for node in others:
+                await node.wait(lambda node=node, text=text: text in node.adapter.texts(gid))
+        assert all(_lists(node, gid, c) for node in (a, b, c)), "the new membership stays"
+        assert _leave_state(c, gid) is None
 
 
 async def test_the_owners_leave_after_its_hand_over_is_tried_again(
