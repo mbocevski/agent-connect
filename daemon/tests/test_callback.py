@@ -179,6 +179,28 @@ async def test_events_go_on_after_the_queue_fails_and_none_is_handed_over_twice(
     assert BODY_TEXT not in logs
 
 
+async def test_a_second_start_keeps_the_worker_and_a_stop_needs_none(
+    fake_clock: FakeClock, rng: random.Random
+) -> None:
+    def send(*_a: object, **_k: object) -> Any:
+        return asyncio.sleep(0, "x")
+
+    never_started = adapter(Recorder(), fake_clock, rng)
+    await never_started.close()
+    rec = Recorder()
+    a = adapter(rec, fake_clock, rng)
+    a.bind_events(FlakyQueue())
+    await a.on_outbound(send)
+    worker = a._worker
+    await a.on_outbound(send)
+    assert a._worker is worker
+    await a.on_event(GROUP, Event("member_joined", "g1", {"n": 1}, "e1"))
+    a.open()
+    await until(lambda: bool(rec.events))
+    await a.close()
+    assert [e["event_id"] for e in rec.events] == ["e1"]
+
+
 async def test_an_event_worker_that_dies_is_logged_and_replaced(
     fake_clock: FakeClock, rng: random.Random, capfd: pytest.CaptureFixture[str]
 ) -> None:

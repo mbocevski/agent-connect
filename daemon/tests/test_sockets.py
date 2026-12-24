@@ -57,6 +57,17 @@ def test_the_short_directory_is_private_and_checked(
         prepare_bind_dir(mapped)
 
 
+def test_a_file_in_the_place_of_the_short_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agentconnect.sockets.SHORT_ROOT", tmp_path)
+    mapped = bind_path(long_path(tmp_path))
+    mapped.parent.write_bytes(b"")
+    mapped.parent.chmod(0o700)  # the directory's own mode
+    with pytest.raises(SocketPathError, match="a file"):
+        prepare_bind_dir(mapped)
+
+
 def test_isolation_refuses_a_socket_path_over_the_limit(tmp_path: Path) -> None:
     agent_dir = tmp_path / ("a" * 120)
     cfg = Config(
