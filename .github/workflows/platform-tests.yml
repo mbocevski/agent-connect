@@ -111,6 +111,13 @@ jobs:
         if: matrix.suite == 'python'
         continue-on-error: true
         run: uv run --all-packages python scripts/keychain_probe.py
+      # An import, then a start by the daemon's runtime, the MCP server and the
+      # SDK, on the login Keychain: the start finds the identity imported.
+      - name: Import and start on the Keychain (macOS)
+        if: matrix.suite == 'python' && runner.os == 'macOS'
+        env:
+          AC_KEYRING_TEST: "1"
+        run: uv run --all-packages pytest -p no:cacheprovider daemon/tests/test_keyring_import.py
       # The Rust runtime's keyring keystore and the Python runtime's share the
       # login Keychain's entries: each reads what the other wrote (the probe
       # above showed the Keychain usable on a hosted runner, no unlock needed).

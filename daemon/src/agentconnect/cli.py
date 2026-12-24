@@ -464,7 +464,11 @@ def identity_import(
         typer.echo(f"instance     {made['instance_id']} (new)")
         typer.echo("")
         typer.echo(_NEXT_STEPS)
-        typer.echo("Delete the export file now that it is imported.")
+        typer.echo("")
+        typer.echo(
+            f"Delete {file} once `agentconnect status` shows this fingerprint after the "
+            "first start. Until then keep the file: without the code nobody can open it."
+        )
 
 
 # -- groups and invites ------------------------------------------------------------

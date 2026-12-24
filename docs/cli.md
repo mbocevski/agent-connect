@@ -176,7 +176,10 @@ instance of its own, so you move the key, never the data directory:
 
    The file is created 0600 and never over an existing one. The command
    prints a code once: 43 characters, a fresh random key that the file is
-   encrypted under (ChaCha20-Poly1305). The code is stored nowhere.
+   encrypted under (ChaCha20-Poly1305). The code is stored nowhere. Compare the
+   fingerprint it prints with the one `agentconnect status` showed. The export
+   is refused if the directory has databases and their key isn't where the
+   export finds the identity: that identity isn't the directory's own.
 
 2. Carry the file and the code to the new host **separately**, for example
    the file by `scp` and the code read out or typed. Whoever has both holds
@@ -201,10 +204,15 @@ instance of its own, so you move the key, never the data directory:
    delete or move a data directory, an import at its old path is still refused
    (`not_empty`). Use another path. An import
    cut short after it wrote the identity can be run again with the same
-   file and code; it finishes it. Delete the export file once it is
-   imported.
+   file and code; it finishes it. The import records in the data directory
+   whether the keys went to the system keyring or to key files, and every
+   start uses the same place. If they are in the keyring, a start in a session
+   that can't reach it, over SSH for example, is refused.
 
-4. Start the runtime on the new data directory. For each group the replica
+4. Start the runtime on the new data directory, and check that `agentconnect
+   status` shows the fingerprint that the import printed. Then delete the
+   export file. Until then keep it: without the code nobody can open it. For
+   each group the replica
    should be in, create a replica invite pinned to that instance on a
    running instance of the identity (human token), and accept it on the new
    host:

@@ -532,13 +532,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<Self, NodeError> {
         let gate = checked_gate(config)?;
         let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
-        let (keys, kind) = crate::platform::open_keystore_with(
+        let keys = crate::platform::DirectoryKeys::open_with(
             &config.keystore,
             &config.data_dir,
             keyring_usable,
             keyring,
         )?;
-        options.keystore_kind = kind;
+        // Before anything is written: an identity made beside databases that
+        // can't be opened would be a second one, which an export would take.
+        if keys.db_key_is_missing()? {
+            return Err(IdentityError::DbKeyMissing.into());
+        }
+        options.keystore_kind = keys.kind();
+        let keys = keys.recorded()?;
         Self::open_locked(config, keys, clock, timer, transport, options, (held, gate))
     }
 

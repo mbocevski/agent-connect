@@ -6,7 +6,7 @@
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 use std::path::Path;
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::keystore::KeyStoreError;
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
@@ -24,6 +24,13 @@ pub const KEYRING: &str = "keyring";
 pub const KEYRING_GONE: &str = "this data directory keeps its keys in the OS keyring, and no OS \
      keyring is usable now: unlock or start it (a Secret Service on the session's D-Bus, or the \
      login Keychain) and start again; the node won't start a new identity in key files";
+
+/// What a data directory with no record is refused with when both places
+/// hold an identity: neither is guessed.
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub const IN_BOTH: &str = "both the OS keyring and the key files in keys/ hold an identity for this \
+     data directory, and it has no record of which one is its own: set daemon.keystore to keyring \
+     or file to name it, and compare the fingerprint";
 
 /// The keystore `kind` opens when a keyring is usable or not, as
 /// `open_keystore` picks it: `file` is the key files; `keyring` the OS
@@ -71,21 +78,8 @@ pub fn resolve_keystore(
     let Some(recorded) = recorded else {
         return picked;
     };
-    let named = |k: &str| {
-        if k == KEYRING {
-            "the OS keyring"
-        } else {
-            "key files"
-        }
-    };
     match kind {
-        "file" | "keyring" if kind != recorded => {
-            return Err(KeyStoreError::Backend(format!(
-                "daemon.keystore is {kind}, but this data directory keeps its keys in {}: \
-                 set daemon.keystore to {recorded} or auto",
-                named(recorded)
-            )));
-        }
+        "file" | "keyring" if kind != recorded => return Err(another_place(kind, recorded)),
         "auto" | "file" | "keyring" => {}
         _ => return picked,
     }
@@ -93,6 +87,176 @@ pub fn resolve_keystore(
         return Err(KeyStoreError::Backend(KEYRING_GONE.into()));
     }
     Ok(recorded)
+}
+
+/// `kind` is configured, but the keys are in the keystore `actual`.
+fn another_place(kind: &str, actual: &str) -> KeyStoreError {
+    KeyStoreError::Backend(format!(
+        "daemon.keystore is {kind}, but this data directory keeps its keys in {}: \
+         set daemon.keystore to {actual} or auto",
+        named(actual)
+    ))
+}
+
+fn named(kind: &str) -> &'static str {
+    if kind == KEYRING {
+        "the OS keyring"
+    } else {
+        "key files"
+    }
+}
+
+/// A data directory's keys, in the one keystore that every start, import and
+/// export of it uses. Opening them decides which, and writes nothing.
+///
+/// The recorded keystore ([`resolve_keystore`]) is used. Without a record,
+/// it is the one that holds the directory's identity already, and
+/// [`pick_keystore`]'s choice when none does: never one that is empty while
+/// the identity is in the other, where a start would make a second one.
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+pub struct DirectoryKeys {
+    data_dir: std::path::PathBuf,
+    kind: &'static str,
+    recorded: bool,
+    /// The store, or `None` for key files whose directory isn't made yet.
+    found: Option<Arc<dyn KeyStore>>,
+    /// The store once [`DirectoryKeys::recorded`] opened it for writing.
+    writable: OnceLock<Arc<dyn KeyStore>>,
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+impl std::fmt::Debug for DirectoryKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DirectoryKeys({})", self.kind)
+    }
+}
+
+#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
+impl DirectoryKeys {
+    /// The keys of `data_dir` with `kind` configured. Call it holding the
+    /// data directory's lock.
+    ///
+    /// # Errors
+    ///
+    /// [`resolve_keystore`]'s refusals; an identity in both places; a `kind` whose place has
+    /// no identity while the other one has; and a keystore's own failure.
+    pub fn open(kind: &str, data_dir: &Path) -> Result<Self, KeyStoreError> {
+        let usable = usable_for(kind, keyring_usable);
+        Self::open_with(kind, data_dir, usable, &|dir| {
+            Ok(Arc::new(KeyringKeyStore::open(dir)?))
+        })
+    }
+
+    /// [`DirectoryKeys::open`] with whether a keyring is usable, and how one
+    /// is opened, given: the tests' seam for a keyring that comes and goes.
+    pub(crate) fn open_with(
+        kind: &str,
+        data_dir: &Path,
+        keyring_usable: bool,
+        keyring: OpenKeyring<'_>,
+    ) -> Result<Self, KeyStoreError> {
+        let recorded = super::keystore_record::read(data_dir)?;
+        let picked = resolve_keystore(kind, recorded, keyring_usable)?;
+        let files = || -> Result<Option<Arc<dyn KeyStore>>, KeyStoreError> {
+            let dir = data_dir.join("keys");
+            // Opening it would make it.
+            match std::fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Ok(Some(Arc::new(FileKeyStore::open(&dir)?))),
+            }
+        };
+        let has_identity = |store: &Option<Arc<dyn KeyStore>>| match store {
+            Some(store) => Ok(store.get(crate::identity::IDENTITY)?.is_some()),
+            None => Ok::<_, KeyStoreError>(false),
+        };
+        let (kind, found) = if recorded.is_some() || kind == FILE {
+            // `file` never asks for a keyring, not even to look into it.
+            let found = if picked == KEYRING {
+                Some(keyring(data_dir)?)
+            } else {
+                files()?
+            };
+            (picked, found)
+        } else {
+            let in_files = files()?;
+            let in_keyring = if keyring_usable {
+                Some(keyring(data_dir)?)
+            } else {
+                None
+            };
+            match (has_identity(&in_keyring)?, has_identity(&in_files)?) {
+                (true, true) if kind == "auto" => {
+                    return Err(KeyStoreError::Backend(IN_BOTH.into()));
+                }
+                (false, true) if kind == KEYRING => return Err(another_place(kind, FILE)),
+                (false, true) => (FILE, in_files),
+                _ if picked == KEYRING => (KEYRING, in_keyring),
+                _ => (FILE, in_files),
+            }
+        };
+        Ok(Self {
+            data_dir: data_dir.to_owned(),
+            kind,
+            recorded: recorded.is_some(),
+            found,
+            writable: OnceLock::new(),
+        })
+    }
+
+    /// Where the keys are: [`FILE`] or [`KEYRING`].
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// The secret kept under `name`, if any. It writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The keystore's failure.
+    pub fn get(&self, name: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, KeyStoreError> {
+        match self.writable.get().or(self.found.as_ref()) {
+            Some(store) => store.get(name),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether a database of the directory has content while its key isn't
+    /// among these keys: they aren't the directory's own, or not all of them.
+    ///
+    /// # Errors
+    ///
+    /// The keystore's failure.
+    pub fn db_key_is_missing(&self) -> Result<bool, KeyStoreError> {
+        let has_content = [crate::data_dir::MLS_DB, crate::data_dir::DAEMON_DB]
+            .iter()
+            .any(|db| std::fs::metadata(self.data_dir.join(db)).is_ok_and(|m| m.len() > 0));
+        Ok(has_content && self.get(crate::identity::DB_KEY)?.is_none())
+    }
+
+    /// The keystore to write to. Its kind is recorded first, before any key
+    /// is made in it, so whatever comes next finds the same one; temporary
+    /// key files a crash left are removed.
+    ///
+    /// # Errors
+    ///
+    /// The record couldn't be written, or the keystore didn't open.
+    pub fn recorded(&self) -> Result<Arc<dyn KeyStore>, KeyStoreError> {
+        if let Some(store) = self.writable.get() {
+            return Ok(Arc::clone(store));
+        }
+        let store: Arc<dyn KeyStore> = if let (Some(store), KEYRING) = (&self.found, self.kind) {
+            Arc::clone(store)
+        } else {
+            let store = FileKeyStore::open(&self.data_dir.join("keys"))?;
+            store.remove_leftovers();
+            Arc::new(store)
+        };
+        if !self.recorded {
+            super::keystore_record::write(&self.data_dir, self.kind)?;
+        }
+        Ok(Arc::clone(self.writable.get_or_init(|| store)))
+    }
 }
 
 /// Open the keystore `kind` names for the data directory `data_dir`
@@ -114,10 +278,8 @@ pub fn open_keystore(
     kind: &str,
     data_dir: &Path,
 ) -> Result<(Arc<dyn KeyStore>, &'static str), KeyStoreError> {
-    let usable = usable_for(kind, keyring_usable);
-    open_keystore_with(kind, data_dir, usable, &|dir| {
-        Ok(Arc::new(KeyringKeyStore::open(dir)?))
-    })
+    let keys = DirectoryKeys::open(kind, data_dir)?;
+    Ok((keys.recorded()?, keys.kind()))
 }
 
 /// Whether a keyring is usable, as `usable` says, for a node whose config
@@ -132,30 +294,6 @@ pub(crate) fn usable_for(kind: &str, usable: impl FnOnce() -> bool) -> bool {
 /// A keyring opener: the store for a data directory.
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
 pub(crate) type OpenKeyring<'a> = &'a dyn Fn(&Path) -> Result<Arc<dyn KeyStore>, KeyStoreError>;
-
-/// [`open_keystore`] with whether a keyring is usable, and how one is
-/// opened, given: the tests' seam for a keyring that comes and goes.
-#[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn open_keystore_with(
-    kind: &str,
-    data_dir: &Path,
-    keyring_usable: bool,
-    keyring: OpenKeyring<'_>,
-) -> Result<(Arc<dyn KeyStore>, &'static str), KeyStoreError> {
-    let recorded = super::keystore_record::read(data_dir)?;
-    let picked = resolve_keystore(kind, recorded, keyring_usable)?;
-    let store: Arc<dyn KeyStore> = if picked == KEYRING {
-        keyring(data_dir)?
-    } else {
-        let store = FileKeyStore::open(&data_dir.join("keys"))?;
-        store.remove_leftovers();
-        Arc::new(store)
-    };
-    if recorded.is_none() {
-        super::keystore_record::write(data_dir, picked)?;
-    }
-    Ok((store, picked))
-}
 
 #[cfg(test)]
 mod tests {
