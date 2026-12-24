@@ -311,11 +311,101 @@ async fn an_identity_in_both_places_is_refused_until_one_is_named() {
     let (in_files, in_keyring) = (put_identity(&files, 4), put_identity(keyring.as_ref(), 5));
     assert_ne!(in_files, in_keyring);
     let refused = open(dir.path(), "auto", true, &keyring).err().unwrap();
-    assert_eq!(said(&refused), crate::platform::open_keystore::IN_BOTH);
+    // Both by their fingerprints, and never a secret.
+    let fingerprint = |keys: &dyn KeyStore| {
+        let secret = keys.get("identity").unwrap().unwrap();
+        agentconnect_core::Identity::from_secret_bytes(secret.as_slice().try_into().unwrap())
+            .fingerprint()
+    };
+    for part in [
+        format!(
+            "the keyring's fingerprint is {}",
+            fingerprint(keyring.as_ref())
+        ),
+        format!("the key files' is {}", fingerprint(&files)),
+        "AC_KEYSTORE=keyring or AC_KEYSTORE=file".to_owned(),
+    ] {
+        assert!(said(&refused).contains(&part), "{refused:?}");
+    }
     assert_eq!(names(dir.path()), ["daemon.lock", "keys"]);
     let node = open(dir.path(), "keyring", true, &keyring).unwrap();
     assert_eq!(node.me(), in_keyring);
     node.stop().await;
+    // Recorded now: nobody needs to name it again.
+    let node = open(dir.path(), "auto", true, &keyring).unwrap();
+    assert_eq!(node.me(), in_keyring);
+    node.stop().await;
+}
+
+/// A keyring that is there and fails, as a locked one does.
+struct Locked;
+
+impl KeyStore for Locked {
+    fn get(&self, _: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+    fn put(&self, _: &str, _: &[u8]) -> Result<(), KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+    fn put_new(&self, _: &str, _: &[u8]) -> Result<bool, KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+    fn delete(&self, _: &str) -> Result<bool, KeyStoreError> {
+        Err(KeyStoreError::Backend("the keyring is locked".into()))
+    }
+}
+
+/// A place that can't be read isn't one without an identity: the other place
+/// isn't used instead, and nothing is written.
+#[test]
+fn a_place_that_cant_be_read_is_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileKeyStore::open(&dir.path().join("keys")).unwrap();
+    put_identity(&files, 7);
+    for kind in ["auto", "keyring"] {
+        let refused = DirectoryKeys::open_with(kind, dir.path(), true, &|_| Ok(Arc::new(Locked)));
+        let KeyStoreError::Backend(said) = refused.err().unwrap() else {
+            panic!("{kind}")
+        };
+        assert_eq!(said, "the keyring is locked", "{kind}");
+    }
+    assert_eq!(names(dir.path()), ["keys"]);
+    // `keys` that isn't a directory, with the identity in the keyring.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("keys"), "").unwrap();
+    let keyring = Arc::new(MemoryKeyStore::new());
+    put_identity(keyring.as_ref(), 8);
+    let refused = DirectoryKeys::open_with("auto", dir.path(), true, &|_| {
+        Ok(Arc::clone(&keyring) as Arc<dyn KeyStore>)
+    });
+    assert!(refused.is_err());
+    assert_eq!(names(dir.path()), ["keys"]);
+}
+
+/// An import cut after each of its writes goes on in the place it recorded:
+/// refused while the keyring is out of reach, finished once it is back.
+#[tokio::test]
+async fn a_cut_import_goes_on_where_it_began() {
+    for written in 0..=2 {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MemoryKeyStore::new());
+        let look = |usable: bool| {
+            DirectoryKeys::open_with("auto", dir.path(), usable, &|_| {
+                Ok(Arc::clone(&keyring) as Arc<dyn KeyStore>)
+            })
+        };
+        let store = look(true).unwrap().recorded().unwrap();
+        for name in ["identity", "instance"].into_iter().take(written) {
+            store.put(name, b"placeholder").unwrap();
+        }
+        assert_eq!(names(dir.path()), [RECORD]);
+        assert!(look(false).is_err(), "{written}");
+        assert_eq!(names(dir.path()), [RECORD]);
+        let again = look(true).unwrap();
+        assert_eq!(again.kind(), "keyring");
+        assert_eq!(again.get("identity").unwrap().is_some(), written >= 1);
+        assert_eq!(again.get("instance").unwrap().is_some(), written >= 2);
+    }
 }
 
 /// Databases whose key isn't where the start looks: refused before a record,

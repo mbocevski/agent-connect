@@ -25,12 +25,17 @@ pub const KEYRING_GONE: &str = "this data directory keeps its keys in the OS key
      keyring is usable now: unlock or start it (a Secret Service on the session's D-Bus, or the \
      login Keychain) and start again; the node won't start a new identity in key files";
 
-/// What a data directory with no record is refused with when both places
-/// hold an identity: neither is guessed.
+/// The refusal of a data directory that has no record while both places hold
+/// an identity: neither is guessed. It names both by their fingerprints.
 #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-pub const IN_BOTH: &str = "both the OS keyring and the key files in keys/ hold an identity for this \
-     data directory, and it has no record of which one is its own: set daemon.keystore to keyring \
-     or file to name it, and compare the fingerprint";
+fn in_both(in_keyring: &str, in_files: &str) -> KeyStoreError {
+    KeyStoreError::Backend(format!(
+        "the OS keyring and the key files in keys/ each hold an identity for this data directory, \
+         and it has no record of which one is its own: the keyring's fingerprint is {in_keyring}, \
+         the key files' is {in_files}. Set AC_KEYSTORE=keyring or AC_KEYSTORE=file to name the \
+         right one; the next start records it"
+    ))
+}
 
 /// The keystore `kind` opens when a keyring is usable or not, as
 /// `open_keystore` picks it: `file` is the key files; `keyring` the OS
@@ -165,9 +170,14 @@ impl DirectoryKeys {
                 _ => Ok(Some(Arc::new(FileKeyStore::open(&dir)?))),
             }
         };
-        let has_identity = |store: &Option<Arc<dyn KeyStore>>| match store {
-            Some(store) => Ok(store.get(crate::identity::IDENTITY)?.is_some()),
-            None => Ok::<_, KeyStoreError>(false),
+        // A keystore that fails is the error, never one without an identity.
+        let identity = |store: &Option<Arc<dyn KeyStore>>| match store {
+            Some(store) => store.get(crate::identity::IDENTITY),
+            None => Ok(None),
+        };
+        let fingerprint = |secret: &[u8]| match secret.try_into() {
+            Ok(secret) => agentconnect_core::Identity::from_secret_bytes(secret).fingerprint(),
+            Err(_) => "not readable".to_owned(),
         };
         let (kind, found) = if recorded.is_some() || kind == FILE {
             // `file` never asks for a keyring, not even to look into it.
@@ -184,12 +194,12 @@ impl DirectoryKeys {
             } else {
                 None
             };
-            match (has_identity(&in_keyring)?, has_identity(&in_files)?) {
-                (true, true) if kind == "auto" => {
-                    return Err(KeyStoreError::Backend(IN_BOTH.into()));
+            match (identity(&in_keyring)?, identity(&in_files)?) {
+                (Some(ring), Some(file)) if kind == "auto" => {
+                    return Err(in_both(&fingerprint(&ring), &fingerprint(&file)));
                 }
-                (false, true) if kind == KEYRING => return Err(another_place(kind, FILE)),
-                (false, true) => (FILE, in_files),
+                (None, Some(_)) if kind == KEYRING => return Err(another_place(kind, FILE)),
+                (None, Some(_)) => (FILE, in_files),
                 _ if picked == KEYRING => (KEYRING, in_keyring),
                 _ => (FILE, in_files),
             }

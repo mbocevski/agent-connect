@@ -118,6 +118,7 @@ def start(kind: str, data: Path, config: str, *, keyring: bool) -> Any:
 
 def exported(data: Path, config: str) -> str:
     out = data.parent / "out"
+    out.unlink(missing_ok=True)
     done = run(_CLI, "identity", "export", "--out", str(out), "--config", config, "--json")
     assert done.returncode == 0, done.stdout + done.stderr
     return str(json.loads(done.stdout)["identity"])
@@ -153,3 +154,28 @@ def test_an_import_into_key_files_starts_from_them(data: Path, kind: str) -> Non
     assert done.returncode == 0, done.stderr
     assert exported(data, config) == identity
     assert in_the_keyring(data, "k.get('identity') is None") == "True"
+
+
+def test_keys_of_an_earlier_directory_at_the_path_arent_exported(data: Path) -> None:
+    """The keyring's entries belong to the path and outlive a directory that
+    was deleted: a new one there in key files is exported as itself."""
+    config = write_config(data)
+    old = import_new(data, config, keyring=True)
+    for left in data.iterdir():
+        left.unlink()
+    new = import_new(data, write_config(data, "file"), keyring=True)
+    assert new != old
+    assert exported(data, write_config(data)) == new
+
+
+def test_pythons_keyring_settings_choose_nothing(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The variable that turns Python's `keyring` off for the import only."""
+    config = write_config(data)
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+    identity = import_new(data, config, keyring=True)
+    monkeypatch.delenv("PYTHON_KEYRING_BACKEND")
+    done = start("daemon", data, config, keyring=True)
+    assert done.returncode == 0, done.stderr
+    assert exported(data, config) == identity

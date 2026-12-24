@@ -180,6 +180,9 @@ instance of its own, so you move the key, never the data directory:
    fingerprint it prints with the one `agentconnect status` showed. The export
    is refused if the directory has databases and their key isn't where the
    export finds the identity: that identity isn't the directory's own.
+   AgentConnect reads the Secret Service on Linux and the Keychain on macOS.
+   If 0.1.x kept your keys in another store, such as KWallet, export with the
+   version that made the directory.
 
 2. Carry the file and the code to the new host **separately**, for example
    the file by `scp` and the code read out or typed. Whoever has both holds

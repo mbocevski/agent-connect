@@ -551,6 +551,21 @@ def test_an_import_records_its_keystore(source: Config, tmp_path: Path) -> None:
     assert (record.read_text(), record.stat().st_mode & 0o777) == ("file\n", 0o600)
 
 
+def test_an_import_goes_into_a_directory_that_holds_only_the_record(
+    source: Config, tmp_path: Path
+) -> None:
+    """What an import cut before its first key leaves: it still counts as new."""
+    data, made = exported(source, tmp_path)
+    target = Config(relay_url="", relay_host="", data_dir=tmp_path / "replica", keystore="file")
+    target.data_dir.mkdir()
+    record = target.data_dir / "keystore-kind"
+    record.write_text("file\n")
+    record.chmod(0o600)
+    imported = provision.import_identity(target, data, made["code"])
+    assert imported["identity"] == made["identity"]
+    assert record.read_text() == "file\n"
+
+
 def test_a_refused_import_records_no_keystore(source: Config, tmp_path: Path) -> None:
     data, _ = exported(source, tmp_path)
     target = config(tmp_path / "replica")
