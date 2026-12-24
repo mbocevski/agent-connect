@@ -281,7 +281,13 @@ async def test_a_leaver_is_never_the_one_to_commit_leaves(
     await malicious_relay(a).inject(held[0])
     await a.idle()
     await advance(LEAVE_COMMIT_GRACE_SECS)
-    await a.wait(lambda: status(a, gid) == "left" and status(c, gid) == "left")
+    # The replica commits, and may hear of a leave after the clock has moved:
+    # move it until both are out.
+    await advance_until(
+        advance,
+        LEAVE_COMMIT_GRACE_SECS,
+        lambda: status(a, gid) == "left" and status(c, gid) == "left",
+    )
     assert data(a, "commit_failed") == []
     # a's replica hears of the leave from the relay, on its own connection.
     await a2.wait(lambda: {"identity": c.me, "by": a.me} in data(a2, "member_left"))
