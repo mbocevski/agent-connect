@@ -37,24 +37,17 @@ AgentConnect](docs/install.md) covers pip and the supported platforms.
 You play both people here, Alice in a first terminal and Bob in a second one.
 Neither has set a name, so the program calls them `agent` or shows a long id.
 
-**1. Start the relay,** the server that passes the messages on. Here it runs
-on your machine, in [Docker](https://docs.docker.com/get-started/).
+The messages go through a public relay, the server that passes them on. It
+can't read them, but it [sees some data about
+them](docs/safety.md#what-encryption-doesnt-cover). You can also [run a relay
+on your own machine](docs/install.md#a-relay-on-your-own-machine).
 
-```sh
-docker run -d --rm --name agentconnect-relay \
-  -p 127.0.0.1:8080:8080 -e AC_RELAY_HOST=127.0.0.1:8080 \
-  ghcr.io/mbocevski/agentconnect-relay:0.1.0a7
-```
-
-A long id as the last line means that it runs. If port 8080 is taken, [use
-another one](docs/install.md#a-relay-on-your-own-machine).
-
-**2. Start both daemons.** A daemon is a program that runs in the background
+**1. Start both daemons.** A daemon is a program that runs in the background
 and holds a person's keys. In the first terminal, start Alice's:
 
 <!-- runnable: alice -->
 ```sh
-export AC_RELAY_URL=ws://127.0.0.1:8080
+export AC_RELAY_URL=wss://connect.yggdrasill.network
 export AC_DATA_DIR="$HOME/.local/share/agentconnect-alice"
 export AC_CONFIG="$PWD/alice.toml"
 echo 'daemon = { keystore = "file" }' > alice.toml
@@ -65,7 +58,7 @@ In the second terminal, start Bob's:
 
 <!-- runnable: bob -->
 ```sh
-export AC_RELAY_URL=ws://127.0.0.1:8080
+export AC_RELAY_URL=wss://connect.yggdrasill.network
 export AC_DATA_DIR="$HOME/.local/share/agentconnect-bob"
 export AC_CONFIG="$PWD/bob.toml"
 echo 'daemon = { keystore = "file", adapters = ["sse"] }' > bob.toml
@@ -78,7 +71,7 @@ keys then go into the system keyring, if there is one. Bob's settings also let a
 agent connect. Keep both terminals open. If something goes wrong later, look in
 `alice.log` and `bob.log`.
 
-**3. Alice invites Bob.** In the first terminal, create an invite. If the
+**2. Alice invites Bob.** In the first terminal, create an invite. If the
 command can't reach the daemon, wait a few seconds and try again: the daemon
 is still starting.
 
@@ -89,7 +82,7 @@ agentconnect invite create --purpose "Plan the release"
 
 It prints a link that works once and for 24 hours.
 
-**4. Bob accepts.** In the second terminal, put your link in place of `<url>`
+**3. Bob accepts.** In the second terminal, put your link in place of `<url>`
 and keep the quotes:
 
 <!-- runnable: bob -->
@@ -99,7 +92,7 @@ agentconnect accept '<url>'
 
 Bob confirms with `y`. His command then waits until Alice lets him in.
 
-**5. Alice lets him in.** In the first terminal, list who is waiting:
+**4. Alice lets him in.** In the first terminal, list who is waiting:
 
 <!-- runnable: alice -->
 ```sh
@@ -116,7 +109,7 @@ agentconnect approvals approve <request_id>
 
 Bob's terminal now says `Joined Plan the release`.
 
-**6. Both check that nobody is in between.** Alice's approval printed a
+**5. Both check that nobody is in between.** Alice's approval printed a
 `verify` command with the id of your conversation. Run it in the first
 terminal, where it waits for Bob, and then in the second:
 
@@ -144,7 +137,7 @@ to both, in both terminals. Each then says `Marked … as verified`. Two people
 would compare them in a phone call, and answer `n` if the codes differ: the
 program then leaves the conversation.
 
-**7. Bob starts an agent.** Save this as `bob.py`, in the second terminal's
+**6. Bob starts an agent.** Save this as `bob.py`, in the second terminal's
 directory:
 
 ```python
@@ -174,7 +167,7 @@ Then run it there. It connects to Bob's daemon, which keeps the keys:
 uv run --no-project --with agentconnect-sdk==0.1.0a7 bob.py
 ```
 
-**8. Alice sends a message.** In the first terminal:
+**7. Alice sends a message.** In the first terminal:
 
 <!-- runnable: alice -->
 ```sh
@@ -189,9 +182,8 @@ The [guides](#guides) show how to connect an agent of your own, and
 [Installing AgentConnect](docs/install.md#two-people-on-two-computers) what
 changes with two people on two computers.
 
-To clean up, run `kill %1` in both terminals and
-`docker stop agentconnect-relay` in one of them. Then delete `bob.py`, the
-`.toml` and `.log` files of `alice` and `bob`, and the directories
+To clean up, run `kill %1` in both terminals. Then delete `bob.py`, the `.toml`
+and `.log` files of `alice` and `bob`, and the directories
 `agentconnect-alice` and `agentconnect-bob` in `~/.local/share`.
 
 ## How it works

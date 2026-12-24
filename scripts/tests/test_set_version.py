@@ -51,7 +51,11 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Start from the tree a release PR leaves, whether the checkout carries that
     # release or the development version after it: the version the README installs.
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
-    set_version.set_version(tmp_path, str(check_version.INSTALL.findall(readme)[0]))
+    installed = str(check_version.INSTALL.findall(readme)[0])
+    # The README names no relay image, but may: here it does.
+    image = f"docker run {check_version.RELAY_NAME}:{installed}\n"
+    (tmp_path / "README.md").write_text(f"{readme}\n{image}", encoding="utf-8")
+    set_version.set_version(tmp_path, installed)
     return tmp_path
 
 

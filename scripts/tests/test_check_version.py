@@ -127,6 +127,11 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(check_version, "ROOT", tmp_path)
     # Whatever the checkout carries (a release or the development version after
     # it), the tests start from the tree a release PR leaves: RELEASE everywhere.
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    installed = check_version.INSTALL.findall(readme)[0]
+    # The README names no relay image, but may: here it does.
+    image = f"docker run {check_version.RELAY_NAME}:{installed}\n"
+    (tmp_path / "README.md").write_text(f"{readme}\n{image}", encoding="utf-8")
     set_version.set_version(tmp_path, RELEASE)
     return tmp_path
 
@@ -237,13 +242,12 @@ def test_a_readme_that_runs_another_relay_image_is_refused(
     assert f"README.md runs {other}, expected {ours}" in check_version.problems(v)
 
 
-def test_a_readme_that_runs_no_relay_image_is_refused(tree: Path) -> None:
+def test_a_readme_may_run_no_relay_image(tree: Path) -> None:
     v = _version()
     readme = tree / "README.md"
     lines = readme.read_text(encoding="utf-8").splitlines(keepends=True)
     readme.write_text("".join(x for x in lines if "/agentconnect-relay:" not in x), "utf-8")
-    found = check_version.problems(v)
-    assert found == [f"README.md doesn't run ghcr.io/mbocevski/agentconnect-relay:{v}"]
+    assert check_version.problems(v) == []
 
 
 def test_the_readme_must_install_a_version_below_the_dev_version(tree: Path) -> None:
