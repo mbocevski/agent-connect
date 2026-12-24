@@ -38,6 +38,9 @@ def _load_set_version() -> ModuleType:
 
 set_version = _load_set_version()
 REPO = Path(__file__).resolve().parents[2]
+# The release that `tree` carries. The versions in these tests are chosen around
+# it, so they hold whatever version the checkout is at.
+RELEASE = "0.1.0a7"
 FILES = [
     "Cargo.toml",
     "README.md",
@@ -123,10 +126,8 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         shutil.copy(REPO / rel, tmp_path / rel)
     monkeypatch.setattr(check_version, "ROOT", tmp_path)
     # Whatever the checkout carries (a release or the development version after
-    # it), the tests start from the tree a release PR leaves: the version the
-    # README installs, everywhere.
-    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
-    set_version.set_version(tmp_path, str(check_version.INSTALL.findall(readme)[0]))
+    # it), the tests start from the tree a release PR leaves: RELEASE everywhere.
+    set_version.set_version(tmp_path, RELEASE)
     return tmp_path
 
 
