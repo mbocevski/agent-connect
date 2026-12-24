@@ -151,7 +151,8 @@ work on the data directory itself, and only the CLI offers them
 
 Names, purposes and inviter names come from peers or the link and are not
 authenticated. Human output strips control characters from them; JSON output
-returns them as sent.
+returns them as sent, and writes those characters as `\uXXXX` escapes, so a
+JSON parser gets the original text.
 
 ## Provisioning a replica
 

@@ -22,6 +22,7 @@ BOB = "ac:v0:bob"
 ME = "ac:v0:me"
 SAS = {"decimal": "1234-5678-9012", "emoji_indices": [0, 1, 2, 3, 4, 5, 6]}
 BIDI = chr(0x202E)  # right-to-left override
+UNSAFE = "\x7f" + chr(0x9B) + BIDI  # DEL, a C1 control, a format character
 URL = "https://relay.example/i/abc#v=0&s=xyz"  # not a secret: a fixture
 
 
@@ -1163,6 +1164,20 @@ def test_clean_strips_control_characters() -> None:
     assert cli_support.clean("a\x1b[31mb" + BIDI + "c\n") == "a?[31mb?c?"
 
 
+def test_json_output_escapes_control_characters_and_keeps_the_value(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    value = {"Zoë 東京 🎉" + BIDI: ["a" + UNSAFE, "\ud800", chr(0xE0001)]}
+    cli_support.emit_json(value)
+    cli_support.emit_error(cli_support.CliError("relay", "b" + UNSAFE), as_json=True)
+    out = capsys.readouterr().out
+    assert not [c for c in UNSAFE + "\ud800" + chr(0xE0001) if c in out]
+    assert "Zoë 東京 🎉" in out
+    shown, error = map(json.loads, out.splitlines())
+    assert shown == value
+    assert error["error"]["message"] == "b" + UNSAFE
+
+
 def test_a_preview_shows_every_member_of_a_part() -> None:
     part = {"kind": "text", "text": "hello", "data": {"cmd": "ls"}, "extra": "seen"}
     shown = "\n".join(cli._preview_lines({"body": {"parts": [part]}}))
@@ -1843,6 +1858,39 @@ def test_peer_strings_are_printed_without_control_sequences(held: Fake) -> None:
         out = held.run(*args).output
         assert "\x1b" not in out, args
         assert "\x07" not in out, args
+
+
+def test_json_output_escapes_a_peers_message_and_keeps_its_text(held: Fake) -> None:
+    text = "Zoë" + UNSAFE
+    item = HELD_ITEM | {"sender": "ac:v0:" + UNSAFE}
+    held.routes["GET /v0/approvals"] = {"approvals": [], "messages": [item]}
+    held.routes["GET /v0/approvals/messages/h1"] = CONTENT | {"body": {"parts": [{"text": text}]}}
+    held.routes["POST /v0/approvals/messages/h1/approve"] = {
+        "hold_id": "h1",
+        "group_id": GID,
+        "status": "approved",
+    }
+    entry = {k: ROW[k] for k in ("seq", "group_id", "at", "direction", "sender", "msg_id")}
+    entry |= {"kind": "a2a.message", "inner": {"body": {"parts": [{"text": text}]}}}
+    held.routes[f"GET /v0/groups/{GID}/transcript?after=0"] = {
+        "transcript": [entry],
+        "untrusted": True,
+    }
+    outputs = [
+        held.run(*args, "--json")
+        for args in (
+            ("approvals", "list"),
+            ("approvals", "approve", "h1", "--yes"),
+            ("transcript", GID),
+        )
+    ]
+    for result in outputs:
+        assert result.exit_code == 0
+        assert not [c for c in UNSAFE if c in result.output]
+    listed, _, shown = outputs
+    assert json.loads(listed.stdout)["messages"] == [item]
+    assert "Zoë" in shown.stdout
+    assert json.loads(shown.stdout)["transcript"] == [entry]
 
 
 RULE = {

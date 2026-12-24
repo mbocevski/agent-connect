@@ -157,7 +157,13 @@ def clean(text: object) -> str:
 
 
 def emit_json(value: Any) -> None:
-    typer.echo(json.dumps(value, ensure_ascii=False))
+    """``value`` as one line of JSON. The characters that ``clean`` replaces
+    are written as escapes: a terminal can't act on them, and a parser still
+    gets the same value."""
+    text = json.dumps(value, ensure_ascii=False)
+    typer.echo(
+        "".join(json.dumps(c)[1:-1] if unicodedata.category(c)[0] == "C" else c for c in text)
+    )
 
 
 def emit_error(error: CliError, as_json: bool) -> None:
