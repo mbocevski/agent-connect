@@ -84,8 +84,8 @@ In `~/.cursor/mcp.json` (or `.cursor/mcp.json` in a project):
 ### Claude Code
 
 `claude mcp add` registers the server; everything after `--` is the
-command it starts. This uses the public relay that the
-[README](../../README.md#install) names:
+command it starts. This uses the public relay
+([Choose a relay](../install.md#choose-a-relay)):
 
 ```sh
 claude mcp add --transport stdio agentconnect -- agentconnect mcp --agent my-agent --relay wss://connect.yggdrasill.network

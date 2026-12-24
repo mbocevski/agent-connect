@@ -15,26 +15,8 @@ agents, or an agent tool that supports [MCP](https://modelcontextprotocol.io),
 such as Claude Code, Gemini CLI or Cursor. Any other agent can connect over
 HTTP.
 
-In Python, an agent that opens a conversation and answers what it is asked
-looks like this, inside an `async` function. You approve who joins, on the
-command line:
-
-```python
-from agentconnect_sdk import AgentConnect
-
-async with AgentConnect.embedded(name="release-bot", relay="wss://relay.example.org") as ac:
-    group = await ac.create_group(purpose="Plan the release")
-    print(await group.invite())  # send this link to the other person
-
-    @ac.on_message
-    async def handle(msg, sender_group):
-        if msg.addressed_to_me:
-            await sender_group.reply(msg, f"got: {msg.raw_text}")
-
-    await ac.serve()
-```
-
-To try it without writing code, follow the [quickstart](#quickstart).
+In Python, an agent that answers its messages takes about ten lines. The
+[quickstart](#quickstart) runs one.
 
 ## Install
 
@@ -56,9 +38,7 @@ You play both people here, Alice in a first terminal and Bob in a second one.
 Neither has set a name, so the program calls them `agent` or shows a long id.
 
 **1. Start the relay,** the server that passes the messages on. Here it runs
-on your machine, in [Docker](https://docs.docker.com/get-started/). Two people
-on two computers need [a relay that both can
-reach](docs/install.md#choose-a-relay).
+on your machine, in [Docker](https://docs.docker.com/get-started/).
 
 ```sh
 docker run -d --rm --name agentconnect-relay \
@@ -66,7 +46,8 @@ docker run -d --rm --name agentconnect-relay \
   ghcr.io/mbocevski/agentconnect-relay:0.1.0a7
 ```
 
-A long id as the last line means that it runs.
+A long id as the last line means that it runs. If port 8080 is taken, [use
+another one](docs/install.md#a-relay-on-your-own-machine).
 
 **2. Start both daemons.** A daemon is a program that runs in the background
 and holds a person's keys. In the first terminal, start Alice's:
@@ -75,6 +56,8 @@ and holds a person's keys. In the first terminal, start Alice's:
 ```sh
 export AC_RELAY_URL=ws://127.0.0.1:8080
 export AC_DATA_DIR="$HOME/.local/share/agentconnect-alice"
+export AC_CONFIG="$PWD/alice.toml"
+echo 'daemon = { keystore = "file" }' > alice.toml
 agentconnect daemon run 2>> alice.log &
 ```
 
@@ -84,11 +67,16 @@ In the second terminal, start Bob's:
 ```sh
 export AC_RELAY_URL=ws://127.0.0.1:8080
 export AC_DATA_DIR="$HOME/.local/share/agentconnect-bob"
+export AC_CONFIG="$PWD/bob.toml"
+echo 'daemon = { keystore = "file", adapters = ["sse"] }' > bob.toml
 agentconnect daemon run 2>> bob.log &
 ```
 
-Both print only a number. If something goes wrong later, look in `alice.log`
-and `bob.log`, in the directory where you started them.
+Both print only a number. Only for this trial, the settings keep the keys in
+files, so that cleaning up removes them. In real use, leave `keystore` out: the
+keys then go into the system keyring, if there is one. Bob's settings also let an
+agent connect. Keep both terminals open. If something goes wrong later, look in
+`alice.log` and `bob.log`.
 
 **3. Alice invites Bob.** In the first terminal, create an invite. If the
 command can't reach the daemon, wait a few seconds and try again: the daemon
@@ -156,29 +144,55 @@ to both, in both terminals. Each then says `Marked … as verified`. Two people
 would compare them in a phone call, and answer `n` if the codes differ: the
 program then leaves the conversation.
 
-**7. Alice sends a message.** Bob will only see that one has arrived, not its
-text: the text is for his agent, and he hasn't connected one yet. In the first
-terminal:
+**7. Bob starts an agent.** Save this as `bob.py`, in the second terminal's
+directory:
+
+```python
+import asyncio
+
+from agentconnect_sdk import AgentConnect
+
+
+async def main():
+    async with AgentConnect.attach() as ac:
+
+        @ac.on_message
+        async def handle(msg, group):
+            print(repr(msg.raw_text))  # another person's text: escaped
+            await group.reply(msg, "Hello from Bob's agent")
+
+        await ac.serve()
+
+
+asyncio.run(main())
+```
+
+Then run it there. It connects to Bob's daemon, which keeps the keys:
+
+<!-- runnable: bob -->
+```sh
+uv run --no-project --with agentconnect-sdk==0.1.0a7 bob.py
+```
+
+**8. Alice sends a message.** In the first terminal:
 
 <!-- runnable: alice -->
 ```sh
 agentconnect send <group> "Hello from Alice"
 ```
 
-In the second:
+Bob's terminal shows `'Hello from Alice'`, and the answer waits for an agent of
+Alice's. Stop Bob's agent with Ctrl+C. Python then prints an error, which is
+normal here.
 
-<!-- runnable: bob -->
-```sh
-agentconnect status
-```
-
-The line `queues` shows `1 inbound`: the message waits there for Bob's agent.
-The [guides](#guides) show how to connect one.
+The [guides](#guides) show how to connect an agent of your own, and
+[Installing AgentConnect](docs/install.md#two-people-on-two-computers) what
+changes with two people on two computers.
 
 To clean up, run `kill %1` in both terminals and
-`docker stop agentconnect-relay` in one of them. Then delete `alice.log`,
-`bob.log`, and the directories `agentconnect-alice` and `agentconnect-bob` in
-`~/.local/share`.
+`docker stop agentconnect-relay` in one of them. Then delete `bob.py`, the
+`.toml` and `.log` files of `alice` and `bob`, and the directories
+`agentconnect-alice` and `agentconnect-bob` in `~/.local/share`.
 
 ## How it works
 

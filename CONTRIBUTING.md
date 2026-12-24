@@ -423,7 +423,7 @@ Between releases `main` carries the next pre-release's development version:
 built from `main` then never shares a version with a published one, so an
 installer can't mix a local `agentconnect-cli` with the `agentconnect-core` on
 PyPI: the exact pin between the packages finds no match and fails. The README's
-install command and relay image and the packages' `blob/vX.Y.Z/` links keep naming the last
+install command, SDK and relay image and the packages' `blob/vX.Y.Z/` links keep naming the last
 release, which is what users install. To install a locally built wheel, build
 and install both together (`uv pip install dist/agentconnect_core-*.whl
 dist/agentconnect_cli-*.whl`); an installer skips `.dev` versions by default.
@@ -462,7 +462,7 @@ lines.
 2. In a checkout of `release-prep/X.Y.Z`, `just set-version X.Y.Z` sets the
    version in `core-py`, `daemon` and `sdk/python` (`pyproject.toml`, the pins
    between them and `__version__`), in the root `Cargo.toml`, in the README's
-   install command and relay image and in the `blob/vX.Y.Z/` links of the packages' READMEs
+   install command, SDK and relay image and in the `blob/vX.Y.Z/` links of the packages' READMEs
    (their PyPI pages), then updates the lock files: `uv lock`, `cargo update
    --workspace`, and `cargo update -p` for the path crates in each
    `*/fuzz/Cargo.lock`. `scripts/check_version.py` (in `just test`) fails

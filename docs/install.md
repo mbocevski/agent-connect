@@ -89,13 +89,33 @@ To try AgentConnect without anyone else's relay, run one in docker. Take the
 version that the README names:
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -e AC_RELAY_HOST=127.0.0.1:8080 \
+docker run -d --rm --name agentconnect-relay \
+  -p 127.0.0.1:8080:8080 -e AC_RELAY_HOST=127.0.0.1:8080 \
   ghcr.io/mbocevski/agentconnect-relay:<version>
 ```
+
+It runs in the background until `docker stop agentconnect-relay`. If port 8080
+is taken, use another one in three places, for example
+`-p 127.0.0.1:8081:8080`, `AC_RELAY_HOST=127.0.0.1:8081` and the relay's URL
+`ws://127.0.0.1:8081`.
 
 From a checkout, `just setup` and then `just relay` do the same
 ([CONTRIBUTING.md](../CONTRIBUTING.md)). Then use `ws://127.0.0.1:8080` as the
 relay's URL. A plain `ws://` address is accepted for the same machine only.
+
+### Two people on two computers
+
+The README's quickstart also works between two people, each in one terminal of
+their own computer. Skip the step that starts a relay, and give both daemons the
+same `AC_RELAY_URL`, a `wss://` address that both can reach. Don't skip
+the fingerprint check: before Bob accepts, he runs `agentconnect status` and
+notes the `fingerprint` line. He reads it to Alice on a call, and she compares it
+with the one in her list before she approves. Compare the short code on the call
+too.
+
+To keep using it afterwards, leave `keystore = "file"` out from the start: the
+daemon then uses the system keyring, if there is one. A daemon started in a
+terminal with `&` can end when the terminal closes.
 
 ## Upgrades
 

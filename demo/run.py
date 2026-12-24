@@ -440,7 +440,7 @@ def one_to_one(dep: Deployment, run_id: str) -> OneToOne:
     dep.wait_log("agent-b", "TASK_STATE_INPUT_REQUIRED")
     dep.wait_log("agent-b", " input: ")
     dep.wait_log("agent-a", "continued:")
-    dep.wait_log("agent-b", "TASK_STATE_COMPLETED: 'Deploying v0.1 to")
+    dep.wait_log("agent-b", "TASK_STATE_COMPLETED': 'Deploying v0.1 to")
 
     say("Host B goes offline; A's agent sends; B comes back and the message arrives")
     dep.compose("stop", "agent-b", "daemon-b")

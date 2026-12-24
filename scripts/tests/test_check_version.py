@@ -140,7 +140,7 @@ def test_a_copy_of_the_tree_passes(tree: Path) -> None:
 
 def test_another_version_fails_everywhere(tree: Path) -> None:
     found = check_version.problems("9.9.9")
-    assert len(found) == 13, found
+    assert len(found) == 14, found
 
 
 # --- development versions ----------------------------------------------------
@@ -410,6 +410,8 @@ def test_tagged_asks_git_for_the_tag(tmp_path: Path, monkeypatch: pytest.MonkeyP
             "README.md",
         ),
         ("README.md", "agentconnect-relay:{v}\n", "agentconnect-relay:0.0.1\n", "0.0.1"),
+        ("README.md", "agentconnect-sdk=={v} ", "agentconnect-sdk==0.0.1 ", "sdk==0.0.1"),
+        ("README.md", "--with agentconnect-sdk=={v} ", "--with agentconnect-sdk ", "--with"),
         ("README.md", "agentconnect-relay:{v}\n", "agentconnect-relay:latest\n", "latest"),
         ("daemon/README.md", "/blob/v{v}/SPEC.md", "/blob/main/SPEC.md", "'main'"),
         (

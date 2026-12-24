@@ -124,11 +124,11 @@ def attach(ac: AgentConnect, model: Model) -> None:
     @ac.on_task
     async def task(msg: Message, group: Group) -> None:
         state = str((msg.a2a.get("status") or {}).get("state", ""))
-        task_id = str(msg.a2a.get("taskId", ""))[:8]
+        task_id = repr(str(msg.a2a.get("taskId", ""))[:8])
         if msg.event == "task_artifact":
             log(f"task {task_id} artifact: {msg.raw_text[:QUOTE]!r}")
             return
-        log(f"task {task_id} {state}: {msg.raw_text[:QUOTE]!r}")
+        log(f"task {task_id} {state!r}: {msg.raw_text[:QUOTE]!r}")
         if msg.addressed_to_me and state == TaskState.INPUT_REQUIRED:
             reply = await model(msg.framed_text())
             log(f"task {task_id} input: {reply[:QUOTE]!r}")
