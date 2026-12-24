@@ -1,1 +1,0 @@
-- Release wheels of `agentconnect-core` no longer export the bindings made for tests: the constructors that take a seed (guessable keys), the settable clock, the failpoints and the forced panic. A normal install did not call them, but code in the host process could.

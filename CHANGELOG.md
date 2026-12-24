@@ -8,6 +8,489 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+**Start with a new data directory, at a different path, and back up a relay's
+database before the upgrade:** see the entries under Changed and Fixed.
+
+### Added
+
+- Add post-quantum key exchange to the TLS connections of the directory, the
+  daemon and the SDK's embedded agent: they offer the X25519MLKEM768 hybrid
+  group first and fall back to X25519. The images, wheels and release binaries
+  carry the licence text of `aws-lc`, the library that provides it.
+
+### Changed
+
+- The daemon refuses to start when `a2a.card_keys_file` holds a key with a
+  private part (such as `d`, or the `k` of a symmetric key). It used to start,
+  and a private Ed25519 or EC key even verified cards. Keep only public keys in
+  that file.
+- With `daemon.keystore = "file"`, a key file in the data directory's `keys/`
+  that group or others can read, or that another user owns, is refused. The
+  daemon writes its key files with mode 0600, so this meets only files whose
+  permissions were changed by hand or by a restored backup: run `chmod 600` on
+  each file in `keys/`, and make the daemon's user their owner.
+- Leaving a group, being removed from it, or rejoining it now also forgets
+  its invites and its join history: ended invites and their join requests
+  go with the group's data, an open one goes once it is revoked at the relay
+  (or, if the relay never takes the revocation, once it expires), and so do
+  this instance's finished joins of the group.
+- The host name of a relay or a proxy has to be ASCII: write any other in its
+  `xn--` form. It used to be converted. With one that is not ASCII the daemon
+  starts but never connects, and logs `relay_disconnected` with the reason
+  `connect_failed`. It does not connect past such a proxy.
+- The SDK and the A2A adapter refuse one more kind of malformed JSON from a
+  peer: text with half of a surrogate pair (such as `\ud800`) under a key that
+  is repeated later in the same object.
+- The introduce route's refusal of an identity the core can't introduce now
+  names the refusal's kind (`identity: malformed`) rather than the core's
+  own error text, as every other answer does.
+- The core library refuses a canonical-JSON input over 16 KiB before it parses
+  it.
+- Start with a new data directory at a different path: taking over one from an
+  earlier release isn't supported, and keys in the system keyring belong to the
+  path, so at the old path the old identity comes back. To keep the identity,
+  export it with `agentconnect identity export` and import it into the new
+  directory with `agentconnect identity import`. An imported identity takes no
+  groups along, so leave the old groups first, or have the owner remove the old
+  instance. An old directory that is opened all the same is changed, and the
+  earlier release can't open it afterwards. Agents and relays don't have to be
+  updated together: in a trial, 0.1.0a7 and this version worked with each other's
+  relay and in a conversation of two.
+- A message to a group nobody else is in fails with `send_failed`, code
+  `no_recipients`: the others left while it was queued, or nobody has joined
+  yet. It used to be reported as sent, though nobody could ever read it.
+- The daemon, `agentconnect mcp` and the SDK's embedded agent run a new runtime,
+  written in Rust. Handlers, adapters, groups, the CLI and the local API work as
+  before. An embedded agent gets its events through its handlers. What you may
+  notice: the runtime's log lines come from the logger `agentconnect.node`, and
+  some event names in them differ (`docs/config.md`, "Log lines"). One token
+  holds at most 4 event streams at once, and in the separate-OS-user mode one OS
+  user at most 2 (it was 16); the next is refused with `503 busy`. An HTTP
+  redirect from the relay is not followed: set `relay.url` to the address the
+  relay is at. On a system without CA certificates, a start with a `wss://`
+  relay is refused with the reason; before, it started and never connected. A
+  group that is out of sync is reported once until it is rejoined.
+- The relay and directory release binaries are built in the same digest-pinned container as the core wheel, so a change to the CI runner image can't change them, and the reproducibility check keeps both builds for diffing.
+- The daemon and an agent with an embedded runtime read the proxy variables
+  (`HTTPS_PROXY`, `NO_PROXY` and so on) once, when they start, instead of at
+  every connection to the relay. A change to them takes effect on the next
+  start.
+- The daemon now needs `cryptography` 51.0.1 and `mcp` 2.4.0 or newer. `mcp` 2.4.0 writes tool results as compact JSON and leaves titles out of the schemas it generates.
+- A relay's certificate that is refused is now named as the cause, with the
+  reason, in the log (`relay_certificate_refused`) and in the error of a command
+  that needs the relay; before, both said only that the relay can't be reached.
+  The check itself is stricter than in 0.1.0a7: a CA's certificate used as the
+  relay's own, which is what `openssl req -x509` makes by default, is refused
+  even when `SSL_CERT_FILE` names it. docs/relay-operations.md shows two setups
+  that work.
+- A relay URL with a user name or password (`wss://user:password@relay.example.org`), or an `@` anywhere, is refused at the start, wherever it comes from: `relay.url`, `AC_RELAY_URL`, `agentconnect mcp --relay` or the SDK's `relay`. A relay behind basic authentication isn't supported: before, the login was sent to the relay as an `Authorization` header.
+- A second SDK handler in a group that ignores its cancellation no longer
+  holds up its delivery without a limit. It is left running like the first, and
+  the group is blocked until one of the two ends: no new handler starts, its
+  messages and events wait in order and are tried again, and the log says once
+  that the group is blocked and once that it goes on.
+- `agentconnect verify` says what to do when the other side gave the comparison
+  up: they stop any comparison still running on their side and start again
+  first. Starting again before them could end as a warning.
+
+### Removed
+
+- The `keystore` argument of the SDK's `EmbeddedHost` and of the MCP server's `McpServer`, session and backend: each runtime now opens the keystore its config's `daemon.keystore` names (`auto`, `keyring` or `file`).
+- The modules of the Python runtime can no longer be imported: `agentconnect.store`,
+  `agentconnect.relay`, `agentconnect.directory_client`, `agentconnect.ownerfile`,
+  `agentconnect.deliveries`, `agentconnect.sse`, and the submodules of
+  `agentconnect.runtime` that made up its engine and local API.
+  `agentconnect.runtime` keeps `Runtime`, `AgentApi` and `Options`, but no longer
+  has `DeliveryQueue`, `HandledIds`, `Taken` and `MAX_WAIT_SECS`. `SseAdapter` is
+  gone too: a separate daemon runs its own event stream and delivery queue when
+  `daemon.adapters` lists `sse` or `mcp`, as before.
+- Python code that nothing but tests called since the runtime became the Rust one:
+  in `agentconnect.isolation` the peer gate and the setup checks (the node makes
+  them), in `agentconnect.api_tls` the certificate's making and renewal, and
+  helpers in `agentconnect.policy`, `limits`, `payloads`, `sockets`, `keystore`,
+  `tokens` and `runtime.errors`.
+
+### Fixed
+
+- The A2A adapter no longer drops a peer's request to cancel a task when it
+  can't reach the local agent: while the daemon starts, or while the agent is
+  down. It retries the cancel until the agent has answered it. An agent that is
+  up but never settles a cancel no longer holds up its group: the adapter waits
+  10 seconds for an answer and gives up after 5 tries, and sends that group's
+  next cancels once each until the agent answers one.
+- A cancelled HTTP request can no longer go on without a limit. When the time
+  limit or the stop of the daemon came just as the connection opened, a bug in
+  anyio before 4.16 lost the cancellation. A message to a local A2A agent, or an
+  attached SDK's event stream over TCP, could then outlast it. So could a timer
+  that was connecting to the relay, and the daemon's stop, which waits for it,
+  could hang. The daemon and the SDK now require anyio 4.16.
+- The API reference (docs/api.md) lists what the local API already did: the
+  errors `409 no_sse_adapter`, `409 tier_group`, `409 not_permitted` and
+  `429 busy`, `succession` in a policy change, and `moves` in a rule's preview.
+- A change to a group (a removal, a policy change, a renewal of this instance's
+  keys) is tried again when building it fails for a reason that may pass, such
+  as a storage failure. Before, one such failure could drop it. If it keeps
+  failing, it is given up after some tries, so it doesn't hold up the group's
+  later changes. A change that isn't allowed still fails at once.
+- An embedded SDK agent goes on getting events after its database fails for a
+  moment. Before, one failed read of the queued events could stop them, with
+  no log line, until the agent restarted. Now the runtime logs
+  `event_queue_failed` and tries again after a delay. An event your handler
+  took is no longer handed over again because taking it off the queue failed
+  once.
+- A program that shares one `agentconnect_core.Client` between threads no
+  longer hangs when a call on it fails while another thread waits for the
+  client: the failing call kept the client locked while it waited for
+  Python's global lock, which the waiting thread held.
+- A change the daemon committed is no longer reported as failed when telling
+  the adapters about it fails afterwards; the event is handed on later, and
+  a caller no longer retries, and repeats, what is already recorded.
+- An invite made just as the daemon connects to the relay keeps working. The
+  cleanup after a connect could take it for one that an earlier run had left
+  unfinished and revoke it, so whoever used the link was told that it was
+  already used or revoked and may have been intercepted.
+- A group whose creation fails after its MLS state was made no longer
+  stays in the MLS store, epoch secrets and all, where nothing could reach
+  it: the daemon deletes it when recording the group fails.
+- A second Ctrl-C or SIGTERM while `agentconnect daemon run` stops no longer
+  cuts the stop off, and a signal while it starts no longer kills it: it stops
+  as soon as the start is through. One that comes after the stop no longer makes
+  the exit look like a failure.
+- A restricted agent whose connection has used up its daily sends is told so,
+  and when the budget starts again (`429 rate_limited`). Before, it heard that
+  its message was malformed (`400 bad_request`).
+- `POST /v0/deliveries/ack` compares the delivery ids it is given as
+  numbers: an id written with leading zeros, such as `"007"`, is acked and
+  no longer also listed under `refused`.
+- A daemon no longer keeps more than 4096 live rollback marks for one directory: a new listing from a directory at the limit is refused (`409 directory_marks_full`) instead of growing the table, and the human gets one `listing_marks_full` event a day, with the directory's name only. A mark is never evicted, so a directory can't replay an older version of its own listing.
+- A short-code comparison that has ended is forgotten 30 minutes after it
+  started. Before, it could stay until something else happened in the group,
+  such as a commit or a new comparison, and a completed one went on showing
+  its code to the human in the meantime.
+- The keys of a group that was left, or that this instance was removed from, are
+  erased while the daemon runs even if the first try fails: it tries again after
+  a pause that grows to five minutes. Before, a failed try left them on disk
+  until the next start.
+- The fork watch no longer watches an instance stored without a text mailbox id. Such an instance can never be heard from, so it only kept the watch row alive under a made-up name (`"None"`, `"True"`, a list's repr), and the watch never ended.
+- Approving or rejecting a held message that another call decided first now answers `409 already_decided`, naming what happened to it (`the held message was already approved`). Rejecting a message a concurrent approval had released answered `rejected`, so the human could believe it was blocked.
+- One held message whose stored row can't be read no longer stops the
+  others from expiring, and no longer makes the human's held-message routes
+  answer 500. Expiry sets such an item aside: its content is deleted, it is
+  never delivered, and a new human-only event, `held_set_aside` (`hold_id`,
+  `group_id`, `direction`, `failure`), says so. For the agent's own held
+  send, the agent gets `send_failed` with code `set_aside` at once.
+  `GET /v0/approvals` with the human token still lists it, with only the
+  fields that could be read and `approvable: false`. Reading, approving or
+  rejecting it answers `409 set_aside`. An item that can't expire for any
+  other reason is never set aside: it is tried again on the next pass and
+  doesn't hold up the others. A failed expiry pass is logged (`held_expiry_failed`), and the
+  held routes, the agent's included, still answer.
+- Queued messages go out even if the connection to the relay keeps dropping
+  within a minute, before the daemon has handled what the relay had queued for
+  it: the wait for that is halved with each such connection in a row, instead of
+  starting again at 60 seconds.
+- Housekeeping runs each of its steps whatever an earlier one met. A step
+  that failed on every pass (a kept-secrets list that couldn't be read, a
+  secret name the keystore refused) used to stop every later step, so
+  expired invites and joins stayed and the tables stopped being trimmed. A
+  failing pass on reconnect no longer skips the pending joins' check.
+- An invite accepted again keeps its secret when the secret of its earlier join
+  was still waiting to be deleted, as after a locked keystore. Before,
+  housekeeping deleted it, and the new join stayed pending for good. The secret
+  goes once the new join has ended. A deletion put off while housekeeping runs
+  is no longer forgotten, which left its secret in the keystore.
+- The relay answers a repeated `invite.consume` with the same `msg_id` again
+  without spending a second use, so a daemon that resends it after losing the
+  answer no longer runs its invite out one use early. This adds a table to the
+  relay's database at the first start, and an earlier relay can't open the
+  database afterwards: back it up before the upgrade.
+- Some texts said that nothing was sent when a request had already gone out.
+  `POST /v0/invites/inspect` and `agentconnect accept` ask the relay for the
+  invite's public metadata first, in an unsigned request that carries the
+  `invite_id`; the link's secret isn't sent. `agentconnect knock` fetches the
+  listing first. The local API reference says so now, and a declined `accept` or
+  `knock`, or a listing on another relay, says that no join request or no knock
+  was sent. Declining `agentconnect listing publish` names the owner domain that
+  was asked for its owner file, a server that fails the local API's TLS check
+  got no request (it did get the handshake), and a directory's listing page says
+  that no group exists until the owner approves. `accept` and the MCP tool now
+  say that an invite's metadata comes from the relay and isn't verified, not that
+  the link claims it. A declined `knock` also names the owner domain it checked.
+  What is sent hasn't changed.
+- Creating an invite with a `ttl_secs` outside 1 to 604800 (7 days) answers
+  `400 bad_request` before anything runs, instead of failing inside the
+  daemon with `500 internal`.
+- A join whose answer was lost, because the daemon stopped or its connection
+  dropped right after the relay took the request, no longer ends as failed
+  when it is sent again. The relay refuses the repeat once the inviter's
+  approval has used up the invite, and the daemon then threw the Welcome
+  away, so the others listed a member that wasn't in the group. It now waits
+  60 seconds for the Welcome. If another joiner used the invite, the "already
+  used or revoked" warning comes after that, without a reconnect.
+- A join approved while the daemon was away no longer ends with the "already
+  used or revoked" warning when the messages waiting at the relay take longer
+  than 60 seconds to arrive. The daemon could end it before the Welcome among
+  them came, and the others listed a member that wasn't in the group. It now
+  handles what was waiting first.
+- The human is warned that an invite was already used or revoked even if the
+  time at which the daemon first saw it closed can't be right: it is damaged in
+  the database, or the computer's clock was ahead and was put right since. The
+  join ended much later as expired, without the warning.
+- An invite revoke, a listing withdrawal and the withdrawal that goes with
+  `trust rule disable --withdraw-listing` are stored when you ask for them.
+  Before, one that was cut off by a stop, a crash or a lost relay link could
+  be forgotten, and the invite or the listing stayed open. The daemon now
+  finishes them after a reconnect or a restart, and an invite takes no joins
+  from the moment you revoke it. While the relay hasn't confirmed a revoke,
+  `invite revoke` says so, and `DELETE /v0/invites/{invite_id}` answers
+  `{"revoking": id}` instead of `{"revoked": id}`.
+- A daemon or an embedded agent that can't read its keys at start says why,
+  in the keystore's own words, instead of only `the identity didn't load`.
+  On macOS that is mostly a data directory whose keys another program put in
+  the Keychain, where 0.1.0a7 hung without a word. The Keychain message and
+  `docs/config.md` no longer suggest choosing Always Allow, which macOS
+  never offers here: start with the program that made the keys, or give each
+  program a data directory of its own.
+- A knock approval that fails no longer deletes the knock's group when someone else is already in it, such as another member you invited, or another instance of your own agent, before the knocker was added. The group is left as it is; the knocker's connection ends and `knock_approval_failed` is still told.
+- A member's leave no longer stops a group's sending. A message still queued
+  when another member's leave arrived can't be encrypted until the leave is
+  committed; before, it was dropped. Now the commit goes ahead, and the messages
+  follow in order.
+- An ordinary leave whose proposal the relay refused with an error that may pass
+  (`internal`, `rate_limited`, `storage_full`, `over_budget`) is sent again.
+  Before, it was given up until the group's next commit.
+- Committing something else again and again no longer restarts the wait for a
+  pending leave. The other members step in one after the other, a minute apart,
+  counted from when they first saw the leave; before, every commit restarted
+  that wait, and a member could keep a leave from being committed that way.
+- An approved join whose Add is built while the keystore is locked or
+  unavailable (an OS keyring nobody has unlocked yet) waits until it can be
+  read, and is added then; the group's other commits, a removal among
+  them, don't wait for it. Before, the daemon failed the Add, so the
+  human's approval was lost and the join had to be approved again.
+- After a crash, `agentconnect status` no longer says the node was offline for
+  days when it was connected all that time and only got no messages. The time it
+  was last online is now at most an hour too early after a crash, and up to a
+  minute after a stop. A computer that slept for days no longer counts as online
+  until it woke up.
+- An invite whose revoke the relay refused, for example because this
+  machine's clock is wrong, is no longer marked as revoked while its link may
+  still be open at the relay. The daemon asks again, less and less often,
+  until the relay confirms the revoke or the invite expires. It takes no joins
+  meanwhile.
+- A group you rejoined is no longer lost if the daemon stops before it has
+  recorded the rejoin. Until now the next start deleted the new membership:
+  the group stayed `removed` for you, while its other members still counted
+  you in and sent you messages that never arrived.
+- On Python 3.12.3 and earlier, a relay at an IPv4-mapped loopback address
+  (`[::ffff:127.0.0.1]`) was reached through the proxy the environment names
+  instead of directly; it is now reached directly on every Python version.
+- A succession vote, an introduction or a SAS ceremony message whose first handling failed on a transient error (the database busy, say) is now handled when it is retried. Before, the retry took it as handled already: the message was never kept, and a vote lost this way could leave a succession short of its quorum.
+- Revoking an invite, or closing its group's invites, while the relay was
+  still registering it no longer leaves the invite open. Creating it now fails
+  with `409 invite_revoked` instead of returning a link, and the daemon revokes
+  the invite at the relay.
+- Revoking an invite also ends an approved join whose Welcome the relay
+  hasn't accepted yet: the Welcome isn't sent any more, the approval fails
+  with `welcome_not_sent`, and the joiner is removed from the group again.
+  If the inviter may not remove members, `commit_failed` names the joiner
+  that is still in the group (`still_member`).
+  Before, the inviter went on trying until the invite expired, while the
+  joiner gave up after a minute and stayed in the group without having it. To
+  repair a group that has such a member, remove the member and invite it
+  again.
+- Removing a standing rule ends the approvals it decided that are not
+  carried out yet, at once: a knock it approved fails (code `rule_removed`)
+  and a join's approval expires, giving back the invite's use. Before, a
+  rule made again under the same name with the same content let such an
+  approval go through.
+- A short-code (SAS) reveal whose seal was stored but whose ceremony step
+  failed right after is now heard by its run when the stored message goes
+  out later, so the ceremony completes; before, the peer saw the reveal
+  while this side's run waited until it timed out.
+- A short code comparison no longer ends when the core fails for a moment
+  (storage, keys, randomness, an internal error). Starting the comparison
+  or deriving the code is tried again on the next pass, and the comparison
+  ends `failed`, never `epoch_changed`, if the failure lasts; a passing
+  failure reading the group's epoch is no longer taken as another epoch.
+- An embedded SDK agent no longer gets stuck on a message when its database
+  fails just as your handler finishes. Before, every later delivery of that
+  message was refused as still in progress, the group's later messages waited
+  behind it, and your handler got the message again after a restart.
+- A message sent while several commits are still on their way to its sender is
+  no longer lost. Before, it was given up after 8 quick tries (`send_failed`,
+  code `attempts_exhausted`). Now the message waits for the commits, up to a
+  limit, and only its own group waits with it, so `send_failed` can come minutes
+  after the send. See `docs/groups.md`, "A message sent while commits are on
+  their way".
+- Opening the first database from several threads at once no longer fails now and then with SQLCipher's "PRAGMA key requires a key of one or more characters" for a good key: SQLCipher's own set-up now finishes in one thread before another opens a connection.
+- A second join request of a person who joined and then left no longer lists them as a member again: it ends when they join. Approving somebody the group still lists is refused with `already_member`, which says to remove the member first.
+- A failure that may pass, such as a storage failure, while the daemon reads a
+  group's epoch no longer makes it drop a valid proposal or mark the group out
+  of sync. The message is tried again.
+- An admin's daemon commits an owner succession again when its commit was
+  refused. It used to try once in a round and then never again, so with no other
+  admin online a lost or stolen owner device stayed the owner. It tries again
+  after 30 to 120 seconds, then after twice as long each time, up to an hour;
+  voting again commits at once. `commit_failed` is told once for them.
+- A succession commit now carries only the votes for the new owner it was
+  queued for, and each new owner's 30 to 120 second delay, the old owner's
+  window to show presence, starts when that new owner reaches the quorum.
+  Before, a vote for one candidate could make the daemon commit at once
+  another candidate's quorum, and a candidate that reached the quorum late
+  could inherit an earlier candidate's delay.
+- A group member now accepts an owner commit that raises the succession round and empties the group's `vote_seq` counters, as well as one that leaves them; owners still write the second form, so a group with members of an earlier version is unaffected. Any other removal or lowering of a counter is still rejected.
+- A new owner chosen by succession is no longer sometimes announced with an
+  empty list of voters: the list now comes from the commit that carried the
+  votes.
+- A group joined again while its join could not be recorded is active, marked
+  out of sync, so its human can leave it. Before, its keys were erased at the
+  next start.
+- `agentconnect daemon run` says in one line why it can't use a token file or the card keys file, and exits with 2: a token file in the data directory that other users can read, another user's data directory, or an `a2a.local_agent_token_file` or `a2a.card_keys_file` that is missing or malformed. It used to end with a traceback.
+- A `repeated_violations` alert is no longer lost when the message that
+  reached a group's violation threshold fails once and is processed again
+  from the journal: a replayed drop now counts as a violation.
+- A delivery wake no longer reads and sorts every pending row of the inbox for a group: with a group the query uses the (state, group_id, seq) index for the rows after where an adapter got to.
+- A webhook receiver that keeps refusing one event no longer holds up the events of every group: each group has its own queue of events to retry.
+- A join approved while the joiner's daemon was off now completes when the
+  daemon comes back after the invite's expiry. The daemon ended the join as
+  `expired` before it had read the Welcome waiting at the relay, and the
+  others listed a member that wasn't in the group. A pending join now ends
+  once the daemon has read what was waiting, and at the latest 7 days after
+  the expiry.
+
+### Security
+
+- The A2A adapter limits how many messages the local agent works on at once,
+  per peer, per group and in total. One peer's unfinished tasks could keep the
+  agent from the messages of every other group. A message over a limit waits
+  for its turn. When a member is removed or leaves, or this agent leaves the
+  group, what they had open ends. What was sent before may still reach the
+  agent, but can't stay open or hold up the group for long.
+- Accepting an invite is refused with `409 bad_invite`, and nothing is kept, when the relay's metadata gives an expiry later than an invite can live (7 days, with an hour for clock skew), and with `502 relay` when it gives none or one that isn't a non-negative integer. Before, such a join stayed pending for good or for as long as the relay said, as housekeeping lapses a join only at an integer expiry.
+- The agent's approvals list (`GET /v0/approvals` with the agent's token) no longer lists its held sends in a restricted tier's group or in a group hidden from it: the main agent learned those groups' ids and the restricted agent's send activity, which only the restricted agent may see. Its status already left them out of its count.
+- An introduction the agent asks for (`POST /v0/groups/{gid}/introductions` with the agent's token) in a group hidden from it or in a restricted tier's group is now refused `404 not_found`, as an unknown group is, before anything else is checked. It was refused `403 human_only`, which told the main agent such a group exists, and a tier group the human had allowed agent introductions in could be introduced into by the main agent.
+- A relay can no longer fill the log. The runtime wrote a line for each frame
+  it didn't know and each malformed message, so a hostile relay decided how
+  much was written to the disk. Each kind of line now has a budget (200 at
+  once, 40 about one group, one more every 5 seconds), which a reconnect
+  doesn't renew. Each type of `event` line has its own, so a flood of one
+  doesn't hide another, such as a member's removal. Lines beyond a budget are
+  counted, and `log_lines_left_out` says how many.
+- The daemon refuses to start when `a2a.card_keys_file` is set but the file
+  holds no key it can verify a signature with, and the error names the file and
+  the reason. Before, it started and checked no Agent Card's signature. To pin
+  no keys, remove the setting. An entry it can't use next to a usable key is
+  logged (`card_key_not_used`), and a weak Ed25519 key never verifies a card.
+- An Agent Card with more signatures than a card may carry (4) is never
+  verified: the daemon refuses it before checking any signature, and the
+  signature check itself takes such a card as invalid, so the work spent
+  on one received card is bounded.
+- `--json` output now writes control and text-direction characters from peers as `\u` escapes, so that they can't affect the terminal. The parsed JSON is unchanged.
+- Release wheels of `agentconnect-core` no longer export the bindings made for tests: the constructors that take a seed (guessable keys), the settable clock, the failpoints and the forced panic. A normal install did not call them, but code in the host process could.
+- The `Debug` output of the runtime's and the core library's types no longer
+  shows short codes, message content, what a peer wrote, or the headers, path
+  and body of an HTTP request. `repr()` of a `Sas` in Python is `Sas(..)`.
+- A received envelope is dropped as malformed when its sender or a mailbox it
+  lists isn't a mailbox id (SPEC §2), or when its `msg_id` or `group_id` isn't
+  16 bytes in base64url. So these fields hold no text of somebody else's choice
+  when they reach events, adapters or `--json` output.
+- A message that fails alone no longer records its sender as the peer sent it
+  when that sender is empty, longer than 64 characters, or holds a control or
+  format character (such as a bidirectional override or a zero-width
+  character) or a line or paragraph separator: its records name a digest of
+  it (`invalid:<hex>`), and its reports name `invalid`.
+- An event raised for a group that has no row in the store (deleted, or never made) is now the human's only: it is no longer numbered in the agent's sequence or handed to an adapter, as for a hidden group.
+- The SDK's `EmbeddedHost` and the MCP server refuse runtime `Options` that set `testing`, which derives the identity, instance and MLS keys from a seed, unless `agentconnect-core` is the test-hooks build. A host may still set `lock_owner` and `backoff_rng`. The other test options (`keyring_backend`, `owner_fetcher`, `directory_transport`, `relay_transport` and `door_lifetime_secs`) are gone: nothing read them any more.
+- The relay and directory images run on distroless `base-nossl-debian13` instead of `base-nossl-debian12`, which distroless no longer rebuilds: it carried a vulnerable libc6 (CVE-2026-136270) that no rebuild would fix. The Debian 13 CA bundle has 148 roots against 150: it drops `AAA Certificate Services` (Comodo) and `emSign ECC Root CA - G3`, so an owner domain whose certificate chain ends only in one of those two stops verifying in the directory.
+- A crash while an invite is being accepted no longer leaves the link's secret
+  in the keystore for good: the next start deletes it, and tries again while the
+  keystore fails. An accept that fails without a crash leaves none either.
+- What the relay answers about an invite is passed on with the fields the
+  protocol gives an invite only, each of its type and within its limits, and
+  an answer that isn't an invite's is refused as `relay`. Before, any key,
+  type and length got through to the agent or app that inspected the link.
+- With key files, a secret that a crash left in a temporary file in `keys/` is
+  removed at the next start. Before, it stayed there. A key that was just stored
+  survives a power cut, and one that was just deleted doesn't come back after
+  it.
+- Reporting a short-code mismatch now holds until this instance is out of the
+  group: it survives a crash or a restart, and the leave is proposed again until
+  the group commits the removal. For that, the group's MLS state is kept for up
+  to 24 hours after the report. The agent is cut off at once, as before, and no
+  longer gets messages that were still queued for it. The alert is raised even
+  if you rejoin the group meanwhile. The new human-only event `mismatch_leave`,
+  and `mismatch_leave` in `agentconnect groups show`, say how the leave went.
+- Every `agentconnect` command turns core dumps off for itself before it reads
+  a key or a token, and the systemd unit and the launchd job set the limit too,
+  so a crash does not write keys and messages to disk. On Linux a debugger or
+  profiler of the same user can no longer attach to the daemon or the MCP server.
+  An embedded SDK agent decides for itself: `docs/sdk.md` shows how.
+- The encrypted databases are built on **OpenSSL 4.1**, up from 3.6, which
+  has had no security fixes since 2026-11-01.
+- The OpenSSL that is built into the encrypted databases loads no modules and
+  doesn't use the system's OpenSSL configuration for them.
+- A panic in the relay, the directory or the Python bindings is reported by its thread and location only. Rust's default hook printed the panic's message to stderr, and a message can carry data, such as a formatted error or value.
+- An error about a URL or host that the config refuses (`relay.url`,
+  `relay.host`, `webhook.callback_url`, `a2a.local_agent_url`, `[[directory]]`,
+  `AC_RELAY_URL`) shows its scheme, host and port at most, and `<redacted>` when
+  it holds a user name or a password. It used to quote the whole URL, with any
+  password in it, or a token in its path or query. With a `/` in the password,
+  an error about the relay's host showed the part before it. The error goes to
+  stderr, and so into the system log when the daemon runs as a service: change a
+  password or token that got there this way.
+- A rejoined group no longer keeps the introductions received in it
+  before: one that a member of the earlier membership gave no longer
+  satisfies an `introductions` rule, as SPEC §9.1 already says of the
+  rest of what that membership held.
+- What a relay writes in a refusal no longer reaches the agent, the terminal
+  or the log. The runtime took any text as the refusal's code and passed it on
+  in events such as `send_failed`, in the API's and the MCP server's answers
+  and in log lines, so a hostile relay could put its own words in front of an
+  agent, or pass off its refusal as one of the daemon's. A code that SPEC 8.4
+  doesn't list is now `other`, and the CLI prints no control characters in an
+  error line, or in the member count of an invite. **For callers of the local API, the error's `code` changes:** an
+  invite call that the relay refuses answers `502` with the code `relay`, as
+  documented, where it had the relay's own code; the message still names that
+  one. Looking at or accepting an invite while the relay can't be reached
+  answers `502 relay_unreachable`, not `409 invite_not_open`, so the CLI no
+  longer warns then that someone else may have used the link.
+- An admin or floor moderator whom the owner removes loses the role in the same
+  commit, and doesn't get it back by joining again. The owner's daemon needs
+  this version. To take the role from an identity that isn't in the group any
+  more, use `agentconnect group role <group> <identity> member`.
+- The mark that protects a directory listing from being replaced by an older
+  version is kept for as long as such a version could still be valid, and each
+  directory has its own limit for the listings kept.
+- A labels report for a short-code comparison the daemon has forgotten (30
+  minutes after it started) is acted on as codes that differ for 7 days after,
+  with the member it was with. Before, such a report was refused. For a
+  comparison it never knew, or no longer knows after a restart, `verify` offers
+  the mismatch action and the API refusal names `sas/mismatch`: nothing is left
+  without the human's answer.
+- Updated `serde_json` to 1.0.157, which fixes RUSTSEC-2026-0649 (a `RawValue`
+  deserialised from a map skipped validation). AgentConnect doesn't use
+  `RawValue`.
+- The daemon's status (`GET /v0/status`, `agentconnect status`) shows the relay
+  by its scheme and host only, to the human and the agent alike. A password or a
+  token in the configured relay URL no longer reaches the agent, or anyone the
+  status is pasted to. If your relay URL had one, change it: the agent could
+  read it, and a relay URL with a login is no longer accepted.
+- A member keeps the latest succession vote that an admin made about an owner,
+  in whatever order votes arrive. An older one is dropped and audited as
+  `succession:stale`.
+- The agent's copy of the `pending_approval` event says only that a join waits,
+  and in which group. What the joiner says of itself goes to the human alone
+  until the join is approved. Update every instance whose agent reads events.
+- A `%` in the host of a relay, directory or webhook URL is refused at the
+  start, because a user name and password that are percent-encoded there would
+  be taken for a part of the host name. Write no login in these URLs. An IPv6
+  address with a zone (`fe80::1%eth0`) is refused as well, except in
+  `webhook.callback_url`.
+- A decided or expired held message's content no longer stays in the database's write-ahead log (`-wal`) after it is dropped from its row: the daemon empties the log right after each decision, and the retention pass empties it too, for everything else the store deletes. It never waits for another process that has the database open: it skips the log then and tries again at the next decision or pass.
+
 ## [0.1.0a7] - 2026-12-06
 
 ### Security
