@@ -12,7 +12,7 @@
 //! A group's rows form its lane ([`lanes`]): they go out in the order they
 //! were queued.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{bad, int, opt_text, t, text};
 use crate::limits;
@@ -229,6 +229,39 @@ pub fn groups_with_a_commit(tx: &dyn Tx) -> Result<BTreeSet<String>, StorageErro
         }
     }
     Ok(held)
+}
+
+/// Each group with a queued commit row whose commit is built (`env`) and not
+/// confirmed yet, and the first such row's `seq`. A row whose payload can't be
+/// read is left out: it fails when its turn comes.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unconfirmed_commits(tx: &dyn Tx) -> Result<BTreeMap<String, i64>, StorageError> {
+    let queued = tx.query(
+        "SELECT group_id, seq, payload FROM outbox \
+         WHERE state = 'queued' AND kind = 'commit' ORDER BY seq",
+        &[],
+    )?;
+    let mut found = BTreeMap::new();
+    for r in &queued {
+        let (SqlValue::Text(group), Ok(payload)) = (&r[0], payload(&r[2])) else {
+            continue;
+        };
+        let set = |key| {
+            !matches!(
+                payload.get(key),
+                None | Some(Json::Null | Json::Bool(false))
+            )
+        };
+        if set("env") && !set("confirmed") {
+            found
+                .entry(group.clone())
+                .or_insert(int(&r[1], "outbox.seq")?);
+        }
+    }
+    Ok(found)
 }
 
 /// The state of the latest row that sends `msg_id`, if one is kept.

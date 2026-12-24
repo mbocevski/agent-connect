@@ -50,14 +50,49 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 return;
             }
         };
-        let core = super::commits::Committer::new(self);
         for group in active {
             let id = &group.group_id;
-            if !kept.contains(id) && matches!(core.has_pending_commit(id), Ok(true)) {
-                core.discard_pending_commit(id);
-                tracing::info!(group = %crate::log::hid_str(Some(id)), "discarded_unsent_commit");
+            if !kept.contains(id) && self.has_built_commit(id) {
+                self.discard_unsent(id);
             }
         }
+    }
+
+    /// The same for one group while the node runs: a write that failed once
+    /// after a commit was built leaves the commit in the core. Only in a group
+    /// this instance is in, as at the start: the hand-over commit of a
+    /// mismatch (SPEC 11.5) has no row and may be on its way, and its group is
+    /// marked left before it is built. All in one transaction, so that no such
+    /// mark comes in between.
+    pub(super) fn discard_unsent_commit(&self, group_id: &str) {
+        if !self.has_built_commit(group_id) {
+            return;
+        }
+        let looked = self.tx(|tx| {
+            let active = groups::get(tx, group_id)?.is_some_and(|g| g.status == "active");
+            if active
+                && !outbox::groups_with_a_commit(tx)?.contains(group_id)
+                && self.has_built_commit(group_id)
+            {
+                self.discard_unsent(group_id);
+            }
+            Ok(())
+        });
+        if let Err(failure) = looked {
+            tracing::warn!(reason = %failure.reason, "unsent_commits_unknown");
+        }
+    }
+
+    fn has_built_commit(&self, group_id: &str) -> bool {
+        matches!(
+            super::commits::Committer::new(self).has_pending_commit(group_id),
+            Ok(true)
+        )
+    }
+
+    fn discard_unsent(&self, group_id: &str) {
+        super::commits::Committer::new(self).discard_pending_commit(group_id);
+        tracing::info!(group = %crate::log::hid_str(Some(group_id)), "discarded_unsent_commit");
     }
 
     /// Delete the core's state of each group left or removed from: it goes

@@ -617,3 +617,51 @@ async fn a_repeated_message_leaves_a_waiting_hand_over_its_state() {
     assert_eq!(told(&node)["transfer"]["confirmed"], json!(true));
     assert!(held_by_core(&node, &group), "the leave needs it");
 }
+
+/// A message of the group is on its way as the human reports the mismatch,
+/// and the relay answers it "not now" while the hand-over waits for its own
+/// answer: the hand-over's commit, which no outbox row holds, is left alone,
+/// lands, and this instance's leave starts.
+#[tokio::test]
+async fn a_message_refused_during_the_hand_over_leaves_its_commit_alone() {
+    use crate::node::outbox::tests::{queue, step};
+    let (_dir, node, group, mut peer) = connected().await;
+    let them = add_peer(&node, &group);
+    queue(&node, &group);
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let (sent, reported) = tokio::sync::oneshot::channel();
+    let (settled, message_over) = tokio::sync::oneshot::channel();
+    let outbox = async {
+        step(&node).await;
+        settled.send(()).unwrap();
+    };
+    let action = async {
+        reported.await.unwrap();
+        node.sas_mismatch(&human, &group, None).await
+    };
+    let relay = async {
+        let message = next(&mut peer).await;
+        assert_eq!(message["env"]["kind"], "application");
+        sent.send(()).unwrap();
+        let commit = next(&mut peer).await;
+        assert_eq!(commit["env"]["kind"], "commit");
+        say(
+            &peer,
+            &json!({"t": "error", "msg_id": message["env"]["msg_id"], "code": "internal", "detail": ""}),
+        );
+        message_over.await.unwrap();
+        say(
+            &peer,
+            &json!({"t": "accepted", "msg_id": commit["env"]["msg_id"]}),
+        );
+    };
+    let ((), answer, ()) = tokio::join!(outbox, action, relay);
+    assert_eq!(Value::from(&answer.unwrap()), json!({"status": "left"}));
+    let landed = (told(&node)["transfer"].clone(), leaving(&node));
+    assert_eq!(
+        landed,
+        (json!({"new_owner": them, "confirmed": true}), true),
+        "the relay took the hand-over"
+    );
+}

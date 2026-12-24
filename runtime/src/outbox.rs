@@ -107,6 +107,14 @@ pub trait Queue {
     /// never `false`: a row whose group's freshness can't be read is held.
     fn holds(&self, row: &OutboxRow, group_id: &str) -> bool;
 
+    /// Each group with a queued commit that is built and not confirmed yet,
+    /// and that row's seq: MLS seals and proposes nothing while it is pending.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn unconfirmed_commits(&self) -> Result<BTreeMap<String, i64>, StorageError>;
+
     /// Whether `group_id` still waits for the commit that takes in a leave.
     /// An implementation answers `false` when it can't tell, and for a group
     /// that is out of sync or gone: its rows then run, and each ends as such
@@ -127,6 +135,13 @@ pub trait Queue {
 fn unsealed(row: &OutboxRow) -> bool {
     let absent = |key| row.payload.get(key).is_none_or(|v| *v == Json::Null);
     row.kind == "app" && row.payload.get("env").is_none() && absent("sas")
+}
+
+/// Whether `row` needs the group's MLS state to be built: nothing of it was
+/// sealed, proposed or committed yet.
+fn unbuilt(row: &OutboxRow) -> bool {
+    matches!(row.kind.as_str(), "app" | "proposal" | "commit")
+        && matches!(row.payload.get("env"), None | Some(Json::Null))
 }
 
 /// Delays `1 s * 2^n` up to 60 s with equal jitter, as
@@ -323,10 +338,12 @@ impl Scheduler {
         self.end_epoch_waits(queue, now);
         let waiting = self.behind.values().any(|b| b.waits.is_some());
         let stale = queue.stale()?;
+        let unconfirmed = queue.unconfirmed_commits()?;
         if self.postponed.is_empty()
             && !waiting
             && !held
             && stale.is_empty()
+            && unconfirmed.is_empty()
             && self.awaiting.is_empty()
         {
             return queue.next();
@@ -348,14 +365,20 @@ impl Scheduler {
                     stale.contains(group_id),
                     self.awaiting.contains_key(group_id),
                 );
-                if stale || awaiting {
+                // A commit that went past other rows, while a leave waited
+                // for its commit, is still pending: they can't be built
+                // before it is confirmed, so it goes past them again.
+                let pending = unconfirmed.get(group_id).is_some_and(|c| c > seq);
+                if stale || awaiting || pending {
                     // SPEC 9.5: a stale group's content waits, in order; its
                     // beacons, commits and the human's controls go past it.
                     // While a leave waits for its commit, that commit goes
                     // past the messages not sealed yet.
                     row = queue.row(*seq)?;
                     if row.as_ref().is_some_and(|r| {
-                        (awaiting && unsealed(r)) || (stale && queue.holds(r, group_id))
+                        (pending && unbuilt(r))
+                            || (awaiting && unsealed(r))
+                            || (stale && queue.holds(r, group_id))
                     }) {
                         continue;
                     }
@@ -576,6 +599,10 @@ mod tests {
 
         fn holds(&self, _: &OutboxRow, _: &str) -> bool {
             false
+        }
+
+        fn unconfirmed_commits(&self) -> Result<BTreeMap<String, i64>, StorageError> {
+            Ok(BTreeMap::new())
         }
 
         fn awaits_commit(&self, _: &str) -> bool {
