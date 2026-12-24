@@ -51,7 +51,11 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Start from the tree a release PR leaves, whether the checkout carries that
     # release or the development version after it: the version the README installs.
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
-    set_version.set_version(tmp_path, str(check_version.INSTALL.findall(readme)[0]))
+    installed = str(check_version.INSTALL.findall(readme)[0])
+    # The README names no relay image, but may: here it does.
+    image = f"docker run {check_version.RELAY_NAME}:{installed}\n"
+    (tmp_path / "README.md").write_text(f"{readme}\n{image}", encoding="utf-8")
+    set_version.set_version(tmp_path, installed)
     return tmp_path
 
 
@@ -91,13 +95,27 @@ def test_a_release_moves_to_the_next_dev_and_back(tree: Path) -> None:
     for rel in ("README.md", "core-py/README.md", "daemon/README.md", "sdk/python/README.md"):
         assert (tree / rel).read_text(encoding="utf-8") == start[rel], rel
     assert "README.md" not in changed
-    assert 'version = "0.1.0-alpha.' in (tree / "Cargo.toml").read_text(encoding="utf-8")
-    assert check_version.semver(dev) in (tree / "Cargo.toml").read_text(encoding="utf-8")
+    cargo = (tree / "Cargo.toml").read_text(encoding="utf-8")
+    assert f'\nversion = "{check_version.semver(dev)}"\n' in cargo
 
     # The release PR: back to the release version, or on to the next one.
     set_version.set_version(tree, release)
     assert snapshot(tree) == start
     assert check_version.problems(release, release=True) == []
+
+
+@pytest.mark.parametrize(
+    ("version", "cargo"),
+    [
+        ("0.1.0a5", "0.1.0-alpha.5"),
+        ("0.1.0a5.dev0", "0.1.0-alpha.5.dev.0"),
+        ("0.2.0", "0.2.0"),
+        ("0.2.1.dev0", "0.2.1-dev.0"),
+    ],
+)
+def test_cargo_gets_the_semver_spelling(tree: Path, version: str, cargo: str) -> None:
+    set_version.set_version(tree, version)
+    assert f'\nversion = "{cargo}"\n' in (tree / "Cargo.toml").read_text(encoding="utf-8")
 
 
 def test_the_next_release_moves_the_readme_and_the_pypi_pages(tree: Path) -> None:

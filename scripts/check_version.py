@@ -8,7 +8,7 @@ defaults to the version in daemon/pyproject.toml. The script checks the
 three published Python packages (their versions, the exact pins between
 them and `__version__`), the Rust workspace version (the SemVer spelling,
 `0.1.0-alpha.1`), the install command in the README, which the release
-verification jobs run verbatim, the SDK and relay image its quickstart runs, and the
+verification jobs run verbatim, the SDK its quickstart runs, a relay image if it runs one, and the
 packages' READMEs (their PyPI
 pages), whose links must be absolute and point at a release tag. It prints
 the version and exits 1 on any mismatch.
@@ -56,7 +56,7 @@ RELATIVE_LINK = re.compile(r"\]\((?!https?://|mailto:|#)([^)]*)\)")
 INSTALL = re.compile(r"^uv tool install agentconnect-cli==(\S+)$", re.M)
 # The SDK that the README's quickstart runs an agent with.
 WITH_SDK = re.compile(r"--with agentconnect-sdk\S*")
-# The relay image that the README's quickstart runs, and every reference to one
+# The relay image that the README may run, and every reference to one
 # of that name: from another registry or owner, or from Docker Hub, which is what
 # a name without either means.
 RELAY_NAME = "ghcr.io/mbocevski/agentconnect-relay"
@@ -186,8 +186,6 @@ def _problems_of_docs(version: str, found: list[str]) -> None:
     found.extend(
         f"README.md runs {image}, expected {wanted}" for image in sorted(images - {wanted})
     )
-    if not images:
-        found.append(f"README.md doesn't run {wanted}")
     for rel in PYPI_READMES:
         text = (ROOT / rel).read_text(encoding="utf-8")
         refs = sorted(set(BLOB.findall(text)) - {f"v{release}"})
