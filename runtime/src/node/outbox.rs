@@ -1006,7 +1006,7 @@ pub(super) mod tests {
     }
 
     /// The relay's end of a new connection, its handshake answered.
-    async fn greeted(node: &Memory, mut peer: Peer) -> Peer {
+    pub(in crate::node) async fn greeted(node: &Memory, mut peer: Peer) -> Peer {
         let nonce = Rng::for_test("outbox-relay")
             .array::<{ crate::relay::NONCE_LEN }>()
             .unwrap();

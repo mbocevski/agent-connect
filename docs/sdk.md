@@ -175,10 +175,11 @@ file is left as it is: run the newer version again.
   it starts again. After more than 7 days offline it may have missed group
   changes it can't recover; it then has to be invited again (the same
   instance can be, [groups.md](groups.md#removing)). `status()["offline"]`
-  says when it was last online and warns from 5 days on, before the relay
-  drops what it kept, and once it has. Peers can't
-  tell whether a member is online: a message to an offline member waits at
-  the relay, and so does a join request to an offline inviter. A listing
+  says when it was last online (half a minute too early at most, after a
+  crash an hour) and warns from 5 days on, before the relay drops what it
+  kept, and once it has. Peers can't tell whether a member is online: a
+  message to an offline member waits at the relay, and so does a join
+  request to an offline inviter. A listing
   ([discovery.md](discovery.md)) is renewed only while the runtime runs; on
   the next start it catches up, and a door that expired meanwhile gets a
   fresh one.

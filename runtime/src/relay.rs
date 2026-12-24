@@ -605,6 +605,8 @@ struct Link {
     connections: u64,
     /// Until the relay's `drained`: the reconnect drain.
     draining: bool,
+    /// When the relay was last heard ([`RelayLink::heard`]).
+    heard: Option<SystemTime>,
 }
 
 /// Where a frame from the relay goes.
@@ -701,6 +703,12 @@ impl Silence {
     /// so nothing could show.
     fn restart(&mut self, now: SystemTime) {
         *self = Self::new(self.traffic.clone(), now);
+    }
+
+    /// Whether something came since the last look, and when that was: it came
+    /// after that, however long ago now.
+    fn heard(&self) -> Option<SystemTime> {
+        (self.traffic.received() != self.received).then_some(self.looked)
     }
 
     /// Look at the connection, [`LOOK_EVERY`] after the last time.
@@ -829,6 +837,17 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         self.link().draining
     }
 
+    /// When the relay was last heard, at the latest: as the link connected,
+    /// or the look before the one that found new bytes ([`LOOK_EVERY`]). An
+    /// idle connection is pinged, so this stays within half a minute of now
+    /// while the relay answers. A machine that slept wakes with its link
+    /// still up and this as it was, where the clock says days later. Where
+    /// the host can't ping it stays at the connect.
+    #[must_use]
+    pub fn heard(&self) -> Option<SystemTime> {
+        self.link().heard
+    }
+
     /// Resolves once the link is up.
     pub async fn wait_connected(&self) {
         let mut up = self.connected.subscribe();
@@ -890,6 +909,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             link.outbound = Some(tx);
             link.draining = true;
             link.connections += 1;
+            link.heard = Some(self.timer.now());
             link.connections
         };
         self.backoff
@@ -996,6 +1016,9 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 // judged. Not while the engine is full, as nothing is read.
                 () = &mut due, if can_read && silence.is_some() => {
                     due.set(look());
+                    if let Some(at) = silence.as_ref().and_then(Silence::heard) {
+                        self.link().heard = Some(at);
+                    }
                     match silence.as_mut().map(|s| s.look(self.timer.now())) {
                         Some(Look::Gone) => return Down::Silent,
                         Some(Look::Ping) => {

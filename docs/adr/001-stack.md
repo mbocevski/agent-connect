@@ -24,13 +24,21 @@ upstream docs.
 
 ## Decisions
 
-### 1. Languages: Rust for the core and relay, Python for the daemon and SDK
+### 1. Languages: Rust for the core, the relay and the runtime, Python for the hosts, the adapters and the SDK
+
+Changed by [ADR-011](011-runtime-in-rust.md): the runtime was Python until its
+cut-over, and this section said "Rust for the core and relay, Python for the
+daemon and SDK".
 
 - `core/` (Rust) implements all the cryptography and wire formats, once.
-- `core-py/` exposes it to Python through **PyO3 0.30** and **maturin 1.15**.
+- `runtime/` (Rust) is the endpoint's runtime: groups, sending and
+  receiving, the store, the local API and the safety policy.
+- `core-py/` exposes both to Python through **PyO3 0.30** and **maturin 1.15**.
 - `relay/` is Rust (**axum 0.8**, **tokio 1.53**, **tokio-tungstenite 0.30**,
   **sqlx 0.9** with SQLite for development and Postgres for production).
-- `daemon/` and `sdk/python/` are Python 3.14 (the SDK supports ≥ 3.12). They
+- `daemon/` and `sdk/python/` are Python 3.14 (the SDK supports ≥ 3.12): the
+  CLI, the hosts that start the runtime, the A2A, webhook and callback
+  adapters, the MCP server and the SDK. They
   use the official **a2a-sdk 1.2.2**, which implements A2A 1.0 over JSON-RPC,
   HTTP+JSON and gRPC, client and server, with 0.3 compatibility.
 
@@ -43,8 +51,8 @@ upstream docs.
 
 **Rejected:**
 
-- *All Rust.* There's no mature Rust A2A SDK, and it's a worse fit for SDK
-  users.
+- *All Rust, the adapters and the SDK too.* There's no mature Rust A2A SDK,
+  and it's a worse fit for SDK users.
 - *All Python.* We'd assemble the crypto from loosely coupled bindings, which
   is a weaker assurance story.
 
