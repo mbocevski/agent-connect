@@ -158,13 +158,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Delete a secret whose invite or join ended (`_forget_secret`). One
     /// the keystore can't delete now (locked, unavailable, a failing disk:
     /// every keystore error) is kept for a later housekeeping pass, in
-    /// `secrets/kept`. The log has the error's kind, never the name.
+    /// `secrets/kept`. A join's secret stays while its invite, accepted
+    /// again meanwhile, has a pending join ([`Node::delete_ended`]). The log
+    /// has the error's kind, never the name.
     ///
     /// # Errors
     ///
     /// The store's, or a kept list that isn't a list of names.
     pub(super) fn forget_secret(&self, name: &str) -> Result<(), GroupError> {
-        if self.keys().delete(name).is_ok() {
+        let deleted = self
+            .delete_ended(name)
+            .map_err(|f| GroupError::Failed(f.reason))?;
+        if deleted.is_ok() {
             return Ok(());
         }
         self.stored(|tx| {

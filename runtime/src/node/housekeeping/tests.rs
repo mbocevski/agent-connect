@@ -28,6 +28,8 @@ struct Deferring {
     deferred: Mutex<BTreeSet<String>>,
     /// Names it refuses outright, as a bad name is refused.
     refused: Mutex<BTreeSet<String>>,
+    /// Runs once, inside the next deletion.
+    deleting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl KeyStore for Deferring {
@@ -41,6 +43,10 @@ impl KeyStore for Deferring {
         self.keys.put_new(name, secret)
     }
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+        let deleting = self.deleting.lock().unwrap().take();
+        if let Some(run) = deleting {
+            run();
+        }
         if self.deferred.lock().unwrap().contains(name) {
             return Err(KeyStoreError::Backend("locked".into()));
         }
@@ -542,23 +548,30 @@ async fn a_drains_online_note_that_cant_be_written_is_logged() {
 /// Joins `ended` (ended as each status says) and `pending`, each with its
 /// secret in the keystore, generated from the run's seed.
 fn joins_with_secrets(w: &World, joins: &[(&str, &str)]) {
-    let now = w.node.now_secs();
+    joins_with_secrets_in(&w.node, &w.keys, joins);
+}
+
+fn joins_with_secrets_in(node: &Native, keys: &Deferring, joins: &[(&str, &str)]) {
+    let now = node.now_secs();
     for (invite_id, status) in joins {
-        w.execute(
-            "INSERT INTO joins (invite_id, meta, display_name, created_at, status) \
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO joins (invite_id, meta, display_name, created_at, status) \
              VALUES (?, '{}', 'Bob', ?, ?)",
-            &[
-                SqlValue::Text((*invite_id).into()),
-                SqlValue::Integer(now),
-                SqlValue::Text((*status).into()),
-            ],
-        );
-        w.keys
-            .put(
-                &format!("join/{invite_id}"),
-                &w.node.event_rng().array::<32>().unwrap(),
+                &[
+                    SqlValue::Text((*invite_id).into()),
+                    SqlValue::Integer(now),
+                    SqlValue::Text((*status).into()),
+                ],
             )
-            .unwrap();
+            .map(drop)
+        })
+        .unwrap();
+        keys.put(
+            &format!("join/{invite_id}"),
+            &node.event_rng().array::<32>().unwrap(),
+        )
+        .unwrap();
     }
 }
 
@@ -622,6 +635,57 @@ async fn an_ended_joins_secret_the_keystore_cant_delete_is_kept_for_later() {
     assert!(crate::journal::Bare::forget_join_secrets(&w.node).is_err());
     assert_eq!(kept_secrets(&w), [[SqlValue::Text("[]".into())]]);
     w.node.stop().await;
+}
+
+/// A name kept for later whose join can't be read stays on the list, with
+/// its secret: a join may need it. An invite's own name needs no join.
+#[tokio::test(flavor = "current_thread")]
+async fn a_kept_secret_whose_join_cant_be_read_stays() {
+    let w = world();
+    joins_with_secrets(&w, &[("ended", "failed")]);
+    w.keys
+        .put("invite/ended", &w.node.event_rng().array::<32>().unwrap())
+        .unwrap();
+    w.execute(
+        "INSERT INTO kv (key, value) VALUES ('secrets/kept', ?)",
+        &[SqlValue::Text(r#"["invite/ended", "join/ended"]"#.into())],
+    );
+    w.execute("ALTER TABLE joins RENAME TO joins_away", &[]);
+    w.node.housekeep().await;
+    w.execute("ALTER TABLE joins_away RENAME TO joins", &[]);
+    assert!(has_secret(&w, "join/ended"));
+    assert!(!has_secret(&w, "invite/ended"));
+    assert_eq!(
+        kept_secrets(&w),
+        [[SqlValue::Text(r#"["join/ended"]"#.into())]]
+    );
+    w.node.housekeep().await;
+    assert!(!has_secret(&w, "join/ended"));
+    assert_eq!(kept_secrets(&w), [[SqlValue::Text("[]".into())]]);
+    w.node.stop().await;
+}
+
+/// A name another worker keeps while a pass deletes the ones before it stays
+/// on the list. Regression: the pass wrote back the list it had read, and
+/// the new name's secret was never deleted.
+#[tokio::test(flavor = "current_thread")]
+async fn a_name_kept_during_a_pass_isnt_lost() {
+    let w = world();
+    let node = Arc::new(w.node);
+    joins_with_secrets_in(&node, &w.keys, &[("first", "failed")]);
+    node.tx(|tx| crate::store::kv::set(tx, "secrets/kept", r#"["join/first"]"#))
+        .unwrap();
+    w.keys.deferred.lock().unwrap().insert("invite/late".into());
+    let other = Arc::clone(&node);
+    *w.keys.deleting.lock().unwrap() = Some(Box::new(move || {
+        other.forget_secret("invite/late").unwrap();
+    }));
+    node.housekeep().await;
+    assert_eq!(
+        query(&node, "SELECT value FROM kv WHERE key = 'secrets/kept'"),
+        [[SqlValue::Text(r#"["invite/late"]"#.into())]]
+    );
+    node.stop().await;
 }
 
 /// The connect worker runs what follows a connect once the link is up:

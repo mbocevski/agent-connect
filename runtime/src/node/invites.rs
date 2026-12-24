@@ -38,7 +38,8 @@ pub(super) struct InviteState {
     /// Held while a join's secret is kept and its row added
     /// ([`InviteApiHost::start_join`]), and while the secrets of ended joins
     /// ([`Node::forget_join_secrets`]) and of accepts that ended in none
-    /// ([`Node::forget_unstarted`]) are read and deleted: a sweep that
+    /// ([`Node::forget_unstarted`]) are read and deleted, and while one
+    /// join's secret is ([`Node::delete_ended`]): a sweep that
     /// read an invite's old join as ended never deletes the secret of the
     /// same invite accepted again. Taken before any store transaction.
     pub(super) join_secrets: std::sync::Mutex<()>,

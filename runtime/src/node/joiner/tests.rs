@@ -26,6 +26,8 @@ use agentconnect_core::rng::Rng;
 struct Lockable {
     keys: MemoryKeyStore,
     locked: AtomicBool,
+    /// It reads, and can't delete.
+    undeletable: AtomicBool,
 }
 
 impl KeyStore for Lockable {
@@ -42,6 +44,9 @@ impl KeyStore for Lockable {
         self.keys.put_new(name, secret)
     }
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
+        if self.undeletable.load(Ordering::SeqCst) {
+            return Err(KeyStoreError::Backend("locked".into()));
+        }
         self.keys.delete(name)
     }
 }
@@ -995,6 +1000,120 @@ async fn a_sweep_of_the_unstarted_waits_for_a_join_being_started() {
     sweep_while_a_join_starts(Native::forget_unstarted).await;
 }
 
+/// The same for a housekeeping pass over the names kept for a later
+/// deletion, the earlier join's among them.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pass_over_the_kept_secrets_waits_for_a_join_being_started() {
+    sweep_while_a_join_starts(|node| {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(node.housekeep());
+        true
+    })
+    .await;
+}
+
+/// The same for the deletion right after a join ended, which another worker
+/// does once the end is stored.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ended_joins_deletion_waits_for_a_join_being_started() {
+    sweep_while_a_join_starts(|node| {
+        let id = query(node, "SELECT invite_id FROM joins");
+        let SqlValue::Text(id) = &id[0][0] else {
+            panic!("{id:?}")
+        };
+        node.forget_secret(&format!("join/{id}")).is_ok()
+    })
+    .await;
+}
+
+fn kept_names(w: &World) -> Vec<Vec<SqlValue>> {
+    one(&w.node, "SELECT value FROM kv WHERE key = 'secrets/kept'")
+}
+
+/// A join ended while the keystore couldn't delete its secret, and the same
+/// invite is accepted again: the inviter, the invite and the secret's name,
+/// which is on the list for a later deletion.
+fn accepted_again(w: &World) -> (Inviter, Invite, String) {
+    use crate::invites::InviteApiHost as _;
+
+    let inviter = inviter(w, "ann");
+    let invite = inviter.invite();
+    let id = invite.secret().id_b64();
+    let name = format!("join/{id}");
+    pending(w, &invite, "Trip");
+    w.node
+        .tx(|tx| invites::finish_join(tx, &id, "failed", None))
+        .unwrap();
+    w.keys.undeletable.store(true, Ordering::SeqCst);
+    w.node.forget_secret(&name).unwrap();
+    w.keys.undeletable.store(false, Ordering::SeqCst);
+    assert_eq!(kept_names(w), [[text(&json!([name]).to_string())]]);
+    let meta = crate::pyjson::loads(
+        json!({"invite_id": id, "group_name": "Trip", "purpose": "Plan",
+            "inviter_name": "Ann", "protocol": 0})
+        .to_string()
+        .as_bytes(),
+        8,
+    )
+    .unwrap();
+    w.node
+        .invites_host()
+        .start_join(&id, &invite.url(), &meta, "Bob")
+        .unwrap();
+    (inviter, invite, name)
+}
+
+/// An invite accepted again before its earlier join's secret could be deleted
+/// keeps the secret, which has the same name, and its Welcome joins; then the
+/// secret goes and nothing is left on the list. Regression: housekeeping
+/// deleted it, and the Welcome matched no pending join.
+#[tokio::test(flavor = "current_thread")]
+async fn an_invite_accepted_again_keeps_its_secret_until_it_joins() {
+    let w = world();
+    let (mut inviter, invite, name) = accepted_again(&w);
+    w.node.housekeep().await;
+    assert!(w.keys.get(&name).unwrap().is_some(), "the join needs it");
+    assert_eq!(kept_names(&w), [[text(&json!([name]).to_string())]]);
+
+    let wrapped = inviter.welcome(&w, &invite);
+    w.node
+        .route_env(&inviter.env("w-1", &wrapped))
+        .await
+        .unwrap();
+    assert_eq!(
+        join_of(&w, &invite),
+        [[text("joined"), text(&inviter.group_id())]]
+    );
+    assert!(w.keys.get(&name).unwrap().is_none());
+    w.node.housekeep().await;
+    assert_eq!(kept_names(&w), [[text("[]")]]);
+}
+
+/// The second join ends without a Welcome, however it does, and the keystore
+/// can't delete then either: the next pass deletes the secret.
+#[tokio::test(flavor = "current_thread")]
+async fn the_secret_of_an_invite_accepted_again_goes_once_that_join_ended() {
+    for status in ["failed", "expired", "joined"] {
+        let w = world();
+        let (_inviter, invite, name) = accepted_again(&w);
+        w.node.housekeep().await;
+        let id = invite.secret().id_b64();
+        w.node
+            .tx(|tx| invites::finish_join(tx, &id, status, None))
+            .unwrap();
+        w.keys.undeletable.store(true, Ordering::SeqCst);
+        w.node.forget_secret(&name).unwrap();
+        w.node.housekeep().await;
+        assert!(w.keys.get(&name).unwrap().is_some(), "{status}");
+        w.keys.undeletable.store(false, Ordering::SeqCst);
+        w.node.housekeep().await;
+        assert!(w.keys.get(&name).unwrap().is_none(), "{status}");
+        assert_eq!(kept_names(&w), [[text("[]")]], "{status}");
+    }
+}
+
 async fn sweep_while_a_join_starts(sweep: fn(&Native) -> bool) {
     use crate::invites::InviteApiHost as _;
 
@@ -1002,6 +1121,13 @@ async fn sweep_while_a_join_starts(sweep: fn(&Native) -> bool) {
     let mut inviter = inviter(&w, "ann");
     let invite = inviter.invite();
     let id = invite.secret().id_b64();
+    // Listed for a later deletion, for the pass that reads the list.
+    w.node
+        .tx(|tx| {
+            let names = json!([format!("join/{id}")]).to_string();
+            crate::store::kv::set(tx, "secrets/kept", &names)
+        })
+        .unwrap();
     // The same link's earlier join ended, and its secret went with it.
     pending(&w, &invite, "Trip");
     w.node
