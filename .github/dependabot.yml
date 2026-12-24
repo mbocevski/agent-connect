@@ -85,9 +85,13 @@ updates:
       include: scope
     labels: [dependencies, skip-changelog]
 
-  # The test database of compose.test.yaml.
+  # The test database of compose.test.yaml. A new Postgres major changes which
+  # database the directory is tested against, so it is moved by hand.
   - package-ecosystem: docker-compose
     directory: /
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
     schedule:
       interval: weekly
       day: monday
