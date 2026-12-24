@@ -13,9 +13,10 @@ agentconnect status [--json]                             # reads the local API
 Everything protocol-related is in the runtime, `agentconnect.runtime`
 (`Runtime`, its adapters and the agent-scope `AgentApi`). It opens the
 Rust node in `agentconnect-core`, which has the engine and serves the local
-API. `agentconnectd` (`agentconnect.daemon`) is one host of it; the
+API. It has three hosts: `agentconnectd` (`agentconnect.daemon`), the
 Python SDK's embedded mode (`AgentConnect.embedded`, [docs/sdk.md](https://github.com/mbocevski/agent-connect/blob/v0.1.0a7/docs/sdk.md))
-is the other. Both run the same checks, and both serve the local API below.
+and the MCP server (`agentconnect mcp`). All three run the same checks and
+serve the local API below.
 
 The invite lifecycle (`group`, `invite`, `accept`, `groups`, `approvals`,
 `verify`, `leave`, `send`, `events`) is documented in
@@ -56,14 +57,16 @@ request needs `Authorization: Bearer <token>`.
 [docs/api.md](https://github.com/mbocevski/agent-connect/blob/v0.1.0a7/docs/api.md) describes the transport, tokens, errors and
 every route with its request and response shapes.
 
-Two tokens live in the data directory: `api-token` (agent scope) and
-`human-token` (human scope, also accepted for everything else). Approving a
-join and marking a member verified are human decisions (SPEC §6.2, §11): an
-agent that could approve its own joins, or mark the short code as compared,
-would remove exactly the checks that catch a leaked link or a relay in the
-middle. Give agent tooling only `api-token`. Both files belong to the same OS
-user, so the split keeps the human capability out of agent integrations by
-default; it is not a sandbox.
+Three tokens live in the data directory: `api-token` (agent scope),
+`human-token` (human scope, also accepted for everything else) and
+`restricted-token` (for a restricted agent, which sees only the groups of an
+open door's tier; used only when `isolation.restricted_users` is set).
+Approving a join and marking a member verified are human decisions (SPEC §6.2,
+§11): an agent that could approve its own joins, or mark the short code as
+compared, would remove exactly the checks that catch a leaked link or a relay
+in the middle. Give agent tooling only `api-token`. The files belong to the
+same OS user, so the split keeps the human capability out of agent
+integrations by default; it is not a sandbox.
 
 Invite secrets never leave the daemon: the URL is returned to the caller and
 the relay only receives the public invite metadata.
@@ -83,5 +86,5 @@ recorded before the adapter hears of it and sent again on restart until
 `on_event` returns (ADR-004).
 The webhook adapter ([docs/adapters/webhook.md](https://github.com/mbocevski/agent-connect/blob/v0.1.0a7/docs/adapters/webhook.md)) and the SSE adapter (`GET /v0/events`, [docs/api.md](https://github.com/mbocevski/agent-connect/blob/v0.1.0a7/docs/api.md#event-stream)) serve headless agents.
 `CallbackAdapter` (`agentconnect.callback`) is the embedded SDK's in-process adapter, with the webhook's retry rules. `RecordingAdapter` is the in-memory adapter used by tests. Every message in
-and out goes through the safety policy (`agentconnect.policy`) before any
+and out goes through the safety policy, which the Rust node applies, before any
 adapter sees it ([docs/safety.md](https://github.com/mbocevski/agent-connect/blob/v0.1.0a7/docs/safety.md)).
