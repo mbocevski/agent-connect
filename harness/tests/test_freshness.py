@@ -21,7 +21,7 @@ T = 60  # the smallest interval: S = 30, a beacon counts for 120 s
 K = 2
 FRESHNESS = {"interval": T, "identities": K}
 STEP = 10
-SETTLED = 0.03
+SETTLED = 0.1
 
 
 def stale(node: Node, gid: str) -> bool:
@@ -72,7 +72,9 @@ async def ran(nodes: list[Node]) -> None:
     """Wait until what the last advance woke on the Rust nodes ran: no timer
     of theirs is due, and no frame came through a proxy for
     :data:`SETTLED` seconds. Nothing on such a node says that its beacon
-    went out; one that comes later still counts, as the clock stands still."""
+    went out. One that comes a step or two later still counts, but on a slow
+    machine a shorter wait lets a minute of the clock pass meanwhile, and an
+    honest member is rightly stale."""
     loop = asyncio.get_running_loop()
     for n in nodes:
         await n.wait(lambda n=n: n.native is None or n.native._next_wake_for_testing() != 0)

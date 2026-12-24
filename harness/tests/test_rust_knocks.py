@@ -92,6 +92,9 @@ async def test_each_of_the_knockers_routes_does_what_it_says(
     assert await knock_status(k) == "joined"
     # What the join queued goes out as well.
     await k.wait(lambda: (k.api_now("GET", "/v0/status") or {})["outbox_queued"] == 0)
+    # The group is hidden from the owner's agent until the relay has answered
+    # for the commit and the Welcome, which may be after the knocker joined.
+    await owner.idle()
     await owner.send(gid, {"text": "hello knocker"})
     assert await k.wait_texts(gid, 1) == ["hello knocker"]
 
@@ -257,6 +260,7 @@ async def test_an_approval_whose_group_the_relay_refuses_fails_and_tells_the_hum
     assert (told["request_id"], told["code"]) == (request["request_id"], "not_created")
     assert owner.group_info(gid) is None
     assert k.group_info(gid) is None
+    await k.idle()  # the owner may have the knock before the relay's answer is here
     assert await knock_status(k) == "sent"
 
 
