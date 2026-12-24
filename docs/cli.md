@@ -189,7 +189,10 @@ instance of its own, so you move the key, never the data directory:
    creates a fresh instance, its own signing key and `instance_id`, and
    prints that id: **note it** for the next step. It refuses a data
    directory that already has an identity, an instance, a database key or a
-   database, so a copied data directory can't pass as a replica. An import
+   database, so a copied data directory can't pass as a replica. Keys in the
+   system keyring count too, and they belong to the directory's path: after you
+   delete or move a data directory, an import at its old path is still refused
+   (`not_empty`). Use another path. An import
    cut short after it wrote the identity can be run again with the same
    file and code; it finishes it. Delete the export file once it is
    imported.
