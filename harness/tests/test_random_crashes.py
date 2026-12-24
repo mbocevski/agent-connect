@@ -67,6 +67,9 @@ class Run:
         self.log: list[str] = []
         self.crashes = 0
         self.sent: list[tuple[Node, str]] = []
+        #: Whether d asked for an invite in one of the two ways whose Welcome
+        #: its node may still refuse (:meth:`known_fault`).
+        self.may_be_refused = False
 
     async def start(self) -> None:
         (self.a, self.b, self.c), self.gid = await members(self.cluster, 3)
@@ -184,8 +187,23 @@ class Run:
         body = {"url": invite["url"]}
         if state is not None:
             body["rejoin"] = gid
+        self.note_request(who, state, "rejoin" in body)
         call = d.api("POST", "/v0/invites/accept", body)
         await self.attempt(f"d accepts, was {state}", d, call)
+
+    def note_request(self, who: Node, state: str | None, rejoin: bool) -> None:
+        """A request made while ``who`` still lists d, and a plain accept of
+        a group d left or was removed from: the Welcome either gets may be
+        refused."""
+        try:
+            info = who.group_info(self.gid)
+            listed = info is None or self.d.me in {m["identity"] for m in info["members"]}
+            gone = any(t in ("left", "removed") for t, _ in self.joins_seen())
+        except ApiCallError:  # a failpoint stopped one of the two: can\x27t tell
+            listed, gone = True, True
+        if listed or state == "leaving" or (gone and not rejoin):
+            self.may_be_refused = True
+            self.log.append(f"request listed={listed} rejoin={rejoin} was {state}")
 
     def _progress(self) -> tuple[bool, str]:
         core, gid = self.core, self.gid
@@ -254,11 +272,11 @@ class Run:
         ]
 
     def known_fault(self, d_state: str | None, listed: bool) -> bool:
-        """The one fault these runs tolerate: an instance that left or was
-        removed refuses a Welcome from an earlier accept, and stays listed, as
-        the inviter does not hear of the refusal. Remove this with the fix for
-        it."""
-        if not listed or d_state not in ("left", "removed"):
+        """The one fault these runs tolerate: d refuses a Welcome and stays
+        listed, as the inviter does not hear of the refusal. Only after a plain
+        accept of a group it left, or a request made while it was a member and
+        followed by a leave or a removal. Remove this with the fix for it."""
+        if not (self.may_be_refused and listed and d_state in ("left", "removed")):
             return False
         refused = ("join_failed", "a Welcome for a group id already in use")
         return refused in self.joins_seen()
