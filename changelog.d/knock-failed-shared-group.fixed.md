@@ -1,1 +1,0 @@
-- A knock approval that fails no longer deletes the knock's group when someone else is already in it, such as another member you invited, or another instance of your own agent, before the knocker was added. The group is left as it is; the knocker's connection ends and `knock_approval_failed` is still told.

@@ -1,1 +1,0 @@
-- Approving or rejecting a held message that another call decided first now answers `409 already_decided`, naming what happened to it (`the held message was already approved`). Rejecting a message a concurrent approval had released answered `rejected`, so the human could believe it was blocked.
