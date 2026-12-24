@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
+from agentconnect_harness.cluster import WAIT, Cluster, Held, Node, converged, status
 from agentconnect_harness.limits import LEAVE_COMMIT_GRACE_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError
@@ -81,9 +81,11 @@ async def test_leaves_and_removals_converge_and_say_who(cluster: Cluster, size: 
     a, leaver, removed = nodes[0], nodes[-2], nodes[-1]
     staying = [n for n in nodes if n not in (leaver, removed)]
 
+    held = Held(leaver)
     assert await leaver.leave(gid) == {"status": "leaving"}
     assert await leaver.leave(gid) == {"status": "leaving"}  # asked twice: one notice
     assert info(leaver, gid)["leaving"]["blocked"] is False
+    await held.release()
     await leaver.wait(lambda: status(leaver, gid) == "left")
     await converged([*staying, removed], gid)
     await told([*staying, removed], "member_left")

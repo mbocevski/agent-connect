@@ -125,6 +125,37 @@ def on_the_store(node: Node, sql: str, *params: str) -> None:
     store.close()
 
 
+class Held:
+    """Keeps back, in order, what the relay sends to one node, its answers
+    included: until the release the node hears of no commit, not even that
+    its own was taken."""
+
+    def __init__(self, node: Node) -> None:
+        self.node = node
+        self.frames: list[dict[str, Any]] = []
+        self._on = True
+        node.proxy.server_filters.append(self._filter)
+
+    def _filter(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if self._on:
+            self.frames.append(frame)
+            return []
+        return [frame]
+
+    def has(self, kind: str) -> bool:
+        """Whether an envelope of ``kind`` waits here."""
+        return any((f.get("env") or {}).get("kind") == kind for f in self.frames)
+
+    def answered(self, answer: str) -> bool:
+        """Whether the relay's ``answer`` to the node waits here."""
+        return any(f.get("t") == answer for f in self.frames)
+
+    async def release(self) -> None:
+        while self.frames:  # a frame that comes meanwhile waits its turn
+            await self.node.proxy.inject(self.frames.pop(0))
+        self._on = False
+
+
 async def advance_until(
     advance: Callable[[float], Awaitable[None]],
     step: float,

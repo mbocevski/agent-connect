@@ -14,7 +14,15 @@ from typing import Any
 
 import agentconnect_core as ac
 from agentconnect.adapter import Event
-from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, core_of, on_the_store
+from agentconnect_harness.cluster import (
+    QUIET,
+    WAIT,
+    Cluster,
+    Node,
+    converged,
+    core_of,
+    on_the_store,
+)
 from agentconnect_harness.rust_node import RustNode
 
 Advance = Callable[..., Awaitable[None]]
@@ -137,12 +145,19 @@ async def moderated_by(nodes: list[Node], gid: str, moderator: Node) -> None:
 
 
 async def retried(node: Node, advance: Advance, done: Callable[[], bool]) -> None:
-    """Let the failed step's backoffs run out until ``done``."""
+    """Let the failed step's backoffs run out until ``done``. The retry may
+    wait for an answer, whose deadline is on the same clock: it gets
+    :data:`QUIET` seconds before each advance (harness/CONTRACT.md)."""
+    loop = asyncio.get_running_loop()
     async with asyncio.timeout(WAIT):
         while not done():
+            settled = loop.time() + QUIET
+            while not done() and loop.time() < settled:  # noqa: ASYNC110 - any state
+                await asyncio.sleep(0.005)
+            if done():
+                return
             wake = started(node)._next_wake_for_testing()
             if wake is not None and wake <= RETRY_SECS:
                 # A row is due by the clock's whole milliseconds: past the
                 # timer, never a fraction of one short of the row's time.
                 await advance(wake + 0.001)
-            await asyncio.sleep(0.005)
