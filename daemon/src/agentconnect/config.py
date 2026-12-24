@@ -455,6 +455,8 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "basic authentication isn't supported. "
         "So is a `%` in its host: a percent-encoded login, or an IPv6 zone "
         "(`fe80::1%eth0`), which no invite link can carry. "
+        "Write a host that isn't ASCII in its `xn--` form, here and in the proxy "
+        "variables below: with any other form the connection fails. "
         "A remote relay "
         "is reached through the HTTP proxy the environment names, if any: the WebSocket "
         "takes `WSS_PROXY`, then `SOCKS_PROXY`, then `HTTPS_PROXY`; REST requests take "
