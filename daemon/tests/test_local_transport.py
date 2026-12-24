@@ -252,6 +252,17 @@ def test_a_symlinked_short_directory_is_refused(
         get(local_transport(configured, tmp_path), token(rng))
 
 
+def test_a_file_in_the_place_of_the_short_directory_is_refused(
+    short_root: Path, tmp_path: Path, rng: random.Random
+) -> None:
+    configured = long_socket(tmp_path)
+    mapped = bind_path(configured)
+    mapped.parent.write_bytes(b"")
+    mapped.parent.chmod(0o700)  # the directory's own mode
+    with pytest.raises(PeerMismatchError, match="a file"):
+        get(local_transport(configured, tmp_path), token(rng))
+
+
 def test_a_short_directory_of_another_owner_is_refused(
     short_root: Path, tmp_path: Path, rng: random.Random, monkeypatch: pytest.MonkeyPatch
 ) -> None:

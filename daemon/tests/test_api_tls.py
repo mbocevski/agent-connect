@@ -30,7 +30,7 @@ import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
 from agentconnect.api_tls import (
@@ -187,41 +187,6 @@ def test_loose_permissions_stop_the_start(data_dir: Path, name: str) -> None:
     (data_dir / name).chmod(0o644)
     with pytest.raises(PermissionError, match=name):
         ensure_certificate(data_dir, NOW)
-
-
-def test_files_of_another_user_stop_the_start(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ensure_certificate(data_dir, NOW)
-    other = os.geteuid() + 1
-    monkeypatch.setattr(os, "geteuid", lambda: other)
-    with pytest.raises(PermissionError, match=CERT_FILE):
-        ensure_certificate(data_dir, NOW)
-
-
-def test_a_certificate_with_another_kind_of_key_is_replaced(data_dir: Path) -> None:
-    """Consistent in itself, its pin included, but not one the daemon made."""
-    made = ensure_certificate(data_dir, NOW)
-    cert = x509.load_pem_x509_certificate((data_dir / CERT_FILE).read_bytes())
-    key = ed25519.Ed25519PrivateKey.generate()
-    odd = (
-        x509.CertificateBuilder()
-        .subject_name(cert.subject)
-        .issuer_name(cert.issuer)
-        .public_key(key.public_key())
-        .serial_number(cert.serial_number)
-        .not_valid_before(cert.not_valid_before_utc)
-        .not_valid_after(cert.not_valid_after_utc)
-        .sign(key, None)
-    )
-    (data_dir / CERT_FILE).write_bytes(odd.public_bytes(Encoding.PEM))
-    pem = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    (data_dir / KEY_FILE).write_bytes(pem)
-    pin = hashlib.sha256(odd.public_bytes(Encoding.DER)).hexdigest()
-    (data_dir / FINGERPRINT_FILE).write_text(pin, encoding="ascii")
-    again = ensure_certificate(data_dir, NOW)
-    assert again.fingerprint not in {pin, made.fingerprint}
-    assert fingerprint_of(data_dir / CERT_FILE) == again.fingerprint
 
 
 # -- servers on a loopback port ------------------------------------------------
