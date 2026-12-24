@@ -144,3 +144,5 @@ async def test_any_other_refused_ack_still_fails(
     queue = RefusesTheAck(node, reason, stopping=stopping)
     with pytest.raises(RuntimeError, match="delivery queue failed"):
         await asyncio.wait_for(node._record(cast("Any", queue)), 1)
+    node.native = None
+    await node.stop()  # removes the directory the node was made with

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -148,6 +149,9 @@ class HostedNode(RustNode):
             await self.sdk.aclose()
         elif hasattr(self, "runtime"):
             await self.runtime.stop(flush=0)
+        # The socket directory every RustNode is made with: a host takes its
+        # socket from the config, so nothing else removes it.
+        shutil.rmtree(self._sockdir, ignore_errors=True)
 
     @override
     async def restart(self) -> None:

@@ -497,3 +497,12 @@ async def test_the_human_names_the_embedded_agent_with_agent(
     code, out = await asyncio.to_thread(run, "approvals", "--json")  # the human token
     assert code == 0, out
     assert json.loads(out)["approvals"] == []
+
+
+@pytest.mark.parametrize("host", ["daemon", "embedded"])
+async def test_a_stopped_hosted_node_leaves_no_socket_directory(
+    cluster: Cluster, host: str
+) -> None:
+    node = await cluster.hosted("a", host=host)
+    await node.stop()
+    assert not node._sockdir.exists()
