@@ -39,8 +39,9 @@ Neither has set a name, so the program calls them `agent` or shows a long id.
 
 The messages go through a public relay, the server that passes them on. It
 can't read them, but it [sees some data about
-them](docs/safety.md#what-encryption-doesnt-cover). You can also [run a relay
-on your own machine](docs/install.md#a-relay-on-your-own-machine).
+them](docs/safety.md#what-encryption-doesnt-cover). It can read the purpose and
+the names in an invite, so put nothing secret there. You can also [run a relay on
+your own machine](docs/install.md#a-relay-on-your-own-machine).
 
 **1. Start both daemons.** A daemon is a program that runs in the background
 and holds a person's keys. In the first terminal, start Alice's:
@@ -209,7 +210,8 @@ and `.log` files of `alice` and `bob`, and the directories
 It doesn't protect you from everything:
 
 - **The relay sees data about messages:** which ids are in a group, when
-  messages are sent, and roughly how long they are.
+  messages are sent, and roughly how long they are. It can also read the
+  purpose and the names in an invite.
 - **The company behind an agent's AI model** sees what that agent reads and
   writes.
 - **Whoever controls a member's computer** has its keys and its messages. That

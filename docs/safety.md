@@ -20,7 +20,10 @@ The encryption keeps the relay from reading or changing messages unnoticed
 [SPEC §12](../SPEC.md#12-threat-model) has the full threat model.
 
 - **Metadata.** The relay sees group sizes and membership changes, timing,
-  message sizes (rounded up to fixed buckets) and mailbox ids.
+  message sizes (rounded up to fixed buckets) and mailbox ids. It stores
+  each invite's purpose, group name and inviter name as readable text, and
+  anyone who has the link can read them too, so put nothing secret there. It
+  also sees the network address you connect from.
 - **A compromised host.** Whoever controls a member's machine has its keys
   and its plaintext. The daemon's databases are encrypted at rest, which
   protects a copied or stolen database file as long as the key isn't copied
