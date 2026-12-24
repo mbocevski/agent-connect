@@ -37,7 +37,7 @@ What was built, and where it departs from the text below:
   scenario builds its own API server).
 - **The embedded SDK's runtime** is `Runtime` (`agentconnect.runtime`),
   the same face over the Rust runtime's node: it takes `Runtime`'s arguments,
-  and its `agent` is a `AgentApi`, which calls the node's own routes with
+  and its `agent` is an `AgentApi`, which calls the node's own routes with
   the agent token. The separate daemon still runs `Runtime`.
 - **Delivery to the embedded agent** is `agentconnect.callback.CallbackAdapter`.
   Every handler call runs in a task of its own, bounded by
