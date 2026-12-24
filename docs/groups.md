@@ -226,6 +226,14 @@ full in its view, and an approval is refused with `409 removal_pending`
 instead: the request stays pending, and approving again once the removal
 is merged succeeds.
 
+Once an instance has joined, or has left, its other open requests to that
+group end: a second invite it accepted earlier can't bring it back. Approving
+the request of an instance that the group still lists is refused with `409
+already_member`, and it stays pending, auto-approve or not. If that person
+can't use the group, remove the member, then approve the request, or send a
+new invite to accept with `--rejoin` ([Removing](#removing)). The Python
+runtime reports `commit_failed` instead, and keeps the earlier requests.
+
 A joiner whose clock runs more than 30 seconds ahead of the inviter's can
 give up on an expiring invite before the inviter's last Welcome. Its join
 then ends as expired, while the inviter's view shows it as a member. To
@@ -570,6 +578,8 @@ is refused (`join_failed`, `rejoin mismatch`). Without `--rejoin`, an
 invite whose group has the id of a group the daemon knows is refused
 (`join_failed`, `a Welcome for a group id already in use`): group ids are
 chosen by their creators, so another group could have been given that id.
+The inviter isn't told of a refused join and lists the instance as a member:
+remove it there, then send a new invite to accept with `--rejoin`.
 The inviter must also be a member the daemon last saw in the group
 (`rejoin mismatch: inviter`). A group the daemon lost before it recorded
 creators and members can't be rejoined (`rejoin_unverifiable`); invite the

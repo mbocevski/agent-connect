@@ -426,6 +426,11 @@ impl FollowupHost for Host<'_> {
         Ok(())
     }
 
+    /// Not in the vectors: the Python keeps these requests.
+    fn end_join_requests(&self, _: &str, _: &[String]) -> Result<(), GroupError> {
+        Ok(())
+    }
+
     fn instances_gone(&self, group_id: &str, removed: &[Json]) -> Result<Vec<Json>, GroupError> {
         self.call(format!(
             "instances_gone:{group_id}:{}",

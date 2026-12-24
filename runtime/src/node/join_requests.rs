@@ -617,6 +617,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RecordHost for TxJoins<'_, '_, 
         )?)
     }
 
+    fn listed(&self, tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, GroupError> {
+        Ok(crate::approvals::listed(tx, group_id, mailbox_id)?)
+    }
+
     fn group(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
         Ok(groups::get(tx, group_id)?)
     }

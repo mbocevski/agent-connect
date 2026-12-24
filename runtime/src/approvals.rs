@@ -200,12 +200,13 @@ pub fn reject(tx: &mut dyn Tx, request_id: &str, _human: &Human<'_>) -> Result<J
 /// one of the invite's uses before its Add is queued (SPEC 6.2 step 1), so a
 /// single-use link admits one joiner even when two redemptions arrive
 /// together. A request that expired, or whose invite closed, is marked so
-/// and refused; a full group refuses and leaves it pending.
+/// and refused; a full group, or one that lists the joiner already, refuses
+/// and leaves it pending.
 ///
 /// # Errors
 ///
-/// `not_found`, `expired`, `invite_not_open`, `removal_pending` or
-/// `group_full`, or a failure.
+/// `not_found`, `expired`, `invite_not_open`, `already_member`,
+/// `removal_pending` or `group_full`, or a failure.
 #[cfg_attr(
     not(feature = "native"),
     allow(dead_code, reason = "only the native node takes join requests yet")
@@ -249,6 +250,19 @@ fn approved(
             let msg = "the invite has no uses left or expired";
             return Ok(Err(refuse("invite_not_open", msg)));
         }
+        if listed(&*tx, &approval.group_id, &approval.mailbox_id)? {
+            // The core would refuse the Add (SPEC 9.2, "One leaf per
+            // instance"). It may have lost the group and ask to rejoin: the
+            // request is good once the member is removed.
+            return Ok(Err(if removal_pending(&*tx, &approval.group_id)? {
+                let msg = "the member's removal isn't merged yet: approve again once it is";
+                refuse("removal_pending", msg)
+            } else {
+                let msg = "this instance is still listed as a member: if it can't use the \
+                           group any more, remove the member first, then approve again";
+                refuse(ALREADY_MEMBER, msg)
+            }));
+        }
         let room = h.room(&*tx, &approval.group_id).map_err(Failed)?;
         if room.is_some_and(|r| r < 1) {
             // The core would refuse the Add (SPEC 9.2). The request stays
@@ -271,6 +285,74 @@ fn approved(
         h.wake_outbox();
         Ok(Ok(approval))
     })
+}
+
+/// The refusal of an approval whose joiner is in the group already.
+pub(crate) const ALREADY_MEMBER: &str = "already_member";
+
+/// Whether the instance with this mailbox is a member already, as far as
+/// this node's record goes. No Add of it can be built.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn listed(tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, StorageError> {
+    let mailbox = Some(mailbox_id);
+    Ok(store::members::of(tx, group_id)?
+        .iter()
+        .flat_map(|m| &m.instances)
+        .any(|i| i.get("mailbox_id").and_then(serde_json::Value::as_str) == mailbox))
+}
+
+/// End the open join requests to the group from the instances with these
+/// `mailboxes`, which a commit has just added or whose leave it carried: made
+/// before that, none can bring the instance back, since its node refuses a
+/// Welcome for a group it knows that the request didn't name (SPEC 9.2,
+/// "Rejoining"). An Add that is built already, the commit's own, isn't
+/// touched. A removed instance's requests stay: it may have lost the group
+/// before and have asked to rejoin.
+///
+/// # Errors
+///
+/// The store's.
+#[cfg_attr(
+    not(feature = "native"),
+    allow(dead_code, reason = "only the native node takes join requests yet")
+)]
+pub(crate) fn end_requests_of(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    mailboxes: &[String],
+) -> Result<(), StorageError> {
+    if mailboxes.is_empty() {
+        return Ok(());
+    }
+    let theirs = |a: &Approval| a.group_id == group_id && mailboxes.contains(&a.mailbox_id);
+    for a in invites::approvals(&*tx, "pending")? {
+        if theirs(&a) {
+            invites::set_approval_status(tx, &a.request_id, "expired")?;
+        }
+    }
+    for a in invites::approvals(&*tx, "approving")? {
+        if theirs(&a) && !built(&*tx, &a)? {
+            invites::set_approval_status(tx, &a.request_id, "expired")?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the Add of an approved request isn't waiting to be built any
+/// more: its queued row has the commit, or is gone.
+fn built(tx: &dyn Tx, approval: &Approval) -> Result<bool, StorageError> {
+    let id = approval.request_id.as_str();
+    Ok(!outbox::in_state(tx, "queued")?.iter().any(|row| {
+        let intent = row.payload.get("intent");
+        let of = |key: &str| intent.and_then(|i| i.get(key));
+        row.kind == "commit"
+            && row.payload.get("env").is_none()
+            && matches!(of("type"), Some(Json::String(k)) if k == "add")
+            && matches!(of("request_id"), Some(Json::String(r)) if r == id)
+    }))
 }
 
 /// A join request's approval refused unless it came from the mailbox it
