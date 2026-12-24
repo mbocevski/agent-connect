@@ -1,7 +1,6 @@
-"""Knocks between a Python daemon and a Rust node as core-py starts it, over
-the real relay and directory: each side's rows go out by themselves, with
-nothing else queued to wake the outbox. The full scenarios are in
-``test_knocks.py``."""
+"""Knocks between two Rust nodes as core-py starts them, over the real relay
+and directory: each side's rows go out by themselves, with nothing else
+queued to wake the outbox. The full scenarios are in ``test_knocks.py``."""
 
 from __future__ import annotations
 
@@ -12,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import Cluster
 from agentconnect_harness.directory import DirectoryProcess
 from agentconnect_harness.rust_node import RustNode
 
@@ -40,23 +39,23 @@ def listing_request(
 
 async def listed(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
-) -> tuple[Node, str]:
-    """A Python owner with a published listing, and its reference."""
-    owner = await cluster.node("owner", host="daemon", directories=(directory.config,))
+) -> tuple[RustNode, str]:
+    """An owner with a published listing, and its reference."""
+    owner = cast("RustNode", await cluster.node("owner", directories=(directory.config,)))
     name, request = listing_request(cluster, directory, rng, owner.me)
-    shown = await owner.daemon.listings.preview(request)
+    shown = await owner.api("POST", "/v0/listing/preview", request)
     content = {"content_sha256": shown["content_sha256"]}
-    out = await owner.daemon.listings.publish({**request, **content})
+    out = await owner.api("POST", "/v0/listing/publish", {**request, **content})
     assert out["state"] == "published"
     return owner, f"{directory.host}/a/{name}"
 
 
-async def pending(owner: Node) -> list[dict[str, Any]]:
-    await owner.wait(lambda: len(owner.daemon.knocks.approvals()) >= 1)
-    return owner.daemon.knocks.approvals()
+async def pending(owner: RustNode) -> list[dict[str, Any]]:
+    await owner.wait(lambda: len(owner.approvals()) >= 1)
+    return owner.approvals()
 
 
-async def rust_knocker(cluster: Cluster, directory: DirectoryProcess) -> RustNode:
+async def knocker(cluster: Cluster, directory: DirectoryProcess) -> RustNode:
     return cast("RustNode", await cluster.node("knocker", directories=(directory.config,)))
 
 
@@ -73,7 +72,7 @@ async def test_each_of_the_knockers_routes_does_what_it_says(
     arrives, from a node nothing else happens on, and joins."""
     owner, ref = await listed(cluster, directory, rng)
     name = ref.rsplit("/", 1)[1]
-    k = await rust_knocker(cluster, directory)
+    k = await knocker(cluster, directory)
     # The directory takes its listings into the search in its own time.
     found = await k.api(
         "POST", "/v0/listings/search", {"directory": directory.host, "skill": "planning"}
@@ -92,12 +91,12 @@ async def test_each_of_the_knockers_routes_does_what_it_says(
     (request,) = await pending(owner)
     assert (request["kind"], request["identity"]) == ("knock", k.me)
     assert request["owner_domain"] == claim["owner_domain"]
-    gid = owner.daemon.approve(request["request_id"])["group_id"]
+    gid = (await owner.approve(request["request_id"]))["group_id"]
     await k.wait(lambda: k.group_info(gid) is not None)
     assert await knock_status(k) == "joined"
     # What the join queued goes out as well.
     await k.wait(lambda: (k.api_now("GET", "/v0/status") or {})["outbox_queued"] == 0)
-    owner.daemon.send_message(gid, {"text": "hello knocker"})
+    await owner.send(gid, {"text": "hello knocker"})
     assert await k.wait_texts(gid, 1) == ["hello knocker"]
 
 
@@ -108,6 +107,7 @@ async def test_the_relay_holds_no_knock_in_clear(
     ciphertext: neither the relay's files nor its log hold who knocks, its
     display name, its instance or the listing."""
     owner, ref = await listed(cluster, directory, rng)
+    mailbox = owner.mailbox
     name = f"kn-{rng.getrandbits(48):012x}"
     k = cast("RustNode", await cluster.node(name, directories=(directory.config,)))
     await owner.stop()
@@ -124,7 +124,7 @@ async def test_the_relay_holds_no_knock_in_clear(
     files = b"".join(f.read_bytes() for f in sorted(database.parent.glob(f"{database.name}*")))
     log = "".join(cluster.relay.output)
     # What the relay may know, its mailboxes, is there: the right files.
-    assert owner.daemon.mailbox.encode() in files
+    assert mailbox.encode() in files
     for what, value in secrets.items():
         assert value.encode() not in files, f"{what} in the relay's files"
         assert value not in log, f"{what} in the relay's log"
@@ -133,40 +133,51 @@ async def test_the_relay_holds_no_knock_in_clear(
     assert (request["identity"], request["display_name"]) == (k.me, name)
 
 
-async def test_without_a_directory_the_knockers_routes_answer_as_pythons(cluster: Cluster) -> None:
+async def test_without_a_directory_the_knockers_routes_still_answer(cluster: Cluster) -> None:
     """A node no directory is configured for still serves them all: nothing
     knocked, no directory to ask, and the claim is its own to keep."""
     reference = {"listing": "directory.example.org/a/planner"}
-    asked: list[tuple[str, str, dict[str, Any] | None]] = [
-        ("GET", "/v0/knocks", None),
-        ("POST", "/v0/listings/search", {"skill": "planning"}),
-        ("POST", "/v0/listings/search", {"directory": "directory.example.org"}),
-        ("POST", "/v0/knocks/inspect", reference),
-        ("POST", "/v0/knocks", reference),
-        ("GET", "/v0/trust/claim-domain", None),
-        ("POST", "/v0/trust/claim-domain", {"domain": "agents.example.org"}),
-        ("GET", "/v0/trust/claim-domain", None),
+    elsewhere = {"directory": "directory.example.org"}
+    claim = {"domain": "agents.example.org"}
+    unknown = "that directory is not configured: add a [[directory]] table with its keys"
+    none = "no [[directory]] is configured"
+
+    def refused(message: str) -> tuple[int, dict[str, Any]]:
+        return 400, {"code": "unknown_directory", "message": message}
+
+    agents = [
+        ("GET", "/v0/knocks", None, (200, {"knocks": [], "untrusted": True})),
+        ("POST", "/v0/listings/search", {"skill": "planning"}, refused(none)),
+        ("POST", "/v0/listings/search", elsewhere, refused(unknown)),
+        ("POST", "/v0/knocks/inspect", reference, refused(unknown)),
+        ("POST", "/v0/knocks", reference, refused(unknown)),
     ]
-    python = await cluster.node("python", host="daemon", serve_api=True)
-    rust = await cluster.node("rust")
-    for scope in ("agent", "human"):
-        for method, path, body in asked:
-            want = await python.request(method, path, body, token=python.token(scope))
-            got = await rust.request(method, path, body, token=rust.token(scope))
+    humans = [
+        ("GET", "/v0/trust/claim-domain", None, (200, {"owner_domain": None})),
+        ("POST", "/v0/trust/claim-domain", claim, (200, {"owner_domain": claim["domain"]})),
+        ("GET", "/v0/trust/claim-domain", None, (200, {"owner_domain": claim["domain"]})),
+    ]
+    human_only = {"code": "human_only", "message": "this operation needs the human token"}
+    node = await cluster.node("knocker")
+    for method, path, body, _ in humans:
+        got = await node.request(method, path, body, token=node.token("agent"))
+        assert got == (403, human_only), (method, path, body)
+    for scope, asked in (("agent", agents), ("human", [*agents, *humans])):
+        for method, path, body, want in asked:
+            got = await node.request(method, path, body, token=node.token(scope))
             assert got == want, (scope, method, path, body)
-            assert got[0] != 501
 
 
 async def test_a_knock_queued_offline_goes_once_the_relay_is_back(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> None:
     owner, ref = await listed(cluster, directory, rng)
-    k = await rust_knocker(cluster, directory)
+    k = await knocker(cluster, directory)
     await k.proxy.cut()
     await k.wait(lambda: not (k.api_now("GET", "/v0/status") or {})["relay"]["connected"])
     await k.api("POST", "/v0/knocks", {"listing": ref}, scope="agent")
     assert await knock_status(k) == "queued"
-    assert owner.daemon.knocks.approvals() == []
+    assert owner.approvals() == []
     k.proxy.heal()
     k.advance(120)  # past the reconnect's backoff
     (request,) = await pending(owner)
@@ -179,9 +190,9 @@ async def test_a_knock_the_relay_refuses_fails_and_says_why(
     """As on a Python knocker (``test_knocks.py``): the door closed since
     the listing was looked at."""
     owner, ref = await listed(cluster, directory, rng)
-    k = await rust_knocker(cluster, directory)
+    k = await knocker(cluster, directory)
     shown = await k.api("POST", "/v0/knocks/inspect", {"listing": ref})
-    await owner.runtime.agent.withdraw_listing()
+    await owner.api("POST", "/v0/listing/withdraw", {})
     body = {"listing": ref, "listing_sha256": shown["listing"]["sha256"]}
     sent = await k.api("POST", "/v0/knocks", body)
 
@@ -198,35 +209,26 @@ async def test_a_knock_the_relay_refuses_fails_and_says_why(
 
 async def approved_knock(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
-) -> tuple[RustNode, Node, str, str]:
-    """A Rust owner that let a Python knocker in: both, the group their knock
-    made, and the listing's name."""
-    owner = cast("RustNode", await cluster.node("owner", directories=(directory.config,)))
-    name, request = listing_request(cluster, directory, rng, owner.me)
-    shown = await owner.api("POST", "/v0/listing/preview", request)
-    out = await owner.api(
-        "POST", "/v0/listing/publish", {**request, "content_sha256": shown["content_sha256"]}
-    )
-    assert out["state"] == "published"
-    k = await cluster.node("knocker", host="daemon", directories=(directory.config,))
-    sent = await k.runtime.agent.knock(f"{directory.host}/a/{name}")
-
-    def waiting() -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = (owner.api_now("GET", "/v0/approvals") or {})["approvals"]
-        return rows
-
-    await owner.wait(lambda: len(waiting()) == 1)
-    approved = await owner.api("POST", f"/v0/approvals/{waiting()[0]['request_id']}/approve", {})
-    await k.wait(lambda: [x["status"] for x in k.daemon.knocks.knocks()] == ["joined"])
-    assert sent["status"] == "queued"
-    return owner, k, str(approved["group_id"]), name
+) -> tuple[RustNode, RustNode, str, str]:
+    """An owner that let a knocker in: both, the group their knock made, and
+    the listing's name."""
+    owner, ref = await listed(cluster, directory, rng)
+    k = await knocker(cluster, directory)
+    await k.api("POST", "/v0/knocks", {"listing": ref}, scope="agent")
+    (request,) = await pending(owner)
+    gid = (await owner.approve(request["request_id"]))["group_id"]
+    await k.wait(lambda: k.group_info(gid) is not None)
+    return owner, k, str(gid), ref.rsplit("/", 1)[1]
 
 
-async def test_a_rust_owners_approval_reaches_the_knocker(
+async def test_the_joined_group_says_which_listing_it_came_from(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> None:
     _, k, gid, name = await approved_knock(cluster, directory, rng)
-    assert k.daemon.group_info(gid)["origin"]["name"] == name
+    assert await knock_status(k) == "joined"
+    group = k.group_info(gid)
+    assert group is not None
+    assert group["origin"]["name"] == name
 
 
 async def test_the_owner_a_knock_was_approved_by_rejoins_the_group_it_made(
@@ -263,5 +265,5 @@ async def test_the_owner_a_knock_was_approved_by_rejoins_the_group_it_made(
 
     await rejoin(gid)
     await owner.wait(lambda: status() == "active")
-    k.daemon.send_message(gid, {"text": "welcome back"})
+    await k.send(gid, {"text": "welcome back"})
     assert await owner.wait_texts(gid, 1) == ["welcome back"]

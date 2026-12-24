@@ -15,10 +15,10 @@ from typing import Any
 import pytest
 
 from agentconnect.adapter import Delivery
-from agentconnect.runtime.engine import new_msg_id
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, a2a_node
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, inbox_pending
 from agentconnect_harness.rust_node import ApiCallError
+from agentconnect_harness.wire import new_msg_id
 from agentconnect_sdk import AgentConnectError, Message
 
 pytestmark = pytest.mark.rust_wired
@@ -112,7 +112,7 @@ async def test_two_instance_agent_gets_each_message_once_per_instance(cluster: C
     agent = AgentServer(executor, "hello")
     await agent.start()
     try:
-        a = await a2a_node(cluster, "a", agent, host=cluster.python_host)
+        a = await a2a_node(cluster, "a", agent)
         a, x1, x2, gid = await replicas(cluster, owner=a)
         # Two identities: the floor stays free (SPEC 9.1 counts identities).
         assert policy(x1, gid)["floor"] == "free"
@@ -241,19 +241,16 @@ async def test_a_malformed_hint_is_refused(cluster: Cluster) -> None:
 
 
 async def test_a_peers_malformed_hint_triggers_nobody(cluster: Cluster) -> None:
-    """A modified daemon (the Python one, on every host) skips the check:
-    the receivers treat the peer's hint as untrusted, and a value that names
-    no instance triggers nobody."""
-    owner = await cluster.node("a", host=cluster.python_host)
-    a, x1, x2, gid = await replicas(cluster, owner=owner)
+    """A modified daemon skips the check: the receivers treat the peer's hint
+    as untrusted, and a value that names no instance triggers nobody."""
+    a, x1, x2, gid = await replicas(cluster)
     x1_id = x1.instance_id
     for bad in ("XYZ", 7, [x1_id], {"id": x1_id}, "A" + x1_id[1:]):
         body = {"messageId": new_msg_id(), "parts": [{"text": "forged"}], "metadata": {}}
         body["metadata"]["instance"] = bad
-        inner = a.daemon.inner("a2a.message", body, [x1.me], origin="agent", hop=1)
-        msg = new_msg_id()
-        a.daemon._enqueue("app", gid, {"inner": inner, "msg_id": msg})
+        msg = a.queue_inner(gid, "a2a.message", body, to=[x1.me], origin="agent", hop=1)
         assert await heard([x1, x2], msg) == {"x1": False, "x2": False}
+        assert the(x1, msg).to == [x1.me], "for x1's agent: only the hint kept it from triggering"
 
 
 async def test_in_a_moderated_group_a_hint_narrows_within_the_moderator_and_the_holder(

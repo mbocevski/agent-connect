@@ -1080,6 +1080,29 @@ async fn a_commit_the_core_fails_on_for_now_is_tried_again() {
     assert_eq!(w.epoch(), epoch + 1);
 }
 
+/// The core failing right after it merged the commit with the removal, in a
+/// way that may pass: the leave isn't over and the human isn't told until
+/// the commit, tried again, is kept.
+#[tokio::test]
+async fn a_removal_the_core_fails_to_keep_for_now_isnt_one_yet() {
+    let mut w = World::reported().await;
+    let (sent, _) = w.pass(&["accepted", "accepted"]).await;
+    let epoch = w.epoch();
+    let removal = w.commit_leave(&sent);
+    w.core(|client, _| {
+        client
+            .failpoints()
+            .arm("process.after_merge", Action::Error, 1)
+            .unwrap();
+    });
+    let failed = w.node.follow_for_leave(&w.id, &removal).unwrap_err();
+    assert_eq!(failed.kind, Kind::Transient);
+    assert_eq!((w.state().as_str(), w.told()), ("pending", vec![]));
+    assert_eq!((w.held(), w.epoch()), (true, epoch));
+    w.follow(&removal);
+    w.over("through");
+}
+
 /// The state that couldn't be erased when the leave ended is erased by the
 /// next start: the end is recorded and told first, and once.
 #[tokio::test]

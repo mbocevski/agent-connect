@@ -14,8 +14,6 @@ from typing import Any
 import pytest
 
 import agentconnect_core as ac
-from agentconnect.relay import unb64
-from agentconnect.runtime.engine import UPDATE_AFTER_SECS, canonical
 from agentconnect_harness.cluster import (
     Cluster,
     Node,
@@ -24,6 +22,8 @@ from agentconnect_harness.cluster import (
     on_the_store,
     send_as,
 )
+from agentconnect_harness.limits import UPDATE_AFTER_SECS
+from agentconnect_harness.wire import canonical, unb64
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 pytestmark = pytest.mark.rust_wired
@@ -556,6 +556,7 @@ async def test_other_content_labelled_a_commit_ends_the_leave(cluster: Cluster) 
     await c.wait(lambda: _told(c, gid) == ["cannot_follow"])
 
 
+@pytest.mark.hosts("embedded", "daemon")  # it fails a call of the Python engine's core
 @pytest.mark.parametrize("merged", [False, True], ids=["before", "right after the removal"])
 async def test_a_core_that_cant_be_read_isnt_a_removal(cluster: Cluster, merged: bool) -> None:
     """A failure that may pass says nothing about the membership: the human
@@ -563,7 +564,7 @@ async def test_a_core_that_cant_be_read_isnt_a_removal(cluster: Cluster, merged:
     a = await cluster.node()
     gid = await a.create_group("Harness", "Exercise the daemon")
     await a.idle()
-    c = await cluster.node(host=cluster.python_host)
+    c = await cluster.node()
     await cluster.invite(a, c, gid)
     await c.proxy.cut()
     await c.proxy.wait_no_sessions()

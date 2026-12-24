@@ -50,8 +50,7 @@ async def test_a_relabelled_application_message_is_refused_and_the_real_one_deli
 async def test_a_relabelled_commit_is_refused_unmerged_and_the_real_one_merged(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
-    # The policy change is committed through the Python daemon's own call.
-    (a, b, c), gid = await cluster.group(3, first_host=cluster.python_host)
+    (a, b, c), gid = await cluster.group(3)
     epoch = c.epoch(gid)
 
     def relabel(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -61,7 +60,7 @@ async def test_a_relabelled_commit_is_refused_unmerged_and_the_real_one_merged(
         return [{**frame, "env": {**env, "sender": b.mailbox}}, frame]
 
     malicious_relay(c).server_filters.append(relabel)
-    a.daemon.set_policy(gid, require_verified=True)
+    assert await a.change_policy(gid, {"require_verified": True}) == "committing"
     await c.wait(lambda: c.epoch(gid) == epoch + 1)
     await c.idle()
     (alert,) = c.adapter.of_type("relay_misbehaviour")
