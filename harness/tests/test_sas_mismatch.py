@@ -491,8 +491,10 @@ async def test_a_delivery_an_adapter_put_off_isnt_made_after_a_mismatch(cluster:
         assert later.given is not None
         assert not a.daemon._deliverable(later.given)
     await cluster.advance(600)  # past any backoff
+    # An event still being handed over as the clock moved has timed out, and
+    # the ones after it wait for its backoff: the clock moves on until then.
     try:
-        await a.wait(lambda: bool(later.of_type("sas_mismatch")))
+        await advance_until(cluster.advance, 60, lambda: bool(later.of_type("sas_mismatch")))
     except TimeoutError:
         arrived = [e.type for e in later.events]
         pytest.fail(f"no sas_mismatch event reached the adapter, which got {arrived}")
