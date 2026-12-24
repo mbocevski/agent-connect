@@ -284,6 +284,10 @@ pub struct ListingManager<H> {
     /// `door_id` → (next close attempt, attempts) for doors the relay
     /// hasn't confirmed closed; after a restart they are tried at once.
     close_retry: Mutex<HashMap<String, (i64, i64)>>,
+    /// (directory, name) → how many of that listing's doors were closed
+    /// since the start by its withdrawals and the worker's sweep: a request
+    /// tells from it what the worker closed while it waited for the lock.
+    withdrawn_doors: Mutex<HashMap<(String, String), usize>>,
     /// One publish, withdraw or worker pass at a time.
     lock: tokio::sync::Mutex<()>,
     /// Something changed: the worker runs a pass now (`_wake`, an
@@ -318,6 +322,7 @@ impl<H: ListingHost> ListingManager<H> {
             host,
             doors: Mutex::new(HashMap::new()),
             close_retry: Mutex::new(HashMap::new()),
+            withdrawn_doors: Mutex::new(HashMap::new()),
             lock: tokio::sync::Mutex::new(()),
             woken: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
@@ -670,6 +675,22 @@ impl<H: ListingHost> ListingManager<H> {
                 door_id.to_owned(),
                 (self.now() + plan::close_delay(attempts), attempts + 1),
             );
+        }
+        Ok(closed)
+    }
+
+    /// [`Self::close_door`] for a door no listing uses any more, counted for
+    /// the withdrawal that may wait for it ([`Self::withdraw`]).
+    async fn close_withdrawn(&self, door: &DoorRow) -> Result<bool> {
+        let closed = self.close_door(door).await?;
+        if closed {
+            let listing = (door.directory.clone(), door.name.clone());
+            *self
+                .withdrawn_doors
+                .lock()
+                .unwrap()
+                .entry(listing)
+                .or_default() += 1;
         }
         Ok(closed)
     }
@@ -1053,13 +1074,22 @@ impl<H: ListingHost> ListingManager<H> {
                     plan::request_withdrawal(tx, row)?;
                 }
                 self.withdrawal_asked();
-                Ok(row)
+                // Read before the request can be taken up.
+                Ok(row.map(|row| {
+                    let before = self.withdrawn_doors(&row);
+                    (row, before)
+                }))
             })?;
         }
         let waking = Waking(self);
         let (answer, unknown_directory) = {
             let _pass = self.lock.lock().await;
-            if let Some(answer) = self.withdrawn_meanwhile(asked.as_ref())? {
+            // What the worker closed for this request while it waited.
+            let closed = asked
+                .as_ref()
+                .map_or(0, |(row, before)| self.withdrawn_doors(row) - before);
+            let asked = asked.as_ref().map(|(row, _)| row);
+            if let Some(answer) = self.withdrawn_meanwhile(asked, closed)? {
                 return Ok(answer);
             }
             let all = self.store().transaction(|tx| listings::all(tx))?;
@@ -1067,8 +1097,13 @@ impl<H: ListingHost> ListingManager<H> {
             let now = self.now();
             self.store()
                 .transaction(|tx| plan::begin_withdrawal(tx, &row, now))?;
-            self.withdraw_round(&self.refresh(&row)?, force, true)
-                .await?
+            let (mut answer, unknown) = self
+                .withdraw_round(&self.refresh(&row)?, force, true)
+                .await?;
+            if asked.is_some_and(|a| (&a.directory, &a.name) == (&row.directory, &row.name)) {
+                answer.doors_closed += closed;
+            }
+            (answer, unknown)
         };
         drop(waking);
         if unknown_directory {
@@ -1081,8 +1116,13 @@ impl<H: ListingHost> ListingManager<H> {
     }
 
     /// The answer for a withdrawal of `asked` that the worker took up and
-    /// ended while the request waited, with nothing else to withdraw.
-    fn withdrawn_meanwhile(&self, asked: Option<&ListingRow>) -> Result<Option<Withdrawn>> {
+    /// ended while the request waited, with nothing else to withdraw:
+    /// `closed` doors were closed for it.
+    fn withdrawn_meanwhile(
+        &self,
+        asked: Option<&ListingRow>,
+        closed: usize,
+    ) -> Result<Option<Withdrawn>> {
         let Some(asked) = asked else {
             return Ok(None);
         };
@@ -1097,10 +1137,18 @@ impl<H: ListingHost> ListingManager<H> {
             name: done.name,
             seq: done.max_signed_seq,
             state: done.state,
-            doors_closed: 0,
+            doors_closed: closed,
             doors_close_pending: pending.len(),
             forced: false,
         }))
+    }
+
+    /// How many doors of `row`'s listing were closed so far
+    /// ([`Self::close_withdrawn`]).
+    fn withdrawn_doors(&self, row: &ListingRow) -> usize {
+        let listing = (row.directory.clone(), row.name.clone());
+        let doors = self.withdrawn_doors.lock().unwrap();
+        doors.get(&listing).copied().unwrap_or(0)
     }
 
     /// Take up the withdrawals asked for. Under the lock.
@@ -1135,7 +1183,7 @@ impl<H: ListingHost> ListingManager<H> {
         let mut closed = 0;
         for door in self.doors_of(Some(host), Some(name))? {
             if now || self.close_due(&door, self.now()) {
-                closed += usize::from(self.close_door(&door).await?);
+                closed += usize::from(self.close_withdrawn(&door).await?);
             }
         }
         let pending = self.doors_of(Some(host), Some(name))?.len();
@@ -1262,7 +1310,7 @@ impl<H: ListingHost> ListingManager<H> {
                     self.delete_door(&door.door_id)?;
                     self.close_retry.lock().unwrap().remove(&door.door_id);
                 } else if self.close_due(&door, now) {
-                    self.close_door(&door).await?;
+                    self.close_withdrawn(&door).await?;
                 }
                 continue;
             }
