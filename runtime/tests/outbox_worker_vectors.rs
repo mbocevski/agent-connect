@@ -1,10 +1,9 @@
-//! Contract vector `testdata/runtime-outbox-worker.json`: the outbox
-//! worker's turns ask the same of the runtime, in the same order, as the
-//! Python engine's own `_outbox`, `_run_row` and `_row_failed` do over the
-//! same scripted rows and outcomes: which runner a row goes to, how a
-//! stopped run is taken (a dropped link, a pause, a postponement, a
-//! failure), the row's end, a floor grant taken back, and who hears of a
-//! row that failed. The Python side is `daemon/tests/test_send_vectors.py`.
+//! Contract vector `testdata/runtime-outbox-worker.json`: the outbox worker's
+//! turns ask the same of the runtime, in the same order, as the Python
+//! engine's own `_outbox`, `_run_row` and `_row_failed` do over the same
+//! scripted rows and outcomes: which runner a row goes to, how a stopped run
+//! is taken (a dropped link, a pause, a postponement, a failure), the row's
+//! end, a floor grant taken back, and who hears of a row that failed.
 //!
 //! Also here, the Rust runtime's own rule for a row it can't read (no
 //! Python counterpart: the Python runtime sends it): it is failed, and the

@@ -1,9 +1,10 @@
 # ADR-009: Epoch freshness: noticing a view held back by the relay
 
-- **Status:** Accepted (2026-12-02). Implemented in the Python runtime
-  (2026-12-04): beacons, freshness tracking and the send gate, the question
-  before an introduction goes into a stale group, and anchored freshness; the
-  harness covers them in `harness/tests/test_freshness.py` and
+- **Status:** Accepted (2026-12-02). Implemented (2026-12-04; in
+  the Rust runtime since [ADR-011](011-runtime-in-rust.md)'s cut-over):
+  beacons, freshness tracking and the send gate, the question before an
+  introduction goes into a stale group, and anchored freshness; the harness
+  covers them in `harness/tests/test_freshness.py` and
   `harness/tests/test_freshness_anchored.py`.
 - **Date:** 2026-11-29
 - **Deciders:** Marko Bocevski

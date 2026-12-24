@@ -2,7 +2,7 @@
 //! journal entry was written by a daemon from before commit summaries
 //! reported leaves answers as the Python runtime's own
 //! `Engine._journalled_by_an_older_daemon` does over the same pending
-//! journal (`scripts/runtime_vector_sections/older_daemon.py`).
+//! journal.
 
 use std::path::Path;
 

@@ -2,9 +2,8 @@
 //! check in Rust answers as the Python's (`KindSpec.match`,
 //! `agentconnect.runtime.trust`, ADR-007 Decision 1) for seeded knocks and
 //! joins near each rule's anchor: its identity, fingerprint, domain or
-//! listing, an owner-file check before, after and against, and
-//! introductions eligible, verified and from either origin or not. The
-//! Python side is `daemon/tests/test_trust_vectors.py` (ADR-011).
+//! listing, an owner-file check before, after and against, and introductions
+//! eligible, verified and from either origin or not.
 
 use agentconnect_runtime::trust::{Anchor, Introduced, NOT_INTRODUCERS, Request, anchor, kind};
 use serde_json::{Value, json};

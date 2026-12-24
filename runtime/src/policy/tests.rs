@@ -1,4 +1,4 @@
-//! The decision and settings tests of `daemon/tests/test_policy.py`, ported.
+//! The Python runtime's decision and settings tests, ported.
 //! The held queue is a callback here (the store keeps it); the audit log,
 //! the transcript and the config file are the hosts' and stay in Python.
 

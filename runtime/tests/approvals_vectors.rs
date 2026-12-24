@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-approvals.json`: the human's decisions
-//! on join requests (`approvals`) answer, ask and write as the Python
-//! engine's do (SPEC 6.2, ADR-007 Decision 1): seeded runs on a copy of the
-//! data-directory fixture, each call's answer or refusal, what it asked of
-//! the services it doesn't own, and the tables after it. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-approvals.json`: the human's decisions on
+//! join requests (`approvals`) answer, ask and write as the Python engine's do
+//! (SPEC 6.2, ADR-007 Decision 1): seeded runs on a copy of the data-directory
+//! fixture, each call's answer or refusal, what it asked of the services it
+//! doesn't own, and the tables after it.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};

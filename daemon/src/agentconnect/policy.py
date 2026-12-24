@@ -9,7 +9,7 @@ per-group overrides and, for the limits, per-sender overrides, which the
 human sets through the local API (``POST /v0/groups/{gid}/safety``) or
 ``agentconnect safety set``. The §10.4 verification gate (``require_verified``)
 is part of the group's MLS policy instead, and holds deliveries until the
-human has verified every member (:func:`verification_holds`).
+human has verified every member.
 
 Every decision is written to the audit log: who, when, kind, size, decision
 and reason, never the body. With ``transcript`` on, the group's delivered

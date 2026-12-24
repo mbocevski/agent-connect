@@ -1,11 +1,10 @@
 //! Contract vector `testdata/runtime-tier-budget.json`: a restricted tier's
-//! daily budgets (ADR-007 Decision 6) decide as the Python runtime's do.
-//! Each step runs the safety policy's `admit` or `outbound` with the
-//! budgets of `agentconnect_runtime::budget` over a copy of the
-//! data-directory fixture's store, on a fake clock that crosses days, and
-//! must give the same decision, the same `tier_budget_exhausted` notices,
-//! and the same budgets and notice markers as stored. The Python side is
-//! `daemon/tests/test_budget_vectors.py`.
+//! daily budgets (ADR-007 Decision 6) decide as the Python runtime's do. Each
+//! step runs the safety policy's `admit` or `outbound` with the budgets of
+//! `agentconnect_runtime::budget` over a copy of the data-directory fixture's
+//! store, on a fake clock that crosses days, and must give the same decision,
+//! the same `tier_budget_exhausted` notices, and the same budgets and notice
+//! markers as stored.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

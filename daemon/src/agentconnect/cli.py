@@ -1,7 +1,7 @@
 """`agentconnect` command-line interface.
 
-A thin layer over the daemon's local API (``agentconnect.runtime.api``): it parses
-arguments, calls the daemon, and renders the answer. Protocol decisions live
+A thin layer over the daemon's local API (docs/api.md): it parses arguments,
+calls the daemon, and renders the answer. Protocol decisions live
 in the daemon. Every command takes ``--json`` for a stable machine-readable
 shape (docs/cli.md); errors are then ``{"error": {"code", "message"}}`` on
 stdout with a non-zero exit code.

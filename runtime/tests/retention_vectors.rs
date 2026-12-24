@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-retention.json`: the Rust runtime
-//! keeps the Python runtime's retention limits, and trims its event and
-//! attempt tables as `Engine._trim_tables` does, and purges settled inbox
-//! rows as `Store.purge_settled_inbox` does on the data-directory fixture. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-retention.json`: the Rust runtime keeps
+//! the Python runtime's retention limits, and trims its event and attempt
+//! tables as `Engine._trim_tables` does, and purges settled inbox rows as
+//! `Store.purge_settled_inbox` does on the data-directory fixture.
 
 use std::path::Path;
 use std::sync::Mutex;

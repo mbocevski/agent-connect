@@ -22,9 +22,8 @@
 //! (`FloorService`).
 //!
 //! `testdata/runtime-floor-rules.json` holds the Python's answers for these
-//! rules (`scripts/gen_floor_vectors.py`); `tests/floor_rules_vectors.rs`
-//! checks this module against them, and `tests/floor_register_vectors.rs`
-//! replays the Python register's scenarios
+//! rules; `tests/floor_rules_vectors.rs` checks this module against them, and
+//! `tests/floor_register_vectors.rs` replays the Python register's scenarios
 //! (`testdata/runtime-floor-register.json`).
 
 use serde_json::{Map, Value};

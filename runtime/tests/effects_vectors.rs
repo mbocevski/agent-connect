@@ -1,8 +1,7 @@
 //! Contract vector `testdata/runtime-effects.json`: one processed group
 //! event's effects ask the same of the runtime's pieces, in the same order,
 //! and record the same inbox state, as the Python runtime's
-//! (`Engine._effects`). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! (`Engine._effects`).
 
 use std::sync::Mutex;
 

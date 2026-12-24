@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-safety-purge.json`: the safety
-//! policy's retention step (`violations::purge`) asks the store for what
-//! the Python runtime's `SafetyPolicy.purge` asks, at the same times, and
-//! the store purges (`store::policy`) leave the rows the Python store's
-//! leave (ADR-011). The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-safety-purge.json`: the safety policy's
+//! retention step (`violations::purge`) asks the store for what the Python
+//! runtime's `SafetyPolicy.purge` asks, at the same times, and the store
+//! purges (`store::policy`) leave the rows the Python store's leave (ADR-011).
 
 use std::path::Path;
 use std::sync::Mutex;

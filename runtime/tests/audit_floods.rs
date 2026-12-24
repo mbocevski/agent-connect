@@ -1,11 +1,10 @@
 //! The audit log against a sender that floods it (SPEC 13, `docs/safety.md`):
 //! the rows a flood must never push out stay, whoever floods and with what.
-//! Each case is one of the Python runtime's regression tests
-//! (`daemon/tests/test_policy_regressions.py`), run against the Rust store's
-//! `audit_add` with the limits the node writes with (`Node::audit_keep`): a
-//! delivered injection and a held message, another member's rows and the
-//! human's approval, the controls that changed a group's state, and the
-//! rows a sender floods past its share, which are counted.
+//! Each case is one of the Python runtime's regression tests, run against the
+//! Rust store's `audit_add` with the limits the node writes with
+//! (`Node::audit_keep`): a delivered injection and a held message, another
+//! member's rows and the human's approval, the controls that changed a group's
+//! state, and the rows a sender floods past its share, which are counted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

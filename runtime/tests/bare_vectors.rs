@@ -2,10 +2,9 @@
 //! (`journal::replay`) makes the calls the Python runtime's
 //! `Engine._replay_journal` makes, including the bare fallback for an entry
 //! past its handlings, and settling an entry bare (`journal::fail_entry_bare`)
-//! leaves the stand-in world as the Python's `Engine._fail_entry_bare` does:
-//! a joined Welcome's group recorded with its message's inbox row in one
-//! transaction, or neither (ADR-011). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! leaves the stand-in world as the Python's `Engine._fail_entry_bare` does: a
+//! joined Welcome's group recorded with its message's inbox row in one
+//! transaction, or neither (ADR-011).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-group-invite-api.json`: creating,
 //! revoking, inspecting and accepting an invite, and revoking the invites a
 //! stopped run left registering, ask the same of the runtime, in the same
-//! order, and answer the same, as the Python runtime's own `Engine`
-//! methods do over the same scripted store, core and relay answers. The
-//! Python side is `daemon/tests/test_group_vectors.py`.
+//! order, and answer the same, as the Python runtime's own `Engine` methods do
+//! over the same scripted store, core and relay answers.
 
 use std::path::Path;
 use std::sync::Mutex;

@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-send-frame.json`: sending a relay
-//! request queued as a frame asks the same of the runtime, in the same
-//! order, and ends the same way, as the Python engine's own `_run_frame`
-//! does, over the same scripted answers. The Python side is
-//! `daemon/tests/test_send_vectors.py`.
+//! Contract vector `testdata/runtime-send-frame.json`: sending a relay request
+//! queued as a frame asks the same of the runtime, in the same order, and ends
+//! the same way, as the Python engine's own `_run_frame` does, over the same
+//! scripted answers.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

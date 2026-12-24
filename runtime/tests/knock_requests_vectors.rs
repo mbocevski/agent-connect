@@ -1,8 +1,7 @@
 //! Contract vector `testdata/runtime-knock-requests.json`: the Rust store's
 //! knock requests (`store::knocks`) answer and store what the Python store
 //! (`agentconnect.store`) does, call by call on the same copy of the
-//! data-directory fixture (ADR-011: one database for both runtimes). The
-//! Python side is `daemon/tests/test_discovery_vectors.py`.
+//! data-directory fixture (ADR-011: one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

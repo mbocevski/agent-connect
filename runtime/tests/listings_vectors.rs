@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-listings.json`: the typed store's
-//! listing and door functions answer and store exactly what the Python
-//! store's do (`agentconnect.store`), call by call, on the same copy of the
+//! Contract vector `testdata/runtime-listings.json`: the typed store's listing
+//! and door functions answer and store exactly what the Python store's do
+//! (`agentconnect.store`), call by call, on the same copy of the
 //! data-directory fixture: the rows of `listings` and `doors` as stored,
-//! private keys included (ADR-011: one database for both runtimes). The
-//! Python side is `daemon/tests/test_discovery_vectors.py`.
+//! private keys included (ADR-011: one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

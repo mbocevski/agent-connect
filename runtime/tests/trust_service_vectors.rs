@@ -1,11 +1,11 @@
 //! Contract vector `testdata/runtime-trust-service.json`: the human's rule
 //! routes answer and write what the Python's
 //! `agentconnect.runtime.trust.RuleService` does, step by step through
-//! scripted scenarios on the same copy of the data-directory fixture: the
-//! same answers and refusals, the same host calls (events, the audit row,
-//! the knocks' and connections' paths), and the same rows after each step.
-//! A commit whose body or store differs from its preview is refused and
-//! writes nothing. The Python side is `daemon/tests/test_trust_vectors.py`.
+//! scripted scenarios on the same copy of the data-directory fixture: the same
+//! answers and refusals, the same host calls (events, the audit row, the
+//! knocks' and connections' paths), and the same rows after each step. A
+//! commit whose body or store differs from its preview is refused and writes
+//! nothing.
 
 use std::path::{Path, PathBuf};
 

@@ -1,12 +1,11 @@
-//! Contract vector `testdata/runtime-introductions.json`: the Python
-//! runtime's `IntroductionService` (`agentconnect.runtime.introductions`,
-//! ADR-007 Decision 5) and `agentconnect_runtime::introductions` answer the
-//! same, make the same calls to the rest of the runtime in the same order,
-//! and leave the same `introductions` and `introductions/` kv rows, step by
-//! step, on the same copy of the data-directory fixture, with introductions
-//! signed by real clients. The host here answers each call as the Python's
-//! stand-in did, and refuses one it didn't make. The Python side is
-//! `daemon/tests/test_introductions_vectors.py`.
+//! Contract vector `testdata/runtime-introductions.json`: the Python runtime's
+//! `IntroductionService` (`agentconnect.runtime.introductions`, ADR-007
+//! Decision 5) and `agentconnect_runtime::introductions` answer the same, make
+//! the same calls to the rest of the runtime in the same order, and leave the
+//! same `introductions` and `introductions/` kv rows, step by step, on the
+//! same copy of the data-directory fixture, with introductions signed by real
+//! clients. The host here answers each call as the Python's stand-in did, and
+//! refuses one it didn't make.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-knock-add.json`: an approved knock's
-//! Add (`knocks::owner`'s `build_add`, `after_add` and `refused_after_add`)
-//! answers as the Python `KnockService` does, step by step on the same copy
-//! of the data-directory fixture, with the same calls to the runtime around
-//! it in the same order. Answers and events compare as text, keys in order.
-//! The Python side is `daemon/tests/test_discovery_vectors.py`.
+//! Contract vector `testdata/runtime-knock-add.json`: an approved knock's Add
+//! (`knocks::owner`'s `build_add`, `after_add` and `refused_after_add`)
+//! answers as the Python `KnockService` does, step by step on the same copy of
+//! the data-directory fixture, with the same calls to the runtime around it in
+//! the same order. Answers and events compare as text, keys in order.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, Ordering};

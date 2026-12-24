@@ -13,11 +13,10 @@
 //! events of a run are human-only by type ([`SAS_EVENTS`]): no agent token,
 //! adapter or SDK agent sees a code, a run or a prompt.
 //!
-//! This module holds the run's limits and texts and its checks on what a
-//! peer sends; [`crate::store::sas`] keeps what a run writes to the store.
-//! `testdata/runtime-sas-leaves.json` holds the Python's answers
-//! (`scripts/gen_sas_vectors.py`); `tests/sas_leaves_vectors.rs` checks
-//! this module against them.
+//! This module holds the run's limits and texts and its checks on what a peer
+//! sends; [`crate::store::sas`] keeps what a run writes to the store.
+//! `testdata/runtime-sas-leaves.json` holds the Python's answers;
+//! `tests/sas_leaves_vectors.rs` checks this module against them.
 
 use agentconnect_core::encoding::b64_decode;
 use serde_json::Value;

@@ -1,7 +1,6 @@
 //! Contract vector `testdata/runtime-isolation.json`: the separate-OS-user
 //! mode's gate admits the peers, passes and refuses the layouts and the
-//! configs, with the same messages, as `agentconnect.isolation` does. The
-//! Python side is `daemon/tests/test_runtime_vectors.py`.
+//! configs, with the same messages, as `agentconnect.isolation` does.
 //!
 //! Each layout is built in a fresh temporary directory, the root; the
 //! messages name it `<root>` and the ids by role, as the file does.

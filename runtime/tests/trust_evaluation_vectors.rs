@@ -1,12 +1,11 @@
-//! Contract vector `testdata/runtime-trust-evaluation.json`: the rules
-//! decide what the Python's `agentconnect.runtime.evaluation` decides
-//! (`decide`, `still_approves`), scenario by scenario, each on its own copy
-//! of the data-directory fixture set up by the same store calls. A scripted
-//! scenario for each boundary (the rules' order, the anchor walk's stops,
-//! every cap at and around its limit and window, the clock going
-//! backwards, a rule removed and made again, the checks before an approval
-//! is carried out), then seeded random ones. The Python side is
-//! `daemon/tests/test_trust_vectors.py`.
+//! Contract vector `testdata/runtime-trust-evaluation.json`: the rules decide
+//! what the Python's `agentconnect.runtime.evaluation` decides (`decide`,
+//! `still_approves`), scenario by scenario, each on its own copy of the
+//! data-directory fixture set up by the same store calls. A scripted scenario
+//! for each boundary (the rules' order, the anchor walk's stops, every cap at
+//! and around its limit and window, the clock going backwards, a rule removed
+//! and made again, the checks before an approval is carried out), then seeded
+//! random ones.
 
 use std::path::{Path, PathBuf};
 

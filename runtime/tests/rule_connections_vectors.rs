@@ -1,13 +1,12 @@
 //! Contract vectors `testdata/runtime-rule-connections.json` and
-//! `testdata/runtime-rule-revoke.json`: the rule service's connection
-//! paths, revokes, owner-domain re-checks and caps
+//! `testdata/runtime-rule-revoke.json`: the rule service's connection paths,
+//! revokes, owner-domain re-checks and caps
 //! (`agentconnect.runtime.trust.RuleService`, ADR-007) and
-//! `agentconnect_runtime::rules::{connections, revoke}` answer the same,
-//! make the same calls to the rest of the runtime in the same order, and
-//! leave the same tables, step by step, on the same copy of the
-//! data-directory fixture. The host here answers each call as the Python's
-//! stand-in did, and refuses one it didn't make. The Python side is
-//! `daemon/tests/test_rule_connections_vectors.py`.
+//! `agentconnect_runtime::rules::{connections, revoke}` answer the same, make
+//! the same calls to the rest of the runtime in the same order, and leave the
+//! same tables, step by step, on the same copy of the data-directory fixture.
+//! The host here answers each call as the Python's stand-in did, and refuses
+//! one it didn't make.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};

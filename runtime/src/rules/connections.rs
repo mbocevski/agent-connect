@@ -8,9 +8,9 @@
 //! asked of a [`ConnectionsHost`]; the rules' own tables are
 //! [`crate::store::trust`]'s.
 //!
-//! `testdata/runtime-rule-connections.json` holds the Python service's
-//! answers and calls (`scripts/gen_connections_vectors.py`);
-//! `tests/rule_connections_vectors.rs` checks this module against them.
+//! `testdata/runtime-rule-connections.json` holds the Python service's answers
+//! and calls; `tests/rule_connections_vectors.rs` checks this module against
+//! them.
 
 use std::collections::{BTreeMap, BTreeSet};
 

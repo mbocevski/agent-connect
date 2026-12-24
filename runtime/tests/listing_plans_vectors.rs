@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-listing-plans.json`: what each step of
-//! the owner's listing makes of it in the Rust runtime (`listing::plan`)
-//! is what the Python runtime's `ListingManager` writes and raises: the
-//! row's fields, the doors' states, and each event's kind, cause and data,
-//! the data compared as the JSON text it is stored as. The Python side is
-//! `daemon/tests/test_discovery_vectors.py`.
+//! the owner's listing makes of it in the Rust runtime (`listing::plan`) is
+//! what the Python runtime's `ListingManager` writes and raises: the row's
+//! fields, the doors' states, and each event's kind, cause and data, the data
+//! compared as the JSON text it is stored as.
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::config::DirectoryConfig;

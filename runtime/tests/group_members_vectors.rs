@@ -1,10 +1,9 @@
-//! Contract vector `testdata/runtime-group-members.json`: refreshing a
-//! group's members from the core, its trust state, and following its
-//! policy after a commit (closing invites it may no longer make, keeping
-//! the departed-role record and queueing their cleanup) ask the same of the
-//! runtime, in the same order, and answer the same, as the Python
-//! runtime's own `GroupService` methods do over the same scripted core,
-//! store and services. The Python side is `daemon/tests/test_group_vectors.py`.
+//! Contract vector `testdata/runtime-group-members.json`: refreshing a group's
+//! members from the core, its trust state, and following its policy after a
+//! commit (closing invites it may no longer make, keeping the departed-role
+//! record and queueing their cleanup) ask the same of the runtime, in the same
+//! order, and answer the same, as the Python runtime's own `GroupService`
+//! methods do over the same scripted core, store and services.
 
 use std::collections::BTreeSet;
 use std::path::Path;

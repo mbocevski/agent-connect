@@ -2,7 +2,7 @@
 //! store's calls on the `succession_votes` table (`agentconnect.store`,
 //! ADR-008) and `agentconnect_runtime::store::succession` answer the same and
 //! leave the same rows, call by call, on the same copy of the data-directory
-//! fixture. The Python side is `daemon/tests/test_succession_vectors.py`.
+//! fixture.
 
 use std::path::{Path, PathBuf};
 

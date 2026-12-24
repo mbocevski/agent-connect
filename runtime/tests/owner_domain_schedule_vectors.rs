@@ -1,10 +1,9 @@
-//! Contract vector `testdata/runtime-owner-domain-schedule.json`: which
-//! owner domains the Rust runtime fetches, and when (`owner_domains::due`,
+//! Contract vector `testdata/runtime-owner-domain-schedule.json`: which owner
+//! domains the Rust runtime fetches, and when (`owner_domains::due`,
 //! `next_due`, `allowed`, `fetch_due`), is what the Python runtime's
 //! `OwnerDomainChecks` answers, for seeded states of the rules, the open
 //! connections, the waiting knocks and the last fetches: the domains, the
-//! fetch table after, and the failure events with their ids. The Python side
-//! is `daemon/tests/test_discovery_vectors.py`.
+//! fetch table after, and the failure events with their ids.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};

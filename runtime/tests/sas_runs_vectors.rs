@@ -1,14 +1,12 @@
-//! Contract vector `testdata/runtime-sas-runs.json`: the Rust SAS runs do
-//! what the Python `SasService` does (`agentconnect.runtime.sas`, SPEC
-//! §11.3), step by step through seeded scenarios: the human's requests
-//! and their answers, the peers' commitments, reveals and cancels, and the
-//! outbox's answers. Every call to the core is the same, with the same
-//! arguments, in the same order (the core's answers are replayed from the
-//! recording), and so are the random ids drawn, the messages queued and
-//! the events told (their JSON text byte for byte), and the rows of the
-//! SAS tables after each step. Only when the timer's pass is due again
-//! differs in places ([`FORGET_DUE`]). The Python side is
-//! `daemon/tests/test_sas_vectors.py`.
+//! Contract vector `testdata/runtime-sas-runs.json`: the Rust SAS runs do what
+//! the Python `SasService` does (`agentconnect.runtime.sas`, SPEC §11.3), step
+//! by step through seeded scenarios: the human's requests and their answers,
+//! the peers' commitments, reveals and cancels, and the outbox's answers.
+//! Every call to the core is the same, with the same arguments, in the same
+//! order (the core's answers are replayed from the recording), and so are the
+//! random ids drawn, the messages queued and the events told (their JSON text
+//! byte for byte), and the rows of the SAS tables after each step. Only when
+//! the timer's pass is due again differs in places ([`FORGET_DUE`]).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

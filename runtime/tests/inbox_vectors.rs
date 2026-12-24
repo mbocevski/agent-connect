@@ -2,9 +2,8 @@
 //! functions answer and store exactly what the Python store's do
 //! (`agentconnect.store`), call by call, on the same copy of the
 //! data-directory fixture: the rows of `inbox`, `inbox_acks`,
-//! `inbox_pending_bytes` and `hops` as stored, byte counts included
-//! (ADR-011: one database for both runtimes). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! `inbox_pending_bytes` and `hops` as stored, byte counts included (ADR-011:
+//! one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

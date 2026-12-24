@@ -1,6 +1,6 @@
 """SPEC §10.2 endpoint limits and the §7.2 kind and part checks.
 
-The SPEC defaults (:data:`SPEC_LIMITS`):
+The SPEC defaults:
 
 * Messages are at most 256 KiB (the canonical JSON of the inner message).
 * Each sender instance may send 30 messages per minute, all instances of one

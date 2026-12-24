@@ -1,10 +1,10 @@
-//! Contract vector `testdata/runtime-join-receive.json`: receiving a
-//! sequence of JoinRequests for one invite asks the same of the runtime, in
-//! the same order, as the Python runtime's own `Engine._on_join_request`,
-//! with its `_verify_join`, `_is_resent_copy`, `_count_join_failure`,
-//! `_tell_join_flood` and `_invite_closed`, over the same scripted store,
-//! core answers and clock: the failed requests counted carry from one
-//! request to the next. The Python side is `daemon/tests/test_join_vectors.py`.
+//! Contract vector `testdata/runtime-join-receive.json`: receiving a sequence
+//! of JoinRequests for one invite asks the same of the runtime, in the same
+//! order, as the Python runtime's own `Engine._on_join_request`, with its
+//! `_verify_join`, `_is_resent_copy`, `_count_join_failure`,
+//! `_tell_join_flood` and `_invite_closed`, over the same scripted store, core
+//! answers and clock: the failed requests counted carry from one request to
+//! the next.
 
 use std::path::Path;
 use std::sync::Mutex;

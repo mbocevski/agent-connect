@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-invites.json`: the typed store's
-//! invites, join approvals, join replay ledger and joins answer and store
-//! exactly what the Python store's do (`agentconnect.store`), call by call,
-//! on the same copy of the data-directory fixture (ADR-011: one database
-//! for both runtimes). The Python side is
-//! `daemon/tests/test_group_vectors.py`.
+//! Contract vector `testdata/runtime-invites.json`: the typed store's invites,
+//! join approvals, join replay ledger and joins answer and store exactly what
+//! the Python store's do (`agentconnect.store`), call by call, on the same
+//! copy of the data-directory fixture (ADR-011: one database for both
+//! runtimes).
 
 use std::path::{Path, PathBuf};
 

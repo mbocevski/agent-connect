@@ -2,8 +2,7 @@
 //! store's calls on the `introductions` table (`agentconnect.store`, ADR-007
 //! Decision 5) and `agentconnect_runtime::store::introductions` answer the
 //! same and leave the same rows, call by call, on the same copy of the
-//! data-directory fixture. The Python side is
-//! `daemon/tests/test_introductions_vectors.py`.
+//! data-directory fixture.
 
 use std::path::{Path, PathBuf};
 

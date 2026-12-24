@@ -1,10 +1,9 @@
-//! Contract vector `testdata/runtime-owner-domains.json`: the Rust
-//! runtime's owner-domain checks give the verdicts the Python runtime's do
+//! Contract vector `testdata/runtime-owner-domains.json`: the Rust runtime's
+//! owner-domain checks give the verdicts the Python runtime's do
 //! (`OwnerDomainChecks`: `check`, `standing`, `revoked`, `negative`,
 //! `history`, `mark_told`), and fold and store each listing's history as it
 //! does, call by call on the same copy of the data-directory fixture (ADR-011:
-//! one database for both runtimes). The Python side is
-//! `daemon/tests/test_discovery_vectors.py`.
+//! one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

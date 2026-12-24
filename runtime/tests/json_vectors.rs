@@ -1,8 +1,7 @@
 //! Contract vector `testdata/runtime-json.json`: the Rust runtime's `loads`
 //! refuses and keeps exactly what the Python runtime's does at JSON's edges
-//! (NaN and the infinities, floats that overflow, integers past 64 bits,
-//! `-0`, lone surrogates; SPEC §7.2, ADR-011). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! (NaN and the infinities, floats that overflow, integers past 64 bits, `-0`,
+//! lone surrogates; SPEC §7.2, ADR-011).
 
 use agentconnect_runtime::limits::{LoadError, MAX_DEPTH, loads, parse_inner};
 use agentconnect_runtime::pyjson;

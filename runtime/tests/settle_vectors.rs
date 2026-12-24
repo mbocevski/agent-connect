@@ -1,11 +1,10 @@
 //! Contract vector `testdata/runtime-settle.json`: a frame's bare record
 //! (`settle::fail_bare`), the replay's (`journal::fail_entry_bare`) and a
-//! recorded message's settling (`settle::settle_recorded`), alone and in
-//! turn as a redelivery and a replay race after a reconnect, leave the
-//! stand-in world as the Python runtime's `Engine._fail_bare`,
-//! `_fail_entry_bare` and `_settle_recorded` do: a Welcome the core joined
-//! is never consumed without its group (ADR-011). The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! recorded message's settling (`settle::settle_recorded`), alone and in turn
+//! as a redelivery and a replay race after a reconnect, leave the stand-in
+//! world as the Python runtime's `Engine._fail_bare`, `_fail_entry_bare` and
+//! `_settle_recorded` do: a Welcome the core joined is never consumed without
+//! its group (ADR-011).
 
 use std::cell::RefCell;
 use std::collections::HashSet;

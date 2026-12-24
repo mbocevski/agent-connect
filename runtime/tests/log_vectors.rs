@@ -1,7 +1,6 @@
-//! Contract vector `testdata/runtime-log.json`: the log seam tags
-//! identifiers and renders a logged event's line as the Python runtime's
-//! `agentconnect.log` does, content fields redacted (ADR-011). The Python
-//! side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-log.json`: the log seam tags identifiers
+//! and renders a logged event's line as the Python runtime's
+//! `agentconnect.log` does, content fields redacted (ADR-011).
 
 use std::path::Path;
 

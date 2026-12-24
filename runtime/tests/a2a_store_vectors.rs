@@ -1,8 +1,7 @@
 //! Contract vector `testdata/runtime-a2a-store.json`: the A2A adapter's task
-//! map and seen set (`store::a2a`) answer and write as the Python store
-//! does: seeded runs on a copy of the data-directory fixture, each call's
-//! answer and the two tables after it. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! map and seen set (`store::a2a`) answer and write as the Python store does:
+//! seeded runs on a copy of the data-directory fixture, each call's answer and
+//! the two tables after it.
 
 use std::path::{Path, PathBuf};
 

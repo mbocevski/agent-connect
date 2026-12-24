@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-held-safety.json`: the human's safety
 //! routes (`safety::safety_settings`, `safety::update_safety`) answer and
 //! store what the Python runtime's `Engine.safety_settings` and
-//! `Engine.update_safety` do over its `SafetyPolicy` defaults, call by call
-//! on the same copy of the data-directory fixture: the settings in force,
-//! the overrides, the refusals, and the `group_safety` rows as stored. The
-//! Python side is `daemon/tests/test_held_vectors.py`.
+//! `Engine.update_safety` do over its `SafetyPolicy` defaults, call by call on
+//! the same copy of the data-directory fixture: the settings in force, the
+//! overrides, the refusals, and the `group_safety` rows as stored.
 
 use std::path::{Path, PathBuf};
 

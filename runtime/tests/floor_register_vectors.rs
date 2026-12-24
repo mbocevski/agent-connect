@@ -1,12 +1,11 @@
 //! Contract vector `testdata/runtime-floor-register.json`: the Rust floor
 //! register does what the Python `FloorService` does
 //! (`agentconnect.runtime.floor`, SPEC §9.3), step by step through seeded
-//! scenarios of grants received and sealed, confirmed and taken back,
-//! copies, commits and the start-up reconcile: the same answers, the same
-//! events told and recorded and copies queued (their JSON text byte for
-//! byte), and the same `floor_state` and `floor_writes` rows after each
-//! step, on the same copy of the data-directory fixture. The Python side is
-//! `daemon/tests/test_floor_vectors.py`.
+//! scenarios of grants received and sealed, confirmed and taken back, copies,
+//! commits and the start-up reconcile: the same answers, the same events told
+//! and recorded and copies queued (their JSON text byte for byte), and the
+//! same `floor_state` and `floor_writes` rows after each step, on the same
+//! copy of the data-directory fixture.
 
 use std::path::{Path, PathBuf};
 

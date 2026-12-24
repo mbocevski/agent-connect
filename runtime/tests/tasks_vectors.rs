@@ -1,8 +1,7 @@
 //! Contract vector `testdata/runtime-tasks.json`: the task bookkeeping
 //! (`store::tasks`) answers and writes as the Python store does (SPEC 9.3,
 //! 7.2): seeded runs on a copy of the data-directory fixture, each call's
-//! answer and the task tables after it. The Python side is
-//! `daemon/tests/test_runtime_vectors.py`.
+//! answer and the task tables after it.
 
 use std::path::{Path, PathBuf};
 

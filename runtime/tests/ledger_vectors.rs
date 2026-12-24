@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-ledger.json`: the replay ledgers
 //! (`agentconnect.runtime.ledger`) remember, load and purge as the Python
 //! does, call by call, on the same copy of the data-directory fixture: each
-//! answer, the core ledger's entries, and the `knock_ledger` and
-//! `join_ledger` rows after every call; and `join_quota`, the refusals'
-//! reasons and the entries' keys. The Python side is
-//! `daemon/tests/test_ledger_vectors.py`.
+//! answer, the core ledger's entries, and the `knock_ledger` and `join_ledger`
+//! rows after every call; and `join_quota`, the refusals' reasons and the
+//! entries' keys.
 
 use std::path::{Path, PathBuf};
 

@@ -1,10 +1,9 @@
-//! Contract vector `testdata/runtime-ownerfile.json`: the Rust runtime
-//! picks the addresses a host named by untrusted text may be dialled at,
-//! fetches owner files and sends a directory's requests as the Python
-//! runtime does (`agentconnect.ownerfile`, `agentconnect.directory_client`):
-//! what it looks up, which address it dials, what it sends and what it
-//! makes of the answer (ADR-011; the Python side is
-//! `daemon/tests/test_discovery_vectors.py`).
+//! Contract vector `testdata/runtime-ownerfile.json`: the Rust runtime picks
+//! the addresses a host named by untrusted text may be dialled at, fetches
+//! owner files and sends a directory's requests as the Python runtime does
+//! (`agentconnect.ownerfile`, `agentconnect.directory_client`): what it looks
+//! up, which address it dials, what it sends and what it makes of the answer
+//! (ADR-011).
 
 use std::collections::HashMap;
 use std::future::Future;

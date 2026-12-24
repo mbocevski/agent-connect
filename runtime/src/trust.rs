@@ -14,9 +14,8 @@
 //! A value the store keeps as text is built with its members in the
 //! Python's order ([`Json`]); a value only compared is a [`Value`].
 //!
-//! `testdata/runtime-trust-rules.json` holds the Python's answers
-//! (`scripts/gen_trust_vectors.py`); `tests/trust_rules_vectors.rs` checks
-//! this module against them.
+//! `testdata/runtime-trust-rules.json` holds the Python's answers;
+//! `tests/trust_rules_vectors.rs` checks this module against them.
 
 use std::collections::{BTreeMap, BTreeSet};
 

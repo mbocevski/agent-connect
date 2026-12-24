@@ -1,10 +1,10 @@
 //! Contract vector `testdata/runtime-queue.json`: the typed store's queue,
 //! handled-ids and feed functions answer and store exactly what the Python
 //! store's do (`agentconnect.store`), call by call, on the same copy of the
-//! data-directory fixture: the rows of `adapter_events`, `handled`, `feed`
-//! and `feed_restricted` and the feeds' purge marks as stored, payloads in
+//! data-directory fixture: the rows of `adapter_events`, `handled`, `feed` and
+//! `feed_restricted` and the feeds' purge marks as stored, payloads in
 //! `json.dumps(..., sort_keys=True)`'s text (ADR-011: one database for both
-//! runtimes). The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! runtimes).
 
 use std::path::{Path, PathBuf};
 

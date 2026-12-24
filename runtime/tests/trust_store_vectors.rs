@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-trust-store.json`: the typed store's
-//! standing-rule functions answer and store exactly what the Python store's
-//! do (`agentconnect.store`), call by call, on the same copy of the
+//! standing-rule functions answer and store exactly what the Python store's do
+//! (`agentconnect.store`), call by call, on the same copy of the
 //! data-directory fixture: the rows of `trust_rules`, `auto_connections`,
 //! `open_identities`, `tier_budgets` and `rule_uses` as stored, and the open
-//! rules' MAC key (ADR-011: one database for both runtimes). The Python
-//! side is `daemon/tests/test_trust_vectors.py`.
+//! rules' MAC key (ADR-011: one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-queue-message.json`: queueing an
-//! application message asks the same of the runtime, in the same order,
-//! with the same arguments (the inner message as built, its size, the
-//! payload queued), and answers the same, as the Python engine's own
-//! `queue_message` does over the same scripted answers. The Python side is
-//! `daemon/tests/test_send_vectors.py`.
+//! application message asks the same of the runtime, in the same order, with
+//! the same arguments (the inner message as built, its size, the payload
+//! queued), and answers the same, as the Python engine's own `queue_message`
+//! does over the same scripted answers.
 
 use agentconnect_runtime::platform::{Executed, Rows, SqlValue, StorageError, Tx as StoreTx};
 use std::path::{Path, PathBuf};

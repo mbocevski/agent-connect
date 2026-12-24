@@ -1,11 +1,10 @@
 //! Contract vector `testdata/runtime-join-record.json`: a verified
-//! JoinRequest's transaction asks the same of the runtime, in the same
-//! order, and ends the same, as the Python runtime's own
-//! `Engine._on_join_request` with its real body (`_early_drop`,
-//! `_over_join_quota`, `_join_taken`, `_rule_decision`, `_not_pinned`,
-//! `_rule_approves`, `_auto_approve`, `_join_recorded`), over the same
-//! scripted store, ledger, rules and approval. The Python side is
-//! `daemon/tests/test_join_vectors.py`.
+//! JoinRequest's transaction asks the same of the runtime, in the same order,
+//! and ends the same, as the Python runtime's own `Engine._on_join_request`
+//! with its real body (`_early_drop`, `_over_join_quota`, `_join_taken`,
+//! `_rule_decision`, `_not_pinned`, `_rule_approves`, `_auto_approve`,
+//! `_join_recorded`), over the same scripted store, ledger, rules and
+//! approval.
 
 use std::path::Path;
 use std::sync::Mutex;

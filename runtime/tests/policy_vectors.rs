@@ -1,7 +1,6 @@
 //! Contract vector `testdata/runtime-policy.json`: the Rust safety policy
-//! answers what the Python one does (`agentconnect.policy`, ADR-011; the
-//! Python side is `daemon/tests/test_runtime_vectors.py`). The held queue is
-//! left out: the cases run with approval off.
+//! answers what the Python one does (`agentconnect.policy`, ADR-011). The held
+//! queue is left out: the cases run with approval off.
 
 use std::sync::Arc;
 use std::time::Duration;

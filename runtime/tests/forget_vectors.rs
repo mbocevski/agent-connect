@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-forget.json`: the typed store forgets
-//! the hop-memory rows the Python store forgets (`Store.forget_hops`), on
-//! the same copy of the data-directory fixture, and the engine's step asks
-//! the same of the store and the core (`Engine._forget_old`). The Python
-//! side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-forget.json`: the typed store forgets the
+//! hop-memory rows the Python store forgets (`Store.forget_hops`), on the same
+//! copy of the data-directory fixture, and the engine's step asks the same of
+//! the store and the core (`Engine._forget_old`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

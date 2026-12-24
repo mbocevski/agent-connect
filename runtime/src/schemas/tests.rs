@@ -1,7 +1,5 @@
-//! The schema tests of `daemon/tests/test_policy_regressions.py`,
-//! `test_floor.py`, `test_instance_hint.py` and `test_a2a_adapter.py`,
-//! ported; `testdata/runtime-schemas.json` checks the rest against the
-//! Python.
+//! The Python runtime's schema tests, ported; `testdata/runtime-schemas.json`
+//! checks the rest against the Python.
 
 use serde_json::json;
 

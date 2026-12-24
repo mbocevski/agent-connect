@@ -1,12 +1,11 @@
-//! Contract vector `testdata/runtime-knock-send.json`: the knocker's knocks
-//! in the Rust runtime (`knocks::knocker::Knocks`: `knock`, the owner-domain
-//! claim, `send_frame` and the knock's end) answer what the Python
-//! runtime's `KnockService` answers, case by case on the same copy of the
-//! data-directory fixture, with the directory, the owner-file fetch, the
-//! core's knock and the relay's answer scripted. Each step compares the
-//! answer or the error, the calls made, the events recorded and the knocks,
-//! outbox and claim rows after. The Python side is
-//! `daemon/tests/test_discovery_vectors.py`.
+//! Contract vector `testdata/runtime-knock-send.json`: the knocker's knocks in
+//! the Rust runtime (`knocks::knocker::Knocks`: `knock`, the owner-domain
+//! claim, `send_frame` and the knock's end) answer what the Python runtime's
+//! `KnockService` answers, case by case on the same copy of the data-directory
+//! fixture, with the directory, the owner-file fetch, the core's knock and the
+//! relay's answer scripted. Each step compares the answer or the error, the
+//! calls made, the events recorded and the knocks, outbox and claim rows
+//! after.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};

@@ -1,8 +1,7 @@
-//! Contract vector `testdata/runtime-notify.json`: an events worker and
-//! the start of the events workers ask the same of the runtime, in the same
-//! order, and leave the same settled lists, as the Python runtime's
-//! (`Engine._notify_group`, `Engine._start_event_workers`). The Python side
-//! is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-notify.json`: an events worker and the
+//! start of the events workers ask the same of the runtime, in the same order,
+//! and leave the same settled lists, as the Python runtime's
+//! (`Engine._notify_group`, `Engine._start_event_workers`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

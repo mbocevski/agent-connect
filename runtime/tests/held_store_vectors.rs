@@ -1,10 +1,9 @@
 //! Contract vector `testdata/runtime-held-store.json`: the typed store's
-//! held-message and safety functions answer and store exactly what the
-//! Python store's do (`agentconnect.store`), call by call, on the same copy
-//! of the data-directory fixture: the rows of `held` and `group_safety` as
-//! stored, a held send's payload text and the overrides' sorted JSON
-//! included (ADR-011: one database for both runtimes). The Python side is
-//! `daemon/tests/test_held_vectors.py`.
+//! held-message and safety functions answer and store exactly what the Python
+//! store's do (`agentconnect.store`), call by call, on the same copy of the
+//! data-directory fixture: the rows of `held` and `group_safety` as stored, a
+//! held send's payload text and the overrides' sorted JSON included (ADR-011:
+//! one database for both runtimes).
 
 use std::path::{Path, PathBuf};
 

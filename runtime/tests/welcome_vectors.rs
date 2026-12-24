@@ -1,13 +1,12 @@
-//! Contract vector `testdata/runtime-welcome.json`: a Welcome on the
-//! joiner's side in the Rust runtime (`welcome::on_welcome_env`, with the
-//! frames parked before it) answers what the Python runtime's engine
-//! answers (`_on_welcome_env`, `_on_welcome`, `_finish_welcome`,
-//! `_rejoin_target`, `_park`), case by case on the same copy of the
-//! data-directory fixture, with the keystore, the core, the knocks and the
-//! groups' rejoin scripted as the recorder scripts them. Each case compares
-//! what was raised, the calls made in order, the events, the frames
-//! released and still parked, and the joins, groups, inbox and kv rows
-//! after. The Python side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-welcome.json`: a Welcome on the joiner's
+//! side in the Rust runtime (`welcome::on_welcome_env`, with the frames parked
+//! before it) answers what the Python runtime's engine answers
+//! (`_on_welcome_env`, `_on_welcome`, `_finish_welcome`, `_rejoin_target`,
+//! `_park`), case by case on the same copy of the data-directory fixture, with
+//! the keystore, the core, the knocks and the groups' rejoin scripted as the
+//! recorder scripts them. Each case compares what was raised, the calls made
+//! in order, the events, the frames released and still parked, and the joins,
+//! groups, inbox and kv rows after.
 //!
 //! One difference is deliberate: a refused Welcome's `join_failed` tells
 //! the core error's kind, where the Python tells the first 80 characters of

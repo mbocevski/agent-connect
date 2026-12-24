@@ -1,9 +1,8 @@
-//! Contract vector `testdata/runtime-group-invites.json`: closing and
-//! revoking a group's invites asks the same of the runtime, in the same
-//! order, and answers the same, as the Python runtime's own
-//! `GroupService.close_invites` and `revoke_closed_invites` do over the
-//! same scripted store, relay answers and backoff. The Python side is
-//! `daemon/tests/test_group_vectors.py`.
+//! Contract vector `testdata/runtime-group-invites.json`: closing and revoking
+//! a group's invites asks the same of the runtime, in the same order, and
+//! answers the same, as the Python runtime's own `GroupService.close_invites`
+//! and `revoke_closed_invites` do over the same scripted store, relay answers
+//! and backoff.
 
 use std::path::Path;
 use std::sync::Mutex;

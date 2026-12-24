@@ -1,7 +1,6 @@
-//! Contract vector `testdata/runtime-envelopes.json`: the Rust runtime finds
-//! a delivered envelope malformed (SPEC §7.1) exactly where the Python
-//! runtime does, and for the same reason (`Engine._envelope_problem`). The
-//! Python side is `daemon/tests/test_runtime_vectors.py`.
+//! Contract vector `testdata/runtime-envelopes.json`: the Rust runtime finds a
+//! delivered envelope malformed (SPEC §7.1) exactly where the Python runtime
+//! does, and for the same reason (`Engine._envelope_problem`).
 
 use agentconnect_runtime::envelope;
 use serde_json::Value;

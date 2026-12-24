@@ -3,9 +3,8 @@
 //! Python runtime's `ListingManager._round` does, case by case on the same
 //! copy of the data-directory fixture, with the relay's and the directory's
 //! answers scripted. Each case compares the calls made, the fresh doors, the
-//! `listings` and `doors` tables after, the events recorded (with their
-//! ids), the door keys kept, the close backoff, and the outcome or the
-//! error. The Python side is `daemon/tests/test_discovery_vectors.py`.
+//! `listings` and `doors` tables after, the events recorded (with their ids),
+//! the door keys kept, the close backoff, and the outcome or the error.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

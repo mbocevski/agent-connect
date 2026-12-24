@@ -1,9 +1,8 @@
 //! Contract vector `testdata/runtime-api.json`: the node's face to the local
 //! API (`agentconnect_runtime::node::api`, ADR-011 §3) admits callers as the
 //! Python `ApiServer._route` does, for every kind of token, route and
-//! connection, and answers the trust rules' read routes as `RuleService`
-//! does, on a node open on a copy of the data-directory fixture. The Python
-//! side is `daemon/tests/test_api_vectors.py`.
+//! connection, and answers the trust rules' read routes as `RuleService` does,
+//! on a node open on a copy of the data-directory fixture.
 //!
 //! And the tokens' handling: made 0600 when missing, refused when another
 //! can read them, never shown in `Debug` or in a refusal.
