@@ -108,9 +108,10 @@ relay's URL. A plain `ws://` address is accepted for the same machine only.
 The README's quickstart also works between two people, each in one terminal of
 their own computer. Skip the step that starts a relay, and give both daemons the
 same `AC_RELAY_URL`, a `wss://` address that both can reach. Don't skip
-the fingerprint check: before Alice approves, Bob reads her the `fingerprint`
-line of his `agentconnect status` on a call, and she compares it with the one in
-her list. Compare the short code on the call too.
+the fingerprint check: before Bob accepts, he runs `agentconnect status` and
+notes the `fingerprint` line. He reads it to Alice on a call, and she compares it
+with the one in her list before she approves. Compare the short code on the call
+too.
 
 A daemon started in a terminal with `&` can end when the terminal closes.
 
