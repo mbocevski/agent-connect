@@ -246,6 +246,28 @@ def test_daemon_run_refuses_a_newer_database_without_a_traceback(
     assert len(result.output.strip().splitlines()) == 1
 
 
+def test_daemon_run_refuses_an_older_releases_database_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentconnect import daemon as daemon_host  # noqa: PLC0415 - patched here only
+    from agentconnect.runtime import SchemaTooOldError  # noqa: PLC0415
+
+    async def serve(_cfg: object, **_kw: object) -> None:
+        raise SchemaTooOldError("daemon.sqlite3 was written by AgentConnect 0.1.x", 2)
+
+    monkeypatch.setattr(daemon_host, "serve", serve)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[relay]\nurl = "ws://127.0.0.1:1"\n[daemon]\ndata_dir = "{tmp_path / "data"}"\n',
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(app, ["daemon", "run", "--config", str(path)])
+    assert result.exit_code == EXIT_USAGE
+    assert "refusing to start: daemon.sqlite3 was written by" in result.output
+    assert "Traceback" not in result.output
+    assert len(result.output.strip().splitlines()) == 1
+
+
 def test_peer_refused_is_explained_by_the_cli() -> None:
     err = map_api_error(ApiClientError(403, "peer_refused", "user refused"))
     assert err.exit_code == EXIT_REFUSED

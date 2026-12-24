@@ -26,6 +26,7 @@ from agentconnect_sdk import (
     Group,
     Message,
     SchemaTooNewError,
+    SchemaTooOldError,
 )
 from agentconnect_sdk.dedupe import DEFAULT_CAPACITY
 from agentconnect_sdk.embedded import (
@@ -397,6 +398,24 @@ async def test_a_data_directory_a_newer_version_migrated_is_an_sdk_error(tmp_pat
         await agent.start()
     assert e.value.code == "schema_too_new"
     assert f"schema {known + 1}" in e.value.message
+    assert isinstance(e.value, AgentConnectError)
+    await agent.aclose()
+
+
+async def test_a_data_directory_an_older_release_wrote_is_an_sdk_error(tmp_path: Path) -> None:
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+    host = agent._host
+    assert host is not None
+    host.config = config = host.config.with_overrides(keystore="file")
+    await Runtime(config).stop()  # makes the databases; it never connects
+    data = config.data_dir
+    db = ac.Database(str(data / "daemon.sqlite3"), (data / "keys" / "db_key").read_bytes())
+    db.execute_script("PRAGMA user_version = 2;")
+    db.close()
+    with pytest.raises(SchemaTooOldError) as e:
+        await agent.start()
+    assert e.value.code == "schema_too_old"
+    assert "identity export" in e.value.message
     assert isinstance(e.value, AgentConnectError)
     await agent.aclose()
 

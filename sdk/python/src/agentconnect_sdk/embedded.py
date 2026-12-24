@@ -41,6 +41,7 @@ from agentconnect.runtime import (
     Options,
     Runtime,
     SchemaTooNewError,
+    SchemaTooOldError,
     SystemClock,
     error_reply,
     host_options,
@@ -51,6 +52,7 @@ from agentconnect_sdk.dedupe import DEFAULT_CAPACITY, Deduper
 from agentconnect_sdk.errors import AgentConnectError
 from agentconnect_sdk.errors import DataDirLockedError as LockedError
 from agentconnect_sdk.errors import SchemaTooNewError as TooNewError
+from agentconnect_sdk.errors import SchemaTooOldError as TooOldError
 
 RECORD_MISSED = 16  # ids a failure left unrecorded, written with the next one (on the loop)
 ADAPTER_NAME = "sdk"  # the name groups created by an embedded agent are bound to
@@ -367,6 +369,8 @@ class EmbeddedHost:
             raise LockedError(msg, e.holder) from None
         except SchemaTooNewError as e:
             raise TooNewError(str(e)) from None
+        except SchemaTooOldError as e:
+            raise TooOldError(str(e)) from None
         except ConfigError as e:
             raise AgentConnectError("bad_config", str(e)) from None
         await runtime.start()  # stops it again itself if this fails

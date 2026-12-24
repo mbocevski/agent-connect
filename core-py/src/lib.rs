@@ -79,6 +79,15 @@ create_exception!(
 
 create_exception!(
     _native,
+    SchemaTooOldError,
+    PyRuntimeError,
+    "A database was written by AgentConnect 0.1.x, which this runtime doesn't \
+     take over: `path` is the file, `found` its schema version. Nothing was \
+     written to it."
+);
+
+create_exception!(
+    _native,
     AdapterSendError,
     PyException,
     "The node refused an adapter's send. Its `code` is the refusal's short \
@@ -2507,6 +2516,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("IsolationError", m.py().get_type::<IsolationError>())?;
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
+    m.add("SchemaTooOldError", m.py().get_type::<SchemaTooOldError>())?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<node::Node>()?;
     m.add_class::<keys::IdentityKeys>()?;

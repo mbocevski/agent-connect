@@ -52,7 +52,8 @@ use zeroize::{Zeroize, Zeroizing};
 use self::calls::Calls;
 use crate::runtime::lock_attached;
 use crate::{
-    CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError, SchemaTooNewError,
+    CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError,
+    SchemaTooNewError, SchemaTooOldError,
 };
 
 /// What a data directory whose databases have no key is refused with.
@@ -179,6 +180,21 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
                     ("path", path.into_bound_py_any(py)),
                     ("found", found.into_bound_py_any(py)),
                     ("known", known.into_bound_py_any(py)),
+                ],
+            )
+        }
+        // Why, with the file in place of "the database".
+        NodeError::Storage(old @ StorageError::RetiredSchema { found }) => {
+            let path = dir.join(DAEMON_DB);
+            let why = old
+                .to_string()
+                .replacen("the database", &path.display().to_string(), 1);
+            with_attributes(
+                py,
+                SchemaTooOldError::new_err(why),
+                [
+                    ("path", path.into_bound_py_any(py)),
+                    ("found", found.into_bound_py_any(py)),
                 ],
             )
         }
@@ -536,7 +552,8 @@ impl Node {
     /// another user's directory; `OSError` for a lock file or a token file
     /// it can't use, `PermissionError` for a token file that isn't this
     /// user's alone; `SchemaTooNewError` for a database newer than this
-    /// runtime; `IsolationError` (a `ValueError`) for a separate-OS-user
+    /// runtime, `SchemaTooOldError` for one that 0.1.x wrote;
+    /// `IsolationError` (a `ValueError`) for a separate-OS-user
     /// setup that isn't safe; `ValueError` for a config or keys it can't
     /// use; and `RuntimeError` otherwise. No error holds a key or a token. A
     /// config the node refuses says why as the Python's config does, which

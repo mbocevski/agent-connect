@@ -52,15 +52,17 @@ fn backend(e: impl std::fmt::Display) -> StorageError {
 
 impl DataDir {
     /// Opens the data directory `dir` with the keys in `keys`, as the Python
-    /// runtime opens it: a missing database is created (mode 0600), and an
-    /// older `daemon.sqlite3` is migrated to [`DAEMON_SCHEMA_VERSION`]
-    /// ([`schema::prepare`]). The daemon database comes first, so a
-    /// directory refused for its version is left as it was.
+    /// runtime opens it: a missing database is created (mode 0600), and a
+    /// `daemon.sqlite3` that isn't finished is brought to
+    /// [`DAEMON_SCHEMA_VERSION`] ([`schema::prepare`]). The daemon database
+    /// comes first, so a directory refused for its version is left as it was.
     ///
     /// # Errors
     ///
     /// - [`StorageError::UnknownSchema`] if `daemon.sqlite3` is at a newer
     ///   version than [`DAEMON_SCHEMA_VERSION`] (a downgrade since).
+    /// - [`StorageError::RetiredSchema`] if 0.1.x wrote it
+    ///   ([`schema::refuse_retired`]).
     /// - [`StorageError::WrongKey`] if `db_key` doesn't open the files.
     /// - [`StorageError::Backend`] if the key is missing, a file can't be
     ///   made, or the MLS store's migrations refuse the file.
@@ -70,6 +72,7 @@ impl DataDir {
         })?;
         let root = DbKey::from_bytes(&raw).map_err(backend)?;
         let daemon = SqlCipherStorage::create(&dir.join(DAEMON_DB), &root.derive(DAEMON_DB_INFO))?;
+        schema::refuse_retired(&daemon)?;
         schema::prepare(&daemon)?;
         let mls_path = dir.join(MLS_DB);
         private_file(&mls_path).map_err(backend)?;

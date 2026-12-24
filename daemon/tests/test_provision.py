@@ -27,6 +27,7 @@ from agentconnect.cli_json import SCHEMAS
 from agentconnect.config import Config
 from agentconnect.keystore import DataDirLock, FileKeystore, KeystoreError
 from agentconnect.provision import ProvisionError
+from agentconnect.runtime import Runtime, SchemaTooOldError
 from agentconnect.shapes import conforms
 
 runner = CliRunner()
@@ -234,6 +235,33 @@ def test_an_export_file_is_read_up_to_the_limit(tmp_path: Path) -> None:
     big.write_bytes(b" " * (ac.MAX_IDENTITY_EXPORT_LEN + 1))
     assert refusal(lambda: provision.read_export(big)) == "bad_export"
     assert refusal(lambda: provision.read_export(tmp_path / "missing")) == "bad_export"
+
+
+async def test_an_identity_leaves_a_directory_that_an_older_release_wrote(
+    tmp_path: Path,
+) -> None:
+    """A start on it is refused and names this way out: the export must work
+    there, change neither database, and import into a new directory."""
+    old = Config(
+        relay_url="wss://relay.invalid", relay_host="", data_dir=tmp_path / "old", keystore="file"
+    )
+    await Runtime(old).stop()  # makes the databases; it never connects
+    db = ac.Database(str(old.data_dir / "daemon.sqlite3"), keys(old.data_dir).get("db_key") or b"")
+    db.execute_script("PRAGMA user_version = 2;")
+    db.close()
+    files = {p: p.read_bytes() for p in old.data_dir.rglob("*") if p.is_file()}
+    with pytest.raises(SchemaTooOldError):
+        Runtime(old)
+    out = tmp_path / "id.export"
+    made = provision.export_identity(old, out)
+    new = old.with_overrides(data_dir=tmp_path / "new")
+    imported = provision.import_identity(new, provision.read_export(out), made["code"])
+    assert imported["identity"] == made["identity"]
+    await Runtime(new).stop()  # the new directory opens
+    now = {p: p.read_bytes() for p in old.data_dir.rglob("*") if p.is_file()}
+    # The lock's note names its last holder; everything else is as it was.
+    note = old.data_dir / "daemon.lock"
+    assert {**now, note: b""} == {**files, note: b""}
 
 
 # -- the CLI ---------------------------------------------------------------------------

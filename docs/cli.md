@@ -254,6 +254,29 @@ run both as the daemon's OS user, as the other human commands
 /etc/agentconnect/config.toml`): an import run as another user would write
 keys the daemon can't read.
 
+## A data directory from 0.1.x
+
+This version doesn't take over a data directory that 0.1.x wrote. The daemon,
+`agentconnect mcp` and an embedded agent refuse to start on one (exit 2,
+`schema_too_old`). They leave its database as it is, so 0.1.x can still open it.
+
+To keep your identity, export it from the old directory and import it into a new
+one at another path:
+
+```sh
+AC_DATA_DIR=~/.local/share/agentconnect agentconnect identity export --out agent.export
+AC_DATA_DIR=~/.local/share/agentconnect-new agentconnect identity import agent.export
+```
+
+Then set `daemon.data_dir` in `config.toml` to the new directory, or
+`AC_DATA_DIR` in your shell's start-up file, so that every command uses it. Your
+groups don't come along: ask for a new invite to each, and compare the short
+codes again. The old instance stays a member of its groups until it leaves with
+0.1.x or somebody removes it.
+
+A directory from 0.1.0a4 or earlier isn't recognised, because its database has
+no version number: don't start this version on one.
+
 ## Commands
 
 <!-- generated:cli:start -->

@@ -22,6 +22,10 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// The version this code leaves a file at (`store.SCHEMA_VERSION`).
 pub const SCHEMA_VERSION: i64 = 4;
 
+/// The first version of 0.2.0. A lower one is a database of 0.1.x
+/// ([`refuse_retired`]).
+const FIRST_KEPT_VERSION: i64 = 4;
+
 /// The one-time reset of verified flags (SPEC §11.8): its kv marker.
 pub const SAS_RUN_MARKER: (&str, &str) = ("schema/sas_run", "1");
 /// How many flags the reset cleared, for the human's notice.
@@ -71,6 +75,22 @@ pub fn version<S: Storage>(db: &S) -> Result<i64, StorageError> {
         Some(SqlValue::Integer(n)) => Ok(*n),
         _ => Err(StorageError::Backend("no user_version".into())),
     }
+}
+
+/// Refuse a database that 0.1.x wrote, before anything is written to it: a
+/// start would convert it, and 0.1.x could then no longer open it. A file with
+/// no version (0) isn't refused: a first start that was cut short leaves one
+/// ([`prepare`] stamps it last).
+///
+/// # Errors
+///
+/// [`StorageError::RetiredSchema`], or the database's failure.
+pub fn refuse_retired<S: Storage>(db: &S) -> Result<(), StorageError> {
+    let found = version(db)?;
+    if (1..FIRST_KEPT_VERSION).contains(&found) {
+        return Err(StorageError::RetiredSchema { found });
+    }
+    Ok(())
 }
 
 /// Make `db`'s schema, or migrate an older file to it, and stamp the

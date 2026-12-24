@@ -157,6 +157,31 @@ fn it_migrates_an_older_daemon_database_and_refuses_a_newer_one() {
     assert_eq!(raw.schema_version().unwrap(), DAEMON_SCHEMA_VERSION + 1);
 }
 
+/// A database from before 0.2.0 is refused with nothing written to it, so
+/// the version that wrote it can still open it: its number, its tables and the
+/// file itself stay. One without a number may be a first start that was cut
+/// short, which is finished (the test above).
+#[test]
+fn it_refuses_a_database_an_older_release_wrote_and_leaves_it() {
+    for found in 1..DAEMON_SCHEMA_VERSION {
+        let (dir, keys) = fixture();
+        let data = DataDir::open(dir.path(), &keys).unwrap();
+        data.daemon
+            .execute_batch(&format!(
+                "DROP TABLE a2a_context; PRAGMA user_version = {found}"
+            ))
+            .unwrap();
+        drop(data);
+        let files =
+            || [DAEMON_DB, MLS_DB].map(|name| std::fs::read(dir.path().join(name)).unwrap());
+        let before = files();
+        let refused = DataDir::open(dir.path(), &keys).err().unwrap();
+        assert_eq!(refused, StorageError::RetiredSchema { found });
+        assert!(refused.to_string().contains("AgentConnect 0.1.x"));
+        assert!(files() == before, "schema {found}");
+    }
+}
+
 /// A new data directory is made: both files, private, the daemon database
 /// at the current version.
 #[test]

@@ -23,7 +23,7 @@ from agentconnect.apiclient import ApiClient
 from agentconnect.clock import FakeClock, SystemClock
 from agentconnect.config import ADAPTER_NAMES, Config, ConfigError
 from agentconnect.identity import Seeded
-from agentconnect.keystore import DataDirLock, FileKeystore, SchemaTooNewError
+from agentconnect.keystore import DataDirLock, FileKeystore, SchemaTooNewError, SchemaTooOldError
 from agentconnect.runtime import DataDirLockedError, IsolationError, Options
 from agentconnect.runtime.node import AgentApi, ApiError, Runtime
 from agentconnect.tokens import HUMAN_TOKEN_FILE
@@ -245,6 +245,20 @@ async def test_a_database_newer_than_the_runtime_is_refused(
     with pytest.raises(SchemaTooNewError, match=f"schema {known + 1}") as e:
         made(config, options)
     assert (e.value.found, e.value.known) == (known + 1, known)
+
+
+async def test_a_database_an_older_release_wrote_is_refused(
+    config: Config, options: Options
+) -> None:
+    async with made(config, options):
+        pass
+    data = config.data_dir
+    db = ac.Database(str(data / "daemon.sqlite3"), (data / "keys" / "db_key").read_bytes())
+    db.execute_script("PRAGMA user_version = 2;")
+    db.close()
+    with pytest.raises(SchemaTooOldError, match=r"AgentConnect 0\.1\.x .*schema 2") as e:
+        made(config, options)
+    assert e.value.found == 2
 
 
 async def test_a_held_directory_names_its_holder(config: Config, options: Options) -> None:

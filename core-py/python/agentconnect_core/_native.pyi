@@ -38,6 +38,10 @@ class SchemaTooNewError(RuntimeError):
     found: int
     known: int
 
+class SchemaTooOldError(RuntimeError):
+    path: Path
+    found: int
+
 class IsolationError(ValueError): ...
 
 @final

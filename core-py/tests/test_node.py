@@ -487,6 +487,31 @@ async def test_a_database_newer_than_the_runtime_is_refused(
     )
 
 
+async def test_a_database_an_older_release_wrote_is_refused(
+    tmp_path: Path, rng: random.Random
+) -> None:
+    """It isn't converted: the release that wrote it could no longer open it.
+    The error says how to keep the identity."""
+    data = tmp_path / "data"
+    node = _open(data)
+    await node.stop()
+    path = data / "daemon.sqlite3"
+    db = ac.Database(str(path), _db_key(data))
+    db.execute_script("PRAGMA user_version = 2;")
+    db.close()
+    before = path.read_bytes()
+    with pytest.raises(ac.SchemaTooOldError) as e:
+        _open(data)
+    assert str(e.value) == (
+        f"{path} was written by AgentConnect 0.1.x (database schema 2), and this version "
+        "doesn't take it over. The database wasn't changed. To keep your identity, run "
+        "`agentconnect identity export`, then import it into a new data directory at another "
+        "path"
+    )
+    assert (e.value.path, e.value.found) == (path, 2)
+    assert path.read_bytes() == before
+
+
 async def test_a_held_data_directory_names_its_holder(tmp_path: Path) -> None:
     """A second runtime is told who holds the directory: the kind, the
     process and the path, in the message and as attributes."""

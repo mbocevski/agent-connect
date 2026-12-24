@@ -50,6 +50,18 @@ pub enum StorageError {
         /// The version this runtime reads and writes.
         known: i64,
     },
+    /// The file is from a release whose databases this one doesn't take over
+    /// (`store::schema::refuse_retired`). Nothing was written to it, so that
+    /// release can still open it.
+    #[error(
+        "the database was written by AgentConnect 0.1.x (database schema {found}), and this \
+         version doesn't take it over. The database wasn't changed. To keep your identity, run \
+         `agentconnect identity export`, then import it into a new data directory at another path"
+    )]
+    RetiredSchema {
+        /// The file's version (`PRAGMA user_version`).
+        found: i64,
+    },
     /// Part of a data directory is gone, or its database key is: the member
     /// can't go on, and rejoins (`vfs_data_dir`). Nothing was created.
     #[error("lost state: {0}")]

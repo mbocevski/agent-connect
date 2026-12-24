@@ -107,6 +107,13 @@ If a newer AgentConnect version has migrated the data directory's database
 (`code == "schema_too_new"`), whose message names both schema versions. The
 file is left as it is: run the newer version again.
 
+If AgentConnect 0.1.x wrote the data directory, `start()` raises
+`SchemaTooOldError` (`code == "schema_too_old"`): this version doesn't take it
+over, and leaves its database as it is, so 0.1.x can still open it. Give the
+agent a new `data_dir`. To keep its identity, export it from the old directory
+and import it into the new one
+([cli.md](cli.md#a-data-directory-from-01x)).
+
 ### Lifecycle
 
 - **Logs.** The runtime writes its log to the process's standard error, one

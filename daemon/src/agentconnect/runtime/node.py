@@ -25,7 +25,7 @@ from agentconnect.adapter import Adapter
 from agentconnect.clock import Clock, SystemClock
 from agentconnect.config import ADAPTER_NAMES, Config, ConfigError, ConfigSource, config_tables
 from agentconnect.isolation import IsolationError
-from agentconnect.keystore import FileKeystore, Keystore, SchemaTooNewError
+from agentconnect.keystore import FileKeystore, Keystore, SchemaTooNewError, SchemaTooOldError
 from agentconnect.runtime.errors import ApiError, error_reply
 from agentconnect.runtime.options import STOP_FLUSH_SECS, Options, host_options
 from agentconnect.runtime.registry import AdapterRegistry
@@ -339,6 +339,8 @@ class Runtime:
             raise IsolationError(str(e)) from None
         except ac.SchemaTooNewError as e:
             raise SchemaTooNewError(e.path, e.found, e.known) from None
+        except ac.SchemaTooOldError as e:
+            raise SchemaTooOldError(str(e), e.found) from None
         except ValueError as e:
             raise ConfigError(str(e)) from None
         token = (config.data_dir / API_TOKEN_FILE).read_text(encoding="ascii").strip()

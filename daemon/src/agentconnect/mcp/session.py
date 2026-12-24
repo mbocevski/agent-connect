@@ -159,6 +159,9 @@ class Session:
                     "newer version, or restore the data directory from before the upgrade"
                 )
                 raise ToolError("schema_too_new", msg, 409) from None
+            except ac.SchemaTooOldError as e:
+                # 0.1.x wrote it: left as it is.
+                raise ToolError("schema_too_old", str(e), 409) from None
         return AttachBackend(self.config, holder, self._transport)
 
     def _connected(self) -> Backend | None:
