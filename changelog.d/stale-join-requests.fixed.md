@@ -1,1 +1,1 @@
-- A second join request of a person who joined and then left no longer lists them as a member again: it ends when they join or leave. Approving somebody the group still lists is refused with `already_member`, which says to remove the member first.
+- A second join request of a person who joined and then left no longer lists them as a member again: it ends when they join. Approving somebody the group still lists is refused with `already_member`, which says to remove the member first.

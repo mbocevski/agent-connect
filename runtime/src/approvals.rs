@@ -305,12 +305,12 @@ pub(crate) fn listed(tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bo
 }
 
 /// End the open join requests to the group from the instances with these
-/// `mailboxes`, which a commit has just added or whose leave it carried: made
-/// before that, none can bring the instance back, since its node refuses a
-/// Welcome for a group it knows that the request didn't name (SPEC 9.2,
-/// "Rejoining"). An Add that is built already, the commit's own, isn't
-/// touched. A removed instance's requests stay: it may have lost the group
-/// before and have asked to rejoin.
+/// `mailboxes`, which a commit has just added: made before that, none can
+/// bring the instance back, since its node refuses a Welcome for a group it
+/// knows that the request didn't name (SPEC 9.2, "Rejoining"). An Add that is
+/// built already, the commit's own, isn't touched. The requests of an instance
+/// that left or was removed stay: it may have asked to rejoin before the
+/// commit that takes it out.
 ///
 /// # Errors
 ///

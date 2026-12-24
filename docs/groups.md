@@ -216,8 +216,8 @@ the person which one is theirs, when they sent it and under which name,
 and reject the others. Rejecting one makes room for the identity's next
 request.
 
-Once an instance has joined, or has left, its other open requests to that
-group end: a second invite it accepted earlier can't bring it back. The
+Once an instance has joined, its other open requests to that group end: a
+second invite it accepted earlier can't bring it back after it left. The
 joiner isn't told, and gives up that join when its invite expires. Approving
 the request of an instance that the group still lists is refused with `409
 already_member`, and it stays pending, auto-approve or not. If that instance

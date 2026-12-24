@@ -2804,12 +2804,11 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
             ],
         )?;
     }
-    let settled: Vec<String> = ["added", "left"]
+    let joined: Vec<String> = list(summary, "added")
         .iter()
-        .flat_map(|which| list(summary, which))
         .map(|m| text_of(m, "mailbox_id"))
         .collect();
-    host.end_join_requests(group_id, &settled)?;
+    host.end_join_requests(group_id, &joined)?;
     // A rule's connection ends once the instances it brought in are gone.
     let events = host.instances_gone(group_id, list(summary, "removed"))?;
     host.notify_soon(events);

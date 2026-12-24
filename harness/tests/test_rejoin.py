@@ -374,29 +374,6 @@ async def test_a_request_from_before_a_join_doesnt_list_the_instance_again(
 
 
 @pytest.mark.hosts("rust")
-async def test_a_request_from_before_a_leave_ends_with_it(cluster: Cluster) -> None:
-    """Bob asked while he was a member, and left: the same."""
-    a = await cluster.node("alice", auto_approve=False)
-    b = await cluster.node("bob")
-    gid = await a.create_group("Ops", "Deploys")
-    await a.idle()
-    for _ in range(2):
-        await b.accept_invite((await a.create_invite(gid))["url"])
-        await a.wait(lambda: len(a.approvals()) == 1)
-        if not b.has_group(gid):
-            await a.approve(a.approvals()[0]["request_id"])
-            await b.wait(_active(b, gid))
-            await a.idle()
-    (asked,) = a.approvals()
-    await b.leave(gid)
-    await a.wait(lambda: b.me not in _members(a, gid))
-    assert a.approvals() == []
-    with pytest.raises(ApiCallError) as e:
-        await a.approve(asked["request_id"])
-    assert e.value.code == "not_found"
-
-
-@pytest.mark.hosts("rust")
 @pytest.mark.parametrize("auto_approve", [False, True])
 async def test_a_request_of_an_instance_still_listed_waits_for_its_removal(
     cluster: Cluster, auto_approve: bool
@@ -537,6 +514,44 @@ async def test_an_instance_whose_welcome_was_lost_gets_in_with_a_new_invite(
     await b.wait(_active(b, gid))
     await cluster.settle(gid, a.epoch(gid))
     await _talk(a, b, gid, "after")
+
+
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("offline", ["inviter", "owner"])
+async def test_a_rejoin_asked_for_before_the_leave_is_committed_isnt_lost(
+    cluster: Cluster, offline: str
+) -> None:
+    """Bob leaves at once over a mismatch, and asks to rejoin. The request
+    reaches the inviter before the commit that carries his leave."""
+    a = await cluster.node("alice", auto_approve=False)
+    b = await cluster.node("bob")
+    c = await cluster.node("carol", auto_approve=False)
+    gid = await a.create_group("Ops", "Deploys")
+    await a.idle()
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
+    await a.idle()
+    for n in (b, c) if offline == "owner" else (b,):
+        await n.accept_invite((await a.create_invite(gid))["url"])
+        await a.wait(lambda: len(a.approvals()) == 1)
+        await a.approve(a.approvals()[0]["request_id"])
+        await n.wait(_active(n, gid))
+        await a.idle()
+    await cluster.settle(gid, a.epoch(gid))
+    inviter = c if offline == "owner" else a
+    url = (await inviter.create_invite(gid))["url"]
+    await a.stop()
+    assert await b.sas_mismatch(gid) == {"status": "left"}
+    await b.idle()
+    await b.accept_invite(url, rejoin=gid)
+    await b.idle()
+    if offline == "inviter":
+        await a.start()
+    await inviter.wait(lambda: len(inviter.approvals()) == 1)
+    await advance_until(cluster.advance, 20, lambda: b.me not in _members(inviter, gid))
+    await inviter.idle()
+    (asked,) = inviter.approvals()
+    await inviter.approve(asked["request_id"])
+    await b.wait(_active(b, gid))
 
 
 async def _asked_pair(cluster: Cluster) -> tuple[Node, Node, str]:
