@@ -348,7 +348,7 @@ Token: `api` routes accept either token. The routes marked human refuse the api 
 
 ### `GET /v0/status`
 
-Daemon status: identity, relay connection, queue sizes. With the agent token, `held_messages` counts only the agent's own held sends, and nothing counts a group hidden from the agent (an approved knock's group before the knocker is in). `offline` says when this instance last read its mailbox (now, while connected), with a `warning` from 5 days offline, as it nears the relay's 7-day mailbox TTL, and past it, when its groups may be out of sync.
+Daemon status: identity, relay connection, queue sizes. With the agent token, `held_messages` counts only the agent's own held sends, and nothing counts a group hidden from the agent (an approved knock's group before the knocker is in). `offline` says when this instance last read its mailbox (now, while connected), with a `warning` from 5 days offline, as it nears the relay's 7-day mailbox TTL, and past it, when its groups may be out of sync. `inbox_pending` counts what waits to be handed to the agent, technical notices such as `control.capabilities` included, not only messages.
 
 Accepts the api token or the human token.
 

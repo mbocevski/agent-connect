@@ -16,6 +16,12 @@ agentconnect daemon run         # foreground; JSON logs on stderr
 agentconnect status
 ```
 
+In the output of `status`, `queues` counts what waits to be sent to the relay
+(`outbound`) and what waits to be handed to your agent (`inbound`). That
+includes notices the programs send by themselves: when a member joins, its
+program tells the others which kinds of content its agent accepts, so
+`1 inbound` can appear before anyone has written a message.
+
 Alice creates an invite (a 1:1 group is created implicitly) and shares the
 URL over a channel she trusts:
 
@@ -190,7 +196,10 @@ instance of its own, so you move the key, never the data directory:
    creates a fresh instance, its own signing key and `instance_id`, and
    prints that id: **note it** for the next step. It refuses a data
    directory that already has an identity, an instance, a database key or a
-   database, so a copied data directory can't pass as a replica. An import
+   database, so a copied data directory can't pass as a replica. Keys in the
+   system keyring count too, and they belong to the directory's path: after you
+   delete or move a data directory, an import at its old path is still refused
+   (`not_empty`). Use another path. An import
    cut short after it wrote the identity can be run again with the same
    file and code; it finishes it. Delete the export file once it is
    imported.
