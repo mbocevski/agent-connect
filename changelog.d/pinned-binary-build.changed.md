@@ -1,1 +1,0 @@
-- The relay and directory release binaries are built in the same digest-pinned container as the core wheel, so a change to the CI runner image can't change them, and the reproducibility check keeps both builds for diffing.
