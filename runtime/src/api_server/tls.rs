@@ -166,10 +166,10 @@ fn paths(data_dir: &Path) -> [PathBuf; 3] {
 
 /// A present file's bytes, read from the one handle its privacy is
 /// checked on (`_check_private`, then the read): opened without following
-/// a link and without blocking, then a regular file of this user's with no
-/// group or other bits, by `fstat` on that handle. So the file checked is
+/// a link and without blocking, then a regular file of `me`'s (this user) with
+/// no group or other bits, by `fstat` on that handle. So the file checked is
 /// the file read, whatever replaces the name meanwhile. `None` for no file.
-fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, CertError> {
+fn read_private(path: &Path, me: u32) -> Result<Option<Zeroizing<Vec<u8>>>, CertError> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -191,7 +191,6 @@ fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, CertError> {
         Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
-    let me = rustix::process::geteuid().as_raw();
     if !meta.file_type().is_file() || meta.mode() & 0o077 != 0 || meta.uid() != me {
         return Err(refused());
     }
@@ -206,7 +205,8 @@ fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, CertError> {
 fn load(data_dir: &Path) -> Result<Result<ServerCert, Made>, CertError> {
     // Each file checked and read on one handle; every present one is
     // checked, so a loose one stops the start even beside a missing one.
-    let [cert, key, pinned] = paths(data_dir).map(|path| read_private(&path));
+    let me = rustix::process::geteuid().as_raw();
+    let [cert, key, pinned] = paths(data_dir).map(|path| read_private(&path, me));
     let (cert, key, pinned) = (cert?, key?, pinned?);
     match (cert, key, pinned) {
         (Some(cert), Some(key), Some(pinned)) => Ok(read(&cert, &key, &pinned)),
@@ -360,7 +360,8 @@ fn create(data_dir: &Path, now: SystemTime) -> Result<ServerCert, CertError> {
     crate::tokens::write_private(&fp_file, format!("{fingerprint}\n").as_bytes())?;
     // Read back as a client will: what was written is what is served.
     // Each read on the handle it is checked on, as the loader reads them.
-    let read_back = |path: &Path| read_private(path)?.ok_or(CertError::Make);
+    let me = rustix::process::geteuid().as_raw();
+    let read_back = |path: &Path| read_private(path, me)?.ok_or(CertError::Make);
     let served = read(
         &read_back(&cert_file)?,
         &read_back(&key_file)?,

@@ -312,6 +312,26 @@ fn a_file_that_isnt_private_stops_the_start() {
     }
 }
 
+/// A file of another user's is refused, however private it is: whoever owns it
+/// could have chosen the key.
+#[test]
+fn a_file_of_another_users_is_refused() {
+    let d = dir();
+    ensure(d.path(), start()).unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    for (path, name) in paths(d.path())
+        .iter()
+        .zip([CERT_FILE, KEY_FILE, FINGERPRINT_FILE])
+    {
+        assert!(read_private(path, me).unwrap().is_some(), "{name}");
+        let e = read_private(path, me + 1).unwrap_err();
+        assert!(
+            matches!(e, CertError::NotPrivate(ref n) if n == name),
+            "{e}"
+        );
+    }
+}
+
 /// What a name opens to is what is checked, on one handle: a FIFO in a
 /// file's place, private by its mode and owner, is refused at once rather
 /// than read (which would wait for a writer). A check by name, then a read
