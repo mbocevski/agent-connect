@@ -202,7 +202,7 @@ class ApiCallError(Exception):
         super().__init__(f"{status} {body.get('code')}: {body.get('message')}")
         self.status = status
         self.body = body
-        #: The refusal's code, as a ``DaemonError`` carries it.
+        #: The refusal's code, as the API answers it.
         self.code = str(body.get("code"))
 
 

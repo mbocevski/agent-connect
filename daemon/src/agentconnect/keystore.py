@@ -4,7 +4,7 @@ The keystore holds the identity key, the instance key, the DB key and
 invite secrets. Values never appear in logs, ``repr`` or error messages.
 
 Files and directories the daemon creates are private: directories 0700,
-files 0600 (see :func:`private_dir` and :func:`private_file`).
+files 0600 (see :func:`private_dir` and :func:`write_private`).
 """
 
 from __future__ import annotations
@@ -40,15 +40,6 @@ def private_dir(path: Path) -> Path:
     """Create ``path`` (and parents) and make it 0700."""
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.chmod(0o700)
-    return path
-
-
-def private_file(path: Path) -> Path:
-    """Create ``path`` empty if missing and make it 0600."""
-    private_dir(path.parent)
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
-    os.close(fd)
-    path.chmod(0o600)
     return path
 
 

@@ -18,7 +18,6 @@ from agentconnect.keystore import (
     KeystoreError,
     keyring_usable,
     open_keystore,
-    private_file,
     write_private,
 )
 
@@ -85,15 +84,14 @@ def test_secret_names_are_validated(tmp_path: Path, name: str) -> None:
         FileKeystore(tmp_path).get(name)
 
 
-def test_private_helpers_fix_modes(tmp_path: Path) -> None:
-    f = tmp_path / "d" / "db"
-    private_file(f)
+def test_a_private_write_fixes_modes(tmp_path: Path) -> None:
+    f = tmp_path / "d" / "t"
+    write_private(f, b"x")
     f.chmod(0o644)
-    private_file(f)
+    f.parent.chmod(0o755)
+    write_private(f, b"y")
     assert mode(f) == 0o600
     assert mode(f.parent) == 0o700
-    write_private(tmp_path / "t", b"x")
-    assert mode(tmp_path / "t") == 0o600
 
 
 def test_keyring_keystore(tmp_path: Path, rng: random.Random) -> None:

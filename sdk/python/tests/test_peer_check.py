@@ -14,9 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from agentconnect.api_tls import CERT_FILE, KEY_FILE, ensure_certificate
+from agentconnect.api_tls import CERT_FILE
 from agentconnect.clock import SystemClock
 from agentconnect.isolation import PeerCred
+from agentconnect_harness.certs import KEY_FILE, make_certificate
 from agentconnect_sdk import AgentConnect, AgentConnectError
 
 OTHER_UID = os.geteuid() + 1
@@ -82,14 +83,8 @@ async def test_attach_over_tcp_refuses_a_server_without_the_pinned_certificate(
 ) -> None:
     # The daemon's certificate is pinned in the data directory; a squatter
     # on the port presents another one and gets nothing.
-    #
-    # Writing a certificate syncs three files to disk. On a disk that other
-    # processes are writing to, the syncs dominate: creating one certificate
-    # took up to 27 s, so the two here can pass this test's 10 s limit.
-    # Durability isn't under test: the certificates only have to exist.
-    monkeypatch.setattr(os, "fsync", lambda _fd: None)
-    ensure_certificate(data_dir, SystemClock().now())
-    ensure_certificate(short_dir, SystemClock().now())
+    make_certificate(data_dir, SystemClock().now())
+    make_certificate(short_dir, SystemClock().now())
     listener = socket.create_server(("127.0.0.1", 0))
     port = listener.getsockname()[1]
     got: list[bytes] = []

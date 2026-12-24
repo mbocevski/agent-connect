@@ -397,10 +397,27 @@ fn an_error_reads_as_strerror() {
     assert_eq!(strerror(&io::Error::other("plain")), "plain");
 }
 
+/// The temporary directory with no link on its path, as a refusal names it: on
+/// macOS the default one is under `/var`, a link to `/private/var`.
+fn real(tmp: &tempfile::TempDir) -> PathBuf {
+    tmp.path().canonicalize().unwrap()
+}
+
+#[test]
+fn the_walk_over_the_directories_above_only_looks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &real(&tmp);
+    symlink("gone", root.join("link")).unwrap();
+    let below = root.join("link/data/db");
+    assert_eq!(check_parents(&below, me(root), true), Ok(()));
+    assert!(check_parents(&below, me(root), false).is_err());
+    assert!(!root.join("gone").exists());
+}
+
 #[test]
 fn a_directory_above_owned_by_another_user_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &real(&tmp);
     let other = me(root) + 1;
     // The first directory, from `/` down, that is neither root's nor the
     // other user's.
@@ -519,7 +536,7 @@ fn a_child_whose_current_directory_is_gone() {
 #[test]
 fn links_past_the_limit_are_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &real(&tmp);
     std::fs::create_dir(root.join("d")).unwrap();
     // l0 → d, l1 → l0, …: following l{n} takes n + 1 links.
     symlink("d", root.join("l0")).unwrap();
@@ -546,7 +563,7 @@ fn links_past_the_limit_are_refused() {
 fn a_path_in_a_message_is_spelled_as_the_python_spells_it() {
     assert_eq!(shown(Path::new("/a//b/./c/")), "/a/b/c");
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &real(&tmp);
     std::fs::create_dir(root.join("g")).unwrap();
     mode(&root.join("g"), 0o770);
     let spelled = format!("{}//g/./x/", root.display());

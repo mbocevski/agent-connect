@@ -174,17 +174,15 @@ class _ReleaseNode:
 def test_a_release_build_refuses_options_that_choose_the_keys(
     monkeypatch: pytest.MonkeyPatch, rng: random.Random, tmp_path: Path
 ) -> None:
-    """The embedded host refuses a test seam (here the seeded keys, the
-    owner-file fetcher) outside the test-hooks build, before anything is
-    opened; what a host may set it takes. Every seam: daemon/tests/
-    test_host_options.py."""
+    """The embedded host refuses the seeded keys, a test seam, outside the
+    test-hooks build, before anything is opened; what a host may set it takes.
+    (Any seam: daemon/tests/test_host_options.py.)"""
     cfg = configure(data_dir=tmp_path / "bot")
     seeded = Options(testing=Seeded(rng.getrandbits(63)))
     EmbeddedHost(cfg, options=seeded)  # the test build takes it
     monkeypatch.setattr(ac, "Node", _ReleaseNode)
-    for options in (seeded, Options(owner_fetcher=object())):
-        with pytest.raises(ValueError, match="for tests only: they need the test-hooks build"):
-            EmbeddedHost(cfg, options=options)
+    with pytest.raises(ValueError, match="for tests only: they need the test-hooks build"):
+        EmbeddedHost(cfg, options=seeded)
     EmbeddedHost(cfg, options=Options(backoff_rng=random.Random(rng.getrandbits(63))))  # noqa: S311
     assert not (tmp_path / "bot").exists()
 

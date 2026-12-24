@@ -1,4 +1,4 @@
-"""The runtime's boundary (ADR-005): Runtime, AdapterRegistry, token digests.
+"""The runtime's boundary (ADR-005): Runtime, AdapterRegistry.
 
 No relay here: the relay link points at a closed loopback port and backs
 off on the fake clock. Scenarios against the real relay are in the harness.
@@ -22,7 +22,7 @@ from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock, FileKeystore
 from agentconnect.runtime import AdapterRegistry, ApiError, Options, Runtime
 from agentconnect.sockets import MAX_SOCKET_PATH, bind_path
-from agentconnect.tokens import HUMAN_TOKEN_FILE, TokenDigest
+from agentconnect.tokens import HUMAN_TOKEN_FILE
 
 
 async def test_agent_sends_are_the_agents(
@@ -81,16 +81,6 @@ def test_the_registry_holds_adapters_by_name_and_closes_at_start() -> None:
     with pytest.raises(RuntimeError, match="before the runtime starts"):
         reg.register(RecordingAdapter("c"))
     assert AdapterRegistry().first() is None
-
-
-def test_a_token_digest_matches_without_keeping_the_token(tmp_path: Path) -> None:
-    path = tmp_path / HUMAN_TOKEN_FILE
-    digest = TokenDigest.of_file(path)
-    token = path.read_text(encoding="ascii")
-    assert digest.matches(token)
-    assert not digest.matches(token + "x")
-    assert token not in repr(digest)
-    assert not hasattr(digest, "__dict__")  # nothing but the hash in it
 
 
 def test_the_embedded_config_reads_no_file_unless_asked(tmp_path: Path) -> None:

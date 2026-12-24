@@ -27,16 +27,12 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography import x509
 
 import agentconnect_core as ac
-from agentconnect.api_tls import (
-    CERT_FILE,
-    FINGERPRINT_FILE,
-    KEY_FILE,
-    LIFETIME,
-    ensure_certificate,
-)
+from agentconnect.api_tls import CERT_FILE, FINGERPRINT_FILE
 from agentconnect.sockets import bind_path, local_async_tcp_transport, tcp_base_url
+from agentconnect_harness.certs import KEY_FILE, LIFETIME, make_certificate
 from agentconnect_harness.relay import RelayProcess
 
 START = 1_800_000_000
@@ -435,13 +431,13 @@ async def test_a_port_taken_meanwhile_is_tried_again(
 ) -> None:
     data = short / "data"
     data.mkdir(mode=0o700)
-    made = ensure_certificate(data, datetime.now(UTC))
+    made = make_certificate(data, datetime.now(UTC))
     with socket.create_server(("127.0.0.1", 0)) as taken:
         ports = iter([int(taken.getsockname()[1]), _free_port()])
         monkeypatch.setattr(sys.modules[__name__], "_free_port", lambda: next(ports))
         node, _port = await _open_tcp(data)
     # What was in the directory before the first try is still there.
-    assert (data / FINGERPRINT_FILE).read_text().strip() == made.fingerprint
+    assert (data / FINGERPRINT_FILE).read_text().strip() == made
     await node.stop()
 
 
@@ -503,29 +499,14 @@ async def test_a_test_clock_for_the_api_server_is_set_before_it_serves(short: Pa
         with pytest.raises(ValueError, match="duration"):
             node._advance_api_for_testing(-1)
         dated = datetime.fromtimestamp(START + 86_400, UTC)
-        assert ensure_certificate(data, dated).not_after == dated + LIFETIME
+        cert = x509.load_pem_x509_certificate((data / CERT_FILE).read_bytes())
+        assert cert.not_valid_after_utc == dated + LIFETIME
         async with asyncio.timeout(10):
             while node._api_sleepers_for_testing() != 1:  # noqa: ASYNC110 - no pulse
                 await asyncio.sleep(0.005)
     finally:
         await node.stop()
     assert node._api_sleepers_for_testing() == 0
-
-
-async def test_a_certificate_the_python_daemon_made_is_served_unchanged(short: Path) -> None:
-    """The Python daemon's certificate, still valid, is the one the node
-    serves: no rotation at the cut-over, and clients keep their pin."""
-    data = short / "data"
-    data.mkdir(mode=0o700)
-    made = ensure_certificate(data, datetime.now(UTC))
-    node, port = await _open_tcp(data)
-    try:
-        assert (data / FINGERPRINT_FILE).read_text().strip() == made.fingerprint
-        human = (data / "human-token").read_text().strip()
-        answer = await _tcp_get(port, data, "/v0/status", Authorization=f"Bearer {human}")
-        assert answer.status_code == 200, answer.text
-    finally:
-        await node.stop()
 
 
 async def test_a_call_and_a_socket_request_share_the_nodes_caps(short: Path) -> None:

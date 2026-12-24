@@ -25,9 +25,7 @@ from agentconnect.adapters import build_adapters
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigError, load_config
 from agentconnect.isolation import (
-    IsolationError,
     PeerCred,
-    check_config,
     facade_uids,
     receiver_uids,
 )
@@ -300,52 +298,6 @@ def test_a_loopback_local_agent_url_is_accepted(tmp_path: Path, url: str) -> Non
     assert load(tmp_path, f'[a2a]\nlocal_agent_url = "{url}"\n').a2a_local_agent_url == url
 
 
-def _isolated(short_dir: Path, **kw: Any) -> Config:
-    return _config(
-        short_dir,
-        isolation=True,
-        isolation_agent_dir=short_dir / "agents",
-        isolation_agent_users=(str(EUID + 1),),
-        **kw,
-    )
-
-
-@pytest.mark.parametrize(
-    ("receiver", "message"),
-    [
-        ({"webhook_url": "http://127.0.0.1:8808/"}, "webhook.callback_socket"),
-        ({"a2a_local_agent_url": "http://127.0.0.1:9999/"}, "a2a.local_agent_socket"),
-    ],
-)
-def test_isolation_refuses_tcp_receivers(
-    short_dir: Path, receiver: dict[str, Any], message: str
-) -> None:
-    with pytest.raises(IsolationError, match=message):
-        check_config(_isolated(short_dir, **receiver), EUID + 2, {EUID + 1}, set())
-
-
-def test_isolation_needs_an_agent_user_to_deliver_to(short_dir: Path) -> None:
-    cfg = _config(
-        short_dir,
-        isolation=True,
-        isolation_agent_dir=short_dir / "agents",
-        webhook_socket=short_dir / "hook.sock",
-    )
-    with pytest.raises(IsolationError, match="agent_users"):
-        check_config(cfg, EUID + 2, set(), set())
-
-
-def test_isolation_accepts_socket_receivers(short_dir: Path) -> None:
-    cfg = _isolated(
-        short_dir,
-        webhook_url="http://127.0.0.1:8808/",
-        webhook_socket=short_dir / "hook.sock",
-        a2a_local_agent_url="http://localhost/",
-        a2a_local_agent_socket=short_dir / "a2a.sock",
-    )
-    check_config(cfg, EUID + 2, {EUID + 1}, set())
-
-
 # -- the A2A facade on a socket ---------------------------------------------------
 
 
@@ -359,27 +311,6 @@ def test_the_facade_socket_is_configured(tmp_path: Path) -> None:
 def test_the_facade_is_on_a_port_or_a_socket_not_both(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="facade_socket"):
         load(tmp_path, '[a2a]\nfacade_port = 8765\nfacade_socket = "/run/f.sock"\n')
-
-
-def test_isolation_refuses_a_facade_on_a_port(short_dir: Path) -> None:
-    with pytest.raises(IsolationError, match=r"a2a\.facade_socket"):
-        check_config(_isolated(short_dir, a2a_facade_port=8765), EUID + 2, {EUID + 1}, set())
-    check_config(
-        _isolated(short_dir, a2a_facade_socket=short_dir / "agents" / "facade.sock"),
-        EUID + 2,
-        {EUID + 1},
-        set(),
-    )
-
-
-def test_isolation_keeps_the_facade_socket_in_the_agent_dir(short_dir: Path) -> None:
-    with pytest.raises(IsolationError, match="agent_dir"):
-        check_config(
-            _isolated(short_dir, a2a_facade_socket=short_dir / "facade.sock"),
-            EUID + 2,
-            {EUID + 1},
-            set(),
-        )
 
 
 def test_the_facade_admits_the_daemons_user_and_the_agent_users(

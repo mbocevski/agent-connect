@@ -4,16 +4,14 @@ The daemon keeps a self-signed certificate in its data directory; clients
 trust only that certificate, read from the directory they read the token
 from, and refuse any other server before a request byte is sent.
 
-Certificate management runs on a fixed time. The TLS tests make their
-certificates on the system clock, because OpenSSL checks a certificate's
-dates against it.
+The certificates are made on the system clock, because OpenSSL checks their
+dates against it. How the node keeps its own is tested with it
+(``runtime/src/api_server/tls/tests.rs``).
 """
 
 from __future__ import annotations
 
 import hashlib
-import ipaddress
-import os
 import random
 import shutil
 import socket
@@ -28,25 +26,10 @@ from typing import Any
 
 import httpx
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
-from agentconnect.api_tls import (
-    CERT_FILE,
-    FINGERPRINT_FILE,
-    KEY_FILE,
-    LIFETIME,
-    RENEW_BEFORE,
-    PinError,
-    check_peer,
-    ensure_certificate,
-    read_pin,
-    server_context,
-)
+from agentconnect.api_tls import CERT_FILE, FINGERPRINT_FILE, PinError, check_peer, read_pin
 from agentconnect.apiclient import ApiClient, ApiClientError
-from agentconnect.clock import DEFAULT_FAKE_START, SystemClock
+from agentconnect.clock import SystemClock
 from agentconnect.config import Config
 from agentconnect.mcp.backend import AttachBackend, ToolError
 from agentconnect.sockets import (
@@ -55,19 +38,10 @@ from agentconnect.sockets import (
     local_tcp_transport,
 )
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
+from agentconnect_harness.certs import KEY_FILE, LIFETIME, make_certificate
 
-NOW = DEFAULT_FAKE_START
 OK = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n"
 OK += b"connection: close\r\n\r\n{}"
-
-
-@pytest.fixture(autouse=True)
-def no_sync(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Creating a certificate syncs three files to disk. On a disk that other
-    processes are writing to the syncs dominate (one creation took up to
-    27 s under load, past the 10 s test limit). Durability isn't under test
-    here: the certificates only have to exist."""
-    monkeypatch.setattr(os, "fsync", lambda _fd: None)
 
 
 @pytest.fixture
@@ -89,104 +63,6 @@ def fingerprint_of(cert_file: Path) -> str:
 
 def token(rng: random.Random) -> str:
     return rng.randbytes(16).hex()
-
-
-# -- the daemon's certificate -------------------------------------------------
-
-
-def test_the_first_start_creates_a_private_pinned_certificate(data_dir: Path) -> None:
-    made = ensure_certificate(data_dir, NOW)
-    for name in (CERT_FILE, KEY_FILE, FINGERPRINT_FILE):
-        st = (data_dir / name).stat()
-        assert st.st_mode & 0o777 == 0o600, name
-        assert st.st_uid == os.geteuid()
-    fp = (data_dir / FINGERPRINT_FILE).read_text(encoding="ascii").strip()
-    assert fp == fingerprint_of(data_dir / CERT_FILE) == made.fingerprint
-    cert = x509.load_pem_x509_certificate((data_dir / CERT_FILE).read_bytes())
-    assert cert.not_valid_after_utc == NOW + LIFETIME
-    assert cert.not_valid_before_utc <= NOW
-    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-    assert ipaddress.ip_address("127.0.0.1") in san.get_values_for_type(x509.IPAddress)
-    assert made.not_after == NOW + LIFETIME
-    assert made.renew_at == NOW + LIFETIME - RENEW_BEFORE
-
-
-def test_a_valid_certificate_is_kept(data_dir: Path) -> None:
-    first = ensure_certificate(data_dir, NOW)
-    assert ensure_certificate(data_dir, first.renew_at - timedelta(seconds=1)) == first
-
-
-def test_the_certificate_is_renewed_ahead_of_its_expiry(data_dir: Path) -> None:
-    first = ensure_certificate(data_dir, NOW)
-    renewed = ensure_certificate(data_dir, first.renew_at)
-    assert renewed.fingerprint != first.fingerprint
-    assert renewed.not_after == first.renew_at + LIFETIME
-
-
-def test_an_expired_certificate_is_replaced(data_dir: Path) -> None:
-    first = ensure_certificate(data_dir, NOW)
-    later = first.not_after + timedelta(days=1)
-    assert ensure_certificate(data_dir, later).fingerprint != first.fingerprint
-
-
-def _other_key_pem() -> bytes:
-    return ec.generate_private_key(ec.SECP256R1()).private_bytes(
-        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
-    )
-
-
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "garbage certificate",
-        "another key",
-        "wrong fingerprint",
-        "no key",
-        "no fingerprint",
-        "forged signature",
-    ],
-)
-def test_a_damaged_or_mismatched_certificate_is_replaced(data_dir: Path, damage: str) -> None:
-    first = ensure_certificate(data_dir, NOW)
-    if damage == "garbage certificate":
-        (data_dir / CERT_FILE).write_text("not a certificate", encoding="ascii")
-    elif damage == "another key":
-        (data_dir / KEY_FILE).write_bytes(_other_key_pem())
-    elif damage == "wrong fingerprint":
-        (data_dir / FINGERPRINT_FILE).write_text("00" * 32, encoding="ascii")
-    elif damage == "no key":
-        (data_dir / KEY_FILE).unlink()
-    elif damage == "forged signature":
-        # The daemon's own public key and pin, but signed by another key:
-        # the certificate isn't the self-signed one the daemon made.
-        cert = x509.load_pem_x509_certificate((data_dir / CERT_FILE).read_bytes())
-        forged = (
-            x509.CertificateBuilder()
-            .subject_name(cert.subject)
-            .issuer_name(cert.issuer)
-            .public_key(cert.public_key())
-            .serial_number(cert.serial_number)
-            .not_valid_before(cert.not_valid_before_utc)
-            .not_valid_after(cert.not_valid_after_utc)
-            .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256())
-        )
-        (data_dir / CERT_FILE).write_bytes(forged.public_bytes(Encoding.PEM))
-        pin = hashlib.sha256(forged.public_bytes(Encoding.DER)).hexdigest()
-        (data_dir / FINGERPRINT_FILE).write_text(pin, encoding="ascii")
-    else:
-        (data_dir / FINGERPRINT_FILE).unlink()
-    again = ensure_certificate(data_dir, NOW)
-    assert again.fingerprint != first.fingerprint
-    assert (data_dir / FINGERPRINT_FILE).read_text(encoding="ascii").strip() == again.fingerprint
-    assert fingerprint_of(data_dir / CERT_FILE) == again.fingerprint
-
-
-@pytest.mark.parametrize("name", [KEY_FILE, FINGERPRINT_FILE, CERT_FILE])
-def test_loose_permissions_stop_the_start(data_dir: Path, name: str) -> None:
-    ensure_certificate(data_dir, NOW)
-    (data_dir / name).chmod(0o644)
-    with pytest.raises(PermissionError, match=name):
-        ensure_certificate(data_dir, NOW)
 
 
 # -- servers on a loopback port ------------------------------------------------
@@ -267,7 +143,7 @@ async def aget(
 @pytest.fixture
 def pinned(data_dir: Path) -> Path:
     """A data directory holding a certificate valid now."""
-    ensure_certificate(data_dir, real_now())
+    make_certificate(data_dir, real_now())
     return data_dir
 
 
@@ -276,7 +152,7 @@ def stranger() -> Iterator[Path]:
     """Another certificate and key, valid now: a squatter's."""
     d = Path(tempfile.mkdtemp(prefix="ac-tls-other-"))
     d.chmod(0o700)
-    ensure_certificate(d, real_now())
+    make_certificate(d, real_now())
     yield d
     shutil.rmtree(d, ignore_errors=True)
 
@@ -314,11 +190,6 @@ def test_the_peer_check_takes_only_the_pinned_certificate(pinned: Path, stranger
     for presented in (theirs, None):
         with pytest.raises(PinError, match="not the pinned one"):
             check_peer(_Peer(presented), pin)
-
-
-def test_the_server_context_serves_the_pinned_certificate(pinned: Path) -> None:
-    ctx = server_context(ensure_certificate(pinned, real_now()))
-    assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
 
 
 PLAIN_ANSWER = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"
@@ -402,7 +273,7 @@ async def test_a_squatter_with_another_certificate_gets_nothing_async(
 def test_an_expired_certificate_is_refused(data_dir: Path, rng: random.Random) -> None:
     # A daemon replaces an expired certificate when it starts or renews; a
     # client still refuses one that is presented.
-    ensure_certificate(data_dir, real_now() - LIFETIME - timedelta(days=1))
+    make_certificate(data_dir, real_now() - LIFETIME - timedelta(days=1))
     server = Server(data_dir)
     with pytest.raises(PeerMismatchError, match="expired"):
         get(local_tcp_transport(server.port, data_dir), server.port, token(rng))
@@ -414,10 +285,8 @@ def test_a_rotated_certificate_needs_no_new_client(pinned: Path, rng: random.Ran
     transport = local_tcp_transport(server.port, pinned)
     with httpx.Client(transport=transport, base_url=f"https://127.0.0.1:{server.port}") as c:
         assert c.get("/v0/status").status_code == 200
-        first = ensure_certificate(pinned, real_now())
-        (pinned / FINGERPRINT_FILE).unlink()
-        ensure_certificate(pinned, real_now())  # rotated under the client
-        assert fingerprint_of(pinned / CERT_FILE) != first.fingerprint
+        first = fingerprint_of(pinned / CERT_FILE)
+        assert make_certificate(pinned, real_now()) != first  # rotated under the client
         assert c.get("/v0/status").status_code == 200
     assert len(server.done()) == 2
 

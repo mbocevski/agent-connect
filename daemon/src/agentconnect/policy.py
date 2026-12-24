@@ -1,23 +1,8 @@
-"""The safety policy: one decision for every message, made before any adapter
-sees it (SPEC §10).
+"""The settings of the safety policy: their names, types, defaults and bounds.
 
-Encryption keeps the relay out. It does nothing about a member that is
-malicious or confused, so every decrypted message goes through
-:meth:`SafetyPolicy.inbound` and every message the agent sends through
-:meth:`SafetyPolicy.outbound`. Each returns a :class:`Decision`:
-
-* ``deliver``: hand it to the adapter, triggering the agent;
-* ``deliver_as_context``: hand it over with ``addressed_to_me: false``
-  (not for this member, or past the loop guard, SPEC §9.3 and §10.3);
-* ``hold_for_approval``: keep it until the human approves it with the human
-  token (``require_approval``), or drop it when the hold expires;
-* ``drop``: never deliver (or send) it, with a reason.
-
-The daemon calls these in exactly one place each (``Engine._make_delivery``
-when a message is received, ``Engine.queue_message`` when one is sent) and
-records the decision with the message. Adapters only ever see what was
-recorded as delivered, and adapters can only send through
-``Engine.adapter_send``, so neither direction can bypass the policy.
+The node applies the policy (``runtime/src/policy.rs``): one decision for every
+message, made before any adapter sees it (SPEC §10). The Python side reads the
+settings from the configuration and documents them.
 
 Settings come from ``[policy]`` in ``config.toml`` (:data:`KNOBS`), with
 per-group overrides and, for the limits, per-sender overrides, which the
@@ -34,8 +19,7 @@ database with bounded retention.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass
 from typing import Any
 
 from agentconnect.limits import (
@@ -46,7 +30,6 @@ from agentconnect.limits import (
     MAX_MESSAGE_BYTES,
     SENDER_PER_MINUTE,
     TASK_PER_MINUTE,
-    Limits,
 )
 
 APPROVAL_MODES = ("off", "inbound", "outbound", "both")
@@ -303,88 +286,3 @@ KNOBS: tuple[Knob, ...] = (
     ),
 )
 KNOB = {k.name: k for k in KNOBS}
-LIMIT_FIELDS = tuple(f.name for f in fields(Limits))
-
-
-@dataclass(frozen=True)
-class Settings:
-    """The effective settings of one group. ``senders`` holds per-sender
-    overrides of the limits (identity to ``{knob: value}``)."""
-
-    max_message_bytes: int = MAX_MESSAGE_BYTES
-    sender_per_minute: int = SENDER_PER_MINUTE
-    group_per_minute: int = GROUP_PER_MINUTE
-    identity_rate_multiple: int = IDENTITY_RATE_MULTIPLE
-    task_per_minute: int = TASK_PER_MINUTE
-    group_task_per_minute: int = GROUP_TASK_PER_MINUTE
-    allow_files: bool = False
-    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
-    frame_text: bool = True
-    require_approval: str = "off"
-    approval_ttl_secs: int = 3600
-    max_held_per_group: int = DEFAULT_MAX_HELD_PER_GROUP
-    max_held_per_sender: int = DEFAULT_MAX_HELD_PER_SENDER
-    max_held_bytes: int = DEFAULT_MAX_HELD_BYTES
-    max_held_bytes_per_sender: int = DEFAULT_MAX_HELD_SENDER_BYTES
-    task_approval_window_secs: int = DEFAULT_TASK_WINDOW_SECS
-    violation_threshold: int = DEFAULT_VIOLATION_THRESHOLD
-    violation_window_secs: int = DEFAULT_VIOLATION_WINDOW_SECS
-    transcript: bool = False
-    transcript_retention_days: int = 7
-    transcript_max_rows: int = DEFAULT_TRANSCRIPT_MAX_ROWS
-    transcript_max_rows_per_sender: int = DEFAULT_TRANSCRIPT_SENDER_ROWS
-    transcript_max_group_bytes: int = DEFAULT_TRANSCRIPT_GROUP_BYTES
-    senders: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
-
-    @staticmethod
-    def of(values: Mapping[str, Any]) -> Settings:
-        """Settings from ``{knob: value}`` (unknown names are an error)."""
-        return Settings(**check_changes(values, sender=False, clear=False))
-
-    def limits(self, sender: str | None = None) -> Limits:
-        """The §10.2 limits for ``sender`` (its overrides applied)."""
-        values: dict[str, Any] = {name: getattr(self, name) for name in LIMIT_FIELDS}
-        if sender is not None:
-            values.update(self.senders.get(sender, {}))
-        return Limits(**values)
-
-    @property
-    def approve_inbound(self) -> bool:
-        return self.require_approval in ("inbound", "both")
-
-    @property
-    def approve_outbound(self) -> bool:
-        return self.require_approval in ("outbound", "both")
-
-    def as_json(self) -> dict[str, Any]:
-        out: dict[str, Any] = {k.name: getattr(self, k.name) for k in KNOBS}
-        out["senders"] = {s: dict(v) for s, v in self.senders.items()}
-        return out
-
-    def merged(self, overrides: Mapping[str, Any]) -> Settings:
-        """These settings with a group's stored overrides applied."""
-        values = {k: v for k, v in overrides.items() if k in KNOB}
-        senders = overrides.get("senders")
-        return replace(
-            self,
-            **values,
-            senders={str(s): dict(v) for s, v in senders.items()}
-            if isinstance(senders, dict)
-            else {},
-        )
-
-
-def check_changes(raw: Mapping[str, Any], *, sender: bool, clear: bool = True) -> dict[str, Any]:
-    """Validate ``{knob: value}``; ``None`` (with ``clear``) removes an
-    override. With ``sender``, only the per-sender knobs are allowed."""
-    out: dict[str, Any] = {}
-    for name, value in raw.items():
-        knob = KNOB.get(name)
-        if knob is None:
-            msg = f"unknown setting {name!r}"
-            raise PolicyError(msg)
-        if sender and not knob.per_sender:
-            msg = f"{name} can't be set for one sender"
-            raise PolicyError(msg)
-        out[name] = None if value is None and clear else knob.check(value)
-    return out

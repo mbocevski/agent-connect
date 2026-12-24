@@ -166,7 +166,7 @@ docs = ["docs/groups.md"]
 
 [[rule]]
 name = "isolation"
-code = ["daemon/src/agentconnect/isolation.py"]
+code = ["runtime/src/isolation.rs", "daemon/src/agentconnect/isolation.py"]
 docs = ["docs/isolation.md"]
 
 [[rule]]
@@ -341,7 +341,7 @@ doc = "docs/safety.md"
 
 [[component]]
 name = "isolation"
-paths = ["daemon/src/agentconnect/isolation.py"]
+paths = ["runtime/src/isolation.rs", "daemon/src/agentconnect/isolation.py"]
 doc = "docs/isolation.md"
 
 [[component]]

@@ -254,7 +254,7 @@ class A2AAdapter:
         self._card: AgentCard | None = None
         self._card_json: dict[str, Any] | None = None
         self._groups: dict[str, GroupView] = {}
-        self._cards: dict[str, dict[str, tuple[AgentCard, str]]] = {}
+        self._cards: dict[str, dict[str, AgentCard]] = {}
         self._peers: dict[str, set[str]] = {}
         # What each group's next message to the agent takes along.
         self._context: Context = MemoryContext()
@@ -486,11 +486,7 @@ class A2AAdapter:
         return set(self._peers.get(group_id, set()))
 
     def peer_cards(self, group_id: str) -> dict[str, AgentCard]:
-        return {i: card for i, (card, _status) in self._cards.get(group_id, {}).items()}
-
-    def card_status(self, group_id: str, identity: str) -> str | None:
-        entry = self._cards.get(group_id, {}).get(identity)
-        return None if entry is None else entry[1]
+        return dict(self._cards.get(group_id, {}))
 
     async def send_to_group(  # noqa: PLR0913 - keyword-only options
         self,
@@ -532,11 +528,10 @@ class A2AAdapter:
         card = convert.parse_card(d.body)
         if card is None:
             return
-        status = cards.signature_status(card, self.options.card_keys)
-        if status == "invalid":
+        if cards.signature_status(card, self.options.card_keys) == "invalid":
             LOG.warning("a2a_peer_card_invalid", group=log.hid(d.group_id))
             return
-        self._cards.setdefault(d.group_id, {})[d.sender.identity] = (card, status)
+        self._cards.setdefault(d.group_id, {})[d.sender.identity] = card
 
     def _remember(self, d: Delivery) -> None:
         entry: dict[str, Any] = {

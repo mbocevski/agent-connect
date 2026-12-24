@@ -95,7 +95,6 @@ from agentconnect.policy import (
     KNOBS,
     MAX_PENDING_KNOCKS,
     PolicyError,
-    Settings,
 )
 
 LOG = log.get("agentconnect.config")
@@ -299,10 +298,6 @@ class Config:
     policy_transcript_max_rows_per_sender: int = KNOB["transcript_max_rows_per_sender"].default
     policy_transcript_max_group_bytes: int = KNOB["transcript_max_group_bytes"].default
     policy_audit_retention_days: int = DEFAULT_AUDIT_RETENTION_DAYS
-
-    def safety_defaults(self) -> Settings:
-        """The safety policy every group starts from (docs/safety.md)."""
-        return Settings.of({k.name: getattr(self, f"policy_{k.name}") for k in KNOBS})
 
     def require_relay(self) -> None:
         """Raise :class:`ConfigError` unless a relay is configured: there is no

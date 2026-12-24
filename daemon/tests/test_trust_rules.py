@@ -40,7 +40,6 @@ from agentconnect._node import open_node
 from agentconnect.clock import FakeClock
 from agentconnect.config import Config, ConfigError, ConfigSource, load_config, load_source
 from agentconnect.identity import Seeded
-from agentconnect.isolation import PeerGate
 from agentconnect.mcp.tools import TOOLS
 from agentconnect.runtime import AgentApi, Options
 from agentconnect.tokens import HUMAN_TOKEN_FILE
@@ -295,7 +294,6 @@ async def test_a_config_the_daemons_user_wrote_doesnt_turn_rules_on(
     start-up check passes for one OS user, so it can't be what lets rules in."""
     config, source = _source(_isolated_config(short_dir))
     assert config.config_root_owned is False
-    assert PeerGate.from_config(config).enabled  # the start-up check passes
     async with _node_of(config, source, rng) as post:
         await _rules_are_inactive(post)
 

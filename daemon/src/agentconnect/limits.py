@@ -15,16 +15,14 @@ The SPEC defaults (:data:`SPEC_LIMITS`):
 * A2A parts may be ``text`` or ``data``; ``file`` parts are disabled.
 * Only the kinds of §7.2/§7.3 are delivered; unknown kinds are ignored.
 
-A group, or one sender in it, can have lower values (:class:`Limits`), never
-higher ones (SPEC 10.2); the safety policy (:mod:`agentconnect.policy`) picks
+A group, or one sender in it, can have lower values, never higher ones
+(SPEC 10.2); the safety policy (:mod:`agentconnect.policy`) picks
 them. Rates are counted on the daemon clock over a sliding 60-second
 window, separately for what is received (inbound) and what is queued
 (outbound).
 """
 
 from __future__ import annotations
-
-from dataclasses import dataclass
 
 MAX_MESSAGE_BYTES = 256 * 1024
 SENDER_PER_MINUTE = 30
@@ -33,17 +31,3 @@ IDENTITY_RATE_MULTIPLE = 3  # all instances of an identity: 3 x SENDER_PER_MINUT
 TASK_PER_MINUTE = 300
 GROUP_TASK_PER_MINUTE = 1200  # task updates from the whole group: 4 x TASK_PER_MINUTE
 DEFAULT_MAX_FILE_BYTES = 64 * 1024
-
-
-@dataclass(frozen=True)
-class Limits:
-    """The §10.2 limits one message is held to."""
-
-    max_message_bytes: int = MAX_MESSAGE_BYTES
-    sender_per_minute: int = SENDER_PER_MINUTE
-    group_per_minute: int = GROUP_PER_MINUTE
-    identity_rate_multiple: int = IDENTITY_RATE_MULTIPLE
-    task_per_minute: int = TASK_PER_MINUTE
-    group_task_per_minute: int = GROUP_TASK_PER_MINUTE
-    allow_files: bool = False
-    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES

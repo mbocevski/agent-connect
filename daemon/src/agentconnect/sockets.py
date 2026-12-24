@@ -70,10 +70,6 @@ SHORT_PREFIX = "agentconnect-"
 _LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0)
 
 
-class SocketPathError(OSError):
-    """The short socket directory isn't safe to use."""
-
-
 class PeerMismatchError(httpx.ConnectError):
     """The local API socket isn't the daemon's: another user serves it, or
     its short directory isn't private. Nothing was sent. The message names
@@ -107,21 +103,6 @@ def _private_dir_problem(directory: Path) -> str | None:
     if stat.S_IMODE(st.st_mode) != PRIVATE_DIR:
         return f"{directory} must have mode 0700"
     return None
-
-
-def prepare_bind_dir(socket: Path) -> None:
-    """Create the short socket directory (0700) if needed, and check that it
-    is a real directory, ours, with no group or other access."""
-    directory = socket.parent
-    try:
-        directory.mkdir(mode=PRIVATE_DIR)
-    except FileExistsError:
-        pass  # checked below; one someone else made is refused
-    else:
-        directory.chmod(PRIVATE_DIR)  # a strict umask mustn't leave it 0500
-    problem = _private_dir_problem(directory)
-    if problem is not None:
-        raise SocketPathError(problem)
 
 
 # -- the client side: every local-API client connects through these ----------

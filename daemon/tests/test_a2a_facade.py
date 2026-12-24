@@ -50,7 +50,7 @@ from agentconnect.a2a_adapter import serve as serve_module
 from agentconnect.a2a_adapter.serve import LoopbackServer
 from agentconnect.adapter import Delivery, Event, GroupView, Sender
 from agentconnect.isolation import PeerCred
-from agentconnect.runtime.errors import DaemonError
+from agentconnect.runtime.errors import ApiError
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
 
 GID = "Z3JvdXA"
@@ -63,12 +63,12 @@ class Group:
 
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
-        self.fail: str | None = None
+        self.fail: tuple[int, str] | None = None
         self.changed = asyncio.Event()
 
     async def __call__(self, group_id: str, body: dict[str, Any], **kw: Any) -> str:
         if self.fail is not None:
-            raise DaemonError(self.fail, "refused")
+            raise ApiError(self.fail[0], self.fail[1], "refused")
         self.sent.append({"group_id": group_id, "body": body, **kw})
         self.changed.set()
         return f"sent-{len(self.sent)}"
@@ -157,7 +157,7 @@ async def answer(adapter: A2AAdapter, *deliveries: Delivery) -> None:
 
 async def test_a_failed_send_fails_the_task(setup: Any) -> None:
     _adapter, group, client = setup
-    group.fail = "rate_limited"
+    group.fail = (429, "rate_limited")
     events = [e async for e in client.send_message(user("hi"))]
     last = events[-1].status_update
     assert last.status.state == TaskState.TASK_STATE_FAILED
@@ -474,7 +474,7 @@ async def test_cancel_before_any_reply_and_when_the_cancel_cannot_be_sent(setup:
     )
     first = await asyncio.wait_for(first_event, 5)
     task_id = first.task.id
-    group.fail = "not_found"
+    group.fail = (404, "not_found")
     canceled = await client.cancel_task(CancelTaskRequest(id=task_id))
     assert canceled.status.state == TaskState.TASK_STATE_CANCELED
 
@@ -1009,7 +1009,7 @@ async def test_only_literal_loopback_push_urls_are_accepted(url: str, accepted: 
 
 async def test_a_push_config_off_loopback_is_refused_when_it_is_set(setup: Any) -> None:
     _adapter, group, client = setup
-    group.fail = "rate_limited"  # a task, finished at once
+    group.fail = (429, "rate_limited")  # a task, finished at once
     events = [e async for e in client.send_message(user("hi"))]
     task_id = events[0].task.id
     for url in ("http://10.1.2.3/hook", "http://localhost:8080/hook", "ftp://127.0.0.1/hook"):
