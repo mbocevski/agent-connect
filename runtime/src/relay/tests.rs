@@ -2217,6 +2217,42 @@ async fn after_a_sleep_it_asks_at_once_and_waits_for_the_answer() {
     assert!(!link.connected());
 }
 
+/// The relay is last heard before a sleep, also by what was waiting for a
+/// full engine and is read only once the machine is awake; what comes after
+/// that is heard then. Frames that keep coming are heard without a ping.
+#[tokio::test]
+async fn what_waited_out_a_sleep_was_heard_before_it() {
+    let w = world("relay-heard");
+    let (link, mut incoming, mut frames) = pinging(&w, 1);
+    assert_eq!(link.heard(), None, "never connected");
+    let peer = accept(&w, &mut incoming).await;
+    link.wait_connected().await;
+    for seq in 0..3 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+    }
+    looks(&w, 2).await;
+    let asleep = w.timer.now();
+    w.timer.advance(Duration::from_hours(8 * 24));
+    settle().await;
+    let awake = w.timer.now();
+    peer.traffic.add_received(3);
+    for seq in 0..3 {
+        assert_eq!(frames.recv().await.unwrap()["seq"], seq);
+    }
+    looks(&w, 2).await;
+    assert!(link.heard().unwrap() <= asleep, "heard while it slept");
+    for seq in 3..20 {
+        say(&peer, &json!({"t": "deliver", "seq": seq}));
+        peer.traffic.add_received(1);
+        assert_eq!(frames.recv().await.unwrap()["seq"], seq);
+        looks(&w, 1).await;
+    }
+    let heard = link.heard().unwrap();
+    assert!(heard > awake, "not heard since");
+    assert!(w.timer.now().duration_since(heard).unwrap() <= 2 * LOOK_EVERY);
+    assert!(link.connected());
+}
+
 /// A connection whose writes after the handshake wait for the test, which
 /// moves them on byte by byte through the traffic.
 struct Slow(
