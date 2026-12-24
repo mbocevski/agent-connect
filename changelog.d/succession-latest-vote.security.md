@@ -1,1 +1,3 @@
-- A member keeps the latest succession vote an admin made about an owner, by its round, counter and time, so a relay that delivers an older vote after a newer one can no longer make it stand; the older one is dropped and audited as `succession:stale`.
+- A member keeps the latest succession vote that an admin made about an owner,
+  in whatever order votes arrive. An older one is dropped and audited as
+  `succession:stale`.
