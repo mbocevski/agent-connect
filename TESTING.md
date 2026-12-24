@@ -368,9 +368,10 @@ before its fence is `<!-- runnable: <actor> -->` (`alice` or `bob`).
 `harness/tests/test_readme.py` runs the blocks in order against the harness
 relay, in the fast tier:
 
-- The test owns each actor's environment. `source .venv/bin/activate` and
-  `export AC_*=...` lines are checked, not run: the test puts the workspace's
-  `agentconnect` on PATH and sets the same variables to its own values.
+- The test owns each actor's environment. `export AC_*=...` lines are
+  checked, not run: the test puts the workspace's `agentconnect` on PATH and
+  sets the same variables to its own values, so it uses the harness relay and
+  not the one that the README names.
 - `agentconnect daemon run ...` starts that actor's daemon in-process (no
   auto-approve) with the local API on its Unix socket.
 - Every other line runs in bash as that actor and must exit 0. `<url>` is
@@ -384,7 +385,8 @@ relay, in the fast tier:
   must have marked the other verified.
 
 Separate tests cover the parser, the README's shape (actors, exported
-variables, only commands the CLI has) and the runner. A quickstart that
+variables, only commands the CLI has, nothing after a daemon's start in the
+same block) and the runner. A quickstart that
 uses a new command or placeholder needs the runner taught about it. When
 you change the quickstart, run `just test-py`.
 

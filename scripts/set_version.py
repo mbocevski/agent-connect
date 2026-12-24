@@ -12,8 +12,8 @@ a follow-up PR moves on to the next development version (`0.1.0a6.dev0`).
 
 It edits the three packages' versions and the pins between them, both
 `__version__` values and the Rust workspace version (the SemVer spelling).
-For a release version it also moves the README's install command, its "latest
-pre-release" sentence and the `blob/vX.Y.Z/` links of the packages' READMEs
+For a release version it also moves the README's install command, the relay
+image its quickstart runs and the `blob/vX.Y.Z/` links of the packages' READMEs
 (their PyPI pages) from the last release to the new one; a development version
 leaves those on the last release, which is what users install. It does not
 touch the lock files: `just set-version` and `just next-dev` run this and then
@@ -119,7 +119,7 @@ def _move_docs(root: Path, version: str) -> list[str]:
     touched: list[str] = []
     if old != version:
         new = text.replace(f"agentconnect-cli=={old}", f"agentconnect-cli=={version}")
-        new = new.replace(f"latest pre-release is {old}", f"latest pre-release is {version}")
+        new = new.replace(f"agentconnect-relay:{old}", f"agentconnect-relay:{version}")
         readme.write_text(new, encoding="utf-8")
         touched.append("README.md")
     for rel in cv.PYPI_READMES:

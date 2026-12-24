@@ -7,22 +7,20 @@
   branch (``base..HEAD``, default base ``origin/main``) the check fails when a
   commit changes a rule's code and none of its docs changed anywhere on the
   branch.
-* ``[[component]]``: the inventory behind the README's Status section. Each
-  component (``name``, ``paths``, ``doc``) has one Status bullet in
-  ``README.md`` marked ``<!-- component: <name> -->``. A branch that adds an
-  ``added`` changelog fragment (``changelog.d/<slug>.added.md``) and changes a
-  component's paths must also change ``README.md``.
+* ``[[component]]``: the parts of the project. Each one (``name``, ``paths``,
+  ``doc``) has a guide, its ``doc``, which ``README.md`` links. A branch that
+  adds an ``added`` changelog fragment (``changelog.d/<slug>.added.md``) and
+  changes a component's paths must also change the guide or ``README.md``.
 * ``internal``: globs of source files that are not user-facing.
 
-Structural checks run on every invocation: a component without a Status
-bullet, a bullet without a component, a bullet linking a missing file, a
-workspace member (Cargo or uv) no component claims, and a source file that
-neither a rule nor ``internal`` covers.
+Structural checks run on every invocation: a component whose guide is missing
+or not linked from the README, a workspace member (Cargo or uv) no component
+claims, and a source file that neither a rule nor ``internal`` covers.
 
 Exempt from the branch checks: commits whose type is docs, test, ci, chore,
 build or style. ``SKIP_DOCS=true`` (CI sets it from the ``skip-docs`` PR
 label) skips the rule check and ``SKIP_README=true`` (``skip-readme``) skips
-the README check. Merge commits are ignored (``--no-merges``): CI checks out
+the check of new features. Merge commits are ignored (``--no-merges``): CI checks out
 GitHub's synthetic "Merge X into Y" commit.
 
 usage: scripts/check_docs.py [base-ref]
@@ -39,7 +37,6 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from textwrap import shorten
 
 REPO = Path(__file__).resolve().parents[1]
 MAP_PATH = Path("docs/MAP.toml")
@@ -59,8 +56,10 @@ SOURCE_ROOTS = (
     "harness/src",
 )
 SOURCE_SUFFIXES = (".rs", ".py")
-MARKER = re.compile(r"<!--\s*component:\s*([^>]*?)\s*-->")
-LINK = re.compile(r"\]\(([^)\s]+)\)")
+# A link's target, with or without a title after it.
+LINK = re.compile(r"\]\(([^)\s]+)(?:\s[^)]*)?\)")
+# What a reader of the page doesn't see as text: comments and fenced code.
+UNSEEN = re.compile(r"<!--.*?-->|^```.*?^```", re.DOTALL | re.MULTILINE)
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
@@ -84,11 +83,11 @@ class Rule:
 
 @dataclass(frozen=True)
 class Component:
-    """A part of the project with one README Status bullet.
+    """A part of the project, and the guide that describes it.
 
-    ``readme = false`` marks parts that have no Status bullet (test tooling,
-    spikes); they still have to exist so that new workspace members are
-    classified.
+    ``readme = false`` marks parts whose doc the README needn't link (test
+    tooling, spikes); they still have to exist so that new workspace members
+    are classified.
     """
 
     name: str
@@ -124,7 +123,7 @@ class Violation:
 
 
 @dataclass(frozen=True)
-class ReadmeViolation:
+class FeatureViolation:
     components: tuple[Component, ...]
     code: tuple[str, ...]
     entries: tuple[str, ...]
@@ -236,118 +235,50 @@ def check(rules: Iterable[Rule], commits: Iterable[Commit]) -> list[Violation]:
     return out
 
 
-def check_readme(
+def check_feature(
     components: Iterable[Component], commits: Iterable[Commit], entries: Iterable[str]
-) -> ReadmeViolation | None:
+) -> FeatureViolation | None:
     """A branch with new ``added`` changelog fragments that changes a component's
-    paths in a non-exempt commit must change the README."""
+    paths in a non-exempt commit must change the README or the guide of one of
+    the components it changes (a path may be in more than one)."""
     commits = list(commits)
     entries = tuple(sorted(entries))
-    if not entries or any(README in c.files for c in commits):
+    if not entries:
         return None
     code = {f for c in commits if not c.exempt for f in c.files}
     hit = [c for c in components if c.readme and any(c.covers(f) for f in code)]
-    if not hit:
+    described = {README, *(c.doc for c in hit)}
+    if not hit or any(described.intersection(c.files) for c in commits):
         return None
     files = tuple(sorted(f for f in code if any(c.covers(f) for c in hit)))
-    return ReadmeViolation(tuple(hit), files, entries)
+    return FeatureViolation(tuple(hit), files, entries)
 
 
-@dataclass(frozen=True)
-class Bullet:
-    text: str
-    components: tuple[str, ...]
-    links: tuple[str, ...]
-
-    @property
-    def title(self) -> str:
-        return shorten(self.text.splitlines()[0], 60, placeholder="...")
-
-
-def status_bullets(readme: str) -> list[Bullet] | None:
-    """The top-level bullets of the README's ``## Status`` section, or ``None``
-    when it has none."""
-    lines = readme.splitlines()
-    try:
-        start = lines.index("## Status") + 1
-    except ValueError:
-        return None
-    blocks: list[list[str]] = []
-    current: list[str] | None = None
-    for line in lines[start:]:
-        if line.startswith("## "):
-            break
-        if line.startswith("- "):
-            current = [line]
-            blocks.append(current)
-        elif current is not None and (line.startswith(" ") or not line.strip()):
-            current.append(line)
-        else:
-            # A paragraph or table ends the bullet that preceded it.
-            current = None
-    out: list[Bullet] = []
-    for block in blocks:
-        text = "\n".join(block).rstrip()
-        names = tuple(
-            n.strip() for m in MARKER.finditer(text) for n in m.group(1).split(",") if n.strip()
-        )
-        out.append(Bullet(text, names, tuple(LINK.findall(text))))
-    return out
-
-
-def _local_links(links: Iterable[str]) -> set[str]:
-    """The repo-relative paths of the local files a bullet links to."""
+def local_links(markdown: str) -> set[str]:
+    """The paths of the local files that a page links to, without their anchors.
+    Links in comments and fenced code don't count: a reader can't follow them."""
     out: set[str] = set()
-    for link in links:
+    for link in LINK.findall(UNSEEN.sub("", markdown)):
         if re.match(r"^[a-z][a-z0-9+.-]*:", link) or link.startswith(("#", "/")):
             continue
-        path = link.split("#", 1)[0]
-        if path:
-            out.add(str(PurePosixPath(path)))
+        out.add(str(PurePosixPath(link.split("#", 1)[0])))
     return out
 
 
-def check_status(
+def check_guides(
     components: Iterable[Component], readme: str | None, exists: Callable[[str], bool]
 ) -> list[str]:
-    """Problems between the component inventory and the README Status bullets."""
+    """Components whose guide is missing, or which the README doesn't link."""
     components = list(components)
-    by_name = {c.name: c for c in components}
-    errors = [f"[{c.name}] doc {c.doc} does not exist" for c in components if not exists(c.doc)]
+    missing = [c for c in components if not exists(c.doc)]
+    errors = [f"[{c.name}] doc {c.doc} does not exist" for c in missing]
     if readme is None:
         return [*errors, f"{README} not found"]
-    bullets = status_bullets(readme)
-    if bullets is None:
-        return [*errors, f"{README} has no '## Status' section"]
-    seen: set[str] = set()
-    for b in bullets:
-        if not b.components:
-            errors.append(
-                f"README Status bullet '{b.title}' has no component; "
-                "add <!-- component: <name> --> and a [[component]] in docs/MAP.toml"
-            )
-        for name in b.components:
-            comp = by_name.get(name)
-            if comp is None:
-                errors.append(f"README Status bullet '{b.title}' names unknown component {name!r}")
-                continue
-            seen.add(name)
-            if comp.doc not in _local_links(b.links):
-                errors.append(f"[{name}] its README bullet does not link {comp.doc}")
-        errors.extend(
-            f"README Status bullet '{b.title}' links {p}, which does not exist"
-            for p in sorted(_local_links(b.links))
-            if not exists(p)
-        )
+    linked = local_links(readme)
     errors.extend(
-        f"[{c.name}] has no README Status bullet (<!-- component: {c.name} -->)"
+        f"[{c.name}] {README} does not link {c.doc}"
         for c in components
-        if c.readme and c.name not in seen
-    )
-    errors.extend(
-        f"[{c.name}] is readme = false but has a README Status bullet"
-        for c in components
-        if not c.readme and c.name in seen
+        if c.readme and c not in missing and c.doc not in linked
     )
     return errors
 
@@ -424,7 +355,7 @@ def check_structure(docs_map: DocsMap, repo: Path) -> list[str]:
     readme_path = repo / README
     readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
     return [
-        *check_status(docs_map.components, readme, lambda p: (repo / p).exists()),
+        *check_guides(docs_map.components, readme, lambda p: (repo / p).exists()),
         *check_members(docs_map.components, workspace_members(repo)),
         *check_coverage(docs_map, tracked_files(repo)),
     ]
@@ -534,18 +465,19 @@ def report_rules(docs_map: DocsMap, commits: list[Commit]) -> bool:
     return bool(violations)
 
 
-def report_readme(docs_map: DocsMap, commits: list[Commit], entries: set[str]) -> bool:
-    """Print the README violation, if any; whether there was one."""
-    feature = check_readme(docs_map.components, commits, entries)
+def report_feature(docs_map: DocsMap, commits: list[Commit], entries: set[str]) -> bool:
+    """Print the new feature that no guide describes, if any; whether there was one."""
+    feature = check_feature(docs_map.components, commits, entries)
     if feature is None:
         return False
     names = ", ".join(c.name for c in feature.components)
+    docs = ", ".join(sorted({c.doc for c in feature.components}))
     print(
         f"error: the branch adds an `added` changelog fragment and [{names}] changed "
-        f"({', '.join(feature.code)}), but {README} did not; update its Status section.",
+        f"({', '.join(feature.code)}); describe the feature in one of: {docs}, {README}.",
         file=sys.stderr,
     )
-    print("       If the README stays correct, label the PR skip-readme.", file=sys.stderr)
+    print("       If they stay correct, label the PR skip-readme.", file=sys.stderr)
     return True
 
 
@@ -566,7 +498,7 @@ def main(argv: list[str], environ: Mapping[str, str] = os.environ, repo: Path = 
     if problems:
         print(
             "       see docs/MAP.toml: components and internal files must stay in step "
-            "with the README Status section and the source tree.",
+            "with the README's links and the source tree.",
             file=sys.stderr,
         )
     commits = branch_commits(base, repo)
@@ -582,10 +514,10 @@ def main(argv: list[str], environ: Mapping[str, str] = os.environ, repo: Path = 
     else:
         failed = report_rules(docs_map, commits) or failed
     if environ.get("SKIP_README", "false") == "true":
-        print("docs: README check skipped (skip-readme label)")
+        print("docs: feature check skipped (skip-readme label)")
     else:
         entries = branch_added_entries(base, repo)
-        failed = report_readme(docs_map, commits, entries) or failed
+        failed = report_feature(docs_map, commits, entries) or failed
     if failed:
         return 1
     print("docs: every mapped change has its docs")

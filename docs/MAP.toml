@@ -5,14 +5,14 @@
 #                commit that isn't docs/test/ci/chore/build/style and changes
 #                `code` fails unless one of the rule's `docs` changed anywhere
 #                on the branch. Escape hatch: the `skip-docs` PR label.
-# [[component]]  The inventory behind the README Status section. Each
-#                component has exactly one Status bullet, marked
-#                `<!-- component: <name> -->`, which links the component's
-#                `doc`. A branch with a new `added` changelog fragment
-#                (`changelog.d/<slug>.added.md`) that changes a component's
-#                `paths` must also change README.md.
+# [[component]]  The parts of the project. Each one has a guide, its `doc`,
+#                which README.md must link. A branch with a new `added`
+#                changelog fragment (`changelog.d/<slug>.added.md`) that
+#                changes a component's `paths` must also change the guide of
+#                one of the components it changes, or README.md.
 #                Escape hatch: the `skip-readme` PR label. `readme = false`
-#                is for parts with no Status bullet (test tooling, spikes).
+#                is for parts that the README needn't link (test tooling,
+#                spikes).
 #                Every Cargo and uv workspace member needs a component whose
 #                `paths` cover its directory (`member/**`).
 # internal       Source files that are not user-facing. Every .rs/.py file
@@ -297,7 +297,7 @@ paths = [
     "runtime/src/owner_domains.rs",
     "runtime/src/ownerfile.rs",
 ]
-doc = "docs/adr/006-discovery.md"
+doc = "docs/discovery.md"
 
 [[component]]
 name = "group-mode"
@@ -316,7 +316,7 @@ doc = "docs/groups.md"
 [[component]]
 name = "runtime"
 paths = ["daemon/**"]
-doc = "docs/adr/005-deployment-modes.md"
+doc = "docs/config.md"
 
 [[component]]
 name = "cli"

@@ -140,7 +140,7 @@ def test_a_copy_of_the_tree_passes(tree: Path) -> None:
 
 def test_another_version_fails_everywhere(tree: Path) -> None:
     found = check_version.problems("9.9.9")
-    assert len(found) == 12, found
+    assert len(found) == 13, found
 
 
 # --- development versions ----------------------------------------------------
@@ -206,6 +206,43 @@ def test_a_readme_that_installs_the_dev_version_is_refused(tree: Path) -> None:
     )
     found = check_version.problems("0.1.0a9.dev0")
     assert any("last release" in f for f in found), found
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "evil.example.org/x/agentconnect-relay:{v}",
+        "ghcr.io/mbocevsky/agentconnect-relay:{v}",
+        "ghcr.io/mbocevski/agentconnect-relay-x:{v}",
+        "ghcr.io/mbocevski/agentconnect-relay",
+        "ghcr.io/mbocevski/agentconnect-relay@sha256:{digest}",
+        "agentconnect-relay:{v}",
+    ],
+    ids=["registry", "owner", "name", "no-tag", "digest", "docker-hub"],
+)
+@pytest.mark.parametrize("beside", [False, True], ids=["instead", "beside"])
+def test_a_readme_that_runs_another_relay_image_is_refused(
+    tree: Path, image: str, beside: bool
+) -> None:
+    """Readers run what the README names, so the whole reference has to be ours,
+    also when the right one stands beside it."""
+    v = _version()
+    ours = f"ghcr.io/mbocevski/agentconnect-relay:{v}"
+    other = image.format(v=v, digest="0" * 64)
+    readme = tree / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    assert ours in text
+    readme.write_text(text.replace(ours, f"{ours} {other}" if beside else other), "utf-8")
+    assert f"README.md runs {other}, expected {ours}" in check_version.problems(v)
+
+
+def test_a_readme_that_runs_no_relay_image_is_refused(tree: Path) -> None:
+    v = _version()
+    readme = tree / "README.md"
+    lines = readme.read_text(encoding="utf-8").splitlines(keepends=True)
+    readme.write_text("".join(x for x in lines if "/agentconnect-relay:" not in x), "utf-8")
+    found = check_version.problems(v)
+    assert found == [f"README.md doesn't run ghcr.io/mbocevski/agentconnect-relay:{v}"]
 
 
 def test_the_readme_must_install_a_version_below_the_dev_version(tree: Path) -> None:
@@ -372,6 +409,8 @@ def test_tagged_asks_git_for_the_tag(tmp_path: Path, monkeypatch: pytest.MonkeyP
             "\nuv tool install agentconnect-cli\n",
             "README.md",
         ),
+        ("README.md", "agentconnect-relay:{v}\n", "agentconnect-relay:0.0.1\n", "0.0.1"),
+        ("README.md", "agentconnect-relay:{v}\n", "agentconnect-relay:latest\n", "latest"),
         ("daemon/README.md", "/blob/v{v}/SPEC.md", "/blob/main/SPEC.md", "'main'"),
         (
             "sdk/python/README.md",
