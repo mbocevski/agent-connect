@@ -121,6 +121,37 @@ def test_every_schema_is_closed_and_described() -> None:
         assert set(tool.schema["required"]) <= set(tool.schema["properties"])
 
 
+# What each tool tells the client about itself: (read-only, destructive, open
+# world). A client may use these to decide whether it asks its user first, so a
+# new or changed tool needs its row here. None is "not said".
+HINTS: dict[str, tuple[bool, bool, bool | None]] = {
+    "agentconnect_create_group": (False, False, None),
+    "agentconnect_invite": (False, False, None),
+    "agentconnect_accept": (False, False, True),
+    "agentconnect_send": (False, False, True),
+    "agentconnect_groups": (True, False, None),
+    "agentconnect_leave": (False, True, None),
+    "agentconnect_events": (True, False, None),
+    # It takes the messages it returns off the queue.
+    "agentconnect_wait": (False, False, None),
+    "agentconnect_directory_search": (True, False, True),
+    "agentconnect_knock_inspect": (True, False, True),
+    "agentconnect_knock": (False, False, True),
+    "agentconnect_knocks": (True, False, None),
+    "agentconnect_listing_status": (True, False, None),
+}
+
+
+def test_every_tool_tells_the_client_what_it_does(tmp_path: Path) -> None:
+    session = Session(Config(relay_url="", relay_host="", data_dir=tmp_path), FakeClock())
+    told = {}
+    for tool in mcp_tools(session):
+        hints = tool.annotations
+        assert hints is not None
+        told[tool.name] = (hints.read_only_hint, hints.destructive_hint, hints.open_world_hint)
+    assert told == HINTS
+
+
 def payload(event: str, a2a: dict[str, Any], **extra: Any) -> dict[str, Any]:
     return {
         "event": event,
