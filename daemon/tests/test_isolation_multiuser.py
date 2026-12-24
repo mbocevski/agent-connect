@@ -4,8 +4,9 @@ Needs root, to start a client as another user, and ``AC_RUN_MULTIUSER=1``::
 
     sudo AC_RUN_MULTIUSER=1 uv run --all-packages pytest -m multiuser
 
-The fast tier skips it; ``test_isolation.py`` covers the same checks with an
-injected credential provider.
+The fast tier skips it; ``test_isolation.py`` covers the same call with a made-up
+libc. The node's own check of its peers runs with real users in
+``test_daemon_multiuser.py``.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from agentconnect.isolation import PeerGate, peer_credentials
+from agentconnect.isolation import peer_credentials
 
 NOBODY = 65534
 # The test's own interpreter may be under a home that this user can't enter.
@@ -55,17 +56,6 @@ def test_kernel_reports_the_other_users_uid() -> None:
                     cred = peer_credentials(conn)
                     assert cred.uid == NOBODY
                     assert cred.pid == child.pid or cred.pid is None
-                    # A gate that doesn't list the user refuses it.
-                    gate = PeerGate(enabled=True, runtime_uid=1)
-
-                    class Transport:
-                        def get_extra_info(self, name: str, default: object = None) -> object:
-                            return conn if name == "socket" else default
-
-                    assert gate.admit(Transport()) is False
-                    allowed = PeerGate(enabled=True, runtime_uid=1, agent_uids=[NOBODY])
-                    assert allowed.admit(Transport()) is True
-                    assert allowed.human_allowed() is False
                     conn.sendall(b"x")
             finally:
                 child.wait(timeout=5)

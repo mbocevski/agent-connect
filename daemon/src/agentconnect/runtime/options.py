@@ -6,7 +6,6 @@ from __future__ import annotations
 import dataclasses
 import random
 from dataclasses import dataclass
-from typing import Any
 
 import agentconnect_core as ac
 from agentconnect.identity import Seeded
@@ -20,17 +19,8 @@ class Options:
 
     testing: Seeded | None = None
     backoff_rng: random.Random | None = None
-    keyring_backend: Any = None
     # Who holds the data-directory lock, as told to a second runtime.
     lock_owner: str = "daemon"
-    # Discovery (docs/discovery.md): an httpx transport for every directory
-    # request and one for the relay's REST calls, an owner-file fetcher,
-    # and a door lifetime below the
-    # config's minimum.
-    directory_transport: Any = None
-    relay_transport: Any = None
-    owner_fetcher: Any = None
-    door_lifetime_secs: int | None = None
 
 
 #: The binding only the test-hooks build exports. scripts/check_wheel_hooks.py
@@ -51,11 +41,8 @@ def test_hooks_build() -> bool:
 def host_options(options: Options | None) -> Options:
     """A host's ``options``, refused when they set a test seam outside the
     test-hooks build: ``testing`` derives the identity, instance and MLS keys
-    from a seed, ``keyring_backend`` hands in the key storage,
-    ``owner_fetcher`` decides what an owner-domain check sees (and so a
-    rule's automatic approvals), and the transports and the door lifetime
-    replace what the config sets. Only ``lock_owner`` and ``backoff_rng``
-    are a host's to set. Raises ``ValueError`` naming the fields."""
+    from a seed. Only ``lock_owner`` and ``backoff_rng`` are a host's to set.
+    Raises ``ValueError`` naming the fields."""
     options = options or Options()
     # Every seam is unset when None (its default): compared by identity, so
     # nothing passes as unset by claiming to equal None.

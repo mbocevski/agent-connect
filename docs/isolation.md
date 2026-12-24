@@ -458,10 +458,13 @@ token anyway.
 
 ## Tests
 
-The fast tier injects the peer's credentials, so it needs no second OS user
-(`daemon/tests/test_isolation.py`, `runtime/tests/isolation_vectors.rs`,
+The fast tier makes up the peer's credentials, so it needs no second OS user
+(`runtime/src/isolation/tests.rs`, `runtime/tests/isolation_vectors.rs`,
 `runtime/tests/api_restricted_tier.rs`).
-A test with a real second user runs as root, behind a marker:
+With real users, a separate daemon runs as its own user and is asked by an
+agent, a restricted agent and a stranger, on their own sockets and on each
+other's (`daemon/tests/test_daemon_multiuser.py`). On Linux, `just
+test-multiuser` runs these tests. Elsewhere they need root:
 
 ```sh
 sudo AC_RUN_MULTIUSER=1 uv run --all-packages pytest -m multiuser

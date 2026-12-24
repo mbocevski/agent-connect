@@ -1,10 +1,8 @@
 """A host's ``Options`` set no test seam outside the test build: ``testing``
-derives the keys from a seed, ``keyring_backend`` hands in their storage,
-``owner_fetcher`` decides what an owner-domain check sees, and the transports
-and the door lifetime replace what the config sets. The MCP server refuses
-each unless ``agentconnect_core`` is the test-hooks build; only
-``lock_owner`` and ``backoff_rng`` are a host's to set. (The SDK's embedded
-host: ``sdk/python/tests/test_embedded.py``.)"""
+derives the keys from a seed. The MCP server refuses it unless
+``agentconnect_core`` is the test-hooks build; only ``lock_owner`` and
+``backoff_rng`` are a host's to set. (The SDK's embedded host:
+``sdk/python/tests/test_embedded.py``.)"""
 
 from __future__ import annotations
 
@@ -12,7 +10,7 @@ import dataclasses
 import random
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import pytest
 
@@ -27,11 +25,6 @@ from agentconnect.runtime import Options, host_options
 #: Every test seam, set to something other than its default.
 SEAMS: dict[str, Callable[[random.Random], Any]] = {
     "testing": lambda rng: Seeded(rng.getrandbits(63)),
-    "keyring_backend": lambda _rng: object(),
-    "directory_transport": lambda _rng: object(),
-    "relay_transport": lambda _rng: object(),
-    "owner_fetcher": lambda _rng: object(),
-    "door_lifetime_secs": lambda _rng: 60,
 }
 
 
@@ -72,8 +65,8 @@ class _LikeNone:
 
 def test_a_seam_claiming_to_be_unset_is_still_refused(release_build: None) -> None:
     del release_build
-    with pytest.raises(ValueError, match=r"^Options\.owner_fetcher: "):
-        host_options(Options(owner_fetcher=_LikeNone()))
+    with pytest.raises(ValueError, match=r"^Options\.testing: "):
+        host_options(Options(testing=cast(Any, _LikeNone())))
 
 
 @pytest.mark.parametrize("seam", sorted(SEAMS))
@@ -105,10 +98,3 @@ async def test_a_release_build_refuses_each_seam_on_the_mcp_host(
         await HostBackend.start(config, source, FakeClock(), options=options)
     # Refused before anything was opened.
     assert not config.data_dir.exists()
-
-
-def test_the_refusal_names_every_seam_set(release_build: None, rng: random.Random) -> None:
-    del release_build
-    options = Options(testing=SEAMS["testing"](rng), owner_fetcher=object())
-    with pytest.raises(ValueError, match=r"^Options\.owner_fetcher, Options\.testing: "):
-        host_options(options)

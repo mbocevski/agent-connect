@@ -9,7 +9,6 @@ import re
 from pathlib import Path
 
 from agentconnect import cli_json, cli_support, config
-from agentconnect.runtime import errors
 from agentconnect.shapes import Opt, conforms
 
 
@@ -75,10 +74,6 @@ def test_config_env_overrides_are_read_by_the_loader() -> None:
         assert f'"{name}"' in source
 
 
-def test_the_error_table_has_every_status_a_host_answers_with() -> None:
-    assert {(status, code) for code, status in errors.ERROR_STATUS.items()} <= documented_errors()
-
-
 RUST_SOURCES = Path(__file__).resolve().parents[2] / "runtime" / "src"
 # The helpers of the Rust runtime that build an error answer from a code. A new helper
 # is added here on purpose, so that its codes are read too.
@@ -135,6 +130,15 @@ def documented_errors() -> set[tuple[int, str]]:
     table = json.loads((RUST_SOURCES / "api_server" / "errors.json").read_text(encoding="utf-8"))
     assert all(e["meaning"] for e in table)
     return {(e["status"], e["code"]) for e in table}
+
+
+def test_the_table_of_error_statuses_is_documented() -> None:
+    source = (RUST_SOURCES / "errors.rs").read_text(encoding="utf-8")
+    table = re.search(r"const ERROR_STATUS: \[\(&str, u16\); (\d+)\] = \[(.*?)\n\];", source, re.S)
+    assert table is not None
+    statuses = {(int(s), code) for code, s in re.findall(r'\("([a-z_]+)", (\d+)\)', table[2])}
+    assert len(statuses) == int(table[1])
+    assert statuses <= documented_errors()
 
 
 def test_every_error_code_the_rust_routes_answer_is_documented() -> None:

@@ -42,7 +42,7 @@ from agentconnect.a2a_adapter.context import NodeStore
 from agentconnect.a2a_adapter.seen import Seen
 from agentconnect.adapter import Delivery, DeliveryResult, Event, GroupView, Sender
 from agentconnect.isolation import PeerCred
-from agentconnect.runtime.errors import DaemonError
+from agentconnect.runtime.errors import ApiError
 from agentconnect_core import MAX_CARD_SIGNATURES
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor, ScriptedExecutor
 from agentconnect_harness.node_store import node_store
@@ -592,7 +592,7 @@ async def test_invalid_peer_cards_are_not_used(hello: AgentServer, tmp_path: Pat
     )
     good = delivery("g", convert.to_json(_signed(private, "k1")), kind="a2a.agent_card")
     await adapter.deliver(view(), good.sender, good.to, good)
-    assert adapter.card_status(GID, PEER) == "verified"
+    assert list(adapter.peer_cards(GID)) == [PEER]
     bad = delivery(
         "b",
         convert.to_json(_signed(forger, "k1", "forged")),
@@ -758,7 +758,7 @@ async def test_replies_over_the_limits_are_dropped(hello: AgentServer, tmp_path:
 
     async def over_the_rate(group_id: str, body: dict[str, Any], **kw: Any) -> str:
         tried.append(kw["kind"])
-        raise DaemonError("rate_limited", "over the rate")
+        raise ApiError(429, "rate_limited", "over the rate")
 
     await adapter.on_outbound(over_the_rate)
     d = delivery("m1", text("hi"))

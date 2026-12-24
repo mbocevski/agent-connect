@@ -24,13 +24,14 @@ import pytest_asyncio
 from typer.testing import CliRunner
 
 from agentconnect import daemon as daemon_host
-from agentconnect.api_tls import CERT_FILE, FINGERPRINT_FILE, LIFETIME, RENEW_BEFORE, read_pin
+from agentconnect.api_tls import CERT_FILE, FINGERPRINT_FILE, read_pin
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.cli import app
 from agentconnect.config import Config
 from agentconnect.mcp.backend import AttachBackend, OwnerGoneError, ToolError
 from agentconnect.sockets import local_async_tcp_transport
 from agentconnect_harness.a2a_agents import AgentServer, HelloWorldExecutor
+from agentconnect_harness.certs import LIFETIME, RENEW_BEFORE
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.limits import EVICT_AFTER_MS, MAX_PENDING, MAX_PENDING_HARD
