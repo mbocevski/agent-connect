@@ -53,6 +53,8 @@ def run(code: str, *args: str, keyring: bool = True, input: str = "") -> Any:
     """Run ``code`` in a session with the keyring, or in one without (on
     Linux: the Keychain can't be put out of reach)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+    # Else the CLI frames an error to the terminal's width, in colour on GitHub.
+    env["TYPER_STANDARD_TRACEBACK"] = "1"
     if sys.platform == "linux":
         bus = os.environ["AC_KEYRING_TEST_BUS"] if keyring else _NO_BUS
         env["DBUS_SESSION_BUS_ADDRESS"] = bus
@@ -208,10 +210,9 @@ def test_the_advice_for_two_identities_settles_it(data: Path, kind: str, right: 
 
     refused = start(kind, data, config, keyring=True)
     assert refused.returncode != 0
-    said = " ".join(refused.stderr.split())  # the terminal's lines are broken anywhere
-    assert in_files.fingerprint in said
-    assert 'Set daemon.keystore to "keyring" or "file" in a config file' in said
-    assert "(--config, or config= in the SDK)" in said
+    assert in_files.fingerprint in refused.stderr
+    assert 'Set daemon.keystore to "keyring" or "file" in a config file' in refused.stderr
+    assert "(--config, or config= in the SDK)" in refused.stderr
     assert not (data / "keystore-kind").exists()
 
     done = start_with(kind, data, write_config(data, right))
