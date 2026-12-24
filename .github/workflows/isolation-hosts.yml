@@ -38,7 +38,9 @@ jobs:
   macos:
     name: macos (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A cold release build of the binding takes 25 to 40 minutes on an Intel
+    # runner, and the checks a quarter of an hour after it.
+    timeout-minutes: 75
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
@@ -69,7 +71,11 @@ jobs:
           uv build --package agentconnect-core --wheel --out-dir dist
           uv build --package agentconnect-cli --wheel --out-dir dist
           cargo build --quiet --locked -p agentconnect-relay
-          uv sync --all-packages
+          # The tests' environment takes the wheel built above. A second build of
+          # the binding, with test hooks these tests don't use, took a quarter of
+          # an hour on Intel.
+          uv sync --all-packages --no-install-package agentconnect-core
+          uv pip install --no-deps dist/agentconnect_core-*.whl
 
       - name: Install outside home directories
         # The daemon's user can't enter the runner's home, so neither the
@@ -172,7 +178,7 @@ jobs:
         # the venv is under the runner's home: use the installed Python.
         run: >-
           sudo env "PATH=$PATH" AC_RUN_MULTIUSER=1 UV_FROZEN=1 "AC_MULTIUSER_PYTHON=$AC_VENV/venv/bin/python"
-          uv run --all-packages pytest -m multiuser -q -n0 -rs
+          uv run --no-sync pytest -m multiuser -q -n0 -rs
 
       - name: Logs
         if: ${{ !cancelled() }}
