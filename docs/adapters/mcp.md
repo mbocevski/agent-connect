@@ -294,6 +294,10 @@ human's CLI out. A session that would run the runtime on a data directory a
 newer AgentConnect version migrated refuses instead (`schema_too_new`; at
 start, one line and exit 2): run the newer version.
 
+A data directory that 0.1.x wrote is refused (`schema_too_old`), and its database
+is left as it is. [cli.md](../cli.md#a-data-directory-from-01x) says how to keep
+the identity.
+
 - **Takeover.** When the session that runs the runtime ends, an attached
   session looks at the lock again on its next call, as it is then: free, it
   takes the lock and runs the runtime itself; held, it attaches to the
