@@ -529,7 +529,17 @@ fn pair_of_sides() -> (Side, Side, Arc<FakeClock>) {
 /// Both humans start, the messages go both ways until none is left;
 /// returns both runs' views.
 fn exchange(a_to_b: Tamper, b_to_a: Tamper) -> (Value, Value, Side, Side) {
-    let (mut a, mut b, _clock) = pair_of_sides();
+    let (a, b, _clock) = pair_of_sides();
+    exchange_between(a, b, a_to_b, b_to_a)
+}
+
+/// [`exchange`], between these two sides.
+fn exchange_between(
+    mut a: Side,
+    mut b: Side,
+    a_to_b: Tamper,
+    b_to_a: Tamper,
+) -> (Value, Value, Side, Side) {
     let (sa, sb) = (open(), open());
     let (store_a, store_b) = (&sa.1, &sb.1);
     let (digest, token) = human_token();
@@ -910,6 +920,76 @@ fn an_epoch_that_cant_be_read_is_judged_once_it_can() {
         ),
         "{got}"
     );
+}
+
+/// An ended run is forgotten 1800 s after it started, by a pass that the
+/// timer is due for then, with nothing else to bring one about: not a second
+/// before, and not left until something else wakes it.
+#[test]
+fn an_ended_run_is_due_to_be_forgotten() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let group_id = a.group_id();
+    let started = on_runs(&store, &mut a, |h, _| h.now());
+    let run_id = start(&store, &human, &mut a, &b.identity());
+    clock.advance(Duration::from_secs(5));
+    on_runs(&store, &mut a, |h, runs| {
+        run::cancel(&human, h, runs, &group_id, &run_id).unwrap();
+    });
+    let step = |a: &mut Side| on_runs(&store, a, |h, runs| run::step(h, runs).unwrap());
+    assert_eq!(step(&mut a), Some(started + 1800));
+    clock.advance(Duration::from_secs(1794));
+    assert_eq!(step(&mut a), Some(started + 1800), "1799 s after its start");
+    assert_eq!(view(&store, &human, &mut a, &run_id)["state"], "aborted");
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(step(&mut a), None, "forgotten, and nothing is left to do");
+    let got = on_runs(&store, &mut a, |h, runs| {
+        run::view(&human, h, runs, &group_id, &run_id)
+    });
+    assert!(matches!(got, Err(RunError::Refused(_))), "{got:?}");
+}
+
+/// A completed run with nothing else happening: the timer's own passes, each
+/// when the one before said, make the code go 1800 s after the start. What
+/// is left of the run still lets the human report labels that differ.
+#[test]
+fn a_completed_runs_code_goes_when_its_time_is_up() {
+    let (a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (done, _, mut a, _) = exchange_between(a, b, Tamper::None, Tamper::None);
+    assert_eq!(done["state"], "done", "{done}");
+    let (group_id, run_id) = (a.group_id(), done["run"].as_str().unwrap());
+    let started = on_runs(&store, &mut a, |h, _| h.now());
+    let mut passes = Vec::new();
+    loop {
+        let (now, due) = on_runs(&store, &mut a, |h, runs| {
+            (h.now(), run::step(h, runs).unwrap())
+        });
+        passes.push(now - started);
+        if now - started >= 1800 {
+            break;
+        }
+        assert!(
+            view(&store, &human, &mut a, run_id)["sas"]["decimal"].is_string(),
+            "the code is shown {} s after the start",
+            now - started
+        );
+        let wait = due.expect("the timer is due again") - now;
+        clock.advance(Duration::from_secs(u64::try_from(wait).unwrap()));
+    }
+    assert_eq!(passes.last(), Some(&1800), "{passes:?}");
+    let got = on_runs(&store, &mut a, |h, runs| {
+        run::view(&human, h, runs, &group_id, run_id)
+    });
+    assert!(matches!(got, Err(RunError::Refused(_))), "{got:?}");
+    let reported = on_runs(&store, &mut a, |h, runs| {
+        run::labels(&human, h, runs, &group_id, run_id, ("00000000", "ffffffff")).unwrap()
+    });
+    assert_eq!(Value::from(&reported)["outcome"], "mismatch");
 }
 
 /// The store failing as the epoch is read after a commit is the commit's

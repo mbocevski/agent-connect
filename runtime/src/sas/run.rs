@@ -1951,20 +1951,26 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     Ok(due.into_iter().min())
 }
 
-/// `_forget`: ended runs are kept for their answers, then forgotten; one
-/// that showed a code leaves a tombstone for a later labels report. When
-/// the tombstones kept are due to go.
+/// Ended runs are kept for their answers, then forgotten; one that showed a
+/// code leaves a tombstone for a later labels report. When the ended runs and
+/// the tombstones kept are due to go: nothing else may wake the timer then.
 fn forget(runs: &mut Runs, now: i64) -> Vec<i64> {
+    let mut due = Vec::new();
     let mut tombstones = Vec::new();
     runs.all.retain(|r| {
-        let keep = r.under_way() || now - r.started_at < 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS;
-        if !keep && r.state == "done" {
+        if r.under_way() {
+            return true;
+        }
+        let end = r.started_at + 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS;
+        let keep = now < end;
+        if keep {
+            due.push(end);
+        } else if r.state == "done" {
             tombstones.push(((r.group_id.clone(), r.id.clone()), (r.peer.clone(), now)));
         }
         keep
     });
     runs.ended.extend(tombstones);
-    let mut due = Vec::new();
     runs.ended.retain(|_, (_, at)| {
         let keep = now - *at < ENDED_KEEP_SECS;
         if keep {

@@ -979,6 +979,21 @@ pub(super) mod tests {
         })
     }
 
+    /// Whether the node still knows the run.
+    fn knows<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        run: &str,
+    ) -> bool {
+        let known = human_op(node, group, |human, h, runs| {
+            match run::view(human, h, runs, group, run) {
+                Err(RunError::Refused(_)) => Ok(Json::Null),
+                known => known,
+            }
+        });
+        !known.is_null()
+    }
+
     /// Start a run with [`peer`], committed.
     fn start<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>, group: &str) -> Value {
         start_with(node, group, &peer())
@@ -996,7 +1011,8 @@ pub(super) mod tests {
     }
 
     /// The SAS timer sleeps until a run is due, and then steps it: a run no
-    /// one answered times out after 600 s.
+    /// one answered times out after 600 s, and is forgotten 1800 s after its
+    /// start with nothing else to wake the timer.
     #[tokio::test]
     async fn the_timer_steps_the_runs_when_due() {
         use std::sync::Arc;
@@ -1026,7 +1042,7 @@ pub(super) mod tests {
         timer.advance(Duration::from_secs(
             u64::try_from(crate::sas::RUN_TIMEOUT_SECS).unwrap(),
         ));
-        // Stepped: ended, and nothing left to wait for.
+        // Stepped: ended.
         let mut view = Value::Null;
         for _ in 0..10_000 {
             view = view_of(&*node, &group, &run);
@@ -1037,6 +1053,18 @@ pub(super) mod tests {
         }
         assert_eq!(view["state"], "aborted", "{view}");
         assert_eq!(view["reason"], "timed_out", "{view}");
+        // Asleep again, until the run is to be forgotten.
+        asleep().await;
+        timer.advance(Duration::from_mins(20));
+        let mut forgotten = false;
+        for _ in 0..10_000 {
+            forgotten = !knows(&*node, &group, &run);
+            if forgotten {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(forgotten, "the ended run is still there");
         worker.abort();
     }
 
