@@ -816,6 +816,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::named_id;
     use crate::inbound::Kind;
 
     /// A failure of the core's own store, and a reason of the node's, are
@@ -1148,7 +1149,7 @@ mod tests {
                 .unwrap(),
         );
         let frame = json!({"t": "deliver", "env": {"v": 0, "kind": "application",
-            "group_id": group, "epoch": 0, "msg_id": "m-1", "sender": sender, "ct": "Y3Q"}});
+            "group_id": group, "epoch": 0, "msg_id": named_id("m-1"), "sender": sender, "ct": "Y3Q"}});
         let key = Frames::key(&node, &frame).expect("a message's frame");
         // Its handlings are used up, as of now: housekeeping forgets old ones.
         let now = i64::try_from(clock.unix_millis() / 1000).unwrap();
@@ -1165,7 +1166,13 @@ mod tests {
             assert_eq!(node.acks_sent(), acks);
             assert_eq!(node.given_up(), 0);
             assert_eq!(
-                query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-1'"),
+                query(
+                    &node,
+                    &format!(
+                        "SELECT state FROM inbox WHERE msg_id = '{}'",
+                        named_id("m-1")
+                    )
+                ),
                 [[SqlValue::Text("failed".into())]]
             );
             assert_eq!(
@@ -1478,7 +1485,7 @@ mod tests {
         );
         let message = |id: &str| {
             json!({"t": "deliver", "env": {"v": 0, "kind": "join_request",
-                "msg_id": id, "sender": sender, "ct": "Y3Q"}})
+                "msg_id": named_id(id), "sender": sender, "ct": "Y3Q"}})
         };
 
         let first = message("m-first");
@@ -1536,9 +1543,9 @@ mod tests {
                 .unwrap(),
         );
         let envs = [
-            json!({"v": 0, "kind": "knock", "msg_id": "m-knock", "sender": sender,
+            json!({"v": 0, "kind": "knock", "msg_id": named_id("m-knock"), "sender": sender,
                 "door_id": door, "ct": "Y3Q"}),
-            json!({"v": 0, "kind": "welcome_wrapped", "msg_id": "m-welcome",
+            json!({"v": 0, "kind": "welcome_wrapped", "msg_id": named_id("m-welcome"),
                 "sender": sender, "group_id": group, "ct": "Y3Q"}),
         ];
         for env in envs {
@@ -1570,7 +1577,7 @@ mod tests {
             Backoff::new(1.0, 300.0, 2.0, agentconnect_core::Rng::for_test("once")).unwrap();
         let mut worker = Inbound::new(&node, &counter, clock.as_ref(), &timer, backoff);
         let join = json!({"t": "deliver", "env": {"v": 0, "kind": "join_request",
-            "msg_id": "m-join", "sender": sender, "ct": "Y3Q"}});
+            "msg_id": named_id("m-join"), "sender": sender, "ct": "Y3Q"}});
         let given_up = node.given_up();
         worker.process(&join).await;
         assert_eq!(node.given_up(), given_up, "join_request: not given up");

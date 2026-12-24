@@ -14,6 +14,7 @@ import pytest
 
 from agentconnect.runtime import engine as engine_mod
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.ids import named_id
 from agentconnect_harness.proxy import RelayProxy
 
 pytestmark = pytest.mark.rust_wired
@@ -74,7 +75,7 @@ def _plant(env: dict[str, Any], how: str) -> dict[str, Any]:
     if how == "epoch":
         return {**env, "epoch": env["epoch"] + 1}
     if how == "group":
-        return {**env, "group_id": b64(bytes(32))}
+        return {**env, "group_id": b64(bytes(16))}
     if how == "ct":
         # A ct that isn't an MLS message: the core refuses it.
         return {**env, "ct": b64(bytes(64))}
@@ -124,6 +125,53 @@ async def test_a_frame_dropped_unchecked_takes_no_key_from_the_real_message(
     assert a.adapter.texts(gid) == ["from b"]
 
 
+@pytest.mark.parametrize("field", ["msg_id", "group_id"])
+async def test_an_envelope_whose_id_is_no_id_is_dropped_and_acked(
+    cluster: Cluster, malicious_relay: Proxy, field: str
+) -> None:
+    """SPEC 7.1: an id is 16 bytes in base64url. Any other makes the envelope
+    malformed: it is acked like any handled one, so a relay can't use it to
+    make the receiver wait or reconnect, and its text is told to no one."""
+    (a, b), gid = await cluster.group(2)
+    odd = ["x", "esc\x1b[2J", "c1\x85", "bidi\u202e", "A" * 21 + "B", "A" * 64]
+    acks: list[str] = []
+    logins: list[str] = []
+
+    def plant(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "deliver" or env.get("kind") != "application":
+            return [frame]
+        copies = []
+        for n, text in enumerate(odd):
+            planted = {**env, "msg_id": named_id(f"odd-{n}"), field: text}
+            copies.append({**frame, "env": planted})
+        return [*copies, frame]
+
+    def answers(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "auth":
+            logins.append("auth")
+        if frame.get("t") != "ack":
+            return [frame]
+        acks.append(frame["msg_id"])
+        # The relay these come through sent none of the planted ones.
+        return [] if frame["msg_id"] in planted_ids else [frame]
+
+    planted_ids = odd if field == "msg_id" else [named_id(f"odd-{n}") for n in range(len(odd))]
+    proxy = malicious_relay(b)
+    await b.idle()
+    proxy.client_filters.append(answers)
+    proxy.server_filters.append(plant)
+    await a.send(gid, {"text": "from a"})
+    await b.adapter.wait_for(lambda: b.adapter.texts(gid) == ["from a"])
+    await b.idle()
+    assert acks[: len(odd)] == planted_ids
+    assert logins == []
+    told = b.adapter.of_type("relay_misbehaviour")
+    # A group_id that is none names no group to report it in.
+    assert [e.data["problem"] for e in told] == (["ids"] if field == "msg_id" else [])
+    assert all(b.inbox_state(a.mailbox, i) is None for i in planted_ids)
+
+
 async def test_a_message_relabelled_as_the_receivers_own_is_refused(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
@@ -159,7 +207,7 @@ async def test_a_flood_of_relabelled_copies_raises_one_alert(
         if frame.get("t") != "deliver" or env.get("kind") != "application":
             return [frame]
         copies = [
-            {**frame, "env": {**env, "sender": s, "msg_id": f"{n:022d}"}}
+            {**frame, "env": {**env, "sender": s, "msg_id": named_id(f"copy-{n}")}}
             for n, s in enumerate(forged * 10)
         ]
         return [*copies, frame]

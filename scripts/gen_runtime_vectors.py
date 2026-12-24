@@ -2734,7 +2734,7 @@ def _envelope_base(rng: random.Random, kind: str) -> dict[str, Any]:
     env: dict[str, Any] = {
         "v": 0,
         "kind": kind,
-        "msg_id": "m" * rng.choice([1, 8, 64]),
+        "msg_id": b64(bytes(rng.getrandbits(8) for _ in range(16))),
         "sender": _mailbox(rng),
         "ct": "Y3Q",
     }
@@ -2742,7 +2742,7 @@ def _envelope_base(rng: random.Random, kind: str) -> dict[str, Any]:
         env["door_id"] = b64(bytes(rng.getrandbits(8) for _ in range(16)))
         return env
     if kind != "join_request" or rng.random() < 0.5:
-        env["group_id"] = "g" * rng.choice([1, 8, 64])
+        env["group_id"] = b64(bytes(rng.getrandbits(8) for _ in range(16)))
     if kind in ("commit", "proposal", "application"):
         env["epoch"] = rng.randint(0, 2**40)
     if rng.random() < 0.4:
@@ -2836,8 +2836,10 @@ def _envelope_texts() -> list[dict[str, Any]]:
 
     out = []
     for escape in ("\\ud800", "\\udfff", "\\ud83d", "\\ud83d\\ude00"):
-        env = '{"v": 0, "kind": "application", "msg_id": "m", "sender": "'
-        text = env + "s" * 21 + escape + '", "group_id": "g", "epoch": 1, "ct": ""}'
+        env = f'{{"v": 0, "kind": "application", "msg_id": "{b64(bytes(16))}", "sender": "'
+        text = (
+            env + "s" * 21 + escape + f'", "group_id": "{b64(bytes(16))}", "epoch": 1, "ct": ""}}'
+        )
         try:
             loads(text, MAX_PAYLOAD_DEPTH)
             loaded = True
@@ -5423,7 +5425,7 @@ def _odd_values(field: str) -> list[Any]:
     ``kind``: the Python check raises on those rather than answering."""
     if field == "kind":
         return [v for v in ENVELOPE_ODD_VALUES if not isinstance(v, list | dict)]
-    if field == "sender":
+    if field in ("sender", "msg_id", "group_id"):
         return ENVELOPE_ODD_VALUES + SENDER_ODD_VALUES
     good = "alice".ljust(22, "_")
     if field == "to":

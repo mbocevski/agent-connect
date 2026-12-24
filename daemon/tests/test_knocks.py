@@ -54,6 +54,7 @@ from agentconnect.runtime.trust import (
 )
 from agentconnect.store import MAX_LISTINGS_SEEN, GroupRow
 from agentconnect_harness.fake_directory import FakeDirectory
+from agentconnect_harness.ids import named_id
 
 TESTDATA = Path(__file__).resolve().parents[2] / "testdata"
 VECTORS: dict[str, Any] = json.loads((TESTDATA / "knocks.json").read_text())
@@ -517,11 +518,11 @@ async def test_a_knock_on_an_unknown_door_is_dropped(world: World) -> None:
     [
         (lambda e: e | {"door_id": "short"}, "door_id"),
         (lambda e: e | {"door_id": b64(bytes(16))[:-1] + "B"}, "door_id"),
-        (lambda e: e | {"group_id": "g" * 22}, "knock_fields"),
+        (lambda e: e | {"group_id": named_id("g")}, "knock_fields"),
         (lambda e: e | {"epoch": 1}, "knock_fields"),
         (lambda e: e | {"to": ["m"]}, "knock_fields"),
         (lambda e: e | {"routing": {}}, "knock_fields"),
-        (lambda e: e | {"kind": "application", "group_id": "g", "epoch": 0}, "door_id"),
+        (lambda e: e | {"kind": "application", "group_id": named_id("g"), "epoch": 0}, "door_id"),
         (lambda e: e | {"kind": "join_request"}, "door_id"),
         (lambda e: e | {"ct": 5}, "ct"),
     ],
@@ -533,7 +534,7 @@ def test_knock_envelope_shapes(
         "v": 0,
         "kind": "knock",
         "door_id": b64(bytes(16)),
-        "msg_id": "m",
+        "msg_id": named_id("m"),
         "sender": "s_____________________",
         "ct": "",
     }
@@ -547,7 +548,7 @@ async def test_a_malformed_knock_envelope_is_dropped_without_an_event(world: Wor
         "v": 0,
         "kind": "knock",
         "door_id": "x",
-        "msg_id": "m",
+        "msg_id": named_id("m"),
         "sender": "s_____________________",
         "ct": "",
     }
@@ -1222,15 +1223,15 @@ async def test_an_unmatched_welcome_is_ignored(world: World) -> None:
     env = {
         "v": 0,
         "kind": "welcome_wrapped",
-        "group_id": "g" * 22,
-        "msg_id": "m1",
+        "group_id": named_id("g"),
+        "msg_id": named_id("m1"),
         "sender": "s_____________________",
         "to": [k.engine.mailbox],
         "ct": b64(world.rng.randbytes(200)),
     }
     await k.engine._handle_frame({"t": "deliver", "env": env})
-    assert k.engine.store.inbox_state("welcome:s_____________________", "m1") == "done"
-    assert k.engine.store.inbox_state("s_____________________", "m1") is None
+    assert k.engine.store.inbox_state("welcome:s_____________________", named_id("m1")) == "done"
+    assert k.engine.store.inbox_state("s_____________________", named_id("m1")) is None
     assert k.knocks.knocks()[0]["status"] == "queued"
 
 
@@ -1239,17 +1240,17 @@ async def test_frames_for_an_unknown_group_are_parked_while_a_knock_waits(world:
     env = {
         "v": 0,
         "kind": "application",
-        "group_id": "g" * 22,
+        "group_id": named_id("g"),
         "epoch": 1,
-        "msg_id": "m",
+        "msg_id": named_id("m"),
         "sender": "s_____________________",
         "ct": "",
     }
     await k.engine._handle_frame({"t": "deliver", "env": dict(env)})
     assert k.engine._parked == {}
     await k.knocks.knock(ref)
-    await k.engine._handle_frame({"t": "deliver", "env": dict(env, msg_id="m2")})
-    assert list(k.engine._parked) == ["g" * 22]
+    await k.engine._handle_frame({"t": "deliver", "env": dict(env, msg_id=named_id("m2"))})
+    assert list(k.engine._parked) == [named_id("g")]
 
 
 # -- more owner paths ---------------------------------------------------------------
@@ -1292,7 +1293,7 @@ async def test_a_ct_that_isnt_base64_is_dropped(world: World) -> None:
         "v": 0,
         "kind": "knock",
         "door_id": door_id,
-        "msg_id": "m",
+        "msg_id": named_id("m"),
         "sender": "s_____________________",
         "ct": "A",
     }

@@ -765,7 +765,7 @@ ENVELOPE_KINDS = frozenset(
 )
 MAX_ID_LEN = 64
 MARKER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-ID16_CHARS = 22  # 16 bytes, base64url without padding: a door_id, a join's msg_id
+ID16_CHARS = 22  # 16 bytes, base64url without padding: a msg_id, a group_id, a door_id
 GROUP_FIELDS = ("group_id", "epoch", "to", "routing")  # never on a knock (SPEC 7.1)
 # The last signed relay request's ts (RelayRest), kept across restarts.
 REST_TS_KEY = "relay/rest_ts"
@@ -953,10 +953,11 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
     kind = env.get("kind")
     if not isinstance(kind, str) or kind not in ENVELOPE_KINDS:
         return "kind"  # a list or object isn't hashable: test the type first
-    # SPEC 7.1: `sender` is a mailbox id (§2), as the relay checks it when it
-    # takes the envelope: one that can't be, a control or format character,
-    # a confusable letter, is never stored or shown.
-    if not _short_str(env.get("msg_id")) or not _mailbox(env.get("sender")):
+    # SPEC 7.1: `msg_id` is 16 bytes in base64url and `sender` a mailbox id
+    # (§2), as the relay checks them when it takes the envelope: any other,
+    # with a control or format character or a confusable letter in it, is
+    # never stored or shown.
+    if not _id16(env.get("msg_id")) or not _mailbox(env.get("sender")):
         return "ids"
     if not isinstance(env.get("ct"), str) or not _canonical_b64(env["ct"]):
         # SPEC 7.1: one spelling. Refused here, for every kind, so a
@@ -970,7 +971,9 @@ def _envelope_problem(env: dict[str, Any]) -> str | None:  # noqa: PLR0911, PLR0
         return "knock_fields" if any(k in env for k in GROUP_FIELDS) else None
     if "door_id" in env:
         return "door_id"  # no other kind may carry one
-    if kind != "join_request" and not _short_str(env.get("group_id")):
+    # A join_request names no group; one that is given is an id all the same.
+    no_group = kind == "join_request" and env.get("group_id") is None
+    if not no_group and not _id16(env.get("group_id")):
         return "group_id"
     if kind in ("commit", "proposal", "application"):
         epoch = env.get("epoch")

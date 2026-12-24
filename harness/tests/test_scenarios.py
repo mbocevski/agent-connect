@@ -11,6 +11,7 @@ import pytest
 
 from agentconnect.runtime.engine import REBUILD_WAIT_SECS
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
+from agentconnect_harness.ids import named_id
 from agentconnect_harness.proxy import RelayProxy
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -198,11 +199,11 @@ async def test_replayed_frames_are_ignored(group: GroupFixture, malicious_relay:
     proxy.client_filters.append(acks)
     frame = proxy.last_delivered("application")
     await proxy.replay(frame)  # same msg_id: deduplicated
-    renamed = {**frame, "env": {**frame["env"], "msg_id": "BBBBBBBBBBBBBBBBBBBBBB"}}
+    renamed = {**frame, "env": {**frame["env"], "msg_id": named_id("renamed")}}
     await proxy.replay(renamed)  # new msg_id, same ciphertext: MLS rejects it
-    await b.wait(lambda: "BBBBBBBBBBBBBBBBBBBBBB" in acked)
+    await b.wait(lambda: named_id("renamed") in acked)
     # Refused, so its sender is unchecked: no row takes the key (SPEC 7.1).
-    assert b.inbox_state(a.mailbox, "BBBBBBBBBBBBBBBBBBBBBB") is None
+    assert b.inbox_state(a.mailbox, named_id("renamed")) is None
     await a.send(gid, {"text": "twice"})
     assert await b.wait_texts(gid, 2) == ["once", "twice"]
 

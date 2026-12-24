@@ -317,7 +317,7 @@ async def test_an_old_commit_delivered_again_ends_nothing(
     old = c.proxy.last_delivered("commit")
     c.proxy.fail_next("send", "internal", "proposal")
     await _leave(c, gid, "mismatch")
-    again = {**old, "env": {**old["env"], "msg_id": "again-0000000000000000"}}
+    again = {**old, "env": {**old["env"], "msg_id": "again-000000000000000A"}}
     await c.proxy.inject(again)
     await _gone(cluster, a, gid, c)
     await c.wait(lambda: _told(c, gid) == ["through"])
