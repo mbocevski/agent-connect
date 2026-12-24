@@ -103,6 +103,28 @@ is no user boundary to put between them.
   - one of those paths can't be checked at all, for example because of a
     link loop or a directory the daemon's user may not search.
 
+## Core dumps
+
+When a program crashes, the system can write its memory to disk: a core dump.
+The daemon's memory holds its keys and the messages it is working on, so
+`agentconnect daemon run` turns dumps off for itself before it loads a key,
+in this mode or not. So does every other `agentconnect` command, such as
+`mcp` and `identity export`, before it reads a token or a key:
+
+- it sets its core size limit (`RLIMIT_CORE`) to 0;
+- on Linux it also clears its "dumpable" flag (`prctl(PR_SET_DUMPABLE, 0)`),
+  because the kernel ignores the limit when `kernel.core_pattern` hands dumps
+  to a program, as `systemd-coredump` has it.
+
+The systemd unit and the launchd job set the limit too. If the process can't
+set one of them, it goes on, and the daemon and the MCP server log
+`core_dumps_not_off` with what failed.
+
+The flag has a side effect: a debugger or profiler run as the daemon's user
+can't attach to the daemon, and most files in its `/proc/<pid>` belong to root.
+It doesn't stop root, and memory that the system swaps out can still reach the
+disk.
+
 ## How the human reaches the human-only commands
 
 The human runs the CLI **as the daemon's user**, with `sudo`:

@@ -28,6 +28,17 @@
   <!-- 0077 -->
   <key>Umask</key>
   <integer>63</integer>
+  <!-- A crash must not write keys and messages to disk (the daemon also sets it). -->
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

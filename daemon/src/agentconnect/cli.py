@@ -38,7 +38,7 @@ from typing import Annotated, Any, Literal
 import typer
 
 import agentconnect_core
-from agentconnect import __version__, cli_support, entry, log, provision, rule_kinds
+from agentconnect import __version__, cli_support, coredump, entry, log, provision, rule_kinds
 from agentconnect import daemon as daemon_host
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.base64url import unb64
@@ -256,13 +256,15 @@ def daemon_run(
     another runtime holds the data directory (stop it, or use another
     directory), a newer version has migrated its database (run that
     version), a token file or the card keys can't be used (the line says
-    why), or the separate-OS-user mode's checks fail.
+    why), or the separate-OS-user mode's checks fail. It turns core dumps off
+    for itself, so a crash doesn't write its memory to disk.
     """
     with guard(False):
         cfg = load(config, need_relay=True)
     if tcp_port:
         cfg = cfg.with_overrides(api_tcp_port=tcp_port)
     log.configure()
+    coredump.report()
     log.forward_node_logs()
     with guard(False):
         try:
@@ -324,7 +326,8 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     the daemon or MCP session that runs on it. Its tools are agent-scope only;
     approvals, verify and safety stay CLI commands for the human
     (docs/adapters/mcp.md). stdout carries MCP only; logs go to stderr or
-    --log-file. Stops on stdin EOF, SIGTERM or SIGINT.
+    --log-file. Stops on stdin EOF, SIGTERM or SIGINT. It turns core dumps
+    off for itself, so a crash doesn't write its memory to disk.
     """
     from agentconnect import mcp as mcp_host  # noqa: PLC0415 - heavy, and this command only
 
@@ -338,6 +341,7 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     if log_file is not None:
         sys.stderr = log_file.expanduser().open("a", encoding="utf-8", buffering=1)
     log.configure()
+    coredump.report()
     log.forward_node_logs()
     fds = mcp_host.claim_stdio()
     with guard(False):
@@ -3660,4 +3664,6 @@ def main(
     ] = None,
 ) -> None:
     """AgentConnect CLI."""
+    # Before any command reads a token or a key.
+    coredump.disable()
     cli_support.select_agent(agent)

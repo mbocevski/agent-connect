@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextvars
 import ctypes
 import os
+import plistlib
 import pwd
 import random
 import shutil
@@ -587,8 +588,11 @@ def test_packaged_config_turns_the_mode_on() -> None:
         "StateDirectoryMode=0700",
         "RuntimeDirectoryMode=0750",
         "UMask=0077",
+        "LimitCORE=0",
     ):
         assert line in unit.splitlines()
+    job = plistlib.loads((root / "launchd" / "network.yggdrasill.agentconnectd.plist").read_bytes())
+    assert job["SoftResourceLimits"] == job["HardResourceLimits"] == {"Core": 0}
 
 
 # -- the CLI -----------------------------------------------------------------------------

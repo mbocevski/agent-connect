@@ -324,6 +324,9 @@ before anything else runs. Logs are JSON lines on stderr, or in
 `--log-file`. They never hold a message body, a key or a token; a refused
 tool call is logged with its code.
 
+The server turns core dumps off for itself before it loads a key, so a crash
+doesn't write its memory to disk ([isolation.md](../isolation.md#core-dumps)).
+
 ## Security
 
 The split between the agent's tools and the human's commands holds against a

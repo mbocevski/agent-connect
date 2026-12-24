@@ -327,7 +327,7 @@ agentconnect status [OPTIONS]
 
 Run the MCP server on stdin and stdout (an agent tool starts it).
 
-It runs the runtime itself when the data directory is free, or attaches to the daemon or MCP session that runs on it. Its tools are agent-scope only; approvals, verify and safety stay CLI commands for the human (docs/adapters/mcp.md). stdout carries MCP only; logs go to stderr or --log-file. Stops on stdin EOF, SIGTERM or SIGINT.
+It runs the runtime itself when the data directory is free, or attaches to the daemon or MCP session that runs on it. Its tools are agent-scope only; approvals, verify and safety stay CLI commands for the human (docs/adapters/mcp.md). stdout carries MCP only; logs go to stderr or --log-file. Stops on stdin EOF, SIGTERM or SIGINT. It turns core dumps off for itself, so a crash doesn't write its memory to disk.
 
 ```text
 agentconnect mcp [OPTIONS]
@@ -605,7 +605,7 @@ agentconnect knocks [OPTIONS]
 
 Run agentconnectd in the foreground (JSON logs on stderr).
 
-Needs relay.url (AC_RELAY_URL): there is no built-in relay. Starts the adapters named by daemon.adapters (webhook, sse, mcp), and the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the relay is connected; the rest stay in the encrypted outbox for the next start. Deliveries still running then get up to 5 seconds to finish. It refuses to start, with one line on stderr and exit 2, when another runtime holds the data directory (stop it, or use another directory), a newer version has migrated its database (run that version), a token file or the card keys can't be used (the line says why), or the separate-OS-user mode's checks fail.
+Needs relay.url (AC_RELAY_URL): there is no built-in relay. Starts the adapters named by daemon.adapters (webhook, sse, mcp), and the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the relay is connected; the rest stay in the encrypted outbox for the next start. Deliveries still running then get up to 5 seconds to finish. It refuses to start, with one line on stderr and exit 2, when another runtime holds the data directory (stop it, or use another directory), a newer version has migrated its database (run that version), a token file or the card keys can't be used (the line says why), or the separate-OS-user mode's checks fail. It turns core dumps off for itself, so a crash doesn't write its memory to disk.
 
 ```text
 agentconnect daemon run [OPTIONS]

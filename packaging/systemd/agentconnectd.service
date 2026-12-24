@@ -15,6 +15,8 @@ ExecStart=/usr/bin/agentconnect daemon run
 Restart=on-failure
 RestartSec=5s
 UMask=0077
+# A crash must not write keys and messages to disk (the daemon also sets it).
+LimitCORE=0
 
 # /var/lib/agentconnect: keys, databases and both tokens, private to the user.
 StateDirectory=agentconnect

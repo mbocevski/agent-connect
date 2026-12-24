@@ -35,6 +35,7 @@ import pytest
 from hypothesis import HealthCheck, settings
 from hypothesis import core as hypothesis_core
 
+from agentconnect import coredump
 from agentconnect.clock import FakeClock
 
 SEED_ENV = "AC_TEST_SEED"
@@ -178,6 +179,16 @@ class KeyringGuard:
             # Counted before the close, which is what the caller waits for.
             self.reached += 1
             connection.close()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _core_dumps_stay_as_they_are() -> Iterator[None]:
+    """A test that calls a command in this process doesn't turn core dumps off
+    for it: that can't be undone for the limit, and on Linux it gives this
+    process's ``/proc`` files to root for every test after it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(coredump, "disable", list)
+        yield
 
 
 @pytest.fixture(autouse=True)
