@@ -1,1 +1,0 @@
-- A succession vote, an introduction or a SAS ceremony message whose first handling failed on a transient error (the database busy, say) is now handled when it is retried. Before, the retry took it as handled already: the message was never kept, and a vote lost this way could leave a succession short of its quorum.
