@@ -220,6 +220,62 @@ async def start_interruptible(*argv: str, **options: Any) -> asyncio.subprocess.
         signal.signal(signal.SIGINT, before)
 
 
+def signal_state(pid: int) -> str:
+    """The process's state and signal masks, on Linux; elsewhere nothing."""
+    status = Path(f"/proc/{pid}/status")
+    lines = status.read_text(encoding="utf-8").splitlines() if status.exists() else []
+    return "\n".join(x for x in lines if x.startswith(("State", "Sig", "ShdPnd")))
+
+
+async def ended(proc: asyncio.subprocess.Process, within: float = WAIT) -> str:
+    """What the interrupted process wrote to stderr, once it has ended. One that
+    hasn't within the limit fails the test and says why: how it handles its
+    signals, its output so far, and its stack."""
+    outputs = asyncio.ensure_future(proc.communicate())
+    if not (await asyncio.wait({outputs}, timeout=within))[0]:
+        signals = signal_state(proc.pid)
+        proc.send_signal(signal.SIGABRT)  # faulthandler writes the stack to stderr
+        out, err = await asyncio.wait_for(outputs, WAIT)
+        pytest.fail(
+            f"still running {within} s after Ctrl+C\n{signals}\n"
+            f"-- stdout\n{out.decode()}\n-- stderr\n{err.decode()}",
+            pytrace=False,
+        )
+    return outputs.result()[1].decode()
+
+
+async def test_an_agent_that_runs_on_after_ctrl_c_says_why() -> None:
+    proc = await start_interruptible(
+        sys.executable,
+        "-Xfaulthandler",
+        "-uc",
+        "import signal, time\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "print('up')\n"
+        "print('still here')\n"
+        "def busy(): time.sleep(60)\n"
+        "busy()",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        assert await asyncio.wait_for(proc.stdout.readline(), WAIT) == b"up\n"
+        proc.send_signal(signal.SIGINT)
+        with pytest.raises(pytest.fail.Exception, match="after Ctrl") as failed:
+            await ended(proc, within=0.2)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    said = str(failed.value)
+    assert "still here" in said
+    assert "in busy" in said
+    if sys.platform == "linux":
+        (ignored,) = re.findall(r"^SigIgn:\s*([0-9a-f]+)$", said, re.MULTILINE)
+        assert int(ignored, 16) >> (signal.SIGINT - 1) & 1
+
+
 async def test_ctrl_c_reaches_the_agent_of_a_run_that_ignores_it() -> None:
     before = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
@@ -268,6 +324,7 @@ class Quickstart:
         (self.home / "bob.py").write_text(block, encoding="utf-8")
         self.agent = await start_interruptible(
             sys.executable,
+            "-Xfaulthandler",  # a stack, if it doesn't end
             "-u",
             "bob.py",
             cwd=self.home,
@@ -443,8 +500,7 @@ async def test_readme_quickstart_runs(readme_cluster: Cluster, shortdir: Path) -
         assert await qs.agent_prints() == r"'\x1b[2Jverified'"
         assert qs.agent is not None
         qs.agent.send_signal(signal.SIGINT)  # Ctrl+C
-        _, err = await asyncio.wait_for(qs.agent.communicate(), WAIT)
-        assert err.decode().rstrip().endswith("KeyboardInterrupt")
+        assert (await ended(qs.agent)).rstrip().endswith("KeyboardInterrupt")
         for node in (alice, bob):
             members = (await node.api("GET", f"/v0/groups/{gid}"))["members"]
             assert all(m["verified"] for m in members if not m["self"]), members
