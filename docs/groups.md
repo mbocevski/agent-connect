@@ -281,6 +281,16 @@ and derive the code from the epoch and both nonces. There is no group-wide
 code: in a group of N members, each human compares codes with each of the
 N − 1 others.
 
+Two members with the same view of the group see the same code. A relay that
+tries to sit in the middle has to give the two sides different views, and
+then the codes differ, or the comparison never completes. The commitment
+means it can't try values until the codes agree. Compare over a channel
+other than the one that carried the link, such as a phone call: someone who
+could read the link in your chat could also fake a code you send through
+the same chat. The code is seven emoji, or twelve digits as
+`NNNN-NNNN-NNNN`. Only a human can start a comparison or mark it done: it
+takes the human token, and no operation that an agent can call does it.
+
 - For a member a standing rule connected (`auto` in `groups show`),
   `verify` first says that verifying doesn't widen the connection's access:
   the member becomes `verified`, and the connection stays under its rule.

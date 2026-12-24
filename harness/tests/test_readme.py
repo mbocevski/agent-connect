@@ -4,9 +4,9 @@ A shell block in README.md is runnable when the line before its fence is
 ``<!-- runnable: <actor> -->``. The blocks run in order. For each actor the
 test owns the environment, so a few lines are interpreted, not executed:
 
-* ``source .venv/bin/activate`` and ``export AC_*=...``: the test puts the
-  workspace's ``agentconnect`` on PATH and sets the same variables to its own
-  values (the variables the README exports must be the ones it sets);
+* ``export AC_*=...``: the test puts the workspace's ``agentconnect`` on PATH
+  and sets the same variables to its own values (the variables the README
+  exports must be the ones it sets);
 * ``agentconnect daemon run ...``: starts that actor's daemon in-process, on
   the harness relay, with the local API on its Unix socket.
 
@@ -48,7 +48,6 @@ FENCE = re.compile(r"^```(sh|bash)$")
 EXPORT = re.compile(r"^export (AC_[A-Z_]+)=")
 PLACEHOLDER = re.compile(r"<(url|request_id|group)>")
 INVITE_URL = re.compile(r"https?://\S+/i/[A-Za-z0-9_-]+#\S+")
-ACTIVATE = "source .venv/bin/activate"
 DAEMON = "agentconnect daemon run"
 README_ENV = {"AC_RELAY_URL", "AC_DATA_DIR"}
 # CLI commands the quickstart may use (docs/cli.md).
@@ -164,9 +163,9 @@ def test_parser_rejects_malformed_blocks(text: str) -> None:
 
 
 def test_readme_quickstart_is_well_formed() -> None:
-    """Every actor activates the venv, exports exactly the variables
-    the test provides, starts a daemon before using it, and uses only known
-    commands and placeholders."""
+    """Every actor exports exactly the variables the test provides, starts a
+    daemon before using it, and uses only known commands and
+    placeholders."""
     steps = runnable_steps(README.read_text(encoding="utf-8"))
     actors = {s.actor for s in steps}
     assert actors == {"alice", "bob"}
@@ -174,15 +173,25 @@ def test_readme_quickstart_is_well_formed() -> None:
     known = KNOWN
     for actor in actors:
         mine = [s.line for s in steps if s.actor == actor]
-        assert mine[0] == ACTIVATE
         assert {m.group(1) for line in mine if (m := EXPORT.match(line))} == README_ENV
         started = next(i for i, line in enumerate(mine) if line.startswith(DAEMON))
         for i, line in enumerate(mine):
-            if line == ACTIVATE or EXPORT.match(line):
+            if EXPORT.match(line):
                 continue
             assert line.startswith("agentconnect "), line
             assert line.split()[1] in known, line
             assert i >= started, f"{actor} runs {line!r} before starting a daemon"
+
+
+def test_readme_blocks_end_where_a_daemon_starts() -> None:
+    """A reader pastes a block as a whole, and a daemon needs a moment before it
+    answers: a command after it in the same block fails. The run below can't
+    see that, because it waits for its daemons."""
+    text = README.read_text(encoding="utf-8")
+    blocks = re.findall(r"<!-- runnable: .*?-->\n```sh\n(.*?)```", text, flags=re.DOTALL)
+    starts = [b.splitlines() for b in blocks if DAEMON in b]
+    assert len(starts) == 2
+    assert all(lines[-1].startswith(DAEMON) for lines in starts), starts
 
 
 @pytest.fixture
@@ -265,7 +274,7 @@ class Quickstart:
         return line
 
     async def run(self, step: Step) -> None:
-        if step.line == ACTIVATE or EXPORT.match(step.line):
+        if EXPORT.match(step.line):
             return
         await self.wait_for(step.actor)
         if step.line.startswith(DAEMON):
@@ -325,7 +334,7 @@ async def test_runner_drives_the_cli_against_harness_daemons(
     home.mkdir()
     qs = Quickstart(readme_cluster, home)
     try:
-        for line in (ACTIVATE, "export AC_DATA_DIR=x", f"{DAEMON} 2>> a.log &"):
+        for line in ("export AC_DATA_DIR=x", f"{DAEMON} 2>> a.log &"):
             await qs.run(Step("alice", line))
         await qs.run(Step("alice", "agentconnect status --json | grep -q '\"connected\": true'"))
         alice = qs.nodes["alice"]

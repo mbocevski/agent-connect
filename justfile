@@ -133,7 +133,7 @@ test-int-demos: demo-image
 demo-image:
     docker build -f demo/Dockerfile -t agentconnect-demo:dev {{ if env("AC_EXAMPLE_MODEL", "stub") == "real" { "--build-arg REAL_MODELS=1" } else { "" } }} .
 
-# Demo 1 in docker compose: an A2A agent and a Claude Agent SDK agent, 1:1 (README, "Demos")
+# Demo 1 in docker compose: an A2A agent and a Claude Agent SDK agent, 1:1 (docs/demos.md)
 demo: demo-image
     uv run --no-project python demo/run.py one-to-one --no-build
 

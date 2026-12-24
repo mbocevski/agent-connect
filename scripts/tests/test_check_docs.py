@@ -502,6 +502,18 @@ def add_changelog_entry(repo: Path, name: str = "new-feature.added.md") -> None:
     commit(repo, "docs: changelog", {f"changelog.d/{name}": "- A new\n  feature.\n"})
 
 
+@pytest.mark.parametrize("skip", [{}, {"SKIP_DOCS": "true"}], ids=["plain", "skip-docs"])
+def test_main_a_feature_that_no_doc_describes_fails(
+    repo: Path, capsys: pytest.CaptureFixture[str], skip: dict[str, str]
+) -> None:
+    """Code and a changelog fragment, and no other file: skip-docs alone doesn't
+    let it through."""
+    commit(repo, "feat: new flag", {"cli.py": "v2\n"})
+    add_changelog_entry(repo)
+    assert check_docs.main(["base"], skip, repo) == 1
+    assert "describe the feature in one of: docs/cli.md, README.md" in capsys.readouterr().err
+
+
 # A rule that another doc than the component's guide satisfies, so that the
 # feature check alone decides.
 TWO_DOCS_MAP = MAP.replace('docs = ["docs/cli.md"]', 'docs = ["docs/cli.md", "docs/api.md"]')
