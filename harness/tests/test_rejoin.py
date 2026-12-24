@@ -317,7 +317,7 @@ async def test_an_invite_to_a_group_bob_was_in_is_refused_unless_he_rejoins_it(
     await _talk(a, b, gid, "after")
 
 
-# -- a pinned peer the human revoked from a group (ADR-007 Decision 4) -------------
+# -- the join requests of an instance that joined, left or is still listed ----------
 
 
 async def _asks_again(a: Node, b: Node, gid: str) -> tuple[str, str]:
@@ -332,7 +332,6 @@ async def _asks_again(a: Node, b: Node, gid: str) -> tuple[str, str]:
     return first, second
 
 
-# The Python runtime keeps the second request, whose joiner refuses its Welcome.
 @pytest.mark.hosts("rust")
 @pytest.mark.parametrize("gone", ["left", "removed"])
 @pytest.mark.parametrize("approved", ["after", "with the first"])

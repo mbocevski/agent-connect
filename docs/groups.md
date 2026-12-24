@@ -224,8 +224,7 @@ already_member`, and it stays pending, auto-approve or not. If that instance
 can't use the group, remove it, then approve the request or send a new
 invite. The invite is accepted with `--rejoin` if the instance was in the
 group before ([Removing](#removing)), and without it if its Welcome never
-arrived. The Python runtime reports `commit_failed` instead, and keeps the
-earlier requests.
+arrived.
 
 An approval whose Add would take the group past its `max_members` is
 refused with `409 group_full` and stays pending, auto-approve or not. A
