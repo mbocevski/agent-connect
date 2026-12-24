@@ -582,8 +582,8 @@ def _tree(version: str, cargo: str, installed: str) -> dict[str, str]:
             "agentconnect-cli", version, 'source = { editable = "daemon" }\n', "httpx"
         ),
         "README.md": (
-            f"# AgentConnect\n\nThe latest pre-release is {installed}:\n\n"
-            f"uv tool install agentconnect-cli=={installed}\n"
+            f"# AgentConnect\n\nuv tool install agentconnect-cli=={installed}\n"
+            f"docker run ghcr.io/mbocevski/agentconnect-relay:{installed}\n"
         ),
         "core-py/README.md": page,
         "daemon/README.md": page,

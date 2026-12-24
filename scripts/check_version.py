@@ -54,8 +54,11 @@ PYPI_READMES = ("core-py/README.md", "daemon/README.md", "sdk/python/README.md")
 BLOB = re.compile(r"https://github\.com/mbocevski/agent-connect/blob/([^/)\s]+)/")
 RELATIVE_LINK = re.compile(r"\]\((?!https?://|mailto:|#)([^)]*)\)")
 INSTALL = re.compile(r"^uv tool install agentconnect-cli==(\S+)$", re.M)
-# The relay image that the README's quickstart runs.
-RELAY_IMAGE = re.compile(r"agentconnect-relay:([^\s`]+)")
+# The relay image that the README's quickstart runs, and every reference to one
+# of that name: from another registry or owner, or from Docker Hub, which is what
+# a name without either means.
+RELAY_NAME = "ghcr.io/mbocevski/agentconnect-relay"
+RELAY_IMAGE = re.compile(r"[^\s`]*/agentconnect-relay[^\s`]*|(?<!\S)agentconnect-relay[:@][^\s`]+")
 
 
 def install_command(version: str) -> str:
@@ -171,10 +174,13 @@ def _problems_of_docs(version: str, found: list[str]) -> None:
             found.append(f"README.md installs {release}, which is not below {version}")
     if install_command(release) not in readme.splitlines():
         found.append(f"README.md has no line {install_command(release)!r}")
+    wanted = f"{RELAY_NAME}:{release}"
+    images = set(RELAY_IMAGE.findall(readme))
     found.extend(
-        f"README.md runs agentconnect-relay:{image}, expected {release}"
-        for image in sorted(set(RELAY_IMAGE.findall(readme)) - {release})
+        f"README.md runs {image}, expected {wanted}" for image in sorted(images - {wanted})
     )
+    if not images:
+        found.append(f"README.md doesn't run {wanted}")
     for rel in PYPI_READMES:
         text = (ROOT / rel).read_text(encoding="utf-8")
         refs = sorted(set(BLOB.findall(text)) - {f"v{release}"})

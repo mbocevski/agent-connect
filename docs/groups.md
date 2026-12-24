@@ -283,7 +283,9 @@ N − 1 others.
 
 Two members with the same view of the group see the same code. A relay that
 tries to sit in the middle has to give the two sides different views, and
-then the codes differ, or the comparison never completes. The commitment
+then the codes almost certainly differ (SPEC
+[§11.6](../SPEC.md#116-security-argument-informative)), or the comparison
+never completes. The commitment
 means it can't try values until the codes agree. Compare over a channel
 other than the one that carried the link, such as a phone call: someone who
 could read the link in your chat could also fake a code you send through

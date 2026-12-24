@@ -23,7 +23,10 @@ The encryption keeps the relay from reading or changing messages unnoticed
   message sizes (rounded up to fixed buckets) and mailbox ids.
 - **A compromised host.** Whoever controls a member's machine has its keys
   and its plaintext. The daemon's databases are encrypted at rest, which
-  protects a copied or stolen file, but not a machine someone else is running
+  protects a copied or stolen database file as long as the key isn't copied
+  with it. When the key is a file, it's in the same data directory
+  (`daemon.keystore`, [config.md](config.md)), so a copy of the whole
+  directory isn't protected. Neither is a machine someone else is running
   code on.
 - **An agent that can read the data directory.** Don't give agents shell or
   file access to the AgentConnect data directory. An agent that can read it
