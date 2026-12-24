@@ -1063,11 +1063,20 @@ async fn no_withdrawal_request_outlives_its_withdrawal() {
     assert!(left.is_empty(), "{left:?}");
 }
 
-/// A pass that was waiting before the withdrawal takes it up first: the
-/// request then answers what the pass did.
-#[tokio::test]
-async fn a_withdrawal_the_worker_took_up_first_is_answered() {
-    let (_dir, manager) = worker_case("step_renews");
+/// A withdrawal taken up by a pass that was waiting before it, with the
+/// directory answering the withdrawals with `answers` in order, then taking
+/// them: the request's answer, checked to give as many closed doors as the
+/// relay closed.
+async fn withdrawn_by_the_worker(
+    answers: Vec<Value>,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<ListingManager<Host>>,
+    agentconnect_runtime::listing::manager::Withdrawn,
+) {
+    let (dir, manager) = worker_case("step_renews");
+    let script = &manager.host().answers;
+    script.lock().unwrap().insert("withdraw".into(), answers);
     let manager = std::sync::Arc::new(manager);
     let held = manager.host().hold.lock().await;
     let renewal = tokio::spawn({
@@ -1095,11 +1104,35 @@ async fn a_withdrawal_the_worker_took_up_first_is_answered() {
     assert!(renewal.await.unwrap());
     assert!(pass.await.unwrap());
     let answer = withdrawal.await.unwrap().unwrap();
-    assert_eq!(
-        (answer.state.as_str(), answer.doors_closed),
-        ("withdrawn", 0)
-    );
+    let closed = methods(&manager)
+        .iter()
+        .filter(|m| *m == "close_door")
+        .count();
+    assert!(closed > 0);
+    assert_eq!(answer.doors_closed, closed, "the doors the relay closed");
+    assert_eq!(answer.doors_close_pending, 0);
+    (dir, manager, answer)
+}
+
+/// A pass that was waiting before the withdrawal takes it up first: the
+/// request then answers what the pass did, the doors it closed included.
+#[tokio::test]
+async fn a_withdrawal_the_worker_took_up_first_is_answered() {
+    let (_dir, manager, answer) = withdrawn_by_the_worker(vec![]).await;
+    assert_eq!(answer.state, "withdrawn");
     assert_eq!(answer.seq, listing_row(&manager, "planner").max_signed_seq);
+    assert_eq!(withdrawn_events(&manager), 1);
+}
+
+/// The same with the directory out of reach for the pass: the request goes
+/// on where the pass stopped, and its answer has the doors closed before.
+#[tokio::test]
+async fn a_withdrawal_the_worker_began_counts_the_doors_it_closed() {
+    let (_dir, manager, answer) =
+        withdrawn_by_the_worker(vec![json!(["unavailable", 503, "try again"])]).await;
+    assert_eq!(answer.state, "withdrawn", "sent by the request");
+    let sent = methods(&manager);
+    assert_eq!(sent.iter().filter(|m| *m == "withdraw").count(), 2);
     assert_eq!(withdrawn_events(&manager), 1);
 }
 

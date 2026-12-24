@@ -206,6 +206,7 @@ fn a_store_failure_is_retried_and_debug_shows_nothing() {
         host: (),
         doors: Mutex::new(HashMap::new()),
         close_retry: Mutex::new(HashMap::new()),
+        withdrawn_doors: Mutex::new(HashMap::new()),
         lock: tokio::sync::Mutex::new(()),
         woken: std::sync::atomic::AtomicBool::new(false),
         wake: tokio::sync::Notify::new(),
