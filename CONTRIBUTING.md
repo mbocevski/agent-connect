@@ -337,24 +337,20 @@ example a refactor inside `cli.py`, add the `skip-docs` label to the PR (CI
 sets `SKIP_DOCS=true` from it, and so does the pre-push hook; `just pr
 skip-docs` covers the push that opens the PR).
 
-The components are the inventory behind the README's Status section. Each
-`[[component]]` has a name, `paths` and a `doc`, and exactly one bullet in
-the Status section, which links the doc and ends with an invisible marker:
-
-```markdown
-- **CLI** (`agentconnect`): what it does ([docs/cli.md](docs/cli.md)).
-  <!-- component: cli -->
-```
+The components are the parts of the project. Each `[[component]]` has a name,
+`paths` and a `doc`, the guide that describes it, and `README.md` links every
+one of these guides. The README itself stays short: what a feature does
+belongs in its guide.
 
 A branch that adds an `added` changelog fragment
 (`changelog.d/<slug>.added.md`) and changes a component's `paths` must also
-change `README.md`. When the README stays
+change that component's guide or `README.md`. When both stay
 correct, add the `skip-readme` label (CI sets `SKIP_README=true` from it; it
-is separate from `skip-docs`). A part with no Status bullet, such as test
-tooling, sets `readme = false`.
+is separate from `skip-docs`). A part that a reader of the README doesn't
+need, such as test tooling, sets `readme = false`.
 
-The check also fails when a Status bullet has no component or a component has
-no bullet, when a bullet links a missing file, when a Cargo or uv workspace
+The check also fails when a component's guide is missing or the README
+doesn't link it, when a Cargo or uv workspace
 member is in no component (give a new crate or package a component, or extend
 one's `paths` to `<dir>/**`), and when a `.rs` or `.py` file under a `src`
 directory is in no rule's `code` and not in `internal`. Put a new file in a

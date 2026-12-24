@@ -31,7 +31,8 @@ approvals, leaves, removals, ownership transfers, replica provisioning,
 floor control and the instance hint (`runtime/src/groups.rs`,
 `runtime/src/floor.rs`, `docs/groups.md`), with an acceptance suite in the
 harness (`harness/tests/test_group_acceptance.py`).
-The README's Status section lists what works; `docs/MAP.toml` keeps it in step.
+The README says in brief what works and links a guide for every part;
+`docs/MAP.toml` lists the parts and their guides.
 
 ## Layout
 
@@ -221,15 +222,16 @@ Python. Don't use `pip install` or global venvs.
   the tests run. There is no switch to ask for the skip, and none is needed to
   get the tests: run `just test`.
 - Docs change with the code they describe. `docs/MAP.toml` maps user-facing
-  code to its docs, lists the components behind the README Status section
-  (one `<!-- component: name -->` bullet each) and the `internal` source
+  code to its docs, lists the components with the guide of each, which the
+  README links, and the `internal` source
   files. `scripts/check_docs.py` (pre-push, `just docs-check`, CI `quick-checks`
   job, `docs` step) fails a branch whose non-docs/test/ci/chore/build/style commits change
   mapped code without touching one of its docs, a new `added` changelog
-  fragment with component code but no README change, an unclassified workspace
-  member or source file, and a Status bullet and component that don't match.
-  If the docs stay correct, label the PR `skip-docs`; if the README does,
-  `skip-readme`.
+  fragment with component code but no change to the component's guide or the
+  README, an unclassified workspace member or source file, and a component
+  whose guide the README doesn't link.
+  If the docs stay correct, label the PR `skip-docs`; if the guide and the
+  README do, `skip-readme`. Keep the README short: details go in the guides.
 - Markdown passes rumdl, lychee (offline) and Vale (`styles/AgentConnect/`:
   no filler, hype, absolute security claims or emoji). The README
   quickstart is a test (`harness/tests/test_readme.py`); keep it runnable.

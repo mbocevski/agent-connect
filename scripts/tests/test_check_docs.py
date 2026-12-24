@@ -147,8 +147,8 @@ def test_repository_map_is_valid_and_honest() -> None:
 
 
 def test_repository_structure_is_consistent() -> None:
-    """The README Status section, the components, the workspace members and
-    the source tree agree."""
+    """The README's links, the components, the workspace members and the
+    source tree agree."""
     repo = check_docs.REPO
     docs_map = check_docs.parse_map((repo / check_docs.MAP_PATH).read_text(encoding="utf-8"))
     assert check_docs.check_structure(docs_map, repo) == []
@@ -201,10 +201,9 @@ doc = "docs/cli.md"
 
 README_TEXT = """# T
 
-## Status
+## Guides
 
-- **CLI**: the commands ([docs/cli.md](docs/cli.md)).
-  <!-- component: cli -->
+- Use the commands: [docs/cli.md](docs/cli.md).
 
 ## Development
 """
@@ -326,7 +325,7 @@ def test_main_ignores_git_dir_exported_by_hooks(
     assert check_docs.main(["base"], {}, repo) == 1
 
 
-# --- README Status, components, workspace members, source files -------------
+# --- README links, components, workspace members, source files -------------
 
 CLI_COMP = Component("cli", ("cli.py",), "docs/cli.md")
 HARNESS = Component("harness", ("harness/**",), "TESTING.md", readme=False)
@@ -336,80 +335,62 @@ def everything_exists(_path: str) -> bool:
     return True
 
 
-def status(
-    readme: str,
+def links(
+    readme: str | None,
     comps: tuple[Component, ...] = (CLI_COMP,),
     exists: Callable[[str], bool] = everything_exists,
 ) -> list[str]:
-    return [str(e) for e in check_docs.check_status(comps, readme, exists)]
+    return [str(e) for e in check_docs.check_guides(comps, readme, exists)]
 
 
-def test_status_consistent_readme_passes() -> None:
-    assert status(README_TEXT) == []
+def test_guides_linked_from_the_readme_pass() -> None:
+    assert links(README_TEXT) == []
 
 
-def test_status_missing_bullet_fails() -> None:
-    errors = status("# T\n\n## Status\n\nNothing here.\n\n## Development\n")
-    assert errors == ["[cli] has no README Status bullet (<!-- component: cli -->)"]
+@pytest.mark.parametrize("target", ["docs/cli.md#top", "./docs/cli.md", 'docs/cli.md "The CLI"'])
+def test_a_guide_link_may_have_an_anchor_a_dot_or_a_title(target: str) -> None:
+    assert links(f"# T\n\nSee [the CLI]({target}).\n") == []
 
 
-def test_status_bullet_without_component_fails() -> None:
-    text = README_TEXT.replace("## Development", "- **Extra**: a feature.\n\n## Development")
-    [error] = status(text)
-    assert "'- **Extra**: a feature.'" in error
-    assert "has no component" in error
-
-
-def test_status_bullet_naming_unknown_component_fails() -> None:
-    text = README_TEXT.replace("component: cli", "component: cli, ghost")
-    [error] = status(text)
-    assert "unknown component 'ghost'" in error
-
-
-def test_status_bullet_must_link_the_component_doc() -> None:
-    [error] = status(README_TEXT.replace("(docs/cli.md)", "(docs/api.md)"))
-    assert "does not link docs/cli.md" in error
-
-
-def test_status_bullet_linking_a_missing_file_fails() -> None:
-    errors = status(README_TEXT, exists=lambda p: p != "docs/cli.md")
-    assert any("[cli] doc docs/cli.md does not exist" in e for e in errors)
-    assert any("links docs/cli.md, which does not exist" in e for e in errors)
-
-
-def test_status_ignores_external_and_anchor_links() -> None:
-    text = README_TEXT.replace(
-        "the commands", "[a](https://example.org/x) [b](#development) [c](docs/cli.md#top)"
-    )
-    assert status(text) == []
-
-
-def test_status_bullet_may_cover_several_components() -> None:
+def test_a_component_whose_guide_the_readme_does_not_link_fails() -> None:
     other = Component("api", ("api.py",), "docs/api.md")
-    text = (
-        "## Status\n\n- Both ([cli](docs/cli.md), [api](docs/api.md)).\n"
-        "  <!-- component: cli, api -->\n"
-    )
-    assert status(text, (CLI_COMP, other)) == []
+    assert links(README_TEXT, (CLI_COMP, other)) == ["[api] README.md does not link docs/api.md"]
 
 
-def test_status_readme_false_component_needs_no_bullet() -> None:
-    assert status(README_TEXT, (CLI_COMP, HARNESS)) == []
-    text = README_TEXT.replace(
-        "## Development", "- T ([t](TESTING.md))\n  <!-- component: harness -->\n"
-    )
-    assert status(text, (CLI_COMP, HARNESS)) == [
-        "[harness] is readme = false but has a README Status bullet"
-    ]
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The guide is docs/cli.md.\n",
+        "[elsewhere](https://example.org/docs/cli.md)\n",
+        "[a section](#docs/cli.md)\n",
+        "<!-- [cli](docs/cli.md) -->\n",
+        "<!--\n[cli](docs/cli.md)\n-->\n",
+        "```md\n[cli](docs/cli.md)\n```\n",
+        "[another](docs/cli.md.bak)\n",
+    ],
+    ids=["text", "external", "anchor", "comment", "long-comment", "code", "longer-name"],
+)
+def test_only_a_link_a_reader_can_follow_counts(text: str) -> None:
+    assert links(text) == ["[cli] README.md does not link docs/cli.md"]
 
 
-def test_status_without_a_section() -> None:
-    assert status("# T\n") == ["README.md has no '## Status' section"]
-    assert check_docs.check_status([CLI_COMP], None, everything_exists) == ["README.md not found"]
+def test_a_link_after_a_code_block_counts() -> None:
+    assert links("```sh\nls\n```\n\n[cli](docs/cli.md)\n") == []
 
 
-def test_status_section_ends_at_the_next_heading() -> None:
-    assert status(README_TEXT + "- **Later**: not a Status bullet.\n") == []
+def test_a_component_whose_guide_is_missing_fails() -> None:
+    errors = links(README_TEXT, exists=lambda p: p != "docs/cli.md")
+    assert errors == ["[cli] doc docs/cli.md does not exist"]
+
+
+def test_a_readme_false_component_needs_no_link_but_its_doc() -> None:
+    assert links(README_TEXT, (CLI_COMP, HARNESS)) == []
+    errors = links(README_TEXT, (CLI_COMP, HARNESS), lambda p: p != "TESTING.md")
+    assert errors == ["[harness] doc TESTING.md does not exist"]
+
+
+def test_guides_without_a_readme() -> None:
+    assert links(None) == ["README.md not found"]
 
 
 def write(root: Path, name: str, text: str) -> None:
@@ -478,48 +459,84 @@ def test_parse_map_component_errors(text: str, error: str) -> None:
         check_docs.parse_map(text)
 
 
-def test_feature_without_readme_change_fails() -> None:
+def test_feature_without_a_guide_or_readme_change_fails() -> None:
     commits = [Commit("feat: x", ("cli.py",))]
-    v = check_docs.check_readme([CLI_COMP], commits, {"- New"})
+    v = check_docs.check_feature([CLI_COMP], commits, {"- New"})
     assert v is not None
     assert [c.name for c in v.components] == ["cli"]
     assert v.code == ("cli.py",)
+
+
+@pytest.mark.parametrize("doc", ["README.md", "docs/cli.md"])
+def test_feature_described_in_the_readme_or_the_guide_passes(doc: str) -> None:
+    commits = [Commit("feat: x", ("cli.py",)), Commit("docs: s", (doc,))]
+    assert check_docs.check_feature([CLI_COMP], commits, {"- New"}) is None
+
+
+def test_feature_described_in_another_components_guide_fails() -> None:
+    other = Component("api", ("api.py",), "docs/api.md")
+    commits = [Commit("feat: x", ("cli.py", "docs/api.md"))]
+    v = check_docs.check_feature([CLI_COMP, other], commits, {"- New"})
+    assert v is not None
+    assert [c.name for c in v.components] == ["cli"]
+
+
+def test_feature_in_nested_components_needs_one_of_their_guides() -> None:
+    """A path may be in a component and in the wider one around it."""
+    wider = Component("daemon", ("*.py",), "docs/config.md")
+    commits = [Commit("feat: x", ("cli.py", "docs/cli.md"))]
+    assert check_docs.check_feature([CLI_COMP, wider], commits, {"- New"}) is None
 
 
 def test_feature_check_passes_when_it_should() -> None:
     entry = {"- New"}
     feat = Commit("feat: x", ("cli.py",))
     comps = [CLI_COMP, HARNESS]
-    assert check_docs.check_readme(comps, [feat], set()) is None
-    assert check_docs.check_readme(comps, [feat, Commit("docs: s", ("README.md",))], entry) is None
-    assert check_docs.check_readme(comps, [Commit("ci: x", ("cli.py",))], entry) is None
-    assert check_docs.check_readme(comps, [Commit("feat: x", ("other.py",))], entry) is None
-    assert check_docs.check_readme(comps, [Commit("feat: x", ("harness/a.py",))], entry) is None
+    assert check_docs.check_feature(comps, [feat], set()) is None
+    assert check_docs.check_feature(comps, [Commit("ci: x", ("cli.py",))], entry) is None
+    assert check_docs.check_feature(comps, [Commit("feat: x", ("other.py",))], entry) is None
+    assert check_docs.check_feature(comps, [Commit("feat: x", ("harness/a.py",))], entry) is None
 
 
 def add_changelog_entry(repo: Path, name: str = "new-feature.added.md") -> None:
     commit(repo, "docs: changelog", {f"changelog.d/{name}": "- A new\n  feature.\n"})
 
 
-def test_main_added_entry_without_readme_fails_and_skip_readme_passes(
-    repo: Path, capsys: pytest.CaptureFixture[str]
+# A rule that another doc than the component's guide satisfies, so that the
+# feature check alone decides.
+TWO_DOCS_MAP = MAP.replace('docs = ["docs/cli.md"]', 'docs = ["docs/cli.md", "docs/api.md"]')
+
+
+@pytest.fixture
+def feature_repo(repo: Path) -> Path:
+    commit(repo, "chore: map", {"docs/MAP.toml": TWO_DOCS_MAP})
+    git(repo, "branch", "-f", "base", "HEAD")
+    commit(repo, "feat: new flag", {"cli.py": "v2\n", "docs/api.md": "flag\n"})
+    add_changelog_entry(repo)
+    return repo
+
+
+def test_main_added_entry_without_guide_or_readme_fails_and_skip_readme_passes(
+    feature_repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    commit(repo, "feat: new flag", {"cli.py": "v2\n", "docs/cli.md": "flag\n"})
-    add_changelog_entry(repo)
-    assert check_docs.main(["base"], {}, repo) == 1
+    assert check_docs.main(["base"], {}, feature_repo) == 1
     err = capsys.readouterr().err
-    assert "README.md did not" in err
+    assert "docs/cli.md" in err
+    assert "README.md" in err
     assert "skip-readme" in err
-    assert check_docs.main(["base"], {"SKIP_README": "true"}, repo) == 0
-    # skip-docs is a different escape hatch and does not skip the README check.
-    assert check_docs.main(["base"], {"SKIP_DOCS": "true"}, repo) == 1
+    assert check_docs.main(["base"], {"SKIP_README": "true"}, feature_repo) == 0
+    # skip-docs is a different escape hatch and does not skip this check.
+    assert check_docs.main(["base"], {"SKIP_DOCS": "true"}, feature_repo) == 1
 
 
-def test_main_added_entry_with_readme_change_passes(repo: Path) -> None:
-    commit(repo, "feat: new flag", {"cli.py": "v2\n", "docs/cli.md": "flag\n"})
-    add_changelog_entry(repo)
-    commit(repo, "docs(readme): status", {"README.md": README_TEXT + "\nMore.\n"})
-    assert check_docs.main(["base"], {}, repo) == 0
+@pytest.mark.parametrize(
+    ("name", "text"), [("README.md", README_TEXT + "\nMore.\n"), ("docs/cli.md", "flag\n")]
+)
+def test_main_added_entry_with_the_readme_or_the_guide_passes(
+    feature_repo: Path, name: str, text: str
+) -> None:
+    commit(feature_repo, "docs: describe the flag", {name: text})
+    assert check_docs.main(["base"], {}, feature_repo) == 0
 
 
 def test_main_without_a_new_added_entry_passes(repo: Path) -> None:
@@ -561,21 +578,12 @@ def test_main_added_entry_without_component_code_passes(repo: Path) -> None:
     assert check_docs.main(["base"], {}, repo) == 0
 
 
-def test_main_fails_on_a_component_without_a_readme_bullet(
+def test_main_fails_on_a_component_whose_guide_is_not_linked(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    commit(repo, "docs: drop the bullet", {"README.md": "# T\n\n## Status\n\nNone.\n"})
+    commit(repo, "docs: drop the link", {"README.md": "# T\n"})
     assert check_docs.main(["base"], {}, repo) == 1
-    assert "[cli] has no README Status bullet" in capsys.readouterr().err
-
-
-def test_main_fails_on_a_readme_bullet_without_a_component(
-    repo: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    text = README_TEXT.replace("## Development", "- **Extra**: a thing.\n\n## Development")
-    commit(repo, "docs: add a bullet", {"README.md": text})
-    assert check_docs.main(["base"], {}, repo) == 1
-    assert "has no component" in capsys.readouterr().err
+    assert "[cli] README.md does not link docs/cli.md" in capsys.readouterr().err
 
 
 def test_main_fails_on_an_unclassified_workspace_member(
@@ -610,6 +618,6 @@ def test_main_fails_on_an_unclassified_source_file(
 def test_main_structure_errors_survive_a_missing_base(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    commit(repo, "docs: drop the bullet", {"README.md": "# T\n\n## Status\n\nNone.\n"})
+    commit(repo, "docs: drop the link", {"README.md": "# T\n"})
     assert check_docs.main(["origin/nope"], {}, repo) == 1
     assert "skipping" in capsys.readouterr().out
