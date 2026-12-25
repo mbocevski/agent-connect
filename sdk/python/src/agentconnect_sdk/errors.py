@@ -7,8 +7,10 @@ class AgentConnectError(Exception):
     """The daemon refused or could not do something.
 
     ``code`` is the daemon's error code (``not_found``, ``rate_limited``,
-    ``human_only``, ...) or ``not_running`` when it can't be reached;
-    ``status`` is the HTTP status (0 when there was none).
+    ``human_only``, ...), ``not_running`` when it can't be reached, or
+    ``interrupted`` when its answer to a call that changes something was
+    lost: the call may or may not have happened, so check before you call
+    again. ``status`` is the HTTP status (0 when there was none).
     """
 
     def __init__(self, code: str, message: str, status: int = 0) -> None:

@@ -596,7 +596,15 @@ class AgentConnect:
             )
         except PeerMismatchError as e:
             raise AgentConnectError(e.code, str(e)) from None
-        except httpx.TransportError:
+        except httpx.RequestError as e:
+            # Only a connection that was never made is sure to have sent nothing.
+            unsent = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            if method != "GET" and not unsent:
+                msg = (
+                    "the connection to the daemon broke before it answered: this may or may "
+                    "not have happened, so check before you try again"
+                )
+                raise AgentConnectError("interrupted", msg) from None
             raise AgentConnectError("not_running", "cannot reach the daemon") from None
 
     # -- operations -------------------------------------------------------------

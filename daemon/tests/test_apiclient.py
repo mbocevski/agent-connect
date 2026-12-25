@@ -1,14 +1,21 @@
 """The CLI's client against a fake daemon: a daemon that answers ``503
-busy`` is asked again, a bounded number of times; nothing else is."""
+busy`` is asked again, a bounded number of times; nothing else is. An
+answer that is lost says whether the call may have happened."""
 
 from __future__ import annotations
 
+import contextlib
+import json
+import re
 import secrets
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
+import typer
 
+from agentconnect import cli_support
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.config import Config
 from agentconnect.tokens import API_TOKEN_FILE
@@ -115,3 +122,183 @@ def test_an_answer_that_isnt_json_is_an_api_error(
     assert (info.value.status, info.value.code) == (status, "error")
     assert len(requests) == 1
     assert sleeps == []
+
+
+# -- an answer that is lost ----------------------------------------------------------
+
+ROUTES = json.loads(
+    (Path(__file__).parents[2] / "runtime/src/api_server/routes.json").read_text(encoding="utf-8")
+)
+#: The calls that aren't a GET and change nothing: safe to repeat.
+LOOKUPS = {
+    "POST /v0/invites/inspect",
+    "POST /v0/knocks/inspect",
+    "POST /v0/listing/preview",
+    "POST /v0/listings/search",
+    "POST /v0/trust/rules/preview",
+}
+#: The calls with side effects: repeating one may do it twice.
+EFFECTS = {
+    "DELETE /v0/invites/{invite_id}",
+    "DELETE /v0/trust/rules/{name}",
+    "POST /v0/approvals/messages/{hid}/approve",
+    "POST /v0/approvals/messages/{hid}/reject",
+    "POST /v0/approvals/{rid}/approve",
+    "POST /v0/approvals/{rid}/reject",
+    "POST /v0/deliveries/ack",
+    "POST /v0/deliveries/release",
+    "POST /v0/groups",
+    "POST /v0/groups/{gid}/floor",
+    "POST /v0/groups/{gid}/introductions",
+    "POST /v0/groups/{gid}/invites",
+    "POST /v0/groups/{gid}/leave",
+    "POST /v0/groups/{gid}/members/{identity}/remove",
+    "POST /v0/groups/{gid}/members/{identity}/role",
+    "POST /v0/groups/{gid}/members/{identity}/sas",
+    "POST /v0/groups/{gid}/members/{identity}/verify",
+    "POST /v0/groups/{gid}/messages",
+    "POST /v0/groups/{gid}/owner",
+    "POST /v0/groups/{gid}/policy",
+    "POST /v0/groups/{gid}/safety",
+    "POST /v0/groups/{gid}/sas/mismatch",
+    "POST /v0/groups/{gid}/sas/runs/{run}/cancel",
+    "POST /v0/groups/{gid}/sas/runs/{run}/labels",
+    "POST /v0/groups/{gid}/sas/runs/{run}/peer-started",
+    "POST /v0/groups/{gid}/stay",
+    "POST /v0/groups/{gid}/succession/present",
+    "POST /v0/groups/{gid}/succession/vote",
+    "POST /v0/groups/{gid}/succession/withdraw",
+    "POST /v0/invites/accept",
+    "POST /v0/knocks",
+    "POST /v0/listing/publish",
+    "POST /v0/listing/withdraw",
+    "POST /v0/trust/agent-introductions",
+    "POST /v0/trust/claim-domain",
+    "POST /v0/trust/connections/revoke",
+    "POST /v0/trust/connections/revoke-introduced",
+    "POST /v0/trust/rules",
+    "POST /v0/trust/rules/{name}/disable",
+    "PUT /v0/groups/{gid}/adapters",
+}
+NEVER_SENT = [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout]
+MAYBE_SENT = [
+    httpx.WriteError,  # the connection broke while the request was written
+    httpx.WriteTimeout,
+    httpx.ReadError,
+    httpx.ReadTimeout,
+    httpx.CloseError,
+    httpx.RemoteProtocolError,
+    httpx.DecodingError,
+]
+
+
+def path_of(route: str) -> tuple[str, str]:
+    method, path = route.split(" ")
+    return method, re.sub(r"\{\w+\}", "x1", path)
+
+
+def losing(tmp_path: Path, *steps: httpx.Response | type[httpx.RequestError]) -> ApiClient:
+    """A client whose requests end as ``steps`` say, one after the other."""
+    left = list(steps)
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        step = left.pop(0)
+        if isinstance(step, httpx.Response):
+            return step
+        raise step("lost")
+
+    (tmp_path / API_TOKEN_FILE).write_text(secrets.token_urlsafe(16) + "\n", encoding="ascii")
+    config = Config(relay_url="", relay_host="", data_dir=tmp_path)
+    return ApiClient(config, transport=httpx.MockTransport(answer), sleep=lambda _s: None)
+
+
+def ended(
+    capsys: pytest.CaptureFixture[str], as_json: bool, call: Callable[[], object]
+) -> tuple[int, str]:
+    """How a command that makes ``call`` ends: its exit code and its output."""
+    with pytest.raises(typer.Exit) as e, cli_support.guard(as_json):
+        call()
+    out = capsys.readouterr()
+    return e.value.exit_code, out.out if as_json else out.err
+
+
+def test_every_call_is_a_lookup_or_has_effects() -> None:
+    """A route added to the local API has to be put in one of the two."""
+    changing = {f"{r['method']} {r['path']}" for r in ROUTES if r["method"] != "GET"}
+    assert not LOOKUPS & EFFECTS
+    assert changing == LOOKUPS | EFFECTS
+
+
+@pytest.mark.parametrize("route", sorted(EFFECTS))
+def test_a_call_with_effects_that_lost_its_answer_may_have_happened(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], route: str
+) -> None:
+    """The daemon may have acted on it: not "cannot reach the daemon", whose
+    exit code tells a script that it may try again."""
+    method, path = path_of(route)
+    for lost in MAYBE_SENT:
+        with pytest.raises(ApiClientError) as e:
+            losing(tmp_path, lost).request(method, path, {})
+        assert e.value.code == "interrupted", lost
+        assert "may or may not have happened" in e.value.message
+    code, text = ended(
+        capsys, False, lambda: losing(tmp_path, httpx.ReadError).request(method, path, {})
+    )
+    assert code == cli_support.EXIT_FAILED
+    assert "may or may not have happened" in text
+    assert "cannot reach the daemon" not in text
+    code, text = ended(
+        capsys, True, lambda: losing(tmp_path, httpx.ReadError).request(method, path, {})
+    )
+    assert (code, json.loads(text)["error"]["code"]) == (cli_support.EXIT_FAILED, "interrupted")
+
+
+@pytest.mark.parametrize("lost", NEVER_SENT)
+@pytest.mark.parametrize("route", sorted(EFFECTS))
+def test_a_call_that_never_reached_the_daemon_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], route: str, lost: type[httpx.RequestError]
+) -> None:
+    method, path = path_of(route)
+    code, text = ended(capsys, True, lambda: losing(tmp_path, lost).request(method, path, {}))
+    assert code == cli_support.EXIT_UNREACHABLE
+    assert json.loads(text)["error"]["code"] == "daemon_unreachable"
+
+
+@pytest.mark.parametrize("lost", NEVER_SENT + MAYBE_SENT)
+@pytest.mark.parametrize("route", sorted(LOOKUPS | {"GET /v0/groups", "GET /v0/events"}))
+def test_a_lookup_that_lost_its_answer_is_the_plain_refusal(
+    tmp_path: Path, route: str, lost: type[httpx.RequestError]
+) -> None:
+    method, path = path_of(route)
+    with pytest.raises(ApiClientError) as e:
+        losing(tmp_path, lost).request(method, path, None if method == "GET" else {})
+    assert (e.value.code, e.value.message) == ("not_running", "cannot reach the daemon")
+
+
+@pytest.mark.parametrize("lost", [httpx.ConnectError, httpx.ReadError])
+def test_a_command_that_did_something_never_ends_as_unreachable(
+    tmp_path: Path, lost: type[httpx.RequestError]
+) -> None:
+    """A command may make more calls after its change (``join`` waits for the
+    answer): losing the daemon then doesn't undo what was done."""
+    api = losing(tmp_path, httpx.Response(200, json={}), lost, lost)
+    api.request("POST", "/v0/invites/accept", {})
+    for _ in range(2):
+        with pytest.raises(ApiClientError) as e:
+            api.request("GET", "/v0/events?after=0")
+        assert e.value.code == "interrupted"
+        assert "part of this command" in e.value.message
+
+
+@pytest.mark.parametrize(
+    ("path", "status"), [("/v0/invites/inspect", 200), ("/v0/invites/accept", 403)]
+)
+def test_a_command_that_changed_nothing_yet_ends_as_unreachable(
+    tmp_path: Path, path: str, status: int
+) -> None:
+    api = losing(tmp_path, httpx.Response(status, json={"code": "x"}), httpx.ConnectError)
+    with contextlib.suppress(ApiClientError):
+        api.request("POST", path, {})
+    with pytest.raises(ApiClientError) as e:
+        api.request("GET", "/v0/groups")
+    assert e.value.code == "not_running"

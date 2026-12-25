@@ -25,6 +25,26 @@ from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
 # another code included, is the call's at once.
 BUSY_ATTEMPTS = 4
 
+# The calls that aren't a GET and change nothing. Any other may have been
+# done when its answer is lost, so a new one counts as such until it is here.
+LOOKUPS = frozenset(
+    {
+        "/v0/invites/inspect",
+        "/v0/knocks/inspect",
+        "/v0/listing/preview",
+        "/v0/listings/search",
+        "/v0/trust/rules/preview",
+    }
+)
+MAYBE_DONE = (
+    "the connection to the daemon broke before it answered: this may or may not have "
+    "happened, so check before you try again"
+)
+PARTLY_DONE = (
+    "the connection to the daemon was lost after part of this command was done or may have "
+    "been, so check what happened before you try again"
+)
+
 
 def is_busy(status: int, code: object) -> bool:
     return status == 503 and code == "busy"  # noqa: PLR2004
@@ -54,6 +74,7 @@ class ApiClient:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._sleep = sleep
+        self._changed = False  # a call with side effects was done
         token_file = config.data_dir / (HUMAN_TOKEN_FILE if human else API_TOKEN_FILE)
         try:
             self._token = token_file.read_text(encoding="ascii").strip()
@@ -94,6 +115,7 @@ class ApiClient:
         return data
 
     def _send(self, method: str, path: str, body: dict[str, Any] | None) -> tuple[int, Any]:
+        changes = method != "GET" and path not in LOOKUPS
         try:
             with httpx.Client(transport=self._transport, base_url=self._base, timeout=30) as c:
                 resp = c.request(
@@ -101,9 +123,17 @@ class ApiClient:
                 )
         except PeerMismatchError as e:
             raise ApiClientError(0, e.code, str(e)) from None
-        except httpx.TransportError:
-            msg = "cannot reach the daemon"
-            raise ApiClientError(0, "not_running", msg) from None
+        except httpx.RequestError as e:
+            # Only a connection that was never made is sure to have sent nothing.
+            unsent = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            if changes and not unsent:
+                self._changed = True
+                raise ApiClientError(0, "interrupted", MAYBE_DONE) from None
+            if self._changed:
+                raise ApiClientError(0, "interrupted", PARTLY_DONE) from None
+            raise ApiClientError(0, "not_running", "cannot reach the daemon") from None
+        if changes and resp.is_success:
+            self._changed = True
         try:
             data = resp.json()
         except ValueError:  # not JSON, or not text at all

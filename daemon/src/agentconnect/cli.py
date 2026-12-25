@@ -2107,7 +2107,10 @@ def send(  # noqa: PLR0913, PLR0917
         if instance is not None:
             message["instance"] = instance
         sent = api.request("POST", f"/v0/groups/{gid}/messages", message)
-        hint = unverified_hint(api.request("GET", f"/v0/groups/{gid}"))
+        hint = None
+        # The message is sent: a hint that can't be read now changes nothing.
+        with contextlib.suppress(ApiClientError):
+            hint = unverified_hint(api.request("GET", f"/v0/groups/{gid}"))
         if as_json:
             emit_json({"msg_id": sent["msg_id"], "group_id": gid, "hint": hint})
         else:

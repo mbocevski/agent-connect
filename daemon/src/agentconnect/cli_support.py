@@ -28,7 +28,7 @@ EXIT_FAILED = 1  # the daemon or relay reported an error
 EXIT_USAGE = 2  # bad arguments, bad invite URL, bad configuration
 EXIT_REFUSED = 3  # refused: declined at a prompt, wrong token, wrong relay
 EXIT_INTERCEPTED = 4  # invite already used or revoked: possible interception
-EXIT_UNREACHABLE = 5  # the daemon is not running
+EXIT_UNREACHABLE = 5  # the daemon is not running: nothing was done
 EXIT_MISMATCH = 6  # the human reported different short codes; the group was left
 EXIT_UNVERIFIED = 7  # a listing failed verification: a suspect directory, not "no answer"
 
@@ -38,7 +38,8 @@ EXIT_CODES: tuple[tuple[int, str, str], ...] = (
     (
         EXIT_FAILED,
         "EXIT_FAILED",
-        "Failed: the daemon or relay reported an error (not found, relay down, ...).",
+        "Failed: the daemon or relay reported an error (not found, relay down, ...), or the "
+        "daemon's answer was lost and the command may have been carried out (`interrupted`).",
     ),
     (
         EXIT_USAGE,
@@ -58,7 +59,11 @@ EXIT_CODES: tuple[tuple[int, str, str], ...] = (
         "EXIT_INTERCEPTED",
         "Interception warning: the invite was already used or revoked.",
     ),
-    (EXIT_UNREACHABLE, "EXIT_UNREACHABLE", "The daemon is not running or unreachable."),
+    (
+        EXIT_UNREACHABLE,
+        "EXIT_UNREACHABLE",
+        "The daemon is not running or unreachable; nothing was changed.",
+    ),
     (
         EXIT_MISMATCH,
         "EXIT_MISMATCH",
