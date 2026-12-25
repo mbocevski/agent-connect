@@ -1182,7 +1182,12 @@ impl<S: Store> Client<S> {
             )?;
             // A rejoin stages over the group held for its id (checked
             // below, deleted only once everything else passed).
-            let builder = JoinBuilder::new(&self.provider, processed);
+            //
+            // A member that never committed keeps the lifetime of the
+            // KeyPackage it was added with, checked when that was added. It
+            // isn't checked again (SPEC §6.3): once it is over, nobody could
+            // join any more. The call skips nothing else about the leaves.
+            let builder = JoinBuilder::new(&self.provider, processed).skip_lifetime_validation();
             let builder = if rejoin.is_some() {
                 builder.replace_old_group()
             } else {
@@ -3765,6 +3770,8 @@ fn delete_mls_group<S: Store>(client: &Client<S>, mls: &mut MlsGroup) -> Result<
 mod group_mode_tests;
 #[cfg(test)]
 mod knock_tests;
+#[cfg(test)]
+mod leaf_lifetime_tests;
 #[cfg(test)]
 mod rejoin_tests;
 #[cfg(test)]

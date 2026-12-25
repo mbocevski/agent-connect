@@ -600,6 +600,13 @@ acks what it held from epochs before the Welcome's, and makes nothing of it.
 memory only. After a restart the relay delivers again what wasn't acked, and
 messages acked before the restart aren't reported as missed.)
 
+A leaf in the Welcome's tree whose lifetime is over MUST NOT make B refuse
+the Welcome (RFC 9420 §7.3 recommends that check, but doesn't require it). An
+instance that never commits keeps the lifetime of the KeyPackage it was added
+with, so once that is over nobody could join its group. The lifetime is
+checked when a KeyPackage is added (§6.2), and every other check of the leaves
+applies to the Welcome.
+
 Any failure while processing a Welcome consumes B's KeyPackage (its private
 key material is used up). A retry needs a fresh KeyPackage and a new
 JoinRequest. The exception is a failure of B's own storage, which says
