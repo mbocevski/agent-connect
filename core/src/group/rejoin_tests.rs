@@ -110,6 +110,7 @@ impl World {
                 self.a.instance().identity().to_owned(),
                 self.b.instance().identity().to_owned(),
             ],
+            joined_at: None,
         }
     }
 
@@ -441,4 +442,57 @@ fn a_tampered_or_wrong_secret_welcome_keeps_the_held_group() {
     );
     assert!(tampered.is_err() && wrong.is_err());
     w.untouched();
+}
+
+/// Two Welcomes to rejoin G, B removed before each: the older, the newer, and
+/// the epoch of the older one.
+fn two_rejoins(w: &mut World) -> (Welcomed, Welcomed, u64) {
+    let older = invite(&w.a, &mut w.ga, &w.b, "g");
+    let between = w.ga.epoch();
+    let me = w.b.instance().identity().to_owned();
+    let out = w.ga.remove(&w.a, &me).unwrap();
+    w.ga.confirm_pending_commit(&w.a, &out.msg_id).unwrap();
+    let newer = invite(&w.a, &mut w.ga, &w.b, "g");
+    (older, newer, between)
+}
+
+#[test]
+fn an_older_welcome_never_undoes_a_join_that_isnt_recorded_yet() {
+    // The caller hasn't consumed the entry of the Welcome it joined by, so it
+    // can't say at which epoch it joined.
+    for older_first in [false, true] {
+        let mut w = out_of_sync();
+        let (older, newer, _) = two_rejoins(&mut w);
+        let (first, second) = if older_first {
+            (&older, &newer)
+        } else {
+            (&newer, &older)
+        };
+        w.join(first, "first", Some(&w.rejoin())).unwrap();
+        let joined = w.join(second, "second", Some(&w.rejoin()));
+        if older_first {
+            joined.unwrap();
+        } else {
+            assert_eq!(joined.unwrap_err(), Error::GroupIdInUse);
+        }
+        let held = w.b.load_group(&w.gid).unwrap().unwrap();
+        assert_eq!(held.epoch(), w.ga.epoch());
+    }
+}
+
+#[test]
+fn a_rejoin_is_newer_than_the_join_recorded_since_it_was_asked_for() {
+    // B joined at the older one's epoch and lost the group again since: that
+    // Welcome is no rejoin any more, the newer one is.
+    let mut w = out_of_sync();
+    let (older, newer, between) = two_rejoins(&mut w);
+    let rejoin = Rejoin {
+        joined_at: Some(between),
+        ..w.rejoin()
+    };
+    let refused = w.join(&older, "older", Some(&rejoin));
+    assert_eq!(refused.unwrap_err(), Error::RejoinMismatch("epoch"));
+    w.untouched();
+    let joined = w.join(&newer, "newer", Some(&rejoin)).unwrap();
+    assert_eq!(joined.value.epoch(), w.ga.epoch());
 }
