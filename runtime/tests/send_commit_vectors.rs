@@ -27,7 +27,10 @@ use serde_json::{Value, json};
 
 #[path = "common/ordered.rs"]
 mod ordered;
+#[path = "common/replay.rs"]
+mod replay;
 
+const FILE: &str = "runtime-send-commit.json";
 const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 const MAILBOX: &str = "mbox-self";
 
@@ -601,12 +604,12 @@ fn python_ended(v: &Value) -> Value {
 }
 
 fn cases() -> Vec<Value> {
-    let (v, _) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    let (v, _) = ordered::load(testdata(FILE).to_str().unwrap());
     v["cases"].as_array().unwrap().clone()
 }
 
 fn ordered_cases() -> Vec<Json> {
-    let (_, ordered) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    let (_, ordered) = ordered::load(testdata(FILE).to_str().unwrap());
     ordered::items(ordered::at(&ordered, "cases")).to_vec()
 }
 
@@ -615,7 +618,7 @@ fn ordered_cases() -> Vec<Json> {
 /// for the frames before its own confirmation.
 #[test]
 fn the_limits_are_the_pythons() {
-    let (v, _) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    let (v, _) = ordered::load(testdata(FILE).to_str().unwrap());
     let limits = &v["limits"];
     assert_eq!(
         limits["CONFIRM_WAIT_SECS"],
@@ -637,12 +640,14 @@ fn the_limits_are_the_pythons() {
 
 #[test]
 fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
-    let cases = cases();
     let ordered_cases = ordered_cases();
-    assert!(cases.len() >= 200);
-    for (i, c) in cases.iter().enumerate() {
+    assert!(ordered_cases.len() >= 200);
+    let mut names = ordered_cases.iter();
+    replay::check(FILE, &["calls", "ended", "refusals"], |c| {
+        let i = &c["name"];
         let case = &c["case"];
-        let ordered = ordered::at(&ordered_cases[i], "case").clone();
+        // The cases come in the file's order.
+        let ordered = ordered::at(names.next().unwrap(), "case").clone();
         let mut scheduler = Scheduler::new(Box::new(|| 0.5));
         for r in case["refusals"].as_array().unwrap() {
             for _ in 0..r[1].as_i64().unwrap() {
@@ -704,8 +709,10 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             .map(|count| json!({"group": hid_str(Some(GROUP)), "count": count}))
             .collect();
         assert_eq!(missed, stored, "case {i}");
-        assert_eq!(Value::Array(calls), c["calls"], "case {i}");
-        assert_eq!(ended(&result), python_ended(&c["ended"]), "case {i}");
+        let ended = ended(&result);
+        // As it is recorded, a done row's unread code included.
+        let same = c.get("ended").filter(|old| python_ended(old) == ended);
+        let ended = same.cloned().unwrap_or(ended);
         let refusals: Vec<Value> = host
             .scheduler
             .lock()
@@ -715,8 +722,8 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             .iter()
             .map(|(s, n)| json!([s, n]))
             .collect();
-        assert_eq!(Value::Array(refusals), c["refusals"], "case {i}");
-    }
+        json!({"calls": calls, "ended": ended, "refusals": refusals})
+    });
 }
 
 #[test]
