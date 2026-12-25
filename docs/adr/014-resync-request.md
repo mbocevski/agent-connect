@@ -1,0 +1,843 @@
+# ADR-014: The way back for an instance that is out of sync
+
+- **Status:** Proposed.
+- **Date:** 2026-12-25
+- **Deciders:** Marko Bocevski
+
+It builds part C of [ADR-013](013-resync-after-overflow.md), "a fresh Welcome
+on a signed request", and changes it where [Changes to
+ADR-013](#changes-to-adr-013) says so.
+
+## Context
+
+An instance that missed a commit is out of sync: it can't enter any later
+epoch. Today its way back is a rejoin. Its old leaf is removed, a member
+invites it, that member's human approves, and its own human accepts with
+`--rejoin` (SPEC [§9.2](../../SPEC.md#92-authorisation-of-commits),
+"Rejoining").
+
+An owner with one instance doesn't have that way. Only the owner may remove the
+owner's instances, and a commit that leaves the owner without an instance from
+before it is rejected. So nobody can remove the old leaf, the invite can't be
+approved (`already_member`), and the group stays without a working owner for
+good. A relay causes this by withholding one commit, and it lasts after the
+relay is honest again. A restored backup lacks the same commit.
+
+What an owner can do about it must be set up beforehand: a second instance,
+`invite: admins`, or succession
+([groups.md](../groups.md#an-owner-with-one-instance)).
+
+## Decision
+
+The instance asks for its own way back, with its own key. A member answers by
+replacing its leaf in one commit and sending it a fresh Welcome. The
+membership, by identity and instance, is the same before and after. So the
+answer needs no permission, and gives nobody a new one.
+
+### Who lets the instance back in
+
+| Question | Answer |
+|---|---|
+| Who may ask? | Only the instance itself, while its leaf is in the group. |
+| Who may answer? | Any instance that was already in the group at the epoch the request names. No role is needed. |
+| Does the answering side's human agree? | No. The human is told. |
+| Does the asking side's human agree? | Not to ask. The human does before the instance sends anything, unless other members the instance knew confirm the group first ([below](#until-the-group-is-confirmed)). |
+| A removed instance? | It has no leaf, so its request is refused. It needs a new invite, as today. |
+
+The owner's instances follow the same rules. The one open point is whether an
+owner's return should wait for a human on the answering side
+([Open](#open-for-the-decider)).
+
+### The request
+
+A new envelope kind, `resync_request`, with `group_id`, `epoch`, `msg_id`,
+`sender` and `ct`, and no `to` or `routing`. `ct` is the JCS of:
+
+```text
+ResyncRequest = {
+  "v": 0,
+  "group_id": "<b64url>",
+  "epoch": <the last epoch the instance shared, below; the envelope's `epoch` too>,
+  "last_sent": <the latest epoch the instance sent or committed in>,
+  "leaves": ["<b64url SHA-256 of a leaf's encryption_key>", …],   // 1 to 256
+  "key_package": "<b64url KeyPackage>",
+  "issued_at": <unix seconds>,
+  "expires_at": <unix seconds, 1 s to 7 days after issued_at>,
+  "sig": "<b64url Ed25519(SK, "agentconnect/v0/resync-request" || JCS(request without "sig"))>"
+}
+```
+
+- `epoch` is the last epoch in which the instance merged another member's commit
+  or authenticated a message of another member, or the one it joined in. An
+  epoch only its own commit led to doesn't count: the relay may have shown that
+  commit to nobody.
+- `last_sent` is the latest epoch in which it sealed a message or a commit,
+  whatever view of the group it had. It may be before `epoch`, and is 0 if it
+  sent nothing. Members that heard the instance after `epoch` can tell by it
+  that the instance has fallen behind since.
+- `leaves` names every leaf the group may hold for the instance: all those whose
+  key it [keeps](#keys-the-instance-keeps).
+  They are in strictly ascending order of the hash bytes, and anything else is
+  refused. So one set has one encoding, and the relay can't read from the order
+  which leaf is the newest.
+- A request is at most 32 KiB, the relay's limit for its `ct`.
+- The KeyPackage passes the checks of SPEC §6.2 step 3, is unused, and carries
+  the `ac_instance_cert` of the leaf it replaces, byte for byte.
+- Nothing in it is secret. The relay sees that the mailbox wants back in. It
+  knew the mailbox was a member, and the KeyPackage carries what a
+  JoinRequest's does.
+
+**When it is sent.** When the group goes out of sync. That can rest on the
+relay's word alone (an overflow marker), so two others check it. An honest
+relay takes a request only if its `epoch` is before the group's current one,
+and answers `epoch_conflict` otherwise. And no member accepts a re-sync at the
+epoch the request names (check 3 below): a commit the instance missed must
+exist.
+
+**How often.** One request is live per group. It is sent again, the same bytes
+under a new `msg_id`, when the instance connects and every 6 hours. A new one,
+with a new KeyPackage, is made after 24 hours, and once a week after the first
+seven. There is one exception. The relay delivers the instance the commit that
+replaces its leaf, and its `routing` shows that. If no Welcome the instance can
+use follows within 10 minutes, it asks again at once, naming the new leaf, at
+most twice in 24 hours.
+
+### Keys the instance keeps
+
+The instance can come back only with the private key of the leaf the group's
+tree holds for it. A relay can leave it unsure which one that is:
+
+- It refuses the instance's commit, and delivers it to the others. The group
+  holds the commit's leaf. Today the instance deletes that key with the refused
+  commit.
+- It answers `accepted`, and delivers the commit to nobody. The group holds the
+  leaf from before. Today the instance deletes that key when it merges.
+- A member commits an old request. The group holds the leaf of that request's
+  KeyPackage.
+
+Each would shut an owner's only instance out for good. So an instance that can
+re-sync keeps, per group and in the core's encrypted store:
+
+- the private key of its current leaf, and of every leaf it had before;
+- that of every own commit the relay refused, saved in the transaction that
+  discards the commit;
+- the KeyPackages of its requests, whole, each saved before its request is sent.
+  A Welcome it accepts uses up that KeyPackage's `init_key`, as today, and only
+  the leaf's key stays.
+
+**When they are erased.** Once the group is seen to have followed: the instance
+has authenticated a message or a commit from each of `k` other identities
+([below](#until-the-group-is-confirmed)), or from all of them if there are
+fewer, sealed in an epoch of its own view that no longer has that leaf, and that
+no open request names. For a leaf it held, that is any epoch after its own
+commit that replaced it. For a refused commit's leaf, it is any epoch after the
+one that commit was made in, whoever's commit led there: a member takes one
+commit per epoch, so whoever is heard later took another one. If the roster
+holds no other identity, the other instances of its own count, `k` of them or
+all if there are fewer. Alone in the group, the instance erases at once. Once
+this has happened after a commit of its own that renewed its leaf, everything
+older has gone, which voids every request still under way as well. In an
+unconfirmed group nothing is erased. One identity isn't enough where there are
+more: the relay could show the commit to one dishonest member only, and have it
+answer. All of them are erased when the instance leaves, is removed, or its
+human deletes the group.
+
+**From when on.** A key is kept if every other leaf lists `ac_resync` ([Members on
+0.2.x](#members-on-02x)), in the instance's view before the commit or in the one
+after it. Otherwise the instance couldn't ask for its way back, and the key would
+be of no use. Its own leaf doesn't count, since the commit the relay lies about
+may be the one that adds the capability. Either view is enough: a commit that
+removes the last member on 0.2.x may reach nobody, and so may one that adds such a
+member. This decides only what is kept, never what is erased. Adding one old
+instance must not wipe the keys. There is no limit in time, since a relay would
+only have to wait for it.
+
+**How many.** Each own commit with an update path adds one key, until the group
+is seen to have followed. No commit is ever refused for this: an owner may have
+to remove someone in a hurry, after a theft for instance.
+
+| Own commit | Adds a key |
+|---|---|
+| Automatic Update | Yes. None is made while 64 keys are kept |
+| Add | Yes, up to 64 keys. After that it goes without an Update, as today, and adds none |
+| Add that also changes the policy, removal, policy change, owner transfer | Yes, always |
+| Commit of other members' leaves, answer to a re-sync | Yes. While 64 keys are kept, this instance goes last: it commits only if no other member has after everyone's turn |
+| A new request | Yes, its KeyPackage's |
+
+**A refused commit is kept, not built again.** Today the runtime builds a
+refused commit again, up to 8 times, and tries other members' leaves again
+every minute. Each of those would add a key, and a relay that refuses them all
+could fill the store by itself. So:
+
+- A refused commit stays pending until another commit of its epoch is merged, or
+  one of the instance's own takes its place. To try the same change again in the
+  same epoch, the instance sends the same bytes under the same `msg_id`.
+- After `epoch_conflict` the group's queue waits for the winning commit, at most
+  60 seconds, as today. After any other refusal it doesn't wait. Messages then go
+  out in the current epoch, with the refused commit still pending.
+- A change made by a human, or the instance's own leave, may take its place at
+  any time. The runtime's own commits may do so at most 3 times in an epoch. A
+  refusal can be final, also from an honest relay, for example of an Add to a full
+  group, so they can't wait for an epoch that may never come. And without a limit,
+  two changes that take turns would add a key each time.
+- A refused change can still take effect until the epoch ends, if the relay
+  delivers it after all. The human is told that, and gets an event if it does. A
+  change the human has withdrawn isn't sent again.
+- The key is saved when the commit is discarded, whether another commit is merged
+  or one of the instance's own takes its place.
+
+That changes SPEC §8.3 twice. It has the sender discard the commit on the
+refusal, and lets it send no message or proposal while a commit is pending.
+Messages have to be allowed once the relay has refused the commit, and only
+then. The core refuses to seal one today (`CommitPending`), but OpenMLS allows
+it. A proposal can't be made while a commit is pending, so the instance's own
+leave discards the refused one. Keeping the commit also helps on its own: if
+the relay did deliver it, its copy confirms it, and the instance stays in step.
+
+**How a refused commit ends.** Every way has an end, and the human hears of
+each that isn't a success:
+
+| What comes | What happens |
+|---|---|
+| Another member's commit, the ordinary conflict | As soon as it arrives and passes the checks, it is merged. The same transaction discards the pending commit and saves its key. The change is built again on the new epoch at once, if it is still needed and allowed |
+| The commit's own copy | It is merged, and the change has landed. An Add's Welcome goes out. If the human was told that the change failed, `change_landed` comes with the usual event for it, and names the `commit_failed` it corrects. `relay_misbehaviour` says that the relay refused what it delivered |
+| Neither, and the relay names a later epoch | As today: 60 seconds after each refusal, and at the third the group is out of sync (`no_winning_commit`). The commit is discarded, its key saved, and the instance asks for its way back. The human gets `commit_failed` for the change |
+| Neither, and the relay names no later epoch | The same bytes go again, at most 8 times. Then the change fails with `commit_failed`. The commit stays pending, and is no longer sent |
+| A refusal that sending again can't change (`bad_request`, say) | The change fails at once with the same event. The commit stays pending, and is no longer sent |
+| No answer, or only "not now" (`rate_limited`, say) | The same bytes go again for as long as it takes. A change made by a human that has neither landed nor failed after 10 minutes raises `change_waiting` once, also while the instance is offline. So does any change, the runtime's own included, that has had no final answer for that long while messages of the group wait for it |
+
+**The event says that the outcome is unknown.** `commit_failed` carries
+`outcome: unknown` for every kind of change whose commit was sent, since only
+the relay says that it was refused. It says too that the change may still take
+effect in this epoch. `removal_failed` has that field today, and still comes
+with a removal.
+
+**A late Add must still be wanted.** If the human has withdrawn the approval or
+revoked the invite by the time a refused Add lands, no Welcome goes out, and
+the instance removes the joiner again, as it does today for an approval
+withdrawn after its Add.
+
+Once a change has failed, the queue goes on in the current epoch. A human who
+tries again after a failure makes a new change: if it is the same one in the
+same epoch, the pending bytes are sent again.
+
+At most 256 keys are kept, since the request names them all. With one more, the
+instance keeps the oldest, which is the last leaf the group was seen to hold,
+and the 255 newest. Both limits, 64 and 256, count the current leaf's key, which
+is the newest.
+
+An ordinary group stays far below that. A joining instance sends
+`control.capabilities` to the whole group at once, so two joiners of different
+identities are enough for the keys before them to go. Setting up a group for 30
+agents never gets near 64. Neither do holidays: if every other member is
+offline, an owner that stays online makes one Update a day, and reaches 64
+after two months. The Updates then pause until members are back.
+
+From 64 to 256 it takes about 190 more commits without a sign of life from the
+group. They are changes made by a human, or leaves, of which each instance has
+one, or answers to re-syncs, of which there are at most 3 a day for each
+instance.
+
+So what remains for a lying relay is this: it accepts more than 255 commits,
+delivers only some of them, and lets nobody be heard all that time. With a
+dishonest member that asks for a re-sync again and again, it needs no human for
+that, but still months. The human has been told long before:
+
+- **The group's details** show how many own changes the others haven't been seen
+  to follow, and since when. That is worth knowing after any removal: until the
+  others follow, the one removed still reads what they send.
+- **At 64 keys** there is one event, `changes_unseen`, with that number and that
+  date. It says that the members may be offline or the relay may be holding the
+  changes back, and advises asking the members some other way. If they are
+  online and don't see the changes, the relay is at fault, and the way out is a
+  new group through another relay.
+- **At 256** it comes once more. It adds that further changes still work, but
+  that a re-sync may fail if the relay didn't pass on what it accepted.
+
+Coming back, the instance commits an Update at once, so that this can happen
+soon. An instance of the owner doesn't while `succession` is set, since that
+would void the votes. It keeps the keys until its next commit. Until then a
+held request can cause one more re-sync, but no lockout.
+
+**What keeping them costs.** Usually a key lives on until `k` members have sent
+something after the next commit. In a silent group it can be months.
+
+| Someone has | What the kept keys change |
+|---|---|
+| A copy from before a commit the group merged | Nothing. The Welcome is sealed to the leaf the group holds now, whose key isn't in that copy. What the instance keeps doesn't matter. |
+| A copy from before a commit the group never got | Nothing. The group still holds the old leaf, so that copy is still the member, whether or not the instance keeps the key. Only a commit that arrives ends that. |
+| A copy from today | It holds the older leaves' keys too. They help only if the group holds one of those leaves, and then the instance needs them itself. |
+| A copy from today, and recorded traffic | A leaf's key opens the secrets that earlier commits sent to it. An epoch's keys also need the `init_secret` of the epoch before, which is deleted as today. |
+| The same, and a request's KeyPackage not used yet | It opens the Welcome for that request, and what follows until the instance's next commit. So the `init_key` goes when the instance joins, and every KeyPackage once its request is void. |
+
+So an old copy gains nothing from it. The protection from old copies comes from
+the group replacing the leaf, not from the instance forgetting the key.
+
+**Commits sent again.** A commit whose first answer was lost is sent again, and
+may be refused by a relay that has forgotten it. It is a refused commit like
+any other: it stays pending, and the discard saves its key.
+
+### The answer: one commit
+
+A new row in SPEC §9.2, "Re-sync". The commit holds exactly:
+
+- a Remove of the leaf the request is for, and an Add of its KeyPackage;
+- the request, as one MLS `Extension` of the new type `ac_resync` (0xF0A5),
+  in the commit's `authenticated_data`, as a succession commit carries its
+  votes;
+- and, only if the committer is an instance of the owner and `succession` is
+  set, the GroupContextExtensions proposal that raises `succession_round` by
+  one and changes nothing else.
+
+**What every member checks**, using only the group's state and the commit, so
+that all reach the same answer:
+
+1. The Remove's leaf has a certificate equal to the KeyPackage's, and its
+   `signature_key` verifies the request.
+2. The SHA-256 of that leaf's `encryption_key` is in `leaves`, and that of the
+   request's own KeyPackage isn't.
+3. The request names this group, an epoch before the commit's, and a lifetime
+   of at most 7 days.
+4. The KeyPackage added is the request's, and unused. Its `lifetime` starts at
+   the request's `issued_at` or before, and ends at least 28 days after the
+   request's `expires_at`.
+5. The committer isn't the leaf replaced.
+6. Every leaf after the commit supports re-sync ([Older
+   members](#members-on-02x)).
+
+Anything else is `unauthorized_commit`. If the checks pass, `remove`, `invite`,
+"only the owner may remove the owner's instances" and "the owner must keep an
+instance" don't apply: the leaf replaced counts as kept.
+
+**The KeyPackage's lifetime.** No receiver of a commit checks it against its
+clock (SPEC §6.2, "KeyPackage lifetime"), as that would split the members that
+are online from those that process the commit later. For an ordinary Add only
+the inviter checks it. Here every member does, by check 4, which needs no
+clock.
+
+**"Unused"** is what each member remembers, as for any Add today, so one that
+joined later can't tell. What is left is a dishonest member that commits a used
+KeyPackage, and splits the group. A dishonest committer can split an MLS group
+in other ways too. Check 2 stops the case where no memory is needed.
+
+**What only the committer checks**, because it depends on a clock or on what
+one member saw:
+
+- the request hasn't expired, and its `issued_at` is at most 300 seconds ahead of
+  the committer's clock, as for a succession vote. One dated further ahead isn't
+  a bad request: the committer looks at it again when it is repeated;
+- it hasn't authenticated a message or a commit of that leaf in the group's
+  current epoch: an instance heard there is in step. This holds whatever the
+  request says, so a thief with `SK` can't have a working instance replaced by
+  giving a high `last_sent`;
+- nor in an epoch later than the request's `last_sent`. After a fork that number
+  can be higher than any epoch of the real group. Then this check stops nothing,
+  and at worst the group makes one re-sync more.
+  "In an epoch" means sealed in it, here and in the check above. A commit is
+  sealed in the epoch it ends, so the instance's own commit is no sign that it
+  reached the epoch the commit led to: the relay may have told it that the commit
+  was refused;
+- no leave of that leaf and no removal of it by this instance is waiting;
+- it was itself in the group at the request's epoch. The asking instance
+  accepts no one else ([below](#the-welcome));
+- it has seen fewer than 3 re-syncs of that instance in 24 hours;
+- if a re-sync added that leaf, that was 10 minutes ago or more, and it has
+  heard nothing from the leaf since.
+
+These decide who commits. They are never a reason to reject another member's
+commit: members would then disagree, and the group would split.
+
+**Who goes first.** Among the instances online, the one with the lowest leaf
+index commits at once if it may, and each other one after a random 30 to 120
+seconds, unless a commit replaced the leaf by then.
+
+**Two answers at once.** The relay takes one commit an epoch. The other member
+gets `epoch_conflict`, drops its commit and merges the first one, as after any
+lost race (SPEC §8.3). It then looks at the request again: the leaf it names is
+gone, so there is nothing left to do. Only the member whose commit was accepted
+sends a Welcome, and the relay takes a Welcome only from the mailbox whose
+commit added the instance. The members' humans see one event.
+
+**Repeated requests.** The instance's daemon repeats itself, and a broken or
+hostile one can do so without end. Members bound it:
+
+| What arrives | What a member does |
+|---|---|
+| The same request again, under any `msg_id` | Known by its SHA-256 until it expires, so it counts once. If it wasn't answered, the member looks at it again: what stood in the way may be gone |
+| A request that fails a check | Drops it, with a count in the log. After 10 in an hour from one mailbox, it drops that mailbox's requests for the rest of the hour unread |
+| A fifth different valid request of one instance in 24 hours | Drops it |
+| A valid one, after 3 re-syncs of that instance in 24 hours | Doesn't answer. Its human gets `resync_repeated` once, with the instance and what may be wrong: a damaged store, or two copies of one instance |
+
+Bad requests count per sender, so one member can't use up the limit of the
+others. The relay can name a false sender, but it could as well drop the
+request.
+
+A request alone shows a human nothing: only a re-sync does. These limits are
+each member's own. A dishonest member can go on answering, and each answer
+costs the group a commit, as its own Updates would. After the third in 24
+hours, members merge such a commit without sending a beacon or telling their
+human again.
+
+### The Welcome
+
+It travels as `welcome_wrapped`. Its `ct` is
+
+```text
+HPKE.Seal(pk   = encryption_key of the leaf the commit removed,
+          info = "agentconnect/v0/resync-welcome" ‖ group_id ‖ SHA-256(request),
+          aad  = "", Welcome)
+```
+
+So opening it takes the private key of the leaf that was in the group, as well
+as `SK` and the KeyPackage's keys. That is the answer to a copied device key:
+see [below](#someone-with-a-copy-of-the-instances-key).
+
+The lifetime of the other leaves in the Welcome's tree isn't checked, as for any
+join (SPEC §6.3): a member that only reads never renews its leaf, so after 84
+days it would block every Welcome.
+
+The instance accepts the Welcome only if it opens so, passes SPEC §6.3's checks
+and a rejoin's (the group it named, the recorded `created_by`), and the member
+that sent it had the same identity and `signature_key` in the instance's last
+epoch. It refuses one from an identity it tried to remove since. The roster
+must hold the instance itself, and nobody twice.
+
+It then replaces what it held of the group, except for one record. Until the
+new group is confirmed, it keeps the epoch, the roster and the leaf's keys of
+the last confirmed one. A further request, and the check of its answer, use
+those. Otherwise a fork could decide who may answer the next one.
+
+A Welcome it refuses changes nothing and, unlike an invite's (SPEC §6.3),
+doesn't use up the KeyPackage: the group's tree holds that KeyPackage's leaf
+now, and the next request must be able to name it.
+
+### Until the group is confirmed
+
+The instance skipped commits, so it couldn't check them. The committer it
+trusts may have been removed by one of them, and be answering from a fork
+([ADR-013](013-resync-after-overflow.md#options), "The gap this opens"). So the
+group starts **unconfirmed**.
+
+**How it is confirmed.** Every member that merges a re-sync commit sends one
+`control.beacon` in the new epoch, after a random 0 to 10 seconds, whether or
+not the policy sets `freshness`. The group is confirmed once the instance has
+authenticated a beacon, sealed in the Welcome's epoch or a later one, from `k`
+identities that were members in its last epoch. `k` is the policy's
+`identities` if it sets an interval, and 2 otherwise. The instance's own
+identity doesn't count, nor one it tried to remove since. The committer's does.
+
+An instance whose group is unconfirmed says so: its beacons carry
+`"unconfirmed": true`. Such a beacon confirms nothing, and doesn't count for
+freshness (ADR-009) either. Otherwise two instances that are both out of sync,
+led into one fork by a removed member, would confirm it to each other.
+
+No clock is needed. The epoch's keys come from a KeyPackage made for this
+request, so the relay has no older beacon to replay, and a leaf's signature
+can't be made by another member.
+
+**Confirmed isn't fresh.** The relay can hold a real Welcome and its beacons
+back for days, and the group may have moved on. Where the policy sets
+`freshness`, ADR-009's rules apply as well, with their clock: the instance
+starts stale. Elsewhere it is today's risk of a commit withheld.
+
+**What `k` identities prove** is what they do in ADR-009. They may collude.
+They may also be honest and held back themselves, in the epoch before a
+removal, with the removed member still in their view. Then the instance ends
+where it would have been without a re-sync: in that same view. And identities
+count, not instances: a removed instance of a known identity counts as that
+identity.
+
+**When there aren't `k` such identities:**
+
+- **An anchor** (ADR-009) in the policy the instance last had confirms the
+  group as ADR-013 (a) says.
+
+- **A pair.** The group is confirmed at once if all of this holds:
+  - the instance's last confirmed roster and the new one are the same two
+    leaves by identity, `instance_id` and `signature_key`, so neither side had
+    a second instance;
+  - the roles and the policy are the same;
+  - the instance didn't try to remove the other one since.
+
+  The only one who could answer is the instance it was already talking to.
+
+- **Otherwise the human** confirms it.
+
+**The human is needed as well**, whoever confirmed, when the policy has
+`require_verified`, or when the change adds an identity, or moves the owner or
+an admin (ADR-013 (d)).
+
+**What waits until then:**
+
+| | While unconfirmed |
+|---|---|
+| The agent's messages and controls | Wait, in order |
+| Invites, approvals, removals, policy changes, owner transfer | Refused, `409 resync_unconfirmed` |
+| Beacons, `control.capabilities`, short-code runs, the daemon's own Update, the human's leave | Go out |
+| What members send | Is delivered, as in a stale group (SPEC §9.5) |
+
+The second row is for the owner above all. In a fork, "remove this member"
+would look done to the human while the member stays in the real group.
+
+If nothing confirms the group within an hour, the human is told. A new request
+is possible 24 hours after the last one, or at once when the human asks for it.
+
+### What happens to the rest
+
+- **SAS.** The instance's verifications are all reset, always. The other
+  members keep theirs of its identity: the identity key, the certificate and
+  the `SK` are the ones they verified, and a new instance of a verified
+  identity keeps the flag too (SPEC §11.5).
+- **Roles.** They name identities, so none changes. A standing succession vote
+  stays valid: only an owner's commit ends a round. If a succession lands
+  first, the old owner's leaves are gone and the request is refused. If it
+  lands after, it removes the new leaf.
+- **Queued messages.** The agent's messages and controls stay queued while a
+  request is live, and go once the group is confirmed. Today they fail with
+  `out_of_sync`. They still expire as any queued send does. Queued commits
+  (policy, removal, invite approval) fail as today, since they were decided on
+  a view that is out of date.
+- **Missed messages** are lost. The human and the agent get `application_gap`.
+- **Messages behind the Welcome** wait for it, as in a rejoin (SPEC §6.3).
+- **Everything else** the instance recorded about the group is replaced as in
+  a rejoin: open invites, introductions, short-code runs, connections.
+
+### What the humans see
+
+| Who | Event | Says |
+|---|---|---|
+| The instance's human | `resync_requested` | Out of sync; asked the group for a way back |
+| | `group_resynced` | Who answered; members, roles and policy before and after; verification reset; confirmed by whom, or what is needed |
+| | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes, or a change, an automatic one included, has had no final answer from the relay for that long and messages of the group wait for it |
+| | `change_landed` | A change they were told had failed took effect after all |
+| | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
+| | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
+| The instance's agent | `resynced` | What it knew of the group may not hold any more |
+| Every other member's human | `member_resynced` | Whose instance came back, its role, who answered |
+| | `resync_repeated` | An instance came back 3 times in a day and asks again; it isn't answered |
+| The human of an instance that was replaced and didn't ask | `instance_replaced` | Someone else holds this instance's keys |
+
+`instance_replaced` is raised when an instance merges a commit that replaces
+its own leaf with a KeyPackage it didn't make.
+
+`agentconnect resync <group>` asks at once, and `agentconnect resync <group>
+--confirm` confirms the group. Both need the human token.
+
+## Someone with a copy of the instance's key
+
+Every instance holds its identity's `IK` too (SPEC §9.4), so assume that the
+thief has both.
+
+ADR-013 says that such a thief gains nothing, because "holding that key, it is
+that member". That is wrong for an old copy. MLS encrypts to the leaf's
+`encryption_key`, which the instance's commits replace. A copy from before the
+last one can't read the group today, or return without an invite. With part C
+as written, it could ask with `SK`, and get a current Welcome. For an owner's
+instance it would get the owner's powers.
+
+The sealed Welcome closes this:
+
+| The thief's copy | Today | With this ADR |
+|---|---|---|
+| `SK` and `IK`, no group state | Not in the group | The same: it can't name the leaf, or open the Welcome |
+| All state, from before the instance's last commit | Not in the group | The same |
+| All state, from after it | It is that member, if it gets the commits since | It is that member, also when those commits are gone |
+
+"Last commit" means one that renews the leaf. Today an Add without a policy
+change doesn't: MLS lets a commit that only adds members leave the committer's
+key as it is. So an Add carries an Update from now on, which members on 0.2.x
+accept.
+
+The last line is what remains. The commits are gone once the real instance
+acked them, or after 7 days. To keep the window short, an instance of the owner
+or an admin commits an Update when it is connected and its last commit is 24
+hours old, also when it sends nothing. Then a copy older than a day is of no
+use, unless the instance has been offline or out of sync since, or its
+automatic Updates have paused after 64 days in a silent group.
+
+An instance of the owner doesn't do this while `succession` is set. Each commit
+of the owner ends the round and voids every vote (ADR-008), so a lost device
+that is still online would void them daily. There the window stays as long as
+the owner is silent, and succession is the remedy.
+
+A thief who uses that window is seen. The real instance's leaf is replaced, so
+it gets `instance_replaced` if it is in step, or no answer to its own request
+if it isn't, and every member's human gets `member_resynced`.
+
+**Is that enough for an owner?** The conditions of ADR-013 alone aren't; with
+the sealed Welcome and the daily Update, a thief gets in only with a copy that
+already made it the owner while it was fresh. What ends that is the same as
+today: succession, or a human account (ADR-010), whose devices don't hold `IK`.
+A re-sync there needs no `OwnerAuth`, since it uses no power of the owner.
+
+A dishonest member who also has the instance's `SK` can have the leaf replaced
+with a KeyPackage of the thief's. The real instance can't name that leaf, so
+for an owner's only instance this ends its membership. The pair of them can do
+the same today: every member holds the epoch's keys, and `SK` is the signature,
+so they can write messages and commits as that leaf.
+
+## A dishonest relay or member
+
+| Attack | Result |
+|---|---|
+| Replays a request | Refused: the leaf it names was replaced, and its KeyPackage is used. |
+| Sends an older request that was never answered | Void once the instance has renewed its leaf after coming back. Before that it causes one more re-sync, which the instance can join. |
+| Holds a request past its expiry, and a dishonest member then commits it | Accepted, since receivers use no clock. The instance still holds the KeyPackage and joins. If the Welcome is withheld too, its next request names that leaf. |
+| Refuses the instance's commit and delivers it to the others, or accepts it and delivers it to nobody | The instance kept the key of the leaf in question, and comes back. |
+| Commits an answer and sends no Welcome | The instance asks again after 10 minutes, twice a day. A member that does this each time, and is always first, keeps it out. Every human sees who answered. |
+| Has its leaf stop listing `ac_resync`, to turn re-sync off | Rejected ([below](#members-on-02x)). |
+| Says the instance is out of sync when it isn't | Members refuse the request while no later epoch exists. Held back until one does, it costs one re-sync, as in the next row but one. |
+| Forges or changes a request | Refused: `sig`. |
+| Withholds the request, the commit or the Welcome | The instance stays out, and its human is told. If only the Welcome is lost, the next request names the new leaf. |
+| Forces a re-sync by withholding a commit | One a day at most. It costs a verification reset and the messages in between. The relay could already withhold everything. |
+| Answers together with a member that was removed | That member's fork stays unconfirmed: beacons of others who are unconfirmed there don't count. Nothing of the agent's goes to it, and no owner's change is made in it. See "What `k` identities prove" for the limit. |
+| A present member sends the instance a Welcome to a group of its own | The same: unconfirmed. |
+| An instance or a member asks again and again | Bounded, see "Repeated requests" above. |
+| A member answers with another change in the commit | Rejected by every member. |
+| Shows the request to one member only | That member answers, or nobody does. |
+
+The relay's own rules for a `resync_request`: the sender is in the group's
+member set (`not_member` otherwise, which tells a removed instance that it
+needs an invite), `ct` is at most 32 KiB, its `epoch` is before the current one
+(`epoch_conflict`), at most 10 an hour per mailbox and group, and it goes to
+every other member as group traffic. The commit and the Welcome need no new
+rule: a commit whose `routing` removes and adds the same mailbox keeps it as a
+member that is due one Welcome.
+
+## Members on 0.2.x
+
+A member on 0.2.x rejects a re-sync commit. It knows no `ac_resync`, and it
+sees an owner's leaf removed by someone else. The relay has moved on by then,
+so that member would be out of sync itself. So:
+
+- An instance that can re-sync lists `ac_resync` in the `extensions` of its
+  leaf's capabilities. 0.2.x accepts a leaf that lists more than it knows.
+  After an upgrade, an instance's next commit brings the new list. It makes an
+  Update for that at its first start, unless it is the owner's and `succession`
+  is set: then its human is told that re-sync waits for the owner's next commit.
+- Check 6 above: a re-sync commit is valid only if every leaf after it lists
+  `ac_resync`. An honest member then never makes one that a 0.2.x member would
+  see.
+- Once every leaf lists it, a commit whose update path drops it from the
+  committer's leaf is rejected. Every member knows the rule then, so they agree.
+  Otherwise one member could turn re-sync off for all.
+- An Add of an instance without it stays allowed. The human who approves it is
+  told that re-sync stops working until that instance is upgraded.
+- An instance doesn't ask while a leaf in its last epoch doesn't list it. Its
+  human hears which members need an upgrade, and the ways back of today. If a
+  0.2.x member joined since, its daemon raises one `relay_misbehaviour`
+  (`malformed_envelope`) for the unknown kind.
+- A 0.2.x relay refuses the unknown kind (`bad_request`). The instance reports
+  that this relay can't pass the request on.
+
+**What changes:**
+
+| | |
+|---|---|
+| Wire format | The `resync_request` kind, `ResyncRequest`, `ac_resync`, the sealed Welcome, two labels in SPEC §3.5 |
+| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; when a refused commit is discarded, how each case ends, and its key; messages while one is pending), §9.2, §9.5 (the daily Update belongs in §3.1), a new §9.6 "Re-sync" with the request, §12 |
+| Protocol version | Stays 0: nothing existing changes its meaning, and the capability keeps the new commit away from those who don't know it |
+| Group policy | None. A new field would make 0.2.x reject every policy that has it |
+| Local API and events | The events above; `resync` in the group's details; the two commands; `409 resync_unconfirmed`; the number of own changes not seen to be followed, in the group's details |
+| Store | The live request, the leaf's keys, the last confirmed epoch and roster, and the unconfirmed state |
+
+## What it doesn't solve
+
+- **A restored backup** from before the instance's last commit that renewed its
+  leaf. It can't open the Welcome, by design: it is the thief's old copy. With
+  the daily Update that is any copy of an owner's instance older than a day.
+  [install.md](../install.md) already advises against restoring one.
+- **A dishonest member and the relay together.** They can keep an instance out by
+  answering first and sending nothing, or by withholding.
+- **A relay that has moved past everyone** (`kind_mismatch`, or a group the
+  relay no longer has). No member can commit, so none can answer.
+- **Everyone who was there has gone.** If all members joined after the
+  instance's last epoch, it knows none of them, and needs an invite. For an
+  owner's only instance that means a new group.
+- **History.** Missed messages stay missed.
+
+## Slices
+
+Each is a pull request of its own, with the SPEC text for what it adds. The
+feature is off until slice 7.
+
+1. **The leaf's keys, in the core.** It opens an HPKE box sealed to its own
+   leaf, and keeps and erases keys as [above](#keys-the-instance-keeps).
+   OpenMLS has no public call for either. The core asks its own storage
+   provider for the epoch's key pairs, through the provider's public trait. The
+   key of a pending commit it takes from the commit's serialised form. A probe
+   against OpenMLS 0.10.0-rc.1 and an encrypted store on disk showed that:
+   - the current leaf's key is there after a join, after another member's
+     commit, after an own Update, and after each restart, and it opens the box;
+   - it is stored in one place;
+   - once an own Update is merged, no table holds the old key, and it doesn't
+     open a box for the new leaf;
+   - a pending commit's new key can be read before the discard, also after a
+     restart. When the others then merge the commit, it opens a box for the
+     leaf they hold, and the instance's own current key doesn't;
+   - after the discard, and after a commit merged alone, nothing holds the key
+     that is needed. That is the lockout this slice ends.
+
+   Nothing is kept yet in this slice. Slice 2 switches it on, as it brings the
+   capability the keeping depends on, and only once the refused commits are in:
+   until then a relay could fill the 256 places by refusing.
+
+   *Tests:* each of these, kept, so that an OpenMLS upgrade that changes the
+   serialised form fails a test. The key is saved in the discard's transaction,
+   with a crash on either side. *Negative:* nothing is erased on the word of
+   fewer than `k` identities, or of an unconfirmed one; no `init_key` is left
+   after a join, and a store copied then doesn't open the recorded Welcome;
+   nothing is left once it is, or after a leave or a removal; a removal is
+   still made at 64 keys and at 256; at 257 the oldest stays; at 64 no
+   automatic Update is made, and an Add adds no key; a relay that refuses the
+   commit of a leave 300 times and delivers the third costs one key, and the
+   instance merges its own copy, or comes back if that is withheld; a leave and
+   an Update that are refused in turn cost at most four keys an epoch.
+   **Refused commits:** another member's commit wins, the pending one goes in
+   the same transaction, and the change lands on the new epoch, also with a
+   crash in between; neither commit ever comes, and an owner's removal ends
+   with `commit_failed` and `removal_failed`, with and without a later epoch in
+   the refusal; a relay that only ever says "not now", or nothing, raises
+   `change_waiting`; an automatic key update that gets no final answer raises it
+   once if a message waits, and not if none does. In a 1:1 where an Add is refused for good, a message still
+   goes out, and the peer's leave is taken in; a refused Add that the relay
+   delivers later raises `change_landed`; a withdrawn change isn't sent again;
+   a refused Add that lands after its approval was withdrawn sends no Welcome,
+   and its joiner is removed; `outcome` is `unknown` for each kind of change
+   that was sent; a message goes out after a change has failed; no message is
+   sealed while the relay's answer is still open. The key is saved both when
+   the winner is merged and when an own commit takes the place. The same cases
+   run against a relay of 0.2.x, whose refusal codes they rest on. With one
+   peer and a second instance on either side, with an owner's own replicas only
+   (where the keys wait for a replica), and with nobody else, the keys go too.
+
+2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
+   Update in every Add; the daily Update of the owner's and admins' instances; the
+   keeping of the leaf's keys, switched on, with its text in SPEC §8.3.
+   It can ship ahead of the rest, so that groups are ready.
+   *Tests:* a stored 0.2.0 group accepts the new leaf; no daily Update by a
+   plain member, by the owner while `succession` is set, during a short-code run
+   or while leaving; the old key stays after a commit that removes the last
+   member on 0.2.x and reaches nobody, and after an Add of one that reaches
+   nobody. *Negative:* no key is kept while another member doesn't list it, and
+   none is erased because such a member is added; an Update that drops the
+   capability, in a group where all list it, is rejected; where one doesn't, it
+   is accepted.
+
+3. **The request, in the core.** `ResyncRequest`, its label, vectors in
+   `testdata/resync.json` for both languages. *Negative:* each field changed;
+   another `SK`; a certificate of another instance; a second encoding; a
+   lifetime over 7 days; no leaf, and 257; leaves out of order, or one twice;
+   over 32 KiB; its own KeyPackage's leaf among `leaves`; a KeyPackage that
+   expires too early, or whose lifetime starts after `issued_at`; `last_sent`
+   changed.
+
+4. **The commit and the Welcome, in the core.** Build, authorise, seal, open.
+   The request sets its KeyPackage's lifetime itself, from the clock that
+   `issued_at` comes from: with two clocks, or one that was set back in between,
+   the request would fail check 4. It starts one hour before `issued_at`, because
+   OpenMLS checks it against the committer's clock when the Add is built, and
+   that clock may be 300 seconds behind.
+   *Tests:* for an owner's only instance, an admin, a member, and with
+   `succession` set; a Welcome with an expired leaf in the tree; members whose
+   clocks lie on either side of the KeyPackage's end accept the same commit; a
+   committer whose clock is 300 seconds behind answers a fresh request; a
+   refused Welcome, then the next one, with the store reopened in between; the
+   leaf of a refused own commit, and the one before a commit merged alone, are
+   named and open. *Negative:* forged request; replay after a re-sync and after
+   a rejoin; a removed instance; a leaf not named; a used KeyPackage; the
+   leaf's holder as committer; each extra proposal; a KeyPackage that
+   fails check 4, from a committer that skipped it; a leaf without the
+   capability; an old copy that can't open the Welcome; a Welcome from a member
+   the instance didn't know, or from one it tried to remove. **An unanswered
+   request after the instance is back:** a second request that names the first
+   one's KeyPackage is committed before and after the second one's expiry.
+   Before the instance's Update it can join; after it, every member rejects the
+   commit.
+
+5. **The relay.** The new kind and its limits.
+   *Tests:* fan-out, `not_member`, the current epoch, size and rate, no `ct` in
+   the logs, a commit that removes and adds one mailbox, then its Welcome.
+
+6. **The answering side, in the runtime.** Who commits, the delay, the beacon,
+   `member_resynced`, `instance_replaced`.
+   *Tests:* two members race, and one Welcome goes out; each limit on repeated
+   requests, beacons and events; one mailbox's bad requests don't stop
+   another's; a repeated request is answered once what stood in the way is
+   gone; a leaf heard after `last_sent`; an answer to an instance whose own
+   commit led to the current epoch and was reported to it as refused; one heard
+   in the current epoch, with a `last_sent` far above it; an answer to an
+   instance that sent a message in an epoch only its own commit led to, and to
+   one that fell behind again while unconfirmed; a waiting removal or leave; a
+   crash between the commit and the Welcome; an instance replaced by a copy.
+
+7. **The asking side, in the runtime.** The request and its repeats, the
+   unconfirmed state, what waits, the events, the CLI and the guide.
+   *Tests:* each way of confirming; a crash at each step; queued messages go
+   once and in order; an answer without a Welcome, twice in a row;
+   `changes_unseen` comes once at 64 keys and once at 256, and never while a
+   group of 30 is set up. *Negative:* while unconfirmed, nothing leaves the
+   agent, and no invite or policy change is made. **Two instances out of sync
+   in a removed member's fork** don't confirm it to each other. **A pair whose
+   peer removed an instance:** an answer from that instance isn't confirmed. A
+   request after a fork still uses the last confirmed roster and keys. A request
+   made while an own commit was pending names that commit's leaf too: it is built
+   after the discard.
+
+8. **Acceptance, in the harness.** With the malicious relay: an owner's only
+   instance misses a commit and gets back without an invite, then changes the
+   policy; the same after **a relay that lies about the owner's own commit**,
+   in both directions; a pair; a removed member's fork, with one and with two
+   instances out of sync; a lost Welcome; a withheld request; a group with a
+   0.2.x member asks nobody. A removed instance still has to rejoin.
+
+Slice 1 is two pull requests: first the keys in the core, then the refused
+commits, in the core and the runtime.
+
+Slices 1, 2, 3 and 5 can be built side by side. 4 needs 1 and 3; 6 and
+7 need 4 and 5. Slices 4, 6 and 7, and the second pull request of slice 1, get a
+security review each.
+
+## Changes to ADR-013
+
+| ADR-013 C | Here | Why |
+|---|---|---|
+| The Welcome is wrapped as in a rejoin | Sealed to the replaced leaf's key | An old copy of the keys |
+| "It gains nothing it doesn't already have" | Corrected | As above |
+| Receivers refuse a request from a leaf heard from later | Only a would-be committer does | Members saw different messages, so a check on receipt would split the group |
+| Requests end after 1 hour | 7 days | Members that sleep would never see one |
+| Freshness needs beacons, which only a group with `freshness` has | Every member sends one after a re-sync | Otherwise other groups would wait forever |
+| Every 1:1 without an anchor waits for its human | Not if nothing changed and nobody else could fork it | Headless pairs are the common case |
+| Triggered only by a refused send | By being out of sync; the relay and every member check that a later epoch exists | An instance that only reads would never ask. A refusal is the relay's word as well; the group's epoch isn't |
+| A request's keys are kept until it expires | Until the group is seen to have followed a newer leaf, and so are those of own commits | A held request, or a lie about an own commit, could shut an owner out for good |
+| Every beacon counts | Not one from an unconfirmed instance | Two instances out of sync could confirm a fork to each other |
+| Nothing on older members | The capability | They would fall out of the group |
+
+## Alternatives
+
+- **Admins may remove the owner's stale instance**, without its request, or
+  with a grace period. Rejected: a dishonest or deceived admin could remove an
+  owner that is well. The group can't tell a stale instance from a silent one.
+- **Admins may approve the owner's rejoin.** Rejected for the same reason:
+  whoever holds the invite's answer replaces the owner's leaf without its key.
+- **An invite-free rejoin without the leaf's key**, signed by `SK` or `IK`
+  only. Rejected: an old copy or a backup would be enough.
+- **Asking the live instance to object** before it is replaced. Rejected as a
+  protection: a thief with `SK` can connect to the instance's mailbox and take
+  the question, and the relay can withhold it.
+- **A policy field that turns re-sync off.** Not now: 0.2.x members reject a
+  policy with a field they don't know.
+
+## Open for the decider
+
+**Should an owner's instance come back without a human on the answering side?**
+
+Not decided yet. Slices 4 and 6 wait for the answer; the other slices don't
+depend on it.
+
+- **Yes, as for everyone else** (proposed). A group of agents whose people are
+  away gets its owner back. Every human is told.
+- **A human has to approve an owner's.** It would stop a thief with a recent
+  copy, if that human notices. But each daemon can only decide that for itself:
+  a member that is set to answer still does, and receivers can't check that a
+  human agreed. It would also leave headless groups where they are today.
