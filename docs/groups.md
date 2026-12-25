@@ -836,9 +836,16 @@ at the relay and is in sync with the group. The agent doesn't see the event.
 
 It doesn't say that the join failed. The member may be offline, its software
 may not announce itself, a relay may hold back what it sent, or its daemon
-may not have taken the group up. If its human says that they can't see the
-group, remove the member and send it a new invite. A daemon that isn't the
-one that added the member says nothing.
+may not have taken the group up. What it sent may also have expired at the
+relay while your daemon was offline for days. Ask whoever runs it. If the
+group isn't there, remove that instance, not the whole member, which may have
+others that work, and send a new invite:
+
+```sh
+agentconnect remove <group> <identity> --instance <instance_id>
+```
+
+A daemon that isn't the one that added the instance says nothing.
 
 ### A group the relay deleted
 

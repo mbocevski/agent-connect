@@ -68,12 +68,13 @@ def _holders(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
 
 def _silent(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
     group, whom = clean(event.get("group_id")), clean(data.get("identity"))
+    instance = clean(data.get("instance_id"))
     return [
-        f"You added {whom} a day ago or more, and nothing has arrived from it yet, not",
-        "even the message its software sends by itself. It may be offline, the relay may",
-        "hold back what it sends, or its software may not have taken the group up. If its",
-        "human says that they can't see the group,",
-        f"remove it (`agentconnect remove {group} {whom}`) and send a new invite.",
+        f"You added instance {instance} of {whom} a day ago or more, and nothing has",
+        "arrived from it yet, not even the message its software sends by itself. It may be",
+        "offline, the relay may hold back what it sends, or its software may not have taken",
+        "the group up. Ask whoever runs it: if the group isn't there, remove that instance",
+        f"(`agentconnect remove {group} {whom} --instance {instance}`) and send a new invite.",
     ]
 
 

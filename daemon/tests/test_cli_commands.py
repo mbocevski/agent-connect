@@ -1301,10 +1301,11 @@ def test_events_say_what_a_silent_member_may_mean(fake: Fake) -> None:
     data = {"identity": BOB, "instance_id": "0a", "mailbox_id": "mb", "added_at": 0}
     lines, _ = shown_event(fake, "member_silent", data)
     text = " ".join(line.strip() for line in lines[1:])
-    assert f"You added {BOB}" in text
+    assert f"You added instance 0a of {BOB}" in text
     assert "nothing has arrived from it yet" in text
     assert "It may be offline, the relay may hold back what it sends" in text
-    assert f"`agentconnect remove {GID} {BOB}`" in text
+    # Only the silent one: the member may have others, and it may be your own.
+    assert f"`agentconnect remove {GID} {BOB} --instance 0a`" in text
     assert "failed" not in text
 
 
