@@ -86,6 +86,14 @@ pub struct Limits {
     pub sends_per_sec: usize,
     /// Maximum join requests per minute per invite.
     pub joins_per_min: usize,
+    /// Re-sync requests per (mailbox, group) that the relay forwards; over
+    /// one of the two it is `quota_exceeded`, not `rate_limited`, for which
+    /// a client pauses all its sends.
+    pub resyncs_per_hour: Window,
+    /// The second limit: with it, the largest requests one mailbox can
+    /// send in the seven days a message is kept take about 12 MiB, of the
+    /// 32 MiB the group may use of an active member's queue.
+    pub resyncs_per_day: Window,
     /// How long an unacked message is kept.
     pub message_ttl: Duration,
     /// The longest invite lifetime.
@@ -115,6 +123,14 @@ impl Default for Limits {
             storage_reserve: 64 << 20,
             sends_per_sec: 50,
             joins_per_min: 10,
+            resyncs_per_hour: Window {
+                max: 10,
+                per: Duration::from_hours(1),
+            },
+            resyncs_per_day: Window {
+                max: 40,
+                per: Duration::from_hours(24),
+            },
             message_ttl: Duration::from_hours(168),
             invite_max_ttl: Duration::from_hours(168),
             door_max_ttl: Duration::from_hours(168),
@@ -355,7 +371,8 @@ pub struct StoredMessage {
 /// A group-bound send, decided atomically by the store.
 #[derive(Debug, Clone)]
 pub struct GroupSend<'a> {
-    /// Message kind: commit, proposal, application or welcome.
+    /// Message kind: commit, proposal, application, welcome or re-sync
+    /// request.
     pub kind: Kind,
     /// The group.
     pub group_id: &'a str,
@@ -373,6 +390,9 @@ pub struct GroupSend<'a> {
     pub msg: &'a NewMessage,
     /// The envelope's `ct`, in decoded bytes (judged by its length).
     pub ct_bytes: usize,
+    /// The sender is over its limit for this kind: refused, unless the
+    /// message is a repeat or has a fault of its own to report.
+    pub over_limit: bool,
 }
 
 /// Outcome of a group-bound send.
@@ -402,6 +422,8 @@ pub enum GroupOutcome {
     },
     /// The commit would exceed the group size limit.
     GroupFull,
+    /// The sender is over its limit for this kind of message.
+    OverLimit,
     /// A Welcome names a mailbox that no commit of the sender's added, or
     /// one that already had its Welcome.
     NotAwaitingWelcome,

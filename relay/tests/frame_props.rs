@@ -27,7 +27,7 @@ fn config() -> Config {
 
 fn valid_envelope_json() -> impl Strategy<Value = String> {
     (
-        prop::sample::select(vec!["commit", "proposal", "application"]),
+        prop::sample::select(vec!["commit", "proposal", "application", "resync_request"]),
         any::<[u8; 16]>(),
         any::<[u8; 16]>(),
         any::<[u8; 32]>(),

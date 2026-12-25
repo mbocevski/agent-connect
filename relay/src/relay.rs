@@ -26,7 +26,7 @@ use crate::replay::{Claim, ReplayCache};
 use crate::store::{
     CloseDoorOutcome, ConsumeOutcome, CreateDoorOutcome, CreateGroupOutcome, CreateInviteOutcome,
     DeleteWhen, DirectOutcome, DoorRecord, GroupOutcome, GroupSend, InviteRecord, InviteStatus,
-    Limits, NewMessage, PurgeStats, RevokeOutcome, Store, StoredMessage, Window,
+    Limits, NewMessage, PurgeStats, RevokeOutcome, Store, StoreResult, StoredMessage, Window,
 };
 use crate::timer::Timer;
 use crate::ws::WsLimits;
@@ -684,6 +684,21 @@ impl Rates {
             }
         }
         room
+    }
+
+    /// Take back the event [`Rates::allow_all`] recorded at `now_ms`, and
+    /// forget a key left with none.
+    fn give_back(&mut self, keys: &[&str], now_ms: u64) {
+        for key in keys {
+            if let Some((_, w)) = self.windows.get_mut(*key) {
+                if let Some(i) = w.iter().rposition(|t| *t == now_ms) {
+                    w.remove(i);
+                }
+                if w.is_empty() {
+                    self.windows.remove(*key);
+                }
+            }
+        }
     }
 
     /// Forget keys whose newest event has left that key's own window.
@@ -1748,12 +1763,9 @@ impl<S: Store> Relay<S> {
             to: &env.to,
             msg: &msg,
             ct_bytes: env.ct.len().saturating_mul(3) / 4,
+            over_limit: false,
         };
-        let outcome = self
-            .store
-            .deliver_group(&send, &self.limits, self.now_ms())
-            .await
-            .map_err(|e| internal(&e))?;
+        let outcome = self.deliver(send).await.map_err(|e| internal(&e))?;
         match outcome {
             GroupOutcome::Delivered {
                 recipients,
@@ -1799,6 +1811,12 @@ impl<S: Store> Relay<S> {
                 ErrorCode::QuotaExceeded,
                 format!("group is limited to {} instances", self.limits.group_max),
             )),
+            // Not `rate_limited`: a client pauses all its sends for that,
+            // a removal in another group included.
+            GroupOutcome::OverLimit => Err(E::new(
+                ErrorCode::QuotaExceeded,
+                "too many re-sync requests in this group",
+            )),
             GroupOutcome::NotAwaitingWelcome => Err(E::new(
                 ErrorCode::BadRequest,
                 "a Welcome goes only to a mailbox the sender's commit added, once",
@@ -1810,6 +1828,31 @@ impl<S: Store> Relay<S> {
             GroupOutcome::OverBudget => Err(Self::over_budget()),
             GroupOutcome::StorageFull => Err(self.storage_full()),
         }
+    }
+
+    /// Hand a send to the store, and a `resync_request` only within its
+    /// limits (SPEC §8.3). Its place is taken before the store decides, so
+    /// that two connections can't both have the last one, and given back
+    /// unless the store takes the request: only accepted ones count, and a
+    /// group the sender isn't in leaves nothing in memory.
+    async fn deliver(&self, mut send: GroupSend<'_>) -> StoreResult<GroupOutcome> {
+        let now = self.now_ms();
+        if send.kind != Kind::ResyncRequest {
+            return self.store.deliver_group(&send, &self.limits, now).await;
+        }
+        let of = |per: &str| format!("rs{per}:{}:{}", send.sender, send.group_id);
+        let (hour, day) = (of("h"), of("d"));
+        let (h, d) = (self.limits.resyncs_per_hour, self.limits.resyncs_per_day);
+        let taken = lock(&self.rates).allow_all(
+            &[(&hour, h.max, window_ms(h)), (&day, d.max, window_ms(d))],
+            now,
+        );
+        send.over_limit = !taken;
+        let outcome = self.store.deliver_group(&send, &self.limits, now).await;
+        if taken && !matches!(outcome, Ok(GroupOutcome::Delivered { .. })) {
+            lock(&self.rates).give_back(&[&hour, &day], now);
+        }
+        outcome
     }
 
     async fn group_create(

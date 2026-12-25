@@ -229,6 +229,27 @@ async fn a_dropped_link_fails_what_waits_then_reconnects_after_the_backoff() {
     link.stop();
 }
 
+/// A relay says at sign-in what else it takes. A client that knows none of
+/// it signs in all the same (`testdata/relay-frames.json`).
+#[tokio::test]
+async fn it_signs_in_to_a_relay_with_and_without_features() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/relay-frames.json");
+    let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in ["without_features", "with_features"] {
+        let mut ready = vectors["ready"][case].clone();
+        let w = world("relay-features");
+        ready["mailbox_id"] = json!(w.instance.mailbox_id());
+        let (link, mut incoming, _frames) = running(&w);
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        say(&peer, &ready);
+        link.wait_connected().await;
+        assert!(link.connected() && link.draining(), "{case}");
+        link.stop();
+    }
+}
+
 #[tokio::test]
 async fn a_bad_handshake_is_never_up_and_tries_again() {
     for bad in [
