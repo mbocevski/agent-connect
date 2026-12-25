@@ -304,6 +304,14 @@ pub trait CommitHost: Sync {
     /// The core's.
     fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError>;
 
+    /// [`own_commit_landed`], asked of the commit in `env` while its group is
+    /// out of sync: the Python runtime asked nothing there.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`].
+    fn commit_landed(&self, env: &Json) -> Result<bool, Stop>;
+
     /// Whether a commit of this instance's is pending.
     ///
     /// # Errors
@@ -603,6 +611,16 @@ fn own_commit_landed_with<H: CommitHost + ?Sized>(
         Ok(landed) => Ok((landed, Some(ct))),
         Err(CoreError::Transient) => Err(Stop::Transient),
         Err(CoreError::Other(_)) => Ok((false, Some(ct))),
+    }
+}
+
+/// Whether the commit a queued row holds, if it holds one, is known to have
+/// merged. In a group out of sync such a row is finished as any other: what
+/// was lost came on top of it, or before, and undoes none of it.
+fn landed_already<H: CommitHost + ?Sized>(host: &H, payload: &Json) -> Result<bool, Stop> {
+    match payload.get("env") {
+        Some(env) if *env != Json::Null => host.commit_landed(env),
+        _ => Ok(false),
     }
 }
 
@@ -933,10 +951,11 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
         .ok_or_else(|| Stop::Error("intent".into()))?;
     for _ in 0..MAX_COMMIT_ATTEMPTS {
         let current = host.group(&group.group_id)?;
-        let active = current
-            .as_ref()
-            .is_some_and(|c| c.status == "active" && !c.out_of_sync);
-        if !active {
+        let goes_on = match &current {
+            Some(c) if c.status == "active" => !c.out_of_sync || landed_already(host, &payload)?,
+            _ => false,
+        };
+        if !goes_on {
             // An approval waiting on this Add fails now, not never.
             let reason = current
                 .and_then(|c| c.out_of_sync_reason)

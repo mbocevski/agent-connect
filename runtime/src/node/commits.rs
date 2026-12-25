@@ -525,6 +525,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             .map_err(Call::core_error)
     }
 
+    fn commit_landed(&self, env: &Json) -> Result<bool, Stop> {
+        crate::commit::own_commit_landed(self, env)
+    }
+
     fn has_pending_commit(&self, group_id: &str) -> Result<bool, CoreError> {
         self.core(group_id, |_, g| Ok(g.has_pending_commit()))
             .map_err(Call::core_error)

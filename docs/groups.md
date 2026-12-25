@@ -903,7 +903,9 @@ and the relay queues a `queue_overflow` marker saying what it dropped:
 - **A commit or proposal too** (`lost: "handshake"`, or a relay that
   doesn't say): the member can't follow the group. The daemon puts the
   group out of sync (`reason: "queue_overflow"`), and the member rejoins
-  with a new invite (above).
+  with a new invite (above). Until then it still applies a commit that fits
+  its epoch. If that is one of its own, the commit is finished as usual and
+  isn't reported as failed.
 
 The relay's word isn't taken for it: if a message then arrives from an
 epoch this member never reached, it missed a commit after all, and the

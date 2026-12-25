@@ -1842,7 +1842,10 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 - A member that receives a marker with `lost: "handshake"`, or without
   `lost`, has missed handshake messages and MUST NOT assume it is in sync:
   it SHOULD alert its human and re-sync (rejoin with a new invite), and the
-  group's admins SHOULD remove an instance that stays unresponsive. A direct send to a full mailbox (a `join`
+  group's admins SHOULD remove an instance that stays unresponsive. Until
+  then it still applies each commit for its current epoch, its own included,
+  after the same checks as in any other state (§8.3, §9.2), and completes its
+  own as on `accepted`; the group stays out of sync all the same. A direct send to a full mailbox (a `join`
   to the inviter) and a Welcome are instead refused with `quota_exceeded`.
 
 - **Order on the connection:** the relay writes the answer to a client's
