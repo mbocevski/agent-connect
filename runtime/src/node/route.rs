@@ -450,7 +450,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
         event: &Value,
         from_relay: bool,
     ) -> Result<String, Failure> {
+        let outages = self.outages();
         Node::apply_effects(self, path, env, event, from_relay)
+            .map_err(|failure| self.judged(outages, failure))
     }
 
     /// The store's view of the group follows the core again, in a

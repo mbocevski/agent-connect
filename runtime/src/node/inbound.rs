@@ -60,7 +60,7 @@ pub(super) struct InboundState {
     given_up: AtomicU64,
     /// A reconnect asked for after a frame was given up, and when the next
     /// may be made ([`Node::reconnects`]).
-    reconnect: Mutex<Reconnect>,
+    pub(super) reconnect: Mutex<Reconnect>,
     /// Wakes the reconnect worker: one was asked for.
     reconnect_wake: Notify,
     /// The reconnects made, for the node's own checks.
@@ -115,9 +115,9 @@ impl Drain {
 /// given up: a frame that keeps failing the same way is redelivered at most
 /// once per backoff, never in a loop.
 #[derive(Default)]
-struct Reconnect {
-    asked: bool,
-    backoff: Option<crate::backoff::Backoff>,
+pub(super) struct Reconnect {
+    pub(super) asked: bool,
+    pub(super) backoff: Option<crate::backoff::Backoff>,
 }
 
 fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
@@ -527,15 +527,32 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             self.inbound
                 .drain_frame
                 .store(drain == Some(true), Ordering::SeqCst);
-            let dispatched = receive::dispatch_frame(self, frame).await;
+            self.waits_behind(frame)?;
+            let outages = self.outages();
+            let dispatched = receive::dispatch_frame(self, frame)
+                .await
+                .map_err(|failure| self.judged(outages, failure));
             match &dispatched {
-                // A frame handled: the next give-up reconnects without waiting.
                 Ok(()) => {
+                    self.outage_settled(frame);
+                    if frame.get("t").and_then(Value::as_str) == Some(crate::relay::CAUGHT_UP) {
+                        let connection = frame.get("connection").and_then(Value::as_u64);
+                        if self.outage_drained(connection.unwrap_or(0)) {
+                            self.ask_reconnect();
+                        }
+                    }
+                    // A frame handled: the next give-up reconnects without
+                    // waiting. Not on a connection that met an outage: other
+                    // frames pass on each, and the pauses would never grow.
+                    if self.outage_now() {
+                        return dispatched;
+                    }
                     if let Some(backoff) = lock(&self.inbound.reconnect).backoff.as_mut() {
                         backoff.reset();
                     }
                 }
                 Err(failure) => {
+                    self.note_outage(frame, failure);
                     if let Some(seam) = failure.reason.strip_prefix("not_ported:") {
                         let kind = frame
                             .get("env")
@@ -569,7 +586,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
                     reason: crate::inbound::RETRIES_EXHAUSTED.into(),
                 },
             };
-            crate::inbound::fail_frame(self, frame, &failure, exhausted).await
+            let failed = crate::inbound::fail_frame(self, frame, &failure, exhausted).await;
+            if failed {
+                self.outage_settled(frame);
+            }
+            failed
         })
     }
 
@@ -594,11 +615,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             // The human hears of each give-up, which a backoff paced. Not of
             // what nothing serves: it is given up at its first try, so
             // whoever can reach the mailbox could fill the events with it.
-            if !failure.not_served() {
+            if !failure.not_served() && self.tells_give_up(failure) {
                 let data = crate::json_object! { "reason": crate::inbound::reported(reason) };
                 let group_id = failure.group_id.as_deref();
-                if let Err(e) = self.emit_event(group_id, "processing_failed", None, &data) {
-                    tracing::warn!(reason = %e.reason, "processing_failed_unrecorded");
+                match self.emit_event(group_id, "processing_failed", None, &data) {
+                    Ok(()) => self.told_give_up(failure),
+                    Err(e) => {
+                        tracing::warn!(reason = %e.reason, "processing_failed_unrecorded");
+                    }
                 }
             }
             // What nothing on the node serves (a path not ported yet, or a

@@ -132,8 +132,21 @@ same way: its journal entry stays, the human gets `processing_failed`,
 and the next replay finishes the join; after 8 the group is recorded out
 of sync (`welcome_failed`).
 
+A database of the daemon's that can't work (a full disk, an I/O error, a
+damaged page) is an exception: it says nothing about the message, so the
+message isn't acked and isn't counted. It is tried 8 times with growing
+pauses, then again after each reconnect, whose pauses grow too, and after a
+restart, until the database works. It never fails alone for that, and it
+doesn't put its group out of sync. Later messages of the same group wait at
+the relay until it is handled, so they stay in order; the messages of other
+groups go on. A Welcome waits the same way, and no pending join lapses
+meanwhile. Your human sees `processing_failed` with reason `StorageError`
+once for each such outage, if the event can be recorded. The relay keeps a
+message for up to 7 days, so free the disk or restore the data directory
+before that. A message that is itself bad is still acked at once.
+
 A locked or unavailable keystore (an OS keyring still locked after a
-login, say) is the one exception: it says nothing about the message, and waiting
+login, say) is the other exception: it says nothing about the message, and waiting
 loses nothing, so a message that needs a secret from it is retried for as
 long as it takes and never fails alone for it, however often the daemon
 restarts meanwhile. Your human sees `processing_failed` with reason

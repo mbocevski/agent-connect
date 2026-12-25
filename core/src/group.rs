@@ -38,7 +38,7 @@ use crate::policy::{
     CommitFacts, Floor, GroupMeta, GroupPolicy, OWNER_MUST_TRANSFER, Removal, Role,
     SuccessionFacts, authorize, check_anchor,
 };
-use crate::provider::{Provider, Store};
+use crate::provider::{Provider, Store, StoreFaults};
 use crate::records::{self, OwnCommits, PendingRecord, PreviousMembers, wire_hash};
 use crate::rng::Rng;
 use crate::sas::{self, Participant, Sas, SasNonce};
@@ -360,6 +360,37 @@ impl<S: Store> Client<S> {
 
     fn store(&self) -> &S {
         self.provider.records()
+    }
+
+    /// The failures of this client's store, counted as they happen
+    /// ([`StoreFaults::outages`]). A store in memory has none.
+    #[must_use]
+    pub fn store_faults(&self) -> StoreFaults {
+        self.store().faults().cloned().unwrap_or_default()
+    }
+
+    /// A new step over the store: what failed before isn't this step's.
+    fn begin_step(&self) {
+        if let Some(faults) = self.store().faults() {
+            faults.begin();
+        }
+    }
+
+    /// What a step over incoming data came to, given what the store noted
+    /// meanwhile: [`Error::Storage`] if it failed, whatever `out` says.
+    /// OpenMLS gives some of the store's failures as an error of the
+    /// message, and takes others for a missing key, so its answer then says
+    /// nothing about the message.
+    fn settled<T>(&self, out: Result<T>) -> Result<T> {
+        if !self.store().faults().is_some_and(StoreFaults::failed) {
+            return out;
+        }
+        match out {
+            Err(e @ (Error::Storage(_) | Error::StorageKey)) => Err(e),
+            _ => Err(Error::Storage(
+                "the store failed while the message was processed".into(),
+            )),
+        }
     }
 
     /// Every journal entry not consumed yet, oldest first (ADR-004): the
@@ -1017,8 +1048,9 @@ impl<S: Store> Client<S> {
                 replayed: true,
             });
         }
+        self.begin_step();
         let tx = Tx::begin(self.store())?;
-        match self.join_inner(joining, wrapped) {
+        match self.settled(self.join_inner(joining, wrapped)) {
             Ok(group) => {
                 if let Some((key, context)) = journal_as {
                     journal::record(
@@ -1149,7 +1181,7 @@ impl<S: Store> Client<S> {
             } else {
                 builder
             };
-            let staged = builder.build().map_err(mls)?;
+            let staged = self.settled(builder.build().map_err(mls))?;
             if staged.group_context().ciphersuite() != CS {
                 return Err(Error::WrongCiphersuite);
             }
@@ -2140,8 +2172,9 @@ impl Group {
         keep: fn(&Error) -> bool,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        client.begin_step();
         let tx = Tx::begin(client.store())?;
-        let out = f(self);
+        let out = client.settled(f(self));
         let commit = match &out {
             Ok(_) => true,
             Err(e) => keep(e),
@@ -3594,11 +3627,12 @@ impl Group {
         // OpenMLS has decrypted the commit, and it decapsulates ours in the
         // same call; the provider rejects any `kem_output` that isn't
         // KEM_CIPHERTEXT_LEN bytes (SPEC §3.1).
-        let processed = guard(|| {
+        // Settled before anything is merged on the strength of it.
+        let processed = client.settled(guard(|| {
             self.mls
                 .process_message(&client.provider, msg)
                 .map_err(process_error)
-        })?;
+        }))?;
         client.fail("process.after_mls")?;
         let sender = processed.sender().clone();
         let msg_epoch = processed.epoch().as_u64();

@@ -74,7 +74,7 @@ pub trait Lookups {
     fn follows(&self, group_id: &str) -> Result<bool, Failure>;
 }
 
-fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(env: &'a Value, key: &str) -> Option<&'a str> {
     env.get(key).and_then(Value::as_str)
 }
 

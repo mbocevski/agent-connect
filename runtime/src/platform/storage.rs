@@ -17,6 +17,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use agentconnect_core::DbKey;
 pub use agentconnect_core::db::{Executed, SqlValue};
 #[cfg(feature = "sqlite")]
+use agentconnect_core::provider::StoreFaults;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params_from_iter};
 
 /// A storage failure. A transaction that fails changes nothing.
@@ -253,6 +255,8 @@ pub const POISONED: &str = "a step's writes couldn't be rolled back, so nothing 
 #[cfg(feature = "sqlite")]
 struct Sql {
     conn: Mutex<Connection>,
+    /// What failed in the store itself ([`StoreFaults`]).
+    faults: StoreFaults,
 }
 
 /// How the SQL that rolls a step back starts.
@@ -262,6 +266,7 @@ const UNDO_STEP: &str = "ROLLBACK TO ";
 #[cfg(feature = "sqlite")]
 struct SqlTx<'c> {
     tx: &'c rusqlite::Transaction<'c>,
+    faults: &'c StoreFaults,
     /// A step's writes couldn't be undone: the transaction won't commit.
     poisoned: bool,
     /// A step was rolled back ([`RolledBack`]).
@@ -269,18 +274,37 @@ struct SqlTx<'c> {
 }
 
 #[cfg(feature = "sqlite")]
+impl SqlTx<'_> {
+    fn failed(&self, e: rusqlite::Error) -> StorageError {
+        self.faults.note(&e);
+        backend(e)
+    }
+
+    /// The failure a test asked for this call.
+    fn injected(&self, name: &str) -> Result<(), StorageError> {
+        match self.faults.injected(name) {
+            Some(e) => Err(self.failed(e)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
 impl Tx for SqlTx<'_> {
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, StorageError> {
-        let mut stmt = self.tx.prepare_cached(sql).map_err(backend)?;
+        self.injected("query")?;
+        let mut stmt = self.tx.prepare_cached(sql).map_err(|e| self.failed(e))?;
         let width = stmt.column_count();
-        let mut rows = stmt.query(params_from_iter(params)).map_err(backend)?;
+        let mut rows = stmt
+            .query(params_from_iter(params))
+            .map_err(|e| self.failed(e))?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(backend)? {
+        while let Some(row) = rows.next().map_err(|e| self.failed(e))? {
             out.push(
                 (0..width)
                     .map(|i| row.get::<_, SqlValue>(i))
                     .collect::<rusqlite::Result<_>>()
-                    .map_err(backend)?,
+                    .map_err(|e| self.failed(e))?,
             );
         }
         Ok(out)
@@ -289,9 +313,12 @@ impl Tx for SqlTx<'_> {
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError> {
         // Every rollback of a step comes through here as SQL.
         self.step_undone |= sql.starts_with(UNDO_STEP);
-        let mut stmt = self.tx.prepare_cached(sql).map_err(backend)?;
-        let mut rows = stmt.query(params_from_iter(params)).map_err(backend)?;
-        while rows.next().map_err(backend)?.is_some() {}
+        self.injected("execute")?;
+        let mut stmt = self.tx.prepare_cached(sql).map_err(|e| self.failed(e))?;
+        let mut rows = stmt
+            .query(params_from_iter(params))
+            .map_err(|e| self.failed(e))?;
+        while rows.next().map_err(|e| self.failed(e))?.is_some() {}
         Ok(Executed {
             changes: self.tx.changes(),
             last_insert_rowid: self.tx.last_insert_rowid(),
@@ -308,6 +335,7 @@ impl Sql {
     fn new(conn: Connection) -> Self {
         Self {
             conn: Mutex::new(conn),
+            faults: StoreFaults::default(),
         }
     }
 
@@ -331,7 +359,7 @@ impl Sql {
     ) -> Result<R, StorageError> {
         Self::may_open()?;
         let conn = self.lock();
-        Self::run(&conn, f)
+        self.run(&conn, f)
     }
 
     /// Whether a transaction may open on this thread now.
@@ -388,11 +416,12 @@ impl Sql {
                 }
             }
         };
-        Self::run(&conn, f)
+        self.run(&conn, f)
     }
 
     /// Run `f` in one transaction on `conn`, the connection's lock held.
     fn run<R>(
+        &self,
         conn: &Connection,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
@@ -403,10 +432,11 @@ impl Sql {
         let mut undone = RolledBack { conn, kept: false };
         // Declared after `undone`, so it rolls back before that is dropped.
         // `may_open` has refused a nested one.
-        let tx =
-            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(backend)?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|e| self.failed(e))?;
         let mut sql_tx = SqlTx {
             tx: &tx,
+            faults: &self.faults,
             poisoned: false,
             step_undone: false,
         };
@@ -416,9 +446,14 @@ impl Sql {
             return Err(StorageError::Aborted(POISONED.into()));
         }
         let step_undone = sql_tx.step_undone;
-        tx.commit().map_err(backend)?;
+        tx.commit().map_err(|e| self.failed(e))?;
         undone.kept = !step_undone;
         Ok(out)
+    }
+
+    fn failed(&self, e: rusqlite::Error) -> StorageError {
+        self.faults.note(&e);
+        backend(e)
     }
 }
 
@@ -671,6 +706,12 @@ impl SqlCipherStorage {
 
 #[cfg(feature = "sqlite")]
 impl SqlCipherStorage {
+    /// The failures of this store, counted as they happen.
+    #[must_use]
+    pub fn faults(&self) -> &StoreFaults {
+        &self.sql.faults
+    }
+
     /// Opens the existing database `name` in the SQLite VFS `vfs` under
     /// `key`: how the browser opens its files, which live in OPFS's VFS, not
     /// at a path (ADR-011 phase 4a). It never creates one.
