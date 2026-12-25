@@ -350,6 +350,45 @@ async fn a_rules_uses_count_even_when_its_approval_fails() {
     assert_eq!(w.knocks("status")[1..], ["pending"]);
 }
 
+/// An approved knock whose KeyPackage ends too soon for every member to follow
+/// the Add isn't added, and the human hears why: the knocker has to ask again.
+#[tokio::test]
+async fn a_knock_whose_key_package_ends_too_soon_is_told_by_name() {
+    let w = world(&["alice"]);
+    let bob = w.knocker("bob");
+    w.pinned("pinned", 1, &[&bob.identity]);
+    w.knock(&w.doors[0], &bob, None).await;
+    assert_eq!(w.knocks("status"), ["approving"]);
+    // Long after the end of a KeyPackage made now, by the system's time; the
+    // knock itself hasn't lapsed.
+    w.run("UPDATE knock_requests SET lapses_at = lapses_at * 2", &[]);
+    w.clock.advance(Duration::from_hours(482_136));
+    let (row, group) = w
+        .node
+        .tx(|tx| {
+            let found = tx.query(
+                "SELECT seq, group_id FROM outbox WHERE payload LIKE '%knock_add%'",
+                &[],
+            )?;
+            let [SqlValue::Integer(seq), SqlValue::Text(group)] = &found[0][..] else {
+                panic!("no Add is queued");
+            };
+            Ok((
+                crate::store::outbox::get(tx, *seq)?.unwrap(),
+                crate::store::groups::get(tx, group)?.unwrap(),
+            ))
+        })
+        .unwrap();
+    let ran = crate::node::commits::Committer::new(&w.node)
+        .run(&row, &group)
+        .await;
+    let failed = crate::send::Ran::Failed("key_package_expiring".into());
+    assert_eq!(ran, Ok(failed));
+    assert_eq!(w.knocks("status"), ["failed"]);
+    let told = w.events("knock_approval_failed").remove(0);
+    assert!(told.contains("key_package_expiring"), "{told}");
+}
+
 /// A knock waiting for its owner domain's fetch is decided by an
 /// introduction that arrived meanwhile, ahead of the domain rule.
 #[tokio::test]

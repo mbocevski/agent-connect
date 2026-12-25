@@ -480,7 +480,8 @@ The inviter instance A MUST:
    it here, after the KeyPackage, and drop a request that has none or whose
    `sig` fails. The KeyPackage MUST NOT
    carry KeyPackage extensions and MUST NOT be a last-resort KeyPackage.
-   It MUST also be **unused** (see "KeyPackage reuse" below).
+   It MUST also be **unused** (see "KeyPackage reuse" below) and MUST NOT
+   end too soon (see "KeyPackage lifetime" below).
 4. Drop the request silently if it is a replay ("Replays" below). Otherwise
    approve the join: through its human, automatically when its local policy
    allows that for link holders, or under a
@@ -517,8 +518,22 @@ a leaf nobody controls. A KeyPackage is therefore single-use (RFC 9420
 - Every receiver MUST reject (not merge) a commit that Adds a KeyPackage it
   has already seen used, and raise `unauthorized_commit` (§9.2).
 - There is no cap on a KeyPackage's lifetime beyond this reuse tracking.
-  The MLS `lifetime` field is checked by the MLS library as usual (RFC 9420
-  §10.1), and an unused KeyPackage stays acceptable until it expires there.
+
+**KeyPackage lifetime.** The joiner chooses the MLS `lifetime` of its
+KeyPackage (RFC 9420 §10.1), and a member that is away handles the Add up to
+7 days after the others (§8.3).
+
+- An inviter MUST reject a JoinRequest whose KeyPackage ends in less than
+  14 days, and MUST NOT commit an Add of one: the joiner has to ask again
+  with a new one. The same goes for a knock (§6.6.3).
+- A joiner SHOULD give its KeyPackage a lifetime well above that (the
+  reference implementation: 84 days).
+- A receiver of a commit MUST NOT check the lifetime of the KeyPackages it
+  Adds. The answer would depend on the receiver's clock and on when the
+  commit reaches it, and a member that rejects a commit the others merged is
+  out of sync. So a member that may add others can add an expired
+  KeyPackage; a receiver still checks everything else about it, reuse
+  included.
 
 **Replays.** Reuse tracking covers an Add that was merged. A JoinRequest
 that was rejected, that lapsed, or that was dropped by a limit or by local
@@ -599,6 +614,13 @@ acks what it held from epochs before the Welcome's, and makes nothing of it.
 (Informative: the reference daemon keeps what it holds and what it acked in
 memory only. After a restart the relay delivers again what wasn't acked, and
 messages acked before the restart aren't reported as missed.)
+
+A leaf in the Welcome's tree whose lifetime is over MUST NOT make B refuse
+the Welcome (RFC 9420 §7.3 recommends that check, but doesn't require it). An
+instance that never commits keeps the lifetime of the KeyPackage it was added
+with, so once that is over nobody could join its group. The inviter checks
+the lifetime before it adds a KeyPackage (§6.2), and every other check of the
+leaves applies to the Welcome.
 
 Any failure while processing a Welcome consumes B's KeyPackage (its private
 key material is used up). A retry needs a fresh KeyPackage and a new
@@ -753,7 +775,8 @@ this order:
 4. Check the KeyPackage as in §6.2 step 3: v0 ciphersuite, HPKE key
    lengths (§3.1), signature, instance certificate, capabilities, no
    KeyPackage extensions, not last resort, **unused** (§6.2, "KeyPackage
-   reuse"), and `mailbox_id` derived from its leaf `signature_key` (§2).
+   reuse"), not ending too soon (§6.2, "KeyPackage lifetime"), and
+   `mailbox_id` derived from its leaf `signature_key` (§2).
 5. Verify `sig` under that leaf `signature_key` (strict Ed25519).
 6. Drop replays and deduplicate. The owner MUST remember the `knock_id`
    and the KeyPackageRef of **every** knock that passes steps 1–5, whatever
@@ -2108,7 +2131,8 @@ Notes on the table:
   instance holds its secret, §4.3), so they check the committer's identity
   against the policy in force at the commit's epoch. An inviter MUST NOT
   commit an Add, even for an invite it created earlier, if the current
-  policy no longer lets it invite.
+  policy no longer lets it invite. Receivers don't check the lifetime of the
+  KeyPackage (§6.2, "KeyPackage lifetime").
 - **Removing an identity removes all its instances.** A daemon removing a
   member MUST include every instance of that identity in one commit.
   Receivers accept a commit that removes only some of another identity's
@@ -4387,7 +4411,8 @@ Decided by the maintainer (2026-10-17), now normative:
   sanity-checked without requiring the owner to be a member (§6.3).
 - Every KEM ciphertext received is length-checked (§3.1).
 - Removing only some of an identity's instances is allowed (§9.2).
-- KeyPackages have no lifetime cap beyond reuse tracking (§6.2).
+- KeyPackages have no lifetime cap beyond reuse tracking. The inviter wants
+  14 days left, and receivers of the Add don't check the lifetime (§6.2).
 - Cancelling a task is its own kind, `a2a.task_cancel` (A2A
   `CancelTask`), which only the task's requester may send (§7.2).
 - An Agent Card is as trustworthy as the member that sent it; card

@@ -118,6 +118,10 @@ impl From<agentconnect_core::group::CommitOut> for Built {
     }
 }
 
+/// The code of an Add not built because the joiner's KeyPackage ends too soon
+/// ([`NotBuilt::KeyPackageEnds`]).
+const KEY_PACKAGE_EXPIRING: &str = "key_package_expiring";
+
 /// Why a commit wasn't built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotBuilt {
@@ -126,6 +130,9 @@ pub enum NotBuilt {
     Benign,
     /// This member may not make the change.
     Refused,
+    /// The joiner's KeyPackage ends too soon to be added now: it has to ask
+    /// again.
+    KeyPackageEnds,
     /// Anything else.
     Other,
     /// A failure the core itself says may pass (its `transient` kind:
@@ -811,9 +818,16 @@ fn build_commit<H: CommitHost + ?Sized>(
                 },
                 NotBuilt::Benign => BENIGN,
                 NotBuilt::Refused => "not_permitted",
+                NotBuilt::KeyPackageEnds => KEY_PACKAGE_EXPIRING,
                 NotBuilt::Other => "not_built",
             };
-            fail_intent(host, &intent, "not_built")?;
+            // The joiner can do something about this one, so whoever approved
+            // it hears of it by name.
+            let why = match code {
+                KEY_PACKAGE_EXPIRING => code,
+                _ => "not_built",
+            };
+            fail_intent(host, &intent, why)?;
             return Ok(Some(code));
         }
     };

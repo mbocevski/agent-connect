@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::b64;
+use agentconnect_core::group::KEY_PACKAGE_ENDS_TOO_SOON;
 use agentconnect_core::knock::{OpenedKnock, VerifiedKnock};
 use agentconnect_core::rng::Rng;
 use serde_json::Value;
@@ -1274,6 +1275,9 @@ fn add_not_built(e: BuildError) -> NotBuilt {
     match e {
         BuildError::Core(e) if e.kind() == agentconnect_core::ErrorKind::Transient => {
             NotBuilt::Transient
+        }
+        BuildError::Core(CoreError::InvalidKeyPackage(KEY_PACKAGE_ENDS_TOO_SOON)) => {
+            NotBuilt::KeyPackageEnds
         }
         BuildError::Gone(_) | BuildError::Core(_) => NotBuilt::Other,
         BuildError::Failed(f) => not_built(f),
