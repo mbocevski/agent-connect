@@ -53,16 +53,23 @@ async def _lose_a_commit(n: Node, gid: str) -> None:
     await n.wait(lambda: bool(_info(n, gid)["out_of_sync"]))
 
 
-def _drop_commits(n: Node) -> Callable[[], None]:
-    """The relay holds back every commit meant for the node, until the
-    answer is called."""
+def _drop_commits(n: Node) -> Callable[[], Awaitable[None]]:
+    """The relay loses every commit meant for the node, until the answer is
+    awaited, which waits for the first of them: it could come only after that."""
+    dropped: list[dict[str, Any]] = []
 
     def drop(frame: dict[str, Any]) -> list[dict[str, Any]]:
-        commit = frame.get("t") == "deliver" and (frame.get("env") or {}).get("kind") == "commit"
-        return [] if commit else [frame]
+        if frame.get("t") == "deliver" and (frame.get("env") or {}).get("kind") == "commit":
+            dropped.append(frame)
+            return []
+        return [frame]
+
+    async def restore() -> None:
+        await asyncio.wait_for(_until(lambda: bool(dropped)), WAIT)
+        n.proxy.server_filters.remove(drop)
 
     n.proxy.server_filters.append(drop)
-    return lambda: n.proxy.server_filters.remove(drop)
+    return restore
 
 
 async def _pair(cluster: Cluster) -> tuple[Node, Node, str]:
@@ -126,7 +133,7 @@ async def test_a_rejoin_resets_verification_and_tells_the_human_what_changed(
         await a.remove_member(gid, b.me)
         await a.wait(lambda: b.me not in _members(a, gid))
         await b.idle()
-        restore()
+        await restore()
         assert _status(b, gid) == "active"
         assert _verified(b, gid, a.me)
     await _invite_back(cluster, a, b, gid)

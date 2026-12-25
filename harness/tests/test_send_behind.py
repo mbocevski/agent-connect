@@ -8,7 +8,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until
-from agentconnect_harness.crash import members
+from agentconnect_harness.crash import members, until
 from agentconnect_harness.proxy import Frame
 
 Advance = Callable[[float], Awaitable[None]]
@@ -36,8 +36,8 @@ def sealed(node: Node, gid: str) -> list[tuple[str, int]]:
 
 def hold_commits(node: Node) -> tuple[Callable[[], Awaitable[None]], Callable[[], None]]:
     """Keep back every delivery from the first commit on, in order. The first
-    call returned hands the next one over; the second lets those of later
-    connections through."""
+    call returned hands the next one over, once it has come; the second lets
+    those of later connections through."""
     held: list[Frame] = []
 
     def server(frame: Frame) -> list[Frame]:
@@ -50,6 +50,7 @@ def hold_commits(node: Node) -> tuple[Callable[[], Awaitable[None]], Callable[[]
     node.proxy.server_filters.append(server)
 
     async def release() -> None:
+        await until(lambda: bool(held))
         await node.proxy.inject(held.pop(0))
 
     return release, lambda: node.proxy.server_filters.remove(server)
