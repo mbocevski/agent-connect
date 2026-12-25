@@ -1628,6 +1628,17 @@ fn on_cancel(
             && run.epoch == Some(epoch)
             && !run.revealed
         {
+            // The peer may hold this run's commitment, and would pair its
+            // next run with it. The store is asked too: a commit that took
+            // effect but reported an error queued a reveal that the run
+            // doesn't know of.
+            let own = run.commitment;
+            let unrevealed = store::sas::sent(h.tx())?
+                .iter()
+                .any(|s| s.group_id == group_id && own.is_some_and(|c| s.commitment == c));
+            if unrevealed {
+                send_cancel(h, runs, i)?;
+            }
             abort(h, runs, i, "peer_cancelled", None)?;
         }
     }
