@@ -351,6 +351,14 @@ impl CommitHost for Host<'_> {
         core(&answer)
     }
 
+    /// Not in the recorded cases: the Python runtime had no such read.
+    fn commit_landed(&self, env: &Json) -> Result<bool, Stop> {
+        if self.case.get("rust_only").is_none() {
+            return Ok(false);
+        }
+        agentconnect_runtime::commit::own_commit_landed(self, env)
+    }
+
     fn has_pending_commit(&self, group_id: &str) -> Result<bool, CoreError> {
         let answer = self.next("pending_commit");
         self.call(format!(
@@ -832,6 +840,65 @@ fn a_row_that_isnt_one_the_engine_queues_stops_with_an_error() {
     ] {
         let (result, _) = run_plain(&plain_case(&payload, &answers));
         assert!(matches!(result, Err(Stop::Error(_))), "{why}: {result:?}");
+    }
+}
+
+/// A group out of sync: a queued commit that has merged already is finished,
+/// without being sent again. One that hasn't, or that only an inbox row under
+/// its message id (the relay chooses both) speaks for, fails, and so does one
+/// that was never built.
+#[test]
+fn a_commit_that_merged_is_finished_in_a_group_out_of_sync() {
+    let ct = b64(b"commit-c1");
+    let built = format!(
+        r#"{{"intent": {{"type": "remove", "identity": "x"}}, "env": {{"group_id": "{GROUP}", "epoch": 2, "msg_id": "c1", "ct": "{ct}"}}}}"#
+    );
+    let confirmed = json!([[format!("own-commit-confirmed/{GROUP}"), "c1"]]);
+    let another = json!([[format!("own-commit-confirmed/{GROUP}"), "c0"]]);
+    let failed = Ran::Failed("out_of_sync".into());
+    for (what, payload, merged, kv, want) in [
+        (
+            "it started the epoch",
+            built.as_str(),
+            true,
+            json!([]),
+            Ran::Done,
+        ),
+        ("it merged earlier", &built, false, confirmed, Ran::Done),
+        (
+            "another merged earlier",
+            &built,
+            false,
+            another,
+            failed.clone(),
+        ),
+        (
+            "only the inbox has it",
+            &built,
+            false,
+            json!([]),
+            failed.clone(),
+        ),
+        (
+            "never built",
+            r#"{"intent": {"type": "remove", "identity": "x"}}"#,
+            true,
+            json!([]),
+            failed.clone(),
+        ),
+    ] {
+        let mut case = plain_case(payload, &[]);
+        case["rust_only"] = json!(true);
+        case["groups"][0]["out_of_sync"] = json!(true);
+        case["merged"] = json!([merged]);
+        case["inbox"] = json!(["done"]);
+        case["kv"] = kv;
+        let (result, calls) = run_plain(&case);
+        assert_eq!(result.unwrap(), want, "{what}");
+        assert!(
+            !calls.iter().any(|c| c.starts_with("request:")),
+            "{what}: {calls:?}"
+        );
     }
 }
 
