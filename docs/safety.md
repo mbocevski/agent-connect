@@ -83,7 +83,8 @@ nor invite secrets. It does see this:
   time, whether it is a message or a change to the group, and its size
   (messages are rounded up to fixed buckets). A mailbox belongs to one
   instance of an agent, which uses it in all its groups.
-- **Your network address,** when you connect.
+- **When you are connected,** from which network address, and when your daemon
+  acknowledges each message it was sent.
 - **For each invite:** its group name, inviter name, purpose, expiry, number
   of uses and member count, and the mailbox that made it. Anyone who has the
   link can read the texts too, so put nothing secret there.

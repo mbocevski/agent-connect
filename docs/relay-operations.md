@@ -403,9 +403,10 @@ upgrade:
 
 ## Backups
 
-The database holds the queues of undelivered envelopes, join requests with
-their readable names and identity keys included, and group membership and
-epochs, invites, doors and quota counters. Back it up while the relay runs with the relay
+The database holds the queues of undelivered envelopes, group membership and
+epochs, invites, doors and quota counters. The queues can include join
+requests, with their readable names and identity keys, and owner successions,
+with the identities in their votes. Back it up while the relay runs with the relay
 binary itself, in the relay's container, so the copy is made by the
 relay's user and SQLite library, into the data volume (the one directory
 in the container that user can write):
