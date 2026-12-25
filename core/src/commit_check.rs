@@ -11,9 +11,11 @@
 //! after an error the database is asked for it. The answer lasts: reading the
 //! database again finishes what the commit left open.
 //!
-//! The native stores don't need it: a write-ahead log on the systems we
-//! run on, and `journal_mode = DELETE` without an exclusive lock, never
-//! report a saved commit as failed.
+//! The native stores don't ask, as it would tell them nothing: a commit that
+//! fails with a write-ahead log, or with `journal_mode = DELETE` and no
+//! exclusive lock, is undone as long as the process runs. With a write-ahead
+//! log it can be there again if the process dies before its next write, as
+//! after a crash whose answer was lost.
 
 use rusqlite::Connection;
 

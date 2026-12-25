@@ -2840,6 +2840,26 @@ mod tests {
         store.commit().unwrap();
     }
 
+    /// Whoever asked is told once that the store ended, and not before.
+    #[test]
+    fn the_end_of_a_store_is_told_once() {
+        use super::sealed::Backend as _;
+
+        let store = SqliteStore::open_in_memory().unwrap().asking_for_testing();
+        let told = Arc::new(AtomicU64::new(0));
+        let counts = Arc::clone(&told);
+        let faults = store.faults().unwrap().clone();
+        faults.on_end(move || {
+            counts.fetch_add(1, Ordering::SeqCst);
+        });
+        put_with(&store, crate::commit_check::COMMIT, b"1").unwrap_err();
+        assert_eq!(told.load(Ordering::SeqCst), 0, "undone, not unknown");
+        put_with(&store, crate::commit_check::COMMIT_UNREADABLE, b"1").unwrap_err();
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        faults.end();
+        assert_eq!(told.load(Ordering::SeqCst), 1, "once");
+    }
+
     /// Only a transaction that wrote, in the browser's store, marks it: one
     /// that only reads, and any in a native store, writes nothing for it.
     #[test]

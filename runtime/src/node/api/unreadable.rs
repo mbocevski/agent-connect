@@ -400,3 +400,24 @@ async fn a_group_whose_creation_is_of_unknown_outcome_keeps_its_keys() {
     let id = b64_decode(id, "group id").unwrap();
     assert!(client.load_group(&id).unwrap().is_some(), "with its keys");
 }
+
+/// A native node never asks, so nobody's daemon ends for want of an answer: a
+/// commit that fails is a failure like any other, and the node goes on.
+#[tokio::test]
+async fn a_native_node_goes_on_after_a_failed_commit() {
+    let (_dir, node, group) = node();
+    let databases = node.databases().unwrap();
+    let core = databases.client().lock().unwrap().store_faults();
+    let store = databases.store().faults().clone();
+    assert!(!core.asks() && !store.asks());
+    let send = || {
+        let body = Json::from(&json!({"body": {"text": "hi"}}));
+        node.send_message(&Caller::Agent, &group, &body)
+    };
+    store.fail(COMMIT, IOERR);
+    assert_eq!(send().unwrap_err(), internal());
+    store.heal();
+    assert!(!node.outcome_unknown());
+    send().unwrap();
+    assert_eq!(queued(&node), 1);
+}

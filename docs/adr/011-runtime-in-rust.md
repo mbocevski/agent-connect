@@ -329,8 +329,9 @@ contract.
     that wasn't can be repeated. If the database can't be read either,
     nobody can tell. The caller then hears `interrupted`, both databases
     take no further transaction, and the node's workers end; the host has to
-    stop the node and open it again. The native databases never report a
-    saved commit as failed and write no such number. The
+    stop the node and open it again. A commit that fails in a native
+    database is undone as long as the process runs, so those write no such
+    number. The
     databases open through the host's gate, after the randomness check
     runs again. Part of a member's state gone (a database, or the database
     key while its files remain) is lost state, refused before anything is
