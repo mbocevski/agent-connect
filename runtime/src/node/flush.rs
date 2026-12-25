@@ -31,7 +31,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         // Counted among the node's running work: a stop meanwhile ends the
         // wait, and lets go of the databases only once it has.
-        let Some(_running) = self.track() else {
+        let Some(_running) = self.track_as("flush") else {
             return;
         };
         let mut stop = self.stop.subscribe();

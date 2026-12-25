@@ -548,7 +548,9 @@ class AgentConnect:
         sends get a few seconds to finish, then the relay link closes and the
         lock is released. Called from inside a handler, it only schedules
         that and returns at once; let the handler return, and ``serve()``
-        returns when the runtime has stopped. Attach: close the HTTP client."""
+        returns when the runtime has stopped. A stop that takes far too long
+        is an ``AgentConnectError`` with the code ``stop_overdue``: it goes on
+        in the background, and holds the lock until it ends. Attach: close the HTTP client."""
         if self._host is not None:
             await self._host.stop()
         if self._http is not None:

@@ -338,6 +338,10 @@ before anything else runs. Logs are JSON lines on stderr, or in
 `--log-file`. They never hold a message body, a key or a token; a refused
 tool call is logged with its code.
 
+If the runtime's own stop hangs, the log says what it waits for after 5 seconds
+(`stop_waiting`) and gives up after 10 (`stop_overdue`). The server then ends
+with exit code 1.
+
 The server turns core dumps off for itself before it loads a key, so a crash
 doesn't write its memory to disk ([isolation.md](../isolation.md#core-dumps)).
 

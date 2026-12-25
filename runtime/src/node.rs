@@ -129,12 +129,14 @@ mod safety;
 mod sas;
 mod send;
 mod sse;
+mod stopping;
 mod storage;
 mod succession;
 pub use capabilities::CapabilitiesError;
 pub use deliveries::{DELIVERABLE_WAIT, deliverable_in};
 pub use flush::STOP_FLUSH;
 pub use send::Queued;
+pub use stopping::{STOP_GIVE_UP, STOP_WARN, StopWatch, step};
 #[cfg(test)]
 pub(crate) mod test_support;
 mod tier;
@@ -332,6 +334,8 @@ pub struct Node<T: Transport, M: Timer> {
     backoff_rng: Rng,
     stop: watch::Sender<bool>,
     running: watch::Sender<usize>,
+    /// Which step the stop is in, and the names of the running work.
+    stopping: stopping::Stopping,
     /// The calls from outside the workers holding the databases
     /// ([`Node::lend`]): counted apart, as they are still taken while
     /// [`Node::stop`] waits for the work in `running`.
@@ -702,6 +706,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             backoff_rng,
             stop: watch::Sender::new(false),
             running: watch::Sender::new(0),
+            stopping: stopping::Stopping::new(),
             host_calls: watch::Sender::new(0),
             inbound: inbound::InboundState::new(frames_in),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
@@ -1096,11 +1101,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             child(&self.backoff_rng),
         )
         .expect("constant settings");
-        self.running.send_modify(|n| *n += 1);
+        self.work_begins(name);
         spawn.spawn(Box::pin(async move {
             let (clock, timer) = (Arc::clone(&node.clock), Arc::clone(&node.timer));
             supervised(name, worker, stop, clock.as_ref(), timer.as_ref(), backoff).await;
-            node.running.send_modify(|n| *n -= 1);
+            node.work_ended(name);
         }));
     }
 
@@ -1111,11 +1116,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The guard takes it off the count however it ends.
     #[must_use]
     pub fn track(self: &Arc<Self>) -> Option<Tracked<T, M>> {
+        self.track_as("handler")
+    }
+
+    /// [`Node::track`], for work the stop's watch names `name`.
+    fn track_as(self: &Arc<Self>, name: &'static str) -> Option<Tracked<T, M>> {
         if *self.stop.borrow() {
             return None;
         }
-        self.running.send_modify(|n| *n += 1);
-        let tracked = Tracked(Arc::downgrade(self));
+        self.work_begins(name);
+        let tracked = Tracked(Arc::downgrade(self), name);
         // Counted first, then the stop read again: a stop that began in
         // between either sees this count and waits for it, or is seen here.
         if *self.stop.borrow() {
@@ -1143,8 +1153,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// [`Node::stop`], giving the handlers still running `grace` to finish
     /// before they are cancelled (`None`: the adapters' cancel grace): zero
     /// for a host that has waited for its own already.
+    ///
+    /// It returns only once everything has let go, however long that takes:
+    /// the host's [`StopWatch`] says when that is too long.
     pub async fn stop_within(&self, grace: Option<Duration>) {
         self.stop.send_replace(true);
+        self.stop_step(step::STORE, Duration::ZERO);
         // While the link still counts as up: online until it last heard the
         // relay.
         self.note_heard();
@@ -1152,11 +1166,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // Waiting takes answer now, empty.
         self.delivery_queue.close();
         self.close_adapters(grace).await;
+        self.stop_step(step::WORKERS, Duration::ZERO);
         let mut running = self.running.subscribe();
         let _ = running.wait_for(|n| *n == 0).await;
         // Before anything takes the databases: an adapter may still use the
         // store while it closes, so this order has to stay.
         self.release_adapters().await;
+        self.stop_step(step::STORE_CALLS, Duration::ZERO);
         // Taken first, so no further call gets them ([`Node::lend`]), then those
         // that have them are waited for: calls that keep coming can't hold
         // the stop.
@@ -1164,6 +1180,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let mut calls = self.host_calls.subscribe();
         let _ = calls.wait_for(|n| *n == 0).await;
         drop(databases);
+        self.stopping.ended();
         tracing::info!("daemon_stopped");
     }
 }
@@ -1195,12 +1212,15 @@ impl Drop for Counted<'_> {
 /// A piece of work counted among a node's running ones ([`Node::track`]):
 /// taken off the count when dropped, however the work ends (done,
 /// panicked, or dropped unfinished).
-pub struct Tracked<T: Transport + 'static, M: Timer + 'static>(std::sync::Weak<Node<T, M>>);
+pub struct Tracked<T: Transport + 'static, M: Timer + 'static>(
+    std::sync::Weak<Node<T, M>>,
+    &'static str,
+);
 
 impl<T: Transport + 'static, M: Timer + 'static> Drop for Tracked<T, M> {
     fn drop(&mut self) {
         if let Some(node) = self.0.upgrade() {
-            node.running.send_modify(|n| *n -= 1);
+            node.work_ended(self.1);
         }
     }
 }

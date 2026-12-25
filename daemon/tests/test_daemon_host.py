@@ -242,6 +242,39 @@ app()
 """
 
 
+#: The same, with a node whose stop is overdue.
+OVERDUE = """
+import agentconnect_core
+from agentconnect.runtime import Runtime
+
+stop = Runtime.stop
+
+async def overdue(self, **waits):
+    stopped = self._stopped
+    await stop(self, **waits)
+    if not stopped:
+        raise agentconnect_core.StopOverdueError("the stop still waits for the workers (outbox)")
+
+Runtime.stop = overdue
+"""
+
+
+def test_a_stop_that_is_overdue_is_one_line_and_a_failure(config: Path) -> None:
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+    done = subprocess.run(
+        [sys.executable, "-c", OVERDUE + RUNS_ONCE, "daemon", "run", "--config", str(config)],
+        env={**environ, "AC_RELAY_URL": "ws://127.0.0.1:9/"},
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr
+    # The node's last log line comes from another thread, before it or after.
+    assert "the stop still waits for the workers (outbox)" in done.stderr
+
+
 @pytest.mark.parametrize("relay", ["wss://relay.example.org", "ws://127.0.0.1:9/"])
 def test_without_ca_certificates_only_a_relay_that_needs_them_is_refused(
     config: Path, tmp_path: Path, relay: str

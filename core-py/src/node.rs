@@ -25,14 +25,14 @@ use agentconnect_core::clock::FakeClock;
 use agentconnect_core::clock::{Clock, SystemClock};
 use agentconnect_runtime::api_server::head::{self, Bad};
 use agentconnect_runtime::api_server::router::Router;
-use agentconnect_runtime::api_server::{Answer, Conn, Routes, Server, Watch};
+use agentconnect_runtime::api_server::{Answer, Conn, Routes, STOP_GRACE_MS, Server, Watch};
 use agentconnect_runtime::card_keys::KeysError;
 use agentconnect_runtime::config::{Config, py_repr};
 use agentconnect_runtime::data_dir::{DAEMON_DB, Holder, LockError};
 use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::identity::IdentityError;
-use agentconnect_runtime::node::{Node as RustNode, NodeError, Options, STOP_FLUSH};
+use agentconnect_runtime::node::{Node as RustNode, NodeError, Options, STOP_FLUSH, step};
 use agentconnect_runtime::platform::proxy::Env;
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
@@ -53,7 +53,7 @@ use self::calls::Calls;
 use crate::runtime::lock_attached;
 use crate::{
     CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError, KeystoreError,
-    SchemaTooNewError, SchemaTooOldError,
+    SchemaTooNewError, SchemaTooOldError, StopOverdueError,
 };
 
 /// What a data directory whose databases have no key is refused with.
@@ -370,9 +370,9 @@ pub struct Node {
     /// The host's Python adapters' boundary, once [`Node::start`] registered
     /// any: closed, and its dispatcher thread joined, when the node stops.
     boundary: Mutex<Option<Arc<adapters::Boundary>>>,
-    /// The stop under way or done, once [`Node::stop`] began one: `true`
-    /// once it ended. Its sender dropped without that is a stop that failed.
-    stop: Mutex<Option<watch::Receiver<bool>>>,
+    /// The stop under way or done, once [`Node::stop`] began one. Its sender
+    /// dropped before it ended is a stop that failed.
+    stop: Mutex<Option<watch::Receiver<Stop>>>,
     /// The [`Node::call`]s under way, which the stop ends.
     calls: Arc<Calls>,
     /// The timer, on the clock a test drives (`_open_for_testing`);
@@ -387,6 +387,15 @@ pub struct Node {
     /// [`Node::_hand_over_for_testing`].
     #[cfg(feature = "test-hooks")]
     python_adapters: Mutex<Vec<Arc<dyn Adapter>>>,
+}
+
+/// Where a stop is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stop {
+    UnderWay,
+    /// It goes on, but one of its steps takes far longer than it may: which.
+    Overdue(String),
+    Ended,
 }
 
 /// What [`Node::open`] reads the config from, as the host gave it.
@@ -1035,7 +1044,10 @@ impl Node {
     /// 5 s): 0 for a host that has waited for its handlers itself.
     ///
     /// Raises `ValueError` for a `flush` or `grace` that is no length of
-    /// time; none is waited for at 0 or below.
+    /// time; none is waited for at 0 or below. Raises `StopOverdueError` when a
+    /// step of the stop lasts 10 s past its own limit, which the log names
+    /// after 5 s: the stop goes on in the background then, and the data
+    /// directory stays locked until it ends.
     #[pyo3(signature = (*, flush=STOP_FLUSH.as_secs_f64(), grace=None))]
     fn stop<'py>(
         &self,
@@ -1202,15 +1214,15 @@ async fn routed(router: &Router<NativeTransport, NodeTimer>, call: Call<'_>) -> 
 }
 
 impl Node {
-    /// Begin the stop, or join the one under way: what this returns turns
-    /// `true` once it ended. `cancelled` resolving cuts the flush short.
+    /// Begin the stop, or join the one under way: what this returns tells
+    /// where it is. `cancelled` resolving cuts the flush short.
     fn begin_stop(
         &self,
         py: Python<'_>,
         flush: Duration,
         grace: Option<Duration>,
         cancelled: oneshot::Receiver<()>,
-    ) -> watch::Receiver<bool> {
+    ) -> watch::Receiver<Stop> {
         // Both taken under the server's lock, as `serve` reads them.
         // Whether a stop is under way is read and set under it too: of two
         // at once, one stops the node and the other waits for it.
@@ -1221,7 +1233,7 @@ impl Node {
             drop((stop, taken));
             return ended;
         }
-        let (end, ended) = watch::channel(false);
+        let (end, ended) = watch::channel(Stop::UnderWay);
         *stop = Some(ended.clone());
         let open = lock_attached(py, &self.node).take();
         // Its router goes now, so the stop's last reference is the node's own.
@@ -1233,6 +1245,10 @@ impl Node {
         let manual = self.manual.clone();
         let boundary = lock_attached(py, &self.boundary).take();
         let stopping = crate::exit::stopping();
+        if let Some(node) = &node {
+            node.stop_step(step::HOST_CALLS, Duration::ZERO);
+        }
+        let end = watched(node.as_ref(), end);
         // A task of its own: a cancelled awaitable drops its future, and a
         // stop dropped part way would leave the workers running and the
         // data directory locked.
@@ -1243,6 +1259,7 @@ impl Node {
             // The flush before the server: what the API answers meanwhile
             // is as true as before the stop.
             if let Some(node) = &node {
+                node.stop_step(step::FLUSH, flush);
                 #[cfg(feature = "test-hooks")]
                 let flushed = flush_test_node(node, manual.as_deref(), flush);
                 #[cfg(not(feature = "test-hooks"))]
@@ -1255,6 +1272,9 @@ impl Node {
             // Then the server, before the node: no request reaches a node
             // whose workers are ending.
             if let Some(server) = server {
+                if let Some(node) = &node {
+                    node.stop_step(step::API_SERVER, Duration::from_millis(STOP_GRACE_MS));
+                }
                 server.stop().await;
             }
             if let Some(node) = node {
@@ -1266,10 +1286,8 @@ impl Node {
             // Its handlers have stopped, or were given up on by the gate's
             // deadlines: the dispatcher's thread ends and is joined, off the
             // runtime's workers.
-            if let Some(boundary) = boundary {
-                let _ = tokio::task::spawn_blocking(move || boundary.close()).await;
-            }
-            end.send_replace(true);
+            closed(boundary).await;
+            end.send_replace(Stop::Ended);
             drop(stopping);
         });
         ended
@@ -1452,13 +1470,46 @@ impl Node {
     }
 }
 
-/// Wait for the stop that `ended` tells of.
-async fn stop_ended(mut ended: watch::Receiver<bool>) -> PyResult<()> {
-    ended
-        .wait_for(|e| *e)
-        .await
-        .map(drop)
-        .map_err(|_| PyRuntimeError::new_err("the node's stop failed"))
+/// Wait for the stop that `ended` tells of, or until it is overdue.
+async fn stop_ended(mut ended: watch::Receiver<Stop>) -> PyResult<()> {
+    let at = ended.wait_for(|e| *e != Stop::UnderWay).await;
+    match at.as_deref() {
+        Ok(Stop::Overdue(what)) => Err(StopOverdueError::new_err(format!(
+            "the stop still waits for {what}; it goes on in the background, and the \
+             data directory stays locked until it ends"
+        ))),
+        Ok(_) => Ok(()),
+        Err(_) => Err(PyRuntimeError::new_err("the node's stop failed")),
+    }
+}
+
+/// `end` for the stop of `node`, which its watch marks as overdue from a task
+/// of its own: a stop blocked in the store can't tell by itself.
+fn watched(node: Option<&Arc<Native>>, end: watch::Sender<Stop>) -> Arc<watch::Sender<Stop>> {
+    let end = Arc::new(end);
+    if let Some(node) = node {
+        let overdue = node.stop_watch().overdue();
+        let (told, mut ended) = (Arc::downgrade(&end), end.subscribe());
+        rt().spawn(async move {
+            tokio::select! {
+                biased;
+                // Ended, or failed: the stop's sender is gone.
+                _ = ended.wait_for(|e| *e == Stop::Ended) => {}
+                what = overdue => {
+                    if let Some(told) = told.upgrade() {
+                        told.send_if_modified(|e| {
+                            let late = *e == Stop::UnderWay;
+                            if late {
+                                *e = Stop::Overdue(what);
+                            }
+                            late
+                        });
+                    }
+                }
+            }
+        });
+    }
+    end
 }
 
 /// What `m` holds, for its only user.
@@ -1484,6 +1535,14 @@ fn seconds(name: &str, given: f64) -> PyResult<Duration> {
 async fn stopped(node: Arc<Native>, grace: Option<Duration>) {
     node.stop_within(grace).await;
     drop(node);
+}
+
+/// End the adapters' dispatcher and join its thread, off the runtime's
+/// workers.
+async fn closed(boundary: Option<Arc<adapters::Boundary>>) {
+    if let Some(boundary) = boundary {
+        let _ = tokio::task::spawn_blocking(move || boundary.close()).await;
+    }
 }
 
 /// How long a test node's flush or stop may last on the system's time before
@@ -1531,7 +1590,8 @@ impl Drop for Node {
     /// A node dropped without being stopped is stopped here, before the
     /// drop returns: no worker is left inside SQLCipher when the
     /// interpreter exits. Queued sends aren't waited for, nor are the
-    /// adapters' closes, which are only started.
+    /// adapters' closes, which are only started. A stop that is overdue goes
+    /// on in the background, as [`Node::stop`]'s does.
     fn drop(&mut self) {
         // Nothing else has the node here, so its locks are free.
         if let Some(server) = unlocked(&mut self.server).take() {
@@ -1541,9 +1601,11 @@ impl Drop for Node {
             boundary.leave();
         }
         // Its router goes now, so the stop's last reference is the node's own.
+        let mut boundary = unlocked(&mut self.boundary).take();
         if let Some(node) = unlocked(&mut self.node).take().map(|open| open.node) {
             #[cfg(feature = "test-hooks")]
             let manual = self.manual.clone();
+            let overdue = node.stop_watch().overdue();
             // Without the GIL while it waits: the runtime's other tasks
             // (another binding's awaitable) may need it to finish.
             Python::attach(|py| {
@@ -1551,13 +1613,29 @@ impl Drop for Node {
                     #[cfg(feature = "test-hooks")]
                     drop_gate::wait();
                     #[cfg(feature = "test-hooks")]
-                    rt().block_on(stop_test_node(node, manual, None));
+                    let mut stop = Box::pin(stop_test_node(node, manual, None));
                     #[cfg(not(feature = "test-hooks"))]
-                    rt().block_on(stopped(node, None));
+                    let mut stop = Box::pin(stopped(node, None));
+                    let ended = rt().block_on(async {
+                        tokio::select! {
+                            biased;
+                            () = &mut stop => true,
+                            _ = overdue => false,
+                        }
+                    });
+                    if !ended {
+                        let boundary = boundary.take();
+                        let stopping = crate::exit::stopping();
+                        rt().spawn(async move {
+                            stop.await;
+                            closed(boundary).await;
+                            drop(stopping);
+                        });
+                    }
                 });
             });
         }
-        if let Some(boundary) = unlocked(&mut self.boundary).take() {
+        if let Some(boundary) = boundary {
             // Without the GIL: the dispatcher takes it for its last batch.
             Python::attach(|py| py.detach(|| boundary.close()));
         }

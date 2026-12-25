@@ -19,6 +19,7 @@ class AgentConnectError(ValueError):
 
 class CoreError(Exception): ...
 class CallInterruptedError(RuntimeError): ...
+class StopOverdueError(TimeoutError): ...
 
 class AdapterSendError(Exception):
     """The node refused an adapter's send or its withdrawal."""
@@ -406,7 +407,9 @@ class Node:
         10 s is cancelled, and the stop goes on after up to 5 s more. The
         stop cancelled, it ends at once and goes on in the background without
         the rest of the flush; another ``stop()`` waits for the end of the
-        one under way."""
+        one under way. Raises ``StopOverdueError`` when one of its steps lasts
+        10 s past its own limit, if it has one: the stop goes on in the
+        background, and the data directory stays locked until it ends."""
     def delivery_queue(self) -> DeliveryQueue: ...
     def call(
         self,
