@@ -6,7 +6,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
-    "a2a-sdk[http-server,signing]>=1.4.0",
+    "a2a-sdk[http-server,signing]>=1.4.1",
     "agentconnect-core==0.2.1.dev0",
     "anyio>=4.16.0",
     "cryptography>=51.0.1",
