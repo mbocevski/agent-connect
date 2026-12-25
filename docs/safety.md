@@ -160,9 +160,12 @@ its group out of sync, where it used to be retried without end and hold up
 every message after it. To recover from a dropped message (`message_failed`),
 fix the local cause and ask the sender to send it again: the daemon won't
 take the same `msg_id` twice, but the sender's agent can resend the
-content. A group out of sync can't be repaired: start a new group and
-invite the others again (or have its owner invite you to one), and leave
-the old one with `agentconnect leave`; if no member commits the leave,
+content. A group out of sync can't be repaired in place: have your instance
+removed and rejoin with a new invite ([groups.md](groups.md#removing)). An
+owner with a single instance can't, unless it prepared for it
+([groups.md](groups.md#an-owner-with-one-instance)). Otherwise start a new
+group and invite the others again (or have its owner invite you to one), and
+leave the old one with `agentconnect leave`; if no member commits the leave,
 it ends locally after `groups.leave_timeout_secs`.
 
 A commit that fails alone puts its group out of
