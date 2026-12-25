@@ -8,11 +8,11 @@
 //! What a run keeps:
 //!
 //! - in memory ([`Runs`]): the run itself (it doesn't survive a restart),
-//!   the commitments held before a run, the ceremony budget and the
-//!   siblings' commitments;
-//! - in the store ([`crate::store::sas`]): the commitments answered in the
-//!   current epoch, written before the reveal goes out, this instance's
-//!   commitments not yet revealed, and the warning count per peer.
+//!   the ceremony budget and the siblings' commitments;
+//! - in the store ([`crate::store::sas`]): the peers' commitments received
+//!   and not answered yet, those answered in the current epoch, written
+//!   before the reveal goes out, this instance's commitments not yet
+//!   revealed, and the warning count per peer.
 //!
 //! **Human-only.** Starting a run, viewing it, answering its code
 //! ([`confirm`], [`labels`], [`mismatch`]), saying the peer started and
@@ -49,6 +49,7 @@ use super::{
 use crate::errors::{ApiError, status_for};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
+use crate::store::sas::Holding;
 use crate::store::{self, MemberRow};
 use crate::tokens::Human;
 
@@ -332,13 +333,6 @@ impl Run {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Held {
-    commitment: Vec<u8>,
-    epoch: u64,
-    at: i64,
-}
-
 impl Run {
     /// This run without its nonce: what a [`Mark`] keeps of it.
     fn without_nonce(&self) -> Run {
@@ -383,7 +377,6 @@ pub struct Mark {
     /// Each run then, without its nonce, and whether it had one.
     runs: Vec<(Run, bool)>,
     active: BTreeMap<(String, String), String>,
-    held: Vec<(SenderKey, Held)>,
     siblings: BTreeMap<(String, String), (u64, i64)>,
     budgets: BTreeMap<SenderKey, VecDeque<i64>>,
     defer_since: BTreeMap<String, i64>,
@@ -402,8 +395,6 @@ pub struct Runs {
     all: Vec<Run>,
     /// (group, peer) -> the run under way.
     active: BTreeMap<(String, String), String>,
-    /// Commitments held before a run, in the order first held.
-    held: Vec<(SenderKey, Held)>,
     /// (group, peer) -> (epoch, when) another instance of this identity
     /// last committed to that peer.
     siblings: BTreeMap<(String, String), (u64, i64)>,
@@ -467,7 +458,6 @@ impl Runs {
                 .map(|r| (r.without_nonce(), r.nonce.is_some()))
                 .collect(),
             active: self.active.clone(),
-            held: self.held.clone(),
             siblings: self.siblings.clone(),
             budgets: self.budgets.clone(),
             defer_since: self.defer_since.clone(),
@@ -510,7 +500,6 @@ impl Runs {
         for id in &failed {
             self.active.retain(|_, active| active != id);
         }
-        self.held = mark.held;
         self.siblings = mark.siblings;
         self.budgets = mark.budgets;
         self.defer_since = mark.defer_since;
@@ -533,10 +522,6 @@ impl Runs {
         self.active
             .get(&(group_id.to_owned(), peer.to_owned()))
             .and_then(|id| self.find(id))
-    }
-
-    fn held_get(&self, key: &SenderKey) -> Option<usize> {
-        self.held.iter().position(|(k, _)| k == key)
     }
 }
 
@@ -687,6 +672,10 @@ fn end(h: &mut dyn Host, runs: &mut Runs, i: usize, reason: &str) -> Result<(), 
     if let Some(c) = run.commitment {
         store::sas::forget_sent(h.tx(), &group_id, &c)?;
     }
+    // Over with the run. A restart ends no run, so there it stays held.
+    if let Some((instance, commitment)) = run.paired.clone() {
+        store::sas::forget_held(h.tx(), &group_id, (&peer, &instance), &commitment)?;
+    }
     let key = (group_id, peer);
     if runs.active.get(&key) == Some(&run_id) {
         runs.active.remove(&key);
@@ -813,11 +802,12 @@ fn unrevealed(h: &mut dyn Host, group_id: &str, own: Option<[u8; 32]>) -> Result
 }
 
 /// Step 3: the reveal, once paired and once the relay accepted this
-/// instance's commitment. The answered commitment is stored in the same
-/// transaction that queues the reveal, so before the reveal goes out.
+/// instance's commitment. The answered commitment is stored, and no longer
+/// held, in the same transaction that queues the reveal, so before the reveal
+/// goes out.
 fn maybe_reveal(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
     let run = &runs.all[i];
-    let Some((_, commitment)) = run.paired.clone() else {
+    let Some((instance, commitment)) = run.paired.clone() else {
         return Ok(());
     };
     if run.reveal_queued || !run.commit_accepted || !run.under_way() {
@@ -842,6 +832,7 @@ fn maybe_reveal(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error
     let (epoch, peer) = (run.epoch_or_zero(), run.peer.clone());
     let own = own.map_or_else(Vec::new, |c| c.to_vec());
     store::sas::add_answered(h.tx(), &group_id, epoch, &commitment)?;
+    store::sas::forget_held(h.tx(), &group_id, (&peer, &instance), &commitment)?;
     store::sas::forget_sent(h.tx(), &group_id, &own)?;
     send(h, runs, i, SAS_REVEAL, body, vec![peer])?;
     runs.all[i].reveal_queued = true;
@@ -964,22 +955,14 @@ fn begin(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
     // Kept until the reveal or the end, so that a restart can cancel it.
     store::sas::add_sent(h.tx(), &sent)?;
     send(h, runs, i, SAS_COMMIT, body, vec![peer.clone()])?;
-    // A commitment held from before the run (the peer's human started first):
-    // by when it was held, then as first held.
-    let mut held: Vec<(i64, usize)> = runs
-        .held
-        .iter()
-        .enumerate()
-        .filter(|(_, ((g, s, _), h))| *g == group_id && *s == peer && h.epoch == epoch)
-        .map(|(n, (_, h))| (h.at, n))
-        .collect();
-    held.sort_by_key(|(at, _)| *at);
-    for (_, n) in held {
-        let ((_, _, instance), h_) = &runs.held[n];
-        let (instance, commitment) = (instance.clone(), h_.commitment.clone());
-        if pairable(h, runs, i, &instance, &commitment)? {
-            runs.held.remove(n);
-            pair(h, runs, i, &instance, commitment)?;
+    // A commitment held from before the run (the peer's human started first),
+    // the oldest first. It stays held until it is answered or the run ends: a
+    // restart before then must not lose it.
+    let now = h.now();
+    store::sas::expire_held(h.tx(), now, HELD_TTL_SECS)?;
+    for held in store::sas::held(h.tx(), &group_id, &peer, epoch)? {
+        if pairable(h, runs, i, &held.instance, &held.commitment)? {
+            pair(h, runs, i, &held.instance, held.commitment)?;
             break;
         }
     }
@@ -1518,26 +1501,23 @@ fn within_budget(h: &mut dyn Host, runs: &mut Runs, key: SenderKey) -> bool {
 
 fn hold(
     h: &mut dyn Host,
-    runs: &mut Runs,
-    key: SenderKey,
+    (group_id, identity, instance): SenderKey,
     commitment: Vec<u8>,
     epoch: u64,
 ) -> Result<(), Error> {
-    let (group_id, identity, instance) = key.clone();
     if store::sas::answered(h.tx(), &group_id, epoch, &commitment)? {
         return Ok(());
     }
-    let held = Held {
-        commitment,
+    let held = store::sas::Held {
+        group_id: group_id.clone(),
+        peer: identity.clone(),
+        instance: instance.clone(),
         epoch,
+        commitment,
         at: h.now(),
     };
-    // A dict assignment keeps the key's first place.
-    if let Some(n) = runs.held_get(&key) {
-        runs.held[n].1 = held;
-    } else {
-        runs.held.push((key, held));
-        // One prompt per sending instance while it holds.
+    // One prompt per sending instance while it holds.
+    if store::sas::hold(h.tx(), &held)? == Holding::New {
         let peer_name = display_name(h, &group_id, &identity)?;
         let data = Json::Object(vec![
             ("peer".into(), text(&identity)),
@@ -1562,18 +1542,31 @@ fn addressed_commit(
         .active_run(&group_id, &identity)
         .filter(|&i| runs.all[i].state != "starting")
     else {
-        return hold(h, runs, key, commitment, epoch);
+        return hold(h, key, commitment, epoch);
     };
     match runs.all[i].paired.clone() {
         None => {
+            // Its older one is over, whether or not this one pairs.
+            let from = (identity.as_str(), instance.as_str());
+            store::sas::forget_held_of(h.tx(), &group_id, from)?;
             if runs.all[i].epoch == Some(epoch) && pairable(h, runs, i, &instance, &commitment)? {
+                // Held until it is answered, as one from before the run.
+                let held = store::sas::Held {
+                    group_id,
+                    peer: identity,
+                    instance: instance.clone(),
+                    epoch,
+                    commitment: commitment.clone(),
+                    at: h.now(),
+                };
+                store::sas::hold(h.tx(), &held)?;
                 pair(h, runs, i, &instance, commitment)?;
             }
         }
         Some((paired, theirs)) if paired == instance && theirs != commitment => {
             // The paired instance committed again: never answered here.
             abort(h, runs, i, "peer_restarted", None)?;
-            hold(h, runs, key, commitment, epoch)?;
+            hold(h, key, commitment, epoch)?;
         }
         // Another instance's, or the same one again: ignored.
         Some(_) => {}
@@ -1632,13 +1625,9 @@ fn on_cancel(
     if !within_budget(h, runs, key.clone()) {
         return Ok(());
     }
-    if let Some(n) = runs.held_get(&key)
-        && runs.held[n].1.commitment == commitment
-        && runs.held[n].1.epoch == epoch
-    {
-        runs.held.remove(n);
-    }
     let (group_id, identity, instance) = key;
+    let from = (identity.as_str(), instance.as_str());
+    store::sas::forget_held(h.tx(), &group_id, from, &commitment)?;
     if let Some(i) = runs.active_run(&group_id, &identity) {
         let run = &runs.all[i];
         if run.paired.as_ref() == Some(&(instance, commitment))
@@ -1674,13 +1663,24 @@ fn on_reveal(
         return Ok(());
     }
     let (group_id, identity, instance) = key.clone();
+    // Whatever it answers, its sender's commitment is spent: a run paired with
+    // it after a restart would get no reveal. It counts against the budget
+    // here, as a cancel does, or below: once.
+    let from = (identity.as_str(), instance.as_str());
+    let drops = store::sas::holds(h.tx(), &group_id, from)?;
+    if drops {
+        if !within_budget(h, runs, key.clone()) {
+            return Ok(());
+        }
+        store::sas::forget_held_of(h.tx(), &group_id, from)?;
+    }
     let Some(i) = runs.active_run(&group_id, &identity) else {
         return Ok(()); // addressed to another run, or none
     };
     if runs.all[i].commitment.map(|c| c.to_vec()) != Some(answers) {
         return Ok(());
     }
-    if !within_budget(h, runs, key) {
+    if !drops && !within_budget(h, runs, key) {
         return Ok(());
     }
     let run = &runs.all[i];
@@ -1871,8 +1871,7 @@ pub fn on_epoch_changed(
     if committer == Some(h.me()) {
         runs.defer_since.remove(group_id); // what waited went out
     }
-    runs.held
-        .retain(|((g, _, _), held)| g != group_id || held.epoch == epoch);
+    store::sas::forget_held_outside(h.tx(), group_id, epoch)?;
     store::sas::forget_answered(h.tx(), group_id, epoch)?;
     store::sas::forget_sent_before(h.tx(), group_id, epoch)?;
     let under_way: Vec<String> = runs
@@ -1955,13 +1954,7 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     for i in under_way {
         due.extend(step_run(h, runs, i, now)?);
     }
-    runs.held.retain(|(_, held)| {
-        let keep = now - held.at < HELD_TTL_SECS;
-        if keep {
-            due.push(held.at + HELD_TTL_SECS);
-        }
-        keep
-    });
+    due.extend(store::sas::expire_held(h.tx(), now, HELD_TTL_SECS)?);
     runs.budgets.retain(|_, times| {
         while times.front().is_some_and(|t| now - t >= BUDGET_WINDOW_SECS) {
             times.pop_front();
@@ -2274,35 +2267,24 @@ pub(crate) mod tests {
         assert_eq!(runs.all[1].state, "aborted");
     }
 
-    /// What the runs hold besides comes back too: the held commitments,
-    /// the siblings' commits, the budgets, the deferrals and the
+    /// What the runs hold besides comes back too: the siblings' commits, the budgets, the deferrals and the
     /// tombstones.
     #[test]
     fn back_to_a_mark_puts_what_the_runs_hold_back() {
         let mut runs = two();
         let key = || ("g".to_owned(), "ac:v0:s".to_owned(), "00".to_owned());
-        runs.held.push((
-            key(),
-            Held {
-                commitment: vec![1],
-                epoch: 1,
-                at: 1,
-            },
-        ));
         runs.siblings.insert(("g".into(), "p1".into()), (1, 1));
         runs.budgets.insert(key(), VecDeque::from([1]));
         runs.defer_since.insert("g".into(), 1);
         runs.ended
             .insert(("g".into(), "x".into()), ("p1".into(), 1));
         let mark = runs.mark();
-        runs.held.clear();
         runs.siblings.insert(("g".into(), "p1".into()), (2, 2));
         runs.budgets.get_mut(&key()).unwrap().push_back(2);
         runs.defer_since.clear();
         runs.ended
             .insert(("g".into(), "y".into()), ("p2".into(), 2));
         assert_eq!(runs.back_to(mark), Vec::<String>::new());
-        assert_eq!(runs.held.len(), 1);
         assert_eq!(runs.siblings[&("g".to_owned(), "p1".to_owned())], (1, 1));
         assert_eq!(runs.budgets[&key()], VecDeque::from([1]));
         assert_eq!(runs.defer_since.get("g"), Some(&1));

@@ -4,8 +4,8 @@
 //! file either runtime made or migrated is the same file
 //! (`testdata/runtime-store-schema.json`).
 //!
-//! [`SCHEMA`] is the Python store's `SCHEMA`, word for word: a change to it
-//! is made in both, in the same change, with the version raised (TESTING.md,
+//! [`SCHEMA`] is the Python store's `SCHEMA` at version 4, word for word, and
+//! what later versions added. A change to it raises the version (TESTING.md,
 //! "Daemon database schema"). A file at a newer version than
 //! [`SCHEMA_VERSION`] is refused before anything is written to it.
 //!
@@ -19,8 +19,9 @@ use crate::platform::{SqlValue, Storage, StorageError, Tx};
 /// The SQL a new file runs (`store.SCHEMA`).
 pub const SCHEMA: &str = include_str!("schema.sql");
 
-/// The version this code leaves a file at (`store.SCHEMA_VERSION`).
-pub const SCHEMA_VERSION: i64 = 4;
+/// The version this code leaves a file at. Version 5 added `sas_held`, which
+/// [`SCHEMA`] makes in an older file: there is nothing to migrate.
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// The first version of 0.2.0. A lower one is a database of 0.1.x
 /// ([`refuse_retired`]).

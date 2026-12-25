@@ -353,10 +353,11 @@ daemon database's schema** (a table, a column, an index, a migration in
 `runtime/src/store/schema.rs` or `schema.sql`) also:
 
 1. raises `SCHEMA_VERSION` in `schema.rs` by one, and in
-   `harness/src/agentconnect_harness/limits.py` with it;
+   `harness/src/agentconnect_harness/limits.py` and
+   `runtime-wasm/tests/storage.mjs` with it;
 2. records the new version's schema hash in `testdata/store-schema.json`;
 3. adds a test that opens a file at the version before and finds what it held
-   (`runtime/tests/store_schema_vectors.rs` has two).
+   (`runtime/tests/store_schema_vectors.rs` has three).
 
 `runtime/tests/store_schema_vectors.rs` fails a schema change that keeps the
 version or whose hash isn't recorded. `testdata/data-dir/` and

@@ -19,15 +19,18 @@ const wasm = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_wasm
 let n = 0;
 const fresh = () => `storage-test-${n++}`;
 
+// The daemon database's schema version (`SCHEMA_VERSION`, TESTING.md).
+const version = 5;
 assert.deepEqual(JSON.parse(await wasm.storageMemory(fresh())), {
-  version: 4,
+  version,
   kept: true,
   wrong_key: "the database key doesn't open this file",
   newer:
-    "the database was written by a newer AgentConnect (database schema 5; this " +
-    "version knows 4): run the newer version, or restore the data directory from " +
+    `the database was written by a newer AgentConnect (database schema ${version + 1}; ` +
+    `this version knows ${version}): ` +
+    "run the newer version, or restore the data directory from " +
     "before the upgrade",
-  left_at: 5,
+  left_at: version + 1,
   still_kept: true,
 });
 

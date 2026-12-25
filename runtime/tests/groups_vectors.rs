@@ -19,7 +19,7 @@ use agentconnect_runtime::store::{GroupRow, MemberRow, Store, groups, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const TABLES: [&str; 25] = [
+const TABLES: [&str; 26] = [
     "groups",
     "members",
     "agent_cards",
@@ -35,6 +35,7 @@ const TABLES: [&str; 25] = [
     "a2a_agent_tasks",
     "sas_answered",
     "sas_sent",
+    "sas_held",
     "sas_warnings",
     "succession_votes",
     "auto_connections",

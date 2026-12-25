@@ -122,3 +122,10 @@ The wire protocol (v0) and the formats on disk (the daemon's data directory
 and the relay's database) may still change from one release to the next, and
 no migration is promised. A release that needs a data reset or a new relay
 says so at the top of its release notes.
+
+Upgrading from 0.2.0 changes the daemon's database, and 0.2.0 then refuses to
+start on it. Going back is only possible with a copy of the data directory made
+right before the upgrade, with the daemon stopped. Don't use an older copy: it
+is behind your groups, and messages can fail. If someone has asked you to
+compare codes in the last few minutes, finish that before you upgrade, or ask
+them to start again afterwards.

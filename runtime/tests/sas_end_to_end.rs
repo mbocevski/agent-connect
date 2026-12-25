@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentconnect_core::clock::FakeClock;
+use agentconnect_core::clock::{Clock as _, FakeClock};
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::group::{Client, Event, Group};
 use agentconnect_core::rng::Rng;
@@ -21,7 +21,7 @@ use agentconnect_core::sas::{self as core_sas, SasNonce};
 use agentconnect_core::{Identity, Invite, InviteMeta, MemoryStore};
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{
-    KeyStore, MemoryKeyStore, SqlCipherStorage, StorageError, Tx,
+    KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
@@ -1952,4 +1952,570 @@ fn a_run_starts_up_to_the_last_epoch_a_message_can_name() {
         let got = try_start(&store, &human, &mut a, &b.identity());
         assert_eq!(got, want, "{epoch}");
     }
+}
+
+/// `side`'s daemon restarts: its runs and what it had queued are gone, and
+/// what it recovers from is `store`.
+fn restarted(store: &Store<SqlCipherStorage>, side: &mut Side) {
+    side.runs = Runs::new();
+    side.queued.clear();
+    act(store, side, |h| run::recover(h)).unwrap();
+}
+
+/// The commitments `store` holds, oldest first.
+fn stored(store: &Store<SqlCipherStorage>) -> Vec<SqlValue> {
+    let rows = store
+        .transaction(|tx| tx.query("SELECT commitment FROM sas_held ORDER BY at, rowid", &[]))
+        .unwrap();
+    rows.into_iter().flatten().collect()
+}
+
+/// One pass of the SAS timer, as a node makes one at its start and when one
+/// is due.
+fn step(store: &Store<SqlCipherStorage>, side: &mut Side) -> Option<i64> {
+    on_runs(store, side, |h, runs| run::step(h, runs).unwrap())
+}
+
+/// The peer's human started first, then this daemon restarted: the run that
+/// is started now pairs with the commitment from before the restart. Without
+/// it, the peer's honest reveal would be taken for one sent out of order.
+#[test]
+fn a_held_commitment_is_paired_after_a_restart() {
+    let (mut a, mut b, _clock) = pair_of_sides();
+    let (sa, sb) = (open(), open());
+    let (store_a, store_b) = (&sa.1, &sb.1);
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id) = (a.identity(), b.identity());
+    let run_b = start(store_b, &human, &mut b, &a_id);
+    deliver((store_b, store_a), &mut b, &mut a, Tamper::None);
+    assert_eq!(told(&a), ["sas_requested"]);
+    for _ in 0..2 {
+        restarted(store_a, &mut a);
+        step(store_a, &mut a);
+    }
+    let run_a = start(store_a, &human, &mut a, &b_id);
+    for _ in 0..3 {
+        deliver((store_a, store_b), &mut a, &mut b, Tamper::None);
+        deliver((store_b, store_a), &mut b, &mut a, Tamper::None);
+    }
+    let seen = [
+        view(store_a, &human, &mut a, &run_a),
+        view(store_b, &human, &mut b, &run_b),
+    ];
+    for v in &seen {
+        assert_eq!(
+            (&v["state"], &v["warnings"]),
+            (&json!("done"), &json!(0)),
+            "{v}"
+        );
+    }
+    assert_eq!(seen[0]["sas"], seen[1]["sas"]);
+    assert_eq!(stored(store_a), [], "it was answered");
+}
+
+/// A restart between the pairing and the reveal: the commitment wasn't
+/// answered, so the next run pairs with it, whether it was held before the
+/// run or reached it while it waited. Once the reveal is queued it is gone.
+#[test]
+fn a_commitment_a_restart_left_unanswered_is_paired_again() {
+    for held_first in [true, false] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+        let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+        if held_first {
+            hear(&store, &mut a, (&b_id, &b_instance), &commit);
+        }
+        let run_a = start(&store, &human, &mut a, &b_id);
+        if !held_first {
+            hear(&store, &mut a, (&b_id, &b_instance), &commit);
+        }
+        assert_eq!(view(&store, &human, &mut a, &run_a)["state"], "exchanging");
+        restarted(&store, &mut a);
+        assert_eq!(queued(&a), ["control.sas_cancel"], "its own is given up");
+        a.queued.clear();
+        let again = start(&store, &human, &mut a, &b_id);
+        let paired = view(&store, &human, &mut a, &again);
+        assert_eq!(
+            (&paired["state"], &paired["peer_instance"]),
+            (&json!("exchanging"), &json!(b_instance)),
+            "held first: {held_first}: {paired}"
+        );
+        assert_eq!(stored(&store), [SqlValue::Blob(theirs.to_vec())]);
+        let meta = a.queued.remove(0).meta;
+        on_runs(&store, &mut a, |h, runs| {
+            run::on_sent(h, runs, &meta).unwrap();
+        });
+        assert_eq!(queued(&a), ["control.sas_reveal"]);
+        assert_eq!(stored(&store), [], "answered in the same transaction");
+    }
+}
+
+/// A commitment that is over before the restart isn't paired after it: the
+/// run waits, as if it had never come.
+#[test]
+fn a_commitment_that_is_over_is_not_paired_after_a_restart() {
+    type Ends = fn(&Store<SqlCipherStorage>, &Human<'_>, &mut Side, &Side, &[u8; 32]);
+    let answered: Ends = |store, human, a, b, _| {
+        start(store, human, a, &b.identity());
+        let meta = a.queued.remove(0).meta;
+        on_runs(store, a, |h, runs| run::on_sent(h, runs, &meta).unwrap());
+        assert_eq!(queued(a), ["control.sas_reveal"]);
+    };
+    let given_up: Ends = |store, human, a, b, _| {
+        let run_id = start(store, human, a, &b.identity());
+        let group_id = a.group_id();
+        on_runs(store, a, |h, runs| {
+            run::cancel(human, h, runs, &group_id, &run_id).unwrap();
+        });
+    };
+    let mismatch: Ends = |store, human, a, b, _| {
+        let run_id = start(store, human, a, &b.identity());
+        let group_id = a.group_id();
+        on_runs(store, a, |h, runs| {
+            run::mismatch(human, h, runs, &group_id, Some(&run_id)).unwrap();
+        });
+    };
+    let cancelled: Ends = |store, _, a, b, theirs| {
+        let cancel = ceremony(b, "control.sas_cancel", &a.identity(), theirs);
+        hear(store, a, (&b.identity(), &b.instance()), &cancel);
+    };
+    let epoch: Ends = |store, _, a, _, _| {
+        a.epoch = Some(a.group.epoch() + 1);
+        let group_id = a.group_id();
+        on_runs(store, a, |h, runs| {
+            run::on_epoch_changed(h, runs, &group_id, None).unwrap();
+        });
+        a.epoch = None;
+    };
+    let forgotten: Ends = |store, _, a, _, _| {
+        let group_id = a.group_id();
+        store
+            .transaction(|tx| store::membership::delete_data(tx, &group_id))
+            .unwrap();
+    };
+    for (what, ends) in [
+        ("answered", answered),
+        ("the human gave the run up", given_up),
+        ("the human reported a mismatch", mismatch),
+        ("the peer cancelled it", cancelled),
+        ("the epoch changed", epoch),
+        ("the group's rows were deleted", forgotten),
+    ] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+        hear(&store, &mut a, (&b.identity(), &b.instance()), &commit);
+        assert_eq!(stored(&store).len(), 1, "{what}");
+        ends(&store, &human, &mut a, &b, &theirs);
+        assert_eq!(stored(&store), [], "{what}");
+        restarted(&store, &mut a);
+        a.queued.clear();
+        let run_a = start(&store, &human, &mut a, &b.identity());
+        let view = view(&store, &human, &mut a, &run_a);
+        assert_eq!(view["state"], "waiting", "{what}: {view}");
+    }
+}
+
+/// An instance's newer commitment takes the place of its older one, also
+/// after a restart, and asks the human no second time. One that comes while a
+/// run waits for another instance isn't held, but the older one is over.
+#[test]
+fn a_newer_commitment_replaces_the_one_held() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let rng = Rng::for_test("sas-e2e/newer");
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let next = |a: &mut Side| {
+        let c = rng.array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &c);
+        hear(&store, a, (&b_id, &b_instance), &commit);
+        SqlValue::Blob(c.to_vec())
+    };
+    next(&mut a);
+    restarted(&store, &mut a);
+    let newer = next(&mut a);
+    assert_eq!(stored(&store), [newer]);
+    assert_eq!(told(&a), ["sas_requested"]);
+    // The human compares with the peer's other instance.
+    let replica = replica_of(&b);
+    a.replica = Some((b_id.clone(), replica.clone()));
+    let group_id = a.group_id();
+    on_runs(&store, &mut a, |h, runs| {
+        run::start(&human, h, runs, &group_id, &b_id, Some(&replica), false).unwrap();
+    });
+    assert_eq!(stored(&store).len(), 1, "that run doesn't pair with it");
+    next(&mut a);
+    assert_eq!(stored(&store), []);
+}
+
+/// A held commitment is used for 600 s by this daemon's clock, across a
+/// restart too, and the timer is due when they are over.
+#[test]
+fn a_held_commitment_lasts_600_s_across_a_restart() {
+    for (after, state) in [(599, "exchanging"), (600, "waiting")] {
+        let (mut a, b, clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+        hear(&store, &mut a, (&b.identity(), &b.instance()), &commit);
+        let received = on_runs(&store, &mut a, |h, _| h.now());
+        assert_eq!(step(&store, &mut a), Some(received + 600));
+        restarted(&store, &mut a);
+        clock.advance(Duration::from_secs(after));
+        // Checked when it is used, whether or not the timer came first.
+        let run_a = start(&store, &human, &mut a, &b.identity());
+        let view = view(&store, &human, &mut a, &run_a);
+        assert_eq!(view["state"], state, "after {after} s: {view}");
+        assert_eq!(stored(&store).len(), usize::from(after < 600));
+    }
+    // With no run to use it, the timer's pass drops it.
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+    let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+    hear(&store, &mut a, (&b.identity(), &b.instance()), &commit);
+    restarted(&store, &mut a);
+    clock.advance(Duration::from_secs(600));
+    assert_eq!(step(&store, &mut a), None, "nothing is left to do");
+    assert_eq!(stored(&store), []);
+}
+
+/// The clock was set while the daemon was down. Set back, by a second as a
+/// time sync does or by a day, the commitment is still held, and counts
+/// 600 s from when that is noticed. Set forward past its time, it is dropped.
+#[test]
+fn a_clock_that_was_set_neither_drops_a_held_commitment_early_nor_keeps_it_for_good() {
+    for back in [1, 3600, 86_400] {
+        let (mut a, b, clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        clock.advance(Duration::from_hours(48));
+        let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+        hear(&store, &mut a, (&b.identity(), &b.instance()), &commit);
+        restarted(&store, &mut a);
+        clock.set(clock.now() - Duration::from_secs(back));
+        let now = on_runs(&store, &mut a, |h, _| h.now());
+        assert_eq!(step(&store, &mut a), Some(now + 600), "set back {back} s");
+        let run_a = start(&store, &human, &mut a, &b.identity());
+        let paired = view(&store, &human, &mut a, &run_a);
+        assert_eq!(paired["state"], "exchanging", "set back {back} s: {paired}");
+        restarted(&store, &mut a);
+        // Looking again doesn't start the 600 s again.
+        clock.advance(Duration::from_secs(599));
+        assert_eq!(step(&store, &mut a), Some(now + 600), "set back {back} s");
+        assert_eq!(stored(&store).len(), 1, "set back {back} s");
+        clock.advance(Duration::from_secs(1));
+        step(&store, &mut a);
+        assert_eq!(stored(&store), [], "set back {back} s");
+    }
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+    let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+    hear(&store, &mut a, (&b.identity(), &b.instance()), &commit);
+    restarted(&store, &mut a);
+    clock.set(clock.now() + Duration::from_hours(1));
+    step(&store, &mut a);
+    assert_eq!(stored(&store), []);
+}
+
+/// The commitment is held by the transaction that handles its message: a
+/// crash before it takes effect leaves nothing, and the message, handled
+/// again, is held once.
+#[test]
+fn a_commitment_is_held_with_its_messages_transaction() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+    let (group_id, epoch) = (a.group_id(), a.group.epoch());
+    let mut runs = Runs::new();
+    let crashed = store.transaction(|tx| {
+        let mut host = RealHost {
+            tx,
+            me: a_id.clone(),
+            instance: a.instance(),
+            side: &mut a,
+        };
+        let h = &mut host;
+        run::on_message(h, &mut runs, &group_id, &b_id, &b_instance, epoch, &commit).unwrap();
+        Err::<(), _>(StorageError::Backend("disk".into()))
+    });
+    assert!(crashed.is_err());
+    assert_eq!(stored(&store), []);
+    restarted(&store, &mut a);
+    for _ in 0..2 {
+        hear(&store, &mut a, (&b_id, &b_instance), &commit);
+        restarted(&store, &mut a);
+    }
+    assert_eq!(stored(&store), [SqlValue::Blob(theirs.to_vec())]);
+}
+
+/// A group has at most 49 other instances, so at most 49 commitments are held
+/// for it. One more is refused, and asks the human nothing; an instance that
+/// has one held can still replace it.
+#[test]
+fn a_group_holds_at_most_49_commitments() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (a_id, b_id) = (a.identity(), b.identity());
+    let rng = Rng::for_test("sas-e2e/many");
+    let send = |a: &mut Side, instance: u64| {
+        let c = rng.array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &c);
+        let from = hex16(instance);
+        let commit = from_instance(commit, &from);
+        hear(&store, a, (&b_id, &from), &commit);
+        SqlValue::Blob(c.to_vec())
+    };
+    for instance in 0..49 {
+        send(&mut a, instance);
+    }
+    let refused = send(&mut a, 49);
+    let held = stored(&store);
+    assert_eq!((held.len(), told(&a).len()), (49, 49));
+    assert!(!held.contains(&refused));
+    let newer = send(&mut a, 7);
+    let held = stored(&store);
+    assert_eq!((held.len(), told(&a).len()), (49, 49));
+    assert!(held.contains(&newer));
+}
+
+/// A reveal whose commitment never came is out of order, before a restart
+/// and after one: nothing is held that would excuse it.
+#[test]
+fn a_reveal_without_its_commitment_still_warns_after_a_restart() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    restarted(&store, &mut a);
+    let (a_id, b_id) = (a.identity(), b.identity());
+    let run_a = start(&store, &human, &mut a, &b_id);
+    let nonce = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+    let mut reveal = ceremony(&b, "control.sas_reveal", &a_id, &nonce);
+    reveal.insert(
+        "body".into(),
+        json!({
+            "epoch": b.group.epoch(),
+            "nonce": b64(&nonce),
+            "answers": a.queued[0].inner["body"]["commitment"],
+        }),
+    );
+    hear(&store, &mut a, (&b_id, &b.instance()), &reveal);
+    let view = view(&store, &human, &mut a, &run_a);
+    assert_eq!(
+        (&view["reason"], &view["warning"]),
+        (&json!("out_of_order"), &json!(true)),
+        "{view}"
+    );
+}
+
+/// The peer revealed: its commitment is spent, whichever of this side's
+/// commitments the reveal answers. After a restart the next run waits for a
+/// new one instead of pairing with it, which could only end in a warning.
+#[test]
+fn a_commitment_whose_reveal_came_is_not_paired_after_a_restart() {
+    for before_the_restart in [true, false] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (run_a, theirs) = paired_unrevealed(&store, &human, &mut a, &b);
+        let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+        assert_eq!(stored(&store), [SqlValue::Blob(theirs.to_vec())]);
+        let mut reveal = ceremony(&b, "control.sas_reveal", &a_id, &theirs);
+        reveal.insert(
+            "body".into(),
+            json!({
+                "epoch": b.group.epoch(),
+                "nonce": b64(&Rng::for_test("sas-e2e/nonce").array::<32>().unwrap()),
+                "answers": a.queued[0].inner["body"]["commitment"],
+            }),
+        );
+        if before_the_restart {
+            hear(&store, &mut a, (&b_id, &b_instance), &reveal);
+            assert_eq!(view(&store, &human, &mut a, &run_a)["warning"], true);
+        }
+        restarted(&store, &mut a);
+        if !before_the_restart {
+            hear(&store, &mut a, (&b_id, &b_instance), &reveal);
+        }
+        assert_eq!(stored(&store), []);
+        let again = start(&store, &human, &mut a, &b_id);
+        let view = view(&store, &human, &mut a, &again);
+        assert_eq!(view["state"], "waiting", "{view}");
+    }
+}
+
+/// Only a reveal of the very instance that sent the held commitment, to this
+/// side and in this epoch, drops it. One of another instance or of another
+/// member, one for somebody else, one of another epoch and one that is no
+/// reveal at all leave it held: the next run pairs with it.
+#[test]
+fn a_reveal_that_isnt_its_senders_leaves_a_commitment_held() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let rng = Rng::for_test("sas-e2e/not-its-senders");
+    let (theirs, nonce) = (rng.array::<32>().unwrap(), rng.array::<32>().unwrap());
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let replica = replica_of(&b);
+    let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+    hear(&store, &mut a, (&b_id, &b_instance), &commit);
+    let mut reveal = ceremony(&b, "control.sas_reveal", &a_id, &theirs);
+    let body = |epoch: u64| json!({"epoch": epoch, "nonce": b64(&nonce), "answers": b64(&theirs)});
+    let epoch = b.group.epoch();
+    reveal.insert("body".into(), body(epoch));
+    let with = |key: &str, value: Value| {
+        let mut inner = reveal.clone();
+        inner.insert(key.into(), value);
+        inner
+    };
+    let held = [SqlValue::Blob(theirs.to_vec())];
+    let other = "ac:v0:another-member";
+    for (what, from, inner) in [
+        (
+            "another instance of the member",
+            (b_id.as_str(), replica.as_str()),
+            from_instance(reveal.clone(), &replica),
+        ),
+        (
+            "another member with that instance id",
+            (other, b_instance.as_str()),
+            with("sender", json!(other)),
+        ),
+        (
+            "naming the instance inside only",
+            (b_id.as_str(), replica.as_str()),
+            reveal.clone(),
+        ),
+        (
+            "to another member",
+            (b_id.as_str(), b_instance.as_str()),
+            with("to", json!([other])),
+        ),
+        (
+            "of another epoch",
+            (b_id.as_str(), b_instance.as_str()),
+            with("body", body(epoch + 1)),
+        ),
+        (
+            "without a nonce",
+            (b_id.as_str(), b_instance.as_str()),
+            with("body", json!({"epoch": epoch, "answers": b64(&theirs)})),
+        ),
+    ] {
+        hear(&store, &mut a, from, &inner);
+        assert_eq!(stored(&store), held, "{what}");
+    }
+    let run_a = start(&store, &human, &mut a, &b_id);
+    let paired = view(&store, &human, &mut a, &run_a);
+    assert_eq!(paired["state"], "exchanging", "{paired}");
+}
+
+/// A reveal that drops a held commitment excuses nothing: the run that starts
+/// next is unpaired, and a reveal for it without a new commitment is out of
+/// order, with a warning.
+#[test]
+fn a_reveal_that_dropped_a_commitment_still_leaves_the_next_one_out_of_order() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let rng = Rng::for_test("sas-e2e/early");
+    let (theirs, nonce) = (rng.array::<32>().unwrap(), rng.array::<32>().unwrap());
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+    hear(&store, &mut a, (&b_id, &b_instance), &commit);
+    let reveal = |answers: Value| {
+        let mut inner = ceremony(&b, "control.sas_reveal", &a_id, &theirs);
+        let body = json!({"epoch": b.group.epoch(), "nonce": b64(&nonce), "answers": answers});
+        inner.insert("body".into(), body);
+        inner
+    };
+    let early = reveal(json!(b64(&nonce)));
+    hear(&store, &mut a, (&b_id, &b_instance), &early);
+    assert_eq!(stored(&store), []);
+    let run_a = start(&store, &human, &mut a, &b_id);
+    let own = a.queued[0].inner["body"]["commitment"].clone();
+    hear(&store, &mut a, (&b_id, &b_instance), &reveal(own));
+    let view = view(&store, &human, &mut a, &run_a);
+    assert_eq!(
+        (&view["reason"], &view["warning"]),
+        (&json!("out_of_order"), &json!(true)),
+        "{view}"
+    );
+    assert_eq!(queued(&a), ["control.sas_commit"], "nothing revealed");
+}
+
+/// A reveal that drops a held commitment uses up the sender's budget as a
+/// cancel does, so alternating the two asks the human no more often. Once the
+/// budget is spent, the commitment stays held. A reveal that a run then uses
+/// counts once.
+#[test]
+fn a_reveal_that_drops_a_commitment_uses_up_the_senders_budget() {
+    let asked = [
+        ("control.sas_cancel", BUDGET / 2),
+        ("control.sas_reveal", BUDGET / 2),
+    ];
+    for (kind, prompts) in asked {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let rng = Rng::for_test("sas-e2e/reveal-budget");
+        let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+        for _ in 0..2 * BUDGET {
+            let c = rng.array::<32>().unwrap();
+            let commit = ceremony(&b, "control.sas_commit", &a_id, &c);
+            hear(&store, &mut a, (&b_id, &b_instance), &commit);
+            let mut drops = ceremony(&b, kind, &a_id, &c);
+            let body = drops["body"].as_object_mut().unwrap();
+            body.insert("answers".into(), json!(b64(&c)));
+            body.insert("nonce".into(), json!(b64(&c)));
+            hear(&store, &mut a, (&b_id, &b_instance), &drops);
+        }
+        assert_eq!(told(&a).len(), prompts, "{kind}");
+    }
+    // The run's own reveal, with its commitment still held, counts once: the
+    // commitment and it leave the budget for as many more prompts.
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let (run_a, theirs) = paired_unrevealed(&store, &human, &mut a, &b);
+    let mut reveal = ceremony(&b, "control.sas_reveal", &a_id, &theirs);
+    let own = a.queued[0].inner["body"]["commitment"].clone();
+    let body = reveal["body"].as_object_mut().unwrap();
+    body.insert("answers".into(), own);
+    body.insert("nonce".into(), json!(b64(&theirs)));
+    hear(&store, &mut a, (&b_id, &b_instance), &reveal);
+    assert_eq!(view(&store, &human, &mut a, &run_a)["reason"], "bad_reveal");
+    let rng = Rng::for_test("sas-e2e/after-the-reveal");
+    let mut last = Vec::new();
+    for _ in 0..BUDGET {
+        let c = rng.array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &c);
+        hear(&store, &mut a, (&b_id, &b_instance), &commit);
+        if stored(&store) == [SqlValue::Blob(c.to_vec())] {
+            last.push(c);
+        }
+    }
+    assert_eq!(last.len(), BUDGET - 2, "two were used");
 }

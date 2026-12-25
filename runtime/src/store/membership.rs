@@ -41,7 +41,7 @@ pub const MEMBERS_UNTOLD: &str = "members_untold";
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.
-const GROUP_TABLES: [&str; 17] = [
+const GROUP_TABLES: [&str; 18] = [
     "members",
     "agent_cards",
     "group_safety",
@@ -57,6 +57,7 @@ const GROUP_TABLES: [&str; 17] = [
     "a2a_context",
     "sas_answered",
     "sas_sent",
+    "sas_held",
     "sas_warnings",
     // Signed votes naming the voter and both owners.
     "succession_votes",

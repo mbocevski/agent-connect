@@ -58,11 +58,48 @@ const FORGET_DUE: [(usize, usize, i64); 20] = [
 /// Python only ended it. The scenario and step of each such cancel.
 const CANCELS_ITS_OWN: [(usize, usize); 1] = [(37, 19)];
 
+/// Where the runtime differs: a held commitment's age is checked when a run
+/// would pair with it, where the Python left that to the timer, which makes no
+/// pass in this story. The scenario and step of each start that finds one more
+/// than 600 s old: it waits, where the Python paired.
+const HELD_TOO_LONG: [(usize, usize); 1] = [(3, 32)];
+
+/// Where the runtime differs: a held commitment outlives a restart, which made
+/// the Python forget it (`sas_end_to_end.rs` tests that). The scenario and step
+/// of each restart whose story goes on without one: the replay forgets it there.
+const FORGETS_THE_HELD: [(usize, usize); 1] = [(10, 20)];
+
+/// Where the runtime differs: a reveal of the instance whose commitment is held
+/// drops that commitment, which is spent, where the Python kept it. The
+/// scenario and step of each pass that is then not due for the commitment's
+/// end, and when it is due instead, in seconds after the scenarios' start.
+const REVEALED_SINCE: [(usize, usize, i64); 1] = [(11, 23, 1800)];
+
+/// The same, seen at the instance's next commitment: none of it is held, so
+/// the human is asked again, where the Python replaced the one it kept.
+const ASKED_AGAIN: [(usize, usize); 1] = [(11, 24)];
+
 /// The calls step `i` of scenario `n` makes: as recorded, but for
+/// [`HELD_TOO_LONG`], where nothing tells of a pairing, and for
 /// [`CANCELS_ITS_OWN`], where the run's cancel comes first.
 fn called(n: usize, i: usize, scenario: &Value) -> Vec<Value> {
     let steps = scenario["steps"].as_array().unwrap();
-    let recorded = steps[i]["calls"].as_array().unwrap().clone();
+    let mut recorded = steps[i]["calls"].as_array().unwrap().clone();
+    if HELD_TOO_LONG.contains(&(n, i)) {
+        let all = recorded.len();
+        recorded.retain(|c| c[2] != "sas_paired");
+        assert_eq!(recorded.len(), all - 1, "scenario {n} step {i}: paired");
+    }
+    if ASKED_AGAIN.contains(&(n, i)) {
+        assert_eq!(recorded, [json!(["wake"])], "scenario {n} step {i}");
+        // As the story's first commitment of the instance asked.
+        let asked = steps[..i]
+            .iter()
+            .flat_map(|st| st["calls"].as_array().unwrap())
+            .rfind(|c| c[2] == "sas_requested")
+            .expect("the first request");
+        recorded.insert(0, asked.clone());
+    }
     if !CANCELS_ITS_OWN.contains(&(n, i)) {
         return recorded;
     }
@@ -101,8 +138,22 @@ fn called(n: usize, i: usize, scenario: &Value) -> Vec<Value> {
 const START: i64 = 1_735_689_600;
 const FORGOTTEN_AFTER: i64 = 1800;
 
-/// What step `i` of scenario `n` answers: as recorded, but for [`FORGET_DUE`].
+/// What step `i` of scenario `n` answers: as recorded, but for [`FORGET_DUE`],
+/// [`HELD_TOO_LONG`] and [`REVEALED_SINCE`].
 fn answered(n: usize, i: usize, recorded: &Value) -> Value {
+    if HELD_TOO_LONG.contains(&(n, i)) {
+        let mut view = recorded.clone();
+        let run = view["ok"].as_object_mut().unwrap();
+        assert_eq!(run["state"], "exchanging", "scenario {n} step {i}");
+        run.insert("state".into(), "waiting".into());
+        run.remove("peer_instance").expect("the paired instance");
+        return view;
+    }
+    if let Some((.., due)) = REVEALED_SINCE.iter().find(|(s, at, _)| (*s, *at) == (n, i)) {
+        let due = START + due;
+        assert!(recorded.as_i64().is_some_and(|at| at < due));
+        return due.into();
+    }
     let Some((.., started)) = FORGET_DUE.iter().find(|(s, at, _)| (*s, *at) == (n, i)) else {
         return recorded.clone();
     };
@@ -642,6 +693,11 @@ fn replay<'v>(
                     "{at}: the Python made more core calls"
                 );
                 let calls = std::mem::take(&mut host.calls);
+                if FORGETS_THE_HELD.contains(&(n, i)) {
+                    assert_eq!(op, "recover", "{at}");
+                    let gone = host.tx.execute("DELETE FROM sas_held", &[])?;
+                    assert!(gone.changes > 0, "{at}: nothing was held");
+                }
                 Ok((result, calls, tables(host.tx)))
             })
             .unwrap();
