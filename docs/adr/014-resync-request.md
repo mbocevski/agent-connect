@@ -77,6 +77,10 @@ ResyncRequest = {
   that the instance has fallen behind since.
 - `leaves` names every leaf the group may hold for the instance: all those whose
   key it [keeps](#keys-the-instance-keeps).
+  They are in strictly ascending order of the hash bytes, and anything else is
+  refused. So one set has one encoding, and the relay can't read from the order
+  which leaf is the newest.
+- A request is at most 32 KiB, the relay's limit for its `ct`.
 - The KeyPackage passes the checks of SPEC §6.2 step 3, is unused, and carries
   the `ac_instance_cert` of the leaf it replaces, byte for byte.
 - Nothing in it is secret. The relay sees that the mailbox wants back in. It
@@ -317,7 +321,9 @@ in other ways too. Check 2 stops the case where no memory is needed.
 **What only the committer checks**, because it depends on a clock or on what
 one member saw:
 
-- the request hasn't expired;
+- the request hasn't expired, and its `issued_at` is at most 300 seconds ahead of
+  the committer's clock, as for a succession vote. One dated further ahead isn't
+  a bad request: the committer looks at it again when it is repeated;
 - it hasn't authenticated a message or a commit of that leaf in the group's
   current epoch: an instance heard there is in step. This holds whatever the
   request says, so a thief with `SK` can't have a working instance replaced by
@@ -629,7 +635,7 @@ so that member would be out of sync itself. So:
 | | |
 |---|---|
 | Wire format | The `resync_request` kind, `ResyncRequest`, `ac_resync`, the sealed Welcome, two labels in SPEC §3.5 |
-| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; when a refused commit is discarded, how each case ends, and its key; messages while one is pending), §9.2, §9.5 (the daily Update belongs in §3.1), §12 |
+| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; when a refused commit is discarded, how each case ends, and its key; messages while one is pending), §9.2, §9.5 (the daily Update belongs in §3.1), a new §9.6 "Re-sync" with the request, §12 |
 | Protocol version | Stays 0: nothing existing changes its meaning, and the capability keeps the new commit away from those who don't know it |
 | Group policy | None. A new field would make 0.2.x reject every policy that has it |
 | Local API and events | The events above; `resync` in the group's details; the two commands; `409 resync_unconfirmed`; the number of own changes not seen to be followed, in the group's details |
@@ -720,8 +726,9 @@ feature is off until slice 7.
 3. **The request, in the core.** `ResyncRequest`, its label, vectors in
    `testdata/resync.json` for both languages. *Negative:* each field changed;
    another `SK`; a certificate of another instance; a second encoding; a
-   lifetime over 7 days; no leaf, and 257; its own KeyPackage's leaf among
-   `leaves`; a KeyPackage that expires too early; `last_sent` changed.
+   lifetime over 7 days; no leaf, and 257; leaves out of order, or one twice;
+   over 32 KiB; its own KeyPackage's leaf among `leaves`; a KeyPackage that
+   expires too early; `last_sent` changed.
 
 4. **The commit and the Welcome, in the core.** Build, authorise, seal, open.
    *Tests:* for an owner's only instance, an admin, a member, and with
