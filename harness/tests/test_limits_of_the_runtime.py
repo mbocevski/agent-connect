@@ -23,6 +23,7 @@ FILES = {
     "groups.rs": ["LEAVE_COMMIT_GRACE_SECS", "TRANSFER_TIMEOUT_SECS"],
     "groups/cadence.rs": ["UPDATE_AFTER_SECS", "UPDATE_AFTER_MESSAGES"],
     "forkwatch.rs": ["FORK_GRACE_SECS"],
+    "silent.rs": ["SILENT_AFTER_SECS"],
     "sas.rs": [name for name in vars(limits) if name.startswith("SAS_")],
     "succession.rs": ["VOTE_KIND", "VOTE_LIFETIME_SECS", "VOTES_PER_MINUTE"],
     "knocks/owner/approve.rs": ["KNOCK_GIVE_UP_SECS"],
@@ -41,7 +42,7 @@ FILES = {
         "MAX_PENDING_PER_PEER_HARD",
     ],
 }
-PREFIXES = ("FORK_", "SAS_", "VOTE_", "KNOCK_")
+PREFIXES = ("FORK_", "SAS_", "VOTE_", "KNOCK_", "SILENT_")
 WIRE_NAMES = ("SAS_EVENTS", "SAS_COMMIT", "SAS_REVEAL", "SAS_CANCEL")
 
 

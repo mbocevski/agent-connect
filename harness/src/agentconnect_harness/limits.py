@@ -28,6 +28,9 @@ UPDATE_AFTER_SECS = 86_400
 UPDATE_AFTER_MESSAGES = 1000
 FORK_GRACE_SECS = 60
 
+# silent.rs
+SILENT_AFTER_SECS = 86_400
+
 # sas.rs
 SAS_COMMIT = "control.sas_commit"
 SAS_REVEAL = "control.sas_reveal"

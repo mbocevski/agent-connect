@@ -2,8 +2,9 @@
 //! secrets of the invites a commit closed and revokes them at the relay
 //! ([`crate::groups::revoke_closed_invites`]), then the per-group checks:
 //! the pending leaves' ([`crate::groups::check_leaves`]), this instance's
-//! own leave's timeout ([`crate::groups::leave_timeout`]) and the
-//! succession's ([`crate::succession::check`]).
+//! own leave's timeout ([`crate::groups::leave_timeout`]), the
+//! succession's ([`crate::succession::check`]) and the added instances that
+//! sent nothing ([`crate::silent`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
@@ -14,14 +15,19 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::tx::InTx;
 use super::{Node, child};
 use crate::after_commit;
 use crate::backoff::Backoff;
 use crate::expire::KEPT_SECRETS;
-use crate::groups::{Delay, GroupError, InviteHost, InviteRevokeHost, RevokeFailure, Revoked};
+use crate::groups::{
+    Delay, GroupError, InviteHost, InviteRevokeHost, LeaveTimeoutHost as _, RevokeFailure, Revoked,
+};
+use crate::inbound::Failure;
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
+use crate::silent;
 use crate::store::invites::{self, InviteRow};
 use crate::store::{GroupRow, groups, kv, membership};
 
@@ -29,6 +35,9 @@ use crate::store::{GroupRow, groups, kv, membership};
 /// relay that refused for now (`Backoff(base=1.0, cap=300.0)`).
 const BASE_SECS: f64 = 1.0;
 const CAP_SECS: f64 = 300.0;
+/// How long until a silent instance whose time is up is looked at again while
+/// the view isn't current.
+const SILENT_AGAIN_SECS: i64 = 60;
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Wake the group timer once the transaction open on this thread
@@ -130,7 +139,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         Ok(due)
                     })?;
                     let succession = self.transact(None, |t| super::succession::check(t, gid))?;
-                    Ok([leaves, timeout, succession])
+                    let silent = self.transact(None, |t| name_silent(t, gid))?;
+                    Ok([leaves, timeout, succession, silent])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
@@ -197,6 +207,32 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .ok_or_else(|| GroupError::Failed("stopped".into()))?;
         Ok(databases.store().transaction(f)?)
     }
+}
+
+/// Name the instances this one added that have sent nothing since
+/// ([`silent`]), and when the next one's time is up. Nothing is decided
+/// while the relay, or a journal entry not applied yet, may still hold
+/// what they sent. The time is kept meanwhile: the pass that the Add
+/// itself wakes can come before its journal entry is consumed.
+fn name_silent<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<Option<i64>, Failure> {
+    let now = t.now_secs();
+    if !super::groups::GroupsHost::new(t).caught_up() {
+        let next = t.stored(|tx| silent::next(tx, group_id))?;
+        return Ok(next.map(|at| at.max(now + SILENT_AGAIN_SECS)));
+    }
+    let (notices, next) = t.stored(|tx| silent::due(tx, group_id, now))?;
+    for notice in notices {
+        t.emit(
+            Some(group_id),
+            silent::EVENT,
+            Some(&notice.cause),
+            &notice.data,
+        )?;
+    }
+    Ok(next)
 }
 
 /// A unix time in seconds as the timer's deadline.
@@ -710,6 +746,55 @@ pub(super) mod tests {
         assert_eq!(
             told(&node, "left"),
             [vec![SqlValue::Text(r#"{"confirmed": false}"#.into())]]
+        );
+        node.stop().await;
+    }
+
+    /// An instance this one added that has sent nothing for a day is named to
+    /// the human once, on a pass with a current view; one heard meanwhile, by
+    /// a message or its own leave proposal, isn't.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_added_instance_that_sent_nothing_is_named_once_caught_up() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let member = |name: &str| {
+            serde_json::json!({
+                "identity": format!("id-{name}"), "mailbox_id": format!("mb-{name}"),
+                "instance_id_hex": "00", "leaf_index": 1,
+            })
+        };
+        let added = node.now_secs() - silent::AFTER_SECS;
+        let summary = serde_json::json!({
+            "epoch": 2, "committer": member("me"), "removed": [],
+            "added": [member("b"), member("c"), member("d")],
+        });
+        node.stored(|tx| silent::after_commit(tx, &group, &summary, true, added))
+            .unwrap();
+        node.apply_for_test(&group, "m-1", |a| {
+            let heard = crate::node::apply::run_to_end(crate::effects::Effects::heard(
+                a, "mb-c", 2, false,
+            ))?;
+            let leaving = serde_json::json!({"type": "leave_proposed", "member": member("d")});
+            let left = crate::node::apply::run_to_end(crate::effects::Effects::leave_proposed(
+                a, &leaving,
+            ))?;
+            Some(heard.and(left).map(|()| "done".into()))
+        })
+        .unwrap();
+        let mut revoke = node.timer_backoff();
+        node.group_timer_step(&mut revoke).await.unwrap();
+        assert_eq!(told(&node, silent::EVENT).len(), 0, "not caught up yet");
+        // Its time isn't lost: overdue, it is looked at again soon.
+        let again = node.transact(None, |t| name_silent(t, &group)).unwrap();
+        assert_eq!(again, Some(node.now_secs() + SILENT_AGAIN_SECS));
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+        for _ in 0..2 {
+            node.group_timer_step(&mut revoke).await.unwrap();
+        }
+        assert_eq!(
+            told(&node, silent::EVENT),
+            [vec![SqlValue::Text(format!(
+                r#"{{"identity": "id-b", "instance_id": "00", "mailbox_id": "mb-b", "added_at": {added}}}"#
+            ))]]
         );
         node.stop().await;
     }

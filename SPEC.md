@@ -1787,7 +1787,11 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     so neither a stranger nor a co-member can take the whole part from a
     mailbox's other groups. A member SHOULD send in a group right after
     joining it (the reference daemon sends `control.capabilities`, §7.3),
-    so its group traffic moves to the group part.
+    so its group traffic moves to the group part. It also shows the others
+    that it took the group up: the member that added an instance MAY tell
+    its human when nothing has come from it for long (the reference daemon
+    does after 24 hours). That is no proof of a failed join, and MUST NOT
+    be treated as one.
   - Handshake reserve: 16 MiB per mailbox, apart from both parts, that only
     handshake messages may use (overflow below). One group holds at most
     half of it, and one committer at most a quarter, over all the groups it
