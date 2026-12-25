@@ -2184,7 +2184,7 @@ struct LeavesSeen {
     epoch: i64,
     /// When this instance first saw each leave, by the leaver's mailbox. A
     /// leave whose proposal ended with its epoch is kept, since it may be
-    /// proposed again, until its leaf is gone.
+    /// proposed again, until its leaf is gone ([`forget_leaves`]).
     first: Vec<(String, i64)>,
     /// This instance's last try to commit them, in `epoch` only.
     tried: Option<i64>,
@@ -2256,6 +2256,44 @@ impl LeavesSeen {
         }
         crate::pyjson::dumps(&seen)
     }
+}
+
+/// A merged commit removed leaves: when this instance first saw them leave
+/// goes with them, in the commit's transaction, so one that is back before
+/// the next [`check_leaves`] waits its turns from its next leave's own first
+/// sight. A record that can't be read is left for that pass.
+///
+/// # Errors
+///
+/// The store's.
+pub fn forget_leaves<H: MemberHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    summary: &Json,
+) -> Result<(), GroupError> {
+    let removed = list(summary, "removed");
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let key = format!("leave_seen/{group_id}");
+    let text = host.kv(&key)?.unwrap_or_default();
+    let Ok(mut seen) = crate::pyjson::loads(text.as_bytes(), crate::limits::MAX_DEPTH) else {
+        return Ok(());
+    };
+    let Some(Json::Object(mut first)) = seen.get("first").cloned() else {
+        return Ok(());
+    };
+    first.retain(|(who, _)| !removed.iter().any(|m| is(m.get("mailbox_id"), who)));
+    let kept = if first.is_empty() {
+        String::new()
+    } else {
+        set(&mut seen, "first", Json::Object(first));
+        crate::pyjson::dumps(&seen)
+    };
+    if kept != text {
+        host.kv_set(&key, &kept)?;
+    }
+    Ok(())
 }
 
 /// Commit the group's pending leaves if this instance is the one to

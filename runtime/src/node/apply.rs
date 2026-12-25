@@ -400,14 +400,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         // Messages that waited for this commit may go.
         self.t.wake_outbox();
         let env = self.relay_env();
+        let summary = Json::from(event);
         ready(self.groups(|host| {
-            run_to_end(groups::after_commit(
-                host,
-                self.group_id,
-                &Json::from(event),
-                env.as_ref(),
-                own,
-            ))
+            run_to_end(async {
+                groups::forget_leaves(host, self.group_id, &summary)?;
+                groups::after_commit(host, self.group_id, &summary, env.as_ref(), own).await
+            })
         }))
     }
 
@@ -1500,6 +1498,44 @@ mod tests {
                 shown("active", 0, 1)
             };
             assert_eq!(state(&node), after, "{case}");
+        }
+    }
+
+    /// When a leave was first seen goes in the transaction of the commit that
+    /// removes the leaver, own or not: it stays if that rolls back, and the
+    /// group timer doesn't have to look first.
+    #[tokio::test]
+    async fn a_removal_forgets_when_its_leave_was_first_seen_in_its_transaction() {
+        let removal = json!({
+            "type": "commit", "epoch": 1, "committer": peer(), "added": [], "removed": [peer()],
+            "left": [peer()], "routing": {"add": [], "remove": ["mb-peer"]},
+            "policy_changed": false,
+        });
+        for own in [false, true] {
+            let (_dir, node, group) = node();
+            let key = format!("leave_seen/{group}");
+            let seen = r#"{"epoch": 1, "first": {"mb-peer": 7, "mb-other": 8}}"#;
+            node.stored(|tx| kv::set(tx, &key, seen)).unwrap();
+            let follow = |roll_back: bool| {
+                node.apply("receive", &env(&group, "m-1"), false, |a| {
+                    a.record("done", None, None).unwrap();
+                    let done = run_to_end(a.after_commit(&removal, own)).unwrap();
+                    Some(if roll_back {
+                        Err(not_ported("test roll back"))
+                    } else {
+                        done.map(|()| "done".to_owned())
+                    })
+                })
+            };
+            let kept = || node.stored(|tx| kv::get(tx, &key)).unwrap().unwrap();
+            follow(true).unwrap_err();
+            assert_eq!(kept(), seen, "own {own}: rolled back");
+            follow(false).unwrap();
+            assert_eq!(
+                kept(),
+                r#"{"epoch": 1, "first": {"mb-other": 8}}"#,
+                "own {own}"
+            );
         }
     }
 
