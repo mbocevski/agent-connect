@@ -42,14 +42,14 @@ async def make_admin(cluster: Cluster, owner: Node, member: Node, gid: str) -> N
 
 
 def commits_sent(relay: RelayProxy) -> list[str]:
-    """Each commit the node sends from now on, sent again or not. Call it before a filter that
+    """Each time the node sends a commit from now on. Call it before a filter that
     answers in the relay's place, which keeps the frame."""
     sent: list[str] = []
 
     def client(frame: Frame) -> list[Frame]:
         env = frame.get("env") or {}
         commit = frame.get("t") == "send" and env.get("kind") == "commit"
-        if commit and env["msg_id"] not in sent:
+        if commit:
             sent.append(env["msg_id"])
         return [frame]
 

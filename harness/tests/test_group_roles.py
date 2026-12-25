@@ -778,7 +778,9 @@ async def test_a_role_for_a_member_gone_before_the_build_is_not_given(
     await heal(a)
     await a.wait(lambda: bool(data(a, "commit_failed")))
     await converged([a, b], gid)
-    assert data(a, "commit_failed") == [{"intent": "role", "code": "not_permitted"}]
+    assert data(a, "commit_failed") == [
+        {"intent": "role", "code": "not_permitted", "outcome": "unknown"}
+    ]
     assert c.me not in policy(b, gid)["admins"]
 
 

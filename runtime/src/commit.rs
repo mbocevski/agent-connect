@@ -143,7 +143,6 @@ pub enum Keep {
 
 /// Whether a new commit can be built beside one the relay refused
 /// ([`CommitHost::make_room`]).
-#[derive(Clone, Debug, PartialEq)]
 pub enum Room {
     /// Nothing is in its way (any more).
     Free,
@@ -638,6 +637,21 @@ fn fail_intent<H: CommitHost + ?Sized>(host: &H, intent: &Json, code: &str) -> R
         }
         "knock_add" => host.knock_add_failed(&request_id, code)?,
         _ => {}
+    }
+    Ok(())
+}
+
+/// An Add landed after its failure was told: its approval is where it was
+/// before [`fail_intent`], so that what withdraws an approval is checked as
+/// for any other Add.
+fn reopen_approval<H: CommitHost + ?Sized>(host: &H, intent: &Json) -> Result<(), Stop> {
+    let request_id = py_str(intent.get("request_id"));
+    if kind(intent) == "add"
+        && host
+            .approval(&request_id)?
+            .is_some_and(|a| a.status == "failed")
+    {
+        host.set_approval_status(&request_id, "approving")?;
     }
     Ok(())
 }
@@ -1191,6 +1205,7 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                 let code = py_str(payload.get(REFUSED_CODE));
                 report_refused_delivery(host, &env, &code).await?;
                 host.change_landed(row.seq, group, &intent)?;
+                reopen_approval(host, &intent)?;
             }
             set(&mut payload, "confirmed", Json::Bool(true));
             host.store_payload(row.seq, &payload)?;

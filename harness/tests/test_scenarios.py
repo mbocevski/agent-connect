@@ -225,35 +225,35 @@ async def _make_admin(owner: Node, member: Node, gid: str) -> None:
     await owner.idle()
 
 
-def _built_again(node: Node) -> Callable[[], bool]:
-    """Whether the node sent a second commit: the one before it was refused
-    and discarded, and no winning commit came while the node waited for it."""
-    sent: set[str] = set()
+def _sent_again(node: Node) -> Callable[[], bool]:
+    """Whether the node sent its commit a second time: the relay refused it,
+    and no winning commit came while the node waited for it."""
+    sent: list[str] = []
 
     def commits(frame: Frame) -> list[Frame]:
         env = frame.get("env") or {}
         if frame.get("t") == "send" and env.get("kind") == "commit":
-            sent.add(env["msg_id"])
+            sent.append(env["msg_id"])
         return [frame]
 
     node.proxy.client_filters.append(commits)
-    return lambda: len(sent) > 1
+    return lambda: len(sent) > 1 and len(set(sent)) == 1
 
 
-async def test_own_commit_lost_after_rebuild_marks_out_of_sync(
+async def test_an_own_commit_whose_copy_comes_after_the_refusal_is_finished(
     cluster: Cluster, group: GroupFixture, malicious_relay: Proxy
 ) -> None:
     (a, b), gid = await group(2)
-    built_again = _built_again(a)
+    epoch = a.epoch(gid)
+    sent_again = _sent_again(a)
     deliver_copy = malicious_relay(a).lose_next_commit_confirmation()
     await _commit(a, gid)
-    await advance_until(cluster.advance, REBUILD_WAIT_SECS, built_again)
+    await advance_until(cluster.advance, REBUILD_WAIT_SECS, sent_again)
     await deliver_copy()
-    await a.adapter.wait_for(lambda: bool(a.adapter.of_type("out_of_sync")))
-    info = _info(a, gid)
-    assert info["out_of_sync_reason"] == "own_commit_lost"
-    # The relay really accepted the commit: b moved on.
-    await b.wait(lambda: b.epoch(gid) == info["epoch"] + 1)
+    await a.wait(lambda: a.epoch(gid) == epoch + 1)
+    await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    assert _info(a, gid)["out_of_sync_reason"] is None
+    assert not a.adapter.of_type("commit_failed")
 
 
 @pytest.mark.parametrize(
@@ -341,19 +341,18 @@ async def test_an_approved_join_refused_after_its_delivery_still_gets_its_welcom
     assert await c.wait_texts(gid, 1) == ["welcome"]
 
 
-async def test_an_approved_join_refused_before_its_delivery_marks_out_of_sync(
+async def test_an_approved_join_refused_before_its_delivery_lets_the_joiner_in(
     cluster: Cluster, malicious_relay: Proxy
 ) -> None:
     a, c, gid, request_id = await _pending_join(cluster)
-    built_again = _built_again(a)
+    sent_again = _sent_again(a)
     deliver_copy = malicious_relay(a).lose_next_commit_confirmation()
     await a.approve(request_id)
-    await advance_until(cluster.advance, REBUILD_WAIT_SECS, built_again)
+    await advance_until(cluster.advance, REBUILD_WAIT_SECS, sent_again)
     await deliver_copy()
-    await a.adapter.wait_for(lambda: bool(a.adapter.of_type("commit_failed")))
-    assert _info(a, gid)["out_of_sync_reason"] == "own_commit_lost"
-    assert not a.adapter.of_type("relay_misbehaviour")
-    assert not c.has_group(gid)
+    await c.wait(lambda: c.has_group(gid))
+    assert _info(a, gid)["out_of_sync_reason"] is None
+    assert not a.adapter.of_type("commit_failed")
 
 
 class _DropsTheAdd:
