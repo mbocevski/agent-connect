@@ -11,7 +11,8 @@ the directory over unless its last holder was a daemon or an embedded agent
 session holding the lock would keep them from starting). ``flock`` lets one
 session win; the new owner finishes what the old one left in its journal
 (ADR-004). A reconnect that fails leaves no backend: the next call tries
-again.
+again. A call that may have happened when the holder went away, and isn't
+safe to repeat, is ``interrupted``, whatever the reconnect gives.
 
 Acknowledgement (at least once, never lost): a wait's batch stays leased
 until the session has written the tool result to the client
@@ -134,7 +135,7 @@ class Session:
             if not startup and holder in SUPERVISED:
                 msg = (
                     f"the {holder} runtime that owns {self.config.data_dir} isn't running; "
-                    "start it again and retry"
+                    "start it again"
                 )
                 raise ToolError("not_running", msg, 503)
             if not self.config.relay_url:
@@ -193,18 +194,37 @@ class Session:
             self.backend = await self._connect()
             LOG.info("mcp_reconnected", mode=self.backend.mode)
 
+    async def _interrupted(self, failed: Backend) -> ToolError:
+        """The answer to a call that may have happened when ``failed`` went
+        away. Whatever becomes of the reconnect, it says that: a refusal in
+        its place would read as a call that wasn't made. Why the reconnect
+        failed is added; the next call tries it again."""
+        try:
+            await self._recover(failed)
+        except ToolError as e:
+            why = f"{e} ({e.code})"
+        except Exception as e:
+            # Its kind only: its text isn't meant for the agent.
+            why = type(e).__name__
+            LOG.warning("mcp_reconnect_failed", error=why)
+        else:
+            return ToolError("interrupted", INTERRUPTED, 503)
+        return ToolError("interrupted", f"{INTERRUPTED}. No runtime to check with now: {why}", 503)
+
     async def _call(self, op: str, *args: Any, **kwargs: Any) -> Any:
         backend = await self._backend()
         try:
             return await getattr(backend, op)(*args, **kwargs)
         except OwnerGoneError as e:
             if e.sent and op not in REPEATABLE:
-                await self._recover(backend)
-                raise ToolError("interrupted", INTERRUPTED, 503) from None
+                raise await self._interrupted(backend) from None
             await self._recover(backend)
+        backend = await self._backend()
         try:
-            return await getattr(await self._backend(), op)(*args, **kwargs)
-        except OwnerGoneError:
+            return await getattr(backend, op)(*args, **kwargs)
+        except OwnerGoneError as e:
+            if e.sent and op not in REPEATABLE:
+                raise await self._interrupted(backend) from None
             msg = (
                 f"the runtime that owns {self.config.data_dir} isn't answering; "
                 "start it again (or end the other session) and retry"

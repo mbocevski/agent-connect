@@ -304,7 +304,10 @@ the identity.
   holder. The others attach to it. The new owner finishes what the old one left in its
   journal ([ADR-004](../adr/004-processing-journal.md)). A call that was in
   flight when the owner went away answers `interrupted` if it may have
-  happened (a send, say); check before you try again.
+  happened (a send, say); check before you try again. It does so too when the
+  session finds no runtime to go on with, because the daemon isn't back or its
+  own takeover is refused: the message then says why. A call that never reached
+  the owner gets the plain refusal, such as `not_running`.
 - **A daemon.** A session also attaches to a separate daemon on the same
   data directory: `--config` with the daemon's `config.toml` (its
   `daemon.data_dir`, `[api] socket` and `tcp_port` apply; over TCP it checks
