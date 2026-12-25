@@ -150,14 +150,9 @@ async def test_a_removal_with_an_unknown_outcome_names_whom_it_was_for_to_the_hu
     assert c.me not in {m["identity"] for m in info(b, gid)["members"]}
 
 
-@pytest.mark.parametrize("named", [False, True], ids=["identity", "instance"])
-@pytest.mark.parametrize("code", ["bad_request", "not_member", "internal", "epoch_conflict"])
-async def test_a_removal_the_relay_only_says_failed_has_an_unknown_outcome(
-    cluster: Cluster, group: GroupFixture, advance: Advance, code: str, named: bool
-) -> None:
-    """The relay hands the owner's commit on, keeps the owner's own copy back
-    and answers with an error: the removal landed, whatever it says."""
-    (a, b, c), gid = await group(3)
+def refuse_landed(n: Node, code: str) -> Callable[[], None]:
+    """The relay hands the node's commits on, keeps every commit from the node
+    and answers its own with ``code``, until the answer is called."""
     sent: dict[str, int] = {}
 
     def seen(frame: Frame) -> list[Frame]:
@@ -177,8 +172,48 @@ async def test_a_removal_the_relay_only_says_failed_has_an_unknown_outcome(
             return [refusal]
         return [frame]
 
-    a.proxy.client_filters.append(seen)
-    a.proxy.server_filters.append(lying)
+    n.proxy.client_filters.append(seen)
+    n.proxy.server_filters.append(lying)
+    return lambda: n.proxy.server_filters.remove(lying)
+
+
+async def test_the_human_hears_later_that_a_refused_removal_landed(
+    cluster: Cluster, group: GroupFixture, advance: Advance
+) -> None:
+    """Nothing says so while the relay keeps the commits back. The next one
+    that arrives shows that the group moved on, and the rejoin who is gone."""
+    (a, b, c), gid = await group(3)
+    second = await cluster.node(identity_of=a)
+    await cluster.invite(a, second, gid)
+    await converged([a, b, c, second], gid)
+    honest = refuse_landed(a, "bad_request")
+    await a.api("POST", f"/v0/groups/{gid}/members/{c.me}/remove", {})
+    await b.wait(lambda: c.me not in {m["identity"] for m in info(b, gid)["members"]})
+    await advance_until(advance, 30, lambda: bool(a.human_events(gid, "removal_failed")))
+    assert not info(a, gid)["out_of_sync"]
+    assert c.me in {m["identity"] for m in info(a, gid)["members"]}
+
+    honest()
+    # Only the owner may take out the instance that is behind, to rejoin.
+    path = f"/v0/groups/{gid}/members/{a.me}/remove"
+    await second.api("POST", path, {"instances": [a.instance_id]})
+    await second.wait(lambda: instances(second, gid, a.me) == {second.instance_id})
+    await a.wait(lambda: bool(info(a, gid)["out_of_sync"]))
+    await a.accept_invite((await second.create_invite(gid))["url"], rejoin=gid)
+    await a.wait(lambda: bool(a.human_events(gid, "group_rejoined")))
+    (told,) = a.human_events(gid, "group_rejoined")
+    assert told["members_gone"] == [c.me]
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["identity", "instance"])
+@pytest.mark.parametrize("code", ["bad_request", "not_member", "internal", "epoch_conflict"])
+async def test_a_removal_the_relay_only_says_failed_has_an_unknown_outcome(
+    cluster: Cluster, group: GroupFixture, advance: Advance, code: str, named: bool
+) -> None:
+    """The relay hands the owner's commit on, keeps the owner's own copy back
+    and answers with an error: the removal landed, whatever it says."""
+    (a, b, c), gid = await group(3)
+    refuse_landed(a, code)
     body = {"instances": [c.instance_id]} if named else {}
     await a.api("POST", f"/v0/groups/{gid}/members/{c.me}/remove", body)
     await b.wait(lambda: c.me not in {m["identity"] for m in info(b, gid)["members"]})

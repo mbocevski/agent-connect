@@ -108,9 +108,23 @@ removal takes the roles alone. Removing one of several instances changes
 no role.
 
 A relay can withhold the owner's commit altogether, and then neither the
-identity nor its role goes. You get `commit_failed` for the removal, and
-`removal_failed`, which says whom it was for: look at
-the group again, and at who holds a role, before you count on it.
+identity nor its role goes. It can also pass the commit on and tell your
+daemon that it refused it. Either way you get `commit_failed` for the removal,
+and `removal_failed`, which says whom it was for. If its `outcome` is
+`unknown`, your own daemon can't tell you which it was:
+
+- Ask the human of another member, over a channel you trust, whether
+  `agentconnect groups show <group>` still lists the member there, and who
+  holds a role. Comparing [short codes](#comparing-short-codes) with them shows
+  whether you both see the same group.
+- If the member is gone there, the removal landed and your daemon is behind.
+  It goes `out_of_sync` once a later commit, or its own, reaches it. As long as
+  the relay keeps those commits back, nothing tells you. Before it can rejoin,
+  its instance has to be removed, which only another instance of yours may do
+  ([Removing](#removing)). After the rejoin, `group_rejoined` names the member
+  in `members_gone`, unless it was added back.
+- If the member is still there, remove it again. Nothing tells you this by
+  itself.
 
 When another member committed the removal, the owner's change comes after
 it. An identity that came back before the owner built that change (every
@@ -753,7 +767,7 @@ identity of the member that made the commit.
 | `removed` | `by` | This instance was removed. |
 | `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
-| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. With `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome: the commit may have landed all the same, so look at the group as another member sees it. The same goes for `attempts_exhausted` while the group is out of sync. `still_member` is there only when the daemon couldn't undo a failed join and the joiner is still in the group: its identity, for someone who may remove it. The agent gets it too, as it does the list of the members. |
+| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. The code alone doesn't prove that the commit didn't land, so look at the group as another member sees it: with `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome, and with a code of the relay's (`bad_request`, say) or `attempts_exhausted` only the relay says that it refused the commit, and `not_permitted` can follow an earlier try that it said it refused. `still_member` is there only when the daemon couldn't undo a failed join and the joiner is still in the group: its identity, for someone who may remove it. The agent gets it too, as it does the list of the members. |
 
 These events go to the human token only, never to the agent:
 
