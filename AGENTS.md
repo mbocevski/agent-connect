@@ -68,6 +68,7 @@ just build-relay-dev  # debug relay and directory binaries for the harness (test
 just wasm       # the runtime for the browser: wasm32 build, size budget, Node smoke test
 just test-int   # docker compose integration + demos
 just test-nightly # mutants, long property runs, quarantined tests
+just mutants-diff # mutants of the branch's own changes in core/: run it before a PR that touches core/
 just cov        # coverage gates + ratchet against coverage-baseline.json
 just cov-baseline # refresh the baseline (in the PR that raises coverage)
 just docs-check # docs changed with the code they describe (docs/MAP.toml)
