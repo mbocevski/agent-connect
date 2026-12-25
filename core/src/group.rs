@@ -4042,10 +4042,10 @@ fn delete_mls_group<S: Store>(client: &Client<S>, mls: &mut MlsGroup) -> Result<
     client.store().delete_group_mls_rows(&group_id)
 }
 
-#[cfg(all(test, feature = "sqlite"))]
-mod commit_check_tests;
 #[cfg(test)]
 mod add_lifetime_tests;
+#[cfg(all(test, feature = "sqlite"))]
+mod commit_check_tests;
 #[cfg(test)]
 mod group_mode_tests;
 #[cfg(test)]
