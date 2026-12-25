@@ -1342,7 +1342,18 @@ def test_events_say_what_wasnt_done_and_that_it_may_have_landed(fake: Fake) -> N
     lines, _ = shown_event(fake, "commit_failed", {**data, "intent": "policy"})
     assert "Not done, as far as this node knows: changing the group's policy." in lines[1]
     assert "may have taken effect all the same" in lines[1]
-    assert "`change_landed` follows" in lines[2]
+    assert "as another member sees it" in lines[2]
+    assert "`change_landed` says so" in lines[3]
+    # A succession tells its own success.
+    lines, _ = shown_event(fake, "commit_failed", {**data, "intent": "succession"})
+    assert "replacing the owner" in lines[1]
+    assert not any("change_landed" in line for line in lines[1:])
+    # Without the group's state nothing will correct it, and the relay said nothing.
+    for code in ("out_of_sync", "rejoined"):
+        lost = {**data, "intent": "policy", "code": code}
+        lines, _ = shown_event(fake, "commit_failed", lost)
+        assert "unknown: changing the group's policy. This node lost sync" in lines[1]
+        assert not any("change_landed" in line or "relay" in line for line in lines[1:])
     # What a removal means is said below its own event.
     for intent in ("remove", "remove_instances", None, ["x"]):
         assert len(shown_event(fake, "commit_failed", {**data, "intent": intent})[0]) == 1

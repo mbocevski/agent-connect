@@ -28,6 +28,8 @@ UNKNOWN_OUTCOME = (
     "or only the relay says that it was refused. Look at the group as another "
     "member sees it."
 )
+#: The codes of a change that ended because this node lost the group's state.
+LOST_SYNC = ("out_of_sync", "rejoined")
 #: What each ``intent`` of a change is, in words. A removal has an event of its
 #: own (``removal_failed``).
 CHANGES = {
@@ -109,12 +111,22 @@ def _failed_change(data: Mapping[str, Any]) -> list[str]:
     what = CHANGES.get(intent) if isinstance(intent, str) else None
     if what is None:
         return []
-    return [
-        f"Not done, as far as this node knows: {what}. Only the relay says so, and it may "
-        "have taken effect all the same.",
-        "If it does, `change_landed` follows. Until then, look at the group as another "
-        "member sees it before you rely on either.",
+    look = "Look at the group as another member sees it before you rely on either."
+    if data.get("code") in LOST_SYNC:
+        # The commit is dropped: nothing will tell whether it landed.
+        return [
+            f"Whether this took effect is unknown: {what}. This node lost sync with the "
+            "group before it knew.",
+            look,
+        ]
+    lines = [
+        f"Not done, as far as this node knows: {what}. The relay didn't confirm it, and it "
+        "may have taken effect all the same.",
+        look,
     ]
+    if intent != "succession":  # which tells its own success
+        lines.append("If this node sees it take effect later, `change_landed` says so.")
+    return lines
 
 
 def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
