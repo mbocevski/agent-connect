@@ -748,3 +748,23 @@ fn a_join_not_recorded_yet_is_never_left() {
     // Once it is recorded, what the caller lists decides.
     assert!(w.b.journal_consume(None, KEY).unwrap());
 }
+
+/// A member that only reads has a leaf whose lifetime is over: the leave of a
+/// refused join is made all the same (SPEC §6.3).
+#[test]
+fn a_refused_join_is_left_in_a_group_with_an_expired_leaf() {
+    let mut w = world();
+    let reader = client("reader", &w.clock);
+    super::leaf_lifetime_tests::add_long_ago(&w.a, &mut w.ga, &reader);
+    let again = invite(&w.a, &mut w.ga, &w.b);
+    assert_eq!(w.refuse(&again), Error::GroupIdInUse);
+    let leave = w.leave();
+    assert!(matches!(
+        w.ga.process(&w.a, &leave),
+        Ok(Event::LeaveProposed(_))
+    ));
+    let out = w.ga.commit_pending_proposals(&w.a).unwrap();
+    w.ga.confirm_pending_commit(&w.a, &out.msg_id).unwrap();
+    assert!(!w.lists_b()[0]);
+    w.untouched();
+}
