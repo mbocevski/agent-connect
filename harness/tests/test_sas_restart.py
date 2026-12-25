@@ -228,7 +228,8 @@ class Withheld:
     def __init__(self, sender: Node, to: Node) -> None:
         self.on = True
         self.sent: list[Frame] = []
-        self._kept: list[str] = []
+        self._arrived: set[str] = set()
+        self._kept: set[str] = set()
         sender.proxy.client_filters.append(self._see)
         to.proxy.server_filters.append(self._withhold)
 
@@ -242,13 +243,15 @@ class Withheld:
         if frame.get("t") != "deliver" or env.get("kind") != "application":
             return [frame]
         this = json.dumps(env, sort_keys=True)
+        self._arrived.add(this)
         if self.on:
-            self._kept.append(this)
+            self._kept.add(this)
         return [] if this in self._kept else [frame]
 
-    def count(self) -> int:
-        """How many messages were withheld so far."""
-        return len(self._kept)
+    def has_all(self, after: int = 0) -> bool:
+        """Whether more than ``after`` messages were sent, and all of them
+        have come as far as this relay."""
+        return len(self.sent) > after and len(self._arrived) >= len(self.sent)
 
 
 async def nothing_on_its_way(node: Node, peer: Node, gid: str) -> None:
@@ -269,7 +272,7 @@ async def test_a_commitment_the_relay_withheld_still_warns_after_a_restart(
     await nothing_on_its_way(a, b, gid)
     relay = Withheld(b, a)
     run_b = await started(b, gid, a)
-    await b.wait(lambda: bool(relay.sent) and relay.count() >= len(relay.sent))
+    await b.wait(relay.has_all)
     relay.on = False
     await a.restart()
     await a.connected()
@@ -309,9 +312,10 @@ async def test_stalled_runs_count_nothing_against_a_later_one(
     relay = Withheld(b, a)
     for _ in range(2):
         relay.on = True
-        before = relay.count()
+        before = len(relay.sent)
         run_b = await started(b, gid, a)
-        await a.wait(lambda n=before: relay.count() > n)
+        # All of it: the cancel of the run before may still be on its way.
+        await b.wait(lambda n=before: relay.has_all(after=n))
         relay.on = False
         run_a = await started(a, gid, b)
         await b.wait(lambda r=run_b: view(b, gid, r)["state"] == "exchanging")
