@@ -142,6 +142,7 @@ async def test_a_rejoin_resets_verification_and_tells_the_human_what_changed(
         "members_added": [],
         "members_gone": [],
         "verification": "reset",
+        "roles": [],
     }
     types = [e["type"] for e in events]
     last = len(types) - 1 - types[::-1].index("joined")

@@ -170,6 +170,14 @@ impl WorkerHost for Host<'_> {
         Ok(self.case["succession_heard"].as_bool().unwrap())
     }
 
+    fn in_sync(&self, _: &str) -> bool {
+        true
+    }
+
+    fn may_have_landed(&self, _: i64) -> bool {
+        false
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -177,6 +185,10 @@ impl WorkerHost for Host<'_> {
         cause: Option<&'a str>,
         data: Json,
     ) -> BoxFuture<'a, Result<(), Stop>> {
+        if kind == "removal_failed" {
+            // The Python had no such event: `role_holders_vectors.rs` has it.
+            return ready(Ok(()));
+        }
         let cause = cause.map_or_else(String::new, |c| format!(":cause={c}"));
         self.call(format!(
             "emit:{group_id}:{kind}:{}{cause}",
@@ -396,6 +408,13 @@ fn a_turn_fails_an_unreadable_row_or_reports_the_failure() {
             unreachable!()
         }
         fn succession_failed(&self, _: &str, _: &Json) -> Result<bool, Stop> {
+            unreachable!()
+        }
+        fn may_have_landed(&self, _: i64) -> bool {
+            true
+        }
+
+        fn in_sync(&self, _: &str) -> bool {
             unreachable!()
         }
         fn emit<'a>(

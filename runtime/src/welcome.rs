@@ -323,6 +323,13 @@ pub trait JoinTx {
     ///
     /// The groups'.
     fn tell_rejoined(&self, group_id: &str, before: &Before, inviter: &str) -> Result<(), Failure>;
+    /// Tell the owner's human who holds a role in a group this new instance
+    /// joined (`groups::rejoin::tell_roles_held`).
+    ///
+    /// # Errors
+    ///
+    /// The groups'.
+    fn tell_roles_held(&self, group_id: &str) -> Result<(), Failure>;
     /// Read a group's members and state from the core (`_refresh`).
     ///
     /// # Errors
@@ -779,6 +786,8 @@ fn join_once<H: JoinerHost + ?Sized>(
         t.wake_freshness_later();
         if let Some(before) = &before {
             t.tell_rejoined(group_id, before, &inviter)?;
+        } else {
+            t.tell_roles_held(group_id)?;
         }
         t.send_capabilities(group_id)?;
         t.send_card(group_id, &["*"])

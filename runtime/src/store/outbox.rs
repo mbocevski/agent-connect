@@ -392,6 +392,24 @@ pub fn knock_add_built(tx: &dyn Tx, request_id: &str) -> Result<bool, StorageErr
     Ok(!found.is_empty())
 }
 
+/// In a removal's payload: a commit built for it was dropped again, as the
+/// relay said it refused it. Only the relay's word says that it never landed.
+pub const COMMIT_DROPPED: &str = "commit_dropped";
+
+/// Whether a commit of the queued removal `seq` may have reached the group:
+/// one was built (a built one may have been sent), now or before one the
+/// relay said it refused. Also if the row doesn't say what it is for any more.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row that can't be read.
+pub fn may_have_landed(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
+    Ok(get(tx, seq)?.is_none_or(|row| {
+        let has = |key| row.payload.get(key).is_some_and(|v| *v != Json::Null);
+        !has("intent") || has("env") || has(COMMIT_DROPPED)
+    }))
+}
+
 /// Fail the queued ceremony messages of runs a restart ended: they are
 /// never sent. How many.
 ///

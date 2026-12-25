@@ -200,6 +200,11 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T
             run_to_end(rejoin::tell_rejoined(host, group_id, before, inviter))
         })
     }
+    fn tell_roles_held(&self, group_id: &str) -> Result<(), Failure> {
+        self.groups(group_id, |host| {
+            run_to_end(rejoin::tell_roles_held(host, group_id))
+        })
+    }
     fn refresh(&self, group_id: &str) -> Result<(), Failure> {
         super::groups::refresh_view_in(self.t, group_id)
     }

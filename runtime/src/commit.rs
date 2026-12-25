@@ -39,7 +39,7 @@ use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::GroupRow;
 use crate::store::invites::Approval;
-use crate::store::outbox::OutboxRow;
+use crate::store::outbox::{COMMIT_DROPPED, OutboxRow};
 
 /// How many refusals as out of date in a row, with no winning commit
 /// coming, mark a group out of sync (SPEC §8.3).
@@ -732,6 +732,11 @@ async fn discard_refused<H: CommitHost + ?Sized>(
     let built_epoch = epoch_of(payload.get("env").unwrap_or(&Json::Null))?;
     pop(payload, "env");
     pop(payload, "welcome");
+    if matches!(kind(&intent), "remove" | "remove_instances") {
+        // The relay may have handed it on all the same: the human isn't told
+        // that the removal failed, whatever becomes of the row.
+        set(payload, COMMIT_DROPPED, Json::Bool(true));
+    }
     host.store_payload(row.seq, payload)?;
     if refusal.code != "epoch_conflict" {
         fail_intent(host, &intent, &refusal.code)?;

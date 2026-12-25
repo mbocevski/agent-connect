@@ -33,7 +33,11 @@ pub const GROUP_KEYS: [&str; 14] = [
 
 /// `kv` keys kept while the group's row stays, for a rejoin's check (SPEC
 /// §9.1, `Store.REJOIN_KEYS`): only [`delete`] forgets them.
-pub const REJOIN_KEYS: [&str; 2] = ["group_creator", "group_roster"];
+pub const REJOIN_KEYS: [&str; 3] = ["group_creator", "group_roster", MEMBERS_UNTOLD];
+
+/// The `kv` key of a group whose last join didn't finish: its member rows are
+/// what the core had then, which the human wasn't told of.
+pub const MEMBERS_UNTOLD: &str = "members_untold";
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.

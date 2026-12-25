@@ -1121,6 +1121,79 @@ def test_events_list_follow_and_interrupt(fake: Fake, monkeypatch: pytest.Monkey
     assert fake.run("events", "--follow").exit_code == 0
 
 
+def shown_event(fake: Fake, kind: str, data: Any) -> tuple[list[str], dict[str, Any]]:
+    """The lines ``events`` prints for one event, and its ``--json``."""
+    ev = {"seq": 3, "group_id": GID, "type": kind, "data": data, "at": 0, "event_id": "e3"}
+    fake.routes["GET /v0/events?after=0"] = {"events": [ev]}
+    fake.routes["GET /v0/events?after=3"] = {"events": []}
+    plain, machine = fake.run("events"), fake.run("events", "--json")
+    assert (plain.exit_code, machine.exit_code) == (0, 0), plain.output
+    assert json.loads(machine.stdout) == ev
+    return plain.stdout.splitlines(), ev
+
+
+@pytest.mark.parametrize("kind", ["roles_held", "group_rejoined"])
+def test_events_say_who_holds_a_role_and_that_known_isnt_safe(fake: Fake, kind: str) -> None:
+    seen = ["new", "known", "mixed", "unknown", "absent"]
+    roles = [
+        {"identity": f"ac:v0:{s}", "roles": ["admin"], "seen": s, "known_instances": []}
+        for s in seen
+    ]
+    roles[0]["roles"] = ["admin", "floor_moderator"]
+    lines, _ = shown_event(fake, kind, {"roles": roles})
+    assert lines[0] == f"3  1970-01-01 00:00 UTC  {kind} {GID}"
+    told = {line.split()[0]: line for line in lines if "ac:v0:" in line}
+    assert list(told) == [f"ac:v0:{s}" for s in seen]
+    assert "admin, floor_moderator" in told["ac:v0:new"]
+    assert "doesn't prove that it never left" in told["ac:v0:known"]
+    assert "some are new" in told["ac:v0:mixed"]
+    assert "can't tell" in told["ac:v0:unknown"]
+    assert "not in the group" in told["ac:v0:absent"]
+    assert any("Check everyone on this list" in line for line in lines)
+    assert f"agentconnect group role {GID} <identity> member" in lines[-1]
+
+
+def test_events_say_when_a_removals_outcome_is_unknown(fake: Fake) -> None:
+    data = {"identity": BOB, "intent": "remove", "code": "out_of_sync", "outcome": "unknown"}
+    lines, _ = shown_event(fake, "removal_failed", data)
+    assert lines[1] == f"    Whether the removal of {BOB} went through is unknown (out_of_sync)."
+    assert "may have landed all the same" in lines[2]
+    # So does one without an outcome this version knows.
+    lines, _ = shown_event(fake, "removal_failed", {**data, "outcome": "?"})
+    assert "is unknown" in lines[1]
+    failed = {**data, "code": "not_permitted", "outcome": "failed", "instances": ["0a"]}
+    lines, _ = shown_event(fake, "removal_failed", failed)
+    assert lines[1:] == [f"    The removal of 1 instance(s) of {BOB} failed (not_permitted)."]
+
+
+def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
+    bad = "ac:v0:\x1b[2J\n\u202eowner"
+    holder = {"identity": bad, "roles": [bad], "seen": bad}
+    for kind, data in (
+        ("roles_held", {"roles": [holder]}),
+        ("group_rejoined", {"roles": [holder]}),
+        ("removal_failed", {"identity": bad, "code": bad, "outcome": "unknown"}),
+    ):
+        lines, _ = shown_event(fake, kind, data)
+        assert any("ac:v0:?[2J??owner" in line for line in lines)
+        assert not [c for line in lines for c in line if not c.isprintable()]
+
+
+@pytest.mark.parametrize(
+    ("kind", "data"),
+    [
+        ("joined", {"roles": [{"identity": "x"}]}),
+        ("commit_failed", {"intent": "remove", "code": "out_of_sync"}),
+        ("group_rejoined", {"inviter": "x"}),  # from before it had the list
+        ("group_rejoined", {"roles": []}),
+        ("removal_failed", None),
+    ],
+)
+def test_other_events_stay_one_line(fake: Fake, kind: str, data: Any) -> None:
+    lines, _ = shown_event(fake, kind, data)
+    assert len(lines) == 1
+
+
 def test_events_warn_when_some_are_gone(fake: Fake) -> None:
     ev = {"seq": 7, "group_id": None, "type": "joined", "data": {}, "at": 0, "event_id": "e7"}
     fake.routes["GET /v0/events?after=0"] = {"events": [ev], "gap": True, "oldest_available": 7}

@@ -709,3 +709,49 @@ async fn a_stream_opens_only_for_its_own_token_and_groups() {
     drop(one);
     server.stop().await;
 }
+
+/// Who holds a role, and whom a failed removal was for, are the human's to
+/// hear: neither agent gets those events, for a group of its own too, in its
+/// stream or its log.
+#[tokio::test]
+async fn no_agent_hears_who_holds_a_role_or_whom_a_removal_was_for() {
+    const HUMANS: [&str; 3] = ["group_rejoined", "removal_failed", "roles_held"];
+    let tier = Tier::streaming();
+    let server = tier.serve();
+    let (ours, mains) = (tier.tier_group().await, tier.group().await);
+    let (main, own) = (tier.main_socket(), tier.tier_socket());
+    for (socket, token, gid) in [
+        (&own, &tier.restricted, &ours),
+        (&main, &tier.agent, &mains),
+    ] {
+        let mut stream = Events::open(socket, token, "/v0/events", None)
+            .await
+            .unwrap();
+        for kind in HUMANS {
+            let named = Json::Object(vec![("identity".into(), Json::from("held"))]);
+            let data = Json::Object(vec![
+                ("identity".into(), Json::from("held")),
+                ("roles".into(), Json::Array(vec![named])),
+            ]);
+            tier.node
+                .emit_event(Some(gid), kind, Some(kind), &data)
+                .unwrap();
+        }
+        tier.raise(gid, "after");
+        let (seen, _) = stream.seen("after").await;
+        assert!(seen.iter().all(|(_, named)| named != "held"), "{seen:?}");
+
+        let log = format!("/v0/events?group={gid}");
+        let (status, page) = get(socket, token, &log).await;
+        assert_eq!(status, 200);
+        let page = page.to_string();
+        assert!(page.contains("after"), "{page}");
+        assert!(!page.contains("held"), "{page}");
+        let (_, page) = get(&main, &tier.human, &log).await;
+        let told = page["events"].as_array().unwrap();
+        for kind in HUMANS {
+            assert!(told.iter().any(|e| e["type"] == kind), "{kind}: {told:?}");
+        }
+    }
+    server.stop().await;
+}

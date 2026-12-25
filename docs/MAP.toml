@@ -160,6 +160,7 @@ code = [
     "runtime/src/node/mismatch_leave.rs",
     "runtime/src/sas.rs",
     "runtime/src/succession.rs",
+    "daemon/src/agentconnect/role_notices.py",
     "daemon/src/agentconnect/succession_notices.py",
 ]
 docs = ["docs/groups.md"]
@@ -308,6 +309,7 @@ paths = [
     "runtime/src/node/mismatch_leave.rs",
     "runtime/src/sas.rs",
     "runtime/src/succession.rs",
+    "daemon/src/agentconnect/role_notices.py",
     "daemon/src/agentconnect/succession_notices.py",
     "core/src/policy.rs",
 ]

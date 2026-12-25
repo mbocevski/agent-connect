@@ -45,7 +45,7 @@ pub(crate) use causing::{causing, causing_in, with_causes};
 /// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
 /// safety policy's own, the rule set's shape, a knock until its group is
 /// the agent's, the short-code ceremony's, and where deliveries stand.
-pub const HUMAN_EVENTS: [&str; 41] = [
+pub const HUMAN_EVENTS: [&str; 43] = [
     "adapter_available",
     "adapter_unavailable",
     "auto_approved",
@@ -74,7 +74,9 @@ pub const HUMAN_EVENTS: [&str; 41] = [
     "owner_domain_check_failed",
     "owner_domain_revoked",
     "owner_succeeded",
+    "removal_failed",
     "repeated_violations",
+    "roles_held",
     "rule_cap_reached",
     "rule_changed",
     "rules_inert",
@@ -265,8 +267,15 @@ pub fn event_id(
             .map(|bytes| b64(&bytes))
             .map_err(|_| no_randomness());
     };
-    let digest = Sha256::digest(canonical(group_id, kind, &cause).as_bytes());
-    Ok(b64(&digest[..16]))
+    Ok(caused_id(group_id, kind, &cause))
+}
+
+/// The stable id of an event with a cause of its own, for another event that
+/// refers to it.
+#[must_use]
+pub fn caused_id(group_id: Option<&str>, kind: &str, cause: &str) -> String {
+    let digest = Sha256::digest(canonical(group_id, kind, cause).as_bytes());
+    b64(&digest[..16])
 }
 
 /// The runtime's side of recording an event.

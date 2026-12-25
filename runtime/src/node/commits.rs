@@ -1790,6 +1790,38 @@ mod tests {
         );
     }
 
+    /// A removal whose commit the relay said it refused may have landed all
+    /// the same, and the row keeps that once the commit is dropped from it;
+    /// one that was never built can't have.
+    #[tokio::test]
+    async fn a_refused_removal_is_remembered_as_one_that_may_have_landed() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let other = super::super::group_timer::tests::core_peer(&node, &group);
+        let landed = |seq| {
+            node.outbox_stored(|tx| outbox::may_have_landed(tx, seq))
+                .unwrap()
+        };
+        let remove = |who: &str| {
+            let intent = json!({"type": "remove", "identity": who});
+            queue_commit(&node, &group, &intent.to_string())
+        };
+        let nobody = remove("ac:v0:nobody");
+        let (ran, sent) = run_once(&node, &mut peer, nobody, &group, accepted).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Failed("not_built".into())), 0));
+        assert!(!landed(nobody));
+
+        let seq = remove(&other);
+        assert!(!landed(seq), "not built yet");
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused("bad_request")).await;
+        assert_eq!(
+            (ran, sent.len()),
+            (Ok(Ran::Failed("bad_request".into())), 1)
+        );
+        let (row, _) = row_and_group(&node, seq, &group);
+        assert_eq!(row.payload.get("env"), None, "dropped");
+        assert!(landed(seq));
+    }
+
     /// With no winning commit coming, the wait ends after
     /// `REBUILD_WAIT_SECS` and the commit is built again anyway.
     #[tokio::test]
