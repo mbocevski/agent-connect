@@ -11,7 +11,7 @@ use crate::server::ServerLimits;
 use crate::store::{DEFAULT_FRAME_MAX, Limits, Window};
 use crate::ws::WsLimits;
 
-use agentconnect_core::operator::OperatorLinks;
+use agentconnect_core::operator::{OperatorLinks, WebOrigins};
 
 /// Default listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8080";
@@ -35,6 +35,9 @@ pub struct Config {
     /// `AC_RELAY_TERMS` and `AC_RELAY_ABUSE`: the operator's terms page and
     /// abuse contact, shown in the invite landing page's footer.
     pub links: OperatorLinks,
+    /// `AC_RELAY_WEB_ORIGINS`: the web origins whose pages may call the REST
+    /// API from a browser (CORS); none by default.
+    pub web_origins: WebOrigins,
     /// The abuse limits (`AC_RELAY_REST_*`, `AC_RELAY_REPLAY_*`,
     /// `AC_RELAY_*INVITES*`, `AC_RELAY_*GROUPS*`, `AC_RELAY_GROUP_IDLE_DAYS`,
     /// `AC_RELAY_CLIENT_IP_HEADER`, `AC_RELAY_TRUSTED_PROXIES`,
@@ -224,7 +227,8 @@ impl Config {
     ///
     /// Returns a message if `AC_RELAY_ADDR` is not a socket address,
     /// `AC_RELAY_HOST` is not a valid host, `AC_RELAY_TERMS` or
-    /// `AC_RELAY_ABUSE` is set but invalid, a limit is not a positive
+    /// `AC_RELAY_ABUSE` is set but invalid, `AC_RELAY_WEB_ORIGINS` has
+    /// anything but exact web origins, a limit is not a positive
     /// integer in range (the idle timeout must be longer than the ping
     /// interval), `AC_RELAY_METRICS_ADDR` is not a socket address, or a byte
     /// count is not a whole number.
@@ -303,6 +307,7 @@ impl Config {
             db: get("AC_RELAY_DB").unwrap_or_else(|| DEFAULT_DB.to_owned()),
             host,
             links,
+            web_origins: WebOrigins::from_lookup("AC_RELAY", &get)?,
             quotas: quotas(&get)?,
             ws,
             server,
@@ -375,6 +380,19 @@ mod tests {
         assert_eq!(c.db, DEFAULT_DB);
         assert_eq!(c.host, DEFAULT_ADDR);
         assert_eq!(c.quotas, Quotas::default());
+        assert!(c.web_origins.is_empty());
+    }
+
+    #[test]
+    fn web_origins_are_exact_or_refused_by_the_settings_name() {
+        let c = Config::from_lookup(lookup(&[(
+            "AC_RELAY_WEB_ORIGINS",
+            "https://app.example.org",
+        )]))
+        .unwrap();
+        assert!(c.web_origins.contains(b"https://app.example.org"));
+        let e = Config::from_lookup(lookup(&[("AC_RELAY_WEB_ORIGINS", "*")])).unwrap_err();
+        assert!(e.starts_with("AC_RELAY_WEB_ORIGINS"), "{e}");
     }
 
     #[test]

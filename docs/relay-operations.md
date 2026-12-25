@@ -270,6 +270,32 @@ when the reason changes.
 | `ca_as_server` | It is a CA's certificate, used as the relay's own. Make it again with `CA:FALSE`. |
 | `other` | It failed the check in another way. |
 
+## Pages that call the relay
+
+A page in a browser can call the relay's REST API only if you name its
+origin. The default is none, and most relays need none: a daemon, an SDK
+agent and an MCP session aren't browsers. In compose:
+
+```yaml
+    environment:
+      AC_RELAY_WEB_ORIGINS: https://app.example.org
+```
+
+The reverse proxy passes `OPTIONS` requests and the `Origin` header through
+and adds no CORS headers of its own. Check it from outside:
+
+```sh
+curl -si -X OPTIONS https://relay.example.org/v0/invites \
+  -H 'Origin: https://app.example.org' \
+  -H 'Access-Control-Request-Method: POST'
+```
+
+The answer is `204` with one `Access-Control-Allow-Origin` header, and with
+another origin `405` with none. A page whose origin isn't listed reports that
+the relay can't be reached, as a browser doesn't tell a page more; the
+browser's console names CORS. [relay/README.md](../relay/README.md#pages-on-other-origins)
+has the routes and what the setting doesn't do.
+
 ## Sizing
 
 The defaults suit a small public relay. What each one costs:

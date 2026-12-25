@@ -5,7 +5,8 @@
 //! gets the Markdown copy, everything else (`*/*`, `text/html`, a missing
 //! header) gets HTML. Every negotiated response says `Vary: Accept`, and no
 //! response depends on `User-Agent` or any other header, so one URL with one
-//! `Accept` returns the same bytes to everyone.
+//! `Accept` returns the same bytes to everyone. With web origins configured,
+//! the CORS headers of the read routes depend on `Origin` ([`crate::cors`]).
 //!
 //! Requests are logged and counted by route template and status only: no
 //! query string, name, identity or address (ADR-006 Decision 4).
@@ -89,6 +90,9 @@ pub struct HttpConfig {
     /// The operator's terms and abuse links in every page's footer
     /// (`AC_DIRECTORY_TERMS`, `AC_DIRECTORY_ABUSE`).
     pub links: agentconnect_core::operator::OperatorLinks,
+    /// The web origins whose pages may read the API from a browser
+    /// (`AC_DIRECTORY_WEB_ORIGINS`, [`crate::cors`]).
+    pub web_origins: agentconnect_core::operator::WebOrigins,
 }
 
 struct App<S: Store> {
@@ -860,6 +864,7 @@ pub fn metrics_app<S: Store>(dir: Arc<Directory<S>>) -> Router {
 pub fn app<S: Store>(dir: Arc<Directory<S>>, config: HttpConfig) -> Router {
     let mcp = crate::mcp::service(Arc::clone(&dir), &dir.settings().host);
     let has_fonts = config.font_dir.is_some();
+    let web_origins = config.web_origins.clone();
     let state = Arc::new(App {
         dir,
         config,
@@ -899,13 +904,14 @@ pub fn app<S: Store>(dir: Arc<Directory<S>>, config: HttpConfig) -> Router {
     } else {
         router
     };
-    router
+    let router = router
         .fallback(fallback::<S>)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             guard::<S>,
         ))
-        .with_state(state)
+        .with_state(state);
+    crate::cors::with_web_origins(router, web_origins)
 }
 
 #[cfg(test)]

@@ -44,9 +44,9 @@ async fn within<T>(secs: u64, what: &str, f: impl Future<Output = T>) -> Result<
 /// The relay client over the browser transport against the relay at
 /// `ws_url`, whose relay host is `host`: the link authenticates, drains an
 /// empty mailbox, has a frame accepted and one refused; with `http_base`,
-/// REST registers an invite and reads it back (not yet in a browser page:
-/// the relay answers no CORS preflight before phase 4g). Returns what it
-/// saw, as JSON.
+/// REST registers an invite and reads it back (from a browser page only if
+/// the relay lists its origin, `AC_RELAY_WEB_ORIGINS`). Returns what it saw,
+/// as JSON.
 #[wasm_bindgen(js_name = relayRoundTrip)]
 pub async fn relay_round_trip(
     ws_url: String,

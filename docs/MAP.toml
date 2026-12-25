@@ -235,6 +235,7 @@ code = [
     "relay/src/auth.rs",
     "relay/src/config.rs",
     "relay/src/conn.rs",
+    "relay/src/cors.rs",
     "relay/src/landing.rs",
     "relay/src/logging.rs",
     "relay/src/phase.rs",

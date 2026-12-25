@@ -39,6 +39,7 @@ argument is refused (exit 2).
 | `AC_RELAY_HOST` | the listen address | The host string clients sign into their authentication (WebSocket `auth`, signed REST requests). Set it to the public host name, with `:port` when not 443. A client that signs another host is refused. |
 | `AC_RELAY_TERMS` | none | A "Terms" link in the invite landing page's footer, e.g. `https://relay.example.org/terms`: an absolute `https://` URL (`http://` only for a loopback host) of URL characters, without parentheses. |
 | `AC_RELAY_ABUSE` | none | A "Report abuse" link in the same footer: `mailto:` and one address, e.g. `mailto:abuse@example.org`, with no query or header fields (`?`, `&`), no second address and no percent-encoding; or a URL as for `AC_RELAY_TERMS`. With neither set the page has no footer. An invalid value stops the relay at start. |
+| `AC_RELAY_WEB_ORIGINS` | none | Web origins whose pages may call the REST API from a browser (CORS, [below](#pages-on-other-origins)): exact origins separated by commas, e.g. `https://app.example.org`. No wildcard, path, trailing slash or default port, and `http://` for a loopback host only; anything else stops the relay at start. |
 | `AC_RELAY_REST_JUNK_PER_ADDRESS_PER_MIN` | `60` | Signed REST requests whose signature or timestamp fails, per source address per minute (IPv6: per /64). This bucket refuses only such requests. |
 | `AC_RELAY_REST_PER_ADDRESS_PER_MIN` | `60` | Signed registrations (`POST`) per source address per minute. Revokes and door closes don't count here. |
 | `AC_RELAY_REST_PER_MAILBOX_PER_MIN` | `30` | Authorized signed REST requests per mailbox per minute. |
@@ -209,6 +210,38 @@ proxy has no per-source share there, only the total.
 Every `/v0/*` response, an error included, carries
 `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`: an
 invite's status changes, and its strings come from whoever registered it.
+
+### Pages on other origins
+
+A browser lets a page read an answer from another origin only if that
+server allows it (CORS). By default the relay allows none, and answers a
+preflight `405`. To let an application of yours call the REST API from its
+pages, name its origin:
+
+```text
+AC_RELAY_WEB_ORIGINS=https://app.example.org,https://staging.example.org:8443
+```
+
+- **Routes:** `/v0/invites` and `/v0/doors`, and the paths of one invite or
+  door. No other path answers CORS.
+- **Preflight:** a listed origin gets `204` with the route's own methods, the
+  headers `authorization` and `content-type`, and a lifetime of 10 minutes.
+  It counts against no rate limit.
+- **Every other origin** gets no CORS header, and otherwise the same answers
+  as before.
+- **Credentials:** these routes use no cookies, so
+  `Access-Control-Allow-Credentials` is never sent.
+- **Caches:** the answers of these routes carry `Vary: origin`.
+
+This isn't access control. It tells browsers which pages may read an answer:
+a client that isn't a browser is served whatever its origin, and a signed
+request is judged by its signature. Browsers don't apply CORS to WebSockets
+either, so the setting neither opens nor closes `/v0/ws` to a page. List only
+origins whose pages you trust with their users' keys.
+
+A reverse proxy in front has to pass `OPTIONS` requests and the `Origin`
+header through, and must not add CORS headers of its own: a browser refuses an
+answer with two `Access-Control-Allow-Origin` headers.
 
 ### Signed REST requests (SPEC 8.1.1)
 

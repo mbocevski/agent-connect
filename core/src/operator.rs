@@ -1,7 +1,9 @@
 //! Links an operator shows on the relay's and the directory's pages: a terms
 //! page and an abuse contact (`AC_RELAY_TERMS`, `AC_RELAY_ABUSE`,
 //! `AC_DIRECTORY_TERMS`, `AC_DIRECTORY_ABUSE`), and the URL rule the
-//! directory's home link (`AC_DIRECTORY_HOME`) shares with them.
+//! directory's home link (`AC_DIRECTORY_HOME`) shares with them; and the web
+//! origins whose pages may call the servers (`AC_RELAY_WEB_ORIGINS`,
+//! `AC_DIRECTORY_WEB_ORIGINS`).
 //!
 //! The values are checked once, at start, so a page never holds a link that
 //! could carry markup, end a Markdown link or add mail headers: an absolute
@@ -189,9 +191,168 @@ impl OperatorLinks {
     }
 }
 
+/// The web origins whose pages may call a server's API from a browser
+/// (CORS), as the operator lists them. None unless the operator sets them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebOrigins(Vec<String>);
+
+impl WebOrigins {
+    /// Read `<prefix>_WEB_ORIGINS` through `get`: exact origins, separated
+    /// by commas. Unset or empty is none.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the variable and the entry that isn't an origin as
+    /// a browser sends it. That refuses a wildcard, `null`, a path, a
+    /// trailing slash and a default port, which would never match.
+    pub fn from_lookup(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let var = format!("{prefix}_WEB_ORIGINS");
+        get(&var)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| web_origin(&var, v).map(|()| v.to_owned()))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    /// Whether no origin is listed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `origin`, the value of an `Origin` header, is listed: the
+    /// same bytes, as browsers send an origin in one form.
+    #[must_use]
+    pub fn contains(&self, origin: &[u8]) -> bool {
+        self.0.iter().any(|o| o.as_bytes() == origin)
+    }
+}
+
+/// Check that `origin` is a web origin in the form a browser sends (WHATWG
+/// HTML, "serialization of an origin"): `https://` (`http://` for a loopback
+/// host only) and a lower-case host, with a port only if it isn't the
+/// scheme's default.
+fn web_origin(var: &str, origin: &str) -> Result<(), String> {
+    let bad = || {
+        format!(
+            "{var} takes origins such as https://app.example.org, in lower case, without a \
+             path, a wildcard or a default port: {}",
+            origin.escape_debug()
+        )
+    };
+    let (host, default_port) = origin
+        .strip_prefix("https://")
+        .map(|h| (h, ":443"))
+        .or_else(|| origin.strip_prefix("http://").map(|h| (h, ":80")))
+        .ok_or_else(bad)?;
+    let host_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-._:[]".contains(c);
+    if !host.chars().all(host_char) || host.ends_with(default_port) {
+        return Err(bad());
+    }
+    if canonical_relay_host(host).is_err() {
+        return Err(bad());
+    }
+    if default_port == ":80" && !is_loopback(host) {
+        return Err(format!(
+            "{var}: http:// is allowed for a loopback host only: {origin}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn origins(value: &str) -> Result<WebOrigins, String> {
+        WebOrigins::from_lookup("AC_X", |k| {
+            (k == "AC_X_WEB_ORIGINS").then(|| value.to_owned())
+        })
+    }
+
+    #[test]
+    fn no_web_origin_unless_set() {
+        assert!(
+            WebOrigins::from_lookup("AC_X", |_| None)
+                .unwrap()
+                .is_empty()
+        );
+        for v in ["", " ", " , "] {
+            assert!(origins(v).unwrap().is_empty(), "{v:?}");
+        }
+        assert!(!WebOrigins::default().contains(b""));
+    }
+
+    #[test]
+    fn web_origins_match_by_their_exact_bytes() {
+        let o = origins("https://app.example.org, http://127.0.0.1:5173,http://[::1]:80800")
+            .unwrap_err();
+        assert!(o.contains("http://[::1]:80800"), "{o}");
+        let o = origins(
+            "https://app.example.org, http://127.0.0.1:5173,http://localhost,https://a.example.org:8443",
+        )
+        .unwrap();
+        for yes in [
+            "https://app.example.org",
+            "http://127.0.0.1:5173",
+            "http://localhost",
+            "https://a.example.org:8443",
+        ] {
+            assert!(o.contains(yes.as_bytes()), "{yes}");
+        }
+        for no in [
+            "",
+            "null",
+            "*",
+            "http://app.example.org",
+            "https://APP.example.org",
+            "https://app.example.org/",
+            "https://app.example.org:443",
+            "https://app.example.org:8443",
+            "https://app.example.org.evil.example",
+            "https://evil.example/https://app.example.org",
+            "https://x.app.example.org",
+            "https://example.org",
+            "https://a.example.org",
+        ] {
+            assert!(!o.contains(no.as_bytes()), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_web_origin_no_browser_sends_is_refused_with_the_settings_name() {
+        for v in [
+            "*",
+            "null",
+            "app.example.org",
+            "https://",
+            "https://*.example.org",
+            "https://app.example.org/",
+            "https://app.example.org/app",
+            "https://app.example.org?x",
+            "https://app.example.org#x",
+            "https://app.example.org:443",
+            "http://localhost:80",
+            "https://App.example.org",
+            "HTTPS://app.example.org",
+            "https://user@app.example.org",
+            "https://app.example.org:0",
+            "https://app.example.org:x",
+            "https://äpp.example.org",
+            "https://app.example.org https://b.example.org",
+            "https://app.example.org\r\nx-a: b",
+            "ws://app.example.org",
+            "file://",
+            "http://app.example.org",
+        ] {
+            let e = origins(&format!("https://ok.example.org,{v}")).unwrap_err();
+            assert!(e.starts_with("AC_X_WEB_ORIGINS"), "{v}: {e}");
+            assert!(!e.contains(['\r', '\n']), "{v:?}: {e:?}");
+        }
+    }
 
     fn links(pairs: &[(&str, &str)]) -> Result<OperatorLinks, String> {
         OperatorLinks::from_lookup("AC_X", |k| {

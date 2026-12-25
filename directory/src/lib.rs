@@ -12,12 +12,14 @@
 //! - [`store`]: the storage seam, with [`memory`] and [`postgres`] backends
 //! - [`owner`]: the owner-file fetch and its SSRF guard, and owner states
 //! - [`http`], [`render`], [`mcp`]: the site, its Markdown copies and MCP
+//! - [`cors`]: the read routes for pages on the operator's web origins
 #![warn(clippy::pedantic, missing_docs)]
 
 pub mod api;
 pub mod card;
 pub mod config;
 pub mod conn;
+pub mod cors;
 pub mod directory;
 pub mod http;
 pub mod logging;

@@ -301,14 +301,18 @@ pub(crate) async fn api_headers(request: Request, next: Next) -> Response {
     let api = request.uri().path().starts_with("/v0/");
     let mut response = next.run(request).await;
     if api {
-        let headers = response.headers_mut();
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        set_api_headers(response.headers_mut());
     }
     response
+}
+
+/// The headers of [`api_headers`].
+pub(crate) fn set_api_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
 /// REST routes.

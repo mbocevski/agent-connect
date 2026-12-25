@@ -15,7 +15,7 @@ import base64
 import os
 import subprocess
 import threading
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,8 +62,11 @@ class DirectoryProcess:
 
 
 @contextmanager
-def run_directory(relay_host: str, seed: int) -> Generator[DirectoryProcess]:
-    """Start the directory and wait for its "listening" log line."""
+def run_directory(
+    relay_host: str, seed: int, extra: Mapping[str, str] | None = None
+) -> Generator[DirectoryProcess]:
+    """Start the directory and wait for its "listening" log line. ``extra``
+    adds to, or overrides, its environment."""
     binary = directory_binary()
     key = ac.DirectoryKey._generate_for_testing(seed)
     public = base64.urlsafe_b64encode(key.public_key).rstrip(b"=").decode()
@@ -83,6 +86,7 @@ def run_directory(relay_host: str, seed: int) -> Generator[DirectoryProcess]:
             "AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR": "100000",
             "RUST_LOG": "info",
             "NO_COLOR": "1",
+            **(extra or {}),
         }
         proc = subprocess.Popen(  # noqa: S603
             [str(binary)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True

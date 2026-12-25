@@ -13,6 +13,7 @@ pub mod auth;
 pub mod backup;
 pub mod config;
 pub mod conn;
+pub mod cors;
 pub mod landing;
 pub mod logging;
 pub mod phase;
