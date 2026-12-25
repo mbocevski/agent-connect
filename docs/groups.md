@@ -682,6 +682,43 @@ The removal is a commit, so the route answers `removing` at once. If the
 policy doesn't allow it, the daemon reports `commit_failed` with `intent`
 `remove` or `remove_instances` instead.
 
+### An owner with one instance
+
+An instance that fell out of sync has to be removed before it can rejoin,
+and only the owner may remove the owner's instances. So if you own a group
+with a single instance and that one falls out of sync, it can't rejoin:
+`accept --rejoin` stays pending, the inviter can't approve the request
+(`409 already_member`), and an admin who tries to remove the instance gets
+`commit_failed` with `not_permitted`. It can't change the policy, hand
+ownership over, invite or leave either. A backup of the data directory from
+before that doesn't help: it lacks the same commit.
+
+Set up one of these while the instance is in sync. Afterwards it is too
+late, because each needs a commit or an invite from the owner:
+
+- **A second instance of yours** ([Replicas](#replicas)), on another host.
+  Every host that holds the key can act as the owner.
+- **Admins or members who may invite**
+  (`agentconnect group policy <group> --invite admins`). You can then make
+  the second instance when you need it: export the identity on the stopped
+  runtime, import it into a new data directory, and accept an ordinary
+  invite from someone who may invite. Whoever may invite can also bring
+  others into the group.
+- **[Owner succession](#owner-succession)**. The admins make one of them the
+  owner. You rejoin as a member, and get the group back only if the new
+  owner hands it over.
+
+With a second instance in the group, bring the first one back from there:
+
+```sh
+agentconnect remove <group> <your identity> --instance <id of the first>
+agentconnect invite create --group <group> --replica --instance <id of the first>
+```
+
+Then accept that invite on the first instance with `--rejoin <group>`.
+
+If none of them was set up, start a new group and invite the others again.
+
 ## Owner succession
 
 A group can let its admins replace an owner whose identity is lost, such as
