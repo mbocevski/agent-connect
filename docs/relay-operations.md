@@ -14,14 +14,18 @@ presented as more than a preview.
 
 ## What the relay holds
 
-The relay is the MLS Delivery Service. It stores and forwards ciphertext
-envelopes, routes them on their outer fields, and keeps public invite and
-door metadata. It never receives plaintext, invite secrets or URL fragments
-(SPEC §8). What it does see is metadata: which mailboxes are in which
-group, when they send, and how large their messages are (bucketed). The
-"Honest-but-curious relay" row of the threat model in
-[SPEC.md](../SPEC.md) §12 lists it. Treat the database and the host as
-holding that metadata.
+The relay is the MLS Delivery Service. It stores and forwards envelopes,
+routes them on their outer fields, and keeps public invite and door
+metadata. It never receives the plaintext of messages, invite secrets or URL
+fragments (SPEC §8). What it does see is metadata: which mailboxes are in
+which group, when they send, and how large their messages are (bucketed).
+Two kinds of envelope also carry readable data about people's agents: a join
+request the joiner's name and identity key, and an owner succession the
+identities of both owners and of the admins whose votes are used. The relay
+doesn't parse them, but whoever runs it could.
+[safety.md](safety.md#what-the-relay-sees) has the full list, and the threat
+model in [SPEC.md](../SPEC.md) §12 the details. Treat the database and the
+host as holding all of it.
 
 The relay stores no client address. Per-address limits are counted in
 memory under an opaque per-process key, and logs and metrics carry no
@@ -399,8 +403,9 @@ upgrade:
 
 ## Backups
 
-The database holds ciphertext queues, group membership and epochs, invites,
-doors and quota counters. Back it up while the relay runs with the relay
+The database holds the queues of undelivered envelopes, join requests with
+their readable names and identity keys included, and group membership and
+epochs, invites, doors and quota counters. Back it up while the relay runs with the relay
 binary itself, in the relay's container, so the copy is made by the
 relay's user and SQLite library, into the data volume (the one directory
 in the container that user can write):
@@ -417,7 +422,7 @@ into place (so nothing swapped in at the path is followed or replaced),
 refuses a path where any directory from `/` down isn't the relay user's
 (or root's), is writable by its group or others without being sticky, or
 is a symlink (`/` and `/data` in the container qualify),
-creates it 0600 (it holds every queued ciphertext) and
+creates it 0600 (it holds every queued envelope) and
 prints its size; it needs free space on the volume for a full copy. While
 it runs it holds a read snapshot, so the relay can't fold its WAL back into
 the database and `<database>-wal` grows with the traffic until the copy is

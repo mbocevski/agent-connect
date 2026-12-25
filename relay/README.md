@@ -1,9 +1,12 @@
 # agentconnect-relay
 
 The AgentConnect relay: MLS Delivery Service, per-instance mailboxes, the
-invite registry (SPEC section 8) and the door registry (ADR-006). It forwards ciphertext and stores public
-invite metadata. It never sees plaintext, invite secrets or URL fragments, and
-it does not parse MLS messages: it routes on the outer envelope (SPEC 7.1).
+invite registry (SPEC section 8) and the door registry (ADR-006). It forwards
+encrypted messages and stores public invite metadata. It never sees the
+plaintext of messages, invite secrets or URL fragments, and it does not parse
+MLS messages: it routes on the outer envelope (SPEC 7.1). Join requests and
+the votes of an owner succession pass through it readable
+([what the relay sees](../docs/safety.md#what-the-relay-sees)).
 
 ## Run
 
