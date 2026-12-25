@@ -436,6 +436,47 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// Whether the Welcome of `entry` is recorded only as failed: the last
+    /// resort recorded it while the journal couldn't be read, so nothing
+    /// showed the group that the core joined. An invite's join isn't
+    /// `joined` then; a knock's group has no row. One recorded as
+    /// failed together with its group isn't: that was shown.
+    ///
+    /// # Errors
+    ///
+    /// The store's: tried again.
+    pub(super) fn failed_unjoined(&self, entry: &JournalEntry) -> Result<bool, Failure> {
+        let Some((group_id, invite_id)) =
+            journal::joined(entry.welcome, &entry.group_id, &entry.context)
+        else {
+            return Ok(false);
+        };
+        let context = crate::limits::loads(&entry.context, crate::limits::MAX_PAYLOAD_DEPTH);
+        let Some(env) = context
+            .ok()
+            .and_then(|mut c| c.get_mut("env").map(Value::take))
+        else {
+            return Ok(false);
+        };
+        let env = crate::failed::sanitized(&env);
+        let (sender, msg_id) = (envelope::inbox_sender(&env), envelope::msg_id(&env));
+        self.tx(|tx| {
+            if inbox::state(tx, &sender, &msg_id)?.as_deref() != Some("failed") {
+                return Ok(false);
+            }
+            if groups::get(tx, &group_id)?.is_none() {
+                return Ok(true);
+            }
+            Ok(match invite_id {
+                Some(id) => crate::store::invites::join_status(tx, &id)?
+                    .is_none_or(|(status, _)| status != "joined"),
+                // A knock never joins a group with a row here: this join made
+                // it, whatever became of the group since.
+                None => false,
+            })
+        })
+    }
+
     pub(super) fn send_ack(&self, msg_id: &str) {
         self.inbound.acks.fetch_add(1, Ordering::SeqCst);
         let _ = self.link.post(&json!({"t": "ack", "msg_id": msg_id}));
@@ -729,6 +770,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Settle for Node<T, M> {
             .ok()
             .flatten()
             .map(|g| g.status)
+    }
+
+    fn failed_unjoined(&self, entry: &JournalEntry) -> Result<bool, String> {
+        Node::failed_unjoined(self, entry).map_err(|f| f.reason)
     }
 
     fn kept_for_leave(&self, group_id: &str) -> bool {
