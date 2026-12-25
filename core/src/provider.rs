@@ -229,6 +229,18 @@ pub const UNDO: &str = "core.undo";
 #[derive(Clone, Default)]
 pub struct StoreFaults(Arc<Faults>);
 
+/// Calls that fail for a test ([`StoreFaults::fail_some`]).
+// Only the SQLite store fails on request.
+#[cfg_attr(not(feature = "sqlite"), expect(dead_code))]
+struct Injected {
+    name: &'static str,
+    code: i32,
+    /// How many go well first.
+    skip: usize,
+    /// How many fail then.
+    times: usize,
+}
+
 #[derive(Default)]
 struct Faults {
     /// Whether a call failed since [`StoreFaults::begin`].
@@ -236,8 +248,8 @@ struct Faults {
     /// How many failed because the store couldn't work
     /// ([`StoreFaults::outages`]).
     outages: AtomicU64,
-    /// Test-only: the calls that fail, and with which SQLite result code.
-    injected: Mutex<Option<(&'static str, i32)>>,
+    /// Test-only: the calls that fail.
+    injected: Mutex<Option<Injected>>,
     armed: AtomicBool,
 }
 
@@ -264,7 +276,19 @@ impl StoreFaults {
     /// otherwise, at the cost of one relaxed load per call.
     #[doc(hidden)]
     pub fn fail(&self, name: &'static str, code: i32) {
-        *self.lock() = Some((name, code));
+        self.fail_some(name, code, 0, usize::MAX);
+    }
+
+    /// As [`StoreFaults::fail`], but `skip` calls go well first, and only the
+    /// next `times` fail. **Tests only.**
+    #[doc(hidden)]
+    pub fn fail_some(&self, name: &'static str, code: i32, skip: usize, times: usize) {
+        *self.lock() = Some(Injected {
+            name,
+            code,
+            skip,
+            times,
+        });
         self.0.armed.store(true, Ordering::SeqCst);
     }
 
@@ -275,7 +299,7 @@ impl StoreFaults {
         self.0.armed.store(false, Ordering::SeqCst);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(&'static str, i32)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Injected>> {
         self.0
             .injected
             .lock()
@@ -290,9 +314,19 @@ impl StoreFaults {
         if !self.0.armed.load(Ordering::Relaxed) {
             return None;
         }
-        let (only, code) = (*self.lock())?;
-        ((only.is_empty() && !name.starts_with("core.")) || only == name)
-            .then(|| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None))
+        let mut injected = self.lock();
+        let calls = injected.as_mut()?;
+        let every = calls.name.is_empty() && !name.starts_with("core.");
+        if !every && calls.name != name {
+            return None;
+        }
+        if calls.skip > 0 {
+            calls.skip -= 1;
+            return None;
+        }
+        calls.times = calls.times.checked_sub(1)?;
+        let code = rusqlite::ffi::Error::new(calls.code);
+        Some(rusqlite::Error::SqliteFailure(code, None))
     }
 
     /// Notes a call that failed with `e`.
@@ -1723,20 +1757,18 @@ impl SqliteStore {
         }
         Ok(())
     }
+
+    /// The connection, for a test to read every row.
+    #[cfg(test)]
+    pub(crate) fn conn_for_testing(&self) -> &Connection {
+        self.conn()
+    }
 }
 
 #[cfg(feature = "sqlite")]
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SqliteStore")
-    }
-}
-
-#[cfg(all(test, feature = "sqlite"))]
-impl SqliteStore {
-    /// The connection, for a test to read every row.
-    pub(crate) fn conn_for_testing(&self) -> &Connection {
-        self.conn()
     }
 }
 

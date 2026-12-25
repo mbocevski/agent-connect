@@ -540,8 +540,21 @@ pub(super) mod tests {
         group: &str,
         id: &agentconnect_core::Identity,
     ) -> String {
+        let (joiner, _) = core_member(node, group, id);
+        joiner.instance().identity().to_owned()
+    }
+
+    /// [`core_instance`]: its own client, and the group as it joined it.
+    fn core_member<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        id: &agentconnect_core::Identity,
+    ) -> (
+        agentconnect_core::Client<agentconnect_core::MemoryStore>,
+        agentconnect_core::Group,
+    ) {
         use agentconnect_core::group::Client;
-        use agentconnect_core::{Invite, MemoryStore, Rng};
+        use agentconnect_core::{Invite, InviteMeta, MemoryStore, Rng};
 
         let gid = agentconnect_core::encoding::b64_decode(group, "group_id").unwrap();
         let databases = node.databases().unwrap();
@@ -569,7 +582,13 @@ pub(super) mod tests {
         let mut g = client.load_group(&gid).unwrap().unwrap();
         let out = g.add_member(&client, &verified, &invite, true).unwrap();
         g.confirm_pending_commit(&client, &out.msg_id).unwrap();
-        joiner.instance().identity().to_owned()
+        let meta = g.meta().unwrap();
+        let expected = InviteMeta::expected(invite.secret().id(), &meta.name, &meta.purpose);
+        let welcome = out.welcome.unwrap();
+        let theirs = joiner
+            .join_from_wrapped_welcome(invite.secret(), &expected, &welcome)
+            .unwrap();
+        (joiner, theirs)
     }
 
     /// A peer that joins the group's core through an invite of this
@@ -796,6 +815,68 @@ pub(super) mod tests {
                 r#"{{"identity": "id-b", "instance_id": "00", "mailbox_id": "mb-b", "added_at": {added}}}"#
             ))]]
         );
+        node.stop().await;
+    }
+
+    /// What an added instance sent can have been processed by the core and not
+    /// be applied yet when its day is up. It isn't named then, nor once the
+    /// message is applied.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_added_instance_isnt_named_while_its_message_waits_to_be_applied() {
+        use agentconnect_core::encoding::b64;
+
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let rng = agentconnect_core::Rng::for_test("node/timer silent");
+        let id = agentconnect_core::Identity::generate(&rng).unwrap();
+        let (client, mut theirs) = core_member(&node, &group, &id);
+        let instance = client.instance();
+        let member = serde_json::json!({
+            "identity": instance.identity(), "mailbox_id": instance.mailbox_id(),
+            "instance_id_hex": instance.cert().instance_id_hex(), "leaf_index": 1,
+        });
+        let added = node.now_secs() - silent::AFTER_SECS;
+        let summary = serde_json::json!({
+            "epoch": theirs.epoch(), "committer": {"mailbox_id": node.mailbox()},
+            "added": [member], "removed": [],
+        });
+        let now = node.now_secs();
+        node.stored(|tx| {
+            tx.execute(
+                "UPDATE groups SET epoch = ?",
+                &[SqlValue::Integer(i64::try_from(theirs.epoch()).unwrap())],
+            )?;
+            silent::after_commit(tx, &group, &summary, true, added)
+        })
+        .unwrap();
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+
+        let inner = serde_json::json!({
+            "v": 0, "seq": 1, "sender": instance.identity(),
+            "instance_id": instance.cert().instance_id_hex(), "to": ["*"], "hop": 0,
+            "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": "hi"}]},
+        });
+        let ct = theirs.seal(&client, inner.to_string().as_bytes()).unwrap();
+        let env = serde_json::json!({
+            "v": 0, "kind": "application", "msg_id": b64(&[1; 16]), "group_id": group,
+            "sender": instance.mailbox_id(), "epoch": theirs.epoch(), "ct": b64(&ct),
+        });
+        let points = node.failpoints_for_tests();
+        points
+            .arm("receive.after_core", crate::platform::Action::Error, 1)
+            .unwrap();
+        node.route_env(&env).await.unwrap_err();
+        assert_eq!(node.journal_pending().unwrap().len(), 1);
+
+        let next = node.transact(None, |t| name_silent(t, &group)).unwrap();
+        assert_eq!(next, Some(now + SILENT_AGAIN_SECS), "looked at again");
+        assert_eq!(told(&node, silent::EVENT).len(), 0);
+        crate::receive::Dispatching::replay_journal(&node)
+            .await
+            .unwrap();
+        assert_eq!(node.journal_pending().unwrap().len(), 0);
+        let next = node.transact(None, |t| name_silent(t, &group)).unwrap();
+        assert_eq!(next, None, "heard");
+        assert_eq!(told(&node, silent::EVENT).len(), 0);
         node.stop().await;
     }
 

@@ -372,12 +372,10 @@ async def test_an_invite_to_a_group_bob_was_in_is_refused_unless_he_rejoins_it(
     assert _status(b, gid) == "removed"
     assert _members(b, gid) == {}
     assert "joined" not in _types(b, gid)[events:]
-    # Alice's Add went through on her side: bob's leaf is in her tree but
-    # he never took it up. As for any unresponsive instance (SPEC §8), she
-    # removes it, and bob rejoins.
-    await a.wait(lambda: b.me in _members(a, gid))
-    await a.remove_member(gid, b.me)
-    await a.wait(lambda: b.me not in _members(a, gid))
+    # Alice's Add went through on her side, and bob's node left the entry he
+    # never took up (test_refused_join.py): he can rejoin at once.
+    await a.wait(lambda: _types(a, gid).count("member_left") == 1)
+    assert b.me not in _members(a, gid)
     await _invite_back(cluster, a, b, gid)
     await _talk(a, b, gid, "after")
 

@@ -2233,6 +2233,34 @@ Notes on the table:
     verification, introductions received in the group, queued sends):
     an introduction a member of the earlier membership gave no longer
     satisfies an `introductions` rule.
+  - The member that sent a refused Welcome has committed the Add already,
+    so the group lists an instance that never took it up. An instance that
+    refuses an invite's Welcome under these rules SHOULD therefore leave
+    that group again: it opens the Welcome with every other check of a
+    first join (§6.3), proposes its own removal as any member that leaves
+    does (§9.2), and keeps nothing else of the opened group. It sends no
+    other message to it, `control.leave` included, and reads none.
+  - It MUST NOT do so for a group it is in and in sync with, by the group
+    id in the Welcome and not the one the join named; nor for a rejoin's
+    Welcome that isn't newer than its last join of the group, whatever became
+    of the group since, as the leave could end the newer membership; nor for a
+    Welcome that fails another check. It has used up the KeyPackage in each
+    case.
+  - It MUST have stored the proposal, together with the KeyPackage's
+    deletion, before it sends any of it: a second opening of the Welcome
+    would seal another proposal under the same key. Whatever it sends again
+    is the stored bytes. If its own storage fails before both are stored, it
+    keeps the KeyPackage and neither, and MUST NOT ack the Welcome (§6.3): it
+    refuses the same Welcome again. It makes one proposal, which is void if
+    another commit lands first (§9.2); a member removes the instance then.
+  - The leave tells the group's members, the inviter among them, that the
+    instance isn't a member of the group in sync, and that it has that group
+    id on record or that its human asked to rejoin another group. That an
+    instance sends none tells them less: it may be in sync, or have failed to
+    open the Welcome, or not do this at all. Its human has accepted an invite
+    of that inviter's before it reveals either.
+  - The relay's answer to that proposal says nothing of the group the
+    instance has on record under the same id, and MUST NOT change it.
 - **One leaf per instance.** Within an identity, an `instance_id`
   (§3.3) names one leaf. Receivers MUST reject a commit after which two
   leaves have the same identity and `instance_id`, and a committer MUST

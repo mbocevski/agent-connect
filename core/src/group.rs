@@ -25,7 +25,9 @@ use crate::failpoint::Failpoints;
 use crate::identity::Instance;
 use crate::invite::{Invite, InviteMeta, InviteSecret};
 use crate::join::{JoinRequest, check_display_name, join_request_mac};
-use crate::journal::{self, JournalEntry, Journaled, Stored, Tx, WELCOME_SCOPE, keeps_state};
+use crate::journal::{
+    self, JournalEntry, Journaled, Refusal, RefusedJoin, Stored, Tx, WELCOME_SCOPE, keeps_state,
+};
 use crate::knock::{KNOCK_FUTURE_SECS, Knock, KnockExpectation, KnockSecret, VerifiedKnock};
 use crate::ledger::{LEDGER_GRACE_SECS, ReplayLedger, remember_once};
 use crate::mls::{
@@ -406,7 +408,7 @@ impl<S: Store> Client<S> {
         self.store()
             .journal_pending()?
             .into_iter()
-            .map(journal::entry)
+            .filter_map(|row| journal::entry(row).transpose())
             .collect()
     }
 
@@ -903,6 +905,151 @@ impl<S: Store> Client<S> {
         )
     }
 
+    /// [`Client::join_journaled_rejoining`] that leaves the group of a
+    /// Welcome it refuses (SPEC §9.1, "Rejoining"): the inviter has
+    /// committed the Add already, and would list this instance for good.
+    ///
+    /// For a Welcome refused with [`Error::GroupIdInUse`] or
+    /// [`Error::RejoinMismatch`] (but for `"epoch"`: that leave could end a
+    /// newer membership), the leave proposal of the entry it gave
+    /// this instance is journalled under `key`, in the transaction that uses
+    /// up the KeyPackage, and the refusal is returned.
+    /// [`Client::refused_joins`] gives the leave until the entry is consumed;
+    /// a repeat under the same key gives the refusal again.
+    ///
+    /// Three transactions, none inside another: the join is tried and, if
+    /// refused, rolled back; the group is opened, with every check of a first
+    /// join, for the leave, and always rolled back, so that what the store
+    /// holds for the same group id stays as it was; the join is refused
+    /// again, for the same reason, which is what is committed, with the
+    /// leave. After a rollback that failed nothing more runs.
+    ///
+    /// No leave is made for a group in `in_use` (those this instance is an
+    /// active member of, in sync), or one it joined by a Welcome whose journal
+    /// entry is still pending, by the id in the Welcome; nor for a
+    /// Welcome that fails another check, nor where this instance may not
+    /// leave (the owner's last one). A crash before the last commit leaves the
+    /// store as it was, and the leave of the next try is sealed under the same
+    /// key and nonce sequence: so a leave is given only from the journal, never
+    /// from a try that didn't commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::join_journaled_rejoining`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_journaled_or_leave(
+        &self,
+        invite: &InviteSecret,
+        expected: &InviteMeta,
+        wrapped: &[u8],
+        key: &str,
+        context: &[u8],
+        known: &[Vec<u8>],
+        rejoin: Option<&Rejoin>,
+        in_use: &[Vec<u8>],
+    ) -> Result<Journaled<Group>> {
+        let joining = Joining::Invite {
+            invite,
+            expected,
+            known,
+            rejoin,
+        };
+        let refused = Joining::Refused {
+            invite,
+            expected,
+            in_use,
+        };
+        let journal_as = Some((key, context));
+        // A repeat only gives its result again.
+        if let Some(repeat) = self.join_repeat(&joining, wrapped, journal_as)? {
+            return Ok(repeat);
+        }
+        let tx = Tx::begin(self.store())?;
+        let e = match self.join_once(&joining, wrapped, journal_as) {
+            Ok(joined) => {
+                tx.commit()?;
+                return Ok(joined);
+            }
+            Err(e) => e,
+        };
+        let Some(why) = Refusal::of(&e) else {
+            if keeps_state(&e) {
+                tx.commit()?;
+            }
+            return Err(e);
+        };
+        tx.rollback()?;
+        let leave = self.leave_refused(&refused, wrapped)?;
+        self.fail("refused_join.opened")?;
+        let tx = Tx::begin(self.store())?;
+        let e = match self.join_once(&joining, wrapped, journal_as) {
+            Err(e) if Refusal::of(&e) == Some(why) => e,
+            Err(e) if !keeps_state(&e) => return Err(e),
+            _ => return Err(Error::Internal("a Welcome was refused, then not")),
+        };
+        if let Some(leave) = leave {
+            let msg_id = b64(&self.rng().array::<16>()?);
+            journal::record(
+                self.store(),
+                WELCOME_SCOPE,
+                // Of no group: deleting the one on record, which has the same
+                // id, must not take the leave with it.
+                &[],
+                key,
+                &joining.journal_hash(wrapped),
+                context,
+                &Stored::Refused { why, leave, msg_id },
+                self.now(),
+            )?;
+        }
+        self.fail("refused_join.before_commit")?;
+        tx.commit()?;
+        Err(e)
+    }
+
+    /// The leave proposal of the entry a refused Welcome gave this instance,
+    /// from the group it opens, of which nothing is kept; `None` if it
+    /// doesn't open, is in use, or can't be left. Only a store that couldn't
+    /// work ([`StoreFaults::outages`]) or roll back is an error: any other, a
+    /// panic in the MLS library or a group on record that doesn't read
+    /// included, would come again on every try, and hold the Welcome up for
+    /// nothing.
+    fn leave_refused(&self, refused: &Joining<'_>, wrapped: &[u8]) -> Result<Option<Vec<u8>>> {
+        let opening = Tx::begin(self.store())?;
+        let faults = self.store_faults();
+        let outages = faults.outages();
+        let leave = self.join_inner(refused, wrapped).and_then(|mut group| {
+            // Not `propose_leave`: it would open a transaction in this one.
+            guard(|| group.propose_leave_inner(self))
+        });
+        // As `join_inner` settles it: a store that failed under the proposal
+        // must not cost the leave.
+        let leave = self.settled(leave);
+        // Not left to the drop, which can't tell of a failure.
+        opening.rollback()?;
+        match leave {
+            Ok(leave) => Ok(Some(leave)),
+            Err(e) if faults.outages() != outages => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The Welcomes [`Client::join_journaled_or_leave`] refused whose leave
+    /// the caller hasn't recorded yet, oldest first. Each is consumed with
+    /// [`Client::journal_consume`] (no group id) once it has.
+    /// [`Client::journal_pending`] leaves them out: they joined nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`].
+    pub fn refused_joins(&self) -> Result<Vec<RefusedJoin>> {
+        let mut out = Vec::new();
+        for row in self.store().journal_pending()? {
+            out.extend(journal::refused(row)?);
+        }
+        Ok(out)
+    }
+
     /// Knocker side, SPEC §6.6.5: joins the group an approved knock created
     /// from its wrapped Welcome. Every check of §6.3 runs except the
     /// comparison with an `InviteMeta`, which these replace:
@@ -1050,52 +1197,75 @@ impl<S: Store> Client<S> {
         wrapped: &[u8],
         journal_as: Option<(&str, &[u8])>,
     ) -> Result<Journaled<Group>> {
-        let hash = joining.journal_hash(wrapped);
-        if let Some((key, _)) = journal_as
-            && let Some((row, _)) = journal::lookup(self.store(), WELCOME_SCOPE, key, Some(&hash))?
-        {
-            let group = self
-                .load_group(&row.group_id)?
-                .ok_or(Error::Internal("journalled group missing"))?;
-            if let Joining::Knock { expected, .. } = joining {
-                group.check_knock_replay(expected)?;
-            }
-            return Ok(Journaled {
-                value: group,
-                replayed: true,
-            });
+        if let Some(repeat) = self.join_repeat(joining, wrapped, journal_as)? {
+            return Ok(repeat);
         }
         let tx = Tx::begin(self.store())?;
-        match self.join_inner(joining, wrapped) {
-            Ok(group) => {
-                if let Some((key, context)) = journal_as {
-                    journal::record(
-                        self.store(),
-                        WELCOME_SCOPE,
-                        group.group_id(),
-                        key,
-                        &hash,
-                        context,
-                        &Stored::Joined,
-                        self.now(),
-                    )?;
-                }
-                self.fail("join.before_commit")?;
-                tx.commit()?;
-                Ok(Journaled {
-                    value: group,
-                    replayed: false,
-                })
-            }
-            Err(e) => {
-                // SPEC §6.3: a failed Welcome consumes the KeyPackage, so
-                // keep what OpenMLS did (unless the store itself failed).
-                if keeps_state(&e) {
-                    tx.commit()?;
-                }
-                Err(e)
-            }
+        let joined = self.join_once(joining, wrapped, journal_as);
+        // SPEC §6.3: a failed Welcome consumes the KeyPackage, so keep what
+        // OpenMLS did (unless the store itself failed).
+        if joined.as_ref().err().is_none_or(keeps_state) {
+            tx.commit()?;
         }
+        joined
+    }
+
+    /// What the journal holds of this Welcome: the group it joined, or the
+    /// error it was refused with.
+    fn join_repeat(
+        &self,
+        joining: &Joining<'_>,
+        wrapped: &[u8],
+        journal_as: Option<(&str, &[u8])>,
+    ) -> Result<Option<Journaled<Group>>> {
+        let Some((key, _)) = journal_as else {
+            return Ok(None);
+        };
+        let hash = joining.journal_hash(wrapped);
+        let Some((row, stored)) = journal::lookup(self.store(), WELCOME_SCOPE, key, Some(&hash))?
+        else {
+            return Ok(None);
+        };
+        if let Stored::Refused { why, .. } = stored {
+            return Err(why.error());
+        }
+        let group = self
+            .load_group(&row.group_id)?
+            .ok_or(Error::Internal("journalled group missing"))?;
+        if let Joining::Knock { expected, .. } = joining {
+            group.check_knock_replay(expected)?;
+        }
+        Ok(Some(Journaled {
+            value: group,
+            replayed: true,
+        }))
+    }
+
+    /// A first join and its journal entry, in the caller's transaction.
+    fn join_once(
+        &self,
+        joining: &Joining<'_>,
+        wrapped: &[u8],
+        journal_as: Option<(&str, &[u8])>,
+    ) -> Result<Journaled<Group>> {
+        let group = self.join_inner(joining, wrapped)?;
+        if let Some((key, context)) = journal_as {
+            journal::record(
+                self.store(),
+                WELCOME_SCOPE,
+                group.group_id(),
+                key,
+                &joining.journal_hash(wrapped),
+                context,
+                &Stored::Joined,
+                self.now(),
+            )?;
+        }
+        self.fail("join.before_commit")?;
+        Ok(Journaled {
+            value: group,
+            replayed: false,
+        })
     }
 
     /// Whether a join of the group is journalled and not consumed yet.
@@ -1119,19 +1289,26 @@ impl<S: Store> Client<S> {
         if created_by != rejoin.created_by {
             return Err(Error::RejoinMismatch("created_by"));
         }
-        if !rejoin.roster.iter().any(|m| m == inviter) {
-            return Err(Error::RejoinMismatch("inviter"));
-        }
-        // Not the epoch held: on a fork, that can be ahead of the group's.
+        // Before the inviter: that refusal sends a leave, and an older rejoin
+        // mustn't. Not the epoch held: on a fork, that can be ahead of the group's.
         if rejoin.joined_at.is_some_and(|at| epoch.as_u64() <= at) {
             return Err(Error::RejoinMismatch("epoch"));
         }
+        if !rejoin.roster.iter().any(|m| m == inviter) {
+            return Err(Error::RejoinMismatch("inviter"));
+        }
+        // Joined by another Welcome that the caller hasn't recorded yet, so it
+        // can't know: an older Welcome mustn't undo that one.
+        let held = MlsGroup::load(self.provider.storage(), gid).map_err(storage)?;
+        if held.is_some_and(|old| old.epoch() >= epoch) && self.join_pending(gid)? {
+            return Err(Error::GroupIdInUse);
+        }
+        self.delete_held(gid)
+    }
+
+    /// Deletes the state held for a group, if any, to join over it.
+    fn delete_held(&self, gid: &GroupId) -> Result<()> {
         if let Some(mut old) = MlsGroup::load(self.provider.storage(), gid).map_err(storage)? {
-            // Joined by another Welcome that the caller hasn't recorded yet,
-            // so it can't know: an older Welcome mustn't undo that one.
-            if old.epoch() >= epoch && self.join_pending(gid)? {
-                return Err(Error::GroupIdInUse);
-            }
             delete_mls_group(self, &mut old)?;
         }
         // The held group's own records go with it (its own commits, the
@@ -1150,6 +1327,9 @@ impl<S: Store> Client<S> {
     fn join_unsettled(&self, joining: &Joining<'_>, wrapped: &[u8]) -> Result<Group> {
         let welcome_bytes = match joining {
             Joining::Invite {
+                invite, expected, ..
+            }
+            | Joining::Refused {
                 invite, expected, ..
             } => {
                 if expected.invite_id != invite.id_b64() {
@@ -1174,22 +1354,7 @@ impl<S: Store> Client<S> {
                 secret.unwrap_welcome(wrapped)?
             }
         };
-        let msg = MlsMessageIn::tls_deserialize_exact(welcome_bytes.as_slice())
-            .map_err(|_| Error::Malformed("welcome"))?;
-        let MlsMessageBodyIn::Welcome(welcome) = msg.extract() else {
-            return Err(Error::UnexpectedMessage("not a Welcome"));
-        };
-        if welcome.ciphersuite() != CS {
-            return Err(Error::WrongCiphersuite);
-        }
-        // The only KEM ciphertexts outside the encryption: check them before
-        // OpenMLS decapsulates ours (SPEC §3.1).
-        check_welcome_kem_outputs(
-            welcome
-                .secrets()
-                .iter()
-                .filter_map(|s| s.tls_serialize_detached().ok()),
-        )?;
+        let welcome = parse_welcome(&welcome_bytes)?;
         guard(|| {
             let processed =
                 ProcessedWelcome::new_from_welcome(&self.provider, &join_config(), welcome)
@@ -1201,6 +1366,15 @@ impl<S: Store> Client<S> {
             // before anything is staged, created or replaced.
             let gid = processed.unverified_group_info().group_id().clone();
             let rejoin = joining.rejoin_of(&gid)?;
+            if let Joining::Refused { .. } = joining {
+                // Joined by another Welcome, which the caller hasn't recorded
+                // yet and so doesn't list: not a group to leave either.
+                if self.join_pending(&gid)? {
+                    return Err(Error::GroupIdInUse);
+                }
+                // The caller rolls this back.
+                self.delete_held(&gid)?;
+            }
             let group_info_exts = processed.unverified_group_info().extensions();
             check_group_info_extensions(group_info_exts)?;
             let tree = group_info_exts
@@ -1271,6 +1445,26 @@ impl<S: Store> Client<S> {
     }
 }
 
+/// The Welcome in unwrapped bytes, its KEM ciphertexts checked: the only ones
+/// outside the encryption, before OpenMLS decapsulates ours (SPEC §3.1).
+fn parse_welcome(bytes: &[u8]) -> Result<openmls::prelude::Welcome> {
+    let msg =
+        MlsMessageIn::tls_deserialize_exact(bytes).map_err(|_| Error::Malformed("welcome"))?;
+    let MlsMessageBodyIn::Welcome(welcome) = msg.extract() else {
+        return Err(Error::UnexpectedMessage("not a Welcome"));
+    };
+    if welcome.ciphersuite() != CS {
+        return Err(Error::WrongCiphersuite);
+    }
+    check_welcome_kem_outputs(
+        welcome
+            .secrets()
+            .iter()
+            .filter_map(|s| s.tls_serialize_detached().ok()),
+    )?;
+    Ok(welcome)
+}
+
 /// The group a join rejoins (SPEC §8, §9.1), as the caller last knew it. A
 /// Welcome for it must carry its id and creator
 /// (`ac_group_meta.created_by`, fixed for a group's life), and come from
@@ -1315,6 +1509,16 @@ enum Joining<'a> {
         /// The group this join rejoins, if it does (SPEC §8, §9.1).
         rejoin: Option<&'a Rejoin>,
     },
+    /// An invite's Welcome that was refused, opened to leave the group it is
+    /// for ([`Client::join_journaled_or_leave`]). It deletes what is held for
+    /// the same id, so it runs in a transaction that is rolled back.
+    Refused {
+        invite: &'a InviteSecret,
+        expected: &'a InviteMeta,
+        /// Group ids this instance is an active member of, in sync: never
+        /// opened.
+        in_use: &'a [Vec<u8>],
+    },
     /// An approved knock (SPEC §6.6.5): the listing knocked on, and when
     /// the knocker stops waiting.
     Knock {
@@ -1344,7 +1548,7 @@ impl Joining<'_> {
                 }
                 Ok(*rejoin)
             }
-            Joining::Knock { known, .. } => {
+            Joining::Knock { known, .. } | Joining::Refused { in_use: known, .. } => {
                 if known.iter().any(|k| k.as_slice() == gid.as_slice()) {
                     return Err(Error::GroupIdInUse);
                 }
@@ -1359,7 +1563,7 @@ impl Joining<'_> {
     /// join (whose hash is the Welcome's alone).
     fn journal_hash(&self, wrapped: &[u8]) -> String {
         match self {
-            Self::Invite { .. } => wire_hash(wrapped),
+            Self::Invite { .. } | Self::Refused { .. } => wire_hash(wrapped),
             Self::Knock {
                 secret, expected, ..
             } => {
@@ -1384,7 +1588,7 @@ impl Joining<'_> {
     /// checks that replace it. `epoch` is the Welcome's.
     fn check_context(&self, ctx: &GroupContextInfo, epoch: u64) -> Result<()> {
         match self {
-            Self::Invite { expected, .. } => {
+            Self::Invite { expected, .. } | Self::Refused { expected, .. } => {
                 if ctx.meta.name != expected.group_name || ctx.meta.purpose != expected.purpose {
                     return Err(Error::MetaMismatch);
                 }
@@ -3834,6 +4038,8 @@ mod group_mode_tests;
 mod knock_tests;
 #[cfg(test)]
 mod leaf_lifetime_tests;
+#[cfg(test)]
+mod refused_join_tests;
 #[cfg(test)]
 mod rejoin_tests;
 #[cfg(test)]

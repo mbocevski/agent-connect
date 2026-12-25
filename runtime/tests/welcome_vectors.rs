@@ -149,6 +149,7 @@ impl JoinerHost for Host<'_> {
         (key, context): (&str, &[u8]),
         known: &[Vec<u8>],
         rejoin: Option<&Rejoin>,
+        _: &[Vec<u8>], // the Python left no group again: not in its calls
     ) -> Result<Vec<u8>, CoreError> {
         let mut known: Vec<String> = known.iter().map(|g| b64(g)).collect();
         known.sort();
@@ -167,6 +168,10 @@ impl JoinerHost for Host<'_> {
             other => Err(scripted(other)),
         }
     }
+    fn refused_leave(&self, _: &str) -> Result<Option<Json>, Failure> {
+        Ok(None)
+    }
+    fn wake_outbox(&self) {}
     fn group_meta(&self, gid: &[u8]) -> Result<GroupMeta, CoreError> {
         self.call(json!(["core_meta", b64(gid)]));
         Ok(GroupMeta {

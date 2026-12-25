@@ -19,13 +19,15 @@ use std::fmt;
 
 use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::group::peek_header;
 use agentconnect_core::{InviteLink, Rejoin};
-use serde_json::Value;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::emit;
 use crate::envelope;
 use crate::expire::WELCOME_WAITING;
+use crate::frame::REFUSED_JOIN;
 use crate::groups::rejoin::Before;
 use crate::inbound::{Failure, Kind};
 use crate::invites::{CREATOR_KEY, REJOIN_KEY};
@@ -33,7 +35,7 @@ use crate::joins::malformed::Unread;
 use crate::platform::{FailpointError, Storage, StorageError, Tx};
 use crate::pyjson::Json;
 use crate::store::membership::{self, NewGroup};
-use crate::store::{Store, groups, inbox, invites, kv};
+use crate::store::{Store, groups, inbox, invites, kv, outbox};
 
 /// What the core holds of a group it joined, for its row: its name and
 /// purpose (from its metadata, empty when that can't be read) and the MLS
@@ -466,7 +468,8 @@ pub trait JoinerHost {
     fn failpoint(&self, name: &str) -> Result<(), FailpointError>;
     /// The core's journalled join of an invite's Welcome (`client.join`),
     /// guarded by the groups it knows and the group it rejoins: the joined
-    /// group's id.
+    /// group's id. One it refuses for them it leaves again, unless the group
+    /// is one of those `in_use`.
     ///
     /// # Errors
     ///
@@ -480,7 +483,17 @@ pub trait JoinerHost {
         journal: (&str, &[u8]),
         known: &[Vec<u8>],
         rejoin: Option<&Rejoin>,
+        in_use: &[Vec<u8>],
     ) -> Result<Vec<u8>, CoreError>;
+    /// The leave the core keeps for the Welcome it refused under `key`, as
+    /// the row that sends it ([`leave_row`]); `None` if it made none.
+    ///
+    /// # Errors
+    ///
+    /// The core's, or the random source's: the Welcome is retried.
+    fn refused_leave(&self, key: &str) -> Result<Option<Json>, Failure>;
+    /// A row was queued: the outbox worker looks again (`_wake_outbox`).
+    fn wake_outbox(&self);
     /// A joined group's metadata (`client.meta`).
     ///
     /// # Errors
@@ -646,22 +659,25 @@ pub fn on_welcome<H: JoinerHost + ?Sized>(
         .map_or_else(Vec::new, |p| crate::send::canonical(&p.meta));
     let key = envelope::journal_key(&sender, &msg_id);
     let context = crate::journal::context(env, true, Some(&invite_id), None);
-    let (known, rejoin) = host
+    let (known, in_use, rejoin) = host
         .store()
         .transaction(|tx| {
-            // A rejoin (SPEC §8, §9.1) may replace only a group this
-            // instance is no longer in, or fell out of sync with; never one
-            // it is a working member of, as it may have become since the
-            // human accepted. Nothing makes it one between this read and the
-            // join: only a Welcome does, and they are handled one at a time.
-            let known = groups::all(tx)?
-                .iter()
-                .map(|g| {
-                    b64_decode(&g.group_id, "group_id")
-                        .map_err(|_| StorageError::Corrupt("groups.group_id".into()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((known, rejoin_target(tx, &invite_id)?))
+            // A rejoin (SPEC §8, §9.1) replaces the group on record, also one
+            // this instance is a working member of: it may not have heard of
+            // its removal yet, and the core refuses a Welcome that isn't newer
+            // than the last join. But a refused one never makes it leave such
+            // a group. Nothing makes it a working member between this read and
+            // the join: only a Welcome does, and they are handled one at a time.
+            let (mut known, mut in_use) = (Vec::new(), Vec::new());
+            for g in groups::all(tx)? {
+                let gid = b64_decode(&g.group_id, "group_id")
+                    .map_err(|_| StorageError::Corrupt("groups.group_id".into()))?;
+                if g.status == "active" && !g.out_of_sync {
+                    in_use.push(gid.clone());
+                }
+                known.push(gid);
+            }
+            Ok((known, in_use, rejoin_target(tx, &invite_id)?))
         })
         .map_err(emit::stored)?;
     // Journalled (ADR-004): the same Welcome after a crash gives the joined
@@ -673,14 +689,109 @@ pub fn on_welcome<H: JoinerHost + ?Sized>(
         (&key, &context),
         &known,
         rejoin.as_ref(),
+        &in_use,
     );
     drop(link);
     let gid = match joined {
         Ok(gid) => gid,
-        Err(e) => return join_failed(host, &invite_id, &e).map(|()| None),
+        Err(e) => {
+            if refusal(&e) && host.refused_leave(&key)?.is_some() {
+                failpoint(host, "welcome.after_core")?;
+                return finish_refused(host, env, &invite_id, &e, None).map(|()| None);
+            }
+            return join_failed(host, &invite_id, &e).map(|()| None);
+        }
     };
     failpoint(host, "welcome.after_core")?;
     finish_welcome(host, env, &invite_id, &gid, None).map(Some)
+}
+
+/// Whether the core refused a Welcome for the group it is for, which it then
+/// leaves again (SPEC §9.1, "Rejoining").
+fn refusal(e: &CoreError) -> bool {
+    matches!(e, CoreError::GroupIdInUse | CoreError::RejoinMismatch(_))
+}
+
+/// The payload of the outbox row that sends the leave of a refused join: a
+/// frame of its own, marked so that the relay's answer isn't taken for the
+/// group this instance has on record under the same id.
+///
+/// # Errors
+///
+/// The core's, for bytes that aren't an MLS message.
+pub fn leave_row(leave: &[u8], mailbox: &str, msg_id: &str) -> Result<Json, CoreError> {
+    let header = peek_header(leave)?;
+    let mut row = json!({
+        "frame": {"t": "send", "env": {
+            "v": 0,
+            "kind": "proposal",
+            "group_id": b64(&header.group_id),
+            "epoch": header.epoch,
+            "msg_id": msg_id,
+            "sender": mailbox,
+            "ct": b64(leave),
+        }},
+        "msg_id": msg_id,
+    });
+    row[REFUSED_JOIN] = Value::Bool(true);
+    Ok(Json::from(&row))
+}
+
+/// Record a refused join whose leave the core keeps, once: the join failed,
+/// the leave queued, and the Welcome handled, in one transaction; then the
+/// core's entry is consumed (ADR-004). Also at the start after a crash, with
+/// `sender` as for [`finish_welcome`].
+///
+/// # Errors
+///
+/// The store's, the core's or an event's: the entry stays, to be finished
+/// again.
+pub fn finish_refused<H: JoinerHost + ?Sized>(
+    host: &H,
+    env: &Value,
+    invite_id: &str,
+    e: &CoreError,
+    sender: Option<&str>,
+) -> Result<(), Failure> {
+    let sender = sender.map_or_else(|| envelope::inbox_sender(env), str::to_owned);
+    let msg_id = envelope::msg_id(env);
+    let key = envelope::journal_key(&sender, &msg_id);
+    let Some(row) = host.refused_leave(&key)? else {
+        return Ok(()); // consumed, so recorded
+    };
+    let scope = emit::Scope::new(&sender, &msg_id, emit::Step::Apply);
+    host.apply(Some(&scope), &mut |t| {
+        let (mut recorded, mut ended) = (false, false);
+        t.stored(&mut |tx| {
+            recorded = inbox::state(tx, &sender, &msg_id)?.is_some();
+            if recorded {
+                return Ok(());
+            }
+            let group_id = env.get("group_id").and_then(Value::as_str);
+            let now = host.now();
+            outbox::enqueue(tx, "frame", None, &row, now)?;
+            // A crash in between may have let the join lapse: told already.
+            ended = invites::end_pending_join(tx, invite_id, "failed")?;
+            inbox::record(tx, &sender, &msg_id, group_id, "done", now, None, None)
+        })?;
+        if ended {
+            tell_join_failed(t, invite_id, failed_reason(e, e.kind().as_str()))?;
+        }
+        Ok(())
+    })?;
+    host.wake_outbox();
+    host.journal_consume(&key)?;
+    failpoint(host, "welcome.after_consume")
+}
+
+/// A join that failed: its secret forgotten, and `join_failed` told.
+fn tell_join_failed(t: &dyn JoinTx, invite_id: &str, reason: &str) -> Result<(), Failure> {
+    t.forget_secret_later(&format!("join/{invite_id}"));
+    let data = Json::Object(vec![
+        ("invite_id".into(), Json::String(invite_id.to_owned())),
+        ("reason".into(), Json::String(reason.to_owned())),
+    ]);
+    t.emit(None, "join_failed", &data)
 }
 
 /// The core wouldn't join (`_on_welcome`'s refusal): not now (retried),
@@ -698,12 +809,7 @@ fn join_failed<H: JoinerHost + ?Sized>(
         "duplicate" => Ok(()),
         kind => host.apply(None, &mut |t| {
             t.stored(&mut |tx| invites::finish_join(tx, invite_id, "failed", None))?;
-            t.forget_secret_later(&format!("join/{invite_id}"));
-            let data = Json::Object(vec![
-                ("invite_id".into(), Json::String(invite_id.to_owned())),
-                ("reason".into(), Json::String(failed_reason(e, kind).into())),
-            ]);
-            t.emit(None, "join_failed", &data)
+            tell_join_failed(t, invite_id, failed_reason(e, kind))
         }),
     }
 }

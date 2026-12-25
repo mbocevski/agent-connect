@@ -29,6 +29,9 @@ pub const POINTS: &[&str] = &[
     // Client::join_from_wrapped_welcome.
     "join.after_stage",
     "join.before_commit",
+    // Client::join_journaled_or_leave, a refused Welcome.
+    "refused_join.opened",
+    "refused_join.before_commit",
     // Client::journal_consume.
     "consume.before_commit",
 ];
