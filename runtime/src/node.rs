@@ -137,6 +137,8 @@ pub use deliveries::{DELIVERABLE_WAIT, deliverable_in};
 pub use flush::STOP_FLUSH;
 pub use send::Queued;
 pub use stopping::{STOP_GIVE_UP, STOP_WARN, StopWatch, step};
+#[cfg(feature = "native")]
+pub use stopping::{apart, unless_overdue};
 #[cfg(test)]
 pub(crate) mod test_support;
 mod tier;
@@ -1155,7 +1157,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// for a host that has waited for its own already.
     ///
     /// It returns only once everything has let go, however long that takes:
-    /// the host's [`StopWatch`] says when that is too long.
+    /// the host's [`StopWatch`] says when that is too long. It writes to the
+    /// store and closes it on the thread it is polled on, so a host with a
+    /// watch runs it on a thread of its own: a disk that doesn't answer blocks
+    /// that thread, and the watch must go on.
     pub async fn stop_within(&self, grace: Option<Duration>) {
         self.stop.send_replace(true);
         self.stop_step(step::STORE, Duration::ZERO);

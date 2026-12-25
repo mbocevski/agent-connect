@@ -179,3 +179,28 @@ async fn work_that_has_ended_is_not_named() {
     assert!(!w.overdue.is_finished(), "the stop has ended");
     assert!(lock(&w.node.stopping.names).is_empty());
 }
+
+/// A stop that blocks its thread is given back once it is overdue, and
+/// ends once it can; also on a runtime with a single worker.
+#[test]
+fn a_stop_that_blocks_is_given_back_once_overdue() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let (under_way, mut began) = watch::channel(false);
+    let (answer, disk) = std::sync::mpsc::channel::<()>();
+    let stop = apart(runtime.handle(), async move {
+        under_way.send_replace(true);
+        disk.recv().unwrap();
+    });
+    // Its watch, in a task of its own as `Node.stop` has it.
+    let watch = runtime.spawn(async move { began.wait_for(|b| *b).await.map(drop) });
+    let stop = runtime
+        .block_on(unless_overdue(stop, watch))
+        .expect("still blocked");
+    assert!(!stop.is_finished());
+    answer.send(()).unwrap();
+    let never = std::future::pending::<()>();
+    assert!(runtime.block_on(unless_overdue(stop, never)).is_none());
+}

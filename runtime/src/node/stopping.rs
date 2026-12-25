@@ -5,7 +5,8 @@
 //! handler or an adapter have a limit of their own, and the others wait for
 //! work that ends soon. Should one not end all the same (a storage call that
 //! blocks, say), the stop can't tell: it may be blocked in the store itself.
-//! So its host runs a [`StopWatch`] beside it, in a task of its own. The
+//! So its host runs a [`StopWatch`] beside it, in a task of its own, and the
+//! stop on a thread of its own ([`apart`]), which it may block. The
 //! watch cuts nothing short. The stop goes on, and keeps the data directory's
 //! lock for as long as anything may still write there.
 
@@ -202,6 +203,33 @@ impl<M: Timer> StopWatch<M> {
         } else {
             step.of.clone().unwrap_or_default()
         }
+    }
+}
+
+/// Run a stop on a thread of its own, which it may block: it does inside the
+/// store, for as long as the disk doesn't answer. On one of the runtime's
+/// workers it could keep its own watch from running, which that worker had
+/// just woken and no other may take.
+#[cfg(feature = "native")]
+pub fn apart(
+    runtime: &tokio::runtime::Handle,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let handle = runtime.clone();
+    runtime.spawn_blocking(move || handle.block_on(stop))
+}
+
+/// Wait for a stop that runs [`apart`]; gives it back once it is `overdue`,
+/// still running.
+#[cfg(feature = "native")]
+pub async fn unless_overdue<T>(
+    mut stop: tokio::task::JoinHandle<()>,
+    overdue: impl Future<Output = T>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    tokio::select! {
+        biased;
+        _ = &mut stop => None,
+        _ = overdue => Some(stop),
     }
 }
 

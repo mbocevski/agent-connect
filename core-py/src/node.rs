@@ -32,7 +32,7 @@ use agentconnect_runtime::data_dir::{DAEMON_DB, Holder, LockError};
 use agentconnect_runtime::delivery::{Adapter, Settings};
 use agentconnect_runtime::delivery_queue::ADAPTER_NAME;
 use agentconnect_runtime::identity::IdentityError;
-use agentconnect_runtime::node::{Node as RustNode, NodeError, Options, STOP_FLUSH, step};
+use agentconnect_runtime::node::{self, Node as RustNode, NodeError, Options, STOP_FLUSH, step};
 use agentconnect_runtime::platform::proxy::Env;
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, NativeTransport, Spawn, StorageError, TokioSpawn, TokioTimer,
@@ -1252,7 +1252,7 @@ impl Node {
         // A task of its own: a cancelled awaitable drops its future, and a
         // stop dropped part way would leave the workers running and the
         // data directory locked.
-        rt().spawn(async move {
+        node::apart(rt().handle(), async move {
             // The calls before anything they use: one ended part way still
             // has the node to let go of what it holds.
             calls.ended().await;
@@ -1580,6 +1580,10 @@ async fn stop_test_node(
     manual: Option<Arc<agentconnect_runtime::platform::ManualTimer>>,
     grace: Option<Duration>,
 ) {
+    // A step that blocks its thread as soon as the watch was told of it, as
+    // one inside the store does when the disk doesn't answer.
+    node.stop_step("a test's gate", Duration::ZERO);
+    drop_gate::wait();
     match manual {
         Some(manual) => manual.drive(stopped(node, grace), DRIVE_TICK).await,
         None => stopped(node, grace).await,
@@ -1611,23 +1615,15 @@ impl Drop for Node {
             Python::attach(|py| {
                 py.detach(|| {
                     #[cfg(feature = "test-hooks")]
-                    drop_gate::wait();
-                    #[cfg(feature = "test-hooks")]
-                    let mut stop = Box::pin(stop_test_node(node, manual, None));
+                    let stop = stop_test_node(node, manual, None);
                     #[cfg(not(feature = "test-hooks"))]
-                    let mut stop = Box::pin(stopped(node, None));
-                    let ended = rt().block_on(async {
-                        tokio::select! {
-                            biased;
-                            () = &mut stop => true,
-                            _ = overdue => false,
-                        }
-                    });
-                    if !ended {
+                    let stop = stopped(node, None);
+                    let stop = node::apart(rt().handle(), stop);
+                    if let Some(stop) = rt().block_on(node::unless_overdue(stop, overdue)) {
                         let boundary = boundary.take();
                         let stopping = crate::exit::stopping();
                         rt().spawn(async move {
-                            stop.await;
+                            let _ = stop.await;
                             closed(boundary).await;
                             drop(stopping);
                         });

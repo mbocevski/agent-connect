@@ -268,6 +268,47 @@ async def test_a_stop_cancelled_at_once_still_ends_the_calls(
         _interrupted(call)
 
 
+async def _ended(host: Host) -> None:
+    """An overdue stop has ended by itself."""
+    async with asyncio.timeout(PROMPT_SECS):
+        while True:
+            try:
+                await host.node.stop()
+                return
+            except ac.StopOverdueError:
+                await asyncio.sleep(0)
+
+
+async def test_a_stop_that_blocks_its_own_thread_says_so(
+    tmp_path: Path, relay: SilentRelay
+) -> None:
+    """As one does inside the store while the disk doesn't answer: the watch
+    was told of the step just before, and must run all the same."""
+    native = ac._native
+    data = tmp_path / "data"
+    host = Host(data, relay, test_clock=True)
+    native._arm_drop_gate_for_testing()
+    try:
+        stopping = asyncio.ensure_future(host.node.stop())
+        await asyncio.to_thread(_until_it_waits)
+        passed = 0
+        while not stopping.done():
+            assert passed < 1_000
+            host.node._advance_for_testing(1)
+            passed += 1
+            await asyncio.sleep(0)
+        assert passed >= 10
+        with pytest.raises(ac.StopOverdueError, match=r"for a test's gate; .* locked"):
+            await stopping
+        with pytest.raises(ac.DataDirLockedError):
+            Host(data, relay)
+    finally:
+        native._open_drop_gate_for_testing()
+    await _ended(host)
+    again = Host(data, relay)
+    await again.node.stop()
+
+
 async def test_a_stop_that_takes_far_too_long_says_so_and_keeps_the_directory_locked(
     tmp_path: Path, relay: SilentRelay, callers: ThreadPoolExecutor
 ) -> None:
@@ -297,13 +338,7 @@ async def test_a_stop_that_takes_far_too_long_says_so_and_keeps_the_directory_lo
     finally:
         native._open_drop_gate_for_testing()
     assert call.result(timeout=PROMPT_SECS) is not None
-    async with asyncio.timeout(PROMPT_SECS):  # it ends by itself now
-        while True:
-            try:
-                await host.node.stop()
-                break
-            except ac.StopOverdueError:  # until it has ended
-                await asyncio.sleep(0)
+    await _ended(host)
     again = Host(data, relay)
     await again.node.stop()
 
