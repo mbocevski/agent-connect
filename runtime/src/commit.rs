@@ -1251,6 +1251,15 @@ mod tests {
         assert_eq!(intent_kind(&Json::Null), "other");
     }
 
+    /// A core failure that may pass leaves the row for its next run; another
+    /// one ends it.
+    #[test]
+    fn a_row_goes_on_after_a_core_failure_only_if_it_may_pass() {
+        assert_eq!(core_stop(CoreError::Transient), Stop::Transient);
+        let other = CoreError::Other("forked".into());
+        assert_eq!(core_stop(other), Stop::Error("forked".into()));
+    }
+
     /// The core's commit reads as the binding's `commit_out` dict does:
     /// routing as `{"add": [...], "remove": [...]}`, keys in that order.
     #[test]

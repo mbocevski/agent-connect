@@ -192,6 +192,7 @@ mod tests {
         };
         run();
         for quiet in [
+            r"{}",
             r#"{"intent": {"type": "update"}}"#,
             r#"{"intent": {"type": "succession"}}"#,
             r#"{"intent": {"type": "remove"}, "undoes_join": true}"#,
@@ -202,7 +203,14 @@ mod tests {
         queue(r#"{"intent": {"type": "remove"}}"#, start);
         queue(r#"{"intent": {"type": "policy"}}"#, start + 100);
         run();
-        timer.advance(Duration::from_secs(599));
+        timer.advance(Duration::from_secs(539));
+        // A pass that fails is made again a minute later.
+        let rename = |sql: &str| node.stored(|tx| tx.execute(sql, &[])).unwrap();
+        rename("ALTER TABLE outbox RENAME TO out_of_reach");
+        node.wake_outbox();
+        run();
+        rename("ALTER TABLE out_of_reach RENAME TO outbox");
+        timer.advance(Duration::from_secs(60));
         run();
         assert_eq!(told(), [[]; 0] as [[SqlValue; 0]; 0]);
         timer.advance(Duration::from_secs(1));

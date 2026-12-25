@@ -2079,6 +2079,114 @@ mod tests {
         );
     }
 
+    /// The Add of the approval `r1`, refused by the relay and told as failed:
+    /// its row and envelope. It stands on another commit, so no joiner is
+    /// needed.
+    async fn refused_add(node: &Memory, peer: &mut Peer, group: &str) -> (i64, Value) {
+        let joiner = added_joiner(node, group, node.now_secs() + 3600);
+        node.outbox_stored(|tx| outbox::update(tx, joiner, None, Some("failed")))
+            .unwrap();
+        write(
+            node,
+            "UPDATE approvals SET status = 'failed', instance_id = 'jo-1'",
+        );
+        let (seq, env) = refused_row(node, peer, group, r#"{"type": "update"}"#).await;
+        let (row, _) = row_and_group(node, seq, group);
+        let mut payload = value(&row.payload);
+        payload["intent"] = json!({"type": "add", "request_id": "r1"});
+        payload["welcome"] = "d2VsY29tZQ".into();
+        node.outbox_stored(|tx| outbox::update(tx, seq, Some(&Json::from(&payload)), None))
+            .unwrap();
+        (seq, env)
+    }
+
+    /// An Add that lands after its failure was told lets the joiner in, if it
+    /// is still wanted. With its invite revoked meanwhile no Welcome goes out,
+    /// and the joiner is removed again.
+    #[tokio::test]
+    async fn a_joiner_whose_add_lands_late_gets_in_only_if_still_wanted() {
+        for revoked in [false, true] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let (seq, env) = refused_add(&node, &mut peer, &group).await;
+            if revoked {
+                write(&node, "UPDATE invites SET status = 'revoked'");
+            }
+            own_copy(&node, &group, &env).await;
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            let kinds: Vec<_> = sent.iter().map(|f| f["env"]["kind"].clone()).collect();
+            if revoked {
+                assert_eq!(ran, Ok(Ran::Failed("not_built".into())));
+                assert_eq!(kinds, Vec::<Value>::new());
+                assert_eq!(
+                    approval_and_removals(&node),
+                    ("failed".into(), vec![r#"["jo-1"]"#.into()])
+                );
+            } else {
+                assert_eq!(ran, Ok(Ran::Done));
+                assert_eq!(kinds, ["welcome_wrapped"]);
+                assert_eq!(approval_and_removals(&node), ("approved".into(), vec![]));
+            }
+        }
+    }
+
+    /// The same Add asked for again takes the refused one's commit over, its
+    /// Welcome included: another Welcome wouldn't open the group.
+    #[tokio::test]
+    async fn an_add_asked_for_again_goes_out_with_its_first_welcome() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let (first, env) = refused_add(&node, &mut peer, &group).await;
+        write(&node, "UPDATE approvals SET status = 'approving'");
+        let intent = json!({"type": "add", "request_id": "r1"}).to_string();
+        let seq = queue_commit(&node, &group, &intent);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["env"], env);
+        assert_eq!(sent[1]["env"]["ct"], "d2VsY29tZQ");
+        assert_eq!(text_state(&node, first), "failed");
+        assert_eq!(approval_and_removals(&node).0, "approved");
+    }
+
+    /// Knocks and successions tell their own ends.
+    #[tokio::test]
+    async fn a_late_landing_of_a_knock_or_a_succession_is_told_by_its_service() {
+        let (_dir, node, group, _peer) = connected().await;
+        let g = store_group(&node, &group);
+        for kind in ["knock_add", "succession"] {
+            let intent = Json::from(&json!({"type": kind}));
+            Committer::new(&node).change_landed(7, &g, &intent).unwrap();
+        }
+        let told = query(&node, "SELECT 1 FROM events WHERE type = 'change_landed'");
+        assert_eq!(told, Vec::<Vec<SqlValue>>::new());
+    }
+
+    /// This member's own leave takes the place of a refused commit.
+    #[tokio::test]
+    async fn a_leave_drops_the_refused_commit_first() {
+        use crate::groups::proposal::ProposalHost;
+        let (_dir, node, group, mut peer) = connected().await;
+        super::super::group_timer::tests::core_peer(&node, &group);
+        let (seq, _) = refused_row(&node, &mut peer, &group, r#"{"type": "update"}"#).await;
+        super::super::proposals::Proposer::new(&node)
+            .propose_leave(&group)
+            .unwrap();
+        assert_eq!(text_state(&node, seq), "failed");
+        assert_eq!(Committer::new(&node).has_pending_commit(&group), Ok(false));
+    }
+
+    /// A row that is gone can't be set aside, and one whose commit names no
+    /// epoch isn't kept waiting for it.
+    #[tokio::test]
+    async fn only_a_commit_that_can_still_merge_is_set_aside() {
+        let (_dir, node, group, _peer) = connected().await;
+        node.outbox_stored(|tx| outbox::set_refused(tx, 9_999, None))
+            .unwrap();
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        node.outbox_stored(|tx| outbox::set_refused(tx, seq, None))
+            .unwrap();
+        assert_eq!(text_state(&node, seq), "failed");
+    }
+
     /// Out of sync, or out of the group, nothing is left of it.
     #[tokio::test]
     async fn a_refused_commit_ends_with_the_group() {
