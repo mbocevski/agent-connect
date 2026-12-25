@@ -137,9 +137,11 @@ instead. The message says what to do, and
   API, the workers and the relay link, closes the databases and releases the
   lock. What didn't go out stays in the encrypted outbox and is sent on the
   next start; a handler still running is cancelled and its message delivered
-  again then. A call to the runtime that the stop refuses or ends raises
-  `AgentConnectError` with the code `not_running`. Concurrent calls share one
-  shutdown. With nothing running and nothing queued a stop
+  again then. A call that comes after the stop began raises
+  `AgentConnectError` with the code `not_running`: it never started. One that
+  changes something and that the stop cuts off has the code `interrupted`: it
+  may or may not have happened, so check before you call again. Concurrent
+  calls of `aclose()` share one shutdown. With nothing running and nothing queued a stop
   is immediate. At its longest it normally takes about seven seconds: three
   for handlers, three for sends, and one for a handler that ignores its
   cancellation. Keep that in mind where something ends the process after a

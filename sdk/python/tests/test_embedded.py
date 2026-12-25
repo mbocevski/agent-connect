@@ -10,7 +10,8 @@ import random
 import secrets
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal, override
+from types import SimpleNamespace
+from typing import Any, Literal, cast, override
 
 import pytest
 
@@ -34,6 +35,7 @@ from agentconnect_sdk.embedded import (
     ADAPTER_NAME,
     EmbeddedHost,
     StoredDeduper,
+    _Operations,
     default_data_dir,
 )
 from agentconnect_sdk.models import idempotency_key
@@ -443,3 +445,101 @@ def test_attach_is_the_daemon_client(isolated_env: None, data_dir: Path) -> None
     ac = AgentConnect.attach(data_dir=data_dir)
     assert ac.mode == "attach"
     assert ac.data_dir == data_dir
+
+
+# -- a call the stop cuts off --------------------------------------------------------
+
+LOOKUPS: dict[str, tuple[Any, ...]] = {"status": (), "list_groups": (), "group_info": ("g1",)}
+#: The operations with side effects: repeating one may do it twice.
+EFFECTS: dict[str, tuple[Any, ...]] = {
+    "create_group": ("Ops", ""),
+    "create_invite": ("g1", 1, 60),
+    "send": ("g1", {"body": {}}),
+    "leave": ("g1",),
+    "accept": ("https://relay.example.org/i/x", None),
+}
+
+
+class Ending:
+    """A runtime whose calls all end with ``error``."""
+
+    def __init__(self, error: Exception, *, running: bool) -> None:
+        self.error, self.running, self.agent = error, running, self
+
+    def __getattr__(self, _name: str) -> Any:
+        async def call(*_args: object, **_kw: object) -> dict[str, Any]:
+            raise self.error
+
+        return call
+
+
+async def ended(op: str, args: tuple[Any, ...], error: Exception, *, running: bool) -> Any:
+    host = SimpleNamespace(running=lambda: Ending(error, running=running))
+    with pytest.raises(AgentConnectError) as e:
+        await getattr(_Operations(cast("Any", host)), op)(*args)
+    assert type(e.value) is AgentConnectError
+    return e.value
+
+
+def test_every_operation_is_a_lookup_or_has_effects() -> None:
+    """An operation added to the SDK has to be put in one of the two."""
+    operations = {name for name in vars(_Operations) if not name.startswith("_")}
+    assert not LOOKUPS.keys() & EFFECTS.keys()
+    assert operations == LOOKUPS.keys() | EFFECTS.keys()
+
+
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("op", EFFECTS)
+async def test_an_operation_the_stop_cut_off_may_have_happened(op: str, running: bool) -> None:
+    """Whether the stop has finished by then or not."""
+    error = await ended(op, EFFECTS[op], ac.CallInterruptedError("cut"), running=running)
+    assert error.code == "interrupted"
+    assert "may or may not have happened" in error.message
+
+
+@pytest.mark.parametrize("op", LOOKUPS)
+async def test_a_lookup_the_stop_cut_off_is_not_running(op: str) -> None:
+    error = await ended(op, LOOKUPS[op], ac.CallInterruptedError("cut"), running=False)
+    assert error.code == "not_running"
+
+
+@pytest.mark.parametrize("op", EFFECTS | LOOKUPS)
+async def test_an_operation_that_never_started_is_not_running(op: str) -> None:
+    error = await ended(op, (EFFECTS | LOOKUPS)[op], RuntimeError("stopped"), running=False)
+    assert (error.code, error.message) == ("not_running", "stopped")
+
+
+async def test_an_invite_cut_off_by_the_agents_own_shutdown(tmp_path: Path) -> None:
+    """The relay has the request and never answers; then the agent stops."""
+    asked = asyncio.Event()
+
+    async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while line := await reader.readline():
+            if line.startswith(b"POST "):
+                asked.set()
+        writer.close()
+
+    relay = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = relay.sockets[0].getsockname()[1]
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[relay]\nurl = "ws://127.0.0.1:{port}"\nhost = "relay.example.org"\n'
+        '[daemon]\nkeystore = "file"\n',
+        encoding="utf-8",
+    )
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", config=config)
+    await agent.start()
+    try:
+        group = await agent.create_group("Trip")
+        invite = asyncio.ensure_future(group.invite())
+        await asyncio.wait_for(asked.wait(), 10)
+        assert not invite.done()
+    finally:
+        await agent.aclose()
+        relay.close()
+    with pytest.raises(AgentConnectError) as cut:
+        await invite
+    assert cut.value.code == "interrupted"
+    with pytest.raises(AgentConnectError) as late:
+        await group.invite()
+    assert late.value.code == "not_running"
