@@ -155,6 +155,47 @@ pub fn groups(tx: &dyn Tx, adapter: &str) -> Result<Vec<Option<String>>, Storage
     .collect()
 }
 
+/// How many events are queued for `adapter`, and the newest's `seq`; `None`
+/// if there are none. A `seq` is never used twice.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn left(tx: &dyn Tx, adapter: &str) -> Result<Option<(i64, i64)>, StorageError> {
+    let rows = tx.query(
+        "SELECT COUNT(*), MAX(seq) FROM adapter_events WHERE adapter = ? HAVING COUNT(*) > 0",
+        &[t(adapter)],
+    )?;
+    rows.first()
+        .map(|r| {
+            Ok((
+                int(&r[0], "adapter_events")?,
+                int(&r[1], "adapter_events.seq")?,
+            ))
+        })
+        .transpose()
+}
+
+/// How many events are queued for `adapter`, by group (`None`: no group).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn counts(tx: &dyn Tx, adapter: &str) -> Result<Vec<(Option<String>, i64)>, StorageError> {
+    tx.query(
+        "SELECT group_id, COUNT(*) FROM adapter_events WHERE adapter = ? GROUP BY group_id",
+        &[t(adapter)],
+    )?
+    .iter()
+    .map(|r| {
+        Ok((
+            opt_text(&r[0], "adapter_events.group_id")?,
+            int(&r[1], "adapter_events")?,
+        ))
+    })
+    .collect()
+}
+
 /// Take the queued item `seq` off the queue.
 ///
 /// # Errors

@@ -14,12 +14,16 @@ from typing import Any
 
 import pytest
 
+from agentconnect.identity import Seeded
 from agentconnect.keystore import DataDirLock
 from agentconnect.mcp.tools import HUMAN_ONLY_NOTE, UNTRUSTED_NOTE
+from agentconnect.runtime import Options
 from agentconnect.tokens import HUMAN_TOKEN_FILE
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node
 from agentconnect_harness.mcp import McpClient, McpInstance
+from agentconnect_sdk import AgentConnect
+from agentconnect_sdk.embedded import EmbeddedHost
 
 # An MCP server hosts its agent or attaches to one on the same machine: no
 # browser does either.
@@ -195,6 +199,46 @@ async def test_an_approved_message_is_returned_after_a_newer_one(
     assert sorted(seen) == ["held", "newer"]
     await bob.wait(lambda: bob.acks_settled)
     assert bodies(await bob.client.ok("agentconnect_wait", {"timeout_s": 0})) == []
+
+
+async def test_messages_a_session_left_are_told_when_the_directory_runs_embedded(
+    cluster: Cluster,
+) -> None:
+    """A session received a message and ended before a tool call returned it.
+    An embedded agent on that directory doesn't get it: the human is told how
+    many wait, once, and the status shows it, until a session reads them."""
+    alice, bob, gid = await joined_pair(cluster)
+    sent = await alice.client.ok("agentconnect_send", {"group": gid, "text": "left behind"})
+    await bob.wait(lambda: bob.inbox_state(alice.mailbox, sent["msg_id"]) == "done")
+    await bob.stop()
+    config = bob.config.with_overrides(default_adapter="none", adapters=())
+
+    async def embedded() -> tuple[str, list[dict[str, Any]]]:
+        options = Options(testing=Seeded(cluster.rng.getrandbits(63)))
+        host = EmbeddedHost(config, clock=cluster.clock, options=options, flush=0)
+        async with AgentConnect.hosted(host):
+            code, status = await asyncio.to_thread(human_cli, bob, "status")
+            assert code == 0, status
+            code, out = await asyncio.to_thread(human_cli, bob, "events", "--json")
+            assert code == 0, out
+            code, explained = await asyncio.to_thread(human_cli, bob, "events")
+            assert code == 0, explained
+        assert "    1 message(s) that no MCP session has read" in explained
+        events = [json.loads(line) for line in out.splitlines()]
+        return status, [e["data"] for e in events if e["type"] == "queue_unserved"]
+
+    for start in range(2):
+        status, told = await embedded()
+        assert "mcp queue    1 message(s)" in status, start
+        assert told == [{"messages": 1}], start
+    await bob.start()
+    assert "mcp queue" not in (await asyncio.to_thread(human_cli, bob, "status"))[1]
+    assert bodies(await bob.client.ok("agentconnect_wait", {"timeout_s": 0})) == ["left behind"]
+    await bob.wait(lambda: bob.acks_settled)
+    await bob.stop()
+    status, told = await embedded()
+    assert "mcp queue" not in status
+    assert told == [{"messages": 1}]
 
 
 async def test_ending_a_session_lets_queued_sends_go_out(cluster: Cluster) -> None:

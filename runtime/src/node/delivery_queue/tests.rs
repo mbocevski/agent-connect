@@ -16,7 +16,8 @@ use crate::delivery_queue::{
     ADAPTER_NAME, Ask, Batch, HOLDER_KEEP_SECS, LEASE_SECS, MAX_BATCH, MAX_WAIT_SECS, QUEUE_KEEP,
     Taken,
 };
-use crate::node::test_support::node_on;
+use crate::node::api::Caller;
+use crate::node::test_support::{node_on, open_at};
 use crate::platform::{FakeClock, ManualTimer, NativeTransport, SqlValue};
 use crate::pyjson::Json;
 
@@ -1092,4 +1093,173 @@ async fn a_store_that_fails_fails_the_take() {
         let taken = queue.take(&Ask::default(), std::future::pending()).await;
         assert_eq!(taken.unwrap_err().to_string(), failure().to_string());
     }
+}
+
+/// Starts `node`'s adapters: its queue, or none.
+fn start_with(node: &Arc<TestNode>, queue: bool) {
+    let spawn: Arc<dyn crate::platform::Spawn> = Arc::new(crate::platform::TokioSpawn::new(
+        tokio::runtime::Handle::current(),
+    ));
+    let adapters: Vec<Arc<dyn Adapter>> = if queue {
+        vec![node.delivery_queue()]
+    } else {
+        Vec::new()
+    };
+    node.start_adapters(
+        adapters,
+        crate::delivery::Settings::default(),
+        Vec::new(),
+        &spawn,
+    )
+    .unwrap();
+}
+
+/// The data of each `queue_unserved` told, and whether the agent sees it.
+fn told(node: &TestNode) -> Vec<(String, bool)> {
+    query(
+        node,
+        "SELECT data, agent_seq IS NOT NULL FROM events WHERE type = 'queue_unserved' ORDER BY seq",
+    )
+    .iter()
+    .map(|r| (text(&r[0]), int(&r[1]) != 0))
+    .collect()
+}
+
+/// `mcp_queue_unread` in the status, as the agent and the human read it.
+fn unread(node: &TestNode) -> [Value; 2] {
+    let proof = crate::tokens::HumanDigest::for_tests("human token");
+    let human = proof.admit("human token").unwrap();
+    [Caller::Agent, Caller::Human(human)].map(|caller| {
+        let status = Value::from(&node.status(&caller).unwrap());
+        status.get("mcp_queue_unread").cloned().unwrap_or_default()
+    })
+}
+
+/// The agent's status has no number for messages of a group kept from it,
+/// or of one that is gone; the human's has it for each.
+#[tokio::test(flavor = "current_thread")]
+async fn the_agent_isnt_told_of_messages_left_in_a_group_hidden_from_it() {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (_dir, node, _) = node_on(clock, timer);
+    let node = Arc::new(node);
+    put(&node, &node.delivery_queue(), 1, "ac:v0:peer", "p1").await;
+    start_with(&node, false);
+    // The store the tests start from has the group.
+    let known = query(&node, "SELECT group_id FROM groups");
+    assert!(known.iter().any(|r| text(&r[0]) == GROUP));
+    for (change, agent) in [
+        ("UPDATE groups SET hidden = 0, tier = 0", json!(1)),
+        ("UPDATE groups SET hidden = 1, tier = 0", Value::Null),
+        ("UPDATE groups SET hidden = 0, tier = 1", Value::Null),
+        ("UPDATE groups SET hidden = 1, tier = 1", Value::Null),
+        ("DELETE FROM groups", Value::Null),
+    ] {
+        in_store(&node, &mut |tx| {
+            let sql = format!("{change} WHERE group_id = ?");
+            tx.execute(&sql, &[SqlValue::Text(GROUP.into())]).map(drop)
+        })
+        .unwrap();
+        assert_eq!(unread(&node), [agent, json!(1)], "{change}");
+    }
+    node.stop().await;
+}
+
+/// Messages an MCP session left in the queue are told to the human, by
+/// their number alone, when the directory next runs without the queue:
+/// once, however often it starts, and again only when more were left. The
+/// status has the number for as long as they wait and nothing serves them.
+#[tokio::test(flavor = "current_thread")]
+async fn messages_left_in_the_queue_are_told_once_when_nothing_serves_it() {
+    let start = 1_735_689_600;
+    let clock = Arc::new(FakeClock::new(Duration::from_secs(start)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, _) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+    let mut node = Some(Arc::new(node));
+    let one = (r#"{"messages": 1}"#.to_owned(), false);
+    let three = (r#"{"messages": 3}"#.to_owned(), false);
+    // (serves the queue, messages left meanwhile, told so far, the status)
+    let runs = [
+        (true, 1..2, vec![], Value::Null),
+        (false, 0..0, vec![one.clone()], json!(1)),
+        (false, 0..0, vec![one.clone()], json!(1)),
+        (true, 2..4, vec![one.clone()], Value::Null),
+        (false, 0..0, vec![one.clone(), three.clone()], json!(3)),
+        (false, 0..0, vec![one.clone(), three.clone()], json!(3)),
+    ];
+    for (n, (serves, left, events, status)) in runs.into_iter().enumerate() {
+        let run = node.take().unwrap_or_else(|| {
+            Arc::new(open_at(dir.path(), Arc::clone(&clock), Arc::clone(&timer)).unwrap())
+        });
+        start_with(&run, serves);
+        for m in left {
+            put(&run, &run.delivery_queue(), m, "ac:v0:peer", "p1").await;
+        }
+        assert_eq!(told(&run), events, "run {n}");
+        assert_eq!(unread(&run), [status.clone(), status], "run {n}");
+        run.stop().await;
+    }
+    // A session reads them: nothing is left to tell, or to show.
+    let run = Arc::new(open_at(dir.path(), Arc::clone(&clock), Arc::clone(&timer)).unwrap());
+    start_with(&run, true);
+    let queue = run.delivery_queue();
+    let all = Ask {
+        limit: MAX_BATCH,
+        ..Ask::default()
+    };
+    let batch = queue.take(&all, std::future::pending()).await.unwrap();
+    let ids: Vec<i64> = batch.items.iter().map(|i| i.delivery_id).collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(queue.ack(&batch.lease, &ids).unwrap(), ids);
+    run.stop().await;
+    let run = Arc::new(open_at(dir.path(), clock, timer).unwrap());
+    start_with(&run, false);
+    assert_eq!(told(&run), [one, three]);
+    assert_eq!(unread(&run), [Value::Null, Value::Null]);
+    run.stop().await;
+}
+
+/// A notice that can't be recorded isn't remembered as told: the start goes
+/// on, and the next one tells it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_notice_that_isnt_recorded_is_told_at_the_next_start() {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, _) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+    let node = Arc::new(node);
+    put(&node, &node.delivery_queue(), 1, "ac:v0:peer", "p1").await;
+    in_store(&node, &mut |tx| {
+        tx.execute(
+            "CREATE TRIGGER refuse BEFORE INSERT ON events \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            &[],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    start_with(&node, false);
+    assert_eq!(told(&node), []);
+    in_store(&node, &mut |tx| {
+        tx.execute("DROP TRIGGER refuse", &[]).map(drop)
+    })
+    .unwrap();
+    node.stop().await;
+    drop(node);
+    let node = Arc::new(open_at(dir.path(), clock, timer).unwrap());
+    start_with(&node, false);
+    let one = (r#"{"messages": 1}"#.to_owned(), false);
+    assert_eq!(told(&node), std::slice::from_ref(&one));
+    // What was told can't be read: it is written anew, not told twice.
+    in_store(&node, &mut |tx| {
+        crate::store::kv::set(tx, "queue/unserved_told", "?")
+    })
+    .unwrap();
+    node.announce_unserved_queue();
+    assert_eq!(told(&node), [one]);
+    let kept = query(
+        &node,
+        "SELECT value FROM kv WHERE key = 'queue/unserved_told'",
+    );
+    assert_eq!(text(&kept[0][0]), "1");
+    node.stop().await;
 }

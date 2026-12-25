@@ -394,7 +394,7 @@ agentconnect version [OPTIONS]
 
 ### `agentconnect status`
 
-Show the running daemon's status (reads the local API), with a warning when it has been offline for days: the relay keeps a mailbox for 7.
+Show the running daemon's status (reads the local API), with a warning when it has been offline for days: the relay keeps a mailbox for 7. Says so too when an MCP session left messages that this runtime doesn't deliver.
 
 ```text
 agentconnect status [OPTIONS]
@@ -552,7 +552,7 @@ agentconnect send [OPTIONS] GROUP TEXT
 
 ### `agentconnect events`
 
-Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Without --json it explains the events about who holds a role in a group and about a removal that failed. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
+Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Without --json it explains the events about who holds a role in a group, about a removal that failed and about messages an MCP session left. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
 
 ```text
 agentconnect events [OPTIONS]

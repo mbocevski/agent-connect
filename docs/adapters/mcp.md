@@ -323,6 +323,21 @@ what to do, and [cli.md](../cli.md#a-start-the-keystore-refuses) lists the cases
   supervisor restarts them, and the session attaches again when they are
   back.
 
+## Messages a session left
+
+A message that a session received and no tool call returned stays in the delivery
+queue. Only an MCP session, or a daemon with `"mcp"` in `daemon.adapters`, serves
+that queue. If the data directory next runs in another way, as an embedded agent
+for example, these messages aren't delivered there, and they stay until a session
+reads them.
+
+The human hears of it at the start (`queue_unserved`, with the number of
+messages), once: another start tells it again only if a session has left newer
+messages since. `agentconnect status` shows the number for as long as they wait.
+To read them, stop the other runtime, start an MCP session on the same directory
+and call `agentconnect_wait` with `addressed_only` set to `false` until it
+returns none.
+
 ## Lifecycle and logs
 
 The server stops on stdin EOF (the agent tool ended the session) or SIGTERM

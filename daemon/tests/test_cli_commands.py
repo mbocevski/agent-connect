@@ -2008,7 +2008,13 @@ def test_status_shows_held_messages(held: Fake) -> None:
         "pending_approvals": 0,
         "held_messages": 2,
     }
-    assert "2 message(s) waiting for approval" in held.run("status").stdout
+    shown = held.run("status").stdout
+    assert "2 message(s) waiting for approval" in shown
+    assert "mcp queue" not in shown
+    held.routes["GET /v0/status"] |= {"mcp_queue_unread": 3}
+    shown = held.run("status").stdout
+    assert "mcp queue    3 message(s) that no MCP session has read" in shown
+    assert "addressed_only=false" in shown
 
 
 # -- review regressions: the preview shows everything, peer text prints safely -----
