@@ -466,9 +466,10 @@ pub trait JoinerHost {
     ///
     /// The failpoint's.
     fn failpoint(&self, name: &str) -> Result<(), FailpointError>;
-    /// The commits and proposals of the group `gid` that the core processed and
-    /// whose effects aren't recorded yet: the sender and id of each. A join
-    /// recorded now replaces what they would change.
+    /// The commits and proposals of the group `gid`, this instance's own
+    /// commits included, that the core processed and whose effects aren't
+    /// recorded yet: the sender and id of each. A join recorded now replaces
+    /// what they would change.
     ///
     /// # Errors
     ///

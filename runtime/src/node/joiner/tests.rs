@@ -2218,6 +2218,46 @@ async fn a_removal_recorded_late_doesnt_undo_the_rejoin() {
     }
 }
 
+/// The core confirmed the node's own commit, but the node couldn't record it
+/// before it was removed and recorded its rejoin. It belongs to the old
+/// membership: the replay tells nothing of it.
+#[tokio::test]
+async fn an_own_commit_recorded_late_changes_nothing_after_the_rejoin() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    in_the_group_once(&w, &mut ann, "out_of_sync");
+    let invite = rejoins(&w, &ann);
+    {
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        let gid = ann.group.group_id().to_vec();
+        let mut group = core.load_group(&gid).unwrap().unwrap();
+        let epoch = group.epoch();
+        let out = group.update(&core).unwrap();
+        let mailbox = core.instance().mailbox_id().clone();
+        let env = json!({"v": 0, "kind": "commit", "msg_id": named_id("own"),
+            "sender": mailbox, "group_id": ann.group_id(), "epoch": epoch,
+            "ct": b64(&out.commit)});
+        let key = crate::envelope::journal_key(&mailbox, &named_id("own"));
+        let context = crate::journal::context(&env, false, None, None);
+        group
+            .confirm_pending_commit_journaled(&core, &out.msg_id, &key, &context)
+            .unwrap();
+        ann.group.process(&ann.client, &out.commit).unwrap();
+    }
+    assert_eq!(journal_pending(&w.node), 1);
+
+    for frame in &the_add(&w, &mut ann, &invite) {
+        take(&w, frame);
+    }
+    all_arrived(&w, &ann, "rejoined");
+    let told = events(&w.node, "epoch_changed");
+    take(&w, &json!({"t": crate::inbound::REPLAY_JOURNAL}));
+    assert_eq!(events(&w.node, "epoch_changed"), told);
+    assert_eq!(journal_pending(&w.node), 0);
+    all_arrived(&w, &ann, "still");
+}
+
 /// For a group on record as left or removed nothing is acked to make room:
 /// past the bound the relay keeps it, as for a first join.
 #[tokio::test]

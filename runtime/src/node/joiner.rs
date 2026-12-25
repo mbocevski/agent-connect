@@ -145,15 +145,11 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
         let pending = self.node.journal_pending().map_err(storage)?;
         let of_group = pending.iter().filter(|e| !e.welcome && e.group_id == gid);
         let changes = of_group.filter(|e| !matches!(e.event, Some(Event::Application(_))));
-        let from_relay = changes.filter_map(|e| match step(&e.key, &e.context, false) {
-            Step::Message {
-                env,
-                from_relay: true,
-                ..
-            } => Some(Value::Object(env)),
+        let envs = changes.filter_map(|e| match step(&e.key, &e.context, false) {
+            Step::Message { env, .. } => Some(Value::Object(env)),
             _ => None,
         });
-        Ok(from_relay
+        Ok(envs
             .map(|env| (envelope::inbox_sender(&env), envelope::msg_id(&env)))
             .collect())
     }
