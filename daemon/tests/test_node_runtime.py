@@ -22,8 +22,15 @@ from agentconnect.adapters import build_adapters
 from agentconnect.apiclient import ApiClient
 from agentconnect.clock import FakeClock, SystemClock
 from agentconnect.config import ADAPTER_NAMES, Config, ConfigError
+from agentconnect.daemon import serve
 from agentconnect.identity import Seeded
-from agentconnect.keystore import DataDirLock, FileKeystore, SchemaTooNewError, SchemaTooOldError
+from agentconnect.keystore import (
+    DataDirLock,
+    FileKeystore,
+    SchemaTooNewError,
+    SchemaTooOldError,
+    write_private,
+)
 from agentconnect.runtime import DataDirLockedError, IsolationError, Options
 from agentconnect.runtime.node import AgentApi, ApiError, Runtime
 from agentconnect.tokens import HUMAN_TOKEN_FILE
@@ -435,3 +442,61 @@ async def test_the_socket_answers_as_the_api_in_process(config: Config, options:
         with pytest.raises(ApiError) as e:
             await rt.agent.leave("nope")
         assert (e.value.status, e.value.code) == (404, "not_found")
+
+
+@pytest.fixture
+def with_secrets(config: Config, sockdir: Path) -> Config:
+    """The adapters that keep a secret file of their own. The restricted
+    webhook needs the separate-OS-user mode (test_restricted_endpoints.py)."""
+    return config.with_overrides(
+        adapters=("webhook",),
+        webhook_url="http://127.0.0.1:1/hook",
+        a2a_facade_socket=sockdir / "facade.sock",
+    )
+
+
+async def test_a_start_removes_what_a_crash_left_of_the_adapters_secrets(
+    with_secrets: Config, options: Options, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each file is left as ``write_private`` leaves it when the process dies
+    before the rename. The start makes the secrets themselves."""
+    data = with_secrets.data_dir
+    names = ("webhook-secret", "restricted-webhook-secret", "a2a-facade-token")
+    with monkeypatch.context() as cut:
+        cut.setattr("os.replace", lambda *_: None)
+        for name in names:
+            write_private(data / name, b"left by a crash")
+    left = sorted(p.name for p in data.iterdir())
+    assert len(left) == len(names)
+    async with made(with_secrets, options, *build_adapters(with_secrets, FakeClock())):
+        there = {p.name for p in data.iterdir()}
+        assert not there & set(left)
+        assert there >= {"webhook-secret", "a2a-facade-token"}
+
+
+async def test_a_daemon_refused_by_the_lock_touches_no_secret(with_secrets: Config) -> None:
+    """The one that runs may be writing them. Regression: the second daemon
+    made the webhook secrets before it was refused, and could so replace the
+    ones the first had just made."""
+    lock = DataDirLock(with_secrets.data_dir)
+    try:
+        write_private(with_secrets.data_dir / ".webhook-secret.a1b2c3d4.tmp", b"being written")
+        before = sorted(p.name for p in with_secrets.data_dir.iterdir())
+        with pytest.raises(DataDirLockedError):
+            await serve(with_secrets)
+        assert sorted(p.name for p in with_secrets.data_dir.iterdir()) == before
+    finally:
+        lock.release()
+
+
+async def test_a_webhook_secret_others_can_read_stops_the_start(
+    with_secrets: Config, options: Options
+) -> None:
+    """Refused as a token file is, and everything is released."""
+    secret = with_secrets.data_dir / "webhook-secret"
+    write_private(secret, b"x")
+    secret.chmod(0o644)
+    rt = made(with_secrets, options, *build_adapters(with_secrets, FakeClock()))
+    with pytest.raises(PermissionError, match="webhook-secret"):
+        await rt.start()
+    DataDirLock(with_secrets.data_dir).release()

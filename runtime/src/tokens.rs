@@ -281,9 +281,9 @@ fn load_token(
 }
 
 /// Remove from the data directory `dir` what a crash left while
-/// [`write_private`] wrote a token or a file of the local API's certificate:
-/// its temporary files, whatever process id they are named after. What can't
-/// be removed is logged by its kind and tried again at the next start.
+/// [`write_private`] wrote a token or a file of the local API's certificate,
+/// or the Python adapters a secret of theirs (`keystore.write_private`): the
+/// temporary files, whatever process wrote them. What can't be removed is logged by its kind and tried again at the next start.
 ///
 /// Call it holding the data directory's lock, before anything is written.
 #[cfg(feature = "native")]
@@ -299,9 +299,19 @@ pub(crate) fn remove_leftovers(dir: &std::path::Path) {
         KEY_FILE,
         FINGERPRINT_FILE,
     ];
+    // The Python's `webhook.SECRET_FILE`, `webhook.RESTRICTED_SECRET_FILE` and
+    // `a2a_adapter.adapter.FACADE_TOKEN_FILE`, written once the adapters
+    // start: under the lock as well.
+    const BY_ADAPTERS: [&str; 3] = [
+        "webhook-secret",
+        "restricted-webhook-secret",
+        "a2a-facade-token",
+    ];
     let ours = |file: &str| {
-        leftovers::parts(file)
-            .is_some_and(|(name, run)| WRITTEN.contains(&name) && leftovers::is_pid(run))
+        leftovers::parts(file).is_some_and(|(name, run)| {
+            (WRITTEN.contains(&name) && leftovers::is_pid(run))
+                || (BY_ADAPTERS.contains(&name) && leftovers::is_random(run))
+        })
     };
     leftovers::remove(dir, ours, |e| {
         tracing::warn!(error = ?e.kind(), "token_leftovers_not_removed");
@@ -557,7 +567,7 @@ mod tests {
     /// at a name that matches.
     #[cfg(feature = "native")]
     #[test]
-    fn only_the_token_and_certificate_files_own_temporary_files_are_removed() {
+    fn only_the_secret_files_own_temporary_files_are_removed() {
         let dir = tempfile::tempdir().unwrap();
         let others = [
             "api-token",
@@ -578,6 +588,15 @@ mod tests {
             ".notes.12.tmp",
             ".12.tmp",
             "..12.tmp",
+            "webhook-secret",
+            ".webhook-secret.12.tmp",
+            ".webhook-secret.a1b2c3d.tmp",
+            ".webhook-secret.a1b2c3d4e.tmp",
+            ".webhook-secret.A1b2c3d4.tmp",
+            ".webhook-secret.a1b2-3d4.tmp",
+            ".webhook-secret.a1b2c3d4",
+            ".webhook-secret2.a1b2c3d4.tmp",
+            ".a2a-facade-token.old.a1b2c3d4.tmp",
         ];
         for name in others {
             std::fs::write(dir.path().join(name), b"x").unwrap();
@@ -585,6 +604,8 @@ mod tests {
         let elsewhere = dir.path().join("elsewhere");
         std::fs::write(&elsewhere, b"untouched").unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.path().join(".api-token.1.tmp")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(".webhook-secret.link_1_2.tmp"))
+            .unwrap();
         std::fs::create_dir(dir.path().join(".api-token.2.tmp")).unwrap();
         let kept = names(dir.path());
         let all = [
@@ -595,6 +616,10 @@ mod tests {
             ".api-tls.crt.3.tmp",
             ".api-tls.key.3.tmp",
             ".api-tls.sha256.3.tmp",
+            ".webhook-secret.a1b2c3d4.tmp",
+            ".webhook-secret.12345678.tmp",
+            ".restricted-webhook-secret.________.tmp",
+            ".a2a-facade-token.abcdefgh.tmp",
         ];
         for name in all {
             std::fs::write(dir.path().join(name), b"left by a crash").unwrap();

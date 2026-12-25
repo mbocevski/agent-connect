@@ -8,6 +8,7 @@ import os
 import pwd
 import random
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -37,7 +38,7 @@ def test_the_restricted_webhook_needs_the_tiers_users(tmp_path: Path) -> None:
         load_config(path, environ={}, data_dir=tmp_path / "d", relay_url="ws://127.0.0.1:1")
 
 
-def test_a_restricted_webhook_is_its_own_adapter(tmp_path: Path) -> None:
+async def test_a_restricted_webhook_is_its_own_adapter(tmp_path: Path) -> None:
     cfg = _config(tmp_path, webhook_restricted_socket=tmp_path / "hook.sock")
     (tmp_path / "data").mkdir(mode=0o700)
     built = build_adapters(cfg, FakeClock())
@@ -45,6 +46,7 @@ def test_a_restricted_webhook_is_its_own_adapter(tmp_path: Path) -> None:
     assert [a.name for a in restricted] == ["restricted-webhook"]
     assert isinstance(restricted[0], WebhookAdapter)
     secret = tmp_path / "data" / RESTRICTED_SECRET_FILE
+    await restricted[0].on_outbound(AsyncMock())
     assert secret.stat().st_mode & 0o777 == 0o600
 
 

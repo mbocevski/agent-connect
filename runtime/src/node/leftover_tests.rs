@@ -1,5 +1,5 @@
-//! What a crash left while a token, or the local API's certificate, was
-//! written goes at the next start, once the data directory's lock is held.
+//! What a crash left while a token, a webhook secret or the local API's
+//! certificate was written goes at the next start, once the data directory's lock is held.
 
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ async fn a_start_removes_what_a_crash_left_but_not_another_runtimes_files() {
         format!(".api-tls.key.{own}.tmp"),
         ".human-token.1.tmp".to_owned(),
         ".api-tls.key.1.tmp".to_owned(),
+        ".webhook-secret.a1b2c3d4.tmp".to_owned(),
+        ".a2a-facade-token.a1b2c3d4.tmp".to_owned(),
     ];
     let leave = || {
         for name in &left {

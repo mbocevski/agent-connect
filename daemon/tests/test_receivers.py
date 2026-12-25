@@ -17,6 +17,7 @@ import ssl
 import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -180,6 +181,7 @@ async def test_the_daemon_delivers_to_the_configured_socket(short_dir: Path) -> 
     cfg = _config(short_dir, adapters=("webhook",), webhook_socket=receiver.path)
     (adapter,) = build_adapters(cfg, FakeClock())
     assert isinstance(adapter, WebhookAdapter)
+    await adapter.on_outbound(AsyncMock())
     assert await adapter.deliver(GROUP, SENDER, ["*"], delivery()) is DeliveryResult.ACK
     assert DELIVERY_TEXT.encode() in receiver.done()[0]
     await adapter.close()
@@ -217,6 +219,7 @@ async def test_the_configured_socket_is_checked(
     )
     (adapter,) = build_adapters(cfg, FakeClock())
     assert isinstance(adapter, WebhookAdapter)
+    await adapter.on_outbound(AsyncMock())
     assert await adapter.deliver(GROUP, SENDER, ["*"], delivery()) is DeliveryResult.RETRY
     assert receiver.done() == [b""]
     await adapter.close()

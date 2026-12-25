@@ -22,7 +22,9 @@ callback_url = "http://127.0.0.1:8808/"
 ```
 
 On first start the daemon creates `webhook-secret` (mode 0600) in its data
-directory. The SDK reads it from there. The secret signs requests; it gives no
+directory. If it is killed while it writes the file, the next start removes the
+temporary file (`.webhook-secret.<8 characters>.tmp`) that was left. The SDK
+reads the secret from there. The secret signs requests; it gives no
 access to the daemon. To rotate it, delete the file and restart the daemon,
 then restart the receiver.
 

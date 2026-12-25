@@ -42,6 +42,15 @@ pub(crate) fn is_pid(text: &str) -> bool {
     text.parse::<u32>().is_ok_and(|n| n.to_string() == text)
 }
 
+/// Whether `run` is the 8 characters of `a-z0-9_` that the Python's
+/// `keystore.write_private` gets from `tempfile.mkstemp`.
+pub(crate) fn is_random(run: &str) -> bool {
+    run.len() == 8
+        && run
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
 /// Whether `run` is `<pid>-<n>`, `n` a counter in that process.
 pub(crate) fn is_numbered(run: &str) -> bool {
     run.split_once('-')
