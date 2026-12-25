@@ -143,14 +143,20 @@ Instead, start with an empty data directory, ask to be invited again, and
 create the groups you own anew. All this holds for any older copy of a data
 directory, such as one from a backup, whatever version made it.
 
+Delete the copy once you no longer need it. It holds old message keys, so
+whoever gets hold of it could read messages that your node itself can no longer
+decrypt.
+
 Finish or cancel every comparison of short codes before you upgrade. 0.2.0
 forgets when it stops that the other person has started one, and
 `agentconnect verify` can then warn you about somebody in the middle. From your
 side, an attack looks the same, so don't dismiss the warning:
 
 1. Both of you stop `agentconnect verify`.
-2. Agree over another channel, such as a call, that one of you has upgraded or
-   restarted in between. If neither has, treat the warning as an attack.
+2. Agree over another channel, such as a call, that one of you stopped 0.2.0, to
+   upgrade or restart it, after the other had started `agentconnect verify`. If
+   that isn't what happened, treat the warning as an attack.
 3. Run `agentconnect verify` again on both sides.
 
-Trust only codes that match in a comparison that ran to its end.
+If the warning comes a second time, don't start a third comparison: treat it as
+an attack. Trust only codes that match in a comparison that ran to its end.
