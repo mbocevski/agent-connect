@@ -639,8 +639,10 @@ handler that finished with a message or event doesn't get it again.
   high-water mark) pauses every send the same way, and `over_budget` (your
   mailbox has its budget of undelivered messages stored at the relay, in
   all or in that group) holds up only that group, until recipients fetch
-  enough. A send answered `internal` 8 times fails (`send_failed` or
-  `commit_failed`, code `attempts_exhausted`); `rate_limited`,
+  enough. A message answered `internal` 8 times fails (`send_failed`, code
+  `attempts_exhausted`). A commit doesn't: the relay may have handed it on, so
+  the same one is sent until the relay takes or refuses it, and the group's
+  messages wait. `rate_limited`,
   `storage_full` and `over_budget` answers don't count toward that, however
   long they last. A message the relay refuses because this member hasn't
   got the group's latest commits yet waits for them, with a limit

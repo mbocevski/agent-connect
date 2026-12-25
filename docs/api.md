@@ -193,7 +193,8 @@ everyone to leave; leaving is the human's decision) and the delivery events
 [adapters/mcp.md](adapters/mcp.md#messages-a-session-left)) and
 `group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing)),
 `roles_held` (who holds a role, for a new instance of the owner) and
-`removal_failed` (whom a failed removal was for,
+`removal_failed` (whom a failed removal was for) and `change_waiting` (a
+change that neither landed nor failed for 10 minutes,
 [groups.md](groups.md#membership-events)),
 and `succession_vote` and `owner_succeeded` ([owner
 succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave

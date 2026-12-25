@@ -1583,28 +1583,44 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     including every policy check (§9.2); merging it discards the pending
     commit, and the daemon rebuilds its commit if still needed.
 
-- **Discarding a pending commit:** only when the relay rejects its send
-  (`epoch_conflict`, or another `error` for its `msg_id`). After a timeout
-  the sender MUST resend the same bytes under the same `msg_id` rather than
-  build a new commit: `msg_id` is idempotent, so a commit that was already
-  accepted is not fanned out twice.
-  - *Exception, only for an instance leaving after a SAS mismatch (§11.5):*
-    when it sends its pending commit again because it never learned the first
-    answer, an `error` for that repeat doesn't discard the commit. The relay
-    forgets a `msg_id` in time, so it may refuse a commit it accepted. The
-    group's messages decide instead: the commit's own copy confirms it, and
-    another member's commit at that epoch replaces it. An `error` for a first
-    send discards the commit as above.
+- **A refused commit stays pending.** Only the relay says that it refused a
+  commit, and it may have handed the commit on all the same. So an `error`
+  for a commit's `msg_id` doesn't settle it: the group's messages do.
+  - The commit's own copy confirms it, as on `accepted`.
+  - Another member's commit at that epoch, once it passes every check,
+    replaces it: merging that one discards the pending commit, and the daemon
+    builds its change again if it is still needed.
+  - The instance MAY discard it to commit another change in the same epoch,
+    or to leave. It gives up the refused commit with that: if the group did
+    get it, the instance is out of sync. A daemon MUST limit how often it
+    does so for changes of its own, since a relay could otherwise have it
+    build commits without end. The reference daemon does it three times an
+    epoch, and always for a change its human makes. The same change, asked
+    for again in that epoch, goes out as the same bytes.
+  - It is discarded when the instance goes out of sync, leaves or is removed.
 
-- **On `epoch_conflict`,** the sender MUST discard its pending commit, process
-  the winning commit from its queue, and then rebuild and resend its own
-  commit if it is still needed. A conforming relay delivers the winner before
-  it refuses, so a sender whose refusals name a later epoch while no commit
-  comes, connected and with its queue handled, SHOULD count them across
-  commits and restarts until its epoch moves, and after a few mark the group
-  out of sync: no member will ever send that commit. The reference daemon
-  waits 60 seconds after each refusal and marks it at the third
-  (`no_winning_commit`).
+- **After a timeout, or an `error` that only says to try again** (`internal`,
+  `rate_limited`, `storage_full`, `over_budget`), the sender MUST resend the
+  same bytes under the same `msg_id` rather than build a new commit, for as
+  long as it takes. `msg_id` is idempotent, so a commit that was already
+  accepted is not fanned out twice. The relay forgets a `msg_id` in time, so
+  it may later refuse a commit that it accepted.
+
+- **On `epoch_conflict`,** the sender waits for the winning commit from its
+  queue, and resends the same bytes if none comes. A conforming relay delivers
+  the winner before it refuses, so a sender whose refusals name a later epoch
+  while no commit comes, connected and with its queue handled, SHOULD count
+  them across commits and restarts until its epoch moves, and after a few mark
+  the group out of sync: no member will ever send that commit. The reference
+  daemon waits 60 seconds after each refusal and marks it at the third
+  (`no_winning_commit`). If the refusals name no later epoch, it stops sending
+  after the eighth.
+
+- **What the human hears:** a change whose commit was refused for good is
+  reported as failed with an unknown outcome, and if the commit lands after
+  all, the report is corrected. An Add that lands late is completed only if it
+  is still wanted: if its approval or its invite was withdrawn meanwhile, no
+  Welcome goes out and the joiner is removed again.
 
 - **A refused commit that was delivered:** a sender may already have merged
   its commit from the fan-out copy when the relay's `error` for it arrives.
@@ -1626,7 +1642,10 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **While a commit is pending** the instance sends no application messages
   or proposals (they would belong to an epoch that is about to end). It
-  queues them until the commit is confirmed or discarded.
+  queues them until the commit is confirmed, discarded or refused. A commit
+  that the relay refused, other than with an `error` that only says to try
+  again, doesn't hold back application messages: they go out in the current
+  epoch. While the answer is open they wait.
 
 - **Application messages:** accepted when `env.epoch == current_epoch` or
   `current_epoch - 1` (a grace window), and the sender is a member. They are
