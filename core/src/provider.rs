@@ -167,6 +167,10 @@ pub(crate) mod sealed {
     pub struct SqliteMls {
         pub(crate) conn: rusqlite::Connection,
         pub(crate) faults: super::StoreFaults,
+        /// Whether what is read is checked ([`crate::reopen::check`]): in a
+        /// database that can be opened again.
+        #[cfg_attr(not(unix), allow(dead_code))]
+        pub(crate) checks: bool,
     }
 
     /// The OpenMLS storage behind a [`super::Store`], plus `core`'s own
@@ -221,6 +225,56 @@ pub const RECORD_READ: &str = "core.get_record";
 #[doc(hidden)]
 pub const UNDO: &str = "core.undo";
 
+/// What is wrong with a database that can't work, for a person to read. It
+/// says nothing of `SQLite`'s own text, which can quote a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// No room.
+    Full,
+    /// Reading or writing the file fails.
+    Io,
+    /// What was read isn't what was written, or not under this key.
+    Damaged,
+    /// The file can't be opened or written by this process.
+    Refused,
+    /// Another connection holds the database.
+    Busy,
+    /// The file is gone, or another is in its place.
+    Moved,
+    /// Anything else, such as no memory.
+    Other,
+}
+
+impl Trouble {
+    #[cfg(feature = "sqlite")]
+    fn of(e: &rusqlite::Error) -> Self {
+        match e.sqlite_error_code() {
+            Some(ErrorCode::DiskFull) => Self::Full,
+            Some(ErrorCode::SystemIoFailure) => Self::Io,
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Damaged,
+            Some(ErrorCode::PermissionDenied | ErrorCode::ReadOnly | ErrorCode::CannotOpen) => {
+                Self::Refused
+            }
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Full => "the disk is full",
+            Self::Io => "disk I/O error",
+            Self::Damaged => "the file is damaged or can't be read",
+            Self::Refused => "the file can't be opened or written",
+            Self::Busy => "another program holds it",
+            Self::Moved => "the file is gone or was replaced",
+            Self::Other => "it doesn't work",
+        })
+    }
+}
+
 /// The failures of a store, noted where they happen.
 ///
 /// OpenMLS hides some: it gives a read that failed as an error of the
@@ -250,6 +304,14 @@ struct Faults {
     /// How many failed because the store couldn't work
     /// ([`StoreFaults::outages`]).
     outages: AtomicU64,
+    /// Whether the connection may answer nothing any more
+    /// ([`StoreFaults::broken`]).
+    broken: AtomicBool,
+    /// How often it was replaced.
+    reopened: AtomicU64,
+    /// What the last outage was, until something was written
+    /// ([`StoreFaults::trouble`]).
+    trouble: Mutex<Option<Trouble>>,
     /// Test-only: the calls that fail.
     injected: Mutex<Option<Injected>>,
     armed: AtomicBool,
@@ -344,7 +406,72 @@ impl StoreFaults {
     pub fn note(&self, e: &rusqlite::Error) {
         self.0.failed.store(true, Ordering::SeqCst);
         if is_outage(e) {
-            self.0.outages.fetch_add(1, Ordering::SeqCst);
+            let trouble = Trouble::of(e);
+            // Once a page couldn't be read or decrypted, `SQLCipher` says the
+            // file is damaged, or that it can't be written, whatever is asked.
+            if matches!(trouble, Trouble::Damaged | Trouble::Refused) {
+                self.0.broken.store(true, Ordering::SeqCst);
+            }
+            self.unusable(Some(trouble));
+        }
+    }
+
+    /// Counts an outage; `None` if it is the last one going on.
+    #[cfg(feature = "sqlite")]
+    fn unusable(&self, trouble: Option<Trouble>) {
+        self.0.failed.store(true, Ordering::SeqCst);
+        self.0.outages.fetch_add(1, Ordering::SeqCst);
+        let mut last = self.trouble_lock();
+        *last = trouble.or(*last).or(Some(Trouble::Other));
+    }
+
+    fn trouble_lock(&self) -> std::sync::MutexGuard<'_, Option<Trouble>> {
+        self.0
+            .trouble
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What keeps the database from working: what the last outage was, until a
+    /// transaction that wrote is committed. That it opens again proves nothing:
+    /// it does so with a damaged page, too.
+    #[must_use]
+    pub fn trouble(&self) -> Option<Trouble> {
+        *self.trouble_lock()
+    }
+
+    /// Something was written and committed.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn works(&self) {
+        // Read first: it is so after nearly every commit.
+        if self.trouble().is_some() {
+            *self.trouble_lock() = None;
+        }
+    }
+
+    /// Whether the connection may answer nothing any more, so that the store
+    /// opens the database again before its next transaction, if it can
+    /// ([`crate::reopen`]).
+    #[must_use]
+    pub fn broken(&self) -> bool {
+        self.0.broken.load(Ordering::SeqCst)
+    }
+
+    /// How often the store has opened its database again.
+    #[must_use]
+    pub fn reopened(&self) -> u64 {
+        self.0.reopened.load(Ordering::SeqCst)
+    }
+
+    /// Notes what came of opening the database again; `moved` if its file
+    /// isn't there.
+    #[cfg(all(feature = "sqlite", unix))]
+    pub(crate) fn note_reopening(&self, worked: bool, moved: bool) {
+        if worked {
+            self.0.broken.store(false, Ordering::SeqCst);
+            self.0.reopened.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.unusable(moved.then_some(Trouble::Moved));
         }
     }
 
@@ -612,6 +739,9 @@ pub struct SqliteStore {
     undo_all: std::cell::Cell<bool>,
     /// `total_changes` when the outermost transaction began.
     changes: std::cell::Cell<u64>,
+    /// How to open it again; none for one in memory or in a VFS.
+    #[cfg(unix)]
+    reopen: Option<crate::reopen::Reopen>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -623,6 +753,10 @@ const RECORDS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agentconnect_records \
       PRIMARY KEY (scope, key)); \
      CREATE INDEX IF NOT EXISTS agentconnect_journal_group \
      ON agentconnect_journal (group_id);";
+
+/// What every connection of the core's store is set to.
+#[cfg(feature = "sqlite")]
+const CONNECTION_PRAGMAS: &str = "PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;";
 
 #[cfg(feature = "sqlite")]
 const JOURNAL_COLUMNS: &str = "scope, key, group_id, hash, at, result, context";
@@ -663,7 +797,31 @@ impl SqliteMls {
             Some(e) => Err(e),
             None => call(),
         };
-        out.inspect_err(|e| self.faults.note(e))
+        self.checked(out)
+    }
+
+    /// Notes a failure, and lets nothing out that may have been read wrong
+    /// ([`crate::reopen::check`]): every result of the store's passes here
+    /// before anyone acts on it. In a transaction it is looked at when that
+    /// ends ([`sealed::Backend::commit`]), as no result leaves it before.
+    fn checked<T>(&self, out: rusqlite::Result<T>) -> rusqlite::Result<T> {
+        if let Err(e) = &out {
+            self.faults.note(e);
+        }
+        self.check()?;
+        out
+    }
+
+    /// Fails if the connection has broken without a call having said so.
+    /// Nothing is looked at in a transaction, or if it is known.
+    #[cfg_attr(not(unix), allow(clippy::unused_self, clippy::unnecessary_wraps))]
+    fn check(&self) -> rusqlite::Result<()> {
+        #[cfg(unix)]
+        if self.checks && !self.faults.broken() && self.conn.is_autocommit() && !self.conn.is_busy()
+        {
+            crate::reopen::check(&self.conn, &self.faults)?;
+        }
+        Ok(())
     }
 }
 
@@ -1319,6 +1477,13 @@ fn keyed_err(e: rusqlite::Error) -> Error {
 /// An empty (new) file accepts any key; it is encrypted on first write.
 #[cfg(feature = "sqlite")]
 fn apply_key(conn: &Connection, key: &DbKey) -> Result<()> {
+    set_key(conn, key)?;
+    check_key(conn)
+}
+
+/// Sets `key` on `conn`, reading nothing of the file.
+#[cfg(feature = "sqlite")]
+pub(crate) fn set_key(conn: &Connection, key: &DbKey) -> Result<()> {
     // Fail closed if this build's SQLite isn't SQLCipher: without it,
     // `PRAGMA key` is silently ignored and the file would be plaintext.
     let cipher: Option<String> = conn
@@ -1328,7 +1493,12 @@ fn apply_key(conn: &Connection, key: &DbKey) -> Result<()> {
         return Err(Error::Internal("SQLite build without SQLCipher"));
     }
     conn.execute_batch(&key.pragma("key"))
-        .map_err(key_setup_failed)?;
+        .map_err(key_setup_failed)
+}
+
+/// Reads the file: whether the key set on `conn` decrypts it.
+#[cfg(feature = "sqlite")]
+pub(crate) fn check_key(conn: &Connection) -> Result<()> {
     conn.query_row("SELECT count(*) FROM sqlite_master", (), |r| {
         r.get::<_, i64>(0)
     })
@@ -1658,6 +1828,19 @@ impl SqliteStore {
                 Err(_) => restore(&backup, path)?,
             }
         }
+        #[cfg(unix)]
+        let opened = opened.and_then(|mut store| {
+            let again = crate::reopen::Reopen::new(path, key, false, |conn| {
+                conn.execute_batch(CONNECTION_PRAGMAS).map_err(storage)?;
+                if applied_migration(conn)? != latest_migration()? {
+                    return Err(storage("the database is at another version"));
+                }
+                Ok(())
+            })?;
+            store.reopen = Some(again);
+            store.mls.checks = true;
+            Ok(store)
+        });
         opened
     }
 
@@ -1752,8 +1935,7 @@ impl SqliteStore {
     fn from_connection(mut conn: Connection) -> Result<Self> {
         // Durable commits (a crash never loses a committed journal entry)
         // and removed rows (consumed plaintext) overwritten in the file.
-        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;")
-            .map_err(storage)?;
+        conn.execute_batch(CONNECTION_PRAGMAS).map_err(storage)?;
         SqliteStorageProvider::<JsonCodec, &mut Connection>::new(&mut conn)
             .run_migrations()
             .map_err(storage)?;
@@ -1764,13 +1946,38 @@ impl SqliteStore {
             mls: SqliteMls {
                 conn,
                 faults: StoreFaults::default(),
+                checks: false,
             },
             group_tables,
             depth: std::cell::Cell::new(0),
             undo_all: std::cell::Cell::new(false),
             rolled_back: std::cell::Cell::new(false),
             changes: std::cell::Cell::new(0),
+            #[cfg(unix)]
+            reopen: None,
         })
+    }
+
+    /// Opens the database again if its connection has broken
+    /// ([`crate::reopen`]). Whether it did.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be opened, or a transaction is open: nothing changed, and
+    /// it can be tried again.
+    #[cfg(unix)]
+    pub fn reopen_if_broken(&mut self) -> Result<bool> {
+        let Some(reopen) = self.reopen.as_ref().filter(|_| self.mls.faults.broken()) else {
+            return Ok(false);
+        };
+        if self.depth.get() > 0 {
+            return Err(Error::Internal("reopened in a transaction"));
+        }
+        reopen.replace(&mut self.mls.conn, &self.mls.faults)?;
+        // Of the old connection.
+        self.rolled_back.set(false);
+        self.undo_all.set(false);
+        Ok(true)
     }
 
     fn conn(&self) -> &Connection {
@@ -1823,6 +2030,11 @@ impl SqliteStore {
     fn failed(&self, e: rusqlite::Error) -> Error {
         self.mls.faults.note(&e);
         storage(e)
+    }
+
+    /// What a read of `core`'s own gave, checked as OpenMLS's are.
+    fn read<T>(&self, out: rusqlite::Result<T>) -> Result<T> {
+        self.mls.checked(out).map_err(storage)
     }
 
     /// Rolls back whatever transaction is still open. If even that fails, the
@@ -1920,6 +2132,11 @@ impl sealed::Backend for SqliteStore {
         // Committed, whatever becomes of the cache: a failure here isn't the
         // commit's, and the next transaction's end tries again.
         let _ = self.drop_rolled_back_pages();
+        // One that wrote would have failed. One that only read says what it
+        // read, which may be wrong.
+        if self.depth.get() == 0 && self.conn().total_changes() == self.changes.get() {
+            self.mls.check().map_err(storage)?;
+        }
         Ok(())
     }
 
@@ -1960,11 +2177,16 @@ impl sealed::Backend for SqliteStore {
         // have rolled everything back by itself (a full disk), and the
         // savepoint with it.
         self.end_transaction()?;
-        self.drop_rolled_back_pages()
+        self.drop_rolled_back_pages()?;
+        // It may have failed on what it read wrong. That is noted; what it
+        // did is undone either way.
+        let _ = self.mls.check();
+        Ok(())
     }
 
     fn journal_get(&self, scope: &[u8], key: &str) -> Result<Option<JournalRow>> {
-        self.conn()
+        let row = self
+            .conn()
             .query_row(
                 &format!(
                     "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
@@ -1973,8 +2195,8 @@ impl sealed::Backend for SqliteStore {
                 (scope, key),
                 journal_row,
             )
-            .optional()
-            .map_err(|e| self.failed(e))
+            .optional();
+        self.read(row)
     }
 
     fn journal_put(&self, row: &JournalRow) -> Result<()> {
@@ -1999,17 +2221,16 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn journal_pending(&self) -> Result<Vec<JournalRow>> {
-        let mut stmt = self
-            .conn()
-            .prepare(&format!(
-                "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
-                 WHERE result IS NOT NULL ORDER BY at, rowid"
-            ))
-            .map_err(|e| self.failed(e))?;
-        stmt.query_map((), journal_row)
-            .map_err(|e| self.failed(e))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| self.failed(e))
+        let rows = || {
+            self.conn()
+                .prepare(&format!(
+                    "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
+                     WHERE result IS NOT NULL ORDER BY at, rowid"
+                ))?
+                .query_map((), journal_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        self.read(rows())
     }
 
     fn journal_delete_group(&self, group_id: &[u8]) -> Result<()> {
@@ -2049,15 +2270,13 @@ impl sealed::Backend for SqliteStore {
         if let Some(e) = self.mls.faults.injected(RECORD_READ) {
             return Err(self.failed(e));
         }
-        let mut stmt = self
-            .conn()
-            .prepare_cached("SELECT value FROM agentconnect_records WHERE key = ?1")
-            .map_err(|e| self.failed(e))?;
-        let mut rows = stmt.query((key,)).map_err(|e| self.failed(e))?;
-        match rows.next().map_err(|e| self.failed(e))? {
-            Some(row) => Ok(Some(row.get(0).map_err(|e| self.failed(e))?)),
-            None => Ok(None),
-        }
+        let value = || {
+            self.conn()
+                .prepare_cached("SELECT value FROM agentconnect_records WHERE key = ?1")?
+                .query_row((key,), |row| row.get(0))
+                .optional()
+        };
+        self.read(value())
     }
 
     fn put_record(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
@@ -2084,6 +2303,13 @@ pub(crate) struct Provider<S: Store> {
     crypto: CryptoProvider,
     rand: Rng,
     store: S,
+}
+
+#[cfg(all(feature = "sqlite", unix))]
+impl Provider<SqliteStore> {
+    pub(crate) fn store_mut(&mut self) -> &mut SqliteStore {
+        &mut self.store
+    }
 }
 
 impl<S: Store> Provider<S> {

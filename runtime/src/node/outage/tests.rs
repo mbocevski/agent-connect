@@ -823,3 +823,162 @@ fn what_is_no_message_is_told_apart() {
     let welcome = json!({"ct": "*"});
     assert_eq!(w.node.welcome_rejoins(&welcome).unwrap(), None);
 }
+
+/// Hands `frame` to the inbound worker; `after_a_try` runs whenever it waits,
+/// and once it is done.
+fn take_with(w: &World, frame: &Value, after_a_try: &dyn Fn()) {
+    let counter = Counter::new(&w.node, w.clock.as_ref());
+    let backoff = Backoff::new(1.0, 300.0, 2.0, Rng::for_test("outage/take")).unwrap();
+    let (clock, timer) = (w.clock.as_ref(), w.timer.as_ref());
+    let mut worker = Inbound::new(&w.node, &counter, clock, timer, backoff);
+    let mut taken = Box::pin(worker.take(frame.clone()));
+    let mut waited = 0;
+    let mut context = Context::from_waker(Waker::noop());
+    while taken.as_mut().poll(&mut context).is_pending() {
+        after_a_try();
+        waited += 1;
+        assert!(waited < 360, "it never ends");
+        w.timer.advance(Duration::from_secs(20));
+    }
+    after_a_try();
+}
+
+/// `make`'s message, with each page of `file` damaged in turn, for good or
+/// until it has been tried once. It is handled, or it waits: never failed,
+/// never acked unhandled, the group never out of sync. With the page right
+/// again it is handled, once, by the same node. Gives how many pages it needs.
+fn outlasts_each_damaged_page(
+    file: &str,
+    make: fn(&mut World, &str) -> Value,
+    how_long: &[bool],
+) -> usize {
+    use std::os::unix::fs::FileExt as _;
+
+    const PAGE: usize = 4096;
+    let mut w = world();
+    let frame = make(&mut w, "m-1");
+    // Closed, so that the files are whole. Each case starts from them.
+    let World {
+        dir,
+        clock,
+        timer,
+        node,
+        ann,
+        cat,
+    } = w;
+    drop(node);
+    let files = ["mls.sqlite3", "daemon.sqlite3"].map(|name| {
+        let path = dir.path().join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let path = dir.path().join(file);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut peers = (dir, ann, cat);
+    // How often a message was handled is kept in the runtime's database. If
+    // that is the damaged one, the handlings can't run out.
+    let handlings = if file == "daemon.sqlite3" {
+        2
+    } else {
+        MAX_ENTRY_ATTEMPTS + 1
+    };
+    let mut needed = 0;
+    for page in 1.. {
+        for &once in how_long {
+            let Some(right) = bytes.get(page * PAGE..(page + 1) * PAGE) else {
+                return needed;
+            };
+            for (path, bytes) in &files {
+                std::fs::write(path, bytes).unwrap();
+            }
+            let put = |bytes: &[u8]| {
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.write_all_at(bytes, (page * PAGE) as u64).unwrap();
+            };
+            let mut wrong = right.to_vec();
+            wrong[100..164].fill(0x5a);
+            put(&wrong);
+            let opened = open_at(peers.0.path(), Arc::clone(&clock), Arc::clone(&timer));
+            let Ok(node) = opened else {
+                continue; // read at the start: it says so there
+            };
+            let (dir, ann, cat) = peers;
+            let w = World {
+                dir,
+                clock: Arc::clone(&clock),
+                timer: Arc::clone(&timer),
+                node,
+                ann,
+                cat,
+            };
+            for _ in 0..handlings {
+                take_with(&w, &frame, &|| {
+                    if once {
+                        put(right);
+                    }
+                });
+                if w.node.acks_sent() > 0 {
+                    break;
+                }
+            }
+            let waits = w.node.acks_sent() == 0;
+            needed += usize::from(waits);
+            let at = format!("{file}, page {page}, once: {once}, waits: {waits}");
+            put(right);
+            w.clock.advance(Duration::from_mins(5));
+            take_with(&w, &frame, &|| ());
+            assert!(w.node.acks_sent() > 0, "{at}");
+            let state = w.state("m-1");
+            let handled = [
+                SqlValue::Text("pending".into()),
+                SqlValue::Text("done".into()),
+            ];
+            assert!(
+                state.as_ref().is_some_and(|s| handled.contains(s)),
+                "{at}: {state:?}"
+            );
+            // Told once, however often it was delivered.
+            let told = "SELECT 1 FROM transcript";
+            assert!(w.rows(told).len() <= 1, "{at}");
+            let failed = "SELECT 1 FROM events WHERE type = 'message_failed'";
+            assert_eq!(w.rows(failed).len(), 0, "{at}");
+            assert!(w.in_sync(), "{at}");
+            assert_eq!(w.epoch(), w.ann.group.epoch(), "{at}");
+            peers = (w.dir, w.ann, w.cat);
+        }
+    }
+    needed
+}
+
+#[test]
+fn a_message_outlasts_each_damaged_page_of_the_core() {
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::message, &[false, true]) > 0);
+}
+
+#[test]
+fn a_commit_outlasts_each_damaged_page_of_the_core() {
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::commit, &[false, true]) > 0);
+}
+
+#[test]
+fn a_proposal_outlasts_each_damaged_page_of_the_core() {
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::proposal, &[false, true]) > 0);
+}
+
+#[test]
+fn a_message_outlasts_each_damaged_page_of_the_runtime() {
+    assert!(outlasts_each_damaged_page("daemon.sqlite3", World::message, &[false, true]) > 0);
+}
+
+#[test]
+fn a_commit_outlasts_each_damaged_page_of_the_runtime() {
+    assert!(outlasts_each_damaged_page("daemon.sqlite3", World::commit, &[false]) > 0);
+}
+
+/// Read wrong once, a page costs no second delivery: a later try of the first
+/// finds the database opened again.
+#[test]
+fn a_commit_outlasts_each_bad_read_of_the_runtime() {
+    let waited = outlasts_each_damaged_page("daemon.sqlite3", World::commit, &[true]);
+    assert_eq!(waited, 0);
+}

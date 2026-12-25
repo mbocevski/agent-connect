@@ -43,22 +43,32 @@ impl<T: Transport + 'static, M: Timer + 'static> InTx<'_, T, M> {
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// What the core holds of `gid`: its name and purpose, empty when its
     /// metadata can't be read, and its epoch, `None` when that can't.
-    fn core_joined(&self, gid: &[u8]) -> (String, String, Option<i64>) {
+    ///
+    /// # Errors
+    ///
+    /// The core's database couldn't work: what it holds isn't known, and
+    /// recording the group empty would stand.
+    fn core_joined(&self, gid: &[u8]) -> Result<(String, String, Option<i64>), Failure> {
         let Some(databases) = self.databases() else {
-            return (String::new(), String::new(), None);
+            return Ok((String::new(), String::new(), None));
         };
+        let outages = databases.core_faults().outages();
         let client = databases
             .client()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Ok(Some(group)) = client.load_group(gid) else {
-            return (String::new(), String::new(), None);
+        let loaded = client.load_group(gid);
+        if databases.core_faults().outages() > outages {
+            return Err(storage("the core's database can't work"));
+        }
+        let Ok(Some(group)) = loaded else {
+            return Ok((String::new(), String::new(), None));
         };
         let epoch = Some(i64::try_from(group.epoch()).unwrap_or(i64::MAX));
-        match group.meta() {
+        Ok(match group.meta() {
             Ok(meta) => (meta.name, meta.purpose, epoch),
             Err(_) => (String::new(), String::new(), epoch),
-        }
+        })
     }
 
     /// The group's view as `_refresh` takes it (members, roles, policy, the
@@ -103,7 +113,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Node::mark_out_of_sync(t, group_id, WELCOME_FAILED, None, Vec::new())?;
         } else {
             let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
-            let (name, purpose, epoch) = self.core_joined(&gid);
+            let (name, purpose, epoch) = self.core_joined(&gid)?;
             let joined = Joined {
                 group_id,
                 name: &name,
@@ -132,7 +142,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let others = t.stored(|tx| welcome::other_rejoins(tx, group_id, invite_id))?;
         if !others.is_empty() {
             let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
-            let (_, _, epoch) = self.core_joined(&gid);
+            let (_, _, epoch) = self.core_joined(&gid)?;
             // Joined at an unknown epoch, none of them is known to be newer:
             // the highest one refuses them all, for good (the note only goes
             // up). The human can still accept a new rejoin.

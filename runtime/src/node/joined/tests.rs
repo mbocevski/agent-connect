@@ -555,3 +555,35 @@ fn bare_welcome(
         event: None,
     }
 }
+
+/// A joined Welcome that fails for good while the core's database can't work:
+/// nothing is recorded, as what the core holds of the group isn't known. The
+/// join waits with its secret, and the group is recorded with its name once
+/// the core can be read.
+#[test]
+fn a_core_that_cant_be_read_records_no_empty_group() {
+    let (_dir, node, group) = node();
+    let recorded = || rows(&node, "SELECT name, status FROM groups");
+    let known = recorded();
+    exec(
+        &node,
+        "DELETE FROM groups WHERE group_id = ?",
+        &[text(&group)],
+    );
+    pending_join(&node, "inv-1");
+    let joined = (group.clone(), Some("inv-1".to_owned()));
+    let fail = || node.fail_message(&welcome("m-jw"), &failure(), None, Some(&joined), true);
+    let databases = node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    fail().unwrap_err();
+    assert_eq!(recorded(), json!([]));
+    assert_eq!(
+        rows(&node, "SELECT status FROM joins"),
+        json!([["pending"]])
+    );
+    assert!(node.keys().get("join/inv-1").unwrap().is_some());
+    databases.core_faults().heal();
+    fail().unwrap();
+    assert_eq!(recorded(), known);
+    assert_eq!(rows(&node, "SELECT status FROM joins"), json!([["joined"]]));
+}

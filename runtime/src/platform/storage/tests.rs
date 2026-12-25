@@ -732,3 +732,192 @@ fn only_a_vfs_store_marks_what_it_wrote() {
     put(&s, "a").unwrap();
     assert_eq!(mark(&s), SqlValue::Integer(1));
 }
+
+/// A closed database at `path` with a row in `good` and one in `bad`, all of
+/// it in the main file, and the offset of `bad`'s only page.
+fn two_tables(dir: &tempfile::TempDir, k: &DbKey) -> (PathBuf, usize) {
+    let path = dir.path().join("two.sqlite3");
+    let s = SqlCipherStorage::create(&path, k).unwrap();
+    let number = |tx: &mut dyn Tx, sql: &str| match tx.query(sql, &[])?[0][0] {
+        SqlValue::Integer(n) => Ok(usize::try_from(n).unwrap()),
+        // The cipher's own answer to `PRAGMA page_size`.
+        SqlValue::Text(ref n) => Ok(n.parse().unwrap()),
+        ref other => panic!("{other:?}"),
+    };
+    let at = s
+        .transaction(|tx| {
+            for table in ["good", "bad"] {
+                tx.execute(&format!("CREATE TABLE {table} (v TEXT)"), &[])?;
+                tx.execute(&format!("INSERT INTO {table} VALUES ('{table}')"), &[])?;
+            }
+            let page = number(tx, "SELECT rootpage FROM sqlite_master WHERE name = 'bad'")?;
+            Ok((page - 1) * number(tx, "PRAGMA page_size")?)
+        })
+        .unwrap();
+    assert!(s.checkpoint().unwrap());
+    (path, at)
+}
+
+fn overwrite(path: &std::path::Path, at: usize, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt as _;
+
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.write_all_at(bytes, at as u64).unwrap();
+}
+
+fn read(s: &impl Storage, table: &str) -> Result<Vec<Vec<SqlValue>>, StorageError> {
+    s.transaction(|tx| tx.query(&format!("SELECT v FROM {table} ORDER BY rowid"), &[]))
+}
+
+/// SQLCipher answers nothing any more on a connection that has read a page it
+/// couldn't decrypt. Only what is on that page may be lost by it.
+#[test]
+fn a_damaged_page_costs_only_what_is_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("damaged");
+    let (path, at) = two_tables(&dir, &k);
+    overwrite(&path, at + 100, &[0x5a; 64]);
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    for n in 1..=3 {
+        read(&s, "bad").unwrap_err();
+        s.transaction(|tx| tx.execute("INSERT INTO good VALUES ('more')", &[]))
+            .unwrap();
+        assert_eq!(read(&s, "good").unwrap().len(), 1 + n);
+    }
+}
+
+/// A file that couldn't be read for a while is used again once it can.
+#[test]
+fn a_store_works_again_once_its_file_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("again");
+    let (path, _) = two_tables(&dir, &k);
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+    overwrite(&path, 0, &vec![0x5a; whole.len()]);
+    read(&s, "bad").unwrap_err();
+    read(&s, "good").unwrap_err();
+    overwrite(&path, 0, &whole);
+    assert_eq!(read(&s, "good"), Ok(vec![vec![text("good")]]));
+    assert_eq!(read(&s, "bad"), Ok(vec![vec![text("bad")]]));
+}
+
+/// A store never takes up another file than the one it opened: not a new
+/// empty one, and not a copy put in its place.
+#[test]
+fn a_broken_store_doesnt_take_up_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("another");
+    let (path, _) = two_tables(&dir, &k);
+    let copy = dir.path().join("copy.sqlite3");
+    std::fs::copy(&path, &copy).unwrap();
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+    overwrite(&path, 0, &vec![0x5a; whole.len()]);
+    read(&s, "bad").unwrap_err();
+
+    std::fs::remove_file(&path).unwrap();
+    read(&s, "good").unwrap_err();
+    assert!(!path.exists(), "no new file");
+
+    std::fs::rename(&copy, &path).unwrap();
+    read(&s, "good").unwrap_err();
+    drop(s);
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    assert_eq!(read(&s, "good"), Ok(vec![vec![text("good")]]));
+}
+
+/// A damaged page that continues a long value is read as zeros, and `SQLite`
+/// reports nothing. The store does: what it gives is what was written, or an
+/// error that counts as an outage. Other rows are read on the next try.
+#[test]
+fn a_value_read_wrong_is_an_error() {
+    const PAGE: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("long value");
+    let path = dir.path().join("long.sqlite3");
+    let s = SqlCipherStorage::create(&path, &k).unwrap();
+    s.transaction(|tx| {
+        tx.execute("CREATE TABLE good (v)", &[])?;
+        tx.execute("INSERT INTO good VALUES ('here')", &[])?;
+        tx.execute("CREATE TABLE long (v)", &[])?;
+        // No zero byte in it.
+        let long = "INSERT INTO long VALUES (CAST(hex(zeroblob(9000)) AS BLOB))";
+        tx.execute(long, &[])
+    })
+    .unwrap();
+    let whole = read(&s, "long").unwrap();
+    drop(s);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut failed = 0;
+    let damages = [vec![0x5a; 64], vec![0; PAGE]];
+    for (page, damage) in (1..bytes.len() / PAGE).flat_map(|p| damages.iter().map(move |d| (p, d)))
+    {
+        std::fs::write(&path, &bytes).unwrap();
+        overwrite(&path, page * PAGE + (PAGE - damage.len()) / 2, damage);
+        let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+            continue;
+        };
+        if read(&s, "good").is_err() {
+            continue;
+        }
+        let before = s.faults().outages();
+        if let Ok(rows) = read(&s, "long") {
+            assert!(rows == whole, "page {page} was read wrong");
+        } else {
+            failed += 1;
+            assert!(s.faults().outages() > before, "page {page}");
+        }
+        assert_eq!(read(&s, "good").unwrap().len(), 1, "page {page}");
+        drop(s);
+    }
+    assert!(failed > 3, "the value is on several pages: {failed}");
+}
+
+/// A transaction that wrote, and then read wrong content: neither its commit
+/// nor its rollback lets the value out as if it were right, and nothing it
+/// wrote is kept.
+#[test]
+fn a_value_read_wrong_after_a_write_is_an_error() {
+    const PAGE: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("written first");
+    let path = dir.path().join("long.sqlite3");
+    let s = SqlCipherStorage::create(&path, &k).unwrap();
+    s.transaction(|tx| {
+        tx.execute("CREATE TABLE good (v)", &[])?;
+        tx.execute("INSERT INTO good VALUES ('here')", &[])?;
+        tx.execute("CREATE TABLE long (v)", &[])?;
+        let long = "INSERT INTO long VALUES (CAST(hex(zeroblob(9000)) AS BLOB))";
+        tx.execute(long, &[])
+    })
+    .unwrap();
+    let whole = read(&s, "long").unwrap();
+    drop(s);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut wrong = 0;
+    for (page, fails) in (1..bytes.len() / PAGE).flat_map(|p| [(p, false), (p, true)]) {
+        std::fs::write(&path, &bytes).unwrap();
+        overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
+        let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+            continue;
+        };
+        let before = s.faults().outages();
+        let mut seen = false;
+        let done = s.transaction(|tx| {
+            tx.execute("INSERT INTO good VALUES ('new')", &[])?;
+            seen = tx.query("SELECT v FROM long", &[])? != whole;
+            if fails {
+                return Err(StorageError::Corrupt("long.v".into()));
+            }
+            Ok(())
+        });
+        if seen {
+            wrong += 1;
+            assert!(matches!(done, Err(StorageError::Backend(_))), "{done:?}");
+            assert!(s.faults().outages() > before, "page {page}");
+            assert_eq!(read(&s, "good").unwrap().len(), 1, "page {page}");
+        }
+    }
+    assert_eq!(wrong, 2, "one page is read wrong without an error");
+}

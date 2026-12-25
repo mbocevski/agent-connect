@@ -340,15 +340,22 @@ impl Databases {
 pub struct CoreClient(Mutex<Client<SqliteStore>>);
 
 impl CoreClient {
-    /// Lock the client, as [`Mutex::lock`].
+    /// Lock the client, as [`Mutex::lock`]. A database whose connection has
+    /// broken is opened again first.
     ///
     /// # Errors
     ///
     /// A poisoned lock, with its guard, as [`Mutex::lock`].
-    pub fn lock(&self) -> LockResult<ClientGuard<'_>> {
-        let held = |guard| ClientGuard {
-            guard,
-            _held: CoreHeld::enter(),
+    pub fn lock<'a>(&'a self) -> LockResult<ClientGuard<'a>> {
+        let held = |mut guard: MutexGuard<'a, Client<SqliteStore>>| {
+            // No step is under way. If it can't be opened, the next one fails
+            // on it and is an outage's, as this one would be.
+            #[cfg(feature = "native")]
+            let _ = guard.reopen_if_broken();
+            ClientGuard {
+                guard,
+                _held: CoreHeld::enter(),
+            }
         };
         self.0
             .lock()

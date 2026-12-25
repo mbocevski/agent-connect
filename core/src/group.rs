@@ -347,6 +347,21 @@ fn sent_by<'e, S: Store>(client: &'e Client<S>, event: &'e Event) -> std::borrow
     }
 }
 
+#[cfg(all(feature = "sqlite", unix))]
+impl Client<crate::provider::SqliteStore> {
+    /// Opens the store's database again if its connection has broken
+    /// ([`SqliteStore::reopen_if_broken`](crate::provider::SqliteStore::reopen_if_broken)).
+    /// A [`Group`] in memory is as it was after its last step: one that failed
+    /// was undone in it, too.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be opened: try again.
+    pub fn reopen_if_broken(&mut self) -> Result<bool> {
+        self.provider.store_mut().reopen_if_broken()
+    }
+}
+
 impl<S: Store> Client<S> {
     /// A client for `instance` over `store`.
     ///
@@ -4278,6 +4293,8 @@ mod refused_commit_tests;
 mod refused_join_tests;
 #[cfg(test)]
 mod rejoin_tests;
+#[cfg(all(test, feature = "sqlite", unix))]
+mod reopen_tests;
 #[cfg(test)]
 mod sas_grind_tests;
 #[cfg(all(test, feature = "sqlite"))]
