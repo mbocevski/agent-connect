@@ -48,6 +48,10 @@ impl Lookups for Router<'_> {
         self.0["may_join"].as_bool().unwrap()
     }
 
+    fn rejoins(&self, _: &str, _: Option<u64>) -> Result<bool, Failure> {
+        Ok(false)
+    }
+
     fn follows(&self, _: &str) -> Result<bool, Failure> {
         Ok(self.0["follows"].as_bool().unwrap_or(false))
     }
@@ -88,6 +92,10 @@ impl Handling for Router<'_> {
 
     fn park(&self, group_id: &str, _: &Value) {
         self.push(format!("park:{group_id}"));
+    }
+
+    fn hold(&self, group_id: &str, _: &Value, _: bool) {
+        self.push(format!("hold:{group_id}"));
     }
 
     fn follow<'a>(&'a self, _: &'a str, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {

@@ -197,6 +197,20 @@ pub const MAX_PARKED_BYTES: usize = 16 * crate::relay::MAX_FRAME;
 pub struct Parked {
     groups: Vec<(String, Vec<(Value, usize)>)>,
     bytes: usize,
+    missed: Vec<Missed>,
+}
+
+/// What [`Parked::hold`] pushed out of a group, the last epoch of it: one for
+/// its application messages, one for its commits and proposals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missed {
+    group_id: String,
+    /// A commit or a proposal, without which the group can't be followed.
+    pub handshake: bool,
+    /// The last epoch a message was pushed out of.
+    pub epoch: u64,
+    /// The first message of that epoch pushed out.
+    pub msg_id: String,
 }
 
 impl Parked {
@@ -231,6 +245,66 @@ impl Parked {
         kept
     }
 
+    /// Hold `env` for `group_id` as [`Parked::park`] does, the group's
+    /// oldest frames making room for it: those pushed out, which
+    /// [`Parked::missed`] remembers. None goes for a frame that wouldn't fit
+    /// without all of them either.
+    pub fn hold(&mut self, group_id: &str, env: &Value) -> Vec<Value> {
+        let size = serde_json::to_vec(env).map_or(usize::MAX, |text| text.len());
+        let key = |e: &Value| (e.get("sender").cloned(), e.get("msg_id").cloned());
+        let of_group = self.groups.iter().find(|(g, _)| g == group_id);
+        let frames = of_group.map_or(&[][..], |(_, frames)| frames);
+        let others = self.bytes - frames.iter().map(|(_, size)| size).sum::<usize>();
+        let fits = others
+            .checked_add(size)
+            .is_some_and(|total| total <= MAX_PARKED_BYTES);
+        if !fits || frames.iter().any(|(e, _)| key(e) == key(env)) {
+            return Vec::new();
+        }
+        let mut pushed_out = Vec::new();
+        while !self.park(group_id, env) {
+            let Some(index) = self.groups.iter().position(|(g, _)| g == group_id) else {
+                break; // no place for another group
+            };
+            let frames = &mut self.groups[index].1;
+            let (oldest, size) = frames.remove(0);
+            if frames.is_empty() {
+                self.groups.remove(index);
+            }
+            self.bytes -= size;
+            self.note_missed(group_id, &oldest);
+            pushed_out.push(oldest);
+        }
+        pushed_out
+    }
+
+    fn note_missed(&mut self, group_id: &str, env: &Value) {
+        let new = Missed {
+            group_id: group_id.to_owned(),
+            handshake: env.get("kind").and_then(Value::as_str) != Some("application"),
+            epoch: env.get("epoch").and_then(Value::as_u64).unwrap_or(0),
+            msg_id: envelope::msg_id(env),
+        };
+        let same = |m: &&mut Missed| m.group_id == group_id && m.handshake == new.handshake;
+        match self.missed.iter_mut().find(same) {
+            Some(old) if old.epoch >= new.epoch => {}
+            Some(old) => *old = new,
+            None => self.missed.push(new),
+        }
+    }
+
+    /// What was pushed out of `group_id`, joined at epoch `joined`, that was
+    /// sent since: the new membership misses it. Nothing pushed out of the
+    /// group is remembered after this.
+    pub fn missed(&mut self, group_id: &str, joined: u64) -> Vec<Missed> {
+        let (mut of_group, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.missed)
+            .into_iter()
+            .partition(|m| m.group_id == group_id);
+        self.missed = others;
+        of_group.retain(|m| m.epoch >= joined);
+        of_group
+    }
+
     /// The frames parked for `group_id`, in the order parked, no longer
     /// held (`_parked.pop`).
     pub fn release(&mut self, group_id: &str) -> Vec<Value> {
@@ -242,15 +316,16 @@ impl Parked {
         frames.into_iter().map(|(env, _)| env).collect()
     }
 
-    /// Whether any frame is parked.
+    /// Whether nothing is parked, or remembered of what was.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.is_empty() && self.missed.is_empty()
     }
 
     /// Drop every parked frame: no join can come any more.
     pub fn clear(&mut self) {
         self.groups.clear();
+        self.missed.clear();
         self.bytes = 0;
     }
 
@@ -648,7 +723,7 @@ fn failed_reason<'a>(e: &CoreError, kind: &'a str) -> &'a str {
 
 /// The group a pending join rejoins, its creator and the roster last known
 /// for it (`_rejoin_target`, kept by `accept_invite` with `rejoin`).
-fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoin>, StorageError> {
+pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoin>, StorageError> {
     let corrupt = || StorageError::Corrupt(format!("kv.{REJOIN_KEY}"));
     let Some(raw) = kv::get(tx, &format!("{REJOIN_KEY}/{invite_id}"))?.filter(|r| !r.is_empty())
     else {

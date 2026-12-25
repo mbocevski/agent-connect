@@ -34,6 +34,17 @@ pub enum Route {
     Welcome,
     /// For a group this instance may be about to join: held, unacked.
     Park(String),
+    /// For a group on record that this instance is about to rejoin: held as
+    /// [`Route::Park`], apart from the groups that anybody can name.
+    Hold {
+        /// The group.
+        group_id: String,
+        /// This instance is out of sync with the group. It is still a member
+        /// for the relay, so the group's traffic goes on while the rejoin
+        /// waits for its approval: past the bounds the oldest held goes,
+        /// acked, as it would without the rejoin.
+        make_room: bool,
+    },
     /// A message of an active group this instance holds.
     Group(String),
     /// A message of a group this instance left after a mismatch, its leave
@@ -63,6 +74,16 @@ pub trait Lookups {
 
     /// Whether a join this instance started may still complete.
     fn may_join(&self) -> bool;
+
+    /// Whether a message of `epoch` for the group, which this instance has
+    /// on record, belongs to the membership that a join it started will bring
+    /// back: the join names the group to rejoin, this instance is no working
+    /// member of it, and the epoch comes after the one it holds.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure: the message is retried.
+    fn rejoins(&self, group_id: &str, epoch: Option<u64>) -> Result<bool, Failure>;
 
     /// Whether the group, no longer active, is still followed for the
     /// leave after a mismatch (`MismatchLeaves.keeps`), and wasn't joined
@@ -99,7 +120,12 @@ pub fn route(env: &Value, lookups: &dyn Lookups) -> Result<Route, Failure> {
         "welcome_wrapped" => Route::Welcome,
         "application" | "commit" | "proposal" => {
             let group_id = text(env, "group_id").unwrap_or_default();
+            let epoch = env.get("epoch").and_then(Value::as_u64);
             match lookups.group_status(group_id)? {
+                Some(status) if lookups.rejoins(group_id, epoch)? => Route::Hold {
+                    group_id: group_id.to_owned(),
+                    make_room: status == "active",
+                },
                 Some(status) if status == "active" => Route::Group(group_id.to_owned()),
                 None if lookups.may_join() => Route::Park(group_id.to_owned()),
                 Some(_) if lookups.follows(group_id)? => Route::Follow(group_id.to_owned()),
@@ -338,6 +364,10 @@ pub trait Handling: Lookups + Sync {
     /// Keep a message for a group this runtime is joining (`_park`).
     fn park(&self, group_id: &str, env: &Value);
 
+    /// Keep a message for a group this runtime is about to rejoin. With
+    /// `make_room`, ack the oldest of the group kept if it has to go for it.
+    fn hold(&self, group_id: &str, env: &Value, make_room: bool);
+
     /// Follow a message of a group left after a mismatch, for the core
     /// alone (`MismatchLeaves.follow`).
     fn follow<'a>(
@@ -382,6 +412,13 @@ pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> 
         Route::Welcome => h.welcome(env).await,
         Route::Park(group_id) => {
             h.park(&group_id, env);
+            Ok(())
+        }
+        Route::Hold {
+            group_id,
+            make_room,
+        } => {
+            h.hold(&group_id, env, make_room);
             Ok(())
         }
         Route::Group(group_id) => h.group_message(&group_id, env).await,
@@ -1052,6 +1089,9 @@ mod tests {
         fn follows(&self, _: &str) -> Result<bool, Failure> {
             Ok(false)
         }
+        fn rejoins(&self, _: &str, _: Option<u64>) -> Result<bool, Failure> {
+            Ok(false)
+        }
         fn may_join(&self) -> bool {
             false
         }
@@ -1068,6 +1108,9 @@ mod tests {
             Ok(Some("active".into()))
         }
         fn follows(&self, _: &str) -> Result<bool, Failure> {
+            Ok(false)
+        }
+        fn rejoins(&self, _: &str, _: Option<u64>) -> Result<bool, Failure> {
             Ok(false)
         }
         fn may_join(&self) -> bool {

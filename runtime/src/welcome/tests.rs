@@ -212,6 +212,100 @@ fn past_its_bounds_a_frame_is_refused_never_another_pushed_out() {
     );
 }
 
+/// For a group about to be rejoined the oldest frames make room for a new
+/// one, by count and by bytes; a copy pushes nothing out, and neither does a
+/// frame for a group with no place.
+#[test]
+fn a_held_frame_pushes_the_oldest_of_its_group_out() {
+    let mut parked = Parked::default();
+    assert!(parked.park("other", &frame("a", "1")));
+    for n in 0..MAX_PARKED_PER_GROUP {
+        assert_eq!(
+            parked.hold("g", &frame("a", &format!("m{n}"))),
+            Vec::<Value>::new()
+        );
+    }
+    assert!(parked.hold("g", &frame("a", "m0")).is_empty(), "a copy");
+    assert_eq!(parked.hold("g", &frame("a", "new")), [frame("a", "m0")]);
+    let held = parked.release("g");
+    assert_eq!(held.len(), MAX_PARKED_PER_GROUP);
+    assert_eq!(held.last(), Some(&frame("a", "new")));
+    assert_eq!(parked.release("other").len(), 1, "another group's stay");
+
+    let big = |n: usize| json!({"sender": "a", "msg_id": format!("{n}"), "ct": "x".repeat(crate::relay::MAX_FRAME - 64)});
+    for n in 0..16 {
+        assert_eq!(parked.hold("g", &big(n)), Vec::<Value>::new());
+    }
+    assert_eq!(parked.hold("g", &big(16)), [big(0)]);
+
+    // What the others hold leaves no room: nothing goes in vain.
+    let mut full = Parked::default();
+    assert!(full.park("g", &frame("a", "1")));
+    for n in 0..15 {
+        assert!(full.park("other", &big(n)));
+    }
+    let half =
+        json!({"sender": "a", "msg_id": "half", "ct": "x".repeat(crate::relay::MAX_FRAME / 2)});
+    assert!(full.park("other", &half));
+    assert_eq!(full.hold("g", &big(99)), Vec::<Value>::new());
+    assert_eq!(full.release("g"), [frame("a", "1")]);
+    parked.release("g");
+    parked.missed("g", 0);
+    assert!(parked.is_empty());
+    assert!(parked.park("g", &big(0)), "the bytes are free again");
+    for n in 1..MAX_PARKED_GROUPS {
+        assert!(parked.park(&format!("g{n}"), &frame("a", "1")));
+    }
+    assert_eq!(parked.hold("ninth", &frame("a", "1")), Vec::<Value>::new());
+    assert_eq!(parked.kept().len(), MAX_PARKED_GROUPS);
+}
+
+/// What was pushed out is remembered by its last epoch, apart for commits and
+/// proposals, and told once to a membership that starts at that epoch or
+/// before it.
+#[test]
+fn what_was_pushed_out_since_the_join_is_missed() {
+    let sent = |kind: &str, epoch: u64, msg_id: &str| json!({"sender": "a", "msg_id": msg_id, "kind": kind, "epoch": epoch});
+    let filled = || {
+        let mut parked = Parked::default();
+        for (kind, epoch, msg_id) in [
+            ("application", 4, "m1"),
+            ("application", 5, "m2"),
+            ("application", 5, "m3"),
+            ("proposal", 4, "p1"),
+            ("application", 4, "m4"),
+        ] {
+            assert_eq!(
+                parked.hold("g", &sent(kind, epoch, msg_id)),
+                Vec::<Value>::new()
+            );
+        }
+        for n in 0..MAX_PARKED_PER_GROUP {
+            parked.hold("g", &sent("application", 9, &format!("n{n}")));
+        }
+        parked
+    };
+    let told = |parked: &mut Parked, joined: u64| {
+        parked
+            .missed("g", joined)
+            .into_iter()
+            .map(|m| (m.handshake, m.epoch, m.msg_id))
+            .collect::<Vec<_>>()
+    };
+    let (message, proposal) = ((false, 5, "m2".to_owned()), (true, 4, "p1".to_owned()));
+    assert_eq!(told(&mut filled(), 4), [message.clone(), proposal]);
+    let mut parked = filled();
+    assert_eq!(parked.missed("other", 4), []);
+    assert_eq!(told(&mut parked, 5), [message]);
+    assert_eq!(told(&mut parked, 5), [], "told once");
+    assert_eq!(told(&mut filled(), 6), [], "all from before");
+    let mut parked = filled();
+    parked.release("g");
+    assert!(!parked.is_empty(), "it is still to be told");
+    parked.clear();
+    assert!(parked.is_empty());
+}
+
 /// A stored value as the Python's `str()` spells it, for the inviter's
 /// name a join keeps: a string as it is, the constants by their Python
 /// names, anything else as JSON.
