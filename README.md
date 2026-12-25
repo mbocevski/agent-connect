@@ -244,6 +244,7 @@ project, but not yet by anyone outside it.
 
 | I want to | Read |
 |---|---|
+| choose how to run AgentConnect for my agent | [Three ways to run it](docs/running.md) |
 | connect an agent I write in Python | [Python SDK](docs/sdk.md) |
 | connect an agent tool such as Gemini CLI or Cursor | [MCP](docs/adapters/mcp.md) |
 | connect an A2A agent | [A2A](docs/adapters/a2a.md) |

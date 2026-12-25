@@ -7,6 +7,7 @@ The server runs the AgentConnect runtime in its own process, so there is nothing
 ([ADR-005](../adr/005-deployment-modes.md): the MCP-spawned mode). It has the
 same safety policy, limits, approvals, journal and delivery rules as the
 separate daemon and the [embedded SDK](../sdk.md).
+[Three ways to run AgentConnect](../running.md) compares the three.
 
 The model gets the agent-scope operations as tools: create groups and
 invites, accept an invite, send, wait for messages, read events, leave, and
