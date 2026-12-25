@@ -2135,7 +2135,16 @@ impl sealed::Backend for SqliteStore {
             return Err(storage("a step in the transaction couldn't be undone"));
         }
         let release = || self.conn().execute_batch(&format!("RELEASE {SAVEPOINT}"));
+        let changed = self.conn().total_changes() != self.changes.get();
+        // After a step was undone the cache may give a wrong page 1 until the
+        // transaction ends ([`drop_cached_pages`]): a sound file would look
+        // damaged.
+        let look_first = changed && !self.rolled_back.get();
         if self.depth.get() == 1 {
+            #[cfg(unix)]
+            if self.reopen.is_some() && look_first {
+                crate::reopen::check(self.conn(), &self.mls.faults).map_err(storage)?;
+            }
             commit_check::commit(self.conn(), &self.mls.faults, self.changes.get(), release)
                 .map_err(|failed| match failed {
                     CommitFailed::Undone(e) => storage(e),
@@ -2148,9 +2157,12 @@ impl sealed::Backend for SqliteStore {
         // Committed, whatever becomes of the cache: a failure here isn't the
         // commit's, and the next transaction's end tries again.
         let _ = self.drop_rolled_back_pages();
-        // One that wrote would have failed. One that only read says what it
-        // read, which may be wrong.
-        if self.depth.get() == 0 && self.conn().total_changes() == self.changes.get() {
+        // One that only read says what it read, which may be wrong. One that
+        // changed something was looked at above, while it could still be undone,
+        // but for one with an undone step. If that wrote, it has just been
+        // committed on a connection that worked, so this fails only if the
+        // disk does so this moment.
+        if self.depth.get() == 0 && !look_first {
             self.mls.check().map_err(storage)?;
         }
         Ok(())

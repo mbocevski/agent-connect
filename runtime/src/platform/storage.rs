@@ -469,8 +469,8 @@ impl Sql {
         #[cfg(feature = "native")]
         let changes = conn.total_changes();
         let out = self.run_on(conn, f);
-        // A read can have given wrong content without an error. A commit that
-        // wrote would have failed on it.
+        // A read can have given wrong content without an error. If something
+        // was changed, that was looked at before the commit.
         #[cfg(feature = "native")]
         if self.reopen.is_some()
             && !self.faults.broken()
@@ -508,6 +508,10 @@ impl Sql {
             return Err(StorageError::Aborted(POISONED.into()));
         }
         let step_undone = sql_tx.step_undone;
+        #[cfg(feature = "native")]
+        if self.reopen.is_some() && conn.total_changes() != changes {
+            agentconnect_core::reopen::check(conn, &self.faults).map_err(backend)?;
+        }
         commit_check::commit(conn, &self.faults, changes, || tx.commit()).map_err(|failed| {
             match failed {
                 CommitFailed::Undone(e) => backend(e),

@@ -994,3 +994,100 @@ fn what_is_stored_behind_a_long_value_isnt_read_wrong() {
         assert!(wrong.iter().all(|n| *n > 0), "{table}: {wrong:?}");
     }
 }
+
+/// A row is set to what it already is: `SQLite` counts a change, but writes no
+/// page, so the commit says nothing of a page that was read wrong.
+#[test]
+fn a_value_read_wrong_beside_an_unchanged_write_is_an_error() {
+    const PAGE: usize = 4096;
+    let set = "INSERT INTO kv (key, value) VALUES ('k', 'same') \
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+    let read = "SELECT policy, tier, hidden FROM groups";
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("unchanged");
+    let path = dir.path().join("daemon.sqlite3");
+    let s = SqlCipherStorage::create(&path, &k).unwrap();
+    crate::store::schema::prepare(&s).unwrap();
+    s.transaction(|tx| {
+        tx.execute(set, &[])?;
+        let group = "INSERT INTO groups (group_id, name, purpose, policy, adapter, created_at, \
+                     last_own_commit_at, hidden, tier) VALUES ('g', 'n', 'p', ?, 'a', 1, 1, 1, 1)";
+        tx.execute(group, &[text(&"x".repeat(9000))])
+    })
+    .unwrap();
+    let whole = s.transaction(|tx| tx.query(read, &[])).unwrap();
+    drop(s);
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut wrong, mut let_out) = (0, Vec::new());
+    for page in 1..bytes.len() / PAGE {
+        for write_first in [true, false] {
+            std::fs::write(&path, &bytes).unwrap();
+            overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
+            let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+                continue;
+            };
+            let mut seen = false;
+            let done = s.transaction(|tx| {
+                tx.query("SELECT value FROM kv WHERE key = 'k'", &[])?;
+                if write_first {
+                    tx.execute(set, &[])?;
+                }
+                seen = tx.query(read, &[])? != whole;
+                if !write_first {
+                    tx.execute(set, &[])?;
+                }
+                Ok(())
+            });
+            wrong += usize::from(seen);
+            if seen && done.is_ok() {
+                let_out.push((page, write_first));
+            }
+        }
+    }
+    assert!(wrong > 0);
+    assert!(
+        let_out.is_empty(),
+        "{wrong} read wrong, let out: {let_out:?}"
+    );
+}
+
+/// What the look before a commit fails on isn't saved: the caller, who is told
+/// so, may do it again.
+#[test]
+fn what_is_refused_beside_a_wrong_read_isnt_saved() {
+    const PAGE: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("refused");
+    let path = dir.path().join("daemon.sqlite3");
+    let s = SqlCipherStorage::create(&path, &k).unwrap();
+    let long = "x".repeat(9000);
+    s.transaction(|tx| {
+        tx.execute("CREATE TABLE long (v TEXT)", &[])?;
+        tx.execute("CREATE TABLE done (n INTEGER)", &[])?;
+        tx.execute("INSERT INTO long VALUES (?)", &[text(&long)])
+    })
+    .unwrap();
+    drop(s);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut refused = 0;
+    for page in 1..bytes.len() / PAGE {
+        std::fs::write(&path, &bytes).unwrap();
+        overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
+        let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+            continue;
+        };
+        let done = s.transaction(|tx| {
+            tx.execute("INSERT INTO done VALUES (1)", &[])?;
+            tx.query("SELECT v FROM long", &[])
+        });
+        drop(s);
+        overwrite(&path, page * PAGE, &bytes[page * PAGE..(page + 1) * PAGE]);
+        let s = SqlCipherStorage::open(&path, &k).unwrap();
+        let rows = s
+            .transaction(|tx| tx.query("SELECT n FROM done", &[]))
+            .unwrap();
+        assert_eq!(rows.len(), usize::from(done.is_ok()), "page {page}");
+        refused += usize::from(done.is_err());
+    }
+    assert!(refused > 0);
+}

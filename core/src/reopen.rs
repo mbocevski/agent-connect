@@ -138,12 +138,21 @@ impl Reopen {
 /// decrypted comes as zeros. `SQLite` notices that for a page of a table or an
 /// index, but not for one that continues a long value: the value is wrong in
 /// part, and no call fails. `SQLCipher` remembers the error and only shows it
-/// when it next reads or writes a page. So one is read here: page 1, which is
-/// cached until then. A transaction that wrote doesn't need it, as its writes
-/// fail.
+/// when it next reads or writes a page. So the schema's pages are read here,
+/// which are cached until then.
 ///
-/// Call it with no transaction open and no statement being read. Another
-/// connection's lock isn't an error. Any other is noted in `faults`.
+/// Call it with no statement being read, and
+///
+/// - before the commit of a transaction that changed something, so that it is
+///   undone if this fails. Its commit may say nothing: `SQLite` counts a row
+///   that is set to what it already is, but writes no page for it. Page 1 stays
+///   cached in a transaction, so the schema must need more than that one, as
+///   those of both databases do (their tests fail otherwise).
+/// - after any other transaction, one with an undone step and a rollback
+///   journal among them, and after a read outside one.
+///
+/// Another connection's lock isn't an error, so a read goes unlooked at while
+/// another program holds the file. Any other is noted in `faults`.
 ///
 /// # Errors
 ///
@@ -321,6 +330,50 @@ mod tests {
         let again = Reopen::new(&path, &k, true, |_| Ok(())).unwrap();
         again.replace(&mut conn, &StoreFaults::default()).unwrap();
         assert_eq!(log(), before);
+    }
+
+    /// A record is set to what it already is: a change is counted, but no page
+    /// is written, so the commit says nothing of one that was read wrong.
+    #[test]
+    fn a_wrong_read_beside_an_unchanged_write_is_an_error() {
+        const PAGE: usize = 4096;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, k) = (dir.path().join("mls.sqlite3"), key("unchanged"));
+        let long = vec![b'v'; 18000];
+        let store = SqliteStore::open(&path, &k).unwrap();
+        store.put_record(b"k", Some(&long)).unwrap();
+        store.put_record(b"other", Some(b"same")).unwrap();
+        drop(store);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut wrong = 0;
+        for page in 1..bytes.len() / PAGE {
+            for (write_first, undo) in [(true, false), (false, false), (true, true)] {
+                std::fs::write(&path, &bytes).unwrap();
+                overwrite(&path, (page * PAGE + 100) as u64, &[0x5a; 64]);
+                let Ok(store) = SqliteStore::open(&path, &k) else {
+                    continue;
+                };
+                let mut seen = false;
+                let done = crate::journal::Tx::begin(&store).and_then(|tx| {
+                    if undo {
+                        store.begin()?;
+                        store.put_record(b"other", Some(b"same"))?;
+                        store.rollback()?;
+                    }
+                    if write_first {
+                        store.put_record(b"other", Some(b"same"))?;
+                    }
+                    seen = store.get_record(b"k")?.as_ref() != Some(&long);
+                    if !write_first {
+                        store.put_record(b"other", Some(b"same"))?;
+                    }
+                    tx.commit()
+                });
+                wrong += usize::from(seen);
+                assert!(!seen || done.is_err(), "page {page}, {write_first}, {undo}");
+            }
+        }
+        assert!(wrong > 0);
     }
 
     /// Whatever page is damaged, or lost and read as zeros: each read of the
