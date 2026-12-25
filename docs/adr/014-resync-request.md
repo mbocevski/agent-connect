@@ -142,7 +142,25 @@ to remove someone in a hurry, after a theft for instance.
 | Automatic Update | Yes. None is made while 64 keys are kept |
 | Add | Yes, up to 64 keys. After that it goes without an Update, as today, and adds none |
 | Add that also changes the policy, removal, policy change, owner transfer | Yes, always |
+| Commit of other members' leaves, answer to a re-sync | Yes. While 64 keys are kept, this instance goes last: it commits only if no other member has after everyone's turn |
 | A new request | Yes, its KeyPackage's |
+
+**One change costs one key an epoch.** Today the runtime builds a refused
+commit again, up to 8 times, and tries other members' leaves again every
+minute. Each of those would add a key, and a relay that refuses them all could
+fill the store by itself. So:
+
+- A refused commit stays pending until another commit of its epoch is merged.
+  Messages still go out meanwhile. To try the same change again in the same
+  epoch, the instance sends the same bytes under the same `msg_id`.
+- In that epoch only a change made by a human, or the instance's own leave, may
+  take its place. The runtime's own commits wait for the next epoch. Otherwise
+  two changes that take turns would add a key each time.
+- The key is saved when the commit is discarded.
+
+That changes SPEC §8.3, which has the sender discard the commit on the refusal.
+It also helps on its own: if the relay did deliver the refused commit, its copy
+confirms it, and the instance stays in step.
 
 At most 256 keys are kept, since the request names them all. With one more, the
 instance keeps the oldest, which is the last leaf the group was seen to hold,
@@ -153,13 +171,17 @@ An ordinary group stays far below that. A joining instance sends
 identities are enough for the keys before them to go. Setting up a group for 30
 agents never gets near 64. Neither do holidays: if every other member is
 offline, an owner that stays online makes one Update a day, and reaches 64
-after two months. The Updates then pause until members are back. Only removals
-and policy changes made by a human can lead from there to 256, about 190 of
-them without a sign of life from the group.
+after two months. The Updates then pause until members are back.
 
-So what remains for a lying relay is this: it accepts more than 255 such
-commits, delivers only some of them, and nobody is heard all that time. The
-human has been told long before:
+From 64 to 256 it takes about 190 more commits without a sign of life from the
+group. They are changes made by a human, or leaves, of which each instance has
+one, or answers to re-syncs, of which there are at most 3 a day for each
+instance.
+
+So what remains for a lying relay is this: it accepts more than 255 commits,
+delivers only some of them, and lets nobody be heard all that time. With a
+dishonest member that asks for a re-sync again and again, it needs no human for
+that, but still months. The human has been told long before:
 
 - **The group's details** show how many own changes the others haven't been seen
   to follow, and since when. That is worth knowing after any removal: until the
@@ -192,9 +214,8 @@ So an old copy gains nothing from it. The protection from old copies comes from
 the group replacing the leaf, not from the instance forgetting the key.
 
 **Commits sent again.** A commit whose first answer was lost is sent again, and
-may be refused by a relay that has forgotten it. However long the instance
-waits before it discards that commit, the discard saves its key in the same
-way.
+may be refused by a relay that has forgotten it. It is a refused commit like
+any other: it stays pending, and the discard saves its key.
 
 ### The answer: one commit
 
@@ -546,7 +567,7 @@ so that member would be out of sync itself. So:
 | | |
 |---|---|
 | Wire format | The `resync_request` kind, `ResyncRequest`, `ac_resync`, the sealed Welcome, two labels in SPEC §3.5 |
-| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; the key of a refused commit), §9.2, §9.5 (the daily Update belongs in §3.1), §12 |
+| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; when a refused commit is discarded, and its key), §9.2, §9.5 (the daily Update belongs in §3.1), §12 |
 | Protocol version | Stays 0: nothing existing changes its meaning, and the capability keeps the new commit away from those who don't know it |
 | Group policy | None. A new field would make 0.2.x reject every policy that has it |
 | Local API and events | The events above; `resync` in the group's details; the two commands; `409 resync_unconfirmed`; the number of own changes not seen to be followed, in the group's details |
@@ -596,9 +617,12 @@ feature is off until slice 7.
    after a join, and a store copied then doesn't open the recorded Welcome;
    nothing is left once it is, or after a leave or a removal; a removal is
    still made at 64 keys and at 256; at 257 the oldest stays; at 64 no
-   automatic Update is made, and an Add adds no key. With one peer and a second
-   instance on either side, with an owner's own replicas only, and with nobody
-   else, the keys go too.
+   automatic Update is made, and an Add adds no key; a relay that refuses the
+   commit of a leave 300 times and delivers the third costs one key, and the
+   instance merges its own copy, or comes back if that is withheld; a
+   leave and an Update that are refused in turn cost one key. With one peer and
+   a second instance on either side, with an owner's own replicas only (where
+   the keys wait for a replica), and with nobody else, the keys go too.
 
 2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
    Update in every Add; the daily Update of the owner's and admins' instances.
