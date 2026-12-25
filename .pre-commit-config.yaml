@@ -89,7 +89,7 @@ repos:
 
   # Docs: Markdown lint, offline link check, prose rules (CONTRIBUTING.md).
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.2
+    rev: v0.4.3
     hooks:
       - id: rumdl-check
         priority: 10
