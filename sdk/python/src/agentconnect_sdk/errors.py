@@ -43,10 +43,11 @@ class DataDirLockedError(AgentConnectError):
         self.holder = holder
 
 
-class KeystoreError(AgentConnectError):
+class KeystoreError(AgentConnectError, RuntimeError):
     """The keystore refused the embedded agent's start: its keyring can't be
     reached, say, or it isn't clear which keystore holds the identity. The
-    message says what to do; no new identity is made in its place."""
+    message says what to do; no new identity is made in its place. It is a
+    ``RuntimeError`` too, which is what 0.2.0 raised."""
 
     def __init__(self, message: str) -> None:
         super().__init__("keystore", message)

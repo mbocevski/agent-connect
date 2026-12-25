@@ -435,6 +435,7 @@ async def test_a_keystore_refusal_is_an_sdk_error(tmp_path: Path) -> None:
     assert e.value.code == "keystore"
     assert "keystore record can't be read" in e.value.message
     assert isinstance(e.value, AgentConnectError)
+    assert isinstance(e.value, RuntimeError), "what 0.2.0 raised"
     await agent.aclose()
 
 
