@@ -1979,6 +1979,30 @@ impl<S: Store> OpenMlsProvider for Provider<S> {
 
 #[cfg(test)]
 mod tests {
+    /// An injected failure reaches the calls it was asked for and no other:
+    /// every one of OpenMLS's for an empty name, never `core`'s own then.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn an_injected_failure_reaches_only_the_calls_it_names() {
+        use super::{RECORD_READ, StoreFaults, UNDO};
+
+        let faults = StoreFaults::default();
+        let fails = |name| faults.injected(name).is_some();
+        faults.fail("", rusqlite::ffi::SQLITE_FULL);
+        assert!(fails("write_tree"));
+        assert!(!fails(RECORD_READ));
+        assert!(!fails(UNDO));
+        faults.fail("write_tree", rusqlite::ffi::SQLITE_FULL);
+        assert!(fails("write_tree"));
+        assert!(!fails("write_context"));
+        assert!(!fails(RECORD_READ));
+        faults.fail(UNDO, rusqlite::ffi::SQLITE_FULL);
+        assert!(fails(UNDO));
+        assert!(!fails(RECORD_READ));
+        faults.heal();
+        assert!(!fails(UNDO));
+    }
+
     /// A failed `PRAGMA key` says which code SQLCipher gave, not only its
     /// generic "requires a key of one or more characters" for a key that is
     /// never empty here.
