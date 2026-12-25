@@ -23,7 +23,9 @@ The encryption keeps the relay from reading or changing messages unnoticed
   message sizes (rounded up to fixed buckets) and mailbox ids. It stores
   each invite's purpose, group name and inviter name as readable text, and
   anyone who has the link can read them too, so put nothing secret there. It
-  also sees the network address you connect from.
+  also sees the network address you connect from. When admins
+  [replace a group's owner](groups.md#owner-succession), it can read the
+  identities of both owners and of the admins who voted.
 - **A compromised host.** Whoever controls a member's machine has its keys
   and its plaintext. The daemon's databases are encrypted at rest, which
   protects a copied or stolen database file as long as the key isn't copied
