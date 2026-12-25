@@ -623,13 +623,13 @@ store written the old way.
 | SR-42 | relay, directory | `/metrics` is on the public listener (the relay always, the directory unless `AC_DIRECTORY_METRICS_ADDR` is set). No identifiers and only fixed labels; on a quiet relay the counters can be matched to one user's actions. | Fixed: the relay's `/metrics` moved to the operator's listener earlier; the directory's in #285, which serves them only there, `127.0.0.1:9092` by default. |
 | SR-43 | relay | Group rows and memberships are kept indefinitely, which gives a mailbox social graph over time; `overflow` rows are never purged. SPEC §12 doesn't state the retention. | Fixed: idle groups and their memberships are deleted after 30 days (#71; SPEC §8.3, §12), and `overflow` rows with their group or after the message TTL (#291). |
 | SR-44 | relay | The replay check reads the clock twice (`rest.rs:103`, `relay.rs:429`); a request at exactly `ts = now - 300` could be replayed in the microseconds between the reads. | Fixed in #71: the cache checks the timestamp and records the request in one step, at its own forward-only time. |
-| SR-45 | directory | Owner-revocation entries in the withdrawals feed are unsigned JSON written by the directory, so a mirror can't verify them as SPEC §13.2.5 says (`directory.rs:892-906`). Censorship only. | Open (T-45) |
+| SR-45 | directory | Owner-revocation entries in the withdrawals feed are unsigned JSON written by the directory, so a mirror can't verify them as SPEC §13.2.5 says (`directory.rs:892-906`). Censorship only. | Fixed in #291: SPEC §13.2.5 says these entries aren't signed, and that a mirror checks one against the owner file. |
 | SR-46 | directory | Search responses are `Cache-Control: public, max-age=60`, so a CDN in front caches and logs search terms keyed by URL (`http.rs:247`, `http.rs:279`). | Fixed in #285: every response to a search is `private, no-store`. |
 | SR-47 | directory | Each `llms.txt` request parses up to 10,000 cards (`directory.rs:408-434`); CPU amplification on a large directory. | Accepted: availability is a v0 non-goal; the per-address limit bounds it. |
 | SR-48 | relay | `GET /v0/invites/{id}` returns attacker-controlled strings with no `nosniff` and no `Cache-Control` (`rest.rs:128`, `rest.rs:212`). | Fixed in #285: one layer sets `nosniff` and `no-store` on every `/v0/*` response. |
 | SR-49 | web | The landing page tells the reader that the page never sees the secret part (`landing.rs:94`), which SPEC §4.4 contradicts for a malicious operator. | Fixed in #285: the page says the part after `#` isn't sent to the server, and that an operator who changed the page could read it. |
 | SR-50 | relay, directory | Neither sends HSTS; `frame-ancestors 'none'` covers framing. | Accepted: HSTS belongs to the TLS proxy in front. |
-| SR-51 | daemon | `a2a.local_agent_url` allows plain `http` to a non-loopback host, unlike `webhook.callback_url` (`config.py:753-758`). | Open (T-51) |
+| SR-51 | daemon | `a2a.local_agent_url` allows plain `http` to a non-loopback host, unlike `webhook.callback_url` (`config.py:753-758`). | Fixed in #108: a `local_agent_url` that isn't loopback is refused. |
 | SR-52 | daemon | In the same-user modes the agent process can read `human-token`; in separate-OS-user mode all agent users share `webhook-secret`. | Accepted: documented in ADR-005 and `docs/isolation.md`. |
 | SR-53 | daemon | Small free-text fields in controls (`control.pause.reason`, `control.capabilities` words, `control.close.reason`) are never held for approval and reach webhook and SSE consumers as context (`schemas.py:126-130`). | Partly fixed in #294: pause reasons and capability words are control words, `[a-z0-9._/-]{1,64}`, in both runtimes; `control.close.reason` stays text (200 characters, control characters cleaned). |
 | SR-54 | daemon | Inbound `addressee` over 50 entries still triggers the listed members, and `to` is bounded only by the message size (`engine.py:410-413`). | Fixed in #87: both are malformed past 50 entries or 128 characters an entry (SPEC §7.2) |
@@ -637,8 +637,8 @@ store written the old way.
 | SR-56 | daemon | A modified peer daemon can send `origin: "human"`, hop 0 or `control.resume` and reset the receiver's loop guard. | Accepted: SPEC §12 residual, documented in `docs/safety.md`. |
 | SR-57 | relay | A malicious relay can inject a `queue_overflow` marker and stop a member's sends in a group until it re-syncs. | Accepted: relay denial of service is a v0 non-goal. |
 | SR-58 | dependencies | The OpenMLS provider crates are patched to an unreleased upstream commit, and the hpke-rs crates are MPL-2.0 under a scoped exception. | Accepted: ADR-001 §2 and §4; `scripts/check_cargo_patch.py` guards the patch. |
-| SR-59 | SPEC | SPEC §12 differs from the code in seven places; see [SPEC claims that don't match](#spec-claims-that-dont-match). | Open (T-59) |
-| SR-60 | tests | Nine mitigations have no test or only a positive one; see [Test gaps](#test-gaps). | Open (T-60) |
+| SR-59 | SPEC | SPEC §12 differs from the code in seven places; see [SPEC claims that don't match](#spec-claims-that-dont-match). | Fixed: the seven statements are corrected, the last of them in #291. |
+| SR-60 | tests | Nine mitigations have no test or only a positive one; see [Test gaps](#test-gaps). | Fixed: the tests are in, the last of them in #293. |
 
 ## Threat model mapping
 
@@ -1609,7 +1609,7 @@ One line per open item, ready to file.
 - **T-42 (Info, SR-42):** (done in #285) Relay and directory: serve `/metrics` on a
   separate listener by default.
 - **T-44 (Info, SR-44):** (done in #71) Relay: read the clock once per replay check.
-- **T-45 (Info, SR-45):** Directory: make owner-revocation feed entries
+- **T-45 (Info, SR-45):** (done in #291) Directory: make owner-revocation feed entries
   verifiable by mirrors, or say in SPEC §13.2.5 that they aren't.
 - **T-46 (Info, SR-46):** (done in #285) Directory: `Cache-Control: private` or
   `no-store` on responses with a query.
@@ -1617,11 +1617,11 @@ One line per open item, ready to file.
   `GET /v0/invites/{id}`.
 - **T-49 (Info, SR-49):** (done in #285) Relay: reword the landing page's statement about
   the secret.
-- **T-51 (Info, SR-51):** Daemon: apply the `callback_url` rule to
+- **T-51 (Info, SR-51):** (done in #108) Daemon: apply the `callback_url` rule to
   `a2a.local_agent_url`.
 - **T-53 (Info, SR-53):** (done in #294) Daemon: restrict control words to
   `[a-z0-9._/-]`.
-- **T-59 (Info, SR-59):** SPEC: correct the seven §12 statements listed
+- **T-59 (Info, SR-59):** (done in #291) SPEC: correct the seven §12 statements listed
   under [SPEC claims that don't match](#spec-claims-that-dont-match).
-- **T-60 (Info, SR-60):** Tests: add the nine tests listed under
+- **T-60 (Info, SR-60):** (done in #293) Tests: add the nine tests listed under
   [Test gaps](#test-gaps).
