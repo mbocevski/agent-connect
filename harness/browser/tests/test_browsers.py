@@ -110,17 +110,24 @@ window.ready = true;
 
 WORKER = """console.log("worker: loading the module");
 // OPFS's own file calls, made to fail on request: the nth flush from `arm`
-// on (`flush`), the nth call that changes a file (`any`), or that one and
-// every later call, reads too (`stuck`).
+// on (`flush`), the nth call that changes a file (`any`), that one and
+// every later call, reads too (`stuck`), or the nth and every later call that
+// makes a file longer, as when the origin's quota is used up (`full`).
 let nth = 0, mode = "", calls = 0;
 const handle = FileSystemSyncAccessHandle.prototype;
 for (const name of ["write", "truncate", "flush", "read"]) {
   const real = handle[name];
   handle[name] = function (...args) {
     if (nth > 0) {
-      const counts = mode === "flush" ? name === "flush" : name !== "read";
+      const size = this.getSize();
+      const counts = {
+        flush: name === "flush",
+        full: (name === "write" && (args[1]?.at ?? 0) + args[0].byteLength > size)
+          || (name === "truncate" && args[0] > size),
+      }[mode] ?? name !== "read";
       if (counts) calls++;
-      if (mode === "stuck" ? calls >= nth : counts && calls === nth) {
+      const later = mode === "stuck" || (mode === "full" && counts);
+      if (later ? calls >= nth : counts && calls === nth) {
         throw new DOMException(`${name} failed on request`, "InvalidStateError");
       }
     }
@@ -408,13 +415,14 @@ async def test_an_interrupted_transaction_is_rolled_back_whatever_the_key(page: 
     }
 
 
-@pytest.mark.parametrize("mode", ["flush", "any", "stuck"])
+@pytest.mark.parametrize("mode", ["flush", "any", "stuck", "full"])
 async def test_a_step_whose_files_fail_says_what_became_of_it(page: Page, mode: str) -> None:
     """Each call of a commit on OPFS's files fails in turn, in both stores.
     What the step said always matches the database opened again (the export
     checks each). A commit whose last flush fails is saved and reports an
     error: it is done. If nothing works after the failure, the step says
-    that it can't tell, and the store takes no more."""
+    that it can't tell, and the store takes no more. Storage that is full
+    never does that: a peer could fill it."""
     said = await in_worker(page, "opfsFailedCommits", "member", mode)
     print(f"failed commits, {mode}: {said}")
     for store in ("daemon", "core"):

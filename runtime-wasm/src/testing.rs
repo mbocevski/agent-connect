@@ -1240,7 +1240,8 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
     };
     let mut core = Outcomes::default();
     // It makes some 90 calls, and opening it for each takes a while.
-    let stride = if mode == "flush" { 1 } else { 5 };
+    let few = matches!(mode.as_str(), "flush" | "full");
+    let stride = if few { 1 } else { 5 };
     for nth in (1..=MOST_CALLS).step_by(stride) {
         let client = open().await?;
         let mut group = client.create_group("g", "p").map_err(js)?;

@@ -329,7 +329,8 @@ contract.
     that wasn't can be repeated. If the database can't be read either,
     nobody can tell. The caller then hears `interrupted`, both databases
     take no further transaction, and the node's workers end; the host has to
-    stop the node and open it again. A commit that fails in a native
+    watch for it (`Node::outcome_unknown`), stop the node and open it again,
+    since nothing tells the person that the node has ended. A commit that fails in a native
     database is undone as long as the process runs, so those write no such
     number. The
     databases open through the host's gate, after the randomness check

@@ -13,7 +13,9 @@ use super::Caller;
 use crate::errors::ApiError;
 use crate::introductions::Asker;
 use crate::node::test_support::{Native, node, open_at, query};
-use crate::platform::{FakeClock, Spawn, SqlValue, TokioSpawn, TokioTimer};
+use crate::platform::{
+    FakeClock, Spawn, SqlValue, Storage as _, StorageError, TokioSpawn, TokioTimer,
+};
 use crate::pyjson::Json;
 use crate::tokens::HumanDigest;
 
@@ -363,6 +365,35 @@ async fn a_send_of_unknown_outcome_ends_the_node() {
         &Json::from(&json!({"body": {"text": "hi"}})),
     )
     .unwrap();
+}
+
+/// When nobody can tell whether a step of the core's was saved, the node ends
+/// the same way: the runtime's database takes no step either.
+#[tokio::test]
+async fn a_core_step_of_unknown_outcome_ends_the_node() {
+    let (_dir, node, group) = asking();
+    let databases = node.databases().unwrap();
+    {
+        let client = databases.client().lock().unwrap();
+        let mut held = client
+            .load_group(&b64_decode(&group, "group id").unwrap())
+            .unwrap()
+            .unwrap();
+        let faults = client.store_faults();
+        faults.fail(COMMIT_UNREADABLE, IOERR);
+        assert_eq!(
+            held.update(&client).unwrap_err(),
+            agentconnect_core::Error::OutcomeUnknown
+        );
+        faults.heal();
+    }
+    assert!(node.outcome_unknown());
+    assert!(node.track().is_none(), "no more work");
+    assert_eq!(
+        databases.store().transaction(|_| Ok(())),
+        Err(StorageError::Stopped),
+        "the runtime's store ends with it"
+    );
 }
 
 /// A group whose creation nobody can tell was saved keeps its core state:
