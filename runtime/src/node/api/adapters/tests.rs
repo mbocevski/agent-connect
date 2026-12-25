@@ -193,6 +193,14 @@ async fn the_route_answers_and_stores_as_the_pythons() {
     {
         let config: Vec<String> = serde_json::from_value(run["config"].clone()).unwrap();
         let (_dir, node, _) = started(run["now"].as_i64().unwrap(), &config);
+        // The fixture's own group, which the vectors' store doesn't have, was
+        // checked as the adapters started.
+        for sql in [
+            "DELETE FROM events WHERE type = 'adapter_unavailable'",
+            "DELETE FROM kv WHERE key = 'delivery/unavailable'",
+        ] {
+            node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+        }
         seed(&node, &run["seed_sql"]);
         let Some(Json::Array(ordered_steps)) = ordered_run.get("steps") else {
             panic!("no steps")

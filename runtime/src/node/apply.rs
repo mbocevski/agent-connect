@@ -1452,6 +1452,9 @@ mod tests {
                 Some("registering"),
                 false,
             ),
+            // Revoked, maybe while it was being registered: it takes nobody
+            // in, and the group timer ends it at the relay.
+            ("revoked", r#"{"kind": "knock"}"#, Some("revoking"), true),
         ] {
             let (_dir, node, group) = node();
             run(&node, "UPDATE groups SET origin = ?", &[text(origin)]);

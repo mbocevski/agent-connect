@@ -2110,14 +2110,6 @@ pub trait FollowupHost: MemberHost {
     /// The core's.
     fn pending_leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError>;
 
-    /// The invites being registered at the relay right now
-    /// (`Engine._registering`, read from the store).
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn registering_invites(&self) -> Result<Vec<crate::store::invites::InviteRow>, GroupError>;
-
     /// Whether a join request for the group waits for the human
     /// (`Store.approvals("pending")`).
     ///
@@ -2651,7 +2643,6 @@ pub fn alone_now<H: FollowupHost + ?Sized>(
     }
     let mut invites = host.invites("open")?;
     invites.extend(host.invites("registering")?);
-    invites.extend(host.registering_invites()?);
     if invites.iter().any(|i| i.group_id == group_id) || host.pending_approval(group_id)? {
         return Ok(false);
     }

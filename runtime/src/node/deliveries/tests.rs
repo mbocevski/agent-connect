@@ -638,6 +638,43 @@ async fn a_group_without_a_running_adapter_is_flagged_and_told() {
     );
 }
 
+/// The human hears of a group none of whose listed adapters runs when the
+/// node starts, not with the group's first message; once, however often it
+/// starts, and once more when one runs again. A group that has ended, or
+/// that has its adapters, is told nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_missing_adapter_is_told_at_the_start() {
+    let (dir, node, group, _timer) = opened();
+    let gone: &[&str] = &["adapter_unavailable"];
+    let back: &[&str] = &["adapter_unavailable", "adapter_available"];
+    let mut node = Some(node);
+    for (config, status, told) in [
+        ("a", "active", &[][..]),
+        ("gone", "left", &[]),
+        ("gone", "active", gone),
+        ("gone", "active", gone),
+        ("a", "active", back),
+        ("a", "active", back),
+    ] {
+        let running = node.take().unwrap_or_else(|| {
+            let clock = Arc::new(FakeClock::default());
+            let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+            Arc::new(open_at(dir.path(), clock, timer).unwrap())
+        });
+        write(&running, "UPDATE groups SET status = ?", &[text(status)]);
+        let a = Recorder::new("a", Mode::Ack);
+        start(&running, &[&a], &[config]);
+        settle().await;
+        let sql = "SELECT type FROM events WHERE type LIKE 'adapter_%' AND group_id = ? \
+                   ORDER BY rowid";
+        let events = running.tx(|tx| tx.query(sql, &[text(&group)])).unwrap();
+        let told: Vec<_> = told.iter().map(|kind| vec![text(kind)]).collect();
+        assert_eq!(events, told, "{config}, {status}");
+        assert_eq!(a.events.load(Ordering::SeqCst), 0, "the human's only");
+        running.stop_within(Some(Duration::ZERO)).await;
+    }
+}
+
 /// A message whose relay ack was kept back for its delivery is acked at
 /// the relay once it is done, and once only; one that was acked when it
 /// came is not acked again.

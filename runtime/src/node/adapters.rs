@@ -402,6 +402,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(running) = self.adapters.running.get() else {
             return Ok(());
         };
+        // Told now, not with a group's first message.
+        self.check_held_groups(&running.registry);
         // Counted, so the node's stop waits for every task they start.
         let counted: Arc<dyn Spawn> = Arc::new(Counted {
             inner: Arc::clone(spawn),
