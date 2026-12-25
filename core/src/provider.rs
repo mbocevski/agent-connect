@@ -2067,6 +2067,35 @@ mod tests {
         assert_eq!(faults.outages(), 0);
     }
 
+    /// A test that asks for a failure gets it in the calls it named, and in no
+    /// other: every call of OpenMLS's for an empty name, but not the core's
+    /// own, or else only the one named.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn only_the_calls_asked_for_fail() {
+        let faults = StoreFaults::default();
+        let calls = ["read", "write", RECORD_READ, UNDO];
+        let failing = || calls.map(|name| faults.injected(name).is_some());
+        assert_eq!(failing(), [false; 4], "none asked for");
+        for (asked, fail) in [
+            ("", [true, true, false, false]),
+            ("read", [true, false, false, false]),
+            (UNDO, [false, false, false, true]),
+        ] {
+            faults.fail(asked, rusqlite::ffi::SQLITE_FULL);
+            assert_eq!(failing(), fail, "{asked:?}");
+        }
+        faults.heal();
+        assert_eq!(failing(), [false; 4], "healed");
+    }
+
+    /// A store in memory has no failures of its own to note.
+    #[test]
+    fn a_store_in_memory_notes_no_failures() {
+        use sealed::Backend as _;
+        assert!(MemoryStore::new().faults().is_none());
+    }
+
     /// The journal keeps a message's decrypted result until it is consumed:
     /// neither its row nor the store in memory prints what they hold.
     #[test]
@@ -3639,9 +3668,11 @@ mod tests {
             store.begin().unwrap();
             store.put_record(b"k", Some(&[0; 5000])).unwrap();
             store.rollback().unwrap();
+            assert!(store.rolled_back.get(), "the pages are still to go");
             drop(rows);
             store.begin().unwrap();
             store.commit().unwrap();
+            assert!(!store.rolled_back.get(), "gone");
             assert_eq!(
                 mls_group_tables(store.conn()).map_err(|e| e.to_string()),
                 Ok(tables.clone()),

@@ -150,3 +150,34 @@ fn a_refused_write_isnt_a_bad_message() {
         assert!(refused(make, process) > 0);
     }
 }
+
+/// Once the store failed, a step's answer is the store's error, whatever it
+/// was before; one that is the store's already keeps its kind and its text.
+/// Without a failure every answer stays as it is.
+#[test]
+fn a_step_answers_a_store_that_failed_with_the_stores_error() {
+    let w = world();
+    let answers = || {
+        [
+            Ok(()),
+            Err(Error::Mls("bad message".into())),
+            Err(Error::Storage("disk full".into())),
+            Err(Error::StorageKey),
+        ]
+        .map(|out| w.b.settled(out).map_err(|e| format!("{e:?}")))
+    };
+    let [fine, message, storage, key] = answers();
+    assert_eq!(fine, Ok(()));
+    assert_eq!(message, Err(r#"Mls("bad message")"#.into()));
+
+    let refused = rusqlite::Error::InvalidQuery;
+    w.b.store_faults().note(&refused);
+    let failed: Result<(), String> =
+        Err(r#"Storage("the store failed while the message was processed")"#.into());
+    assert_eq!(
+        answers(),
+        [failed.clone(), failed, storage.clone(), key.clone()]
+    );
+    assert_eq!(storage, Err(r#"Storage("disk full")"#.into()));
+    assert_eq!(key, Err("StorageKey".into()));
+}
