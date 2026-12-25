@@ -434,6 +434,10 @@ and says so (`scope: agent` in its JSON).
 An agent user that points the CLI at the daemon's own configuration can't read
 its data directory, and gets `token_unreadable`: it sets `AC_DATA_DIR` instead.
 
+An agent's command that comes right after the daemon's start may fail with
+`daemon_unreachable`. The agent directory has no `daemon.lock`, so the CLI can't
+see there that the daemon is starting, and tries for one second only.
+
 Agents check the daemon too. Before sending the token, the CLI, the SDK and
 `agentconnect mcp` check that the socket's server runs as the owner of the
 directory the token came from: `agentconnect` for the agent directory, and
