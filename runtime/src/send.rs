@@ -45,7 +45,7 @@ use crate::platform::{StorageError, Tx};
 use crate::policy::{Budgeted, Decision, Hold, HoldRequest, Inbound, Outbound, Policy, Settings};
 use crate::pyjson::{self, Json};
 use crate::store::GroupRow;
-use crate::store::outbox::OutboxRow;
+use crate::store::outbox::{OutboxRow, SENT_BEFORE};
 
 /// A future the host hands back.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -675,6 +675,8 @@ pub async fn run_app<H: AppHost + ?Sized>(
                 current_epoch,
             }) if code == "epoch_conflict" => {
                 pop(&mut payload, "env"); // too old an epoch: seal again
+                // Only the relay says that nobody got it.
+                set(&mut payload, SENT_BEFORE, Json::Bool(true));
                 dropped = true;
                 // The relay takes the epoch before its own too, so one that
                 // names no later epoch than the next has nothing on the way.

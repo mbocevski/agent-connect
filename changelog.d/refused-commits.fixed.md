@@ -6,4 +6,6 @@
   change that has neither landed nor failed after 10 minutes raises
   `change_waiting` for the human. A commit that the relay keeps answering with
   `internal` is sent until the relay takes or refuses it, and the messages of
-  that group wait for it.
+  that group wait for it: `change_waiting` then says how many, also for a key
+  update that the daemon made by itself. `send_failed` has `sent: false` for a
+  message that was never sent to the relay.

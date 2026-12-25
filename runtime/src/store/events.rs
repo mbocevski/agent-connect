@@ -221,6 +221,16 @@ pub fn release(
     })
 }
 
+/// Whether an event with this id is recorded.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn recorded(tx: &dyn Tx, event_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query("SELECT 1 FROM events WHERE event_id = ?", &[t(event_id)])?;
+    Ok(!found.is_empty())
+}
+
 /// Whether an agent, the main one or the restricted tier's, may see this
 /// event.
 ///

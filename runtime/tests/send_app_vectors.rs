@@ -14,9 +14,19 @@ use agentconnect_runtime::outbox::{Conflict, MAX_COMMIT_ATTEMPTS, Refused, Sched
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{AppHost, BoxFuture, Ran, SealSteps, SealTx, Stop, run_app};
 use agentconnect_runtime::store::GroupRow;
-use agentconnect_runtime::store::outbox::{OutboxRow, STORED_DEPTH};
+use agentconnect_runtime::store::outbox::{OutboxRow, SENT_BEFORE, STORED_DEPTH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+/// The payload's text, without the mark of an envelope that was sent and
+/// dropped, which the Python didn't keep.
+fn as_the_python(payload: &Json) -> String {
+    let mut payload = payload.clone();
+    if let Json::Object(members) = &mut payload {
+        members.retain(|(key, _)| key != SENT_BEFORE);
+    }
+    pyjson::dumps(&payload)
+}
 
 const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 const START: i64 = 1_735_689_600;
@@ -102,7 +112,7 @@ impl SealTx for Tx<'_, '_> {
     ) -> Result<Option<Json>, Stop> {
         self.0.call(format!(
             "floor_seal:{group_id}:{}:{epoch}",
-            pyjson::dumps(payload)
+            as_the_python(payload)
         ));
         if let Json::Object(m) = payload
             && let Some((_, inner)) = m.iter_mut().find(|(k, _)| k == "inner")
@@ -153,7 +163,7 @@ impl SealTx for Tx<'_, '_> {
     fn store_payload(&mut self, seq: i64, payload: &Json) -> Result<(), Stop> {
         self.0.call(format!(
             "update_outbox:{seq}:{}:None",
-            pyjson::dumps(payload)
+            as_the_python(payload)
         ));
         Ok(())
     }
@@ -280,7 +290,7 @@ impl AppHost for Host<'_> {
         late: bool,
     ) -> Result<Conflict, Stop> {
         if self.case["waits"] == true {
-            let payload = pyjson::dumps(payload);
+            let payload = as_the_python(payload);
             self.call(format!(
                 "conflicted:{seq}:{payload}:{group_id}:{sealed}:{late}"
             ));
@@ -326,7 +336,7 @@ impl AppHost for Host<'_> {
     fn enqueue(&self, kind: &str, group_id: &str, payload: &Json, now: i64) -> Result<i64, Stop> {
         self.call(format!(
             "enqueue:{kind}:{group_id}:{}:{now}",
-            pyjson::dumps(payload)
+            as_the_python(payload)
         ));
         Ok(self.case["update_seq"].as_i64().unwrap())
     }
@@ -337,7 +347,7 @@ impl AppHost for Host<'_> {
         payload: Option<&Json>,
         state: Option<&str>,
     ) -> Result<(), Stop> {
-        let payload = payload.map_or_else(|| "None".to_owned(), pyjson::dumps);
+        let payload = payload.map_or_else(|| "None".to_owned(), as_the_python);
         self.call(format!(
             "update_outbox:{seq}:{payload}:{}",
             state.unwrap_or("None")

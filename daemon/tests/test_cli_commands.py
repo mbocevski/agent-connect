@@ -1326,6 +1326,24 @@ def test_events_say_what_a_silent_member_may_mean(fake: Fake) -> None:
     assert "failed" not in text
 
 
+def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:
+    data = {"intent": "remove", "since": 0, "messages_waiting": 0}
+    lines, _ = shown_event(fake, "change_waiting", data)
+    assert "has not taken effect" in lines[1]
+    lines, _ = shown_event(
+        fake, "change_waiting", {**data, "intent": "update", "messages_waiting": 2}
+    )
+    assert "have not been sent" in lines[1]
+    assert "in order" in lines[2]
+
+
+def test_events_say_that_a_message_was_never_sent(fake: Fake) -> None:
+    data = {"msg_id": "m", "code": "failed"}
+    assert len(shown_event(fake, "send_failed", data)[0]) == 1
+    lines, _ = shown_event(fake, "send_failed", {**data, "sent": False})
+    assert lines[1] == "    This message was never sent: nobody has it."
+
+
 def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
     bad = "ac:v0:\x1b[2J\n\u202eowner"
     holder = {"identity": bad, "roles": [bad], "seen": bad}

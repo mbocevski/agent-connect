@@ -856,7 +856,7 @@ These events go to the human token only, never to the agent:
 | Event | Data | When |
 |---|---|---|
 | `roles_held` | `roles` | This daemon joined a group you own as a new instance of yours, and someone else holds a role in it ([Departed roles](#departed-roles)). |
-| `change_waiting` | `intent`, `since` | A change has neither landed nor failed 10 minutes after it was queued at `since` (Unix seconds): this instance is offline, or the relay doesn't answer or keeps saying "not now". It comes once for each change, which goes on. It isn't raised for the commits the daemon makes by itself, such as key updates. |
+| `change_waiting` | `intent`, `since`, `messages_waiting` | A change has neither landed nor failed 10 minutes after it was queued at `since` (Unix seconds): this instance is offline, or the relay doesn't answer or keeps saying "not now". The change goes on. `messages_waiting` counts the messages of the group that haven't been sent, because the relay hasn't given a final answer to the change's commit: they go out in order once it does. Other groups aren't held up. It comes once for each change, and once more if messages start to wait later. For a commit the daemon makes by itself, such as a key update, it comes only if messages wait. |
 | `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). |
 | `member_silent` | `identity`, `instance_id`, `mailbox_id`, `added_at` | An instance this daemon added a day ago or more has sent nothing yet ([A member that has sent nothing](#a-member-that-has-sent-nothing)). |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
@@ -988,7 +988,8 @@ twice.
 A restart loses no waiting message and sends none twice, but starts the
 counts again. If this member is removed meanwhile, the message fails as soon
 as the daemon learns of it (`code: "failed"`, or `"not_member"` if the relay
-says so first).
+says so first). A `send_failed` with `sent: false` is about a message that was
+never sent to the relay, so nobody has it.
 
 A short-code message (`control.sas_*`) doesn't wait: it is only good for
 the epoch it was made in.

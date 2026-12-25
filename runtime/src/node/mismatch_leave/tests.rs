@@ -1313,7 +1313,7 @@ async fn just_removed(kind: &str) {
             "SELECT data FROM events WHERE type = 'send_failed'"
         ),
         [[SqlValue::Text(
-            r#"{"msg_id": "m-out", "code": "failed"}"#.into()
+            r#"{"msg_id": "m-out", "code": "failed", "sent": false}"#.into()
         )]],
         "{kind}"
     );

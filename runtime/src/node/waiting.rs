@@ -1,16 +1,18 @@
 //! The watch over changes that wait: a change the human made has neither
 //! landed nor failed after [`WAITING_SECS`], because the relay can't be
 //! reached, doesn't answer or only says "not now". The human hears of it once
-//! (`change_waiting`); the change goes on.
+//! (`change_waiting`); the change goes on. Of a change the runtime made by
+//! itself they hear only if messages of the group wait for it.
 
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::Node;
 use super::commits::OWN_INTENTS;
+use crate::emit::caused_id;
 use crate::inbound::Failure;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::{groups, outbox};
+use crate::store::{events, groups, outbox};
 use crate::worker::UNDOES_JOIN;
 
 /// How long a change waits before the human hears of it.
@@ -44,55 +46,97 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Tell each change that has waited too long, and when the next will
-    /// have (unix seconds). The event's id comes from its row, so it is
-    /// recorded once however often this runs.
+    /// have (unix seconds). The human hears of a change once, and once if
+    /// messages wait for it, which is all that is told of the runtime's own.
     fn tell_waiting_changes(&self) -> Result<Option<i64>, Failure> {
         let now = self.now_secs();
         let mut next: Option<i64> = None;
-        for (seq, group_id, kind, since) in self.waiting_changes()? {
-            let due = since.saturating_add(WAITING_SECS);
+        for change in self.waiting_changes()? {
+            let due = change.since.saturating_add(WAITING_SECS);
             if due > now {
                 next = Some(next.map_or(due, |n| n.min(due)));
                 continue;
             }
-            let data = Json::Object(vec![
-                ("intent".into(), Json::String(kind)),
-                ("since".into(), Json::Number(since.into())),
-            ]);
-            let cause = format!("outbox/{seq}");
+            let group_id = Some(change.group_id.as_str());
+            let alone = format!("outbox/{}", change.seq);
+            let held = format!("{alone}/messages");
             self.transact(None, |t| {
-                t.emit(Some(&group_id), "change_waiting", Some(&cause), &data)
+                let told = |cause: &str| {
+                    let id = caused_id(group_id, "change_waiting", cause);
+                    t.stored(|tx| events::recorded(tx, &id))
+                };
+                let cause = if told(&held)? {
+                    return Ok(());
+                } else if change.messages > 0 {
+                    &held
+                } else if change.asked && !told(&alone)? {
+                    &alone
+                } else {
+                    return Ok(());
+                };
+                let number = |n: i64| Json::Number(n.into());
+                let data = Json::Object(vec![
+                    ("intent".into(), Json::String(change.kind.clone())),
+                    ("since".into(), number(change.since)),
+                    ("messages_waiting".into(), number(change.messages)),
+                ]);
+                t.emit(group_id, "change_waiting", Some(cause), &data)
             })?;
         }
         Ok(next)
     }
 
-    /// The queued changes that aren't the runtime's own, in groups this
-    /// instance is in and in sync with: row, group, kind and time queued.
-    fn waiting_changes(&self) -> Result<Vec<(i64, String, String, i64)>, Failure> {
+    /// The queued changes of the groups this instance is in and in sync with.
+    fn waiting_changes(&self) -> Result<Vec<Change>, Failure> {
         self.tx(|tx| {
             let mut found = Vec::new();
             for (row, since) in outbox::queued_changes(tx)? {
-                let Some(group_id) = row.group_id else {
+                let kind = row.payload.get("intent").and_then(|i| i.get("type"));
+                let (Some(group_id), Some(Json::String(kind))) = (row.group_id.clone(), kind)
+                else {
                     continue;
                 };
-                let kind = match row.payload.get("intent").and_then(|i| i.get("type")) {
-                    Some(Json::String(k)) if !OWN_INTENTS.contains(&k.as_str()) => k.clone(),
-                    _ => continue,
-                };
-                let landed = row.payload.get("confirmed").is_some();
-                if landed || kind == "succession" || row.payload.get(UNDOES_JOIN).is_some() {
+                let has = |key| row.payload.get(key).is_some();
+                let there = groups::get(tx, &group_id)?
+                    .is_some_and(|g| g.status == "active" && !g.out_of_sync);
+                if has("confirmed") || !there {
                     continue;
                 }
-                if groups::get(tx, &group_id)?
-                    .is_some_and(|g| g.status == "active" && !g.out_of_sync)
-                {
-                    found.push((row.seq, group_id, kind, since));
-                }
+                let own = OWN_INTENTS.contains(&kind.as_str())
+                    || kind == "succession"
+                    || has(UNDOES_JOIN);
+                // Only a commit that may have been sent holds messages up.
+                let messages = if has("env") {
+                    outbox::unsealed_count(tx, &group_id)?
+                } else {
+                    0
+                };
+                found.push(Change {
+                    seq: row.seq,
+                    kind: kind.clone(),
+                    group_id,
+                    since,
+                    asked: !own,
+                    messages,
+                });
             }
             Ok(found)
         })
     }
+}
+
+/// A change that waits.
+struct Change {
+    /// Its outbox row.
+    seq: i64,
+    group_id: String,
+    kind: String,
+    /// When it was queued (unix seconds).
+    since: i64,
+    /// Not one the runtime makes by itself.
+    asked: bool,
+    /// How many messages wait for the relay's answer to its commit.
+    messages: i64,
 }
 
 #[cfg(test)]
@@ -138,7 +182,7 @@ mod tests {
         };
         let data = |kind: &str, at: i64| {
             [SqlValue::Text(format!(
-                r#"{{"intent": "{kind}", "since": {at}}}"#
+                r#"{{"intent": "{kind}", "since": {at}, "messages_waiting": 0}}"#
             ))]
         };
         let mut watch = pin!(node.change_watch());
@@ -176,5 +220,57 @@ mod tests {
         queue(r#"{"intent": {"type": "role"}}"#, start);
         run();
         assert_eq!(told(), both);
+    }
+
+    /// Messages wait for a commit the relay gives no final answer to: the
+    /// human hears it once, also if the runtime made the commit by itself,
+    /// and also after hearing of the change alone. A commit never built holds
+    /// nothing up, nor does one that was refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn messages_that_wait_for_a_commit_are_told_once() {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let keys = Arc::new(MemoryKeyStore::default());
+        let (_dir, node, group) = node_on_keys(clock, timer, keys);
+        let old = node.now_secs() - WAITING_SECS;
+        let queue = |kind: &str, payload: &str| {
+            let payload = pyjson::loads(payload.as_bytes(), 8).unwrap();
+            node.stored(|tx| outbox::enqueue(tx, kind, Some(&group), &payload, old))
+                .unwrap()
+        };
+        let run = || -> Vec<String> {
+            let sql = "SELECT json_extract(data, '$.intent') || ' ' || \
+                       json_extract(data, '$.messages_waiting') FROM events \
+                       WHERE type = 'change_waiting' ORDER BY seq";
+            node.tell_waiting_changes().unwrap();
+            let rows = node.stored(|tx| tx.query(sql, &[])).unwrap();
+            rows.into_iter()
+                .map(|r| match &r[0] {
+                    SqlValue::Text(s) => s.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        node.stored(|tx| tx.execute("DELETE FROM outbox", &[]))
+            .unwrap();
+        let update = queue("commit", r#"{"intent": {"type": "update"}, "env": {}}"#);
+        let remove = queue("commit", r#"{"intent": {"type": "remove"}}"#);
+        queue("app", r#"{"inner": {"kind": "a2a.message"}, "env": {}}"#);
+        queue("app", r#"{"inner": {"kind": "control.sas_commit"}}"#);
+        assert_eq!(run(), ["remove 0"]);
+        queue("app", r#"{"inner": {"kind": "a2a.message"}}"#);
+        queue("app", r#"{"inner": {"kind": "control.pause"}}"#);
+        assert_eq!(run(), ["remove 0", "update 2"]);
+        queue("app", r#"{"inner": {"kind": "a2a.message"}}"#);
+        assert_eq!(run(), ["remove 0", "update 2"]);
+
+        node.stored(|tx| {
+            let sent = pyjson::loads(br#"{"intent": {"type": "remove"}, "env": {}}"#, 8).unwrap();
+            outbox::update(tx, update, None, Some("failed"))?;
+            outbox::update(tx, remove, Some(&sent), None)
+        })
+        .unwrap();
+        assert_eq!(run(), ["remove 0", "update 2", "remove 3"]);
+        assert_eq!(run().len(), 3);
     }
 }

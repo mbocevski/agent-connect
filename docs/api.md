@@ -181,7 +181,9 @@ Two events follow your agent's held sends: `send_approved` (`msg_id`,
 `no_recipients` when nobody else is in the group: the others left while the
 message was queued, or nobody has joined yet. Another instance of your own
 identity counts as someone. When the relay
-refused the send, `code` is one that SPEC 8.4 lists, or `other`. With the agent token the
+refused the send, `code` is one that SPEC 8.4 lists, or `other`. `sent: false`
+says that a queued message was never sent to the relay, so nobody has it.
+Without it, the relay may have it. With the agent token the
 list leaves out the safety policy's own events (`message_held`,
 `held_expired`, `held_set_aside`, `repeated_violations`, `message_failed`), `invite_flooded` (one of your
 invites gets more join requests than it can hold), `join_ledger_full`
@@ -194,7 +196,8 @@ everyone to leave; leaving is the human's decision) and the delivery events
 `group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing)),
 `roles_held` (who holds a role, for a new instance of the owner) and
 `removal_failed` (whom a failed removal was for) and `change_waiting` (a
-change that neither landed nor failed for 10 minutes,
+change that neither landed nor failed for 10 minutes, and how many messages
+wait for it,
 [groups.md](groups.md#membership-events)),
 and `succession_vote` and `owner_succeeded` ([owner
 succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave

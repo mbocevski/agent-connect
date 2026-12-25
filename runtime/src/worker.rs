@@ -37,6 +37,9 @@ use crate::store::outbox::{COMMIT_DROPPED, OutboxRow, REFUSED};
 /// failed after its Add: beside the intent, which is the one of any removal.
 pub const UNDOES_JOIN: &str = "undoes_join";
 
+/// Set in a failed message's row, in memory only: nobody was sent it.
+const NEVER_SENT: &str = "never_sent";
+
 /// The scheduling state the worker drives ([`crate::outbox::Scheduler`]
 /// over the store).
 pub trait Sched {
@@ -162,6 +165,13 @@ pub trait WorkerHost: Sync {
     /// ([`crate::store::outbox::may_have_landed`]); also if that can't be
     /// told. Asked before the row is finished, which drops its content.
     fn may_have_landed(&self, seq: i64) -> bool;
+
+    /// Whether message row `seq` was never sent
+    /// ([`crate::store::outbox::never_sent`]); not if that can't be told.
+    /// Asked before the row is finished, which drops its content.
+    fn never_sent(&self, _seq: i64) -> bool {
+        false
+    }
 
     /// Emit an event about the group; `cause`, if any, names it (the
     /// Python's `emit(..., cause=...)`, from which its id comes), and is
@@ -366,7 +376,12 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         return Ok(());
     };
     if row.kind == "app" {
-        let data = json_object! {"msg_id": json_of(row.payload.get("msg_id")), "code": code};
+        let mut data = json_object! {"msg_id": json_of(row.payload.get("msg_id")), "code": code};
+        if truthy(row.payload.get(NEVER_SENT))
+            && let Json::Object(members) = &mut data
+        {
+            members.push(("sent".into(), Json::Bool(false)));
+        }
         return host.emit(group_id, "send_failed", None, data).await;
     }
     let intent = row.payload.get("intent");
@@ -510,6 +525,13 @@ pub async fn step<H: WorkerHost + ?Sized>(
     {
         // The row was read before its run, and its content goes when it ends.
         payload.push((COMMIT_DROPPED.into(), Json::Bool(true)));
+    }
+    if state == "failed"
+        && row.kind == "app"
+        && host.never_sent(row.seq)
+        && let Json::Object(payload) = &mut row.payload
+    {
+        payload.push((NEVER_SENT.into(), Json::Bool(true)));
     }
     let msg_id = py_str(row.payload.get("msg_id"));
     let group_id = py_str(

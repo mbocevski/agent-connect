@@ -1,6 +1,7 @@
 """What ``agentconnect events`` tells the human below the events about who
-holds a role, about a removal that failed and about a member that has sent
-nothing (docs/groups.md, "Departed roles" and "Membership events"). Identities
+holds a role, about a removal that failed, about a member that has sent nothing
+(docs/groups.md, "Departed roles" and "Membership events"), about a change that
+waits and about a message that was never sent. Identities
 and names come from peers: every value is cleaned."""
 
 from __future__ import annotations
@@ -46,8 +47,8 @@ def notice(event: Mapping[str, Any]) -> list[str]:
             return _removal(data)
         case "member_silent":
             return _silent(event, data)
-        case _:
-            return []
+        case kind:
+            return _unanswered(kind, data)
 
 
 def _holders(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
@@ -87,3 +88,21 @@ def _removal(data: Mapping[str, Any]) -> list[str]:
     if data.get("outcome") == "failed":
         return [f"The removal of {whom} failed ({code})."]
     return [f"Whether the removal of {whom} went through is unknown ({code}).", UNKNOWN_OUTCOME]
+
+
+def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
+    if kind == "send_failed" and data.get("sent") is False:
+        return ["This message was never sent: nobody has it."]
+    if kind != "change_waiting":
+        return []
+    if not data.get("messages_waiting"):
+        return [
+            "This change has not taken effect in 10 minutes: this node is offline, or "
+            "the relay gives no final answer. It is still being tried."
+        ]
+    return [
+        "Messages to this group are waiting and have not been sent: the relay has given "
+        "no final answer to a change that goes before them.",
+        "They go out in order once it does. If it lasts, reach the members another way "
+        "and ask whoever runs the relay.",
+    ]

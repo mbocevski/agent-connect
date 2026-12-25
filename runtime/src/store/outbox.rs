@@ -631,6 +631,40 @@ pub fn unsealed(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
     Ok(!rows.is_empty())
 }
 
+/// In a message's payload: an envelope made for it was sent, and dropped again
+/// as the relay called it out of date.
+pub const SENT_BEFORE: &str = "sent_before";
+
+/// Whether message row `seq` was never sent: it was never sealed.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row that can't be read.
+pub fn never_sent(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
+    Ok(get(tx, seq)?.is_some_and(|row| {
+        let has = |key| row.payload.get(key).is_some_and(|v| *v != Json::Null);
+        !has("env") && !has(SENT_BEFORE)
+    }))
+}
+
+/// How many messages of the group wait and were never sealed: what an agent
+/// or a human sends, not what the runtime tells the others by itself.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unsealed_count(tx: &dyn Tx, group_id: &str) -> Result<i64, StorageError> {
+    let found = tx.query(
+        "SELECT COUNT(*) FROM outbox WHERE state = 'queued' AND kind = 'app' \
+         AND group_id = ? AND json_extract(payload, '$.env') IS NULL \
+         AND json_extract(payload, '$.inner.kind') IN \
+         ('a2a.message', 'a2a.task_status', 'a2a.task_artifact', 'a2a.task_cancel', \
+          'control.pause', 'control.resume', 'control.close')",
+        &[t(group_id)],
+    )?;
+    int(&found[0][0], "outbox")
+}
+
 /// Fail the queued ceremony messages of runs a restart ended: they are
 /// never sent. How many.
 ///

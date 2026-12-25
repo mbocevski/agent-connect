@@ -586,6 +586,12 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         )
     }
 
+    fn never_sent(&self, seq: i64) -> bool {
+        self.node
+            .outbox_stored(|tx| outbox::never_sent(tx, seq))
+            .unwrap_or(false)
+    }
+
     fn may_have_landed(&self, seq: i64) -> bool {
         self.node
             .outbox_stored(|tx| outbox::may_have_landed(tx, seq))
@@ -4140,8 +4146,18 @@ pub(super) mod tests {
     async fn a_refused_envelope_is_never_sent_again() {
         let (_dir, node, group, mut peer) = connected_to_peer().await;
         let msg_id = queue(&node, &group);
+        let never_sent = || {
+            let sql = "SELECT seq FROM outbox WHERE kind = 'app' ORDER BY seq DESC LIMIT 1";
+            let found = node.stored(|tx| tx.query(sql, &[])).unwrap();
+            let SqlValue::Integer(seq) = found[0][0] else {
+                panic!("{found:?}")
+            };
+            node.stored(|tx| outbox::never_sent(tx, seq)).unwrap()
+        };
+        assert!(never_sent());
         let relay = async {
             next(&mut peer).await;
+            assert!(!never_sent());
             next_epoch(&node, &group);
             write(
                 &node,
@@ -4160,6 +4176,7 @@ pub(super) mod tests {
             [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
             "no envelope kept"
         );
+        assert!(!never_sent(), "the relay may have handed it on");
     }
 
     /// The next epoch came before the relay's answer: the message doesn't

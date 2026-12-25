@@ -642,7 +642,8 @@ handler that finished with a message or event doesn't get it again.
   enough. A message answered `internal` 8 times fails (`send_failed`, code
   `attempts_exhausted`). A commit doesn't: the relay may have handed it on, so
   the same one is sent until the relay takes or refuses it, and the group's
-  messages wait. `rate_limited`,
+  messages wait. After 10 minutes `change_waiting` tells the human how many
+  do. `rate_limited`,
   `storage_full` and `over_budget` answers don't count toward that, however
   long they last. A message the relay refuses because this member hasn't
   got the group's latest commits yet waits for them, with a limit

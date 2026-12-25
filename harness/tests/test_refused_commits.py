@@ -12,6 +12,7 @@ import pytest
 
 from agentconnect_harness.cluster import Cluster, Node, advance_until, status
 from agentconnect_harness.proxy import Frame
+from agentconnect_harness.wire import new_msg_id
 
 Advance = Callable[[float], Awaitable[None]]
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -157,3 +158,59 @@ async def test_not_now_holds_the_groups_messages(group: GroupFixture, advance: A
     await lie.hand_on()
     await advance_until(advance, 30, lambda: "later" in b.adapter.texts(gid))
     assert len(events(a, gid, "change_waiting")) == 1
+
+
+async def test_a_key_update_without_an_answer_holds_up_only_its_own_group(
+    group: GroupFixture, advance: Advance
+) -> None:
+    (a, b), gid = await group(2)
+    (c, d), other = await group(2)
+    await a.accept_invite((await c.create_invite(other))["url"])
+    await a.wait(lambda: a.has_group(other))
+    await d.wait(lambda: d.epoch(other) == a.epoch(other))
+    await a.idle()
+    held = True
+
+    def not_now(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if held and env.get("kind") == "commit" and env["group_id"] == gid:
+            error = {"t": "error", "msg_id": env["msg_id"], "code": "internal", "detail": ""}
+            a.proxy._forged.append(error)
+            return []
+        return [frame]
+
+    a.proxy.client_filters.append(not_now)
+    # Long enough for the group's next message to begin with a key update.
+    await advance(8 * 24 * 3600)
+    texts = ["one", "two", "three"]
+    for text in texts:
+        await a.send(gid, {"text": text})
+    await a.send(other, {"text": "elsewhere"})
+    await d.wait_texts(other, 1)
+    await advance_until(advance, 30, lambda: bool(events(a, gid, "change_waiting")))
+    (told,) = events(a, gid, "change_waiting")
+    assert (told["data"]["intent"], told["data"]["messages_waiting"]) == ("update", 3)
+    assert not events(a, other, "change_waiting")
+    assert b.adapter.texts(gid) == []
+
+    held = False
+    await advance_until(advance, 30, lambda: len(b.adapter.texts(gid)) == 3)
+    assert b.adapter.texts(gid) == texts
+    assert not events(a, gid, "send_failed")
+
+
+async def test_messages_that_waited_for_nothing_are_told_as_never_sent(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """The group goes out of sync while the relay's answer is still open."""
+    (a, b, c), gid = await group(3)
+    Lie(a, "internal")
+    await a.remove_member(gid, c.me)
+    await c.wait(lambda: status(c, gid) == "removed")
+    await a.send(gid, {"text": "never"})
+    lost = {"t": "queue_overflow", "group_id": gid, "msg_id": new_msg_id()}
+    await a.proxy.inject({**lost, "epoch": a.epoch(gid), "lost": "handshake"})
+    await advance_until(advance, 30, lambda: bool(events(a, gid, "send_failed")))
+    (failed,) = events(a, gid, "send_failed")
+    assert failed["data"]["sent"] is False
+    assert b.adapter.texts(gid) == []
