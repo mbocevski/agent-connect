@@ -213,7 +213,9 @@ def test_a_token_file_others_can_read_is_one_line_and_exit_2(
 def test_a_local_agents_file_that_cant_be_used_is_one_line_and_exit_2(
     config: Path, tmp_path: Path, key: str, content: bytes | None, why: str
 ) -> None:
-    file, inside = tmp_path / "file", secrets.token_hex(8)
+    # Hex alone can be a JSON number (digits, or digits around one `e`); no JSON
+    # value starts with `x`.
+    file, inside = tmp_path / "file", "x" + secrets.token_hex(8)
     if content is not None:
         file.write_bytes(inside.encode("ascii") + content)
     text = config.read_text(encoding="utf-8")
