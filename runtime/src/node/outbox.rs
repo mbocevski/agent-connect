@@ -2134,7 +2134,8 @@ pub(super) mod tests {
     }
 
     /// A removal that undoes a join fails for good: the event names the joiner
-    /// while the core has it in the group. If it is gone already, nothing
+    /// if the core has it in the group, the group is in sync and no commit was
+    /// ever made for the removal. If the joiner is gone already, nothing
     /// failed, and a row that doesn't say which instance it was names nobody.
     #[tokio::test]
     async fn a_failed_undo_names_the_joiner_only_while_it_is_a_member() {
@@ -2147,16 +2148,17 @@ pub(super) mod tests {
             .map(agentconnect_core::group::MemberInfo::instance_id_hex)
             .find(|id| *id != own)
             .unwrap();
-        // The store's view ended, the core's didn't: no commit is built.
-        write(&node, "UPDATE groups SET status = 'left'");
         let mut intent =
             json!({"type": "remove_instances", "identity": "ac:v0:jo", "instances": [there]});
-        let mut undo = |instances: Option<Value>| {
+        let mut undo = |instances: Option<Value>, dropped: bool| {
             match instances {
                 Some(ids) => intent["instances"] = ids,
                 None => drop(intent.as_object_mut().unwrap().remove("instances")),
             }
-            let payload = json!({"intent": intent, crate::worker::UNDOES_JOIN: true});
+            let mut payload = json!({"intent": intent, crate::worker::UNDOES_JOIN: true});
+            if dropped {
+                payload[outbox::COMMIT_DROPPED] = json!(true);
+            }
             write(
                 &node,
                 &format!(
@@ -2169,18 +2171,31 @@ pub(super) mod tests {
             let sql = "SELECT data FROM events WHERE type = 'commit_failed' ORDER BY seq";
             query(&node, sql)
         };
-        undo(Some(json!([there])));
+        let text = |s: &str| [SqlValue::Text(s.into())];
+        // The core refuses to take this instance out too: no commit is built.
+        let refused = json!([there, own]);
+        undo(Some(refused.clone()), false);
         step(&node).await;
         let named =
-            r#"{"intent": "remove_instances", "code": "failed", "still_member": "ac:v0:jo"}"#;
-        assert_eq!(events(), [[SqlValue::Text(named.into())]]);
-        undo(Some(json!(["ffffffffffffffff"])));
+            r#"{"intent": "remove_instances", "code": "not_built", "still_member": "ac:v0:jo"}"#;
+        assert_eq!(events(), [text(named)]);
+        // The relay said that it refused a commit made before.
+        undo(Some(refused), true);
         step(&node).await;
-        assert_eq!(events().len(), 1, "gone already");
-        undo(None);
+        let unnamed = r#"{"intent": "remove_instances", "code": "not_built"}"#;
+        assert_eq!(events()[1..], [text(unnamed)]);
+        // The store's view ended, the core's didn't.
+        write(&node, "UPDATE groups SET status = 'left'");
+        undo(Some(json!([there])), false);
         step(&node).await;
-        let unnamed = r#"{"intent": "remove_instances", "code": "failed"}"#;
-        assert_eq!(events()[1..], [[SqlValue::Text(unnamed.into())]]);
+        let ended = r#"{"intent": "remove_instances", "code": "failed"}"#;
+        assert_eq!(events()[2..], [text(ended)]);
+        undo(Some(json!(["ffffffffffffffff"])), false);
+        step(&node).await;
+        assert_eq!(events().len(), 3, "gone already");
+        undo(None, false);
+        step(&node).await;
+        assert_eq!(events()[3..], [text(ended)]);
         let states = query(&node, "SELECT DISTINCT state FROM outbox");
         assert_eq!(states, [[SqlValue::Text("failed".into())]]);
     }
