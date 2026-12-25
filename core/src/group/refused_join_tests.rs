@@ -647,3 +647,53 @@ fn whatever_call_of_the_store_fails_the_whole_refusal_runs_again() {
     // The join and its repeat, and the opening; the two rollbacks.
     assert!(made[0] > 30 && made[1] == 2, "{made:?}");
 }
+
+/// A database that can't grow, at each size from the one it has to the one
+/// the whole of it needs: either nothing is used up, and the Welcome gives its
+/// leave once there is room, or the leave is kept.
+#[test]
+fn a_full_disk_uses_nothing_up() {
+    let mut w = world();
+    // The group has grown since, so that it needs more room than the one held.
+    for n in 0..6 {
+        let joiner = client(&format!("j{n}"), &w.clock);
+        let added = invite(&w.a, &mut w.ga, &joiner);
+        w.gc.process(&w.c, &added.commit).unwrap();
+    }
+    let again = w.invite_b();
+    let pages = |b: &Client<SqliteStore>| -> i64 {
+        let conn = b.store().conn_for_testing();
+        conn.query_row("PRAGMA page_count", (), |r| r.get(0))
+            .unwrap()
+    };
+    let limit = |b: &Client<SqliteStore>, n: i64| {
+        let conn = b.store().conn_for_testing();
+        conn.query_row(&format!("PRAGMA max_page_count = {n}"), (), |_| Ok(()))
+            .unwrap();
+    };
+    let mut full = 0;
+    for n in 0.. {
+        let b = w.killed(n);
+        let conn = b.store().conn_for_testing();
+        conn.execute_batch("VACUUM").unwrap(); // no free pages to use
+        let before = rows(&b);
+        limit(&b, pages(&b) + i64::from(n));
+        let e = join_as(&b, &again, &w.known(), None, &[]).unwrap_err();
+        let kept = b.refused_joins().unwrap().len();
+        if e == Error::GroupIdInUse {
+            assert_eq!(kept, 1, "{n} pages more: used up without a leave");
+            break;
+        }
+        full += 1;
+        assert!(matches!(e, Error::Storage(_)), "{n} pages more: {e:?}");
+        assert_eq!(kept, 0);
+        assert!(rows(&b) == before, "{n} pages more: something was kept");
+        limit(&b, 1 << 30);
+        assert_eq!(
+            join_as(&b, &again, &w.known(), None, &[]).unwrap_err(),
+            Error::GroupIdInUse
+        );
+        assert_eq!(b.refused_joins().unwrap().len(), 1);
+    }
+    assert!(full > 0, "the disk was never full");
+}
