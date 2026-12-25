@@ -386,7 +386,9 @@ takes the human token, and no operation that an agent can call does it.
   another instance of your identity, answers `409 conflict`.
 - `Ctrl-C` while `verify` waits gives the run up: before your daemon
   revealed its nonce, the other daemon is told (`control.sas_cancel`) and
-  nothing is counted. A restart does the same for the commitments it left.
+  nothing is counted. A restart does the same for the commitments it left,
+  and so does a run that the other side's cancel ended: what they start
+  after that waits for you to start again.
 - While a run is under way or its code waits for your answer, the daemon
   defers its update cadence, for at most 600 s in total. Another member's
   leave can't wait (no message goes out while a proposal is pending); a run

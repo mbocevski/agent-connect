@@ -5,8 +5,10 @@
 //! Every call to the core is the same, with the same arguments, in the same
 //! order (the core's answers are replayed from the recording), and so are the
 //! random ids drawn, the messages queued and the events told (their JSON text
-//! byte for byte), and the rows of the SAS tables after each step. Only when
-//! the timer's pass is due again differs in places ([`FORGET_DUE`]).
+//! byte for byte), and the rows of the SAS tables after each step. Two things
+//! differ in places: when the timer's pass is due again ([`FORGET_DUE`]), and
+//! the cancel that a run sends when the peer's cancel ends it
+//! ([`CANCELS_ITS_OWN`]).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -50,6 +52,50 @@ const FORGET_DUE: [(usize, usize, i64); 20] = [
     (44, 5, 0),
     (50, 21, 0),
 ];
+
+/// Where the runtime differs: a run that the peer's cancel ends before its
+/// reveal is queued cancels its own commitment too (SPEC §11.3), where the
+/// Python only ended it. The scenario and step of each such cancel.
+const CANCELS_ITS_OWN: [(usize, usize); 1] = [(37, 19)];
+
+/// The calls step `i` of scenario `n` makes: as recorded, but for
+/// [`CANCELS_ITS_OWN`], where the run's cancel comes first.
+fn called(n: usize, i: usize, scenario: &Value) -> Vec<Value> {
+    let steps = scenario["steps"].as_array().unwrap();
+    let recorded = steps[i]["calls"].as_array().unwrap().clone();
+    if !CANCELS_ITS_OWN.contains(&(n, i)) {
+        return recorded;
+    }
+    assert_eq!(
+        recorded.len(),
+        1,
+        "scenario {n} step {i}: only the end told"
+    );
+    let told: Value = serde_json::from_str(recorded[0][3].as_str().unwrap()).unwrap();
+    assert_eq!(told["reason"], "peer_cancelled", "scenario {n} step {i}");
+    // What the run committed to, as it was queued.
+    let commit = steps[..i]
+        .iter()
+        .flat_map(|st| st["calls"].as_array().unwrap())
+        .filter(|c| c[0] == "enqueue")
+        .map(|c| serde_json::from_str::<Value>(c[3].as_str().unwrap()).unwrap())
+        .find(|p| p["sas"]["run"] == told["run"] && p["sas"]["kind"] == "control.sas_commit")
+        .expect("the run's commitment");
+    let (commitment, epoch) = (
+        &commit["inner"]["body"]["commitment"],
+        &commit["sas"]["epoch"],
+    );
+    let (run, peer, id) = (&told["run"], &told["peer"], "the-cancels-id");
+    let payload = format!(
+        r#"{{"inner": {{"kind": "control.sas_cancel", "body": {{"commitment": {commitment}, "epoch": {epoch}}}, "to": [{peer}], "origin": "human", "hop": 0}}, "msg_id": "{id}", "sas": {{"run": {run}, "kind": "control.sas_cancel", "epoch": {epoch}}}}}"#
+    );
+    let mut calls = vec![
+        json!(["id", id]),
+        json!(["enqueue", "app", scenario["start"]["group_id"], payload]),
+    ];
+    calls.extend(recorded);
+    calls
+}
 
 /// When the scenarios start, and how long after its start a run is forgotten.
 const START: i64 = 1_735_689_600;
@@ -520,9 +566,8 @@ fn replay<'v>(
         }
         let op = st["op"].as_str().unwrap();
         let at = format!("scenario {n} step {i} ({op} {})", st["args"]);
-        let script: VecDeque<Value> = st["calls"]
-            .as_array()
-            .unwrap()
+        let expected_calls = called(n, i, scenario);
+        let script: VecDeque<Value> = expected_calls
             .iter()
             .filter(|c| c[0] == "core" || c[0] == "id")
             .cloned()
@@ -601,7 +646,7 @@ fn replay<'v>(
             })
             .unwrap();
         assert_eq!(result, answered(n, i, &st["result"]), "{at}: result");
-        assert_eq!(Value::from(calls), st["calls"], "{at}: calls");
+        assert_eq!(calls, expected_calls, "{at}: calls");
         assert_eq!(rows, expected, "{at}: tables");
     }
     (runs, world, None)

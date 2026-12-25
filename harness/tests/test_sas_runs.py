@@ -16,6 +16,7 @@ import pytest
 from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
+    Held,
     Node,
     advance_until,
     compare,
@@ -350,6 +351,37 @@ async def test_a_timeout_and_the_human_cancel_before_the_reveal(
     await advance(SAS_RUN_TIMEOUT_SECS - 1)
     assert (await ended(a, gid, run_a))["reason"] == "timed_out"
     await b_pairs_with_nothing("timed out")
+
+
+async def test_a_run_started_after_a_cancel_waits_and_then_finishes(group: GroupFixture) -> None:
+    """b starts before a's cancel arrives, so it pairs with what a gave up,
+    and the cancel ends its run. Its own commitment ends with it: a's next
+    run waits for b to start again instead of pairing with it, and then both
+    show the same code, with no warning."""
+    (a, b), gid = await group(2)
+    run_a = await sent_out(a, gid, b)
+    held = Held(b)
+    await act(a, gid, run_a, "cancel")
+    await a.idle()
+    run_b = str((await start(b, gid, a.me))["run"])
+    assert view(b, gid, run_b)["state"] == "exchanging"
+    # The cancel reached the relay first. b handles it before it hears that
+    # its own commitment was taken, so its reveal isn't queued yet.
+    await b.wait(lambda: held.answered("accepted"))
+    while held.frames[0].get("t") != "accepted":
+        await b.proxy.inject(held.frames.pop(0))
+    gone = await ended(b, gid, run_b)
+    assert (gone["reason"], gone["warning"]) == ("peer_cancelled", False)
+    await held.release()
+    await b.idle()
+    await b.send(gid, {"text": "sent after what the run sent"})
+    await a.wait_texts(gid, 1)
+    run_a = await sent_out(a, gid, b)
+    assert view(a, gid, run_a)["state"] == "waiting"
+    run_b = str((await start(b, gid, a.me))["run"])
+    seen = [await ended(n, gid, r) for n, r in ((a, run_a), (b, run_b))]
+    assert [(v["state"], v["reason"], v["warnings"]) for v in seen] == [("done", None, 0)] * 2
+    assert seen[0]["sas"] == seen[1]["sas"]
 
 
 async def test_labels_of_crossed_replicas_or_of_a_fork(cluster: Cluster) -> None:

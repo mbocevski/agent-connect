@@ -2973,18 +2973,22 @@ and only the human's own start answers it.
 
 **Cancelling.** `control.sas_cancel` gives up the sender's own commitment,
 and only before the sender revealed its nonce: on a restart, on a timeout,
-or when the human gives the run up. A receiver honours it only for a
-commitment from that same sending instance (identity and instance) that it
-holds, or that a run of its own is paired with and hasn't revealed against:
-the held commitment is dropped, or the run aborts (`peer_cancelled`). Every
-other cancel is ignored, in particular one that arrives after the
-receiver's reveal: that run goes on and ends as a warning, as a withheld
-reveal does. A cancel before the receiver's reveal counts no warning, since
-an abort there tells nobody anything about a nonce (§11.6, item 5). Without
-it, a commitment its sender gave up would stay held for 600 s, and a run
-that paired with it would end as a warning after its reveal. A run the
-human gives up after X's reveal sends no cancel; the peer's run ends as a
-warning. Cancels count against the ceremony budget below.
+when the human gives the run up, or when the peer's cancel ended the run. A
+receiver honours it only for a commitment from that same sending instance
+(identity and instance) that it holds, or that a run of its own is paired
+with and hasn't revealed against: the held commitment is dropped, or the run
+aborts (`peer_cancelled`). When the run aborts this way, X MUST cancel its
+own commitment, unless it has queued its reveal. Otherwise the peer could
+hold that commitment for up to 600 s, or already be paired with it, and
+reveal to a run that has ended. Every other cancel is ignored, in particular
+one that arrives after the receiver's reveal: that run goes on and ends as a
+warning, as a withheld reveal does. A cancel before the receiver's reveal
+counts no warning, since an abort there tells nobody anything about a nonce
+(§11.6, item 5). Without it, a commitment its sender gave up would stay held
+for 600 s, and a run that paired with it would end as a warning after its
+reveal. A run the human gives up after X's reveal sends no cancel; the
+peer's run ends as a warning. Cancels count against the ceremony budget
+below.
 
 **Warnings and the abort count.**
 
@@ -3371,7 +3375,8 @@ Implementations in this repository MUST have:
   - cancels: a held commitment dropped, a paired run before its reveal
     aborted with no warning, a cancel after the reveal or from another
     instance ignored (the run still ends as a warning), and the cancels
-    sent on a restart and on a timeout;
+    sent on a restart, on a timeout and when the peer's cancel ended the
+    run;
   - a member that certifies an instance under another member's
     `instance_id` doesn't use up that member's budget;
   - a commit of another member's leave that ends a run names that

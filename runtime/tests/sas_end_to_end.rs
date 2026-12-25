@@ -1513,6 +1513,7 @@ fn a_cancel_ends_only_the_pairing_it_names() {
     hear(&store, &mut a, (&b_id, &replica), &from_replica);
     let still = view(&store, &human, &mut a, &run_a);
     assert_eq!(still["state"], "exchanging", "{still}");
+    assert_eq!(queued(&a), ["control.sas_commit"], "nothing given up");
     hear(&store, &mut a, (&b_id, &b.instance()), &cancel);
     let ended = view(&store, &human, &mut a, &run_a);
     assert_eq!(ended["reason"], "peer_cancelled", "{ended}");
@@ -1547,6 +1548,84 @@ fn a_cancel_drops_only_the_held_commitment_it_names() {
         let view = view(&store, &human, &mut a, &run_a);
         assert_eq!(view["state"], state, "{what}: {view}");
     }
+}
+
+/// A cancel of the peer that ends a run gives up this run's own commitment
+/// too, so the peer doesn't hold it for a run that is gone. Once the reveal
+/// is queued it doesn't, because the peer may learn the nonce.
+#[test]
+fn a_run_the_peers_cancel_ends_cancels_its_own_commitment() {
+    for reveal_queued in [false, true] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (run_a, theirs) = paired_unrevealed(&store, &human, &mut a, &b);
+        let commit = a.queued.remove(0);
+        assert_eq!(commit.inner["kind"], "control.sas_commit");
+        if reveal_queued {
+            on_runs(&store, &mut a, |h, runs| {
+                run::on_sealed(h, runs, Some(&commit.meta)).unwrap();
+                run::on_sent(h, runs, &commit.meta).unwrap();
+            });
+            assert_eq!(queued(&a), ["control.sas_reveal"]);
+            a.queued.clear();
+        }
+        let (a_id, b_id) = (a.identity(), b.identity());
+        let cancel = ceremony(&b, "control.sas_cancel", &a_id, &theirs);
+        // A second copy finds no run to end, and sends nothing more.
+        for _ in 0..2 {
+            hear(&store, &mut a, (&b_id, &b.instance()), &cancel);
+        }
+        let view = view(&store, &human, &mut a, &run_a);
+        assert_eq!(
+            (&view["state"], &view["reason"], &view["warning"]),
+            (&json!("aborted"), &json!("peer_cancelled"), &json!(false)),
+            "reveal queued: {reveal_queued}"
+        );
+        if reveal_queued {
+            assert!(a.queued.is_empty(), "{:?}", queued(&a));
+        } else {
+            assert_eq!(queued(&a), ["control.sas_cancel"]);
+            let sent = &a.queued[0].inner;
+            assert_eq!(sent["to"], json!([b_id]));
+            assert_eq!(
+                sent["body"],
+                json!({"commitment": commit.inner["body"]["commitment"], "epoch": a.group.epoch()})
+            );
+        }
+        let on_record = store.transaction(|tx| store::sas::sent(tx)).unwrap();
+        assert!(on_record.is_empty(), "a restart cancels nothing again");
+    }
+}
+
+/// The transaction that queued the reveal took effect, but its commit reported
+/// an error, so the runs went back to before it. The store still knows that
+/// the reveal may go out: the peer's cancel ends the run, and the run doesn't
+/// cancel its own commitment.
+#[test]
+fn a_run_whose_reveal_only_the_store_knows_cancels_nothing() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (run_a, theirs) = paired_unrevealed(&store, &human, &mut a, &b);
+    let commit = a.queued.remove(0);
+    on_runs(&store, &mut a, |h, runs| {
+        run::on_sealed(h, runs, Some(&commit.meta)).unwrap();
+    });
+    let mark = a.runs.mark();
+    on_runs(&store, &mut a, |h, runs| {
+        run::on_sent(h, runs, &commit.meta).unwrap();
+    });
+    assert_eq!(queued(&a), ["control.sas_reveal"]);
+    assert!(a.runs.back_to(mark).is_empty(), "the run goes on");
+    a.queued.clear();
+    let cancel = ceremony(&b, "control.sas_cancel", &a.identity(), &theirs);
+    hear(&store, &mut a, (&b.identity(), &b.instance()), &cancel);
+    let view = view(&store, &human, &mut a, &run_a);
+    assert_eq!(view["reason"], "peer_cancelled", "{view}");
+    assert!(a.queued.is_empty(), "{:?}", queued(&a));
 }
 
 /// Cancels use the sender's budget as commitments do: once it is spent, a
