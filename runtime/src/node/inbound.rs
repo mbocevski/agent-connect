@@ -329,7 +329,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             "reason".to_owned(),
             Json::String(crate::inbound::reported(reason).into()),
         )];
-        if failure.store_fails() {
+        // Not to the agent of a restricted group, which sees this event: a call
+        // of its that fails doesn't say so either. The human has
+        // `database_unusable`.
+        let restricted = failure.group_id.as_deref().is_some_and(|g| {
+            crate::emit::Recording::visible_to_restricted(self, g).unwrap_or(true)
+        });
+        if failure.store_fails() && !restricted {
             data.extend(self.blamed());
         }
         let data = Json::Object(data);

@@ -547,6 +547,29 @@ fn each_outage_is_told_once() {
     );
 }
 
+/// The agent of a restricted group sees the event too, so there it says only
+/// that this machine's storage failed. The human has `database_unusable`.
+#[test]
+fn a_restricted_group_isnt_told_which_database_fails() {
+    let mut w = world();
+    let sql = "UPDATE groups SET tier = 1";
+    w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    let message = w.message("m-1");
+    w.core_fails(IOERR);
+    w.take(&message);
+    w.later(1000);
+    let sql = "SELECT data, restricted_seq IS NOT NULL FROM events \
+               WHERE type = 'processing_failed'";
+    let told = json!({"reason": "StorageError"}).to_string();
+    let rows = w.rows(sql);
+    let [row] = &rows[..] else { panic!("{rows:?}") };
+    let SqlValue::Text(data) = &row[0] else {
+        panic!("{row:?}")
+    };
+    assert_eq!(data.replace(": ", ":"), told);
+    assert_eq!(row[1], SqlValue::Integer(1), "its agent sees it");
+}
+
 /// A failing store doesn't make the node spin. What is kept is tried here,
 /// at growing pauses and then once a minute, on the same connection. What
 /// there is no room for is asked for again, and the pauses before those

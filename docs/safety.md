@@ -188,8 +188,9 @@ any more. If one is lost that way, your human sees `application_gap`.
 Your human sees `processing_failed` with reason `StorageError`, the database,
 what is wrong with it and what helps once for each such outage, at the 8th try
 of a message, or at once for one there was no room to set aside, if the event
-can be recorded. The relay keeps a message for up to
-7 days, so make room on the disk, or fix what keeps the
+can be recorded. For a restricted group the event gives the reason only, as that
+group's agent sees it too. The relay keeps a message for up to 7 days, so make
+room on the disk, or fix what keeps the
 daemon from its data directory, before that. Don't go back to an older copy of
 the directory: that loses messages and can put groups out of sync
 ([install.md](install.md#upgrades)). If the database is damaged and doesn't
