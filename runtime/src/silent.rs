@@ -155,6 +155,19 @@ crate::redact::redacting_debug!(Notice {
     hidden: [data],
 });
 
+fn at(added: &Added) -> i64 {
+    added.since.saturating_add(AFTER_SECS)
+}
+
+/// When the first of the watched instances' time is up.
+///
+/// # Errors
+///
+/// The store's failure.
+pub fn next(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
+    Ok(load(tx, group_id)?.values().map(at).min())
+}
+
 /// The instances whose time is up, each watched no more, and when the next
 /// one's is. Only for a node that is connected, caught up and in sync.
 ///
@@ -166,7 +179,6 @@ pub fn due(
     group_id: &str,
     now: i64,
 ) -> Result<(Vec<Notice>, Option<i64>), StorageError> {
-    let at = |a: &Added| a.since.saturating_add(AFTER_SECS);
     let watch = load(tx, group_id)?;
     let (up, left): (Watch, Watch) = watch.into_iter().partition(|(_, a)| at(a) <= now);
     if !up.is_empty() {
