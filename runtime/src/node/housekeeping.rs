@@ -251,6 +251,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 .await;
             self.note_heard();
             self.count_running();
+            self.tell_unusable();
         }
     }
 

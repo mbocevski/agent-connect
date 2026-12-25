@@ -494,7 +494,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
                     status: 200,
                     payload,
                 },
-                Err(e) => outcome.of(e).into(),
+                Err(e) => {
+                    let e = outcome.of(e, !matches!(request.caller, Caller::Restricted));
+                    if e.code == "database_unusable" {
+                        self.shared.node.tell_unusable();
+                    }
+                    e.into()
+                }
             },
             // Not on the node yet: each route's group binds its names.
             None => Answer::error(

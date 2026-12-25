@@ -217,6 +217,12 @@ mod tests {
             "nothing written yet"
         );
         put(&store, b"4").unwrap();
+        assert_eq!(
+            faults.trouble(),
+            Some(Trouble::Damaged),
+            "that was another page"
+        );
+        faults.damage_over();
         assert_eq!(faults.trouble(), None);
         assert_eq!(store.reopen_if_broken(), Ok(false));
     }

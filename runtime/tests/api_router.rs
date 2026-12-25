@@ -763,3 +763,51 @@ async fn a_request_of_unknown_outcome_answers_interrupted() {
         }
     }
 }
+
+/// A database that can't work: the call says which file it is and what helps,
+/// in one line and with no path. The restricted token hears only that it
+/// isn't possible now. Once the file works again, so does the call.
+#[tokio::test]
+async fn a_request_that_a_database_fails_says_which_and_what_helps() {
+    let (dir, node, tokens) = node();
+    let router = Router::new(Arc::clone(&node));
+    let faults = node.databases().unwrap().store().faults().clone();
+    let get = async |token: &str, path: &str| {
+        let request = format!("GET /v0/{path} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n");
+        let conn = Conn {
+            restricted: token == tokens.restricted,
+            restricted_allowed: true,
+            ..MAIN
+        };
+        let routed = router
+            .route(&head(&request), &conn)
+            .map_err(|a| a.status)
+            .unwrap_or_else(|status| panic!("refused: {status}"));
+        let answer = router
+            .run(routed, Vec::new(), Watch::detached())
+            .await
+            .expect("answered");
+        (answer.status, Value::from(&answer.payload))
+    };
+    faults.fail("", 10);
+    for token in [&tokens.human, &tokens.agent] {
+        let (status, answer) = get(token, "status").await;
+        assert_eq!(
+            (status, &answer["code"]),
+            (503, &"database_unusable".into())
+        );
+        let message = answer["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("daemon.sqlite3 can't be used: disk I/O error. Check"),
+            "{message}"
+        );
+        assert!(!message.contains(&*dir.path().to_string_lossy()));
+    }
+    let (status, answer) = get(&tokens.restricted, "groups").await;
+    assert_eq!(
+        (status, &answer["code"], &answer["message"]),
+        (503, &"database_unusable".into(), &"not now".into())
+    );
+    faults.heal();
+    assert_eq!(get(&tokens.agent, "status").await.0, 200);
+}

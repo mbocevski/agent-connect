@@ -227,9 +227,18 @@ def _unread_queue(messages: object) -> str:
 def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     """Show the running daemon's status (reads the local API), with a warning
     when it has been offline for days: the relay keeps a mailbox for 7. Says so
-    too when an MCP session left messages that this runtime doesn't deliver."""
+    too when an MCP session left messages that this runtime doesn't
+    deliver, and warns of a database that can't be used: which file it is and
+    what helps."""
     with guard(as_json):
-        info = connect(config).request("GET", "/v0/status")
+        try:
+            info = connect(config).request("GET", "/v0/status")
+        except ApiClientError as e:
+            if e.code != "database_unusable":
+                raise
+            # The daemon names the file; where it is, this machine knows.
+            where = f"{e.message} It is in {load(config).data_dir}."
+            raise CliError(e.code, where, EXIT_FAILED) from None
         if as_json:
             emit_json(info)
             return
@@ -248,6 +257,9 @@ def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
             typer.echo(f"warning      {warning}")
         if unread := info.get("mcp_queue_unread"):
             typer.echo(f"mcp queue    {_unread_queue(unread)}")
+        for db in info.get("databases_unusable", []):
+            said = f"{db['database']} can't be used: {db['problem']}. {db['help']}"
+            typer.echo(f"warning      {said} It is in {load(config).data_dir}.")
 
 
 @daemon_app.command("run")

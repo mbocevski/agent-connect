@@ -360,6 +360,23 @@ impl Client<crate::provider::SqliteStore> {
     pub fn reopen_if_broken(&mut self) -> Result<bool> {
         self.provider.store_mut().reopen_if_broken()
     }
+
+    /// Writes to the store, and leaves nothing behind: whether it can be
+    /// written again, which [`StoreFaults::trouble`] then tells. Needed only
+    /// after a failure, as every step that is saved says the same.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn try_a_write(&self) -> Result<()> {
+        use crate::provider::sealed::Backend;
+
+        const KEY: &[u8] = b"ac/try-a-write";
+        let tx = Tx::begin(self.store())?;
+        Backend::put_record(self.store(), KEY, Some(b"1"))?;
+        Backend::put_record(self.store(), KEY, None)?;
+        tx.commit()
+    }
 }
 
 impl<S: Store> Client<S> {

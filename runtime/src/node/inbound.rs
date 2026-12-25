@@ -325,7 +325,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if failure.not_served() || !self.tells_give_up(failure) {
             return;
         }
-        let data = crate::json_object! { "reason": crate::inbound::reported(reason) };
+        let mut data = vec![(
+            "reason".to_owned(),
+            Json::String(crate::inbound::reported(reason).into()),
+        )];
+        if failure.store_fails() {
+            data.extend(self.blamed());
+        }
+        let data = Json::Object(data);
         let (group, mut events) = (failure.group_id.as_deref(), Vec::new());
         let told = self.emit_batched(self, group, "processing_failed", None, &data, &mut events);
         // Told once it is on record, even if the database fails right after.

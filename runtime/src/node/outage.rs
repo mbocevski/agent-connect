@@ -57,6 +57,7 @@ use agentconnect_core::provider::StoreFaults;
 
 use super::Node;
 use super::inbound::storage;
+use super::unusable::Unusable;
 use crate::envelope;
 use crate::errors::ApiError;
 use crate::expire::WELCOME_WAITING;
@@ -1040,20 +1041,37 @@ pub(crate) struct Outcome {
     faults: StoreFaults,
     /// The databases took nothing more before the call began.
     late: bool,
+    /// The runtime's database, unless the node is stopped, and how often
+    /// each had failed before the call.
+    store: Option<(StoreFaults, [u64; 2])>,
 }
 
 impl Outcome {
     /// `e` as the call answers it: `interrupted` if nobody can tell since the
     /// call began whether a step was saved, and `busy` if it began later and
-    /// so did nothing.
-    pub(crate) fn of(&self, e: ApiError) -> ApiError {
+    /// so did nothing. An unexpected failure that came with one of a database
+    /// is that one's: `database_unusable`, and `told` which it is.
+    pub(crate) fn of(&self, e: ApiError, told: bool) -> ApiError {
         if self.late {
             ApiError::new(503, "busy", "the node is stopped")
         } else if self.faults.ended() {
             ApiError::new(503, "interrupted", MAYBE_DONE)
+        } else if let Some(unusable) = self.unusable().filter(|_| e.code == "internal") {
+            let message = if told {
+                unusable.sentence()
+            } else {
+                "not now".to_owned()
+            };
+            ApiError::new(503, "database_unusable", message)
         } else {
             e
         }
+    }
+
+    /// The database that failed since the call began.
+    fn unusable(&self) -> Option<Unusable> {
+        let (store, before) = self.store.as_ref()?;
+        Unusable::since(*before, [store, &self.faults])
     }
 }
 
@@ -1086,6 +1104,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Outcome {
             faults: self.core_faults.clone(),
             late: self.outcome_unknown(),
+            store: self.databases().map(|d| {
+                let both = d.both_faults();
+                (both[0].clone(), super::unusable::counts(both))
+            }),
         }
     }
 

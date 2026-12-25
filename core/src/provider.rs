@@ -422,7 +422,12 @@ impl StoreFaults {
         self.0.failed.store(true, Ordering::SeqCst);
         self.0.outages.fetch_add(1, Ordering::SeqCst);
         let mut last = self.trouble_lock();
-        *last = trouble.or(*last).or(Some(Trouble::Other));
+        // What a connection says after it read a damaged page isn't the cause.
+        if !(*last == Some(Trouble::Damaged)
+            && matches!(trouble, None | Some(Trouble::Refused | Trouble::Other)))
+        {
+            *last = trouble.or(*last).or(Some(Trouble::Other));
+        }
     }
 
     fn trouble_lock(&self) -> std::sync::MutexGuard<'_, Option<Trouble>> {
@@ -434,7 +439,10 @@ impl StoreFaults {
 
     /// What keeps the database from working: what the last outage was, until a
     /// transaction that wrote is committed. That it opens again proves nothing:
-    /// it does so with a damaged page, too.
+    /// it does so with a damaged page, too. Of a damaged page a write proves
+    /// nothing either, as it needs others: that is over once nothing has
+    /// failed for a while, which the caller times
+    /// ([`StoreFaults::damage_over`]).
     #[must_use]
     pub fn trouble(&self) -> Option<Trouble> {
         *self.trouble_lock()
@@ -443,9 +451,17 @@ impl StoreFaults {
     /// Something was written and committed.
     #[cfg(feature = "sqlite")]
     pub(crate) fn works(&self) {
-        // Read first: it is so after nearly every commit.
-        if self.trouble().is_some() {
-            *self.trouble_lock() = None;
+        let mut trouble = self.trouble_lock();
+        if *trouble != Some(Trouble::Damaged) {
+            *trouble = None;
+        }
+    }
+
+    /// Nothing has failed for a while: a damaged file is taken for mended.
+    pub fn damage_over(&self) {
+        let mut trouble = self.trouble_lock();
+        if *trouble == Some(Trouble::Damaged) {
+            *trouble = None;
         }
     }
 

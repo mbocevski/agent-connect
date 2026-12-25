@@ -534,10 +534,16 @@ fn each_outage_is_told_once() {
     w.later(1000);
     assert_eq!(w.told(), 2);
     let data = w.rows("SELECT DISTINCT data FROM events WHERE type = 'processing_failed'");
+    let [row] = &data[..] else { panic!("{data:?}") };
+    let SqlValue::Text(data) = &row[0] else {
+        panic!("{row:?}")
+    };
+    let data: Value = serde_json::from_str(data).unwrap();
     assert_eq!(
         data,
-        [[SqlValue::Text(r#"{"reason": "StorageError"}"#.into())]],
-        "a code, nothing of the message"
+        json!({"reason": "StorageError", "database": "mls.sqlite3", "problem": "disk I/O error",
+            "help": "Check the disk: it goes on by itself once the file can be used."}),
+        "the database, nothing of the message"
     );
 }
 
@@ -843,20 +849,64 @@ fn take_with(w: &World, frame: &Value, after_a_try: &dyn Fn()) {
     after_a_try();
 }
 
+/// `m-1` was handled, nothing of it is there twice, and its group is as its
+/// members have it; `at` says in which case.
+fn handled_once(w: &World, at: &str) {
+    let state = w.state("m-1");
+    let handled = [
+        SqlValue::Text("pending".into()),
+        SqlValue::Text("done".into()),
+    ];
+    assert!(
+        state.as_ref().is_some_and(|s| handled.contains(s)),
+        "{at}: {state:?}"
+    );
+    // Told once, however often it was delivered.
+    let told = "SELECT 1 FROM transcript";
+    assert!(w.rows(told).len() <= 1, "{at}");
+    let failed = "SELECT 1 FROM events WHERE type = 'message_failed'";
+    assert_eq!(w.rows(failed).len(), 0, "{at}");
+    assert!(w.in_sync(), "{at}");
+    assert_eq!(w.epoch(), w.ann.group.epoch(), "{at}");
+}
+
 /// `make`'s message, with each page of `file` damaged in turn, for good or
 /// until it has been tried once. It is handled, or it waits: never failed,
 /// never acked unhandled, the group never out of sync. With the page right
 /// again it is handled, once, by the same node. Gives how many pages it needs.
+/// If `replayed`, the core has processed the message already and the runtime
+/// ended before it finished it: its journal entry is replayed first.
 fn outlasts_each_damaged_page(
     file: &str,
     make: fn(&mut World, &str) -> Value,
     how_long: &[bool],
+    replayed: bool,
+) -> usize {
+    outlasts_damaged_pages(file, make, how_long, replayed, 1..)
+}
+
+/// [`outlasts_each_damaged_page`] for these pages.
+fn outlasts_damaged_pages(
+    file: &str,
+    make: fn(&mut World, &str) -> Value,
+    how_long: &[bool],
+    replayed: bool,
+    pages: impl Iterator<Item = usize>,
 ) -> usize {
     use std::os::unix::fs::FileExt as _;
 
     const PAGE: usize = 4096;
     let mut w = world();
     let frame = make(&mut w, "m-1");
+    if replayed {
+        let points = w.node.failpoints_for_tests();
+        let fails = crate::platform::Action::Error;
+        points.arm("receive.after_core", fails, 100).unwrap();
+        w.take(&frame);
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        assert_eq!(core.journal_pending().unwrap().len(), 1);
+    }
     // Closed, so that the files are whole. Each case starts from them.
     let World {
         dir,
@@ -883,7 +933,7 @@ fn outlasts_each_damaged_page(
         MAX_ENTRY_ATTEMPTS + 1
     };
     let mut needed = 0;
-    for page in 1.. {
+    for page in pages {
         for &once in how_long {
             let Some(right) = bytes.get(page * PAGE..(page + 1) * PAGE) else {
                 return needed;
@@ -911,7 +961,17 @@ fn outlasts_each_damaged_page(
                 ann,
                 cat,
             };
+            let replay = || {
+                if replayed {
+                    let mut replay = Box::pin(w.node.replay());
+                    let mut context = Context::from_waker(Waker::noop());
+                    while replay.as_mut().poll(&mut context).is_pending() {
+                        w.timer.advance(Duration::from_secs(20));
+                    }
+                }
+            };
             for _ in 0..handlings {
+                replay();
                 take_with(&w, &frame, &|| {
                     if once {
                         put(right);
@@ -926,24 +986,10 @@ fn outlasts_each_damaged_page(
             let at = format!("{file}, page {page}, once: {once}, waits: {waits}");
             put(right);
             w.clock.advance(Duration::from_mins(5));
+            replay();
             take_with(&w, &frame, &|| ());
             assert!(w.node.acks_sent() > 0, "{at}");
-            let state = w.state("m-1");
-            let handled = [
-                SqlValue::Text("pending".into()),
-                SqlValue::Text("done".into()),
-            ];
-            assert!(
-                state.as_ref().is_some_and(|s| handled.contains(s)),
-                "{at}: {state:?}"
-            );
-            // Told once, however often it was delivered.
-            let told = "SELECT 1 FROM transcript";
-            assert!(w.rows(told).len() <= 1, "{at}");
-            let failed = "SELECT 1 FROM events WHERE type = 'message_failed'";
-            assert_eq!(w.rows(failed).len(), 0, "{at}");
-            assert!(w.in_sync(), "{at}");
-            assert_eq!(w.epoch(), w.ann.group.epoch(), "{at}");
+            handled_once(&w, &at);
             peers = (w.dir, w.ann, w.cat);
         }
     }
@@ -952,33 +998,64 @@ fn outlasts_each_damaged_page(
 
 #[test]
 fn a_message_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::message, &[false, true]) > 0);
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::message, &[false, true], false) > 0);
 }
 
 #[test]
 fn a_commit_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::commit, &[false, true]) > 0);
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::commit, &[false, true], false) > 0);
 }
 
 #[test]
 fn a_proposal_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::proposal, &[false, true]) > 0);
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::proposal, &[false, true], false) > 0);
 }
 
 #[test]
 fn a_message_outlasts_each_damaged_page_of_the_runtime() {
-    assert!(outlasts_each_damaged_page("daemon.sqlite3", World::message, &[false, true]) > 0);
+    assert!(
+        outlasts_each_damaged_page("daemon.sqlite3", World::message, &[false, true], false) > 0
+    );
+}
+
+/// Every page, in halves, as the runtime's database has many.
+#[test]
+fn a_commit_outlasts_each_odd_damaged_page_of_the_runtime() {
+    let pages = (1..).step_by(2);
+    outlasts_damaged_pages("daemon.sqlite3", World::commit, &[false], false, pages);
 }
 
 #[test]
-fn a_commit_outlasts_each_damaged_page_of_the_runtime() {
-    assert!(outlasts_each_damaged_page("daemon.sqlite3", World::commit, &[false]) > 0);
+fn a_commit_outlasts_each_even_damaged_page_of_the_runtime() {
+    let pages = (2..).step_by(2);
+    outlasts_damaged_pages("daemon.sqlite3", World::commit, &[false], false, pages);
 }
 
 /// Read wrong once, a page costs no second delivery: a later try of the first
 /// finds the database opened again.
 #[test]
-fn a_commit_outlasts_each_bad_read_of_the_runtime() {
-    let waited = outlasts_each_damaged_page("daemon.sqlite3", World::commit, &[true]);
+fn a_commit_outlasts_each_odd_bad_read_of_the_runtime() {
+    let pages = (1..).step_by(2);
+    let waited = outlasts_damaged_pages("daemon.sqlite3", World::commit, &[true], false, pages);
     assert_eq!(waited, 0);
+}
+
+#[test]
+fn a_commit_outlasts_each_even_bad_read_of_the_runtime() {
+    let pages = (2..).step_by(2);
+    let waited = outlasts_damaged_pages("daemon.sqlite3", World::commit, &[true], false, pages);
+    assert_eq!(waited, 0);
+}
+
+/// The journal entry holds the only copy of a message that the core has
+/// processed: read wrong, it is neither replayed as something else nor
+/// dropped.
+#[test]
+fn a_replayed_message_outlasts_each_damaged_page_of_the_core() {
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::message, &[false, true], true) > 0);
+}
+
+#[test]
+fn a_replayed_commit_outlasts_each_damaged_page_of_the_core() {
+    assert!(outlasts_each_damaged_page("mls.sqlite3", World::commit, &[false, true], true) > 0);
 }

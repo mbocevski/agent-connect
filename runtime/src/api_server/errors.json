@@ -406,6 +406,11 @@
   },
   {
     "status": 503,
+    "code": "database_unusable",
+    "meaning": "One of the runtime's databases can't work: a full disk, an I/O error, a damaged file, or one that is gone. The message names the file, says what is wrong and what helps (the restricted token gets only the code). What the request had saved before that stays saved, so look before you repeat it. It works again by itself once the file does."
+  },
+  {
+    "status": 503,
     "code": "interrupted",
     "meaning": "The database reported an error and can't say whether the request was saved: it may or may not have been carried out. The runtime takes no further request until it is opened again. Only a runtime in a browser answers this."
   },
