@@ -651,7 +651,9 @@ pub fn on_welcome<H: JoinerHost + ?Sized>(
         .transaction(|tx| {
             // A rejoin (SPEC §8, §9.1) may replace only a group this
             // instance is no longer in, or fell out of sync with; never one
-            // it is a working member of.
+            // it is a working member of, as it may have become since the
+            // human accepted. Nothing makes it one between this read and the
+            // join: only a Welcome does, and they are handled one at a time.
             let known = groups::all(tx)?
                 .iter()
                 .map(|g| {
@@ -721,8 +723,8 @@ fn failed_reason<'a>(e: &CoreError, kind: &'a str) -> &'a str {
     }
 }
 
-/// The group a pending join rejoins, its creator and the roster last known
-/// for it (`_rejoin_target`, kept by `accept_invite` with `rejoin`).
+/// The group a pending join rejoins, its creator, the roster last known
+/// for it and whether it is in use by now (`_rejoin_target`, kept by `accept_invite` with `rejoin`).
 pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoin>, StorageError> {
     let corrupt = || StorageError::Corrupt(format!("kv.{REJOIN_KEY}"));
     let Some(raw) = kv::get(tx, &format!("{REJOIN_KEY}/{invite_id}"))?.filter(|r| !r.is_empty())
@@ -732,6 +734,8 @@ pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoi
     let target: Value = serde_json::from_str(&raw).map_err(|_| corrupt())?;
     let text = |key: &str| target.get(key).and_then(Value::as_str).ok_or_else(corrupt);
     let group_id = b64_decode(text("group_id")?, "group_id").map_err(|_| corrupt())?;
+    let in_use =
+        groups::get(tx, text("group_id")?)?.is_some_and(|g| !crate::invites::rejoinable(&g));
     let roster = match target.get("roster") {
         None => Vec::new(),
         Some(Value::Array(members)) => members
@@ -744,6 +748,7 @@ pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoi
         group_id,
         created_by: text("created_by")?.to_owned(),
         roster,
+        in_use,
     }))
 }
 

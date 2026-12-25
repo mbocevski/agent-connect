@@ -2183,6 +2183,11 @@ Notes on the table:
     creator recorded for that group, and the member that sent it MUST be
     one of the members the instance last knew in it. Otherwise it is
     refused.
+  - A rejoin's Welcome MUST be refused if the instance is a member of the
+    group in sync when the Welcome arrives, also if it wasn't when its human
+    asked: another Welcome may have come first, and an older one would take
+    the instance back to an epoch the group has left. A second rejoin needs
+    the instance to have left the group, been removed or lost sync again.
   - These checks stop an outsider and a mistake, not a member of the
     group: a member can give another group the same id, creator and
     members. So a rejoin MUST reset verification (every member is

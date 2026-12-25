@@ -2208,3 +2208,167 @@ async fn nothing_else_is_held_for_a_rejoin() {
         .unwrap();
     assert_eq!(at(held + 1), Route::Dropped, "the join is over");
 }
+
+/// Two joins of `w`'s that rejoin one group, both accepted while the node was
+/// out of sync with it: the inviter removed the node before each, and those
+/// removals never reached it. The Welcomes, the older one first.
+async fn two_rejoins(w: &World) -> (Inviter, [(Invite, Value); 2]) {
+    let mut ann = inviter(w, "ann");
+    let first = ann.invite();
+    pending(w, &first, "Trip");
+    let wrapped = ann.welcome(w, &first);
+    w.node.route_env(&ann.env("w-1", &wrapped)).await.unwrap();
+    w.node
+        .tx(|tx| {
+            tx.execute("UPDATE groups SET out_of_sync = 1", &[])
+                .map(drop)
+        })
+        .unwrap();
+    let rejoins = ["w-2", "w-3"].map(|msg_id| {
+        ann.remove(&w.node.me());
+        let again = ann.invite();
+        pending(w, &again, "Trip");
+        rejoining(w, &ann, &again);
+        let wrapped = ann.welcome(w, &again);
+        let env = ann.env(msg_id, &wrapped);
+        (again, env)
+    });
+    (ann, rejoins)
+}
+
+/// The join through `invite` rejoins the inviter's group, as accepting it with
+/// `rejoin` keeps that.
+fn rejoining(w: &World, ann: &Inviter, invite: &Invite) {
+    let creator = ann.client.instance().identity();
+    let target =
+        json!({"group_id": ann.group_id(), "created_by": creator, "roster": [creator]}).to_string();
+    let key = format!(
+        "{}/{}",
+        crate::invites::REJOIN_KEY,
+        invite.secret().id_b64()
+    );
+    w.node
+        .tx(|tx| crate::store::kv::set(tx, &key, &target))
+        .unwrap();
+}
+
+impl Inviter {
+    /// Removes `identity`; the commit's envelope.
+    fn remove(&mut self, identity: &str) -> Value {
+        let epoch = self.group.epoch();
+        let out = self.group.remove(&self.client, identity).unwrap();
+        self.group
+            .confirm_pending_commit(&self.client, &out.msg_id)
+            .unwrap();
+        json!({"v": 0, "kind": "commit", "msg_id": out.msg_id, "epoch": epoch,
+            "sender": self.client.instance().mailbox_id(),
+            "group_id": self.group_id(), "ct": b64(&out.commit)})
+    }
+
+    /// Whether the node's core is in the group as it is now: it opens a
+    /// message of the inviter's.
+    fn in_step(&mut self, w: &World) -> bool {
+        let instance = self.client.instance();
+        let inner = json!({"v": 0, "seq": 1, "sender": instance.identity(),
+            "instance_id": instance.cert().instance_id_hex(), "to": ["*"], "hop": 0,
+            "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": "hi"}]}});
+        let ct = self
+            .group
+            .seal(&self.client, inner.to_string().as_bytes())
+            .unwrap();
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        let mut held = core.load_group(self.group.group_id()).unwrap().unwrap();
+        held.epoch() == self.group.epoch() && held.process(&core, &ct).is_ok()
+    }
+}
+
+/// The group's row here: active and in sync, or not.
+fn working(w: &World, ann: &Inviter) -> bool {
+    shown(w, &ann.group_id()) == [[text("active"), SqlValue::Integer(0)]]
+}
+
+const IN_USE: &str = "a Welcome for a group id already in use";
+
+/// Two rejoins of one group, and the older one's Welcome comes last: the node
+/// is in the group again by then, so that Welcome is refused, its join over
+/// and the human told, and the node stays in step with the group. Regression:
+/// it went back to the older epoch, shown in sync.
+#[tokio::test]
+async fn an_older_rejoins_welcome_never_replaces_a_group_in_use() {
+    let w = world();
+    let (mut ann, [(older, late), (newer, first)]) = two_rejoins(&w).await;
+    w.node.route_env(&first).await.unwrap();
+    assert!(working(&w, &ann) && ann.in_step(&w));
+    let acks = w.node.acks_sent();
+    w.node.route_env(&late).await.unwrap();
+    assert!(working(&w, &ann) && ann.in_step(&w));
+    assert_eq!(w.node.acks_sent(), acks + 1);
+    assert_eq!(join_of(&w, &older)[0][0], text("failed"));
+    assert_eq!(join_of(&w, &newer)[0][0], text("joined"));
+    assert_eq!(
+        events(&w.node, "join_failed"),
+        [json!({"invite_id": older.secret().id_b64(), "reason": IN_USE})]
+    );
+    // Again, as a relay may: nothing more comes of it.
+    w.node.route_env(&late).await.unwrap();
+    assert!(working(&w, &ann) && ann.in_step(&w));
+    assert_eq!(events(&w.node, "join_failed").len(), 1);
+}
+
+/// The node heard of its own removal between the two Welcomes: the second
+/// rejoin is a real one.
+#[tokio::test]
+async fn a_rejoin_after_a_removal_the_node_heard_of_joins() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let mut removal = None;
+    for (n, msg_id) in ["w-1", "w-2", "w-3"].into_iter().enumerate() {
+        if let Some(removal) = removal {
+            w.node.route_env(&removal).await.unwrap();
+            assert_eq!(shown(&w, &ann.group_id())[0][0], text("removed"));
+        }
+        let invite = ann.invite();
+        pending(&w, &invite, "Trip");
+        if n > 0 {
+            rejoining(&w, &ann, &invite);
+        }
+        let wrapped = ann.welcome(&w, &invite);
+        w.node.route_env(&ann.env(msg_id, &wrapped)).await.unwrap();
+        assert_eq!(join_of(&w, &invite)[0][0], text("joined"), "{msg_id}");
+        assert!(working(&w, &ann) && ann.in_step(&w), "{msg_id}");
+        removal = Some(ann.remove(&w.node.me()));
+    }
+    assert_eq!(events(&w.node, "join_failed").len(), 0);
+}
+
+/// The core joined by one Welcome, and the node couldn't record it before the
+/// other one came, so its own row still says that the group may be rejoined.
+/// The core decides then: the node ends in the newest group either way.
+#[tokio::test]
+async fn a_join_not_recorded_yet_counts_for_the_other_welcome() {
+    for older_first in [false, true] {
+        let w = world();
+        let (mut ann, [(older, late), (newer, first)]) = two_rejoins(&w).await;
+        let mut envs = [first, late];
+        if older_first {
+            envs.reverse();
+        }
+        let points = w.node.failpoints_for_tests();
+        points
+            .arm("welcome.after_core", crate::platform::Action::Error, 1)
+            .unwrap();
+        w.node.route_env(&envs[0]).await.unwrap_err();
+        assert!(!working(&w, &ann), "not recorded");
+        w.node.route_env(&envs[1]).await.unwrap();
+        w.node.replay_journal().await.unwrap();
+        assert!(working(&w, &ann) && ann.in_step(&w), "{older_first}");
+        assert_eq!(journal_pending(&w.node), 0);
+        // The older one is refused only if it came last. A rejoin forgets the
+        // group's earlier joins, so the one recorded last is listed.
+        let failed = events(&w.node, "join_failed").len();
+        assert_eq!(failed, usize::from(!older_first));
+        let listed = if older_first { &older } else { &newer };
+        assert_eq!(join_of(&w, listed)[0][0], text("joined"));
+    }
+}

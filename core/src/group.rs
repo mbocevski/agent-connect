@@ -8,8 +8,8 @@ use std::sync::Arc;
 use openmls::group::{JoinBuilder, MlsGroup, ProcessedWelcome, QueuedProposal, StagedCommit};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, ContentType, CredentialWithKey, GroupId, KeyPackage, LeafNodeIndex,
-    MlsGroupStateError, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
+    BasicCredential, ContentType, CredentialWithKey, GroupEpoch, GroupId, KeyPackage,
+    LeafNodeIndex, MlsGroupStateError, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
     PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessMessageError, ProcessedMessageContent, Proposal,
     ProtocolMessage, Sender, ValidationError, WireFormat,
 };
@@ -854,8 +854,10 @@ impl<S: Store> Client<S> {
     /// `known` lists every group id the caller knows: a Welcome for one of
     /// them is refused ([`Error::GroupIdInUse`]), since another group may
     /// reuse the id, unless it is `rejoin`. With `rejoin`, the Welcome must
-    /// be for that group and that creator ([`Error::RejoinMismatch`]), and
-    /// any state held for it is deleted and replaced in the join's own
+    /// be for that group and that creator ([`Error::RejoinMismatch`]), the
+    /// group not in use ([`Rejoin::in_use`], and nor may a join of it whose
+    /// journal entry is still pending be as new as this one), and any state
+    /// held for it is deleted and replaced in the join's own
     /// transaction (restored if the join fails). Nothing is created or
     /// replaced by a refused Welcome.
     ///
@@ -1081,6 +1083,14 @@ impl<S: Store> Client<S> {
         }
     }
 
+    /// Whether a join of the group is journalled and not consumed yet.
+    fn join_pending(&self, gid: &GroupId) -> Result<bool> {
+        let pending = self.store().journal_pending()?;
+        Ok(pending
+            .iter()
+            .any(|row| row.scope == WELCOME_SCOPE && row.group_id == gid.as_slice()))
+    }
+
     /// A rejoin's last check, then its replacement of the state held for
     /// the group: the Welcome is the same group, not another one given its
     /// id, since the creator is fixed for the group's life.
@@ -1089,7 +1099,7 @@ impl<S: Store> Client<S> {
         rejoin: &Rejoin,
         created_by: &str,
         inviter: &str,
-        gid: &GroupId,
+        (gid, epoch): (&GroupId, GroupEpoch),
     ) -> Result<()> {
         if created_by != rejoin.created_by {
             return Err(Error::RejoinMismatch("created_by"));
@@ -1098,6 +1108,11 @@ impl<S: Store> Client<S> {
             return Err(Error::RejoinMismatch("inviter"));
         }
         if let Some(mut old) = MlsGroup::load(self.provider.storage(), gid).map_err(storage)? {
+            // Joined by another Welcome that the caller hasn't recorded yet,
+            // so it can't know: an older Welcome mustn't undo that one.
+            if old.epoch() >= epoch && self.join_pending(gid)? {
+                return Err(Error::GroupIdInUse);
+            }
             delete_mls_group(self, &mut old)?;
         }
         // The held group's own records go with it (its own commits, the
@@ -1196,7 +1211,8 @@ impl<S: Store> Client<S> {
             joining.check_context(&ctx, staged.group_context().epoch().as_u64())?;
             let inviter = validate_leaf(staged.welcome_sender().map_err(mls)?)?.identity;
             if let Some(r) = rejoin {
-                self.make_room_for(r, &ctx.meta.created_by, &inviter, &gid)?;
+                let epoch = staged.group_context().epoch();
+                self.make_room_for(r, &ctx.meta.created_by, &inviter, (&gid, epoch))?;
             }
             let mut group = Group {
                 mls: staged.into_group(&self.provider).map_err(mls)?,
@@ -1246,6 +1262,10 @@ pub struct Rejoin {
     pub created_by: String,
     /// The identities of its members as the caller last knew them.
     pub roster: Vec<String>,
+    /// Whether the caller is a member of the group in sync by now, by an
+    /// earlier Welcome: a rejoin never replaces such a group, so this one is
+    /// refused ([`Error::GroupIdInUse`]).
+    pub in_use: bool,
 }
 
 /// What a Welcome is joined under and checked against.
@@ -1283,6 +1303,9 @@ impl Joining<'_> {
                 if let Some(r) = rejoin {
                     if r.group_id.as_slice() != gid.as_slice() {
                         return Err(Error::RejoinMismatch("group_id"));
+                    }
+                    if r.in_use {
+                        return Err(Error::GroupIdInUse);
                     }
                 } else if known.iter().any(|k| k.as_slice() == gid.as_slice()) {
                     return Err(Error::GroupIdInUse);

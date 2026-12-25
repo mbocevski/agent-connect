@@ -110,6 +110,7 @@ impl World {
                 self.a.instance().identity().to_owned(),
                 self.b.instance().identity().to_owned(),
             ],
+            in_use: false,
         }
     }
 
@@ -441,4 +442,59 @@ fn a_tampered_or_wrong_secret_welcome_keeps_the_held_group() {
     );
     assert!(tampered.is_err() && wrong.is_err());
     w.untouched();
+}
+
+#[test]
+fn a_rejoin_never_replaces_a_group_in_use() {
+    // B is in G in sync by now: the right group, creator and inviter, and
+    // still refused. The KeyPackage is used up, as by any refusal.
+    let mut w = out_of_sync();
+    let again = invite(&w.a, &mut w.ga, &w.b, "g");
+    let rejoin = Rejoin {
+        in_use: true,
+        ..w.rejoin()
+    };
+    let refused = w.join(&again, "rejoin", Some(&rejoin));
+    assert_eq!(refused.unwrap_err(), Error::GroupIdInUse);
+    w.untouched();
+    assert!(w.join(&again, "again", Some(&w.rejoin())).is_err());
+    w.untouched();
+}
+
+#[test]
+fn an_older_welcome_never_undoes_a_join_that_isnt_recorded_yet() {
+    // Two rejoins; the caller hasn't consumed the entry of the one it joined
+    // by, so it can't say that the group is in use.
+    for (older_first, consumed) in [(false, false), (true, false), (false, true)] {
+        let mut w = out_of_sync();
+        let older = invite(&w.a, &mut w.ga, &w.b, "g");
+        let between = w.ga.epoch();
+        let me = w.b.instance().identity().to_owned();
+        let out = w.ga.remove(&w.a, &me).unwrap();
+        w.ga.confirm_pending_commit(&w.a, &out.msg_id).unwrap();
+        let newer = invite(&w.a, &mut w.ga, &w.b, "g");
+        let rejoin = w.rejoin();
+        let (first, second) = if older_first {
+            (&older, &newer)
+        } else {
+            (&newer, &older)
+        };
+        w.join(first, "first", Some(&rejoin)).unwrap();
+        if consumed {
+            // Recorded: the caller knows, and here it says out of sync again.
+            assert!(w.b.journal_consume(None, "first").unwrap());
+        }
+        let joined = w.join(second, "second", Some(&rejoin));
+        let held = w.b.load_group(&w.gid).unwrap().unwrap().epoch();
+        if older_first {
+            joined.unwrap();
+            assert_eq!(held, w.ga.epoch());
+        } else if consumed {
+            joined.unwrap();
+            assert_eq!(held, between);
+        } else {
+            assert_eq!(joined.unwrap_err(), Error::GroupIdInUse);
+            assert_eq!(held, w.ga.epoch());
+        }
+    }
 }
