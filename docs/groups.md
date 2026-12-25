@@ -1065,9 +1065,10 @@ daemon's own control: hop 0, replying to nothing. On a newcomer, the `by`
 of a `floor_changed` that comes from a copy is what the copier says. The
 holder and the grants it was computed from are kept in the daemon's
 database and survive a restart, also when the daemon stops between the
-relay taking its own grant and recording that. A grant whose stored message can
-no longer be read is never sent, so the daemon takes it back, at the latest at
-its next start.
+relay taking its own grant and recording that. The daemon takes a grant back when
+its stored message can no longer be read, at the latest at its next start. In
+rare cases the relay had already taken that grant: the others then have a
+holder that you don't see, until the next grant.
 
 Members can still disagree on the holder if the relay drops or withholds a
 grant. That changes who is triggered, not who is in the group (SPEC

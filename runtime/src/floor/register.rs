@@ -1064,9 +1064,12 @@ pub fn unsent(h: &mut dyn Host, group_id: &str, msg_id: &str) -> Result<Option<V
     }
 }
 
-/// A pending own grant of the group whose outbox row failed, or is gone,
-/// never went out, so it is taken back; one whose row is done went out. For
-/// the start, and for a row that failed without its grant being known.
+/// A pending own grant of the group whose outbox row failed, or is gone, is
+/// taken back; one whose row is done went out. For the start, and for a row
+/// that failed without its grant being known. Such a grant normally never
+/// went out. It may have if the relay took it, recording that failed, and the
+/// row was damaged since: this node then shows no holder until the next grant,
+/// while the others have one.
 /// Returns what [`Host::record`] gave for each `floor_changed` to tell.
 ///
 /// # Errors

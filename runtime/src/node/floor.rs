@@ -500,7 +500,7 @@ pub(super) fn unsent<T: Transport + 'static, M: Timer + 'static>(
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// Take back each own grant that never went out and isn't known to
+    /// Take back each own grant that counts as never sent
     /// ([`register::reconcile`]): at the start, and once a row that can't be
     /// read was failed. Each group in its own transaction; one that fails is
     /// logged, and the next start tries again.
