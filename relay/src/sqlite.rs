@@ -394,12 +394,13 @@ enum Mark {
 /// The checks every new message goes through before anything is written:
 /// the storage high-water mark, then the sender's budget, in all and for
 /// the message's group. `charged` is the sender the payload is charged to
-/// (`''` for none).
+/// (`''` for none), and `budget` how much it may have stored in all.
 async fn admit(
     tx: &mut SqliteConnection,
     charged: &str,
     group_id: &str,
     size: u64,
+    budget: u64,
     mark: Mark,
     limits: &Limits,
 ) -> StoreResult<Result<(), Refusal>> {
@@ -430,12 +431,22 @@ async fn admit(
         None,
     )
     .await?;
-    if total.saturating_add(size) > limits.sender_max_bytes
+    if total.saturating_add(size) > budget
         || in_group.saturating_add(size) > share(limits.sender_max_bytes)
     {
         return Ok(Err(Refusal::OverBudget));
     }
     Ok(Ok(()))
+}
+
+/// What the sender may have stored in all with this message. Re-sync requests
+/// take it only to half of its budget, so that they leave the rest to
+/// commits.
+fn budget_of(send: &GroupSend<'_>, limits: &Limits) -> u64 {
+    match send.kind {
+        Kind::ResyncRequest => share(limits.sender_max_bytes),
+        _ => limits.sender_max_bytes,
+    }
 }
 
 /// Why [`admit`] refused a message.
@@ -1435,6 +1446,7 @@ impl Store for SqliteStore {
             send.sender,
             send.group_id,
             size,
+            budget_of(send, limits),
             mark_of(send),
             limits,
         )
@@ -1515,6 +1527,7 @@ impl Store for SqliteStore {
             charged,
             "",
             len_of(&msg.json),
+            limits.sender_max_bytes,
             Mark::Ordinary,
             limits,
         )

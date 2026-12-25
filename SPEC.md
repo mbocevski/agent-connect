@@ -932,8 +932,10 @@ Envelope = {
   epoch, msg_id, sender, ct}`: a member that is out of sync asks the group
   for a way back in. `to` and `routing` MUST be absent, and its `ct` is at
   most 32 KiB once decoded. The relay MUST NOT read anything from that `ct`.
-  §8.3, "Re-sync requests", has the relay's rules. Receivers don't act on
-  one yet.
+  §8.3, "Re-sync requests", has the relay's rules. No receiver acts on one
+  yet. One that doesn't know the kind drops it and raises
+  `relay_misbehaviour` (`malformed_envelope`), at most once per group and
+  epoch, although the relay did nothing wrong.
 - A `knock` envelope is `{v: 0, kind: "knock", door_id, msg_id, sender,
   ct}`: `group_id`, `epoch`, `to` and `routing` MUST be absent, and its `ct`
   is a `SealedKnock` (§6.6.2) of at most 16 KiB once decoded. No other kind
@@ -1009,9 +1011,10 @@ Envelope = {
 - The relay MUST refuse (`bad_request`) an envelope that carries a field
   its kind doesn't have above: `to` on `commit`, `proposal`,
   `application` or `resync_request`, `epoch` on `welcome_wrapped` or
-  `join_request`, `group_id` on `join_request`. A `join_request`'s `to`, if present, holds at most 50
-  mailbox ids; it is only checked for that shape, and never used for
-  routing: the relay delivers a join request to the invite's inviter.
+  `join_request`, `group_id` on `join_request`. A `join_request`'s `to`, if
+  present, holds at most 50 mailbox ids; it is only checked for that shape,
+  and never used for routing: the relay delivers a join request to the
+  invite's inviter.
 - A receiver MUST drop, before any MLS processing, an envelope whose fields
   don't have the types above (for example an `epoch` that isn't an
   integer, a `sender` that isn't a mailbox id's shape, `routing` that
@@ -1657,7 +1660,9 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   - `storage_full` or `over_budget`, as for an application message.
 
   A request MUST NOT take the room a commit may need: it uses neither the
-  handshake reserve nor the storage reserve ("Limits" below). A member whose
+  handshake reserve nor the storage reserve ("Limits" below), and is refused
+  (`over_budget`) if it would take what its sender has stored past half of the
+  sender's budget. A member whose
   queue can't take it misses it, without a `queue_overflow` marker, and an
   overflow episode goes on as if there had been no request: a request is sent
   again, so nothing is lost. The relay learns that this mailbox asks for a

@@ -306,6 +306,45 @@ async fn at_the_storage_mark_a_request_is_refused_and_a_removal_is_not() {
     );
 }
 
+/// Requests that wait for members who read nothing leave half of the
+/// sender's budget to everything else: a removal in a group without any
+/// request still goes out.
+#[tokio::test]
+async fn requests_take_at_most_half_of_the_senders_budget() {
+    let h = Harness::with_limits(Limits {
+        sender_max_bytes: 20_000,
+        sends_per_sec: 100_000,
+        ..Limits::default()
+    })
+    .await;
+    let mut b = h.client(2).await;
+    let away = [h.client(20).await, h.client(21).await, h.client(22).await];
+    let mut gids = Vec::new();
+    for a in &away {
+        gids.push(make_group(&mut b, &[a]).await);
+    }
+    let mut codes = Vec::new();
+    for gid in &gids {
+        for _ in 0..4 {
+            let mut r = request(&b, gid, 0);
+            r["ct"] = json!(b64_encode(&[7; 1000]));
+            codes.push(b.send(&r).await["code"].clone());
+        }
+    }
+    let sent = codes.iter().filter(|c| c.is_null()).count();
+    assert!((4..8).contains(&sent), "{sent} requests: {codes:?}");
+    assert!(
+        codes[sent..].iter().all(|c| c == "over_budget"),
+        "{codes:?}"
+    );
+
+    let c = h.client(3).await;
+    let clean = make_group(&mut b, &[&c]).await;
+    let mut removal = commit(&b, &clean, 1, &[], &[&c.mailbox]);
+    removal["ct"] = json!(b64_encode(&[7; 6000]));
+    assert_eq!(b.send(&removal).await["t"], "accepted");
+}
+
 /// The answer needs no rule of its own: a commit that removes and adds one
 /// mailbox leaves it a member that is due one Welcome, from that sender.
 #[tokio::test]
