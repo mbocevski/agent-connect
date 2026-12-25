@@ -55,12 +55,17 @@ fn add_unchecked(a: &C, ga: &mut Group, key_package: KeyPackage) -> Vec<u8> {
     wire(bundle.commit()).unwrap()
 }
 
+/// A adds `member`, as if long ago; it never commits.
+pub(super) fn add_long_ago(a: &C, ga: &mut Group, member: &C) {
+    add_unchecked(a, ga, expired(member));
+    ga.mls.merge_pending_commit(&a.provider).unwrap();
+}
+
 /// A's group, with a member that joined long ago and never committed.
 fn with_an_expired_leaf(clock: &Arc<FakeClock>) -> (C, Group) {
     let a = client("a", clock);
     let mut ga = a.create_group("g", "p").unwrap();
-    add_unchecked(&a, &mut ga, expired(&client("reader", clock)));
-    ga.mls.merge_pending_commit(&a.provider).unwrap();
+    add_long_ago(&a, &mut ga, &client("reader", clock));
     (a, ga)
 }
 
@@ -89,7 +94,7 @@ fn in_step(a: &C, ga: &mut Group, b: &C, gb: &mut Group) {
 }
 
 #[test]
-fn a_group_with_an_expired_leaf_is_joined_and_rejoined() {
+fn a_group_with_an_expired_leaf_is_joined() {
     // Regression: the Welcome was refused, by when the inviter had added B.
     let clock = Arc::new(FakeClock::default());
     let (a, mut ga) = with_an_expired_leaf(&clock);
@@ -99,32 +104,6 @@ fn a_group_with_an_expired_leaf_is_joined_and_rejoined() {
     let mut gb = b
         .join_from_wrapped_welcome(invite.secret(), &meta, &welcome)
         .unwrap();
-    in_step(&a, &mut ga, &b, &mut gb);
-
-    // B is removed, doesn't hear of it, and is invited again.
-    let me = |c: &C| c.instance().identity().to_owned();
-    let out = ga.remove(&a, &me(&b)).unwrap();
-    ga.confirm_pending_commit(&a, &out.msg_id).unwrap();
-    let (invite, welcome) = add(&a, &mut ga, &b);
-    let meta = InviteMeta::expected(invite.secret().id(), "g", "p");
-    let gid = gb.group_id().to_vec();
-    let rejoin = Rejoin {
-        group_id: gid.clone(),
-        created_by: me(&a),
-        roster: vec![me(&a), me(&b)],
-    };
-    let mut gb = b
-        .join_journaled_rejoining(
-            invite.secret(),
-            &meta,
-            &welcome,
-            "rejoin",
-            b"",
-            &[gid],
-            Some(&rejoin),
-        )
-        .unwrap()
-        .value;
     in_step(&a, &mut ga, &b, &mut gb);
 }
 

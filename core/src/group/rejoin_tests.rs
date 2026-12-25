@@ -172,6 +172,17 @@ fn a_removed_member_whose_state_is_gone_rejoins_the_group_it_names() {
 }
 
 #[test]
+fn a_group_with_an_expired_leaf_is_rejoined() {
+    let mut w = out_of_sync();
+    super::leaf_lifetime_tests::add_long_ago(&w.a, &mut w.ga, &client(30, &w.clock));
+    let again = invite(&w.a, &mut w.ga, &w.b, "g");
+    let mut gb = w.join(&again, "rejoin", Some(&w.rejoin())).unwrap().value;
+    assert_eq!(gb.epoch(), w.ga.epoch());
+    let ct = w.ga.seal(&w.a, &inner(&w.a)).unwrap();
+    assert!(matches!(gb.process(&w.b, &ct), Ok(Event::Application(_))));
+}
+
+#[test]
 fn a_plain_invite_to_a_group_id_in_use_is_refused() {
     // The right group, the right inviter, but the caller didn't ask to
     // rejoin it: refused, and nothing created or replaced.
