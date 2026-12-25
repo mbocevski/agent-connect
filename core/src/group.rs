@@ -2290,6 +2290,17 @@ impl Group {
         })
     }
 
+    /// Whether a commit is pending that the relay refused
+    /// ([`Group::set_pending_refused`]).
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn pending_refused<S: Store>(&self, client: &Client<S>) -> Result<bool> {
+        let pending = self.own_commits(client)?.pending;
+        Ok(self.has_pending_commit() && pending.is_some_and(|p| p.refused))
+    }
+
     fn own_commits<S: Store>(&self, client: &Client<S>) -> Result<OwnCommits> {
         OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())
     }
@@ -4049,7 +4060,7 @@ impl Group {
 
     fn seal_inner<S: Store>(&mut self, client: &Client<S>, inner: &[u8]) -> Result<Vec<u8>> {
         // A refused commit may stay pending for good, and the epoch goes on.
-        let refused = self.own_commits(client)?.pending.is_some_and(|p| p.refused);
+        let refused = self.pending_refused(client)?;
         match self.ready() {
             Err(Error::CommitPending) if refused => {}
             ready => ready?,

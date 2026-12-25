@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
-    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NO_WINNER_LIMIT, NotBuilt,
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, Keep, NO_WINNER_LIMIT, NotBuilt,
     REBUILD_WAIT_SECS, Refusal, run_commit,
 };
 use agentconnect_runtime::log::{Collector, Record, hid_str};
@@ -339,6 +339,23 @@ impl CommitHost for Host<'_> {
         }
         self.call(format!("discard_pending_commit:{group_id}"));
         Discard::Discarded
+    }
+
+    fn keep_refused(&self, group_id: &str, msg_id: &str, commit: &[u8]) -> Result<Keep, CoreError> {
+        assert_eq!(self.sent.lock().unwrap().as_deref(), Some(commit));
+        if self.case["merges_before_discard"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            self.call(format!("keep_refused:{group_id}:{msg_id}:merged"));
+            return Ok(Keep::Merged);
+        }
+        self.call(format!("keep_refused:{group_id}:{msg_id}"));
+        Ok(Keep::Kept)
+    }
+
+    fn answer_open(&self, _: &str, _: &str) -> Result<(), CoreError> {
+        Ok(())
     }
 
     fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError> {

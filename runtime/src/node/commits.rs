@@ -50,7 +50,8 @@ use super::Node;
 use super::outbox::stop_of;
 use super::tx::InTx;
 use crate::commit::{
-    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NotBuilt, REBUILD_WAIT_SECS, Refusal,
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, Keep, NotBuilt, REBUILD_WAIT_SECS,
+    Refusal,
 };
 use crate::groups::GroupError;
 use crate::joins::add::AddError;
@@ -518,6 +519,30 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         } else {
             Discard::Discarded
         }
+    }
+
+    fn keep_refused(&self, group_id: &str, msg_id: &str, commit: &[u8]) -> Result<Keep, CoreError> {
+        self.core(group_id, |c, g| {
+            if g.own_commit_merged(c, commit)? {
+                return Ok(Keep::Merged);
+            }
+            match g.set_pending_refused(c, msg_id, true) {
+                // Another member's commit took its place already.
+                Ok(()) | Err(agentconnect_core::Error::NoPendingCommit) => Ok(Keep::Kept),
+                Err(e) => Err(e),
+            }
+        })
+        .map_err(Call::core_error)
+    }
+
+    fn answer_open(&self, group_id: &str, msg_id: &str) -> Result<(), CoreError> {
+        self.core(group_id, |c, g| {
+            if g.pending_refused(c)? {
+                g.set_pending_refused(c, msg_id, false)?;
+            }
+            Ok(())
+        })
+        .map_err(Call::core_error)
     }
 
     fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError> {
@@ -1794,20 +1819,19 @@ mod tests {
         }
     }
 
-    /// Until the run waits for the winning commit: its commit discarded,
-    /// and a deadline more than `base` waiting.
+    /// Until the run waits for the winning commit: its commit kept as
+    /// refused, and a deadline more than `base` waiting.
     async fn waiting_for_the_winner(node: &Memory, group: &str, base: usize) {
         loop {
             tokio::task::yield_now().await;
-            let discarded = Committer::new(node).has_pending_commit(group) == Ok(false);
-            if discarded && node.timer.waiting() > base {
+            let refused = Committer::new(node).core(group, |c, g| g.pending_refused(c));
+            if matches!(refused, Ok(true)) && node.timer.waiting() > base {
                 return;
             }
         }
     }
 
-    /// An epoch conflict discards the commit and waits for the commit that
-    /// won the epoch: once a frame handled moved the group on, it is built
+    /// An epoch conflict waits for the commit that won the epoch: once a frame handled moved the group on, it is built
     /// again under a new id and sent.
     #[tokio::test]
     async fn an_epoch_conflict_waits_for_the_winner_and_builds_again() {
@@ -1871,9 +1895,10 @@ mod tests {
     }
 
     /// With no winning commit coming, the wait ends after
-    /// `REBUILD_WAIT_SECS` and the commit is built again anyway.
+    /// `REBUILD_WAIT_SECS`, and the same bytes go again: the relay may have
+    /// taken them and forgotten it.
     #[tokio::test]
-    async fn an_epoch_conflict_with_no_winner_builds_again_after_the_wait() {
+    async fn an_epoch_conflict_with_no_winner_sends_the_same_bytes_after_the_wait() {
         let (_dir, node, group, mut peer) = connected().await;
         let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
         let base = node.timer.waiting();
@@ -1904,7 +1929,51 @@ mod tests {
         );
         assert_eq!(ran, Ok(Ran::Done));
         assert_eq!(sent.len(), 2, "{sent:?}");
-        assert_ne!(sent[0]["env"]["msg_id"], sent[1]["env"]["msg_id"]);
+        assert_eq!(sent[0]["env"], sent[1]["env"]);
+        assert_eq!(
+            epoch(&node, &group),
+            u64::try_from(sent[0]["env"]["epoch"].as_i64().unwrap()).unwrap() + 1
+        );
+    }
+
+    /// The relay took a commit, forgot it and refused its repeat. Then the
+    /// commit's own copy comes: the member stays in step, the row is
+    /// finished as accepted and nothing is built or sent again.
+    #[tokio::test]
+    async fn a_refused_commit_whose_own_copy_comes_is_finished() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let base = node.timer.waiting();
+        let copy = async {
+            waiting_for_the_winner(&node, &group, base).await;
+            let (row, _) = row_and_group(&node, seq, &group);
+            let env = value(row.payload.get("env").unwrap());
+            let msg_id = env["msg_id"].as_str().unwrap().to_owned();
+            let key = crate::envelope::journal_key(&node.mailbox(), &msg_id);
+            let summary = Committer::new(&node)
+                .confirm_pending_commit(&group, &msg_id, &key, &Json::from(&env))
+                .unwrap();
+            let mut event = value(&summary);
+            event["type"] = "own_commit_confirmed".into();
+            receive::finish(&node, &env, &event, false, "receive")
+                .await
+                .unwrap();
+            node.frame_done();
+        };
+        let ((ran, sent), ()) = tokio::join!(
+            run_once(&node, &mut peer, seq, &group, refused("epoch_conflict")),
+            copy
+        );
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        assert_eq!(epoch(&node, &group), before + 1);
+        let told = query(
+            &node,
+            "SELECT count(*) FROM events WHERE type = 'relay_misbehaviour'",
+        );
+        assert_eq!(told[0][0], SqlValue::Integer(1));
+        let (_, row) = row_and_group(&node, seq, &group);
+        assert!(!row.out_of_sync);
     }
 
     /// Why the core didn't build a commit, as the Python's `_build_commit`
