@@ -2241,8 +2241,11 @@ Notes on the table:
     does (§9.2), and keeps nothing else of the opened group. It sends no
     other message to it, `control.leave` included, and reads none.
   - It MUST NOT do so for a group it is in and in sync with, by the group
-    id in the Welcome and not the one the join named, nor for a Welcome that
-    fails another check. It has used up the KeyPackage in either case.
+    id in the Welcome and not the one the join named; nor for a rejoin's
+    Welcome that isn't newer than its last join of the group, whatever became
+    of the group since, as the leave could end the newer membership; nor for a
+    Welcome that fails another check. It has used up the KeyPackage in each
+    case.
   - It MUST have stored the proposal, together with the KeyPackage's
     deletion, before it sends any of it: a second opening of the Welcome
     would seal another proposal under the same key. Whatever it sends again

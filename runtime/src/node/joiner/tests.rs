@@ -2377,6 +2377,7 @@ async fn a_join_not_recorded_yet_counts_for_the_other_welcome() {
         assert!(!working(&w, &ann), "not recorded");
         w.node.route_env(&envs[1]).await.unwrap();
         w.node.replay_journal().await.unwrap();
+        assert_eq!(leaves_queued(&w), 0, "{older_first}");
         assert!(working(&w, &ann) && ann.in_step(&w), "{older_first}");
         assert_eq!(journal_pending(&w.node), 0);
         // The older one is refused only if it came last. A rejoin forgets the
@@ -2391,7 +2392,8 @@ async fn a_join_not_recorded_yet_counts_for_the_other_welcome() {
 /// Once the newer rejoin is recorded, what becomes of the group since makes no
 /// difference: the older Welcome is refused also while the group is out of
 /// sync again (a relay can bring that about), or the node was removed from it
-/// or left it, or the join was recorded only as failed. A rejoin accepted
+/// or left it, or the join was recorded only as failed. It sends no leave,
+/// which could take the node out of the newer membership. A rejoin accepted
 /// after that joins. Regression: the group went back to the older epoch, shown
 /// active and in sync.
 #[tokio::test]
@@ -2438,6 +2440,7 @@ async fn an_older_rejoins_welcome_is_refused_whatever_became_of_the_group() {
             "{case}: may be rejoined"
         );
         w.node.route_env(&late).await.unwrap();
+        assert_eq!(leaves_queued(&w), 0, "{case}");
         assert_eq!(shown(&w, &ann.group_id()), before, "{case}");
         assert_eq!(join_of(&w, &older)[0][0], text("failed"), "{case}");
         assert_eq!(
@@ -2579,6 +2582,13 @@ fn frames(node: &Native) -> Vec<(SqlValue, Value)> {
         other => panic!("{other:?}"),
     })
     .collect()
+}
+
+/// How many leaves of refused joins the node keeps or has queued.
+fn leaves_queued(w: &World) -> usize {
+    let queued = frames(&w.node);
+    let leaves = queued.iter().filter(|(_, f)| f["refused_join"] == true);
+    leaves.count() + kept_leaves(&w.node).len()
 }
 
 /// A node that joined ann's group and was removed from it without hearing of

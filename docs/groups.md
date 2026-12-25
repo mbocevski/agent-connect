@@ -708,7 +708,8 @@ since you set it. You can accept an invite to rejoin a group only when the
 instance was removed from it, left it, or is out of sync with it. If you
 accepted two for the same group, the instance ends in the newer membership: a
 Welcome that isn't newer than the one it last joined by is refused
-(`join_failed`, `rejoin mismatch: epoch`).
+(`join_failed`, `rejoin mismatch: epoch`), and the daemon doesn't leave the
+group for it.
 
 The removal is a commit, so the route answers `removing` at once. If the
 policy doesn't allow it, the daemon reports `commit_failed` with `intent`

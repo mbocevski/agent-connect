@@ -910,7 +910,8 @@ impl<S: Store> Client<S> {
     /// committed the Add already, and would list this instance for good.
     ///
     /// For a Welcome refused with [`Error::GroupIdInUse`] or
-    /// [`Error::RejoinMismatch`], the leave proposal of the entry it gave
+    /// [`Error::RejoinMismatch`] (but for `"epoch"`: that leave could end a
+    /// newer membership), the leave proposal of the entry it gave
     /// this instance is journalled under `key`, in the transaction that uses
     /// up the KeyPackage, and the refusal is returned.
     /// [`Client::refused_joins`] gives the leave until the entry is consumed;
