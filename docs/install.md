@@ -124,8 +124,33 @@ no migration is promised. A release that needs a data reset or a new relay
 says so at the top of its release notes.
 
 Upgrading from 0.2.0 changes the daemon's database, and 0.2.0 then refuses to
-start on it. Going back is only possible with a copy of the data directory made
-right before the upgrade, with the daemon stopped. Don't use an older copy: it
-is behind your groups, and messages can fail. If someone has asked you to
-compare codes in the last few minutes, finish that before you upgrade, or ask
-them to start again afterwards.
+start on it. To be able to go back, stop the daemon and copy its data directory
+right before the upgrade.
+
+You can go back to that copy only as long as the new version has sent nothing,
+has received nothing, and none of your groups has changed. After that, don't
+restore it:
+
+- What the new version received is gone. The relay doesn't send it again.
+- The others drop the first messages you send in a group, as many as the new
+  version had sent there. Neither you nor they are told.
+- A group whose members, roles or settings have changed is out of sync, and
+  nothing gets through in it.
+- Your node encrypts with message keys that it has used before. MLS has a
+  random guard for that case, but don't rely on it.
+
+Instead, start with an empty data directory, ask to be invited again, and
+create the groups you own anew. All this holds for any older copy of a data
+directory, such as one from a backup, whatever version made it.
+
+Finish or cancel every comparison of short codes before you upgrade. 0.2.0
+forgets when it stops that the other person has started one, and
+`agentconnect verify` can then warn you about somebody in the middle. From your
+side, an attack looks the same, so don't dismiss the warning:
+
+1. Both of you stop `agentconnect verify`.
+2. Agree over another channel, such as a call, that one of you has upgraded or
+   restarted in between. If neither has, treat the warning as an attack.
+3. Run `agentconnect verify` again on both sides.
+
+Trust only codes that match in a comparison that ran to its end.
