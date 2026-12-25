@@ -24,6 +24,8 @@ const IOERR: i32 = 10;
 const CORRUPT: i32 = 11;
 const FULL: i32 = 13;
 
+mod relayed;
+
 type Paced = Node<NativeTransport, ManualTimer>;
 
 struct Peer {
@@ -74,7 +76,15 @@ fn joined_by<S: agentconnect_core::Store>(
 fn world() -> World {
     let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
     let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
-    let (dir, node, _) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+    let node = node_on(Arc::clone(&clock), Arc::clone(&timer));
+    world_of(clock, timer, node)
+}
+
+fn world_of(
+    clock: Arc<FakeClock>,
+    timer: Arc<ManualTimer>,
+    (dir, node, _): (tempfile::TempDir, Paced, String),
+) -> World {
     let (ann, cat) = (client(&clock, "ann"), client(&clock, "cat"));
     let mut group = ann.create_group("Trip", "Plan").unwrap();
     let (mut cats, _) = joined_by(&ann, &mut group, &cat);
@@ -135,6 +145,46 @@ impl World {
         self.frame(&self.ann, "application", msg_id, epoch, &ct)
     }
 
+    /// Another group of `ann`'s that the node is in.
+    fn another_group(&self) -> Group {
+        let mut group = self.ann.client.create_group("Trip", "Plan").unwrap();
+        let databases = self.node.databases().unwrap();
+        let epoch = {
+            let core = databases.client().lock().unwrap();
+            joined_by(&self.ann.client, &mut group, &core).0.epoch()
+        };
+        self.node
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO groups (group_id, name, purpose, policy, adapter, epoch, \
+                     created_at, last_own_commit_at) VALUES (?, 'Trip', 'Plan', '{}', 'a2a', ?, 0, 0)",
+                    &[
+                        SqlValue::Text(b64(group.group_id())),
+                        SqlValue::Integer(i64::try_from(epoch).unwrap()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        group
+    }
+
+    /// `make`'s frame, for `group` instead of the node's first one.
+    fn within(&mut self, group: &mut Group, make: impl FnOnce(&mut Self) -> Value) -> Value {
+        std::mem::swap(&mut self.ann.group, group);
+        let frame = make(self);
+        std::mem::swap(&mut self.ann.group, group);
+        frame
+    }
+
+    fn message_in(&mut self, group: &mut Group, msg_id: &str) -> Value {
+        self.within(group, |w| w.message(msg_id))
+    }
+
+    fn commit_in(&mut self, group: &mut Group, msg_id: &str) -> Value {
+        self.within(group, |w| w.commit(msg_id))
+    }
+
     fn commit(&mut self, msg_id: &str) -> Value {
         let epoch = self.ann.group.epoch();
         let out = self.ann.group.update(&self.ann.client).unwrap();
@@ -177,9 +227,24 @@ impl World {
         waited
     }
 
+    /// `secs` pass, and the kept frames that come due are tried.
+    fn later(&self, secs: u64) {
+        for _ in 0..secs {
+            self.timer.advance(Duration::from_secs(1));
+            if let Some(frame) = self.node.kept_due() {
+                self.take(&frame);
+            }
+        }
+    }
+
     /// The drain of `connection` ended.
     fn caught_up(&self, connection: u64) {
         self.take(&json!({"t": crate::relay::CAUGHT_UP, "connection": connection}));
+    }
+
+    /// Whether a reconnect was asked for since the last look.
+    fn asked(&self) -> bool {
+        std::mem::take(&mut super::super::lock(&self.node.inbound.reconnect).asked)
     }
 
     fn core_fails(&self, code: i32) {
@@ -312,43 +377,45 @@ fn later_messages_wait_behind_a_commit_the_store_failed_on() {
     let mut w = world();
     let (commit, message) = (w.commit("c-1"), w.message("m-1"));
     w.core_fails(IOERR);
-    let waited = w.take(&commit);
-    assert!(
-        waited > Duration::from_secs(30),
-        "tried in place: {waited:?}"
-    );
+    assert_eq!(w.take(&commit), Duration::ZERO, "tried once");
+    w.later(130); // past the 8th try, when the human is told
     w.heal();
     assert_eq!(w.take(&message), Duration::ZERO, "given up at once");
     assert_eq!((w.node.acks_sent(), w.in_sync()), (0, true));
     assert_eq!(w.told(), 1, "the human isn't told of what waits behind");
-    // The relay delivers both again, in order.
-    w.take(&commit);
+    assert!(!w.asked(), "nothing to deliver again yet");
+    w.later(60);
+    assert_eq!(w.node.acks_sent(), 1, "the commit, tried again here");
+    // The relay delivers the message again.
+    assert!(w.asked());
     w.take(&message);
     assert_eq!((w.node.acks_sent(), w.in_sync()), (2, true));
     assert_eq!(w.state("m-1"), Some(SqlValue::Text("pending".into())));
 }
 
-/// A message the relay no longer has doesn't hold its group's others for
-/// good: a later connection's drain that ends without it lets them go, and
-/// asks for them again.
+/// A message the relay no longer has is still tried here: it is the only copy
+/// left. Its group's others wait for it, and are asked for again once it is
+/// handled.
 #[test]
-fn nothing_waits_for_a_message_that_no_longer_comes() {
+fn a_kept_message_that_no_longer_comes_is_still_handled() {
     let mut w = world();
     let (lost, message) = (w.message("m-0"), w.message("m-1"));
     w.core_fails(IOERR);
     w.take(&lost);
-    w.heal();
-    w.caught_up(0);
     w.take(&message);
-    assert_eq!(w.node.acks_sent(), 0, "the drain it failed on");
-    let asked = || std::mem::take(&mut super::super::lock(&w.node.inbound.reconnect).asked);
-    assert!(asked());
     w.caught_up(1);
-    assert!(asked(), "what waited has to come again");
+    assert_eq!((w.node.acks_sent(), w.asked()), (0, false));
+    w.heal();
     w.take(&message);
+    assert_eq!(w.node.acks_sent(), 0, "behind the first still");
+    w.later(2);
     assert_eq!(w.node.acks_sent(), 1);
+    assert!(w.state("m-0").is_some());
+    assert!(w.asked(), "what waited has to come again");
+    w.take(&message);
+    assert_eq!(w.node.acks_sent(), 2);
     w.caught_up(2);
-    assert!(!asked());
+    assert!(!w.asked());
 }
 
 /// A message that is really bad is acked at once, as before, and holds
@@ -449,18 +516,22 @@ fn a_transaction_that_cant_be_undone_loses_nothing() {
 #[test]
 fn each_outage_is_told_once() {
     let mut w = world();
-    let frame = w.message("m-1");
+    let (first, second) = (w.message("m-1"), w.message("m-2"));
     w.core_fails(IOERR);
-    for _ in 0..3 {
-        w.take(&frame);
-        w.caught_up(0);
-    }
+    w.take(&first);
+    w.later(30);
+    assert_eq!(w.told(), 0, "it may pass");
+    w.later(1000);
+    w.caught_up(0);
     assert_eq!(w.told(), 1);
-    // A later connection's drain had no such failure: the outage is over.
+    w.heal();
+    w.later(60);
+    assert_eq!(w.node.acks_sent(), 1);
+    // The next one, on a later connection.
     w.caught_up(1);
-    for _ in 0..3 {
-        w.take(&frame);
-    }
+    w.core_fails(IOERR);
+    w.take(&second);
+    w.later(1000);
     assert_eq!(w.told(), 2);
     let data = w.rows("SELECT DISTINCT data FROM events WHERE type = 'processing_failed'");
     assert_eq!(
@@ -470,13 +541,31 @@ fn each_outage_is_told_once() {
     );
 }
 
-/// A failing store doesn't make the node spin: the pauses before a reconnect
-/// grow on, though the frames that need no store pass on each connection.
+/// A failing store doesn't make the node spin. What is kept is tried here,
+/// at growing pauses and then once a minute, on the same connection. What
+/// there is no room for is asked for again, and the pauses before those
+/// reconnects grow on, though the frames that need no store pass on each
+/// connection.
 #[test]
-fn the_reconnects_of_an_outage_are_paced() {
+fn the_tries_and_reconnects_of_an_outage_are_paced() {
     let mut w = world();
+    let mut other = w.another_group();
     let frame = w.message("m-1");
     w.core_fails(IOERR);
+    w.take(&frame);
+    let mut tries = Vec::new();
+    for second in 1..=400 {
+        w.timer.advance(Duration::from_secs(1));
+        if let Some(frame) = w.node.kept_due() {
+            tries.push(second);
+            w.take(&frame);
+        }
+    }
+    assert_eq!(tries, [1, 3, 7, 15, 31, 63, 127, 187, 247, 307, 367]);
+    assert!(!w.asked(), "the link stays up");
+
+    w.node.outage.state().bytes = MAX_KEPT_BYTES; // no room
+    let frame = w.message_in(&mut other, "m-2");
     let mut paces = Vec::new();
     for _ in 0..8 {
         w.take(&frame);
@@ -524,26 +613,32 @@ fn a_failure_with_no_outage_is_judged_as_before() {
     }
 }
 
-/// The relay names the groups, so what waits is bounded.
+/// The relay names the groups, so what waits is bounded. A group with no
+/// place is closed all the same for the connection it was refused on: a later
+/// message of it doesn't overtake that one when there is room again.
 #[test]
 fn only_so_many_groups_wait() {
     let outage = Outage::default();
-    for n in 0..=MAX_GROUPS {
-        outage.waits(&format!("g-{n}"), "k", 1);
+    let now = SystemTime::UNIX_EPOCH;
+    let frame = json!({});
+    for n in 0..MAX_GROUPS {
+        let group = format!("g-{n}");
+        let tries = outage.keep((Some(&group), &format!("k-{n}")), &frame, 1, now, 1);
+        assert_eq!(tries.is_some(), n < MAX_KEPT, "{n}");
     }
-    assert_eq!(outage.groups().len(), MAX_GROUPS);
-    assert!(outage.behind("g-0", "other") && !outage.behind("g-0", "k"));
-    assert!(!outage.behind(&format!("g-{MAX_GROUPS}"), "other"));
-    // One that failed again on a later connection still waits after the
-    // drain of that one.
-    outage.waits("g-0", "k", 2);
-    assert!(outage.drained(2));
-    assert_eq!(outage.groups().len(), 1);
-    assert!(!outage.drained(2));
-    outage.settled("g-0", "other");
-    assert!(outage.behind("g-0", "other"));
-    outage.settled("g-0", "k");
-    assert!(!outage.behind("g-0", "other"));
+    assert_eq!(outage.keep((Some("late"), "k"), &frame, 1, now, 1), None);
+    assert_eq!(outage.state().groups.len(), MAX_GROUPS);
+    assert_eq!(outage.state().kept.len(), MAX_KEPT);
+    assert!(outage.refuses("g-0", "other", Some(1), 1));
+    assert!(!outage.refuses("g-0", "k-0", Some(1), 1), "the waiting one");
+    // Room again: what was refused still comes before what follows it.
+    assert!(outage.settled(Some("g-0"), "k-0", 1), "asked for again");
+    assert!(outage.refuses("late", "k-2", Some(1), 1));
+    assert!(
+        outage.refuses("late", "k", Some(1), 1),
+        "on this connection"
+    );
+    assert!(!outage.refuses("late", "k", Some(2), 2));
 }
 
 /// What isn't a group message's frame names no group to wait for.
@@ -557,4 +652,40 @@ fn only_a_group_message_waits_for_its_group() {
     assert!(group_message(&env("welcome_wrapped", "g")).is_none());
     assert!(group_message(&env("commit", &"g".repeat(65))).is_none());
     assert!(group_message(&json!({"t": "other", "env": env("commit", "g")["env"]})).is_none());
+}
+
+/// One group's rows fail for good. Another group's message and commit are
+/// handled at once, not after the tries of the first group's.
+#[test]
+fn one_groups_damaged_rows_dont_delay_another() {
+    let mut w = world();
+    let mut other = w.another_group();
+    let bad = w.message("m-bad");
+    w.core_fails(CORRUPT);
+    let waited = w.take(&bad);
+    w.heal();
+    assert_eq!(waited, Duration::ZERO, "tried once, then set aside");
+    for frame in [
+        w.message_in(&mut other, "m-1"),
+        w.commit_in(&mut other, "c-1"),
+    ] {
+        assert_eq!(w.take(&frame), Duration::ZERO);
+    }
+    assert_eq!(w.node.acks_sent(), 2, "the other group's");
+    assert_eq!(w.state("m-bad"), None);
+    assert!(!w.asked(), "the link stays up");
+}
+
+/// What a group refused on an earlier connection comes again on this one: it
+/// is open once its waiting message is done with.
+#[test]
+fn a_group_refused_on_an_earlier_connection_is_open_when_settled() {
+    let w = world();
+    let outage = &w.node.outage;
+    let frame = json!({"t": "deliver"});
+    let now = w.timer.now();
+    assert!(outage.keep((Some("g"), "k"), &frame, 1, now, 1).is_some());
+    assert!(outage.refuses("g", "later", Some(1), 1));
+    assert!(!outage.settled(Some("g"), "k", 2), "comes anyway");
+    assert!(outage.state().groups.is_empty());
 }

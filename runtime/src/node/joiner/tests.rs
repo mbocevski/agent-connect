@@ -1972,13 +1972,33 @@ async fn what_follows_a_welcome_given_up_isnt_lost() {
             } else {
                 w.keys.locked.store(true, Ordering::SeqCst);
             }
-            assert_eq!(take(&w, &frames[0]), 0, "{what}: given up");
+            // As the link marks what it delivers on a connection.
+            let on = |frame: &Value, connection: u64| {
+                let mut frame = frame.clone();
+                frame[crate::relay::CONNECTION_KEY] = json!(connection);
+                frame
+            };
+            let asked = || std::mem::take(&mut super::super::lock(&w.node.inbound.reconnect).asked);
+            assert_eq!(take(&w, &on(&frames[0], 0)), 0, "{what}: given up");
+            // Without the Welcome kept here, only a reconnect brings it back.
+            assert_eq!(asked(), fails == "keystore", "{what}");
             databases.core_faults().heal();
             for frame in &frames[1..] {
-                assert_eq!(take(&w, frame), 0, "{what}: acked without the Welcome");
+                let acks = take(&w, &on(frame, 0));
+                assert_eq!(acks, 0, "{what}: acked without the Welcome");
             }
             w.keys.locked.store(false, Ordering::SeqCst);
-            assert_eq!(take(&w, &frames[0]), 4, "{what}");
+            if fails == "database" {
+                // The copy kept here; what was refused is asked for again.
+                assert_eq!(take(&w, &on(&frames[0], 0)), 1, "{what}");
+                assert!(asked(), "{what}: the messages have to come again");
+            } else {
+                let _reconnected = w.node.link.connects_for_test();
+                assert_eq!(take(&w, &on(&frames[0], 1)), 1, "{what}");
+            }
+            for frame in &frames[1..] {
+                assert_eq!(take(&w, &on(frame, 1)), 1, "{what}");
+            }
             all_arrived(&w, &ann, &what);
         }
     }

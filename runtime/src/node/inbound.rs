@@ -251,40 +251,92 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// leave timeouts and the fork watch too, as after a frame the node
     /// doesn't serve.
     pub(super) fn counted_when_done(&self) -> impl Drop + '_ {
-        struct Counted<'a, T: Transport + 'static, M: Timer + 'static>(&'a Node<T, M>);
+        self.done_with(true)
+    }
+
+    /// [`Node::counted_when_done`] for a frame kept for a later try: the link
+    /// queued it once, and it was counted then, so its waiters are only woken.
+    pub(super) fn waking_when_done(&self) -> impl Drop + '_ {
+        self.done_with(false)
+    }
+
+    fn done_with(&self, counted: bool) -> impl Drop + '_ {
+        struct Counted<'a, T: Transport + 'static, M: Timer + 'static>(&'a Node<T, M>, bool);
         impl<T: Transport + 'static, M: Timer + 'static> Drop for Counted<'_, T, M> {
             fn drop(&mut self) {
                 // Nothing here may panic, or reach the store: a second panic
                 // while the first unwinds ends the process.
                 if std::thread::panicking() {
                     self.0.unsettled();
+                    self.0.outage_panicked();
                     if crate::inbound::attempts_left(&self.0.inbound.counted) {
                         self.0.ask_reconnect();
                     }
                 }
-                self.0.frame_done();
+                if self.1 {
+                    self.0.frame_done();
+                } else {
+                    self.0.inbound.pulse.notify_waiters();
+                }
             }
         }
         // The frame before this one counts no more, should this one panic
         // before anything is counted for it.
         lock(&self.inbound.counted).clear();
-        Counted(self)
+        Counted(self, counted)
     }
 
     /// A frame is left unhandled for now (`_unsettled`): the node isn't
     /// caught up until a later drain completes.
-    fn unsettled(&self) {
+    pub(super) fn unsettled(&self) {
         self.inbound.caught_up.store(0, Ordering::SeqCst);
         self.inbound
             .gave_up
             .store(self.link.connections(), Ordering::SeqCst);
     }
 
+    /// Not caught up, for a frame that waits here for a database: nothing was
+    /// given up on this connection.
+    pub(super) fn not_caught_up(&self) {
+        self.inbound.caught_up.store(0, Ordering::SeqCst);
+    }
+
+    /// The connection the last frame given up came on.
+    pub(super) fn gave_up_on(&self) -> u64 {
+        self.inbound.gave_up.load(Ordering::SeqCst)
+    }
+
     /// Ask for a reconnect, paced ([`Node::reconnects`]), so the relay
     /// delivers again what wasn't acked.
-    fn ask_reconnect(&self) {
+    pub(super) fn ask_reconnect(&self) {
         lock(&self.inbound.reconnect).asked = true;
         self.inbound.reconnect_wake.notify_one();
+    }
+
+    /// A frame is given up for now: logged, and the human hears of it.
+    pub(super) fn tell_give_up(&self, failure: &Failure) {
+        let reason = failure.reason.as_str();
+        let group = crate::log::hid_str(failure.group_id.as_deref());
+        tracing::warn!(group = %group, reason, "processing_failed");
+        self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
+        // The human hears of each give-up, which a backoff paced. Not of
+        // what nothing serves: it is given up at its first try, so whoever
+        // can reach the mailbox could fill the events with it.
+        if failure.not_served() || !self.tells_give_up(failure) {
+            return;
+        }
+        let data = crate::json_object! { "reason": crate::inbound::reported(reason) };
+        let (group, mut events) = (failure.group_id.as_deref(), Vec::new());
+        let told = self.emit_batched(self, group, "processing_failed", None, &data, &mut events);
+        // Told once it is on record, even if the database fails right after.
+        let queued = told.and_then(|()| {
+            self.told_give_up(failure);
+            let mut events = events.iter();
+            events.try_for_each(|event| crate::emit::queue(self, event))
+        });
+        if let Err(e) = queued {
+            tracing::warn!(reason = %e.reason, "processing_failed_unrecorded");
+        }
     }
 
     /// How many frames the link had queued, and how many were handled.
@@ -396,7 +448,38 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`_park`): unacked, so the relay keeps it; past the parking's bounds
     /// it isn't kept, and the relay delivers it again.
     pub(super) fn park(&self, group_id: &str, env: &Value) {
-        if !lock(&self.inbound.parked).park(group_id, env) {
+        self.hold_in(&self.inbound.parked, group_id, env);
+    }
+
+    /// Whether the message `frame` of `group_id` is held for a join.
+    pub(super) fn is_held(&self, group_id: &str, frame: &Value) -> bool {
+        let places = [&self.inbound.parked, &self.inbound.rejoining];
+        let held = |env| places.iter().any(|p| lock(p).holds(group_id, env));
+        frame.get("env").is_some_and(held)
+    }
+
+    /// Whether no join can lose the message `frame`: it is recorded, or
+    /// journalled, so that the replay records it.
+    pub(super) fn is_safe(&self, frame: &Value) -> bool {
+        let Some(env) = frame.get("env") else {
+            return false;
+        };
+        let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
+        let recorded = || self.tx(|tx| crate::store::inbox::state(tx, &sender, &msg_id));
+        matches!(recorded(), Ok(Some(_))) || matches!(self.journal_entry(env), Ok(Some(_)))
+    }
+
+    /// Hold `env` in `place`. Past a bound it isn't kept, and neither is
+    /// what the group sends after it on the same connection: that would
+    /// overtake it after the join.
+    fn hold_in(&self, place: &Mutex<crate::welcome::Parked>, group_id: &str, env: &Value) {
+        if self.holds_no_more(group_id) {
+            return;
+        }
+        let mut place = lock(place);
+        if !place.park(group_id, env) && !place.holds(group_id, env) {
+            drop(place);
+            self.not_held(group_id);
             tracing::debug!("parked_full");
         }
     }
@@ -404,14 +487,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Hold `env` for `group_id`, a group on record that this node is about
     /// to rejoin; with `make_room`, ack the oldest of the group that go for it.
     pub(super) fn hold(&self, group_id: &str, env: &Value, make_room: bool) {
-        let mut held = lock(&self.inbound.rejoining);
-        let pushed_out = if make_room {
-            held.hold(group_id, env)
-        } else {
-            held.park(group_id, env);
-            Vec::new()
-        };
-        drop(held);
+        if !make_room {
+            self.hold_in(&self.inbound.rejoining, group_id, env);
+            return;
+        }
+        let pushed_out = lock(&self.inbound.rejoining).hold(group_id, env);
         if !pushed_out.is_empty() {
             let group = crate::log::hid_str(Some(group_id));
             tracing::warn!(group = %group, "rejoin_held_full");
@@ -466,6 +546,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let new = new
             .into_iter()
             .map(|env| json!({"t": "deliver", "env": env}));
+        self.joined_after_outage(group_id);
         lock(&self.inbound.followups).extend(missed.chain(new));
     }
 
@@ -582,11 +663,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             self.inbound
                 .drain_frame
                 .store(drain == Some(true), Ordering::SeqCst);
-            self.waits_behind(frame)?;
             let outages = self.outages();
-            let dispatched = receive::dispatch_frame(self, frame)
-                .await
-                .map_err(|failure| self.judged(outages, failure));
+            if let Err(failure) = self.waits_behind(frame) {
+                let failure = self.judged(outages, failure);
+                self.note_outage(frame, &failure);
+                return Err(failure);
+            }
+            let dispatched = match self.loss_can_be_told(frame) {
+                Ok(()) => receive::dispatch_frame(self, frame).await,
+                Err(failure) => Err(failure),
+            };
+            let dispatched = dispatched.map_err(|failure| self.judged(outages, failure));
             match &dispatched {
                 Ok(()) => {
                     self.outage_settled(frame);
@@ -595,6 +682,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
                         if self.outage_drained(connection.unwrap_or(0)) {
                             self.ask_reconnect();
                         }
+                        // Other groups' messages wait for nothing now.
+                        self.catch_up_again();
+                        self.wake_outbox();
                     }
                     // A frame handled: the next give-up reconnects without
                     // waiting. Not on a connection that met an outage: other
@@ -660,26 +750,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
         Box::pin(journal::fail_entry_bare(self, entry))
     }
 
+    fn set_aside(&self, frame: &Value, failure: &Failure) -> bool {
+        self.keep_for_later(frame, failure)
+    }
+
+    fn next_try(&self) -> Option<std::time::SystemTime> {
+        self.next_kept_try()
+    }
+
+    fn due(&self) -> Option<Value> {
+        self.kept_due()
+    }
+
     fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let reason = failure.reason.as_str();
-            self.unsettled();
-            let group = crate::log::hid_str(failure.group_id.as_deref());
-            tracing::warn!(group = %group, reason, "processing_failed");
-            self.inbound.given_up.fetch_add(1, Ordering::SeqCst);
-            // The human hears of each give-up, which a backoff paced. Not of
-            // what nothing serves: it is given up at its first try, so
-            // whoever can reach the mailbox could fill the events with it.
-            if !failure.not_served() && self.tells_give_up(failure) {
-                let data = crate::json_object! { "reason": crate::inbound::reported(reason) };
-                let group_id = failure.group_id.as_deref();
-                match self.emit_event(group_id, "processing_failed", None, &data) {
-                    Ok(()) => self.told_give_up(failure),
-                    Err(e) => {
-                        tracing::warn!(reason = %e.reason, "processing_failed_unrecorded");
-                    }
-                }
+            // What waits behind a frame kept here comes again once that one
+            // is done with: nothing is given up for good on this connection.
+            if failure.reason == super::outage::BEHIND {
+                self.not_caught_up();
+            } else {
+                self.unsettled();
+                self.welcome_given_up();
             }
+            self.tell_give_up(failure);
             // What nothing on the node serves (a path not ported yet, or a
             // service that didn't start) fails the same way on every
             // delivery: it waits for the next reconnect there is anyway.
@@ -894,8 +987,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         }
     }
 
+    /// A connection something waits on for a database isn't caught up either
+    /// until that is over.
     fn gave_up(&self) -> u64 {
-        self.inbound.gave_up.load(Ordering::SeqCst)
+        if self.outage_waits() {
+            return u64::MAX;
+        }
+        self.gave_up_on()
     }
 
     /// The application messages held for this drain may go: the outbox is

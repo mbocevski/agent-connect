@@ -29,7 +29,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::PoisonError;
 
-use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::group::{MessageHeader, peek_header};
 use serde_json::Value;
 
@@ -69,23 +69,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// Whether a pending join names the group to rejoin.
     fn rejoin_pending(&self, group_id: &str) -> Result<bool, Failure> {
-        let Ok(gid) = b64_decode(group_id, "group_id") else {
-            return Ok(false);
-        };
+        Ok(self.rejoined_groups()?.iter().any(|g| g == group_id))
+    }
+
+    /// The groups the pending joins name to rejoin.
+    pub(super) fn rejoined_groups(&self) -> Result<Vec<String>, Failure> {
         self.tx(|tx| {
+            let mut named = Vec::new();
             for join in invites::pending_joins(tx)? {
                 match crate::welcome::rejoin_target(tx, &join.invite_id) {
-                    Ok(target) if target.as_ref().is_some_and(|t| t.group_id == gid) => {
-                        return Ok(true);
-                    }
+                    Ok(target) => named.extend(target.map(|t| b64(&t.group_id))),
                     // A target that doesn't read names no group: its own
                     // Welcome fails on it.
-                    Ok(_) | Err(StorageError::Corrupt(_)) => {}
+                    Err(StorageError::Corrupt(_)) => {}
                     Err(e) => return Err(e),
                 }
             }
-            Ok(false)
+            Ok(named)
         })
+    }
+
+    /// [`Lookups::may_join`].
+    pub(super) fn may_a_join_come(&self) -> bool {
+        Lookups::may_join(self)
     }
 
     /// The epoch the core holds of a group followed for its leave.

@@ -160,6 +160,9 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
             .map(|env| (envelope::inbox_sender(&env), envelope::msg_id(&env)))
             .collect())
     }
+    fn lost_by_join(&self, group_id: &str, env: &Value) -> Result<Option<Value>, Failure> {
+        self.node.lost_by_join(group_id, env)
+    }
     fn group_meta(&self, gid: &[u8]) -> Result<GroupMeta, CoreError> {
         let meta = self.group(gid)?.meta()?;
         Ok(GroupMeta {
@@ -315,6 +318,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         }
         Ok(())
+    }
+
+    /// The group the Welcome in `env` joins again ([`welcome::rejoins`]).
+    pub(super) fn welcome_rejoins(
+        &self,
+        env: &Value,
+    ) -> Result<Option<String>, welcome::Unmatched> {
+        let joiner = NodeJoiner::new(self).map_err(|_| welcome::Unmatched::StoreFailed)?;
+        welcome::rejoins(&joiner, env)
     }
 
     /// Finish a join the core journalled (`_finish_welcome`, from the

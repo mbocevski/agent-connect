@@ -268,6 +268,14 @@ async fn a_welcome_goes_only_to_mailboxes_the_senders_commit_added_and_once() {
             .unwrap()
             .is_empty()
     );
+    // Named after another group of A's, which A didn't add B to.
+    s.create_group("other", &a, NOW).await.unwrap();
+    let (mut w, m) = welcome(&a, std::slice::from_ref(&b), "w1b");
+    w.group = "other";
+    assert_eq!(
+        w.go(s, &m, &limits, NOW).await,
+        GroupOutcome::NotAwaitingWelcome
+    );
     // Added by A's commit: only A may welcome it. B is a member, not the adder.
     let (w, m) = welcome(&b, std::slice::from_ref(&b), "w2");
     assert_eq!(

@@ -348,6 +348,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
         .unwrap_or(true)
     }
 
+    fn goes_on(&self, group_id: &str) -> bool {
+        self.node.drain_ended() && !self.node.group_waits(group_id)
+    }
+
     fn unconfirmed_commits(&self) -> Result<BTreeMap<String, i64>, StorageError> {
         self.read(outbox::unconfirmed_commits)
     }
@@ -370,6 +374,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Queue for NodeQueue<'_, T, M> {
                 })
                 .unwrap_or(false)
     }
+}
+
+/// The group of the row the worker would run next.
+#[cfg(test)]
+pub(super) fn next_group_for_test<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+) -> Option<String> {
+    NodeSched { node }.next_row().unwrap()?.group_id
 }
 
 /// The worker's scheduling over the node's [`Scheduler`].

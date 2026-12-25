@@ -150,7 +150,7 @@ demo-record: demo-image
 
 # The nightly workflow also runs nightly-fuzz for each crate.
 # Nightly tier: mutation testing, quarantined tests, long property runs
-test-nightly: nightly-mutants nightly-py nightly-crashes nightly-relay-load
+test-nightly: nightly-mutants nightly-py nightly-crashes nightly-outages nightly-relay-load
 
 # Needs a nightly toolchain and cargo-fuzz. A crash stops it, with the input
 # in <crate>/fuzz/artifacts/<target>/.
@@ -262,6 +262,19 @@ nightly-crashes minutes="30": build-relay-dev
             echo "nightly-crashes: failed with AC_TEST_SEED=$seed; kept in $keep/"
             exit 1
         fi
+        seed=$((seed + 1))
+    done
+
+# Random orders of messages, joins and database failures, for `minutes`: each run has a seed of its own, which it prints
+nightly-outages minutes="10":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    seed=${AC_TEST_SEED:-$RANDOM$RANDOM}
+    end=$((SECONDS + 60 * {{ minutes }}))
+    while ((SECONDS < end)); do
+        echo "nightly-outages: AC_TEST_SEED=$seed"
+        AC_TEST_SEED=$seed scripts/ram-tmp.sh cargo nextest run -p agentconnect-runtime --lib \
+            --all-features --locked --status-level fail -E 'test(nothing_is_lost_in_any_order)'
         seed=$((seed + 1))
     done
 

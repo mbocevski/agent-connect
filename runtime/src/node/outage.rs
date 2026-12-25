@@ -3,15 +3,38 @@
 //!
 //! - **It says nothing about the message.** A frame whose handling failed
 //!   while a database did ([`super::Databases::outages`]) waits as one that
-//!   needs a locked keystore does ([`Kind::WaitsUnbounded`]): retried in
-//!   place, then given up unacked, never counted and never failed alone.
-//!   Nothing a peer or the relay sends makes a database count an outage, so
-//!   no message can wait this way by what is in it.
+//!   needs a locked keystore does ([`Kind::WaitsUnbounded`]): unacked, never
+//!   counted and never failed alone. Nothing a peer or the relay sends makes
+//!   a database count an outage, so no message can wait this way by what is
+//!   in it.
+//! - **It is set aside after one try**, so the frames after it go on: a copy
+//!   is kept and tried at growing pauses, without a reconnect. Past a bound
+//!   it is left to the relay, and after [`KEPT_FOR`] it is given up and its
+//!   loss told. The journal's replay isn't set aside: it is
+//!   tried again in place.
 //! - **The group's later messages wait behind it.** They were delivered after
 //!   it: handled before it, a commit's followers would look like messages
-//!   from an epoch ahead, and put the group out of sync. So they are given up
-//!   at once, unacked, until it is handled, or a later connection's drain
-//!   ends without it (the relay no longer has it).
+//!   from an epoch ahead, and put the group out of sync. So they are refused
+//!   at once, unacked. What a connection still delivers of a group after one
+//!   was refused on it is refused too, and one reconnect asks for it all once
+//!   the waiting one is done with. What was held here for a join came before
+//!   it, so that goes first.
+//! - **A Welcome stands in the line of its group**, as a message does: it
+//!   waits for what came before it, and what comes after it waits. Other
+//!   groups have lines of their own. The envelope names the group, but a relay
+//!   could change that name. So for a rejoin the pending join tells the group,
+//!   once the database can be read; the Welcome can't be joined before that.
+//!   For a first join there is only the envelope: a wrong name can delay a
+//!   rejoin of the group it names, for [`KEPT_FOR`] at most, but loses
+//!   nothing, and what the group sent before is held
+//!   ([`crate::welcome::Parked`]) under any name.
+//! - **It may pass a message that fails for long**, or a group damaged for
+//!   good could never be rejoined: right after a failed try of that message,
+//!   from the [`MAX_TRANSIENT_RETRIES`]th on, never at another time, so that
+//!   it doesn't pass one that could be handled again. The new membership
+//!   can't read what it passed, so the human is told of that loss, unless it
+//!   is recorded or journalled already. The join's journal entry carries what
+//!   to tell, so it is told once with the join, also after a restart.
 //! - **Nobody can tell what was saved.** A browser's database can report a
 //!   commit as failed that it saved. It is asked then
 //!   ([`agentconnect_core::commit_check`]); if it can't say, the node's
@@ -19,27 +42,37 @@
 //!   workers end, and the call that met it answers `interrupted`
 //!   ([`Outcome`]). The host stops the node and opens it again.
 //! - **The human hears once**, not at every try, and again if a later
-//!   connection had no such failure in between.
+//!   connection had no such failure with nothing kept, or the node was caught
+//!   up.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use agentconnect_core::provider::StoreFaults;
 
 use super::Node;
+use super::inbound::storage;
 use crate::envelope;
 use crate::errors::ApiError;
 use crate::expire::WELCOME_WAITING;
-use crate::inbound::{Failure, Kind, STORE_FAILS};
+use crate::inbound::{Failure, Kind, MAX_TRANSIENT_RETRIES, STORE_FAILS};
 use crate::platform::{Timer, Transport};
-use crate::receive::text;
+use crate::receive::{Dispatching, text};
+use crate::relay::CONNECTION_KEY;
+use crate::retention::MAILBOX_TTL_SECS;
 use crate::store::kv;
+use crate::welcome;
 
 /// Why a message waits behind an earlier one of its group.
-const BEHIND: &str = "waits_for_an_earlier_message";
+pub(super) const BEHIND: &str = "waits_for_an_earlier_message";
+
+/// Why a frame that waited is given up for good ([`KEPT_FOR`]).
+const KEPT_TOO_LONG: &str = "kept_too_long";
 
 /// What a call that changes something answers when nobody can tell whether
 /// it did.
@@ -50,28 +83,359 @@ const MAYBE_DONE: &str = "the database can't say whether this was saved: it may 
 /// could name any number while the runtime's own database fails.
 const MAX_GROUPS: usize = 1024;
 
+/// The most frames kept for a later try, and their bytes. Past either a frame
+/// is left to the relay, which delivers it again on a later connection.
+const MAX_KEPT: usize = 64;
+const MAX_KEPT_BYTES: usize = 16 << 20;
+
+/// The pauses before a frame's tries: from 1 s, doubling, to the longest;
+/// once the human was told ([`MAX_TRANSIENT_RETRIES`]), one a minute.
+const LONGEST_PAUSE: Duration = Duration::from_secs(64);
+const LATER_PAUSE: Duration = Duration::from_mins(1);
+
+/// How long a frame is kept: as long as the relay keeps a message. Nothing is
+/// expected to come later than that ([`crate::retention::HOP_MEMORY_SECS`]).
+const KEPT_FOR: Duration = Duration::from_secs(MAILBOX_TTL_SECS.unsigned_abs());
+
+/// Between a failed try of one frame and the next try of any: the frames the
+/// relay delivers go on in between, however many wait.
+const BETWEEN_TRIES: Duration = Duration::from_secs(1);
+
 /// A group's message that a failing database left unhandled.
 struct Waiting {
-    /// Its journal key.
+    /// Its key ([`subject`]).
     key: String,
-    /// The connection it last failed on.
+    /// The connection it last came on.
     connection: u64,
+    /// Its place among the frames as they arrived on that one.
+    arrival: u64,
+    /// It was held here for a join, and released: what was held with it comes
+    /// after it. What was held goes before any other that waits.
+    released: bool,
+}
+
+/// A group that takes no messages now, or only its waiting one.
+#[derive(Default)]
+struct Shut {
+    waiting: Option<Waiting>,
+    /// The connection something of it was refused on: what that one still
+    /// delivers would overtake what was refused.
+    closed: Option<u64>,
+    /// The arrival of the first that was refused on that connection.
+    since: u64,
+    /// The first application message refused on a connection, the last one
+    /// that any was refused on.
+    refused: Option<Refused>,
+}
+
+impl Shut {
+    /// The frame of `arrival` was refused on `connection`.
+    fn close(&mut self, connection: u64, arrival: u64) {
+        if self.closed.is_none_or(|closed| closed < connection) {
+            (self.closed, self.since) = (Some(connection), arrival);
+        }
+    }
+}
+
+/// An application message that was refused.
+struct Refused {
+    connection: u64,
+    arrival: u64,
+    /// What tells of its loss ([`lost`]).
+    lost: Value,
+}
+
+/// A frame kept for a later try.
+struct Kept {
+    frame: Value,
+    size: usize,
+    key: String,
+    tries: u32,
+    due: SystemTime,
+    /// When it was last tried, among the others.
+    turn: u64,
+    /// The connection it came on last.
+    connection: u64,
+    /// Its place among the frames as they arrived.
+    arrival: u64,
+    /// The line it stands in, if it is a Welcome.
+    line: Option<Line>,
+    /// When it came first.
+    received: SystemTime,
+    /// When it was tried last, if it was.
+    last_try: Option<SystemTime>,
+}
+
+impl Kept {
+    /// Whether it has been kept for `time` at `now`.
+    fn kept_for(&self, time: Duration, now: SystemTime) -> bool {
+        now.duration_since(self.received)
+            .is_ok_and(|age| age >= time)
+    }
+
+    fn came(&self) -> Came {
+        Came {
+            connection: self.connection,
+            arrival: self.arrival,
+        }
+    }
+
+    /// Its place, if it is a Welcome.
+    fn place(&self) -> Option<Place<'_>> {
+        let group = &self.line.as_ref()?.group;
+        Some(Place {
+            group,
+            key: &self.key,
+            came: self.came(),
+        })
+    }
+
+    /// Whether it is a Welcome to `group`.
+    fn welcomes_to(&self, group: &str) -> bool {
+        self.line.as_ref().is_some_and(|line| line.group == group)
+    }
+}
+
+/// When a frame came last.
+#[derive(Clone, Copy)]
+struct Came {
+    connection: u64,
+    arrival: u64,
+}
+
+impl Came {
+    /// Whether it stands before `other` in the relay's order. Each connection
+    /// starts over with what isn't acked: what came again on a later one is
+    /// before what hasn't yet. Once that connection has `drained`, what didn't
+    /// come again was handled and acked, so it was before.
+    fn before(self, other: Self, drained: bool) -> bool {
+        match self.connection.cmp(&other.connection) {
+            CmpOrdering::Equal => self.arrival < other.arrival,
+            CmpOrdering::Greater => !drained,
+            CmpOrdering::Less => drained,
+        }
+    }
+}
+
+/// Where a Welcome stands in its group's line.
+struct Place<'a> {
+    group: &'a str,
+    key: &'a str,
+    came: Came,
+}
+
+/// Whether it is a Welcome's turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Now,
+    /// It passes the message its group waits for, which just failed again.
+    Passes,
+    Waits,
+}
+
+/// The line of a group that a Welcome stands in.
+#[derive(Clone, PartialEq, Eq)]
+struct Line {
+    group: String,
+    /// Whether the pending join it is for was read: until then the group is
+    /// the one the envelope names, which anyone on the way may have changed.
+    /// It can't be joined meanwhile either.
+    known: bool,
+}
+
+/// The frame being handled.
+#[derive(Default)]
+struct InHand {
+    /// The connection it came on; `None` for one held here before.
+    marked: Option<u64>,
+    arrival: u64,
+    /// The line it stands in, if it is a Welcome.
+    line: Option<Line>,
+    /// The frame that failed just before it, if it is a kept one's turn.
+    follows: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The groups that wait or are closed.
+    groups: HashMap<String, Shut>,
+    /// The connection something was refused on of a group that found no place
+    /// in `groups`: any group not in it is closed for that one.
+    others_closed: Option<u64>,
+    kept: Vec<Kept>,
+    bytes: usize,
+    turns: u64,
+    /// No waiting frame is tried before this.
+    resting: Option<SystemTime>,
+    /// The kept frame being tried.
+    trying: Option<String>,
+    arrivals: u64,
+    in_hand: InHand,
+    /// The frame that failed last, if none was handled since.
+    failed: Option<String>,
+    /// The groups whose Welcome passed a message that failed, and what tells
+    /// of what the join loses, if it loses anything.
+    passed: HashMap<String, Option<Value>>,
+    /// The groups a join may come for whose messages found no room to be held
+    /// ([`crate::welcome::Parked`]), with the connection of the last one.
+    unheld: HashMap<String, u64>,
+    /// The same for groups that found no place in `unheld`.
+    others_unheld: Option<u64>,
+}
+
+impl State {
+    /// A place for `group`, unless too many wait.
+    fn shut(&mut self, group: &str) -> Option<&mut Shut> {
+        if !self.groups.contains_key(group) && self.groups.len() >= MAX_GROUPS {
+            return None;
+        }
+        Some(self.groups.entry(group.to_owned()).or_default())
+    }
+
+    fn close(&mut self, group: &str, connection: u64) {
+        let arrival = self.in_hand.arrival;
+        match self.shut(group) {
+            Some(shut) => shut.close(connection, arrival),
+            None => self.others_closed = self.others_closed.max(Some(connection)),
+        }
+    }
+
+    /// The message in hand, `frame` of `group`, is refused on `connection`, or
+    /// failed on it without a copy.
+    fn note_refused(&mut self, group: &str, frame: &Value, connection: u64) {
+        let arrival = self.in_hand.arrival;
+        let (Some(shut), Some(lost)) = (self.groups.get_mut(group), lost(frame)) else {
+            return;
+        };
+        let first = shut.refused.as_ref();
+        if first.is_none_or(|first| first.connection < connection) {
+            shut.refused = Some(Refused {
+                connection,
+                arrival,
+                lost,
+            });
+        }
+    }
+
+    /// The Welcome in hand, if it is one, is given up on `connection` and not
+    /// kept: what comes after it waits for it all the same.
+    fn leave_welcome(&mut self, connection: u64) {
+        if let Some(line) = self.in_hand.line.take() {
+            self.close(&line.group, connection);
+            self.in_hand.line = Some(line);
+        }
+    }
+
+    /// Whether it is the turn of the Welcome at `place`, on `connection`,
+    /// whose drain has ended or not (`drained`), right after the failed try
+    /// of `follows`.
+    fn turn(
+        &self,
+        place: &Place<'_>,
+        connection: u64,
+        drained: bool,
+        follows: Option<&str>,
+    ) -> Turn {
+        // An older one of the group always goes first: handled later, it
+        // would put the group back to where it was.
+        let older = |k: &Kept| k.key != place.key && k.came().before(place.came, drained);
+        let mut kept = self.kept.iter();
+        if kept.any(|k| k.welcomes_to(place.group) && older(k)) {
+            return Turn::Waits;
+        }
+        // One of an earlier connection comes again after what was sent before
+        // it, or there is nothing more to come.
+        if place.came.connection < connection && !drained {
+            return Turn::Waits;
+        }
+        let Some(shut) = self.groups.get(place.group) else {
+            return Turn::Now;
+        };
+        let before = |connection, arrival| {
+            let came = Came {
+                connection,
+                arrival,
+            };
+            came.before(place.came, drained)
+        };
+        let waiting = shut.waiting.as_ref();
+        // One that hasn't come again yet may be gone from the relay. What was
+        // refused behind it is then before the Welcome.
+        if !drained && waiting.is_some_and(|w| w.connection < place.came.connection) {
+            return Turn::Waits;
+        }
+        let first = |w: &&Waiting| before(w.connection, w.arrival);
+        if let Some(waiting) = waiting.filter(first) {
+            let long = self.kept.iter().find(|k| k.key == waiting.key);
+            // One there was no room for has failed on this connection.
+            return if long.is_none_or(|k| {
+                k.tries >= MAX_TRANSIENT_RETRIES && follows == Some(waiting.key.as_str())
+            }) {
+                Turn::Passes
+            } else {
+                Turn::Waits
+            };
+        }
+        let closed = shut.closed.filter(|closed| *closed >= connection);
+        if shut.waiting.is_none() && closed.is_some_and(|closed| before(closed, shut.since)) {
+            return Turn::Waits;
+        }
+        Turn::Now
+    }
+
+    /// The kept Welcome whose turn it is only now, right after the failed try
+    /// of the message it passes.
+    fn passing(&self, connection: u64, drained: bool) -> Option<usize> {
+        let failed = self.failed.as_deref()?;
+        self.kept.iter().position(|k| {
+            let place = k.place();
+            place.is_some_and(|p| self.turn(&p, connection, drained, Some(failed)) == Turn::Passes)
+        })
+    }
+
+    /// What tells of what the join of the Welcome at `place` loses, which
+    /// passes the message its group waits for: that one, or the first refused
+    /// between the two. `None` if none is an application message; one that is
+    /// `safe` isn't lost.
+    fn lost_by(&self, place: &Place<'_>, safe: impl Fn(&Value) -> bool) -> Option<Value> {
+        let shut = self.groups.get(place.group)?;
+        let waiting = shut.waiting.as_ref();
+        let failed = self
+            .kept
+            .iter()
+            .find(|k| waiting.is_some_and(|w| w.key == k.key));
+        let refused = shut
+            .refused
+            .as_ref()
+            .filter(|r| r.connection == place.came.connection && r.arrival < place.came.arrival);
+        let failed = failed.filter(|k| !safe(&k.frame));
+        let failed = failed.and_then(|k| lost(&k.frame));
+        failed.or_else(|| refused.map(|r| r.lost.clone()))
+    }
+
+    fn forget(&mut self, key: &str) -> Option<Value> {
+        let index = self.kept.iter().position(|k| k.key == key)?;
+        let kept = self.kept.swap_remove(index);
+        self.bytes -= kept.size;
+        Some(kept.frame)
+    }
 }
 
 /// What an outage left waiting.
 #[derive(Default)]
 pub(super) struct Outage {
-    /// Each group's first message left waiting.
-    groups: Mutex<HashMap<String, Waiting>>,
+    state: Mutex<State>,
     /// The connection a frame last failed on for an outage.
     connection: Mutex<Option<u64>>,
+    /// The connection whose drain was handled to its end last.
+    drained: AtomicU64,
     /// Whether the human heard of this outage.
     told: AtomicBool,
 }
 
 impl Outage {
-    fn groups(&self) -> MutexGuard<'_, HashMap<String, Waiting>> {
-        self.groups.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn connection(&self) -> MutexGuard<'_, Option<u64>> {
@@ -80,50 +444,559 @@ impl Outage {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The first message of its group to fail waits; one that fails again
-    /// did so on `connection`.
-    fn waits(&self, group: &str, key: &str, connection: u64) {
-        let mut groups = self.groups();
-        if let Some(waiting) = groups.get_mut(group) {
-            if waiting.key == key {
-                waiting.connection = connection;
+    /// Whether the frame `key` of `group` is refused: an earlier one waits, or
+    /// one was refused on its connection. `marked` is the connection it came
+    /// on; a frame without one was held here, before what the group refused.
+    fn refuses(&self, group: &str, key: &str, marked: Option<u64>, now: u64) -> bool {
+        let mut state = self.state();
+        let (others, arrival) = (state.others_closed, state.in_hand.arrival);
+        let Some(shut) = state.groups.get_mut(group) else {
+            return marked.is_some_and(|m| others.is_some_and(|closed| m <= closed));
+        };
+        match &shut.waiting {
+            Some(waiting) if waiting.key == key => return false,
+            Some(waiting) if marked.is_none() && !waiting.released => return false,
+            Some(_) => {
+                shut.close(marked.unwrap_or(now), arrival);
+                return true;
             }
-        } else if groups.len() < MAX_GROUPS {
-            groups.insert(
-                group.to_owned(),
-                Waiting {
-                    key: key.to_owned(),
-                    connection,
-                },
-            );
+            None => {}
+        }
+        let Some(marked) = marked else {
+            return false;
+        };
+        if shut.closed.is_some_and(|closed| marked <= closed) {
+            return true;
+        }
+        state.groups.remove(group);
+        false
+    }
+
+    /// The frame `key` failed for an outage: its group waits for it, and it is
+    /// kept if there is room. How many tries it had, if it is; `now_tried` of
+    /// them now, none for a Welcome that waits for what came before it.
+    fn keep(
+        &self,
+        (group, key): (Option<&str>, &str),
+        frame: &Value,
+        connection: u64,
+        now: SystemTime,
+        now_tried: u32,
+    ) -> Option<u32> {
+        let mut state = self.state();
+        let state = &mut *state;
+        state.trying = None;
+        if now_tried > 0 {
+            state.resting = Some(now + BETWEEN_TRIES);
+            state.failed = Some(key.to_owned());
+        }
+        if let Some(group) = group {
+            let waiting = Waiting {
+                key: key.to_owned(),
+                connection,
+                arrival: state.in_hand.arrival,
+                released: state.in_hand.marked.is_none(),
+            };
+            if let Some(shut) = state.shut(group) {
+                shut.waiting = Some(waiting);
+            } else {
+                state.close(group, connection);
+                return None;
+            }
+        }
+        state.turns += 1;
+        let turn = state.turns;
+        let size = serde_json::to_vec(frame).map_or(usize::MAX, |text| text.len());
+        let before = state.kept.iter().position(|k| k.key == key);
+        let (before, received, last_try) = before.map_or((0, now, None), |index| {
+            let old = state.kept.swap_remove(index);
+            state.bytes -= old.size;
+            (old.tries, old.received, old.last_try)
+        });
+        let tries = before + now_tried;
+        let fits = state
+            .bytes
+            .checked_add(size)
+            .is_some_and(|total| total <= MAX_KEPT_BYTES);
+        if !fits || state.kept.len() >= MAX_KEPT {
+            if let Some(group) = group {
+                state.close(group, connection);
+                state.note_refused(group, frame, connection);
+            }
+            state.leave_welcome(connection);
+            return None;
+        }
+        let pause = if tries >= MAX_TRANSIENT_RETRIES {
+            LATER_PAUSE
+        } else {
+            LONGEST_PAUSE.min(Duration::from_secs(1 << tries.saturating_sub(1)))
+        };
+        state.bytes += size;
+        state.kept.push(Kept {
+            frame: frame.clone(),
+            size,
+            key: key.to_owned(),
+            tries,
+            due: now + pause,
+            turn,
+            connection,
+            arrival: state.in_hand.arrival,
+            line: state.in_hand.line.clone(),
+            received,
+            last_try: if now_tried > 0 { Some(now) } else { last_try },
+        });
+        Some(tries)
+    }
+
+    /// When the next kept frame is to be tried, on `connection`.
+    fn next_try(&self, connection: u64) -> Option<SystemTime> {
+        let state = self.state();
+        if state
+            .passing(connection, self.has_drained(connection))
+            .is_some()
+        {
+            return Some(SystemTime::UNIX_EPOCH);
+        }
+        let due = state.kept.iter().map(|k| k.due).min()?;
+        Some(state.resting.map_or(due, |resting| due.max(resting)))
+    }
+
+    fn has_drained(&self, connection: u64) -> bool {
+        self.drained.load(Ordering::SeqCst) >= connection
+    }
+
+    /// The kept frame to try at `now`, on `connection`: a Welcome that passes
+    /// the message that just failed, or, of those due, the one whose last try
+    /// is the longest ago.
+    fn due(&self, now: SystemTime, connection: u64) -> Option<Value> {
+        let mut state = self.state();
+        let state = &mut *state;
+        let drained = self.has_drained(connection);
+        let passing = state.passing(connection, drained);
+        if passing.is_none() && state.resting.is_some_and(|resting| now < resting) {
+            return None;
+        }
+        let index = if let Some(index) = passing {
+            index
+        } else {
+            loop {
+                let due = state.kept.iter().enumerate().filter(|(_, k)| k.due <= now);
+                let (index, next) = due.min_by_key(|(_, k)| k.turn)?;
+                let waits = match next.place() {
+                    Some(place) => state.turn(&place, connection, drained, None) == Turn::Waits,
+                    None => behind_another(&state.groups, next),
+                };
+                if !waits {
+                    break index;
+                }
+                state.kept[index].due = now + BETWEEN_TRIES;
+            }
+        };
+        state.turns += 1;
+        let next = &mut state.kept[index];
+        // Not again at once, should it be refused.
+        next.due = now + BETWEEN_TRIES;
+        next.turn = state.turns;
+        state.trying = Some(next.key.clone());
+        Some(next.frame.clone())
+    }
+
+    /// A frame that was tried and failed after it had been kept for as long as
+    /// the relay keeps a message ([`KEPT_FOR`]). That last try is made however
+    /// old the frame is: the machine may have slept, and a database works
+    /// again at the first try after it was opened anew. Not a frame that tells
+    /// of lost messages: it isn't a message.
+    fn overdue(&self) -> Option<Value> {
+        let state = self.state();
+        let mut kept = state.kept.iter();
+        let overdue = kept.find(|k| {
+            text(&k.frame, "t") == Some("deliver")
+                && k.last_try.is_some_and(|at| k.kept_for(KEPT_FOR, at))
+        });
+        overdue.map(|k| k.frame.clone())
+    }
+
+    /// The group's kept message `key` is given up: `marker`, which tells of
+    /// its loss, is kept in its place, and the group waits for that.
+    fn replace(&self, group: &str, key: &str, marker: Value, now: SystemTime) {
+        let Some((_, marker_key)) = subject(&marker) else {
+            return;
+        };
+        let mut state = self.state();
+        let state = &mut *state;
+        if let Some(waiting) = state
+            .groups
+            .get_mut(group)
+            .and_then(|shut| shut.waiting.as_mut())
+            .filter(|waiting| waiting.key == key)
+        {
+            waiting.key.clone_from(&marker_key);
+        }
+        if let Some(kept) = state.kept.iter_mut().find(|k| k.key == key) {
+            let size = marker.to_string().len();
+            state.bytes = state.bytes - kept.size + size;
+            kept.size = size;
+            kept.key = marker_key;
+            kept.frame = marker;
+            kept.due = now;
         }
     }
 
-    /// Whether the message `key` comes after one of its group's that waits.
-    fn behind(&self, group: &str, key: &str) -> bool {
-        self.groups().get(group).is_some_and(|w| w.key != key)
+    /// A frame is taken in hand; `line` is where it stands if it is a Welcome.
+    /// One kept here before keeps its arrival, until a later connection
+    /// delivers it again: what came before it on that one has a new arrival.
+    fn begin(&self, key: Option<&str>, marked: Option<u64>, line: Option<Line>) {
+        let mut state = self.state();
+        let state = &mut *state;
+        state.arrivals += 1;
+        let mut arrival = state.arrivals;
+        // A panic of another frame isn't the kept one's.
+        state.trying = state.trying.take().filter(|t| Some(t.as_str()) == key);
+        let mut kept = state.kept.iter_mut();
+        if let Some(kept) = kept.find(|k| Some(k.key.as_str()) == key) {
+            if let Some(marked) = marked.filter(|marked| *marked > kept.connection) {
+                (kept.connection, kept.arrival) = (marked, arrival);
+                kept.frame[CONNECTION_KEY] = json!(marked);
+                let mut waiting = state.groups.values_mut().filter_map(|s| s.waiting.as_mut());
+                if let Some(waiting) = waiting.find(|w| w.key == kept.key) {
+                    (waiting.connection, waiting.arrival) = (marked, arrival);
+                }
+            } else {
+                arrival = kept.arrival;
+            }
+        }
+        state.in_hand = InHand {
+            marked,
+            arrival,
+            line,
+            // Only one that waited already: when another comes the failed one
+            // may be fine again.
+            follows: state.failed.take().filter(|_| state.trying.is_some()),
+        };
     }
 
-    /// The message `key` was handled, or failed alone.
-    fn settled(&self, group: &str, key: &str) {
-        let mut groups = self.groups();
-        if groups.get(group).is_some_and(|w| w.key == key) {
-            groups.remove(group);
+    /// Whether the Welcome in hand, `key` to `group`, has to wait for what
+    /// came before it. If it passes a message that fails, what the join will
+    /// lose is noted: nothing that is `safe` from it.
+    fn welcome_waits(
+        &self,
+        (group, key): (&str, &str),
+        now: u64,
+        safe: impl Fn(&Value) -> bool,
+    ) -> bool {
+        let mut state = self.state();
+        let hand = &state.in_hand;
+        let place = Place {
+            group,
+            key,
+            came: Came {
+                connection: hand.marked.unwrap_or(now),
+                arrival: hand.arrival,
+            },
+        };
+        let turn = state.turn(&place, now, self.has_drained(now), hand.follows.as_deref());
+        match turn {
+            Turn::Passes => {
+                let lost = state.lost_by(&place, safe);
+                state.passed.insert(group.to_owned(), lost);
+            }
+            // It passes nothing any more. What a join that got as far as the
+            // core lost is in its journal entry.
+            Turn::Now => {
+                state.passed.remove(group);
+            }
+            Turn::Waits => {}
+        }
+        turn == Turn::Waits
+    }
+
+    /// Whether a Welcome to `group` waits that came before the message in
+    /// hand. One of an earlier connection comes again on this one after what
+    /// was sent before it.
+    fn behind_a_welcome(&self, group: &str, now: u64) -> bool {
+        let drained = self.has_drained(now);
+        let state = self.state();
+        let InHand {
+            marked, arrival, ..
+        } = state.in_hand;
+        state.kept.iter().any(|k| {
+            k.welcomes_to(group)
+                && marked.map_or(k.arrival < arrival, |connection| {
+                    let came = Came {
+                        connection,
+                        arrival,
+                    };
+                    k.came().before(came, drained)
+                })
+        })
+    }
+
+    /// Whether any Welcome is kept.
+    fn a_welcome_waits(&self) -> bool {
+        self.state().kept.iter().any(|k| k.line.is_some())
+    }
+
+    /// The message in hand is refused, for a Welcome that waits.
+    fn refuse(&self, group: &str, connection: u64) {
+        self.state().close(group, connection);
+    }
+
+    /// The Welcome in hand, if it is one, is given up on `connection`.
+    fn welcome_given_up(&self, connection: u64) {
+        self.state().leave_welcome(connection);
+    }
+
+    /// The message in hand found no room to be held for `group`'s join.
+    fn not_held(&self, group: &str, now: u64) {
+        let mut state = self.state();
+        let connection = Some(state.in_hand.marked.unwrap_or(now));
+        if state.unheld.len() >= MAX_GROUPS && !state.unheld.contains_key(group) {
+            state.others_unheld = state.others_unheld.max(connection);
+        } else if let Some(connection) = connection {
+            state.unheld.insert(group.to_owned(), connection);
+        }
+    }
+
+    /// Whether an earlier message of `group` than the one in hand found no
+    /// room to be held on its connection.
+    fn holds_no_more(&self, group: &str) -> bool {
+        let state = self.state();
+        let unheld = state.unheld.get(group).copied().or(state.others_unheld);
+        let marked = state.in_hand.marked;
+        unheld.is_some_and(|unheld| marked.is_some_and(|marked| marked <= unheld))
+    }
+
+    /// `group` was joined. Whether messages of it have to come again on
+    /// `connection`, for which it stays closed then: some found no room to be
+    /// held, or the Welcome passed one that failed: that one, if it was kept.
+    fn joined(&self, group: &str, connection: u64) -> (bool, Option<Value>) {
+        let mut state = self.state();
+        let state = &mut *state;
+        let unheld = state.unheld.remove(group).or(state.others_unheld);
+        let missing = unheld.is_some_and(|unheld| unheld >= connection);
+        let passed = state.passed.remove(group);
+        let again = missing || passed.is_some();
+        let mut gone = None;
+        if again {
+            // One that failed meanwhile came after what wasn't held, and one
+            // that was passed can't be read any more.
+            let shut = state.groups.get_mut(group);
+            let waiting = shut.and_then(|shut| shut.waiting.take());
+            if let Some(waiting) = waiting.filter(|_| passed.is_some()) {
+                gone = state.forget(&waiting.key);
+            }
+            state.close(group, connection);
+        }
+        (again, gone)
+    }
+
+    /// The line the kept Welcome `key` stands in, if that is known.
+    fn known_line(&self, key: &str) -> Option<Line> {
+        let state = self.state();
+        let kept = state.kept.iter().find(|k| k.key == key)?;
+        kept.line.clone().filter(|line| line.known)
+    }
+
+    /// The kept Welcomes whose pending join wasn't read yet.
+    fn unread_welcomes(&self) -> Vec<(String, Value)> {
+        let state = self.state();
+        let unread = |k: &&Kept| k.line.as_ref().is_some_and(|line| !line.known);
+        let kept = state.kept.iter().filter(unread);
+        kept.map(|k| (k.key.clone(), k.frame.clone())).collect()
+    }
+
+    /// The kept Welcome `key` stands in `line`: whether that takes it out of
+    /// another one that was refused messages behind it on `connection`, so that
+    /// they have to come again.
+    fn line_up(&self, key: &str, line: Line, connection: u64) -> bool {
+        let mut state = self.state();
+        let state = &mut *state;
+        let Some(kept) = state.kept.iter_mut().find(|k| k.key == key) else {
+            return false;
+        };
+        let new = line.group.clone();
+        let left = kept.line.replace(line).map(|old| old.group);
+        let Some(left) = left.filter(|left| *left != new) else {
+            return false;
+        };
+        // It didn't wait in the new one yet: what failed last may be fine.
+        state.failed = None;
+        match state.groups.get(&left) {
+            Some(shut) => shut.waiting.is_none() && shut.closed == Some(connection),
+            None => state.others_closed == Some(connection),
+        }
+    }
+
+    /// The frame `key` was handled, or failed alone; `group` is the one it is
+    /// a message of or the Welcome to. Whether that has to hear again what it
+    /// refused on `connection`, the current one.
+    fn settled(&self, group: Option<&str>, key: &str, connection: u64) -> bool {
+        let mut state = self.state();
+        let state = &mut *state;
+        state.trying = None;
+        state.forget(key);
+        let line = state.in_hand.line.take();
+        let welcome = line.is_some();
+        let group = group.or(line.as_ref().map(|line| line.group.as_str()));
+        let Some(group) = group else {
+            return false;
+        };
+        if welcome {
+            state.passed.remove(group);
+        }
+        let Some(shut) = state.groups.get_mut(group) else {
+            return welcome && state.others_closed == Some(connection);
+        };
+        match &shut.waiting {
+            Some(waiting) if waiting.key == key => shut.waiting = None,
+            None if welcome => {}
+            _ => return false,
+        }
+        let closed = shut.closed;
+        if closed.is_none_or(|closed| closed < connection) {
+            state.groups.remove(group);
+        }
+        closed == Some(connection)
+    }
+
+    /// The try of a kept frame panicked: it isn't tried again, and its group
+    /// stays closed for `connection`.
+    fn panicked(&self, connection: u64) {
+        let mut state = self.state();
+        state.leave_welcome(connection);
+        let Some(key) = state.trying.take() else {
+            return;
+        };
+        state.forget(&key);
+        for shut in state.groups.values_mut() {
+            if let Some(waiting) = shut.waiting.take_if(|w| w.key == key) {
+                shut.close(connection, waiting.arrival);
+            }
         }
     }
 
     /// The drain of `connection` is over. A message that last failed on an
-    /// earlier one didn't come again, so nothing waits for it any more:
-    /// whether any did.
+    /// earlier one and isn't kept here didn't come again, so nothing waits for
+    /// it any more: whether any did.
     fn drained(&self, connection: u64) -> bool {
-        if self.connection().is_none_or(|last| last < connection) {
+        self.drained.store(connection, Ordering::SeqCst);
+        let failed_before = self.connection().is_none_or(|last| last < connection);
+        let mut state = self.state();
+        let state = &mut *state;
+        let kept = &state.kept;
+        // While a frame is kept the outage isn't over: its tries are far apart,
+        // and a short connection may see none.
+        if failed_before && kept.is_empty() {
             self.told.store(false, Ordering::SeqCst);
         }
-        let mut groups = self.groups();
-        let before = groups.len();
-        groups.retain(|_, w| w.connection >= connection);
-        groups.len() < before
+        let mut gone = false;
+        state.groups.retain(|_, shut| {
+            let lost = shut
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.connection < connection && kept.iter().all(|k| k.key != w.key));
+            if lost {
+                gone = true;
+                shut.waiting = None;
+            }
+            shut.waiting.is_some() || shut.closed.is_some_and(|closed| closed >= connection)
+        });
+        for mark in [&mut state.others_closed, &mut state.others_unheld] {
+            *mark = mark.filter(|on| *on >= connection);
+        }
+        state.unheld.retain(|_, on| *on >= connection);
+        gone
     }
+
+    /// Whether nothing waits, and nothing was refused on `connection`.
+    fn over(&self, connection: u64) -> bool {
+        let state = self.state();
+        state.kept.is_empty()
+            && state.others_closed.is_none_or(|closed| closed < connection)
+            && state.groups.values().all(|shut| {
+                shut.waiting.is_none() && shut.closed.is_none_or(|closed| closed < connection)
+            })
+    }
+
+    /// Whether `group` waits, or refused something on `connection`.
+    fn shuts(&self, group: &str, connection: u64) -> bool {
+        let state = self.state();
+        match state.groups.get(group) {
+            Some(shut) => {
+                shut.waiting.is_some() || shut.closed.is_some_and(|closed| closed >= connection)
+            }
+            None => state
+                .others_closed
+                .is_some_and(|closed| closed >= connection),
+        }
+    }
+}
+
+/// Whether `frame` delivers a Welcome.
+fn is_welcome(frame: &Value) -> bool {
+    let env = frame
+        .get("env")
+        .filter(|_| text(frame, "t") == Some("deliver"));
+    env.and_then(|env| text(env, "kind")) == Some("welcome_wrapped")
+}
+
+/// Whether the kept message `kept` would be refused now: another one of its
+/// group waits before it, or one was refused that comes again before it.
+fn behind_another(groups: &HashMap<String, Shut>, kept: &Kept) -> bool {
+    let group = subject(&kept.frame).and_then(|(group, _)| group);
+    let Some(shut) = group.and_then(|group| groups.get(group)) else {
+        return false;
+    };
+    match &shut.waiting {
+        Some(waiting) => waiting.key != kept.key,
+        None => shut.closed.is_some_and(|closed| kept.connection <= closed),
+    }
+}
+
+/// The group a message's envelope names.
+fn group_of(frame: &Value) -> Option<&str> {
+    frame.pointer("/env/group_id").and_then(Value::as_str)
+}
+
+/// What tells of the loss of `frame`, as the relay does when its queue was
+/// full: of an application message, or of one that tells of a loss itself.
+fn lost(frame: &Value) -> Option<Value> {
+    if text(frame, "t") == Some("queue_overflow") {
+        return Some(frame.clone());
+    }
+    let env = frame.get("env")?;
+    (text(env, "kind") == Some("application")).then(|| marker(env, "application"))
+}
+
+/// A `queue_overflow` for the message in the envelope `env`.
+fn marker(env: &Value, lost: &str) -> Value {
+    json!({"t": "queue_overflow", "group_id": env["group_id"], "msg_id": env["msg_id"],
+        "epoch": env["epoch"], "lost": lost})
+}
+
+/// What a frame is of: its group, if it is a message of one or tells of one's
+/// lost messages, and a key of its own. `None` for a frame that is no
+/// delivery, or that names nothing.
+fn subject(frame: &Value) -> Option<(Option<&str>, String)> {
+    if text(frame, "t") == Some("queue_overflow") {
+        let group = text(frame, "group_id").filter(|g| g.len() <= envelope::MAX_ID_LEN)?;
+        let msg_id = text(frame, "msg_id").unwrap_or_default();
+        return Some((Some(group), format!("queue_overflow/{msg_id}")));
+    }
+    if let Some((group, key)) = group_message(frame) {
+        return Some((Some(group), key));
+    }
+    let env = frame
+        .get("env")
+        .filter(|_| text(frame, "t") == Some("deliver"))?;
+    let (kind, sender, msg_id) = (
+        text(env, "kind")?,
+        text(env, "sender")?,
+        text(env, "msg_id")?,
+    );
+    // A kind has keys of its own (SPEC 6.2).
+    let key = envelope::journal_key(sender, msg_id);
+    Some((None, format!("{kind}/{key}")))
 }
 
 /// What a call from outside the node met, for its answer if it fails.
@@ -201,17 +1074,181 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// Why `frame` can't be handled yet: an earlier message of its group
-    /// waits for a database that failed. It is given up at once.
+    /// Why `frame` can't be handled yet: an earlier message of its group, or a
+    /// Welcome to it, waits for a database that failed, or one was refused for
+    /// that on the frame's connection. It is given up at once, a Welcome with
+    /// a copy kept.
     pub(super) fn waits_behind(&self, frame: &Value) -> Result<(), Failure> {
-        match group_message(frame) {
-            Some((group, key)) if self.outage.behind(group, &key) => Err(Failure {
-                kind: Kind::NotServed,
-                group_id: Some(group.to_owned()),
-                reason: BEHIND.into(),
-            }),
-            _ => Ok(()),
+        let subject = subject(frame);
+        let marked = frame.get(CONNECTION_KEY).and_then(Value::as_u64);
+        let key = subject.as_ref().map(|(_, key)| key.as_str());
+        let line = key.and_then(|key| self.line_of(frame, key));
+        self.outage.begin(key, marked, line.clone());
+        let Some((group, key)) = subject else {
+            return Ok(());
+        };
+        let connections = self.link.connections();
+        let behind = |group_id: Option<&str>| Failure {
+            kind: Kind::NotServed,
+            group_id: group_id.map(str::to_owned),
+            reason: BEHIND.into(),
+        };
+        if let Some(Line { group, .. }) = &line {
+            let safe = |frame: &Value| self.is_safe(frame);
+            if !self.outage.welcome_waits((group, &key), connections, safe) {
+                return Ok(());
+            }
+            let on = marked.unwrap_or(connections);
+            let now = self.timer.now();
+            self.outage.keep((None, &key), frame, on, now, 0);
+            self.note_welcome_waiting();
+            return Err(behind(None));
         }
+        let Some(group) = group else {
+            return Ok(());
+        };
+        if self.outage.refuses(group, &key, marked, connections) {
+            if !self.is_held(group, frame) {
+                let on = marked.unwrap_or(connections);
+                self.outage.state().note_refused(group, frame, on);
+            }
+            return Err(behind(Some(group)));
+        }
+        if self.outage.behind_a_welcome(group, connections)
+            && self.a_join_may_touch(group, frame)?
+        {
+            self.outage.refuse(group, marked.unwrap_or(connections));
+            return Err(behind(Some(group)));
+        }
+        Ok(())
+    }
+
+    /// The line that `frame`, of `key`, stands in if it is a Welcome: the
+    /// group's that its pending join is for, so that no name on the envelope
+    /// lets it pass another. For a first join, or while the pending joins can't
+    /// be read, the one the envelope names.
+    fn line_of(&self, frame: &Value, key: &str) -> Option<Line> {
+        let named = group_of(frame).filter(|_| is_welcome(frame))?;
+        if let Some(line) = self.outage.known_line(key) {
+            return Some(line);
+        }
+        let read = |frame: &Value| self.welcome_rejoins(&frame["env"]);
+        let Ok(rejoins) = read(frame) else {
+            return Some(Line {
+                group: named.to_owned(),
+                known: false,
+            });
+        };
+        // An older one that couldn't be read when it came goes first, if it is
+        // for the same group.
+        for (key, frame) in self.outage.unread_welcomes() {
+            let named = group_of(&frame).map(str::to_owned);
+            if let Ok(Some(group)) = read(&frame).map(|rejoins| rejoins.or(named)) {
+                let line = Line { group, known: true };
+                if self.outage.line_up(&key, line, self.link.connections()) {
+                    self.ask_reconnect();
+                }
+            }
+        }
+        let group = rejoins.unwrap_or_else(|| named.to_owned());
+        Some(Line { group, known: true })
+    }
+
+    /// Whether the message `frame` of `group` may be of the membership a
+    /// waiting Welcome gives: a pending join names the group, or it isn't on
+    /// record and a join may come. Of a group that is active and in sync only
+    /// one of a later epoch may, as a member that is up to date gets none.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the message fails for that itself.
+    fn a_join_may_touch(&self, group: &str, frame: &Value) -> Result<bool, Failure> {
+        let row = self.tx(|tx| crate::store::groups::get(tx, group))?;
+        let Some(row) = row else {
+            return Ok(self.may_a_join_come());
+        };
+        if !self.rejoined_groups()?.iter().any(|g| g == group) {
+            return Ok(false);
+        }
+        let epoch = frame.get("env").and_then(|env| env.get("epoch"));
+        let later = epoch
+            .and_then(Value::as_u64)
+            .is_some_and(|epoch| i64::try_from(epoch).is_ok_and(|epoch| epoch > row.epoch));
+        Ok(crate::invites::rejoinable(&row) || later)
+    }
+
+    /// No pending join lapses while a Welcome waits, as for a locked keystore.
+    /// Cleared once one is handled.
+    fn note_welcome_waiting(&self) {
+        let now = self.now_secs().to_string();
+        if self.tx(|tx| kv::set(tx, WELCOME_WAITING, &now)).is_err() {
+            tracing::warn!("welcome_waiting_unrecorded");
+        }
+    }
+
+    /// The frame in hand is given up: a Welcome's group, whichever it is, takes
+    /// nothing more from this connection.
+    pub(super) fn welcome_given_up(&self) {
+        self.outage.welcome_given_up(self.link.connections());
+    }
+
+    /// The message in hand found no room to be held for the join of `group_id`.
+    pub(super) fn not_held(&self, group_id: &str) {
+        self.outage.not_held(group_id, self.link.connections());
+    }
+
+    /// Whether an earlier message of `group_id` found none.
+    pub(super) fn holds_no_more(&self, group_id: &str) -> bool {
+        self.outage.holds_no_more(group_id)
+    }
+
+    /// `group_id` was joined: what has to come again is asked for.
+    pub(super) fn joined_after_outage(&self, group_id: &str) {
+        let (again, passed) = self.outage.joined(group_id, self.link.connections());
+        if let Some(passed) = passed {
+            // Told of, and it might fail for ever.
+            let message = passed.get("env").unwrap_or(&passed);
+            let sent = message.get("epoch").and_then(Value::as_u64);
+            let joined = self.group_epoch(group_id);
+            if sent.is_some_and(|sent| joined.is_some_and(|joined| sent < joined)) {
+                self.send_ack(&envelope::msg_id(message));
+            }
+        }
+        if again {
+            self.not_caught_up();
+            self.ask_reconnect();
+        }
+    }
+
+    /// What tells of the first message that joining `group_id` again now loses
+    /// ([`crate::welcome::JoinerHost::lost_by_join`]).
+    ///
+    /// # Errors
+    ///
+    /// The journal can't be read, or the Welcome in hand isn't known to stand
+    /// in the group's line: it is set aside, and its line read again.
+    pub(super) fn lost_by_join(
+        &self,
+        group_id: &str,
+        env: &Value,
+    ) -> Result<Option<Value>, Failure> {
+        let key = envelope::journal_key(&envelope::inbox_sender(env), &envelope::msg_id(env));
+        let pending = self.journal_pending().map_err(storage)?;
+        if let Some(entry) = pending.iter().find(|e| e.welcome && e.key == key) {
+            return Ok(welcome::lost_before(&entry.context));
+        }
+        let state = self.outage.state();
+        let line = state.in_hand.line.as_ref();
+        if line.is_some_and(|line| !line.known || line.group != group_id) {
+            // The pending joins couldn't be read when it was put in a line, so
+            // it hasn't waited for what came before it in the group's own.
+            return Err(Failure {
+                kind: Kind::WaitsUnbounded,
+                group_id: None,
+                reason: STORE_FAILS.into(),
+            });
+        }
+        Ok(state.passed.get(group_id).cloned().flatten())
     }
 
     /// `frame`'s handling ended with `failure`, which an outage may be
@@ -220,27 +1257,159 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if !failure.store_fails() {
             return;
         }
-        let connection = self.link.connections();
-        *self.outage.connection() = Some(connection);
-        if let Some((group, key)) = group_message(frame) {
-            self.outage.waits(group, &key, connection);
-        }
-        // As for a locked keystore: no pending join lapses while a Welcome
-        // waits. Cleared once one is handled.
-        let kind = frame.get("env").and_then(|env| text(env, "kind"));
-        if kind == Some("welcome_wrapped") {
-            let now = self.now_secs().to_string();
-            if self.tx(|tx| kv::set(tx, WELCOME_WAITING, &now)).is_err() {
-                tracing::warn!("welcome_waiting_unrecorded");
-            }
+        *self.outage.connection() = Some(self.link.connections());
+        if is_welcome(frame) {
+            self.note_welcome_waiting();
         }
     }
 
-    /// `frame` is done with: handled, or failed alone.
-    pub(super) fn outage_settled(&self, frame: &Value) {
-        if let Some((group, key)) = group_message(frame) {
-            self.outage.settled(group, &key);
+    /// `frame`, which an outage left unhandled, is seen to: kept for a later
+    /// try, or left to the relay if there is no room. `false` for one that is
+    /// no message, the journal's replay: it is tried again in place.
+    pub(super) fn keep_for_later(&self, frame: &Value, failure: &Failure) -> bool {
+        let Some((group, key)) = subject(frame) else {
+            return false;
+        };
+        let connections = self.link.connections();
+        let marked = frame.get(CONNECTION_KEY).and_then(Value::as_u64);
+        let tries = self.outage.keep(
+            (group, &key),
+            frame,
+            marked.unwrap_or(connections),
+            self.timer.now(),
+            1,
+        );
+        self.not_caught_up();
+        match tries {
+            Some(tries) if tries < MAX_TRANSIENT_RETRIES => {}
+            Some(_) => self.tell_give_up(failure),
+            None => {
+                self.tell_give_up(failure);
+                self.ask_reconnect();
+            }
         }
+        true
+    }
+
+    /// When the next frame kept for a later try is to be tried.
+    pub(super) fn next_kept_try(&self) -> Option<SystemTime> {
+        self.outage.next_try(self.link.connections())
+    }
+
+    /// The kept frame whose try is due, if one is.
+    pub(super) fn kept_due(&self) -> Option<Value> {
+        self.give_up_overdue();
+        self.outage.due(self.timer.now(), self.link.connections())
+    }
+
+    /// The kept frames that are too old are tried no more. A group's message
+    /// among them is lost: the group hears of it as of one that the relay's
+    /// full queue dropped, unless it has passed the epoch of a commit or a
+    /// proposal, which changes nothing any more.
+    fn give_up_overdue(&self) {
+        let now = self.timer.now();
+        while let Some(frame) = self.outage.overdue() {
+            let Some((group, key)) = subject(&frame) else {
+                return;
+            };
+            let env = &frame["env"];
+            let kind = text(env, "kind").unwrap_or_default();
+            tracing::warn!(group = %crate::log::hid_str(group), "kept_too_long");
+            if let Some(group) = group {
+                let epoch = env.get("epoch").and_then(Value::as_u64);
+                let application = kind == "application";
+                let passed = !application
+                    && Dispatching::group_epoch(self, group)
+                        .is_some_and(|now| epoch.is_some_and(|epoch| epoch < now));
+                if !passed {
+                    let lost = if application {
+                        "application"
+                    } else {
+                        "handshake"
+                    };
+                    let marker = marker(env, lost);
+                    self.outage.replace(group, &key, marker, now);
+                    continue;
+                }
+            } else {
+                let data = crate::json_object! { "reason": KEPT_TOO_LONG };
+                if self
+                    .emit_event(None, "processing_failed", None, &data)
+                    .is_err()
+                {
+                    tracing::warn!("processing_failed_unrecorded");
+                }
+            }
+            self.outage_settled(&frame);
+        }
+    }
+
+    /// Whether the group that `frame` tells of lost messages of can be read:
+    /// if it can't, the loss would be acked without being told.
+    pub(super) fn loss_can_be_told(&self, frame: &Value) -> Result<(), Failure> {
+        if text(frame, "t") != Some("queue_overflow") {
+            return Ok(());
+        }
+        let group = text(frame, "group_id").unwrap_or_default();
+        self.tx(|tx| crate::store::groups::get(tx, group)).map(drop)
+    }
+
+    /// The handling of a frame panicked.
+    pub(super) fn outage_panicked(&self) {
+        self.outage.panicked(self.link.connections());
+    }
+
+    /// `frame` is done with: handled, or failed alone. What its group refused
+    /// meanwhile is asked for again; if nothing was, and nothing else waits,
+    /// the node is caught up again.
+    pub(super) fn outage_settled(&self, frame: &Value) {
+        let Some((group, key)) = subject(frame) else {
+            return;
+        };
+        let connection = self.link.connections();
+        if self.outage.settled(group, &key, connection) {
+            self.ask_reconnect();
+        }
+        if is_welcome(frame) && self.outage.a_welcome_waits() {
+            self.note_welcome_waiting();
+        }
+        if self.drained() != connection {
+            self.catch_up_again();
+            self.wake_outbox();
+        }
+    }
+
+    /// Caught up, if only what waited for a database stood in the way: the
+    /// drain of this connection was handled to its end, nothing of it was
+    /// given up for another reason, and nothing waits or was refused.
+    pub(super) fn catch_up_again(&self) {
+        let connection = self.link.connections();
+        if self.drained() != connection && self.drain_ended() && self.outage.over(connection) {
+            self.outage.told.store(false, Ordering::SeqCst);
+            Dispatching::caught_up(self, connection);
+            Node::wake_groups(self);
+            Node::wake_mismatch_leaves(self);
+        }
+    }
+
+    /// Whether the drain of this connection was handled to its end, and
+    /// nothing of it was given up but for a database that fails.
+    pub(super) fn drain_ended(&self) -> bool {
+        let connection = self.link.connections();
+        connection > 0
+            && self.outage.drained.load(Ordering::SeqCst) == connection
+            && self.gave_up_on() < connection
+    }
+
+    /// Whether messages wait for a database, or were refused behind one on
+    /// this connection.
+    pub(super) fn outage_waits(&self) -> bool {
+        !self.outage.over(self.link.connections())
+    }
+
+    /// Whether the messages of `group_id` wait ([`Node::outage_waits`]).
+    pub(super) fn group_waits(&self, group_id: &str) -> bool {
+        self.outage.shuts(group_id, self.link.connections())
     }
 
     /// The drain of `connection` is over: whether messages waited behind one

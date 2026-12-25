@@ -111,6 +111,13 @@ pub trait Queue {
     /// never `false`: a row whose group's freshness can't be read is held.
     fn holds(&self, row: &OutboxRow, group_id: &str) -> bool;
 
+    /// Whether `group_id`'s application messages go out although the node isn't
+    /// caught up: the drain was handled to its end, and what still waits is
+    /// other groups'.
+    fn goes_on(&self, _group_id: &str) -> bool {
+        false
+    }
+
     /// Each group with a queued commit that is built and not confirmed yet,
     /// and that row's seq: MLS seals and proposes nothing while it is pending.
     ///
@@ -403,7 +410,10 @@ impl Scheduler {
                 Some(row) => Some(row),
                 None => queue.row(*seq)?,
             };
-            if held && row.as_ref().is_some_and(|r| r.kind == "app") {
+            if held
+                && row.as_ref().is_some_and(|r| r.kind == "app")
+                && !lane.is_some_and(|group_id| queue.goes_on(group_id))
+            {
                 // Its lane waits behind it until the drain is handled.
                 self.app_gate_ends = self.app_hold_ends();
                 continue;

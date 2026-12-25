@@ -149,6 +149,24 @@ pub(crate) fn open_at_keys<
     let expected: Value =
         serde_json::from_str(&std::fs::read_to_string(testdata.join("data-dir.json")).unwrap())
             .unwrap();
+    let seed = expected["seed"].as_u64().unwrap();
+    open_at_seed(dir, clock, timer, keys, transport, configure, seed)
+}
+
+/// [`open_at_keys`] with its random numbers from `seed`: a node opened again
+/// with the same ones makes the same keys and ids again.
+pub(crate) fn open_at_seed<
+    T: crate::platform::Transport + 'static,
+    M: crate::platform::Timer + 'static,
+>(
+    dir: &Path,
+    clock: Arc<FakeClock>,
+    timer: Arc<M>,
+    keys: Arc<dyn KeyStore>,
+    transport: Arc<T>,
+    configure: impl FnOnce(&mut Config),
+    seed: u64,
+) -> Result<Node<T, M>, crate::node::NodeError> {
     keys.put(
         DB_KEY,
         &Sha256::digest(b"agentconnect/test/data-dir-db-key"),
@@ -173,7 +191,7 @@ pub(crate) fn open_at_keys<
         timer,
         transport,
         Options {
-            testing: Some(Seeded::new(expected["seed"].as_u64().unwrap())),
+            testing: Some(Seeded::new(seed)),
             ..Options::default()
         },
     )
