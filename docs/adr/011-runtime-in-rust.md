@@ -322,7 +322,15 @@ contract.
     (`store::schema`), a file at a newer version refused untouched, the
     MLS store's migrations guarded by a copy made through the VFS, and a
     rollback journal emptied at each commit, since the VFS has no shared
-    memory for WAL. The
+    memory for WAL. With such a journal SQLite can report a commit as
+    failed that it saved (the last flush of the emptied journal failed), so
+    each transaction that writes also writes a number, and after an error
+    the database is asked for it (`commit_check`): a saved step is done, one
+    that wasn't can be repeated. If the database can't be read either,
+    nobody can tell. The caller then hears `interrupted`, both databases
+    take no further transaction, and the node's workers end; the host has to
+    stop the node and open it again. The native databases never report a
+    saved commit as failed and write no such number. The
     databases open through the host's gate, after the randomness check
     runs again. Part of a member's state gone (a database, or the database
     key while its files remain) is lost state, refused before anything is

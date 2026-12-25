@@ -444,7 +444,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<R, ApiError> {
         let stopped = || refuse(503, "busy", "the node is stopped");
         let _lent = self.lend().ok_or_else(stopped)?;
+        let outcome = self.outcome();
         call().map_err(|e| {
+            let e = outcome.of(e);
             // The stop took the databases before the call did.
             if e.code == "internal" && self.databases().is_none() {
                 stopped()

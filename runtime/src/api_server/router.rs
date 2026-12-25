@@ -487,13 +487,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Router<T, M> {
             peer_uid: routed.peer_uid,
             departed: AtomicBool::new(false),
         };
+        let outcome = self.shared.node.outcome();
         let answer = match handlers::serve(&*self.shared.node, &routed.entry.handler, &request) {
             Some(served) => match served.await {
                 Ok(payload) => Answer {
                     status: 200,
                     payload,
                 },
-                Err(e) => e.into(),
+                Err(e) => outcome.of(e).into(),
             },
             // Not on the node yet: each route's group binds its names.
             None => Answer::error(

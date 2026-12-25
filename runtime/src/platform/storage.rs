@@ -15,6 +15,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "sqlite")]
 use agentconnect_core::DbKey;
+#[cfg(feature = "sqlite")]
+use agentconnect_core::commit_check::{self, CommitFailed};
 pub use agentconnect_core::db::{Executed, SqlValue};
 #[cfg(feature = "sqlite")]
 use agentconnect_core::provider::StoreFaults;
@@ -31,6 +33,12 @@ pub enum StorageError {
     /// the store: nothing was read or written.
     #[error("storage: the node is stopped")]
     Stopped,
+    /// A commit reported an error and the store can't say whether it was
+    /// saved: what asked for it may or may not have been done. The store
+    /// takes no further transaction ([`StorageError::Stopped`]), so the node
+    /// has to be opened again.
+    #[error("storage: it can't say whether the last step was saved")]
+    OutcomeUnknown,
     /// The caller's transaction gave up; nothing it wrote is kept.
     #[error("transaction aborted: {0}")]
     Aborted(String),
@@ -426,6 +434,10 @@ impl Sql {
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         let _open = Open::enter();
+        if self.faults.ended() {
+            return Err(StorageError::Stopped);
+        }
+        let changes = conn.total_changes();
         // IMMEDIATE: the write lock is taken at the start, so a transaction
         // never fails half-way for want of it. Dropped without a commit (an
         // error, a panic) it rolls back.
@@ -446,7 +458,12 @@ impl Sql {
             return Err(StorageError::Aborted(POISONED.into()));
         }
         let step_undone = sql_tx.step_undone;
-        tx.commit().map_err(|e| self.failed(e))?;
+        commit_check::commit(conn, &self.faults, changes, || tx.commit()).map_err(|failed| {
+            match failed {
+                CommitFailed::Undone(e) => backend(e),
+                CommitFailed::Unknown => StorageError::OutcomeUnknown,
+            }
+        })?;
         undone.kept = !step_undone;
         Ok(out)
     }
@@ -770,9 +787,10 @@ impl SqlCipherStorage {
             "PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
         )
         .map_err(backend)?;
-        Ok(Self {
-            sql: Sql::new(conn),
-        })
+        let sql = Sql::new(conn);
+        // Such a journal can report a saved commit as failed.
+        sql.faults.ask_after_commits();
+        Ok(Self { sql })
     }
 
     /// Runs `sql`, one statement or several, outside any transaction (the

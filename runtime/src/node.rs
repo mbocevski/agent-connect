@@ -270,6 +270,30 @@ impl Databases {
         self.store().faults().outages() + self.core_faults.outages()
     }
 
+    /// Whether either takes no further transaction, since nobody can tell
+    /// if a step was saved ([`StoreFaults::end`]).
+    fn ended(&self) -> [bool; 2] {
+        [self.store().faults().ended(), self.core_faults.ended()]
+    }
+
+    /// When one of them ends, so do both, and `stop` is told: the node's
+    /// workers end, and nothing goes on with memory that may differ from
+    /// what is stored.
+    fn end_together(self: &Arc<Self>, stop: &watch::Sender<bool>) {
+        for faults in [self.store().faults(), &self.core_faults] {
+            let (all, stop) = (Arc::downgrade(self), stop.clone());
+            faults.on_end(move || {
+                let Some(all) = all.upgrade() else { return };
+                if all.ended() != [true, true] {
+                    tracing::error!("store_outcome_unknown");
+                }
+                stop.send_replace(true);
+                all.store().faults().end();
+                all.core_faults.end();
+            });
+        }
+    }
+
     /// The core's client, over the MLS store, behind its lock: a leaf
     /// ([`CoreClient`]).
     #[must_use]
@@ -352,6 +376,9 @@ pub struct Node<T: Transport, M: Timer> {
     relay_url: String,
     backoff_rng: Rng,
     stop: watch::Sender<bool>,
+    /// The core's store's failures, to read once the databases are let go of
+    /// ([`Node::outcome_unknown`]).
+    core_faults: StoreFaults,
     running: Arc<watch::Sender<usize>>,
     /// Which step the stop is in, and the names of the running work.
     stopping: stopping::Stopping,
@@ -690,6 +717,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             store: Some(daemon),
             lock: held,
         });
+        let stop = watch::Sender::new(false);
+        databases.end_together(&stop);
+        let core_faults = databases.core_faults.clone();
         let rest = Self::rest_client(
             config,
             &rest_base,
@@ -726,7 +756,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             keystore_kind: options.keystore_kind,
             relay_url: config.relay_url.clone(),
             backoff_rng,
-            stop: watch::Sender::new(false),
+            stop,
+            core_faults,
             running: Arc::new(watch::Sender::new(0)),
             stopping: stopping::Stopping::new(),
             host_calls: watch::Sender::new(0),

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use agentconnect_core::commit_check::{COMMIT, COMMIT_SAVED, COMMIT_UNREADABLE};
 use agentconnect_core::{EncryptedDb, Rng};
 
 use super::*;
@@ -644,4 +645,90 @@ fn a_panic_leaves_the_schema_readable() {
 #[test]
 fn a_step_rolled_back_leaves_the_schema_readable() {
     undone_and_read(Undo::Step);
+}
+
+/// The browser's store asks what became of a commit that failed: a saved one
+/// is done, one that isn't fails, and the store goes on either way.
+#[test]
+fn a_vfs_store_tells_a_saved_commit_from_a_failed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("asks");
+    let path = made(&dir, &k);
+    let open = || SqlCipherStorage::open_in("unix", path.to_str().unwrap(), &k).unwrap();
+    let s = open();
+    let put_with = |fault, name: &str| {
+        s.faults().fail(fault, rusqlite::ffi::SQLITE_IOERR);
+        let done = put(&s, name);
+        s.faults().heal();
+        done
+    };
+    assert_eq!(put_with(COMMIT_SAVED, "a"), Ok(()));
+    let failed = put_with(COMMIT, "b");
+    assert!(
+        matches!(failed, Err(StorageError::Backend(_))),
+        "{failed:?}"
+    );
+    assert_eq!(s.faults().outages(), 1, "only the one that wasn't saved");
+    assert_eq!(put_with(COMMIT_SAVED, "c"), Ok(()));
+    let keys = |s: &SqlCipherStorage| {
+        s.transaction(|tx| tx.query("SELECT k FROM t ORDER BY k", &[]))
+            .unwrap()
+    };
+    assert_eq!(keys(&s), [[text("a")], [text("c")]]);
+    drop(s);
+    assert_eq!(keys(&open()), [[text("a")], [text("c")]]);
+}
+
+/// If the database can't say, what asked for the transaction hears that and
+/// nothing else, and the store takes no other until it is opened again.
+#[test]
+fn a_vfs_store_that_cant_say_takes_no_further_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("cant-say");
+    let path = made(&dir, &k);
+    let open = || SqlCipherStorage::open_in("unix", path.to_str().unwrap(), &k).unwrap();
+    let s = open();
+    s.faults()
+        .fail(COMMIT_UNREADABLE, rusqlite::ffi::SQLITE_IOERR);
+    assert_eq!(put(&s, "a"), Err(StorageError::OutcomeUnknown));
+    s.faults().heal();
+    assert!(s.faults().ended());
+    assert_eq!(put(&s, "b"), Err(StorageError::Stopped));
+    assert_eq!(
+        s.transaction(|_| -> Result<(), _> { panic!("run") }),
+        Err(StorageError::Stopped)
+    );
+    drop(s);
+    let s = open();
+    let rows = s
+        .transaction(|tx| tx.query("SELECT k FROM t", &[]))
+        .unwrap();
+    assert_eq!(rows, [[text("a")]]);
+    put(&s, "b").unwrap();
+}
+
+/// Only a transaction that wrote, in the browser's store, is marked: one
+/// that only reads leaves the file as it is, and a native store has no mark.
+#[test]
+fn only_a_vfs_store_marks_what_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("marks");
+    let path = made(&dir, &k);
+    let mark = |s: &SqlCipherStorage| {
+        s.transaction(|tx| tx.query("PRAGMA application_id", &[]))
+            .unwrap()[0][0]
+            .clone()
+    };
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    assert!(!s.faults().asks());
+    put(&s, "native").unwrap();
+    assert_eq!(mark(&s), SqlValue::Integer(0));
+    drop(s);
+    let s = SqlCipherStorage::open_in("unix", path.to_str().unwrap(), &k).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    s.transaction(|tx| tx.query("SELECT k FROM t", &[]))
+        .unwrap();
+    assert!(before == std::fs::read(&path).unwrap(), "nothing written");
+    put(&s, "a").unwrap();
+    assert_eq!(mark(&s), SqlValue::Integer(1));
 }

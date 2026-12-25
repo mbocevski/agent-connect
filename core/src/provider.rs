@@ -43,7 +43,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 #[cfg(feature = "sqlite")]
-use crate::commit_check::{self, CommitFailed, CommitMark};
+use crate::commit_check::{self, CommitFailed};
 use crate::error::{Error, Result, storage};
 use crate::rng::Rng;
 
@@ -253,6 +253,14 @@ struct Faults {
     /// Test-only: the calls that fail.
     injected: Mutex<Option<Injected>>,
     armed: AtomicBool,
+    /// Whether the store asks after a commit that failed
+    /// ([`StoreFaults::ask_after_commits`]).
+    asks: AtomicBool,
+    /// Whether it takes no further transaction ([`StoreFaults::end`]).
+    ended: AtomicBool,
+    /// What to run then ([`StoreFaults::on_end`]).
+    #[allow(clippy::type_complexity)]
+    on_end: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for StoreFaults {
@@ -338,6 +346,44 @@ impl StoreFaults {
         if is_outage(e) {
             self.0.outages.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Has the store ask what became of a commit that failed, as one with a
+    /// rollback journal emptied at each commit must
+    /// ([`crate::commit_check`]). Its opener says so, before
+    /// the first transaction.
+    pub fn ask_after_commits(&self) {
+        self.0.asks.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the store asks what became of a commit that failed.
+    #[must_use]
+    pub fn asks(&self) -> bool {
+        self.0.asks.load(Ordering::SeqCst)
+    }
+
+    /// The store takes no further transaction: nobody can tell whether a
+    /// step was saved, so what is in memory may differ from it until it is
+    /// opened again. Runs [`StoreFaults::on_end`]'s action, once.
+    pub fn end(&self) {
+        if !self.0.ended.swap(true, Ordering::SeqCst)
+            && let Some(told) = self.0.on_end.get()
+        {
+            told();
+        }
+    }
+
+    /// Whether the store takes no further transaction.
+    #[must_use]
+    pub fn ended(&self) -> bool {
+        self.0.ended.load(Ordering::SeqCst)
+    }
+
+    /// Runs `told` when the store ends. It is called with the store's
+    /// connection in use, so it must not use the store. Only the first one
+    /// set counts.
+    pub fn on_end(&self, told: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.on_end.set(Box::new(told));
     }
 
     /// Forgets what failed before: a new step begins.
@@ -564,13 +610,8 @@ pub struct SqliteStore {
     depth: std::cell::Cell<usize>,
     /// An inner one couldn't be rolled back: the outermost won't commit.
     undo_all: std::cell::Cell<bool>,
-    /// Whether a commit that fails may have been saved, so that the store
-    /// has to ask ([`commit_check`](crate::commit_check)).
-    asks: bool,
     /// `total_changes` when the outermost transaction began.
     changes: std::cell::Cell<u64>,
-    /// A commit's outcome is unknown: no transaction begins any more.
-    unknown: std::cell::Cell<bool>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -1658,10 +1699,8 @@ impl SqliteStore {
                 conn.execute_batch("PRAGMA journal_mode = TRUNCATE;")
                     .map_err(storage)?;
                 let store = Self::from_connection(conn)?;
-                Ok(Self {
-                    asks: true,
-                    ..store
-                })
+                store.mls.faults.ask_after_commits();
+                Ok(store)
             });
         if migrating {
             match opened {
@@ -1730,9 +1769,7 @@ impl SqliteStore {
             depth: std::cell::Cell::new(0),
             undo_all: std::cell::Cell::new(false),
             rolled_back: std::cell::Cell::new(false),
-            asks: false,
             changes: std::cell::Cell::new(0),
-            unknown: std::cell::Cell::new(false),
         })
     }
 
@@ -1783,7 +1820,8 @@ impl SqliteStore {
     /// The store, asking after a failed commit as the browser's does.
     #[cfg(test)]
     pub(crate) fn asking_for_testing(self) -> Self {
-        Self { asks: true, ..self }
+        self.mls.faults.ask_after_commits();
+        self
     }
 }
 
@@ -1807,7 +1845,7 @@ impl sealed::Backend for SqliteStore {
 
     fn begin(&self) -> Result<()> {
         if self.depth.get() == 0 {
-            if self.unknown.get() {
+            if self.mls.faults.ended() {
                 return Err(Error::OutcomeUnknown);
             }
             // A failed rollback may have left one open: what would be written
@@ -1828,21 +1866,11 @@ impl sealed::Backend for SqliteStore {
         }
         let release = || self.conn().execute_batch(&format!("RELEASE {SAVEPOINT}"));
         if self.depth.get() == 1 {
-            let wrote = self.conn().total_changes() != self.changes.get();
-            let mark = (self.asks && wrote)
-                .then(|| CommitMark::write(self.conn()))
-                .transpose()
-                .map_err(|e| self.failed(e))?;
-            commit_check::commit(self.conn(), &self.mls.faults, mark, release).map_err(
-                |failed| match failed {
-                    CommitFailed::Undone(e) => self.failed(e),
-                    CommitFailed::Unknown(e) => {
-                        self.mls.faults.note(&e);
-                        self.unknown.set(true);
-                        Error::OutcomeUnknown
-                    }
-                },
-            )?;
+            commit_check::commit(self.conn(), &self.mls.faults, self.changes.get(), release)
+                .map_err(|failed| match failed {
+                    CommitFailed::Undone(e) => storage(e),
+                    CommitFailed::Unknown => Error::OutcomeUnknown,
+                })?;
         } else {
             release().map_err(|e| self.failed(e))?;
         }

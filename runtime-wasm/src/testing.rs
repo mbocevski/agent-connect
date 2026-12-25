@@ -1131,3 +1131,160 @@ pub async fn opfs_hold(name: String) -> Result<String, JsError> {
 pub async fn storage_persisted() -> bool {
     crate::storage::persisted().await
 }
+
+#[wasm_bindgen]
+extern "C" {
+    /// The page's worker makes the `nth` call from now on OPFS's files fail:
+    /// of its flushes (`mode` `flush`), or of all that change a file (`any`),
+    /// or that one and every call after it, reads too (`stuck`).
+    #[wasm_bindgen(js_namespace = fileFaults, js_name = arm)]
+    fn faults_arm(nth: u32, mode: &str);
+    /// The files work again: whether a call failed since.
+    #[wasm_bindgen(js_namespace = fileFaults, js_name = disarm)]
+    fn faults_disarm() -> bool;
+}
+
+/// What became of a step whose files failed, against the database opened
+/// again: how many were done although a call failed, weren't done, or are
+/// of unknown outcome.
+#[derive(Default)]
+struct Outcomes {
+    done: u32,
+    undone: u32,
+    unknown: u32,
+}
+
+impl Outcomes {
+    /// Counts a step that answered `said` (`None`: unknown), checked against
+    /// whether the reopened database has it.
+    fn count(&mut self, nth: u32, said: Option<bool>, has: bool) -> Result<(), JsError> {
+        match said {
+            Some(said) if said != has => {
+                return Err(js(format!(
+                    "call {nth} failed: the step said {said}, the database {has}"
+                )));
+            }
+            Some(true) => self.done += 1,
+            Some(false) => self.undone += 1,
+            None => self.unknown += 1,
+        }
+        Ok(())
+    }
+
+    fn json(&self) -> Value {
+        json!({"done": self.done, "undone": self.undone, "unknown": self.unknown})
+    }
+}
+
+/// More calls than any step here makes.
+const MOST_CALLS: u32 = 200;
+
+/// A step of each store whose nth call on OPFS's files fails as `mode` says
+/// (`fileFaults`), for every n. What the step said is compared with what the
+/// database, opened again with working files, has; a difference is an error.
+/// `{daemon, core}`, each `{done, undone, unknown}`.
+#[wasm_bindgen(js_name = opfsFailedCommits)]
+pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, JsError> {
+    use agentconnect_core::group::Client;
+    use agentconnect_core::{Error, Identity};
+    use agentconnect_runtime::platform::{SqlValue, Storage as _, StorageError};
+
+    use crate::storage::OPFS_VFS;
+
+    let opfs = crate::storage::OpfsStorage::install().await.map_err(js)?;
+    let files = &opfs.files;
+    let (keys, _) = member_keys(&name, false).await?;
+    let host = BrowserHost::new(keys);
+    let rng = Rng::os().map_err(js)?;
+    let identity = Identity::generate(&rng).map_err(js)?;
+
+    let mut daemon = Outcomes::default();
+    for nth in 1..=MOST_CALLS {
+        let dir = host.data_dir(OPFS_VFS, files).await.map_err(js)?;
+        let key = SqlValue::Text(format!("step-{nth}"));
+        let said = dir.daemon.transaction(|tx| {
+            tx.execute("INSERT INTO kv VALUES (?, 'x')", std::slice::from_ref(&key))?;
+            faults_arm(nth, &mode);
+            Ok(())
+        });
+        let failed = faults_disarm();
+        let said = match said {
+            Ok(()) => Some(true),
+            Err(StorageError::Backend(_)) => Some(false),
+            Err(StorageError::OutcomeUnknown) => None,
+            Err(e) => return Err(js(e)),
+        };
+        if !failed {
+            break;
+        }
+        let after = dir.daemon.transaction(|_| Ok(()));
+        if after.is_err() != said.is_none() {
+            return Err(js(format!("call {nth}: the next step said {after:?}")));
+        }
+        drop(dir);
+        let dir = host.data_dir(OPFS_VFS, files).await.map_err(js)?;
+        let rows = dir
+            .daemon
+            .transaction(|tx| {
+                tx.query("SELECT 1 FROM kv WHERE key = ?", std::slice::from_ref(&key))
+            })
+            .map_err(js)?;
+        daemon.count(nth, said, !rows.is_empty())?;
+    }
+
+    let open = async || -> Result<_, JsError> {
+        let dir = host.data_dir(OPFS_VFS, files).await.map_err(js)?;
+        let rng = Rng::os().map_err(js)?;
+        let instance = identity.create_instance(&rng, &DateClock).map_err(js)?;
+        Client::new(dir.mls, rng, instance, Arc::new(DateClock)).map_err(js)
+    };
+    let mut core = Outcomes::default();
+    // It makes some 90 calls, and opening it for each takes a while.
+    let stride = if mode == "flush" { 1 } else { 5 };
+    for nth in (1..=MOST_CALLS).step_by(stride) {
+        let client = open().await?;
+        let mut group = client.create_group("g", "p").map_err(js)?;
+        let id = group.group_id().to_vec();
+        let update = group.update(&client).map_err(js)?;
+        faults_arm(nth, &mode);
+        let said = group.confirm_pending_commit(&client, &update.msg_id);
+        let failed = faults_disarm();
+        let said = match said {
+            Ok(_) => Some(true),
+            Err(Error::Storage(_)) => Some(false),
+            Err(Error::OutcomeUnknown) => None,
+            Err(e) => return Err(js(e)),
+        };
+        if !failed {
+            break;
+        }
+        // A group that couldn't be loaded again is by its next step. Then
+        // memory is where the database is, whenever the step could tell.
+        // A connection whose reads failed too can stay unusable until the
+        // database is opened again: then no step uses the group.
+        let loaded = match said {
+            Some(false) => match group.discard_pending_commit(&client) {
+                Ok(()) => true,
+                Err(Error::Storage(_)) if mode == "stuck" => false,
+                Err(e) => return Err(js(e)),
+            },
+            said => said.is_some(),
+        };
+        let epoch = group.epoch();
+        drop(client);
+        let client = open().await?;
+        let stored = client
+            .load_group(&id)
+            .map_err(js)?
+            .ok_or_else(|| js("the group is gone"))?
+            .epoch();
+        if loaded && epoch != stored {
+            return Err(js(format!(
+                "call {nth}: epoch {epoch} in memory, {stored} stored"
+            )));
+        }
+        core.count(nth, said, stored == 1)?;
+    }
+    opfs.release().map_err(js)?;
+    Ok(json!({"daemon": daemon.json(), "core": core.json()}).to_string())
+}

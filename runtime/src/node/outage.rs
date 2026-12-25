@@ -12,6 +12,12 @@
 //!   from an epoch ahead, and put the group out of sync. So they are given up
 //!   at once, unacked, until it is handled, or a later connection's drain
 //!   ends without it (the relay no longer has it).
+//! - **Nobody can tell what was saved.** A browser's database can report a
+//!   commit as failed that it saved. It is asked then
+//!   ([`agentconnect_core::commit_check`]); if it can't say, the node's
+//!   memory may differ from it, so both databases take nothing more, the
+//!   workers end, and the call that met it answers `interrupted`
+//!   ([`Outcome`]). The host stops the node and opens it again.
 //! - **The human hears once**, not at every try, and again if a later
 //!   connection had no such failure in between.
 
@@ -21,8 +27,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
+use agentconnect_core::provider::StoreFaults;
+
 use super::Node;
 use crate::envelope;
+use crate::errors::ApiError;
 use crate::expire::WELCOME_WAITING;
 use crate::inbound::{Failure, Kind, STORE_FAILS};
 use crate::platform::{Timer, Transport};
@@ -31,6 +40,11 @@ use crate::store::kv;
 
 /// Why a message waits behind an earlier one of its group.
 const BEHIND: &str = "waits_for_an_earlier_message";
+
+/// What a call that changes something answers when nobody can tell whether
+/// it did.
+const MAYBE_DONE: &str = "the database can't say whether this was saved: it may or may not have \
+    been carried out. Check before you repeat it";
 
 /// The most groups whose messages wait. The relay names the group, so it
 /// could name any number while the runtime's own database fails.
@@ -112,6 +126,28 @@ impl Outage {
     }
 }
 
+/// What a call from outside the node met, for its answer if it fails.
+pub(crate) struct Outcome {
+    faults: StoreFaults,
+    /// The databases took nothing more before the call began.
+    late: bool,
+}
+
+impl Outcome {
+    /// `e` as the call answers it: `interrupted` if nobody can tell since the
+    /// call began whether a step was saved, and `busy` if it began later and
+    /// so did nothing.
+    pub(crate) fn of(&self, e: ApiError) -> ApiError {
+        if self.late {
+            ApiError::new(503, "busy", "the node is stopped")
+        } else if self.faults.ended() {
+            ApiError::new(503, "interrupted", MAYBE_DONE)
+        } else {
+            e
+        }
+    }
+}
+
 /// The group and the journal key of a group message's frame.
 fn group_message(frame: &Value) -> Option<(&str, String)> {
     let env = frame
@@ -129,6 +165,21 @@ fn group_message(frame: &Value) -> Option<(&str, String)> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Whether nobody can tell if a step was saved. The node does nothing
+    /// more: its host stops it and opens it again, which reads what is there.
+    #[must_use]
+    pub fn outcome_unknown(&self) -> bool {
+        self.core_faults.ended()
+    }
+
+    /// Watch what a call that begins now meets.
+    pub(crate) fn outcome(&self) -> Outcome {
+        Outcome {
+            faults: self.core_faults.clone(),
+            late: self.outcome_unknown(),
+        }
+    }
+
     /// How many calls of the node's databases have failed because one
     /// couldn't work; what a later reading is compared with.
     pub(super) fn outages(&self) -> u64 {

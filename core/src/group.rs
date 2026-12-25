@@ -2457,7 +2457,9 @@ impl Group {
             match tx.commit() {
                 Ok(()) => return out,
                 Err(e) => {
-                    self.reload(client)?;
+                    // What became of the step is the answer, even if the
+                    // group can't be loaded: its next step does that.
+                    let _ = self.reload(client);
                     return Err(e);
                 }
             }

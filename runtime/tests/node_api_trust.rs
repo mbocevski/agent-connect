@@ -2254,3 +2254,37 @@ async fn an_unpin_outside_the_mode_moves_nothing() {
         .unwrap();
     assert_eq!(rules, [[txt("partners")]]);
 }
+
+/// A revoke whose commit was saved and reports an error is done: the
+/// adapter gives up what it kept of the peer. One that wasn't saved changes
+/// nothing, and works when repeated.
+#[tokio::test]
+async fn a_revoke_whose_commit_was_saved_clears_the_adapter() {
+    use agentconnect_core::commit_check::{COMMIT, COMMIT_SAVED};
+
+    for fault in [COMMIT_SAVED, COMMIT] {
+        let keeper = Keeper::new("keeper", false);
+        let (_dir, node, token, group) =
+            revoking(vec![Arc::clone(&keeper) as Arc<dyn Adapter>]).await;
+        keeper.keep(&group, PEER, BROUGHT, "k-brought");
+        let faults = node.databases().unwrap().store().faults().clone();
+        faults.ask_after_commits();
+        let (presented, access, peer) = human!(node, token);
+        let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+            panic!("the human");
+        };
+        faults.fail(fault, 10);
+        let revoked = node.trust_revoke(&human, &group, None, false, false);
+        faults.heal();
+        if fault == COMMIT {
+            assert_eq!(revoked.unwrap_err().code, "internal");
+            assert_eq!(keeper.kept(), ["k-brought"], "nothing was revoked");
+            node.trust_revoke(&human, &group, None, false, false)
+                .unwrap();
+        } else {
+            revoked.unwrap();
+        }
+        assert_eq!(keeper.kept(), Vec::<String>::new(), "{fault}");
+        node.stop().await;
+    }
+}

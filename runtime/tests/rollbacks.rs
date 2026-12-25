@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 /// The rollbacks and transactions there are, by file: each ends in
 /// `SqliteStore::rollback` or in the runtime's `Sql::run`, which every
 /// `Tx::execute` runs under.
-const KNOWN: [(&str, usize); 4] = [
+const KNOWN: [(&str, usize); 5] = [
+    // Ends what a commit that failed left open, for both stores, and drops
+    // the cached pages itself before it reads.
+    ("core/src/commit_check.rs", 1),
     ("core/src/provider.rs", 2),
     // Only a test's, in the `testing` feature.
     ("runtime-wasm/src/testing.rs", 1),

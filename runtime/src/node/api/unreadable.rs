@@ -5,15 +5,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentconnect_core::commit_check::{COMMIT, COMMIT_SAVED, COMMIT_UNREADABLE};
+use agentconnect_core::encoding::b64_decode;
 use serde_json::json;
 
 use super::Caller;
 use crate::errors::ApiError;
 use crate::introductions::Asker;
-use crate::node::test_support::{Native, node, query};
-use crate::platform::{Spawn, SqlValue, TokioSpawn};
+use crate::node::test_support::{Native, node, open_at, query};
+use crate::platform::{FakeClock, Spawn, SqlValue, TokioSpawn, TokioTimer};
 use crate::pyjson::Json;
 use crate::tokens::HumanDigest;
+
+/// `SQLite`'s code for a disk I/O error.
+const IOERR: i32 = 10;
 
 fn execute(node: &Native, sql: &str, params: &[SqlValue]) {
     node.tx(|tx| tx.execute(sql, params).map(drop)).unwrap();
@@ -253,4 +258,145 @@ async fn a_listed_peers_owner_domain_that_doesnt_read_isnt_shown_as_none() {
         internal()
     );
     node.stop().await;
+}
+
+/// A node whose databases ask what became of a commit that failed, as a
+/// browser's do.
+fn asking() -> (tempfile::TempDir, Arc<Native>, String) {
+    let (dir, node, group) = node();
+    let databases = node.databases().unwrap();
+    databases.store().faults().ask_after_commits();
+    let core = databases.client().lock().unwrap().store_faults();
+    core.ask_after_commits();
+    (dir, Arc::new(node), group)
+}
+
+/// How many sends are queued since the fixture's own two.
+fn queued(node: &Native) -> i64 {
+    match query(node, "SELECT COUNT(*) FROM outbox")[0][0] {
+        SqlValue::Integer(n) => n - 2,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+/// A send whose commit was saved and reports an error is answered as
+/// queued, and wakes the outbox: the caller doesn't repeat it, and it goes
+/// out now. One that wasn't saved is refused, and queued when repeated.
+#[tokio::test]
+async fn a_send_whose_commit_was_saved_is_queued_once() {
+    let (_dir, node, group) = asking();
+    let body = Json::from(&json!({"body": {"text": "hi"}}));
+    let faults = node.databases().unwrap().store().faults().clone();
+    assert_eq!(queued(&node), 0);
+
+    faults.fail(COMMIT_SAVED, IOERR);
+    let wakes = node.outbox_wakes();
+    node.send_message(&Caller::Agent, &group, &body).unwrap();
+    assert_eq!(node.outbox_wakes(), wakes + 1, "it goes out now");
+    faults.heal();
+    assert_eq!(queued(&node), 1);
+
+    faults.fail(COMMIT, IOERR);
+    let refused = node.send_message(&Caller::Agent, &group, &body);
+    faults.heal();
+    assert_eq!(refused.unwrap_err(), internal());
+    assert_eq!(queued(&node), 1);
+    node.send_message(&Caller::Agent, &group, &body).unwrap();
+    assert_eq!(queued(&node), 2);
+    assert!(!node.outcome_unknown());
+}
+
+/// Nobody can tell whether an adapter's send was saved: it hears so, a later
+/// one that did nothing, and the node ends: neither database takes a step
+/// and no more work begins on it. Stopped and opened again, it has the send.
+#[tokio::test]
+async fn a_send_of_unknown_outcome_ends_the_node() {
+    let (dir, node, group) = asking();
+    let send = || {
+        let body = Json::from(&json!({"text": "hi"}));
+        let refused = node
+            .adapter_send(
+                "a2a",
+                false,
+                &group,
+                body,
+                None,
+                "a2a.message",
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        (refused.status, refused.code)
+    };
+    let databases = node.databases().unwrap();
+    let faults = databases.store().faults().clone();
+    faults.fail(COMMIT_UNREADABLE, IOERR);
+    assert_eq!(send(), (503, "interrupted".into()));
+    faults.heal();
+    assert!(node.outcome_unknown());
+    assert_eq!(send(), (503, "busy".into()), "it did nothing");
+    assert!(node.track().is_none(), "no more work");
+    {
+        let client = databases.client().lock().unwrap();
+        let mut other = client
+            .load_group(&b64_decode(&group, "group id").unwrap())
+            .unwrap();
+        let step = other.as_mut().unwrap().update(&client);
+        assert_eq!(
+            step.unwrap_err(),
+            agentconnect_core::Error::OutcomeUnknown,
+            "the core's store ends with it"
+        );
+    }
+    drop(databases);
+    node.stop().await;
+    assert_eq!(send(), (503, "busy".into()));
+    drop(node);
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let node = open_at(dir.path(), clock, Arc::new(TokioTimer)).unwrap();
+    assert_eq!(queued(&node), 1);
+    assert!(!node.outcome_unknown());
+    node.send_message(
+        &Caller::Agent,
+        &group,
+        &Json::from(&json!({"body": {"text": "hi"}})),
+    )
+    .unwrap();
+}
+
+/// A group whose creation nobody can tell was saved keeps its core state:
+/// the node opened again finds both, or neither, never a group without keys.
+#[tokio::test]
+async fn a_group_whose_creation_is_of_unknown_outcome_keeps_its_keys() {
+    let (dir, node, _group) = asking();
+    let databases = node.databases().unwrap();
+    // The seeded source gives the fixture's own group id first.
+    let first = databases.client().lock().unwrap().create_group("g", "p");
+    first.unwrap_err();
+    let groups = |node: &Native| query(node, "SELECT group_id FROM groups ORDER BY group_id");
+    let before = groups(&node);
+    let faults = databases.store().faults().clone();
+    faults.fail(COMMIT_UNREADABLE, IOERR);
+    let body = Json::from(&json!({"name": "g", "purpose": "p"}));
+    node.create_group(&Caller::Agent, &body).unwrap_err();
+    drop(databases);
+    node.stop().await;
+    drop(node);
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let node = open_at(dir.path(), clock, Arc::new(TokioTimer)).unwrap();
+    let made: Vec<_> = groups(&node)
+        .into_iter()
+        .filter(|g| !before.contains(g))
+        .collect();
+    let [made] = made.as_slice() else {
+        panic!("saved: {made:?}");
+    };
+    let SqlValue::Text(id) = &made[0] else {
+        panic!("{made:?}");
+    };
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let id = b64_decode(id, "group id").unwrap();
+    assert!(client.load_group(&id).unwrap().is_some(), "with its keys");
 }
