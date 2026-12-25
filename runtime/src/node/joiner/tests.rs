@@ -2125,6 +2125,39 @@ async fn what_the_new_membership_misses_is_told() {
     }
 }
 
+/// A join that the journal's replay finishes, since the node couldn't record it
+/// the first time, is followed by what was held and tells what is missed.
+#[tokio::test]
+async fn a_join_the_replay_finishes_is_followed_by_what_was_held() {
+    for missing in [false, true] {
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        let (_, frames) = on_the_way_back(&w, &mut ann, "out_of_sync");
+        for frame in &frames[1..] {
+            assert_eq!(take(&w, frame), 0);
+        }
+        if missing {
+            for n in 0..crate::welcome::MAX_PARKED_PER_GROUP {
+                take(&w, &deliver(&ann.message(&format!("more-{n}"))));
+            }
+        }
+        w.node
+            .failpoints_for_tests()
+            .arm("welcome.after_core", crate::platform::Action::Error, 1)
+            .unwrap();
+        w.node.route_env(&frames[0]["env"]).await.unwrap_err();
+        take(&w, &json!({"t": crate::inbound::REPLAY_JOURNAL}));
+        if missing {
+            assert_eq!(events(&w.node, "application_gap").len(), 1);
+            assert_eq!(status_of(&w, &ann.group_id()).1, 1, "out of sync");
+        } else {
+            all_arrived(&w, &ann, "replayed");
+        }
+        assert!(!w.node.any_parked());
+        assert_eq!(take(&w, &frames[0]), 1, "delivered again, it is only acked");
+    }
+}
+
 /// For a group on record as left or removed nothing is acked to make room:
 /// past the bound the relay keeps it, as for a first join.
 #[tokio::test]

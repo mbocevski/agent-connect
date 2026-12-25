@@ -238,7 +238,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Finish a join the core journalled (`_finish_welcome`, from the
-    /// journal replay): `invite_id` as the entry's context spells it.
+    /// journal replay): `invite_id` as the entry's context spells it. What was
+    /// held for the group follows, as after its Welcome.
     pub(super) fn finish_welcome(
         &self,
         env: &Value,
@@ -247,7 +248,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         sender: &str,
     ) -> Result<(), Failure> {
         let joiner = NodeJoiner::new(self)?;
-        welcome::finish_welcome(&joiner, env, invite_id, gid, Some(sender)).map(drop)
+        let group_id = welcome::finish_welcome(&joiner, env, invite_id, gid, Some(sender))?;
+        self.release_parked(&group_id);
+        Ok(())
     }
 }
 
