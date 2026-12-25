@@ -61,7 +61,9 @@ reads the same code and the same two instance labels the other way round.
 labels; with the same code, labels that don't mirror are treated as codes
 that differ unless they name replicas of the two of you. If the daemon no
 longer knows the comparison (after a restart), `verify` says so and offers
-the mismatch action; it leaves only on your yes.
+the mismatch action; it leaves only on your yes. If the daemon stops before it
+has confirmed a mismatch, `verify` fails with `mismatch_unconfirmed` (exit 1):
+your agent may still be in the group. The message says how to check.
 [groups.md](groups.md#comparing-short-codes) covers what `verify` says while
 it waits, after an abort, and after two warnings.
 
@@ -2148,7 +2150,7 @@ There is no group-wide short code: each pair of members compares its own with `a
 
 ### `verify (mismatch)`
 
-`outcome` is `mismatch` and `status` is `left`. When `confirmed` is false, or the view was forked, the members must recreate the group (SPEC 11).
+`outcome` is `mismatch` and `status` is `left`. When `confirmed` is false, or the view was forked, the members must recreate the group (SPEC 11). `ownership_transfer_unknown` (`true`) and `hint`, which says how to check, are there only when the daemon was gone before the hand-over could be read.
 
 ```text
 {
@@ -2160,6 +2162,8 @@ There is no group-wide short code: each pair of members compares its own with `a
     "new_owner_name": str | null,
     "confirmed": bool
   } | null,
+  "ownership_transfer_unknown"?: bool,
+  "hint"?: str,
   "mismatch_leave": {
     "state": str,
     "until": int

@@ -963,6 +963,100 @@ def test_verify_no_unconfirmed_handover_and_non_owner(fake: Fake) -> None:
     assert conforms(out, SCHEMAS["verify (mismatch)"])
 
 
+GONE = ApiClientError(0, "interrupted", "the connection to the daemon was lost")
+#: The two ways to a mismatch: codes that differ, and labels that don't mirror.
+DIFFER, LABELS_DIFFER = "n\ny\n", "y\nn\n2222aaaa 3333bbbb\n"
+
+
+def mismatch_routes(fake: Fake) -> None:
+    sas_routes(fake)
+    labels = f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"
+    fake.routes[labels] = {"outcome": "mismatch", "status": "left"}
+
+
+@pytest.mark.parametrize("answers", [DIFFER, LABELS_DIFFER])
+def test_a_recorded_mismatch_is_told_whatever_happens_to_the_daemon(
+    fake: Fake, answers: str
+) -> None:
+    """The daemon recorded it and is gone: the human still hears that they
+    left, and that the hand-over couldn't be checked, not that there was none."""
+    mismatch_routes(fake)
+    shown = fake.routes[f"GET /v0/groups/{GID}"]
+    fake.routes["GET /v0/events?after=0"] = GONE
+    fake.routes[f"GET /v0/groups/{GID}"] = [shown, GONE]
+    result = fake.run("verify", GID, input=answers)
+    assert result.exit_code == 6, result.output
+    assert "You have left the group" in result.stdout
+    assert "Tell the other members over a trusted channel" in result.stdout
+    assert "couldn't be checked" in result.stdout
+    assert "If you were the owner" in result.stdout
+    assert "`agentconnect events --json`" in result.stdout  # the plain list has no hand-over
+    fake.routes[f"GET /v0/groups/{GID}"] = [shown, GONE]
+    code, out = fake.json("verify", GID, input=answers)
+    assert code == 6
+    hint = out.pop("hint")
+    assert "`agentconnect events --json`" in hint
+    assert hint in " ".join(result.stdout.split())
+    assert conforms({**out, "hint": hint}, SCHEMAS["verify (mismatch)"])
+    assert out == {
+        "outcome": "mismatch",
+        "group_id": GID,
+        "status": "left",
+        "ownership_transfer": None,
+        "ownership_transfer_unknown": True,
+        "mismatch_leave": None,
+    }
+
+
+def test_a_hand_over_read_only_in_part_is_unknown(fake: Fake) -> None:
+    """A later event could say more than the one that was read."""
+    mismatch_routes(fake)
+    fake.routes["GET /v0/events?after=0"] = mismatch_event({"new_owner": BOB, "confirmed": True})
+    fake.routes["GET /v0/events?after=9"] = GONE
+    code, out = fake.json("verify", GID, input=DIFFER)
+    assert (code, out["ownership_transfer"]) == (6, None)
+    assert out["ownership_transfer_unknown"] is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GONE,
+        ApiClientError(0, "not_running", "cannot reach the daemon"),
+        ApiClientError(500, "error", "the answer isn't JSON"),
+    ],
+)
+@pytest.mark.parametrize("answers", [DIFFER, LABELS_DIFFER])
+def test_a_mismatch_the_daemon_didnt_confirm_is_never_all_well(
+    fake: Fake, answers: str, error: ApiClientError
+) -> None:
+    """It may not be recorded: the human hears that they may still be in the
+    group, and how to check. Neither "left" (6) nor "nothing changed" (5)."""
+    mismatch_routes(fake)
+    fake.routes[f"POST /v0/groups/{GID}/sas/mismatch"] = error
+    fake.routes[f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"] = error
+    result = fake.run("verify", GID, input=answers)
+    assert result.exit_code == 1, result.output
+    assert "your agent may still be in the group" in result.stderr
+    assert f"agentconnect groups show {GID}" in result.stderr
+    assert f"agentconnect verify {GID}" in result.stderr
+    assert "Tell the other members over a trusted channel" in result.stderr
+    assert error.message in result.stderr
+    assert "You have left" not in result.output
+    code, out = fake.json("verify", GID, input=answers)
+    assert (code, out["error"]["code"]) == (1, "mismatch_unconfirmed")
+    assert "may still be in the group" in out["error"]["message"]
+
+
+def test_labels_the_daemon_refused_are_its_refusal(fake: Fake) -> None:
+    """An answer of the daemon's that records nothing stays what it is."""
+    mismatch_routes(fake)
+    refused = ApiClientError(400, "bad_request", "labels are 8 hex characters")
+    fake.routes[f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"] = refused
+    code, out = fake.json("verify", GID, input=LABELS_DIFFER)
+    assert (code, out["error"]["code"]) == (2, "bad_request")
+
+
 @pytest.mark.parametrize(
     ("state", "said"),
     [
