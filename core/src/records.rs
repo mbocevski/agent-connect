@@ -1,15 +1,18 @@
 //! `core`'s own records, kept next to the MLS state in the [`Store`]:
 //! what a pending commit looks like on the wire (SPEC §8.3), which
-//! KeyPackages were already used in an Add (SPEC §6.2), and who was a
-//! member in the previous epoch (the §8.3 grace window).
+//! KeyPackages were already used in an Add (SPEC §6.2), who was a member in
+//! the previous epoch (the §8.3 grace window), and the keys of leaves a group
+//! may still have for this instance ([`crate::leaf_keys`]).
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::encoding::hex;
 use crate::error::{Error, Result};
 use crate::group::MemberInfo;
+use crate::leaf_keys::KeptKeys;
 use crate::provider::Store;
 
 fn group_key(kind: &str, group_id: &[u8]) -> Vec<u8> {
@@ -175,10 +178,32 @@ pub(crate) fn welcome_sender<S: Store>(store: &S, group_id: &[u8]) -> Result<Opt
     load(store, &group_key("welcome-sender", group_id))
 }
 
+/// The keys kept for leaves the group may still have for this instance.
+pub(crate) fn kept_leaf_keys<S: Store>(store: &S, group_id: &[u8]) -> Result<KeptKeys> {
+    match store.get_record(&group_key("leaf-keys", group_id))? {
+        Some(raw) => KeptKeys::from_bytes(&Zeroizing::new(raw)),
+        None => Ok(KeptKeys::default()),
+    }
+}
+
+/// Stores the kept keys; none are no record.
+pub(crate) fn save_kept_leaf_keys<S: Store>(
+    store: &S,
+    group_id: &[u8],
+    kept: &KeptKeys,
+) -> Result<()> {
+    let key = group_key("leaf-keys", group_id);
+    if kept.is_empty() {
+        return store.put_record(&key, None);
+    }
+    store.put_record(&key, Some(&kept.to_bytes()?))
+}
+
 /// Deletes a group's records (with the group).
 pub(crate) fn delete_group<S: Store>(store: &S, group_id: &[u8]) -> Result<()> {
     store.put_record(&group_key("own-commits", group_id), None)?;
     store.put_record(&group_key("previous-members", group_id), None)?;
+    store.put_record(&group_key("leaf-keys", group_id), None)?;
     store.put_record(&group_key("welcome-sender", group_id), None)
 }
 

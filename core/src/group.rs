@@ -16,7 +16,10 @@ use openmls::prelude::{
     ProtocolMessage, Sender, ValidationError, WireFormat,
 };
 use openmls_traits::OpenMlsProvider as _;
+use openmls_traits::crypto::OpenMlsCrypto as _;
+use openmls_traits::types::HpkeCiphertext;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::clock::Clock;
 use crate::encoding::{b64, b64_decode, hex};
@@ -29,13 +32,14 @@ use crate::journal::{
     self, JournalEntry, Journaled, Refusal, RefusedJoin, Stored, Tx, WELCOME_SCOPE, keeps_state,
 };
 use crate::knock::{KNOCK_FUTURE_SECS, Knock, KnockExpectation, KnockSecret, VerifiedKnock};
+use crate::leaf_keys::{self, KeptKeys};
 use crate::ledger::{LEDGER_GRACE_SECS, ReplayLedger, remember_once};
 use crate::mls::{
-    CS, GroupContextInfo, InstanceSigner, LeafInfo, MAX_PAST_EPOCHS, capabilities,
-    check_group_context, check_group_info_extensions, check_tree_keys, check_welcome_kem_outputs,
-    group_context_extensions, guard, instance_cert_bytes, join_config, join_config_with_padding,
-    leaf_extensions, leaf_mailbox, parse_commit_aad, succession_aad, validate_key_package,
-    validate_leaf,
+    CS, GroupContextInfo, InstanceSigner, KEM_CIPHERTEXT_LEN, LeafInfo, MAX_PAST_EPOCHS,
+    capabilities, check_group_context, check_group_info_extensions, check_tree_keys,
+    check_welcome_kem_outputs, group_context_extensions, guard, instance_cert_bytes, join_config,
+    join_config_with_padding, leaf_extensions, leaf_mailbox, parse_commit_aad, succession_aad,
+    validate_key_package, validate_leaf,
 };
 use crate::padding::bucket_for;
 use crate::policy::{
@@ -53,6 +57,10 @@ use crate::succession::{SuccessionVote, SuccessionVotes};
 pub(crate) const OWN_LEAVE_PENDING: &str = "this instance's own leave is pending";
 /// A JoinRequest from a mailbox other than the one it names (SPEC §6.2 step 3).
 pub(crate) const SENDER_MISMATCH: &str = "sender is not the request's mailbox_id";
+
+/// How many other identities have to be heard before an old leaf key goes,
+/// if the policy sets no number (`freshness.identities`).
+const FOLLOWERS: u32 = 2;
 
 /// One instance's MLS state: storage, randomness, its signing key and a
 /// clock. Groups are loaded from and written through to its store.
@@ -2635,6 +2643,116 @@ impl Group {
         )
     }
 
+    /// The SHA-256 of the `encryption_key` of each leaf this instance has the
+    /// private key of: first the one it has now, then, oldest first, those the
+    /// group may have instead, because the relay said something else about an
+    /// own commit than it did (ADR-014).
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn leaf_key_hashes<S: Store>(&self, client: &Client<S>) -> Result<Vec<[u8; 32]>> {
+        Ok(self.leaf_keys(client)?.map(|k| k.hash).collect())
+    }
+
+    /// Opens an HPKE box sealed to one of the leaves of
+    /// [`Group::leaf_key_hashes`], whichever it is.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::KemOutputLength`]; [`Error::WelcomeAuth`] if no key opens
+    /// it; a storage error.
+    pub fn open_sealed_to_leaf<S: Store>(
+        &self,
+        client: &Client<S>,
+        info: &[u8],
+        kem_output: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if kem_output.len() != KEM_CIPHERTEXT_LEN {
+            return Err(Error::KemOutputLength);
+        }
+        let sealed = HpkeCiphertext {
+            kem_output: kem_output.to_vec().into(),
+            ciphertext: ciphertext.to_vec().into(),
+        };
+        let crypto = client.provider.crypto();
+        self.leaf_keys(client)?
+            .find_map(|k| {
+                guard(|| {
+                    crypto
+                        .hpke_open(CS.hpke_config(), &sealed, &k.private, info, b"")
+                        .map_err(mls)
+                })
+                .ok()
+            })
+            .map(Zeroizing::new)
+            .ok_or(Error::WelcomeAuth)
+    }
+
+    fn leaf_keys<S: Store>(
+        &self,
+        client: &Client<S>,
+    ) -> Result<impl Iterator<Item = leaf_keys::LeafKey> + use<S>> {
+        let now = leaf_keys::current(&client.provider, &self.mls)?;
+        let kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
+        Ok(std::iter::once(now).chain(kept.into_keys()))
+    }
+
+    /// Keeps the new leaf key of the pending commit, which is about to be
+    /// dropped: the relay may have delivered it.
+    fn keep_pending_leaf_key(&self, kept: &mut KeptKeys) -> Result<()> {
+        let staged = self.mls.pending_commit().ok_or(Error::NoPendingCommit)?;
+        if let Some(key) = leaf_keys::of_commit(staged)? {
+            kept.keep(key, self.epoch() + 1, false);
+        }
+        Ok(())
+    }
+
+    /// The keys to keep once `committer`'s commit of `epoch` is merged, which
+    /// drops an own one still pending.
+    fn leaf_keys_after<S: Store>(
+        &self,
+        client: &Client<S>,
+        committer: &MemberInfo,
+        epoch: u64,
+    ) -> Result<KeptKeys> {
+        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
+        if self.has_pending_commit() {
+            self.keep_pending_leaf_key(&mut kept)?;
+        }
+        kept.hear(committer, epoch);
+        Ok(kept)
+    }
+
+    /// Erases the kept keys the group is seen not to need, or all of them if
+    /// this instance is no longer a member, and stores the rest.
+    fn settle_leaf_keys<S: Store>(&self, client: &Client<S>, mut kept: KeptKeys) -> Result<()> {
+        if !self.mls.is_active() {
+            kept = KeptKeys::default();
+        } else if !kept.is_empty() {
+            let k = self
+                .policy()?
+                .freshness
+                .filter(|f| f.interval.is_some())
+                .map_or(FOLLOWERS, |f| f.identities);
+            let me = self.member_info(self.mls.own_leaf_index())?;
+            let k = usize::try_from(k).map_err(|_| Error::Internal("freshness identities"))?;
+            kept.erase_followed(&me, &self.members()?, k);
+        }
+        records::save_kept_leaf_keys(client.provider.records(), self.group_id(), &kept)
+    }
+
+    /// `sender` sealed something in `epoch`: it is in this instance's view of
+    /// the group, not on a branch of an own commit.
+    fn heard<S: Store>(&self, client: &Client<S>, sender: &MemberInfo, epoch: u64) -> Result<()> {
+        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
+        if kept.hear(sender, epoch) {
+            self.settle_leaf_keys(client, kept)?;
+        }
+        Ok(())
+    }
+
     fn member_info(&self, index: LeafNodeIndex) -> Result<MemberInfo> {
         let leaf = self
             .mls
@@ -3787,10 +3905,19 @@ impl Group {
         let inspection = self.inspect_commit(client, staged, self.mls.own_leaf_index(), &aad)?;
         let sent = pending.map(|p| p.hash);
         let previous = self.snapshot()?;
+        let renews = staged.update_path_leaf_node().is_some();
+        let replaced = renews
+            .then(|| leaf_keys::current(&client.provider, &self.mls))
+            .transpose()?;
         self.mls
             .merge_pending_commit(&client.provider)
             .map_err(mls)?;
         self.after_merge(client, &previous, &inspection)?;
+        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
+        if let Some(key) = replaced {
+            kept.keep(key, self.epoch(), true);
+        }
+        self.settle_leaf_keys(client, kept)?;
         OwnCommits {
             epoch: self.epoch(),
             confirmed: sent,
@@ -3800,10 +3927,11 @@ impl Group {
         self.summary(inspection, false)
     }
 
+    /// Drops the pending commit, and keeps its leaf key.
     fn discard_pending_commit_inner<S: Store>(&mut self, client: &Client<S>) -> Result<()> {
-        if !self.has_pending_commit() {
-            return Err(Error::NoPendingCommit);
-        }
+        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
+        self.keep_pending_leaf_key(&mut kept)?;
+        self.settle_leaf_keys(client, kept)?;
         let mut own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
         own.discard_pending();
         own.save(client.provider.records(), self.group_id())?;
@@ -3817,7 +3945,7 @@ impl Group {
     /// encrypted under a key every member knows), so only an exact byte
     /// match with what this instance sent confirms anything (SPEC §8.3).
     fn own_commit<S: Store>(&mut self, client: &Client<S>, bytes: &[u8]) -> Result<Event> {
-        let mut own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
+        let own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
         let hash = wire_hash(bytes);
         if self.has_pending_commit() && own.pending.as_ref().is_some_and(|p| p.hash == hash) {
             return Ok(Event::OwnCommitConfirmed(self.merge_own(client)?));
@@ -3826,11 +3954,7 @@ impl Group {
             // The relay accepted a commit we no longer hold: the group has
             // moved to an epoch this instance can't enter.
             if self.has_pending_commit() {
-                own.discard_pending();
-                own.save(client.provider.records(), self.group_id())?;
-                self.mls
-                    .clear_pending_commit(client.provider.storage())
-                    .map_err(storage)?;
+                self.discard_pending_commit_inner(client)?;
             }
             return Err(Error::OwnCommitLost);
         }
@@ -3931,6 +4055,7 @@ impl Group {
                 }
                 let plaintext = m.into_bytes();
                 check_inner(&plaintext, &sender)?;
+                self.heard(client, &sender, msg_epoch)?;
                 Ok(Event::Application(ApplicationMessage {
                     sender,
                     epoch: msg_epoch,
@@ -3952,6 +4077,7 @@ impl Group {
                 self.mls
                     .store_pending_proposal(client.provider.storage(), *queued)
                     .map_err(storage)?;
+                self.heard(client, &member, msg_epoch)?;
                 Ok(Event::LeaveProposed(member))
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
@@ -3962,11 +4088,13 @@ impl Group {
                 let inspection = self.inspect_commit(client, &staged, committer, &aad)?;
                 let self_removed = staged.self_removed();
                 let previous = self.snapshot()?;
+                let kept = self.leaf_keys_after(client, &inspection.committer, msg_epoch)?;
                 self.mls
                     .merge_staged_commit(&client.provider, *staged)
                     .map_err(mls)?;
                 client.fail("process.after_merge")?;
                 self.after_merge(client, &previous, &inspection)?;
+                self.settle_leaf_keys(client, kept)?;
                 let summary = self.summary(inspection, had_pending)?;
                 Ok(if self_removed {
                     Event::Removed(summary)
@@ -4036,6 +4164,8 @@ mod add_lifetime_tests;
 mod group_mode_tests;
 #[cfg(test)]
 mod knock_tests;
+#[cfg(all(test, feature = "sqlite"))]
+mod leaf_key_tests;
 #[cfg(test)]
 mod leaf_lifetime_tests;
 #[cfg(test)]

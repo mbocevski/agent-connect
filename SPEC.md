@@ -1568,6 +1568,26 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     another member's commit at that epoch replaces it. An `error` for a first
     send discards the commit as above.
 
+- **Keys of leaves the group may still have:** the relay can refuse a commit
+  and deliver it, or accept one and deliver it to nobody. So an instance SHOULD
+  keep the private key of each own leaf that a commit of its own replaced, and
+  of the new leaf of each own commit it discarded. Without that key it could
+  never come back into the group on its own proof (ADR-014).
+  - It MUST keep them in its encrypted store, and save them in the transaction
+    that merges or discards the commit.
+  - It MUST erase such a key once it has authenticated a message, a proposal or
+    a commit from each of `k` other identities, sealed in an epoch of its own
+    view that no longer has the leaf. `k` is `freshness.identities` if the
+    policy sets an interval, and 2 otherwise, or all other identities if there
+    are fewer. If the group has no other identity, the instance's replicas count
+    instead; alone in the group, it erases at once. It also erases them all when
+    it is removed or deletes the group.
+  - It keeps at most 256: of more, the oldest leaf it held in its own view, and
+    otherwise the newest.
+  - A kept key opens the secrets that recorded commits sent to its leaf. An
+    epoch's keys also need the `init_secret` of the epoch before, which is
+    deleted as RFC 9420 says.
+
 - **On `epoch_conflict`,** the sender MUST discard its pending commit, process
   the winning commit from its queue, and then rebuild and resend its own
   commit if it is still needed. A conforming relay delivers the winner before
