@@ -204,7 +204,7 @@ each that isn't a success:
 | Neither, and the relay names a later epoch | As today: 60 seconds after each refusal, and at the third the group is out of sync (`no_winning_commit`). The commit is discarded, its key saved, and the instance asks for its way back. The human gets `commit_failed` for the change |
 | Neither, and the relay names no later epoch | The same bytes go again, at most 8 times. Then the change fails with `commit_failed`. The commit stays pending, and is no longer sent |
 | A refusal that sending again can't change (`bad_request`, say) | The change fails at once with the same event. The commit stays pending, and is no longer sent |
-| No answer, or only "not now" (`rate_limited`, say) | The same bytes go again for as long as it takes. A change made by a human that has neither landed nor failed after 10 minutes raises `change_waiting` once, also while the instance is offline |
+| No answer, or only "not now" (`rate_limited`, say) | The same bytes go again for as long as it takes. A change made by a human that has neither landed nor failed after 10 minutes raises `change_waiting` once, also while the instance is offline. So does any change, the runtime's own included, whose commit was sent and has kept messages of the group waiting that long |
 
 **The event says that the outcome is unknown.** `commit_failed` carries
 `outcome: unknown` for every kind of change whose commit was sent, since only
@@ -298,8 +298,9 @@ that all reach the same answer:
    request's own KeyPackage isn't.
 3. The request names this group, an epoch before the commit's, and a lifetime
    of at most 7 days.
-4. The KeyPackage added is the request's, and unused. Its `lifetime` ends at
-   least 28 days after the request's `expires_at`.
+4. The KeyPackage added is the request's, and unused. Its `lifetime` starts at
+   the request's `issued_at` or before, and ends at least 28 days after the
+   request's `expires_at`.
 5. The committer isn't the leaf replaced.
 6. Every leaf after the commit supports re-sync ([Older
    members](#members-on-02x)).
@@ -509,7 +510,7 @@ is possible 24 hours after the last one, or at once when the human asks for it.
 |---|---|---|
 | The instance's human | `resync_requested` | Out of sync; asked the group for a way back |
 | | `group_resynced` | Who answered; members, roles and policy before and after; verification reset; confirmed by whom, or what is needed |
-| | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes |
+| | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes, or messages of the group wait because the relay hasn't given a final answer to a change, an automatic one included |
 | | `change_landed` | A change they were told had failed took effect after all |
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
@@ -729,9 +730,13 @@ feature is off until slice 7.
    another `SK`; a certificate of another instance; a second encoding; a
    lifetime over 7 days; no leaf, and 257; leaves out of order, or one twice;
    over 32 KiB; its own KeyPackage's leaf among `leaves`; a KeyPackage that
-   expires too early; `last_sent` changed.
+   expires too early, or whose lifetime starts after `issued_at`; `last_sent`
+   changed.
 
 4. **The commit and the Welcome, in the core.** Build, authorise, seal, open.
+   The request sets its KeyPackage's lifetime itself, from the clock that
+   `issued_at` comes from: with two clocks, or one that was set back in between,
+   the request would fail check 4.
    *Tests:* for an owner's only instance, an admin, a member, and with
    `succession` set; a Welcome with an expired leaf in the tree; members whose
    clocks lie on either side of the KeyPackage's end accept the same commit; a
