@@ -23,6 +23,7 @@ internal = [
     # core: storage, time, errors, test support.
     "core/src/lib.rs",
     "core/src/clock.rs",
+    "core/src/commit_check.rs",
     "core/src/db.rs",
     "core/src/error.rs",
     "core/src/failpoint.rs",

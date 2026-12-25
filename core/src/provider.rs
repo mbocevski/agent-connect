@@ -42,6 +42,8 @@ use rusqlite::{ErrorCode, OpenFlags, OptionalExtension as _};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "sqlite")]
+use crate::commit_check::{self, CommitFailed, CommitMark};
 use crate::error::{Error, Result, storage};
 use crate::rng::Rng;
 
@@ -562,6 +564,13 @@ pub struct SqliteStore {
     depth: std::cell::Cell<usize>,
     /// An inner one couldn't be rolled back: the outermost won't commit.
     undo_all: std::cell::Cell<bool>,
+    /// Whether a commit that fails may have been saved, so that the store
+    /// has to ask ([`commit_check`](crate::commit_check)).
+    asks: bool,
+    /// `total_changes` when the outermost transaction began.
+    changes: std::cell::Cell<u64>,
+    /// A commit's outcome is unknown: no transaction begins any more.
+    unknown: std::cell::Cell<bool>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -1648,7 +1657,11 @@ impl SqliteStore {
                 // with bytes in it would stop the VFS copying the file.
                 conn.execute_batch("PRAGMA journal_mode = TRUNCATE;")
                     .map_err(storage)?;
-                Self::from_connection(conn)
+                let store = Self::from_connection(conn)?;
+                Ok(Self {
+                    asks: true,
+                    ..store
+                })
             });
         if migrating {
             match opened {
@@ -1717,6 +1730,9 @@ impl SqliteStore {
             depth: std::cell::Cell::new(0),
             undo_all: std::cell::Cell::new(false),
             rolled_back: std::cell::Cell::new(false),
+            asks: false,
+            changes: std::cell::Cell::new(0),
+            unknown: std::cell::Cell::new(false),
         })
     }
 
@@ -1763,6 +1779,12 @@ impl SqliteStore {
     pub(crate) fn conn_for_testing(&self) -> &Connection {
         self.conn()
     }
+
+    /// The store, asking after a failed commit as the browser's does.
+    #[cfg(test)]
+    pub(crate) fn asking_for_testing(self) -> Self {
+        Self { asks: true, ..self }
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -1785,9 +1807,13 @@ impl sealed::Backend for SqliteStore {
 
     fn begin(&self) -> Result<()> {
         if self.depth.get() == 0 {
+            if self.unknown.get() {
+                return Err(Error::OutcomeUnknown);
+            }
             // A failed rollback may have left one open: what would be written
             // in it is lost at the next start.
             self.end_transaction()?;
+            self.changes.set(self.conn().total_changes());
         }
         self.conn()
             .execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))
@@ -1800,9 +1826,26 @@ impl sealed::Backend for SqliteStore {
         if self.depth.get() == 1 && self.undo_all.get() {
             return Err(storage("a step in the transaction couldn't be undone"));
         }
-        self.conn()
-            .execute_batch(&format!("RELEASE {SAVEPOINT}"))
-            .map_err(|e| self.failed(e))?;
+        let release = || self.conn().execute_batch(&format!("RELEASE {SAVEPOINT}"));
+        if self.depth.get() == 1 {
+            let wrote = self.conn().total_changes() != self.changes.get();
+            let mark = (self.asks && wrote)
+                .then(|| CommitMark::write(self.conn()))
+                .transpose()
+                .map_err(|e| self.failed(e))?;
+            commit_check::commit(self.conn(), &self.mls.faults, mark, release).map_err(
+                |failed| match failed {
+                    CommitFailed::Undone(e) => self.failed(e),
+                    CommitFailed::Unknown(e) => {
+                        self.mls.faults.note(&e);
+                        self.unknown.set(true);
+                        Error::OutcomeUnknown
+                    }
+                },
+            )?;
+        } else {
+            release().map_err(|e| self.failed(e))?;
+        }
         self.depth.set(self.depth.get().saturating_sub(1));
         // Committed, whatever becomes of the cache: a failure here isn't the
         // commit's, and the next transaction's end tries again.
@@ -2705,6 +2748,112 @@ mod tests {
         ));
         assert!(!premigration_path(&path).exists());
         assert_eq!(files.copies.get(), 0);
+    }
+
+    /// A step over the store that writes `k`, whose commit goes as `fault`
+    /// says.
+    fn put_with(store: &SqliteStore, fault: &'static str, v: &[u8]) -> Result<()> {
+        use super::sealed::Backend as _;
+
+        store
+            .faults()
+            .unwrap()
+            .fail(fault, rusqlite::ffi::SQLITE_IOERR);
+        let put = crate::journal::Tx::begin(store).and_then(|tx| {
+            store.put_record(b"k", Some(v))?;
+            tx.commit()
+        });
+        store.faults().unwrap().heal();
+        put
+    }
+
+    /// The browser's store asks what became of a commit that failed: a saved
+    /// one is done, one that isn't fails, and the store goes on either way.
+    #[test]
+    fn a_vfs_store_tells_a_saved_commit_from_a_failed_one() {
+        use super::sealed::Backend as _;
+        use crate::commit_check::{COMMIT, COMMIT_SAVED};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (k, path, files) = (key("asks"), db(&dir), DiskFiles::default());
+        let open = || SqliteStore::open_in("unix", name(&path), &k, &files).unwrap();
+        let store = open();
+        for round in 0..3u8 {
+            assert_eq!(put_with(&store, COMMIT_SAVED, &[round, 1]), Ok(()));
+            assert_eq!(store.get_record(b"k").unwrap().unwrap(), [round, 1]);
+            let failed = put_with(&store, COMMIT, &[round, 2]);
+            assert!(matches!(failed, Err(Error::Storage(_))), "{failed:?}");
+            assert_eq!(store.get_record(b"k").unwrap().unwrap(), [round, 1]);
+        }
+        drop(store);
+        assert_eq!(open().get_record(b"k").unwrap().unwrap(), [2, 1]);
+    }
+
+    /// If the database can't say, the caller hears that and nothing else,
+    /// and the store takes no further transaction until it is opened again.
+    #[test]
+    fn a_vfs_store_that_cant_say_takes_no_further_step() {
+        use super::sealed::Backend as _;
+        use crate::commit_check::COMMIT_UNREADABLE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (k, path, files) = (key("cant-say"), db(&dir), DiskFiles::default());
+        let open = || SqliteStore::open_in("unix", name(&path), &k, &files).unwrap();
+        let store = open();
+        let unknown = put_with(&store, COMMIT_UNREADABLE, b"1");
+        assert_eq!(unknown, Err(Error::OutcomeUnknown));
+        assert_eq!(store.faults().unwrap().outages(), 1, "it counts as one");
+        assert_eq!(store.begin(), Err(Error::OutcomeUnknown));
+        assert_eq!(store.begin(), Err(Error::OutcomeUnknown), "for good");
+        drop(store);
+        let store = open();
+        assert_eq!(store.get_record(b"k").unwrap().unwrap(), b"1");
+        store.begin().unwrap();
+        store.commit().unwrap();
+    }
+
+    /// Only a transaction that wrote, in the browser's store, marks it: one
+    /// that only reads, and any in a native store, writes nothing for it.
+    #[test]
+    fn only_a_vfs_store_marks_what_it_wrote() {
+        use super::sealed::Backend as _;
+
+        let mark = |s: &SqliteStore| -> i32 {
+            s.conn()
+                .query_row("PRAGMA application_id", [], |r| r.get(0))
+                .unwrap()
+        };
+        let step = |s: &SqliteStore, write: bool| {
+            s.begin().unwrap();
+            s.begin().unwrap();
+            s.get_record(b"k").unwrap();
+            if write {
+                s.put_record(b"k", Some(b"v")).unwrap();
+            }
+            s.commit().unwrap();
+            s.commit().unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (k, path, files) = (key("marks"), db(&dir), DiskFiles::default());
+        let store = SqliteStore::open_in("unix", name(&path), &k, &files).unwrap();
+        let before = mark(&store);
+        step(&store, false);
+        assert_eq!(mark(&store), before, "it wrote nothing");
+        step(&store, true);
+        assert_eq!(mark(&store), before + 1, "once, for both transactions");
+        step(&store, false);
+        assert_eq!(mark(&store), before + 1, "nor after one that wrote");
+        // The number wraps around.
+        store
+            .conn()
+            .execute_batch(&format!("PRAGMA application_id = {}", i32::MAX))
+            .unwrap();
+        step(&store, true);
+        assert_eq!(mark(&store), i32::MIN);
+        drop(store);
+        let native = SqliteStore::open(&path, &k).unwrap();
+        step(&native, true);
+        assert_eq!(mark(&native), i32::MIN);
     }
 
     /// A journal entry holding a decrypted event, consumed, then purged.

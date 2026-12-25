@@ -279,7 +279,11 @@ impl<S: Store> Drop for Tx<'_, S> {
 pub(crate) fn keeps_state(e: &Error) -> bool {
     !matches!(
         e,
-        Error::Storage(_) | Error::StorageKey | Error::Internal(_) | Error::Rng
+        Error::Storage(_)
+            | Error::OutcomeUnknown
+            | Error::StorageKey
+            | Error::Internal(_)
+            | Error::Rng
     )
 }
 
@@ -361,6 +365,7 @@ mod tests {
         ));
         assert!(keeps_state(&Error::MetaMismatch));
         assert!(!keeps_state(&Error::Storage(String::new())));
+        assert!(!keeps_state(&Error::OutcomeUnknown));
     }
 
     #[test]

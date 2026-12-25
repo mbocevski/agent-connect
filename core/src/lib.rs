@@ -36,6 +36,8 @@
 
 pub mod build;
 pub mod clock;
+#[cfg(feature = "sqlite")]
+pub mod commit_check;
 pub mod db;
 pub mod encoding;
 mod error;

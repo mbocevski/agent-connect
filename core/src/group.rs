@@ -390,7 +390,7 @@ impl<S: Store> Client<S> {
             return out;
         }
         match out {
-            Err(e @ (Error::Storage(_) | Error::StorageKey)) => Err(e),
+            Err(e @ (Error::Storage(_) | Error::OutcomeUnknown | Error::StorageKey)) => Err(e),
             _ => Err(Error::Storage(
                 "the store failed while the message was processed".into(),
             )),
@@ -571,7 +571,7 @@ impl<S: Store> Client<S> {
             .build(&self.provider, &self.signer(), self.credential())
             .map_err(mls)?;
         tx.commit()?;
-        Ok(Group { mls })
+        Ok(Group::of(mls))
     }
 
     /// Loads a group from storage.
@@ -583,7 +583,7 @@ impl<S: Store> Client<S> {
         Ok(
             MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
                 .map_err(storage)?
-                .map(|mls| Group { mls }),
+                .map(Group::of),
         )
     }
 
@@ -1412,9 +1412,7 @@ impl<S: Store> Client<S> {
                 let epoch = staged.group_context().epoch();
                 self.make_room_for(r, &ctx.meta.created_by, &inviter, (&gid, epoch))?;
             }
-            let mut group = Group {
-                mls: staged.into_group(&self.provider).map_err(mls)?,
-            };
+            let mut group = Group::of(staged.into_group(&self.provider).map_err(mls)?);
             self.fail("join.after_stage")?;
             let checked = group.check_all_leaves(&ctx.policy).and_then(|()| {
                 if let Joining::Knock { expected, .. } = joining {
@@ -1695,6 +1693,9 @@ impl WelcomeWrap<'_> {
 /// An MLS group (one conversation).
 pub struct Group {
     mls: MlsGroup,
+    /// It may be ahead of the store, which couldn't be read after a step was
+    /// undone: it is loaded again before its next step ([`Group::reload`]).
+    ahead: bool,
 }
 
 impl fmt::Debug for Group {
@@ -1912,6 +1913,10 @@ macro_rules! commit {
 }
 
 impl Group {
+    fn of(mls: MlsGroup) -> Self {
+        Self { mls, ahead: false }
+    }
+
     /// Commits `Add` for a verified joiner and wraps the Welcome
     /// (SPEC §6.2 steps 4–6). With `switch_floor`, a group growing past two
     /// identities also moves from `free` to `mention` in the same commit
@@ -2440,6 +2445,9 @@ impl Group {
     ) -> Result<T> {
         client.begin_step();
         let tx = Tx::begin(client.store())?;
+        if self.ahead {
+            self.reload(client)?;
+        }
         let out = client.settled(f(self));
         let commit = match &out {
             Ok(_) => true,
@@ -2461,11 +2469,13 @@ impl Group {
     }
 
     fn reload<S: Store>(&mut self, client: &Client<S>) -> Result<()> {
+        self.ahead = true;
         if let Some(mls) =
             MlsGroup::load(client.provider.storage(), self.mls.group_id()).map_err(storage)?
         {
             self.mls = mls;
         }
+        self.ahead = false;
         Ok(())
     }
 
@@ -4030,6 +4040,8 @@ fn delete_mls_group<S: Store>(client: &Client<S>, mls: &mut MlsGroup) -> Result<
     client.store().delete_group_mls_rows(&group_id)
 }
 
+#[cfg(all(test, feature = "sqlite"))]
+mod commit_check_tests;
 #[cfg(test)]
 mod add_lifetime_tests;
 #[cfg(test)]

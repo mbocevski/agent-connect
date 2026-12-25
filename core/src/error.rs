@@ -184,6 +184,11 @@ pub enum Error {
     /// An error reported by the storage backend.
     #[error("storage error: {0}")]
     Storage(String),
+    /// A commit reported an error, and the store can't say whether it was
+    /// saved. The store takes no further transaction: what is in memory may
+    /// differ from it, so it has to be opened again.
+    #[error("the store can't say whether the last step was saved: open it again")]
+    OutcomeUnknown,
     /// The database key doesn't decrypt the store: a wrong key, or a file
     /// that isn't an encrypted AgentConnect store.
     #[error("wrong database key, or not an encrypted store")]
@@ -386,7 +391,11 @@ impl Error {
             Self::Duplicate => K::Duplicate,
             Self::SenderMismatch => K::SenderMismatch,
             Self::OwnCommitLost => K::OwnCommitLost,
-            Self::Storage(_) | Self::StorageKey | Self::Rng | Self::Internal(_) => K::Transient,
+            Self::Storage(_)
+            | Self::OutcomeUnknown
+            | Self::StorageKey
+            | Self::Rng
+            | Self::Internal(_) => K::Transient,
             _ => K::Other,
         }
     }
@@ -417,6 +426,7 @@ mod tests {
             (Error::SenderMismatch, K::SenderMismatch),
             (Error::OwnCommitLost, K::OwnCommitLost),
             (Error::Storage("x".into()), K::Transient),
+            (Error::OutcomeUnknown, K::Transient),
             (Error::StorageKey, K::Transient),
             (Error::Rng, K::Transient),
             (Error::Internal("x"), K::Transient),

@@ -1265,7 +1265,7 @@ fn group_with_policy_bytes(owner: C, policy: &[u8]) -> Members {
         .unwrap();
     Members {
         cs: vec![owner],
-        gs: vec![Group { mls }],
+        gs: vec![Group::of(mls)],
         forked: BTreeSet::new(),
     }
 }
