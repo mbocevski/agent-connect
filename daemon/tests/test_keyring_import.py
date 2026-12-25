@@ -22,9 +22,14 @@ import pytest
 import agentconnect_core as ac
 from agentconnect.keystore import FileKeystore
 
-pytestmark = pytest.mark.skipif(
-    "AC_KEYRING_TEST" not in os.environ, reason="needs a keyring made for the test"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        "AC_KEYRING_TEST" not in os.environ, reason="needs a keyring made for the test"
+    ),
+    # Each test starts up to six programs one after another, and one limit
+    # covers them all: on a slow macOS runner that passes the usual 10 s.
+    pytest.mark.timeout(60),
+]
 
 _NO_BUS = "unix:path=/nonexistent/bus"
 _CLI = "from agentconnect.cli import app; app()"
