@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use agentconnect_runtime::groups::{
     CoreRefusal, Followup, FollowupHost, GroupError, HandOverHost, InviteHost, InviteRevokeHost,
     LeaveTimeoutHost, MemberHost, MismatchHost, PolicyCommit, PolicyHost, Revoked, after_commit,
-    check_leaves, follow_policy, leave_timeout, on_leave_proposed, on_removed, refresh,
-    sas_mismatch, trust_state,
+    check_leaves, follow_policy, forget_leaves, leave_timeout, on_leave_proposed, on_removed,
+    refresh, sas_mismatch, trust_state,
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::BoxFuture;
@@ -960,5 +960,76 @@ fn an_admin_a_commit_brought_back_is_cleaned_up() {
             (expected.clone(), expected.is_some()),
             "{what}"
         );
+    }
+}
+
+/// Another member commits a pending leave first; this instance's turn is the
+/// second. The leaver was seen leaving long ago. Removed and back before any
+/// other look at the leaves, its next leave waits a whole turn. Without its
+/// removal, a leave proposed again in a later epoch keeps its time, and is
+/// committed now. Another member's time stays either way.
+#[test]
+fn a_leaver_that_was_removed_and_came_back_waits_its_turns_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-group-leaves.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["case"])
+        .find(|c| c["op"] == "check_leaves" && c["out_of_sync"] == false)
+        .unwrap()
+        .clone();
+    let group = case["group_id"].as_str().unwrap().to_owned();
+    let key = format!("leave_seen/{group}");
+    let leaf = |who: &str, mailbox: &str, index: i64| json!({"identity": who, "instance_id_hex": "00", "mailbox_id": mailbox, "leaf_index": index});
+    let dave = leaf("ac:v0:dave", "m2", 2);
+    let carol = leaf("ac:v0:carol", "m3", 3);
+    case["epoch"] = json!(5);
+    case["now"] = json!(START);
+    case["leaves"] = json!([
+        leaf("ac:v0:bob", "m0", 0),
+        leaf(ME, MAILBOX, 1),
+        dave,
+        carol
+    ]);
+    case["pending_leaves"] = json!([2]);
+    case["outbox"] = json!([]);
+    let (long_ago, carols) = (START - 600, START - 5);
+    let record = |epoch: i64, first: &str| format!(r#"{{"epoch": {epoch}, "first": {{{first}}}}}"#);
+    let before = record(3, &format!(r#""m2": {long_ago}, "m3": {carols}"#));
+    case["kv"] = json!({ key.as_str(): before });
+
+    for (what, removed, first, commits) in [
+        ("removed", json!([dave]), START, false),
+        ("still in the group", json!([]), long_ago, true),
+    ] {
+        let host = host_for(&case);
+        let summary = load(&json!({"epoch": 4, "added": [], "removed": removed}));
+        forget_leaves(&host, &group, &summary).unwrap();
+        // Back in the group, and leaving, when the leaves are looked at.
+        let due = check_leaves(&host, &group).unwrap();
+        assert_eq!(due, Some(START + 60), "{what}");
+        let queued = host
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("enqueue:commit:"));
+        assert_eq!(queued, commits, "{what}");
+        let kept = host.kv(&key).unwrap().unwrap();
+        let kept: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept["first"], json!({"m2": first, "m3": carols}), "{what}");
+    }
+    // Nobody's left: the record is empty. One that can't be read stays.
+    let host = host_for(&case);
+    let both = load(&json!({"epoch": 4, "removed": [dave, carol]}));
+    forget_leaves(&host, &group, &both).unwrap();
+    assert_eq!(host.kv(&key).unwrap().as_deref(), Some(""));
+    for damaged in ["", "{", "[]", r#"{"first": 7}"#] {
+        case["kv"] = json!({ key.as_str(): damaged });
+        let host = host_for(&case);
+        forget_leaves(&host, &group, &both).unwrap();
+        assert_eq!(host.kv(&key).unwrap().as_deref(), Some(damaged));
     }
 }

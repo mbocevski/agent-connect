@@ -480,7 +480,8 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
    it, the next member commits it, then the one after that, a minute apart.
    Another commit ends the proposal, and the leaver proposes again; that is
    the same leave, and the wait goes on. So committing often no longer restarts
-   the wait. A member that commits without a pause can still hold a leave up
+   the wait. Once the member is out, its next leave after it came back is a new
+   one, with a new wait. A member that commits without a pause can still hold a leave up
    while it does so. Which leaves are pending comes from the MLS
    state, so a member that restarts still commits them. A member that has
    asked to leave itself never commits them, and neither does a member
