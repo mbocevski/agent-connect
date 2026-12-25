@@ -10,7 +10,7 @@ import os
 import secrets
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -28,9 +28,16 @@ from agentconnect.config import Config, ConfigError, ConfigSource, config_from_t
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLock
 from agentconnect.mcp import StdioFds, ToolError, claim_stdio, default_data_dir
-from agentconnect.mcp.backend import AttachBackend, OwnerGoneError, Pulled, segment
+from agentconnect.mcp.backend import (
+    AttachBackend,
+    Backend,
+    HostBackend,
+    OwnerGoneError,
+    Pulled,
+    segment,
+)
 from agentconnect.mcp.server import LineReader, call_tool, mcp_tools
-from agentconnect.mcp.session import Session
+from agentconnect.mcp.session import REPEATABLE, Session
 from agentconnect.mcp.tools import BY_NAME, TOOLS, check_args, message_view
 from agentconnect.payloads import LEASE_SECS
 from agentconnect.runtime import Runtime
@@ -343,6 +350,120 @@ async def test_a_lost_owner_is_reattached_or_reported(owned: Path) -> None:
         await s.groups()
     assert e.value.code == "not_running"
     await s.close()
+    await s.close()
+
+
+#: Every call that may change something, with its arguments: none is safe to
+#: repeat once it may have been sent.
+EFFECTS: dict[str, Callable[[Session], Awaitable[Any]]] = {
+    "create_group": lambda s: s.create_group("n", "p"),
+    "create_invite": lambda s: s.create_invite("g", 1, 60),
+    "accept": lambda s: s.accept("https://x/#y", None),
+    "send": lambda s: s.send("g", "hi", ["*"], None),
+    "leave": lambda s: s.leave("g"),
+    "knock": lambda s: s.knock(
+        "d/a/n", listing_sha256=None, display_name=None, note=None, domain_check=None
+    ),
+}
+
+
+def test_every_call_is_either_safe_to_repeat_or_has_effects() -> None:
+    calls = {n for n in vars(Backend) if not n.startswith("_")}
+    assert calls - {"mode", "ack", "release", "close"} == REPEATABLE | EFFECTS.keys()
+
+
+async def attached_to_one_that_ends(
+    data: Path, owner: Owner, monkeypatch: pytest.MonkeyPatch, why: str
+) -> Session:
+    """A session attached to a runtime that has ended since, and what it gets
+    when it connects again: the daemon isn't back, a takeover is refused, or
+    one fails as nobody expected."""
+    lock = DataDirLock(data, "daemon" if why == "not_running" else "mcp")
+    (data / API_TOKEN_FILE).write_text("agent-token\n", encoding="ascii")
+    relay = "wss://relay.invalid" if why == "unexpected" else ""
+    config = Config(relay_url=relay, relay_host="", data_dir=data)
+    source = ConfigSource({}, data / "config.toml", root_owned=False, environ={})
+    s = Session(config, FakeClock(), source=source, transport=httpx.MockTransport(owner.handle))
+
+    async def start(*_args: Any, **_kw: Any) -> None:
+        raise RuntimeError("a database didn't open")
+
+    monkeypatch.setattr(HostBackend, "start", start)
+    await s.open()
+    lock.release()
+    return s
+
+
+@pytest.mark.parametrize("why", ["not_running", "bad_config", "unexpected"])
+@pytest.mark.parametrize("op", EFFECTS)
+async def test_a_call_that_may_have_happened_says_so_whatever_follows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, why: str
+) -> None:
+    """The runtime ends with the request made, and there is none to connect
+    to: the agent must not take the call for one that never happened."""
+    owner = Owner()
+    s = await attached_to_one_that_ends(tmp_path / "data", owner, monkeypatch, why)
+    owner.fail = [httpx.ReadError]
+    with pytest.raises(ToolError, match="may or may not have happened") as e:
+        await EFFECTS[op](s)
+    assert e.value.code == "interrupted"
+    assert "retry" not in str(e.value)
+    # Why there is no runtime, for the human: what is known of it.
+    reason = {
+        "not_running": "the daemon runtime that owns",
+        "bad_config": "no relay is configured",
+        "unexpected": "RuntimeError",
+    }[why]
+    assert reason in str(e.value)
+    assert "a database didn't open" not in str(e.value)
+    assert len(owner.requests) == 1, "not made again"
+    await s.close()
+
+
+@pytest.mark.parametrize("why", ["not_running", "bad_config"])
+@pytest.mark.parametrize("op", [*EFFECTS, "groups"])
+async def test_a_call_that_was_never_made_is_refused_plainly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, why: str
+) -> None:
+    owner = Owner()
+    s = await attached_to_one_that_ends(tmp_path / "data", owner, monkeypatch, why)
+    owner.fail = [httpx.ConnectError]
+    with pytest.raises(ToolError) as e:
+        await (s.groups() if op == "groups" else EFFECTS[op](s))
+    assert e.value.code == why
+    assert "may or may not" not in str(e.value)
+    await s.close()
+
+
+async def test_a_call_safe_to_repeat_gets_the_plain_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Made or not, it changed nothing."""
+    owner = Owner()
+    s = await attached_to_one_that_ends(tmp_path / "data", owner, monkeypatch, "not_running")
+    owner.fail = [httpx.ReadError]
+    with pytest.raises(ToolError) as e:
+        await s.groups()
+    assert e.value.code == "not_running"
+    await s.close()
+
+
+@pytest.mark.parametrize("op", EFFECTS)
+async def test_a_second_try_that_may_have_happened_says_so(owned: Path, op: str) -> None:
+    """The first try never reached the runtime; the second, on a new
+    connection, may have. Lost before it was made, it is refused plainly."""
+    owner = Owner()
+    s = session_for(owned, owner)
+    await s.open()
+    owner.fail = [httpx.ConnectError, httpx.ReadError]
+    with pytest.raises(ToolError, match="may or may not have happened") as e:
+        await EFFECTS[op](s)
+    assert e.value.code == "interrupted"
+    owner.fail = [httpx.ConnectError, httpx.ConnectError]
+    with pytest.raises(ToolError) as e:
+        await EFFECTS[op](s)
+    assert e.value.code == "not_running"
+    assert "path" in await EFFECTS[op](s)  # the next call connects again
     await s.close()
 
 
