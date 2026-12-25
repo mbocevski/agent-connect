@@ -373,6 +373,47 @@ fn a_bad_message_is_still_acked_at_once() {
     assert_eq!(w.state("m-bad"), None);
 }
 
+/// What a refused message leaves behind is recorded before its ack: a commit
+/// refused while the runtime's database can't be written waits, and marks
+/// the group out of sync once it can, with one event however often it came.
+#[test]
+fn a_refused_commit_is_acked_only_once_its_mark_is_kept() {
+    let mut w = world();
+    let mut bad = w.commit("c-bad");
+    let ct = bad["env"]["ct"].as_str().unwrap().to_owned();
+    let mut raw = agentconnect_core::encoding::b64_decode(&ct, "ct").unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    bad["env"]["ct"] = json!(b64(&raw));
+    let databases = w.node.databases().unwrap();
+    databases.store().faults().fail("execute", FULL);
+    w.take(&bad);
+    assert_eq!(w.node.acks_sent(), 0, "nothing of it is recorded");
+    w.heal();
+    assert!(w.in_sync());
+    w.take(&bad);
+    assert_eq!((w.node.acks_sent(), w.in_sync()), (1, false));
+    w.take(&bad);
+    let events = w.rows("SELECT 1 FROM events WHERE type = 'out_of_sync'");
+    assert_eq!((w.node.acks_sent(), events.len()), (2, 1));
+}
+
+/// The same for a message the relay delivered under another sender: the
+/// human's warning about it is recorded before the ack.
+#[test]
+fn a_message_under_a_wrong_sender_is_acked_only_once_its_warning_is_kept() {
+    let mut w = world();
+    let mut wrong = w.message("m-1");
+    wrong["env"]["sender"] = json!(w.cat.client.instance().mailbox_id());
+    let databases = w.node.databases().unwrap();
+    databases.store().faults().fail("execute", FULL);
+    w.take(&wrong);
+    assert_eq!(w.node.acks_sent(), 0);
+    w.heal();
+    w.take(&wrong);
+    let events = w.rows("SELECT 1 FROM events WHERE type = 'relay_misbehaviour'");
+    assert_eq!((w.node.acks_sent(), events.len()), (1, 1));
+}
+
 /// The human hears of an outage once, whatever the number of messages and
 /// connections it lasts for, and again of the next one.
 #[test]

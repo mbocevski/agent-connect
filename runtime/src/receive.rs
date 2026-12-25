@@ -514,8 +514,9 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
     let gid = b64_decode(group_id, "group_id").unwrap_or_default();
     let msg_id = text(env, "msg_id").unwrap_or_default();
     let dropped = |reason: &'static str, cause: String| async move {
+        g.misbehaving(group_id, reason, &cause).await?;
         g.ack(msg_id).await;
-        g.misbehaving(group_id, reason, &cause).await
+        Ok(())
     };
     let flag = |flagged: bool| async move {
         if flagged {
@@ -583,8 +584,9 @@ pub async fn on_group_message<G: Grouping + ?Sized>(
                 Ok(event) => g.finish(env, event).await,
                 Err(refusal) => match refused(refusal.kind.as_deref(), group_id, group_epoch) {
                     Refused::SenderMismatch { cause } => {
+                        g.misbehaving(group_id, "sender_mismatch", &cause).await?;
                         g.ack(msg_id).await;
-                        g.misbehaving(group_id, "sender_mismatch", &cause).await
+                        Ok(())
                     }
                     Refused::Rejected => g.rejected(group_id, env, &refusal).await,
                 },

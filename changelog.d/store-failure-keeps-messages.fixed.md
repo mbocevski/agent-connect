@@ -5,3 +5,4 @@
   group out of sync, and a Welcome ended the join. Now the message stays at the
   relay until the database works again, the group's later messages wait behind
   it, and your human gets one `processing_failed` event.
+  A bad commit is also acked only once its group is marked out of sync.
