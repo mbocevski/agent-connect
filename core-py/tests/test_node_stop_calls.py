@@ -268,6 +268,19 @@ async def test_a_stop_cancelled_at_once_still_ends_the_calls(
         _interrupted(call)
 
 
+async def _overdue(host: Host, stopping: asyncio.Future[None]) -> None:
+    """Move the test's clock on, a second at a time, until the stop is given
+    up on: not before ten of them. The watch runs on another thread, so how
+    many more pass until it is seen depends on the machine."""
+    passed = 0
+    async with asyncio.timeout(PROMPT_SECS):
+        while not stopping.done():
+            host.node._advance_for_testing(1)
+            passed += 1
+            await asyncio.sleep(0)
+    assert passed >= 10
+
+
 async def _ended(host: Host) -> None:
     """An overdue stop has ended by itself."""
     async with asyncio.timeout(PROMPT_SECS):
@@ -291,13 +304,7 @@ async def test_a_stop_that_blocks_its_own_thread_says_so(
     try:
         stopping = asyncio.ensure_future(host.node.stop())
         await asyncio.to_thread(_until_it_waits)
-        passed = 0
-        while not stopping.done():
-            assert passed < 1_000
-            host.node._advance_for_testing(1)
-            passed += 1
-            await asyncio.sleep(0)
-        assert passed >= 10
+        await _overdue(host, stopping)
         with pytest.raises(ac.StopOverdueError, match=r"for a test's gate; .* locked"):
             await stopping
         with pytest.raises(ac.DataDirLockedError):
@@ -322,13 +329,7 @@ async def test_a_stop_that_takes_far_too_long_says_so_and_keeps_the_directory_lo
     await asyncio.to_thread(_until_it_waits)
     try:
         stopping = asyncio.ensure_future(host.node.stop())
-        passed = 0
-        while not stopping.done():
-            assert passed < 1_000
-            host.node._advance_for_testing(1)
-            passed += 1
-            await asyncio.sleep(0)
-        assert passed >= 10
+        await _overdue(host, stopping)
         with pytest.raises(ac.StopOverdueError, match=r"for the host's calls; .* locked"):
             await stopping
         with pytest.raises(ac.StopOverdueError, match="the host's calls"):  # another caller's
