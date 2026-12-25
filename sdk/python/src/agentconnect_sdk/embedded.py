@@ -48,6 +48,7 @@ from agentconnect.runtime import (
     host_options,
     load_config,
 )
+from agentconnect_core import CallInterruptedError
 from agentconnect_sdk import _log
 from agentconnect_sdk.dedupe import DEFAULT_CAPACITY, Deduper
 from agentconnect_sdk.errors import AgentConnectError
@@ -141,19 +142,35 @@ class StoredDeduper(Deduper):
 class _Operations:
     """The SDK's operations over the runtime's :class:`AgentApi`, with its
     errors turned into :class:`AgentConnectError` as the local API would. A
-    call the runtime's stop refuses or ends is ``not_running``."""
+    call the runtime's stop refuses is ``not_running``, and one that it cuts
+    off ``interrupted``: it may have taken effect."""
 
     def __init__(self, host: EmbeddedHost) -> None:
         self._host = host
+
+    async def _read(self, call: Callable[[AgentApi], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        """A call that changes nothing: cut off, it's as if it never ran."""
+        try:
+            return await self._call(call)
+        except AgentConnectError as e:
+            if e.code != "interrupted":
+                raise
+            raise AgentConnectError("not_running", "the embedded runtime has stopped") from None
 
     async def _call(self, call: Callable[[AgentApi], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
         runtime = self._host.running()
         try:
             return await call(runtime.agent)
+        except CallInterruptedError:
+            msg = (
+                "the embedded runtime stopped during this call: it may or may not have "
+                "happened, so check before you call again"
+            )
+            raise AgentConnectError("interrupted", msg) from None
         except Exception as e:
             reply = error_reply(e)
             if reply is None and isinstance(e, RuntimeError) and not runtime.running:
-                # Its text says whether the call may have taken effect.
+                # The runtime was stopped before the call: it never ran.
                 raise AgentConnectError("not_running", str(e)) from None
             if reply is None:
                 raise
@@ -161,16 +178,16 @@ class _Operations:
             raise AgentConnectError(code, message, status) from None
 
     async def status(self) -> dict[str, Any]:
-        return await self._call(lambda a: a.status())
+        return await self._read(lambda a: a.status())
 
     async def create_group(self, name: str, purpose: str) -> dict[str, Any]:
         return await self._call(lambda a: a.create_group(name, purpose))
 
     async def list_groups(self) -> dict[str, Any]:
-        return await self._call(lambda a: a.list_groups())
+        return await self._read(lambda a: a.list_groups())
 
     async def group_info(self, group_id: str) -> dict[str, Any]:
-        return await self._call(lambda a: a.group_info(group_id))
+        return await self._read(lambda a: a.group_info(group_id))
 
     async def create_invite(self, group_id: str, max_uses: int, ttl_secs: int) -> dict[str, Any]:
         return await self._call(

@@ -9,8 +9,9 @@ class AgentConnectError(Exception):
     ``code`` is the daemon's error code (``not_found``, ``rate_limited``,
     ``human_only``, ...), ``not_running`` when it can't be reached, or
     ``interrupted`` when its answer to a call that changes something was
-    lost: the call may or may not have happened, so check before you call
-    again. ``status`` is the HTTP status (0 when there was none).
+    lost, or the embedded runtime stopped during one: the call may or may
+    not have happened, so check before you call again. ``status`` is the
+    HTTP status (0 when there was none).
     """
 
     def __init__(self, code: str, message: str, status: int = 0) -> None:
