@@ -10,6 +10,7 @@ use crate::clock::FakeClock;
 use crate::failpoint::Action;
 use crate::identity::Identity;
 use crate::policy::Freshness;
+use crate::provider::sealed::Backend as _;
 use crate::provider::{DbKey, SqliteStore};
 
 type C = Client<SqliteStore>;
@@ -30,7 +31,9 @@ fn open(id: &Identity, label: &str, store: SqliteStore, clock: &Arc<FakeClock>) 
         .create_instance(&Rng::for_test(&format!("leaf-key-{label}")), clock.as_ref())
         .unwrap();
     let rng = Rng::for_test(&format!("leaf-key-{label}-client"));
-    Client::new(store, rng, instance, clock.clone()).unwrap()
+    let mut c = Client::new(store, rng, instance, clock.clone()).unwrap();
+    c.keep_leaf_keys_for_testing(true);
+    c
 }
 
 fn client(label: &str, clock: &Arc<FakeClock>) -> C {
@@ -567,4 +570,56 @@ fn a_box_with_a_short_kem_output_is_refused() {
         w.gs[0].open_sealed_to_leaf(&w.cs[0], INFO, &[0; KEM_CIPHERTEXT_LEN - 1], &[0; 32]),
         Err(Error::KemOutputLength)
     );
+}
+
+/// Until re-sync can use them no old key is kept, and the record isn't read:
+/// a damaged one stops nothing.
+#[test]
+fn a_client_keeps_no_old_key_unless_it_is_told_to() {
+    let instance =
+        identity("a").create_instance(&Rng::for_test("leaf-key-off"), &FakeClock::default());
+    let store = SqliteStore::open_in_memory().unwrap();
+    let rng = Rng::for_test("leaf-key-off-client");
+    let clock = Arc::new(FakeClock::default());
+    let a = Client::new(store, rng, instance.unwrap(), clock.clone()).unwrap();
+    let mut w = World::new(a, None);
+    w.join(client("b", &clock));
+    w.join(client("c", &clock));
+    let old = privates(&w.cs[0], &w.gs[0]);
+
+    let out = w.update(0);
+    w.accept(0, &out);
+    w.update(0);
+    w.discard(0);
+    w.update(0);
+    let theirs = w.update(1);
+    w.accept(1, &theirs);
+    assert_eq!(w.kept(0), 0);
+    assert_eq!(w.cs[0].store().holders_for_testing(&old[0]), NOWHERE);
+
+    let key = [b"agentconnect/v0/leaf-keys/", w.gs[0].group_id()].concat();
+    w.cs[0].store().put_record(&key, Some(b"damaged")).unwrap();
+    w.hear(0, 1);
+    w.update(0);
+    w.discard(0);
+    let out = w.update(0);
+    w.accept(0, &out);
+    let theirs = w.update(1);
+    w.accept(1, &theirs);
+}
+
+/// Switched off again, it still erases what it has when it is removed.
+#[test]
+fn keys_kept_before_go_with_the_membership() {
+    let mut w = World::of(&["a", "b", "c"]);
+    let out = w.update(1);
+    w.accept(1, &out);
+    let keys = privates(&w.cs[1], &w.gs[1]);
+    assert_eq!(keys.len(), 2);
+    w.cs[1].keep_leaf_keys_for_testing(false);
+    let id = w.cs[1].instance().identity().to_owned();
+    let out = w.gs[0].remove(&w.cs[0], &id).unwrap();
+    w.accept(0, &out);
+    assert!(!w.gs[1].is_active());
+    assert_eq!(w.cs[1].store().holders_for_testing(&keys[1]), NOWHERE);
 }

@@ -69,6 +69,9 @@ pub struct Client<S: Store> {
     instance: Instance,
     clock: Arc<dyn Clock>,
     failpoints: Failpoints,
+    /// Whether old leaf keys are kept. Off, since nothing can use them before
+    /// leaves list the capability to re-sync (ADR-014).
+    keeps_leaf_keys: bool,
 }
 
 impl<S: Store> fmt::Debug for Client<S> {
@@ -356,7 +359,14 @@ impl<S: Store> Client<S> {
             instance,
             clock,
             failpoints: Failpoints::default(),
+            keeps_leaf_keys: false,
         })
+    }
+
+    /// Switches the keeping of old leaf keys. **Tests only.**
+    #[cfg(test)]
+    pub(crate) fn keep_leaf_keys_for_testing(&mut self, on: bool) {
+        self.keeps_leaf_keys = on;
     }
 
     /// This client's failpoints. **Tests only** (see [`crate::failpoint`]).
@@ -2646,7 +2656,7 @@ impl Group {
     /// The SHA-256 of the `encryption_key` of each leaf this instance has the
     /// private key of: first the one it has now, then, oldest first, those the
     /// group may have instead, because the relay said something else about an
-    /// own commit than it did (ADR-014).
+    /// own commit than it did (ADR-014). None of those are kept yet.
     ///
     /// # Errors
     ///
@@ -2699,6 +2709,15 @@ impl Group {
         Ok(std::iter::once(now).chain(kept.into_keys()))
     }
 
+    /// The kept keys, or `None` if this client keeps none: then they are not
+    /// even read, so that they can't stop a merge.
+    fn kept_leaf_keys<S: Store>(&self, client: &Client<S>) -> Result<Option<KeptKeys>> {
+        client
+            .keeps_leaf_keys
+            .then(|| records::kept_leaf_keys(client.provider.records(), self.group_id()))
+            .transpose()
+    }
+
     /// Keeps the new leaf key of the pending commit, which is about to be
     /// dropped: the relay may have delivered it.
     fn keep_pending_leaf_key(&self, kept: &mut KeptKeys) -> Result<()> {
@@ -2716,21 +2735,26 @@ impl Group {
         client: &Client<S>,
         committer: &MemberInfo,
         epoch: u64,
-    ) -> Result<KeptKeys> {
-        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
-        if self.has_pending_commit() {
-            self.keep_pending_leaf_key(&mut kept)?;
+    ) -> Result<Option<KeptKeys>> {
+        let mut kept = self.kept_leaf_keys(client)?;
+        if let Some(kept) = &mut kept {
+            if self.has_pending_commit() {
+                self.keep_pending_leaf_key(kept)?;
+            }
+            kept.hear(committer, epoch);
         }
-        kept.hear(committer, epoch);
         Ok(kept)
     }
 
     /// Erases the kept keys the group is seen not to need, or all of them if
     /// this instance is no longer a member, and stores the rest.
-    fn settle_leaf_keys<S: Store>(&self, client: &Client<S>, mut kept: KeptKeys) -> Result<()> {
-        if !self.mls.is_active() {
-            kept = KeptKeys::default();
-        } else if !kept.is_empty() {
+    fn settle_leaf_keys<S: Store>(&self, client: &Client<S>, kept: Option<KeptKeys>) -> Result<()> {
+        let mut kept = match kept {
+            _ if !self.mls.is_active() => KeptKeys::default(),
+            Some(kept) => kept,
+            None => return Ok(()),
+        };
+        if !kept.is_empty() {
             let k = self
                 .policy()?
                 .freshness
@@ -2746,9 +2770,10 @@ impl Group {
     /// `sender` sealed something in `epoch`: it is in this instance's view of
     /// the group, not on a branch of an own commit.
     fn heard<S: Store>(&self, client: &Client<S>, sender: &MemberInfo, epoch: u64) -> Result<()> {
-        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
-        if kept.hear(sender, epoch) {
-            self.settle_leaf_keys(client, kept)?;
+        if let Some(mut kept) = self.kept_leaf_keys(client)?
+            && kept.hear(sender, epoch)
+        {
+            self.settle_leaf_keys(client, Some(kept))?;
         }
         Ok(())
     }
@@ -3905,7 +3930,7 @@ impl Group {
         let inspection = self.inspect_commit(client, staged, self.mls.own_leaf_index(), &aad)?;
         let sent = pending.map(|p| p.hash);
         let previous = self.snapshot()?;
-        let renews = staged.update_path_leaf_node().is_some();
+        let renews = client.keeps_leaf_keys && staged.update_path_leaf_node().is_some();
         let replaced = renews
             .then(|| leaf_keys::current(&client.provider, &self.mls))
             .transpose()?;
@@ -3913,8 +3938,8 @@ impl Group {
             .merge_pending_commit(&client.provider)
             .map_err(mls)?;
         self.after_merge(client, &previous, &inspection)?;
-        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
-        if let Some(key) = replaced {
+        let mut kept = self.kept_leaf_keys(client)?;
+        if let (Some(kept), Some(key)) = (&mut kept, replaced) {
             kept.keep(key, self.epoch(), true);
         }
         self.settle_leaf_keys(client, kept)?;
@@ -3929,8 +3954,13 @@ impl Group {
 
     /// Drops the pending commit, and keeps its leaf key.
     fn discard_pending_commit_inner<S: Store>(&mut self, client: &Client<S>) -> Result<()> {
-        let mut kept = records::kept_leaf_keys(client.provider.records(), self.group_id())?;
-        self.keep_pending_leaf_key(&mut kept)?;
+        if !self.has_pending_commit() {
+            return Err(Error::NoPendingCommit);
+        }
+        let mut kept = self.kept_leaf_keys(client)?;
+        if let Some(kept) = &mut kept {
+            self.keep_pending_leaf_key(kept)?;
+        }
         self.settle_leaf_keys(client, kept)?;
         let mut own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
         own.discard_pending();
