@@ -546,6 +546,15 @@ CREATE TABLE IF NOT EXISTS sas_sent (
     at INTEGER NOT NULL,
     PRIMARY KEY (group_id, commitment)
 );
+CREATE TABLE IF NOT EXISTS sas_held (
+    group_id TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    commitment BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, peer, instance)
+);
 CREATE TABLE IF NOT EXISTS sas_warnings (
     group_id TEXT NOT NULL,
     peer TEXT NOT NULL,

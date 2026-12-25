@@ -299,17 +299,17 @@ async def test_a_newer_daemon_database_is_refused_untouched(page: Page) -> None:
     said = await in_worker(page, "opfsNewer", "member")
     assert said == {
         "refused": (
-            "the database was written by a newer AgentConnect (database schema 5; this "
-            "version knows 4): run the newer version, or restore the data directory from "
-            "before the upgrade"
+            "the database was written by a newer AgentConnect (database schema "
+            f"{SCHEMA_VERSION + 1}; this version knows {SCHEMA_VERSION}): run the newer "
+            "version, or restore the data directory from before the upgrade"
         ),
         "unchanged": True,
     }
 
 
 async def test_the_python_made_data_directory_opens_on_opfs(page: Page) -> None:
-    """testdata/data-dir, imported as it is: the daemon database at the
-    current version with its group, the MLS store migrated through its
+    """testdata/data-dir, imported as it is: the daemon database migrated to
+    the current version with its group, the MLS store migrated through its
     guarded copy, which is gone after."""
     fixture = REPO / "testdata" / "data-dir"
     meta = json.loads((REPO / "testdata" / "data-dir.json").read_text())
@@ -325,7 +325,7 @@ async def test_the_python_made_data_directory_opens_on_opfs(page: Page) -> None:
         ],
     )
     assert opened == {
-        "daemon_version": meta["schema_version"],
+        "daemon_version": SCHEMA_VERSION,
         "group": meta["group_id"],
         "copy_left": False,
     }

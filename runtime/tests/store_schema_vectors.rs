@@ -5,6 +5,9 @@
 //! rows and the same table rows; a newer file is refused and left as it was.
 //! Each case runs twice: on the native SQLCipher file, and on a storage that
 //! is only the `Storage` seam (in memory), as the browser's is.
+//!
+//! The recording is of version 4 and stays so. What later versions added
+//! ([`ADDED`]) is checked here and left out before a file is compared.
 
 use std::path::Path;
 
@@ -16,6 +19,13 @@ use agentconnect_runtime::platform::{
 use agentconnect_runtime::store::schema::{self, SCHEMA, SCHEMA_VERSION};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+/// The tables that versions after the recorded one added.
+const ADDED: [&str; 1] = ["sas_held"];
+
+/// The recorded cases' version, and how many versions came since.
+const RECORDED: i64 = 4;
+const SINCE: i64 = SCHEMA_VERSION - RECORDED;
 
 fn vectors() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-store-schema.json");
@@ -50,7 +60,8 @@ fn master<S: Storage>(db: &S) -> Vec<Vec<Value>> {
 /// What the file holds, as the generator's `_store_state` and `_against`
 /// read it: its schema as it differs from a new file's (`fresh`).
 fn state<S: Storage>(db: &S, fresh: &[Value]) -> Value {
-    let master = master(db);
+    let mut master = master(db);
+    master.retain(|r| !ADDED.iter().any(|t| r[2] == *t));
     let mut rows = serde_json::Map::new();
     for row in &master {
         let name = row[1].as_str().unwrap();
@@ -79,8 +90,11 @@ fn state<S: Storage>(db: &S, fresh: &[Value]) -> Value {
 #[test]
 fn the_schema_is_the_python_stores() {
     let v = vectors();
-    assert_eq!(SCHEMA, v["schema"].as_str().unwrap());
-    assert_eq!(SCHEMA_VERSION, v["version"].as_i64().unwrap());
+    let recorded: String = schema::statements()
+        .filter(|s| !ADDED.iter().any(|t| s.contains(&format!(" {t} ("))))
+        .collect();
+    assert_eq!(recorded, v["schema"].as_str().unwrap());
+    assert_eq!(v["version"], RECORDED);
 }
 
 /// Run each case on a storage `open` gives (once for its setup, once for
@@ -119,13 +133,30 @@ fn replay_cases<S: Storage>(
             db.transaction(|tx| tx.execute(sql.as_str().unwrap(), &[]).map(drop))
                 .unwrap();
         }
+        let mut after = case["after"].clone();
+        if case["refused"].is_null() {
+            after["user_version"] = json!(SCHEMA_VERSION);
+        } else {
+            // Newer than the version now, as it was than the recorded one.
+            let newer = after["user_version"].as_i64().unwrap() + SINCE;
+            after["user_version"] = json!(newer);
+            let set = format!("PRAGMA user_version = {newer}");
+            db.transaction(|tx| tx.execute(&set, &[]).map(drop))
+                .unwrap();
+        }
         match (schema::prepare(&db), &case["refused"]) {
-            (Ok(()), Value::Null) => {}
+            (Ok(()), Value::Null) => {
+                for table in ADDED {
+                    assert!(query(&db, &format!("SELECT * FROM {table}")).is_empty());
+                }
+            }
             (Err(e @ StorageError::UnknownSchema { found, known }), refused) => {
+                let was = |n: i64| format!("schema {n}; this version knows {}", n - 1);
                 let message = refused["message"].as_str().unwrap();
+                let message = &message.replace(&was(found - SINCE), &was(found));
                 assert_eq!(
-                    json!({"found": found, "known": known, "message": message}),
-                    *refused,
+                    (json!(found - SINCE), json!(known - SINCE)),
+                    (refused["found"].clone(), refused["known"].clone()),
                     "{name}"
                 );
                 // The Python's words after the file's path, which the
@@ -134,7 +165,7 @@ fn replay_cases<S: Storage>(
             }
             (got, want) => panic!("{name}: {got:?}, want {want}"),
         }
-        assert_eq!(state(&db, fresh), case["after"], "{name}");
+        assert_eq!(state(&db, fresh), after, "{name}");
     }
     assert!(ran > 0, "no case was replayed");
 }
@@ -185,7 +216,7 @@ fn any_storage_is_made_and_migrated_the_same() {
 #[test]
 fn the_schema_splits_into_its_statements() {
     let statements: Vec<&str> = schema::statements().collect();
-    assert_eq!(statements.len(), 74);
+    assert_eq!(statements.len(), 75);
     assert!(
         statements
             .iter()
@@ -261,7 +292,7 @@ fn a_version_2_file_gains_the_a2a_context_table_on_open() {
         ),
         vec![vec![json!("a2a_context")]]
     );
-    assert_eq!(schema::version(&db).unwrap(), 4);
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
 }
 
 /// A version-3 file's A2A context doesn't say which adapter kept it: the
@@ -295,5 +326,33 @@ fn a_version_3_files_a2a_context_is_made_again_with_its_adapter() {
     schema::prepare(&db).unwrap();
     assert_eq!(query(&db, made), fresh);
     assert!(query(&db, "SELECT seq FROM a2a_context").is_empty());
-    assert_eq!(schema::version(&db).unwrap(), 4);
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
+}
+
+/// A file at version 4, which 0.2.0 writes, gains the table of the held SAS
+/// commitments when it is opened, keeps what it held and is stamped. A
+/// version that knows 4 only then refuses it.
+#[test]
+fn a_version_4_file_gains_the_held_commitments_table_on_open() {
+    let made = "SELECT sql FROM sqlite_master WHERE tbl_name = 'sas_held' ORDER BY name";
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    let fresh = query(&db, made);
+    assert!(!fresh.is_empty());
+    db.transaction(|tx| {
+        tx.execute("DROP TABLE sas_held", &[])?;
+        tx.execute(
+            "INSERT INTO sas_warnings (group_id, peer, count) VALUES ('g', 'p', 1)",
+            &[],
+        )?;
+        tx.execute("PRAGMA user_version = 4", &[])
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(query(&db, made), fresh);
+    assert_eq!(
+        query(&db, "SELECT group_id, peer, count FROM sas_warnings"),
+        vec![vec![json!("g"), json!("p"), json!(1)]]
+    );
+    assert_eq!(schema::version(&db).unwrap(), 5);
 }

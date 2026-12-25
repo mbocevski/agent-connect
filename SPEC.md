@@ -2965,6 +2965,42 @@ replaces it), until 600 s after receipt or until X's epoch changes. Holding
 it sends nothing. X tells its human that Y wants to compare codes (§11.5),
 and only the human's own start answers it.
 
+X keeps held commitments in its encrypted store, so that a restart doesn't
+forget them: without its peer's commitment, X would take an honest reveal
+for one sent out of order. X writes a held commitment in the transaction
+that records its message as handled, and deletes it in the transaction that
+queues its reveal or ends the run paired with it. A restart ends no run in
+this sense: the commitment stays held. X stores a commitment that a waiting
+run pairs with in the same way. A reveal from the instance that sent a held
+commitment drops it, whatever the reveal answers: the commitment is spent.
+Such a reveal counts against the ceremony budget below.
+The age is measured on X's clock. If a commitment's time lies in the
+future, X sets it to the current time, once, and stores that.
+
+After each connect, X holds its own commitment back until it has handled
+the messages the relay had queued, for at most 60 s, so that a cancel or a
+commit among them normally counts first. If handling them takes longer, X
+sends its commitment all the same, and a cancel among them can come too
+late: X then reveals to a run that has ended, which gives X a warning and
+no code.
+
+Three limits are known:
+
+- **The clock.** If X's clock is set back, X can hold a commitment for
+  longer than 600 s, and pair with a run that has ended if the relay also
+  withholds or delays its cancel. That gives X a warning and no code.
+- **A start while offline.** If X restarts after its commitment reached Y
+  but before it hears that the relay took it, Y's reveal waits at the relay.
+  A run that X's human starts before X is connected again pairs with the
+  spent commitment. That gives X a warning and no code.
+- **A backup.** A store restored from a backup can hold a commitment that X
+  has answered since, and has lost the record of that answer. X can't tell.
+  Such a commitment can pair again only in the same epoch, within 600 s of
+  its receipt and when X's human starts a run. If X's clock was set back as
+  well, the 600 s don't hold. Each such run is one more try with a fresh
+  nonce, no better than any other. The count of warnings goes back with the
+  store as well.
+
 **Timeouts.**
 
 - A run that hasn't reached step 5 within 600 s of its start aborts
@@ -3380,6 +3416,11 @@ Implementations in this repository MUST have:
     instance ignored (the run still ends as a warning), and the cancels
     sent on a restart, on a timeout and when the peer's cancel ended the
     run;
+  - a commitment held over a restart: paired after it with no warning, also
+    when the restart came between pairing and reveal; not used when it was
+    cancelled, is 600 s old, was answered, is from an earlier epoch or its
+    sender has revealed; and a reveal whose commitment never arrived still
+    ends as `out_of_order`;
   - a member that certifies an instance under another member's
     `instance_id` doesn't use up that member's budget;
   - a commit of another member's leave that ends a run names that

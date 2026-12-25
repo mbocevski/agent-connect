@@ -21,6 +21,9 @@ use sha2::{Digest, Sha256};
 /// The fixture's database key: SHA-256 of this label. No key is committed.
 const DB_KEY_LABEL: &[u8] = b"agentconnect/test/data-dir-db-key";
 
+/// The version 0.2.0 writes: an older one is refused.
+const FIRST_KEPT: i64 = 4;
+
 fn testdata(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testdata")
@@ -49,14 +52,15 @@ fn text(v: &Value) -> SqlValue {
 }
 
 #[test]
-fn the_runtime_knows_the_python_stores_schema_version() {
+fn the_recorded_schema_version_is_the_runtimes() {
     let raw = std::fs::read_to_string(testdata("store-schema.json")).unwrap();
     let schema: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(schema["version"].as_i64(), Some(DAEMON_SCHEMA_VERSION));
-    assert_eq!(
-        expected()["schema_version"].as_i64(),
-        Some(DAEMON_SCHEMA_VERSION)
-    );
+    // The fixture stays at the version it was made at, and is migrated.
+    assert_eq!(expected()["schema_version"].as_i64(), Some(FIRST_KEPT));
+    let (dir, keys) = fixture();
+    let data = DataDir::open(dir.path(), &keys).unwrap();
+    assert_eq!(data.daemon.schema_version().unwrap(), DAEMON_SCHEMA_VERSION);
 }
 
 #[test]
@@ -163,7 +167,7 @@ fn it_migrates_an_older_daemon_database_and_refuses_a_newer_one() {
 /// short, which is finished (the test above).
 #[test]
 fn it_refuses_a_database_an_older_release_wrote_and_leaves_it() {
-    for found in 1..DAEMON_SCHEMA_VERSION {
+    for found in 1..FIRST_KEPT {
         let (dir, keys) = fixture();
         let data = DataDir::open(dir.path(), &keys).unwrap();
         data.daemon
