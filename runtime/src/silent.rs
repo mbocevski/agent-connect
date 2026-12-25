@@ -142,13 +142,18 @@ pub fn heard(tx: &mut dyn Tx, group_id: &str, mailbox: &str) -> Result<(), Stora
 }
 
 /// A `member_silent` to record, in the transaction that ended its watch.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Notice {
     /// The event's cause: the instance and its Add.
     pub cause: String,
     /// The event's data.
     pub data: Json,
 }
+
+crate::redact::redacting_debug!(Notice {
+    shown: [cause],
+    hidden: [data],
+});
 
 /// The instances whose time is up, each watched no more, and when the next
 /// one's is. Only for a node that is connected, caught up and in sync.

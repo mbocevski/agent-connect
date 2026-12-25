@@ -1303,7 +1303,7 @@ def test_events_say_what_a_silent_member_may_mean(fake: Fake) -> None:
     text = " ".join(line.strip() for line in lines[1:])
     assert f"You added {BOB}" in text
     assert "nothing has arrived from it yet" in text
-    assert "It may be offline" in text
+    assert "It may be offline, the relay may hold back what it sends" in text
     assert f"`agentconnect remove {GID} {BOB}`" in text
     assert "failed" not in text
 
