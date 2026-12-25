@@ -590,6 +590,41 @@ pub async fn storage_memory(name: String) -> Result<String, JsError> {
     .to_string())
 }
 
+/// A transaction rolled back `rounds` times over the memory VFS, by an error
+/// and by a step in it in turn, and the schema read after each: the first
+/// round that read it wrong, or null
+/// (`agentconnect_core::provider::drop_cached_pages`).
+#[wasm_bindgen(js_name = storageRollbacks)]
+pub fn storage_rollbacks(name: &str, rounds: u32) -> Result<Option<u32>, JsError> {
+    use agentconnect_core::DbKey;
+    use agentconnect_runtime::platform::{SqlCipherStorage, Storage as _, StorageError};
+
+    let key = DbKey::generate(&Rng::os().map_err(js)?).map_err(js)?;
+    let db = SqlCipherStorage::create_in(crate::storage::MEMORY_VFS, name, &key).map_err(js)?;
+    db.execute_batch("CREATE TABLE t (v)").map_err(js)?;
+    for round in 0..rounds {
+        let step = round % 2 == 1;
+        let undone = db.transaction(|tx| {
+            tx.execute("SAVEPOINT step", &[])?;
+            // New pages, so page 1 is written and rolled back.
+            tx.execute("INSERT INTO t VALUES (zeroblob(5000))", &[])?;
+            if !step {
+                return Err(StorageError::Aborted("undone".into()));
+            }
+            tx.execute("ROLLBACK TO step", &[])?;
+            tx.execute("RELEASE step", &[]).map(drop)
+        });
+        if undone.is_ok() != step {
+            return Err(JsError::new("a transaction ended otherwise than asked"));
+        }
+        let listed = db.transaction(|tx| tx.query("SELECT name FROM sqlite_master", &[]));
+        if listed.map(|rows| rows.len()) != Ok(1) {
+            return Ok(Some(round));
+        }
+    }
+    Ok(None)
+}
+
 /// The host opens no storage while the keystore has unflushed writes.
 #[wasm_bindgen(js_name = storageGate)]
 pub async fn storage_gate(name: String) -> Result<String, JsError> {
