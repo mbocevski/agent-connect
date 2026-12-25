@@ -12,6 +12,7 @@ use super::roles::{Known, role_holders};
 use super::{FollowupHost, GroupError, PolicyHost, close_invites, object};
 use crate::pyjson::Json;
 use crate::send::BoxFuture;
+use crate::store::membership::MEMBERS_UNTOLD;
 use crate::store::outbox::OutboxRow;
 
 /// What the group was before a rejoin, for [`tell_rejoined`].
@@ -127,6 +128,14 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
             serde_json::from_str::<Vec<String>>(if roster.is_empty() { "[]" } else { &roster })
                 .map_err(|_| GroupError::Corrupt(format!("kv: {roster_key}")))?;
         known = Known::from_identities(&members);
+    }
+    let untold_key = format!("{MEMBERS_UNTOLD}/{group_id}");
+    if host.kv(&untold_key)?.is_some() {
+        // Read by a join that didn't finish: no human has heard of them. Not
+        // told by the group's `out_of_sync_reason`, which the relay can have
+        // replaced since.
+        known = Known::default();
+        host.kv_delete(&untold_key)?;
     }
     // A mismatch the human reported, its hand-over still waited for: they
     // are told now, as its record goes with the old membership.

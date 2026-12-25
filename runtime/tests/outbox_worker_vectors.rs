@@ -174,6 +174,10 @@ impl WorkerHost for Host<'_> {
         true
     }
 
+    fn may_have_landed(&self, _: i64) -> bool {
+        false
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -406,6 +410,10 @@ fn a_turn_fails_an_unreadable_row_or_reports_the_failure() {
         fn succession_failed(&self, _: &str, _: &Json) -> Result<bool, Stop> {
             unreachable!()
         }
+        fn may_have_landed(&self, _: i64) -> bool {
+            true
+        }
+
         fn in_sync(&self, _: &str) -> bool {
             unreachable!()
         }

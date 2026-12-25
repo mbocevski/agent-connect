@@ -22,8 +22,9 @@ CHECK = (
     "still hold the role, and shows as known if it came back with the same instance."
 )
 UNKNOWN_OUTCOME = (
-    "This node lost sync with the group before it knew, so the removal may have "
-    "landed all the same. Look at the group as another member sees it."
+    "The removal may have landed all the same: this node lost sync with the group, "
+    "or only the relay says that it was refused. Look at the group as another "
+    "member sees it."
 )
 
 

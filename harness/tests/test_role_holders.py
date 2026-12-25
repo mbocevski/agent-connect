@@ -150,6 +150,43 @@ async def test_a_removal_with_an_unknown_outcome_names_whom_it_was_for_to_the_hu
     assert c.me not in {m["identity"] for m in info(b, gid)["members"]}
 
 
+@pytest.mark.parametrize("named", [False, True], ids=["identity", "instance"])
+@pytest.mark.parametrize("code", ["bad_request", "not_member", "internal", "epoch_conflict"])
+async def test_a_removal_the_relay_only_says_failed_has_an_unknown_outcome(
+    cluster: Cluster, group: GroupFixture, advance: Advance, code: str, named: bool
+) -> None:
+    """The relay hands the owner's commit on, keeps the owner's own copy back
+    and answers with an error: the removal landed, whatever it says."""
+    (a, b, c), gid = await group(3)
+    sent: dict[str, int] = {}
+
+    def seen(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if frame.get("t") == "send" and env.get("kind") == "commit":
+            sent[env["msg_id"]] = env["epoch"]
+        return [frame]
+
+    def lying(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if frame.get("t") == "deliver" and env.get("kind") == "commit":
+            return []
+        if frame.get("t") in ("accepted", "error") and frame.get("msg_id") in sent:
+            refusal = {"t": "error", "msg_id": frame["msg_id"], "code": code, "detail": "no"}
+            if code == "epoch_conflict":
+                refusal["current_epoch"] = sent[frame["msg_id"]] + 1
+            return [refusal]
+        return [frame]
+
+    a.proxy.client_filters.append(seen)
+    a.proxy.server_filters.append(lying)
+    body = {"instances": [c.instance_id]} if named else {}
+    await a.api("POST", f"/v0/groups/{gid}/members/{c.me}/remove", body)
+    await b.wait(lambda: c.me not in {m["identity"] for m in info(b, gid)["members"]})
+    await advance_until(advance, 30, lambda: bool(a.human_events(gid, "removal_failed")))
+    (told,) = a.human_events(gid, "removal_failed")
+    assert (told["identity"], told["outcome"]) == (c.me, "unknown")
+
+
 HUMANS_EVENTS = {"group_rejoined", "removal_failed", "roles_held"}
 
 

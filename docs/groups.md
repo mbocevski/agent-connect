@@ -151,7 +151,7 @@ Each entry of the list, `roles` in both events, has:
 | `new` | None of its instances was in the group when this daemon last saw it. |
 | `known` | All of them were. **That doesn't mean that the role is right**: an admin that was removed and rejoined with the same instance is `known` too. |
 | `mixed` | Some were, and some are new. |
-| `unknown` | This daemon kept too little to compare: it is a new instance, or it was removed from the group and kept only who was in it. Both lists of instances are empty. |
+| `unknown` | This daemon kept too little to compare: it is a new instance, it was removed from the group and kept only who was in it, or its last join didn't finish. Both lists of instances are empty. |
 | `absent` | The identity holds a role and isn't in the group. It has the role again as soon as it rejoins. |
 
 An instance that rejoins keeps its id, and the group doesn't record who left
@@ -760,7 +760,7 @@ These events go to the human token only, never to the agent:
 | Event | Data | When |
 |---|---|---|
 | `roles_held` | `roles` | This daemon joined a group you own as a new instance of yours, and someone else holds a role in it ([Departed roles](#departed-roles)). |
-| `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `unknown` when this instance lost the group's state before it knew (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync): the removal may have landed all the same. Otherwise it is `failed`. |
+| `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
 | `mismatch_leave` | `outcome` | The leave after a mismatch you reported ended: `through`, `timed_out`, `cannot_follow` or `no_owner` ([After a short-code mismatch](#after-a-short-code-mismatch)). |
 | `owner_succeeded` | `old_owner`, `new_owner`, `by`, `voters`, `epoch` | A quorum of admins replaced the owner; `voters` are those whose votes the commit carried. The same commit raises `policy_changed`, `role_changed` and `member_removed`. |

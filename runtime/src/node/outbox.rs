@@ -575,6 +575,12 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         )
     }
 
+    fn may_have_landed(&self, seq: i64) -> bool {
+        self.node
+            .outbox_stored(|tx| outbox::may_have_landed(tx, seq))
+            .unwrap_or(true)
+    }
+
     fn in_sync(&self, group_id: &str) -> bool {
         self.node
             .outbox_stored(|tx| store::groups::get(tx, group_id))
@@ -2059,6 +2065,7 @@ pub(super) mod tests {
     /// group and in sync with it, whatever the code is.
     #[tokio::test]
     async fn a_failed_removal_names_whom_it_was_for_to_the_human_only() {
+        const DROPPED: &str = "UPDATE groups SET out_of_sync = 0 WHERE 1";
         let (_dir, node, group, _peer) = connected_to_peer().await;
         let nowhere = agentconnect_core::encoding::b64(b"a group the core never had");
         for (sql, group, code, outcome) in [
@@ -2068,6 +2075,8 @@ pub(super) mod tests {
                 "not_built",
                 "failed",
             ),
+            // One the relay said it refused before.
+            (DROPPED, &group, "not_built", "unknown"),
             (
                 "UPDATE groups SET out_of_sync = 0",
                 &nowhere,
@@ -2082,13 +2091,15 @@ pub(super) mod tests {
             ),
         ] {
             write(&node, sql);
-            let intent = json!({"type": "remove", "identity": "ac:v0:nobody"});
+            let mut payload = json!({"intent": {"type": "remove", "identity": "ac:v0:nobody"}});
+            if sql == DROPPED {
+                payload[outbox::COMMIT_DROPPED] = json!(true);
+            }
             write(
                 &node,
                 &format!(
                     "INSERT INTO outbox (kind, group_id, payload, created_at) \
-                     VALUES ('commit', '{group}', '{}', 0)",
-                    json!({"intent": intent})
+                     VALUES ('commit', '{group}', '{payload}', 0)"
                 ),
             );
             step(&node).await;

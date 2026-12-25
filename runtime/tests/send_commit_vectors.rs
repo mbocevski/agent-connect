@@ -22,7 +22,7 @@ use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{BoxFuture, Ran, Stop};
 use agentconnect_runtime::store::GroupRow;
 use agentconnect_runtime::store::invites::Approval;
-use agentconnect_runtime::store::outbox::{OutboxRow, STORED_DEPTH};
+use agentconnect_runtime::store::outbox::{COMMIT_DROPPED, OutboxRow, STORED_DEPTH};
 use serde_json::{Value, json};
 
 #[path = "common/ordered.rs"]
@@ -193,6 +193,12 @@ impl CommitHost for Host<'_> {
     }
 
     fn store_payload(&self, seq: i64, payload: &Json) -> Result<(), Stop> {
+        // The Python kept no mark of a removal's refused commit.
+        let mut payload = payload.clone();
+        if let Json::Object(members) = &mut payload {
+            members.retain(|(key, _)| key != COMMIT_DROPPED);
+        }
+        let payload = &payload;
         self.call(format!(
             "update_outbox:{seq}:{}:None",
             pyjson::dumps(payload)

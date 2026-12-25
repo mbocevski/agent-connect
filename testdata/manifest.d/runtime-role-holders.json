@@ -1,5 +1,5 @@
 {
-  "description": "What the owner's human is told of who holds a role, and of whom a failed removal was for (docs/groups.md). A role case has the policy, who is in the group now and who was when this instance last saw it: members with their instances, a list of identities where only those are kept, or null for nothing. A removal case has the queued commit's intent, the code it failed with, whether the instance is in sync with the group, and the cause its commit_failed is named by. Written by runtime/tests/role_holders_vectors.rs.",
+  "description": "What the owner's human is told of who holds a role, and of whom a failed removal was for (docs/groups.md). A role case has the policy, who is in the group now and who was when this instance last saw it: members with their instances, a list of identities where only those are kept, or null for nothing. A removal case has the queued commit's intent, the code it failed with, whether the instance can know the outcome (it is in sync with the group and no commit of the removal may have been sent), and the cause its commit_failed is named by. Written by runtime/tests/role_holders_vectors.rs.",
   "suites": [
     "rust"
   ],

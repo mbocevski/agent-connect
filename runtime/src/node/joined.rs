@@ -17,7 +17,8 @@ use crate::groups::rejoin::rejoined_unread;
 use crate::inbound::Failure;
 use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
-use crate::store::{groups, invites};
+use crate::store::membership::MEMBERS_UNTOLD;
+use crate::store::{self, groups, invites};
 use crate::welcome::{self, Joined};
 
 /// Why a joined Welcome's group is out of sync.
@@ -127,6 +128,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             )]);
             t.emit(Some(group_id), "out_of_sync", None, &data)?;
         }
+        t.stored(|tx| store::kv::set(tx, &format!("{MEMBERS_UNTOLD}/{group_id}"), "1"))?;
         if let Some(invite_id) = invite_id {
             t.join_over(invite_id, group_id)?;
         }

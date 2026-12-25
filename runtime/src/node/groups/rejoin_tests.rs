@@ -588,3 +588,67 @@ fn after_a_removal_only_who_was_a_member_is_known() {
     assert_eq!(seen(json!([me])), "unknown");
     assert_eq!(seen(json!(["ac:v0:peer-before"])), "new");
 }
+
+/// A join whose bookkeeping failed for good reads the members of the new
+/// group, and nobody was told of them: they aren't known at the next rejoin,
+/// whatever else took the group out of sync since.
+#[test]
+fn after_an_unfinished_join_nobody_is_known() {
+    for (had, later) in [(true, None), (true, Some("missed")), (false, None)] {
+        let (_dir, node, group) = node();
+        let me = node.identity.id().clone();
+        if had {
+            set_up(
+                &node,
+                &json!([
+                    ["UPDATE groups SET status = 'removed'", []],
+                    ["DELETE FROM members", []],
+                    [
+                        "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+                        [
+                            format!("group_roster/{group}"),
+                            json!(["ac:v0:peer-before"]).to_string()
+                        ]
+                    ]
+                ]),
+            );
+        } else {
+            set_up(
+                &node,
+                &json!([["DELETE FROM members", []], ["DELETE FROM groups", []]]),
+            );
+        }
+        node.transact(None, |t| node.joined_out_of_sync(t, &group, None))
+            .unwrap();
+        if let Some(reason) = later {
+            node.out_of_sync(&group, reason, None, Vec::new()).unwrap();
+        }
+        let again = || {
+            node.transact(None, |t| {
+                let host = GroupsHost::new(t);
+                let fail = |e| host.failure(&group, e);
+                let before = run_to_end(rejoined(&host, &group, "Again", ""))
+                    .unwrap()
+                    .map_err(fail)?;
+                crate::groups::refresh(&host, &group).map_err(fail)?;
+                let policy = json!({"owner": "o", "admins": [me]}).to_string();
+                t.stored(|tx| {
+                    tx.execute(
+                        "UPDATE groups SET policy = ?",
+                        &[SqlValue::Text(policy.clone())],
+                    )
+                })?;
+                run_to_end(tell_rejoined(&host, &group, &before, ""))
+                    .unwrap()
+                    .map_err(fail)
+            })
+            .unwrap();
+            let sql = "SELECT json_extract(data, '$.roles[0].seen') FROM events \
+                       WHERE type = 'group_rejoined' ORDER BY seq DESC LIMIT 1";
+            rows(&node, sql, &[])[0][0].clone()
+        };
+        assert_eq!(again(), "unknown", "{had} {later:?}");
+        // The human has heard of them now.
+        assert_eq!(again(), "known", "{had} {later:?}");
+    }
+}

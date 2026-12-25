@@ -31,7 +31,7 @@ use crate::platform::StorageError;
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::GroupRow;
-use crate::store::outbox::OutboxRow;
+use crate::store::outbox::{COMMIT_DROPPED, OutboxRow};
 
 /// Marks the row of a removal that takes a joiner out again whose join
 /// failed after its Add: beside the intent, which is the one of any removal.
@@ -156,6 +156,12 @@ pub trait WorkerHost: Sync {
     /// Whether this instance is in the group and in sync with it, so that it
     /// knows what became of a commit it queued; not if that can't be told.
     fn in_sync(&self, group_id: &str) -> bool;
+
+    /// Whether a commit of the removal in row `seq` may have reached the
+    /// group, whatever the relay said of it
+    /// ([`crate::store::outbox::may_have_landed`]); also if that can't be
+    /// told. Asked before the row is finished, which drops its content.
+    fn may_have_landed(&self, seq: i64) -> bool;
 
     /// Emit an event about the group; `cause`, if any, names it (the
     /// Python's `emit(..., cause=...)`, from which its id comes), and is
@@ -300,19 +306,19 @@ impl<H: WorkerHost + ?Sized> RowFailedHost for H {
 }
 
 /// The data of `removal_failed`, which tells the human whom the removal
-/// `intent` was for: `commit_failed`, for the agent too, doesn't. The outcome
-/// is unknown if this instance lost the group's state before it knew it: the
-/// removal may have landed all the same. `cause` is the `commit_failed`'s,
+/// `intent` was for: `commit_failed`, for the agent too, doesn't. With `known`
+/// unset the outcome is unknown: the removal may have landed all the same. So
+/// it is for a code that says this instance lost the group's state. `cause` is the `commit_failed`'s,
 /// whose id the human can match the two by.
 #[must_use]
 pub fn removal_failed_data(
     group_id: &str,
     intent: &Json,
     code: &str,
-    in_sync: bool,
+    known: bool,
     cause: &str,
 ) -> Json {
-    let known = in_sync && !matches!(code, "out_of_sync" | "rejoined");
+    let known = known && !matches!(code, "out_of_sync" | "rejoined");
     let mut data = json_object! {"identity": json_of(intent.get("identity"))};
     if let Json::Object(members) = &mut data {
         if let Some(named) = intent.get("instances") {
@@ -332,6 +338,12 @@ pub fn removal_failed_data(
         }
     }
     data
+}
+
+/// Whether the row's commit removes a member, or some of its instances.
+fn is_removal(row: &OutboxRow) -> bool {
+    let kind = row.payload.get("intent").and_then(|i| i.get("type"));
+    matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances")
 }
 
 /// Tell whoever waits for a row that failed for good with `code`
@@ -368,8 +380,7 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
             // Whoever's join this was to undo is gone already: nothing failed.
             return Ok(());
         }
-        let removal =
-            matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances");
+        let removal = is_removal(row);
         if removal {
             // The removal that ends a rule's connection: the human hears.
             let identity = py_str(intent.and_then(|i| i.get("identity")));
@@ -397,7 +408,8 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         host.emit(group_id, "commit_failed", Some(&cause), data)
             .await?;
         if removal && let Some(i) = intent {
-            let data = removal_failed_data(group_id, i, code, host.in_sync(group_id), &cause);
+            let known = !truthy(row.payload.get(COMMIT_DROPPED)) && host.in_sync(group_id);
+            let data = removal_failed_data(group_id, i, code, known, &cause);
             host.emit(group_id, "removal_failed", Some(&cause), data)
                 .await?;
         }
@@ -437,7 +449,7 @@ pub async fn step<H: WorkerHost + ?Sized>(
             };
         }
     };
-    let Some(row) = row else {
+    let Some(mut row) = row else {
         host.idle(sched.due()).await;
         return Ok(());
     };
@@ -480,6 +492,14 @@ pub async fn step<H: WorkerHost + ?Sized>(
         }
     };
     sched.finished(row.seq, state == "done");
+    if state == "failed"
+        && is_removal(&row)
+        && host.may_have_landed(row.seq)
+        && let Json::Object(payload) = &mut row.payload
+    {
+        // The row was read before its run, and its content goes when it ends.
+        payload.push((COMMIT_DROPPED.into(), Json::Bool(true)));
+    }
     let msg_id = py_str(row.payload.get("msg_id"));
     let group_id = py_str(
         row.group_id

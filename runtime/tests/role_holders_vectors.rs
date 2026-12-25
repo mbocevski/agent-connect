@@ -31,9 +31,9 @@ fn text<'a>(case: &'a Value, key: &str) -> &'a str {
 fn told(case: &Value) -> Value {
     if case.get("intent").is_some() {
         let intent = Json::from(&case["intent"]);
-        let in_sync = case["in_sync"].as_bool().unwrap();
+        let known = case["known"].as_bool().unwrap();
         let (group, code) = (text(case, "group_id"), text(case, "code"));
-        let data = removal_failed_data(group, &intent, code, in_sync, text(case, "cause"));
+        let data = removal_failed_data(group, &intent, code, known, text(case, "cause"));
         return Value::from(&data);
     }
     let before = match &case["before"] {
