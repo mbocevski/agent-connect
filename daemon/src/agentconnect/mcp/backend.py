@@ -64,6 +64,13 @@ INTERRUPTED = (
 )
 
 
+#: A wait beside an embedded agent, which has no queue a session could read.
+EMBEDDED_HAS_NO_QUEUE = (
+    "an embedded agent runs on this data directory, and its messages go to its own handlers: "
+    "to receive messages here, start this server with another --agent name"
+)
+
+
 class OwnerGoneError(Exception):
     """The runtime this session attached to doesn't answer. ``sent``: the
     request may have reached it before it went (so it may have happened)."""
@@ -389,7 +396,13 @@ class AttachBackend(_Routes):
             params: dict[str, Any] = {"addressed_only": int(addressed_only), "timeout": wait}
             if group is not None:
                 params["group"] = group
-            data = await self._request("GET", "/v0/deliveries", **params)
+            try:
+                data = await self._request("GET", "/v0/deliveries", **params)
+            except ToolError as e:
+                # The runtime names a daemon's setting, which wouldn't help here.
+                if e.code == "no_deliveries" and self.holder == "embedded":
+                    raise ToolError(e.code, EMBEDDED_HAS_NO_QUEUE, e.status) from None
+                raise
             rows = data.get("deliveries") or []
             if rows:
                 pulled = [Pulled(str(r["delivery_id"]), dict(r["message"])) for r in rows]

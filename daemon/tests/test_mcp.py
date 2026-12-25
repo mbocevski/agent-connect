@@ -288,6 +288,42 @@ def row(n: int, msg_id: str) -> dict[str, Any]:
     return {"delivery_id": str(n), "message": payload("message", {"parts": []}, msg_id=msg_id)}
 
 
+class QueuelessOwner(Owner):
+    """A runtime without a delivery queue: its answer names the setting of a
+    daemon, whatever it is itself."""
+
+    @override
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v0/deliveries":
+            return super().handle(request)
+        body = {"code": "no_deliveries", "message": 'add "mcp" to daemon.adapters'}
+        return httpx.Response(409, json=body)
+
+
+@pytest.mark.parametrize("holder", ["daemon", "embedded"])
+async def test_a_wait_without_a_queue_says_what_helps(tmp_path: Path, holder: str) -> None:
+    """Beside a daemon that is its setting. An embedded agent has none that
+    would help, so the session is told to take a directory of its own."""
+    data = tmp_path / "data"
+    lock = DataDirLock(data, holder)
+    (data / API_TOKEN_FILE).write_text("agent-token\n", encoding="ascii")
+    s = session_for(data, QueuelessOwner())
+    await s.open()
+    result = await call_tool(s, "agentconnect_wait", {"timeout_s": 0})
+    await s.close()
+    lock.release()
+    assert result.is_error
+    assert result.structured_content is not None
+    error = result.structured_content["error"]
+    assert error["code"] == "no_deliveries"
+    if holder == "daemon":
+        assert error["message"] == 'add "mcp" to daemon.adapters'
+    else:
+        assert "daemon" not in error["message"]
+        assert "its own handlers" in error["message"]
+        assert "--agent" in error["message"]
+
+
 async def test_attach_calls_the_owner_with_the_agent_token(owned: Path) -> None:
     owner = Owner()
     s = session_for(owned, owner)

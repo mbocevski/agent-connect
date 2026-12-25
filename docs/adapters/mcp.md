@@ -323,6 +323,9 @@ what to do, and [cli.md](../cli.md#a-start-the-keystore-refuses) lists the cases
   directory whose last holder was a daemon or an embedded agent: their own
   supervisor restarts them, and the session attaches again when they are
   back.
+- **An embedded agent.** A session attaches to one too, but can't read its
+  messages, which go to the agent's own handlers: `agentconnect_wait` answers
+  `no_deliveries`. To receive messages, give the session another `--agent` name.
 
 ## Messages a session left
 
