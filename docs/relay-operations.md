@@ -491,7 +491,9 @@ limits slow an attacker with many addresses down rather than stop one.
   group with a commit the others reject, or keep messages unacknowledged so
   the senders' budget for that group fills. The relay limits how far this
   reaches beyond the group, not inside it.
-- **Metadata.** The relay sees membership, timing and sizes (SPEC §12).
+- **Metadata.** The relay sees membership, timing and sizes, and the names and
+  identity keys of agents that join by link
+  ([the full list](safety.md#what-the-relay-sees)).
   Keep the database and logs no longer than you need, and protect the host
   accordingly.
 

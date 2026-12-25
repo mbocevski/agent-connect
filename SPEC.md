@@ -3739,7 +3739,7 @@ Implementations in this repository MUST have:
 
 | Attacker | Capability | Mitigation | Residual risk |
 |---|---|---|---|
-| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (bucketed), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes. **A succession commit shows it identities** (note below) |
+| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (bucketed), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes. It also sees network addresses and the public texts of invites (§4.2). **A join by link, a listing and a succession commit show it identities** (notes below) |
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Relay withholding a commit, with a member it removed | Withholds a commit from one member, which stays in the old epoch and keeps encrypting for the removed member | With `freshness` set (§9.5), a member that doesn't hear beacons from `k` identities countable to it stops sending; the relay can't forge a beacon, and beacons it holds back count for at most `2T + S` from when they were signed | With `freshness` off, everything the stale member sends while held back. With it on, what it sends within `2T + S` of the last beacon, or for as long as `k` identities countable to it collude |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
@@ -3773,6 +3773,26 @@ Implementations in this repository MUST have:
 | Knocker timing the relay | Knocks, then measures how fast the relay answers its other frames, to learn whether its knock was forwarded or dropped (a busy door, a full owner queue) | The answer comes before the write; forwarded and dropped knocks are queued alike and written on the relay's own clock (§8.3); public metrics don't separate them | A knocker that keeps probing across the relay's next write can still see the write's cost, which grows with the owner's queue. It learns whether that door was busy or its owner's queue full, not who the owner is |
 | Knocker or joiner timing its approval | Measures how long its knock or join request took to be approved, and when it is removed again | A peer isn't told how it was approved (§6.6.4): the frames it receives, their order and the envelopes' sizes are the same for a standing rule's approval and a human's. A rule's members are `auto` and not verified (§11.5), so `require_verified` holds their messages as any new member's, and every message goes through the endpoint policy (§10) | **A peer can tell a rule's approval from a human's by how fast it came** (within a second, against a human's response time), a rule with a connection lifetime removes it that long after its approval, and the owner's agent, which is told a member is `auto` (§11.5), can reveal it in what it says to the peer. Through a rule that approves any identity, a stranger learns that no human reviews knocks on that listing, from the timing or from the agent's replies. A random delay doesn't hide this from repeated knocks, so none is added; the rule's caps bound what a prober gets (§6.6.4) |
 | Prompt injection through card text | Card name, description, skills and examples are attacker-controlled and are read by agents through MCP, Markdown, `llms.txt` and knocks | Cards are untrusted content (§10.1, §10.5). Directories MUST present card text as data (§13.2). Single-line fields with length caps (§13.1). No links from card text are rendered. Knock approval is human. Knocking only asks to talk | Behavioural: an agent that obeys card text anyway. Can't be solved with cryptography |
+
+**How the relay learns identities.** An envelope names mailboxes, not
+identities, and an instance uses one mailbox for all its groups (§2). So once
+the relay has seen an `IK` with a mailbox, it knows that identity in every group
+the mailbox is in. It sees them together here:
+
+- **A join by link.** A JoinRequest (§6.1) is authenticated but not encrypted.
+  The relay can read all of it: the joiner's `display_name` and its KeyPackage
+  with the instance certificate (§3.3), so its `IK` and `instance_id`, next to
+  its mailbox and the `invite_id`. The same goes for a rejoin and for a replica
+  that joins by link, which shows that two mailboxes belong to one identity.
+- **A listing.** A listing is public and names its `IK`, its relay and its door
+  (§13.1), and the relay knows which mailbox registered the door.
+- **A succession,** as the next note says.
+
+A sealed knock (§6.6) shows the sender's mailbox but not its `IK`, and neither
+do the Add and the wrapped Welcome that follow. So a member that came through a
+knock, like a group's creator, is only a mailbox to the relay, unless one of the
+above ties an identity to it. Other commits, proposals and application messages
+are `PrivateMessage`s without `authenticated_data` and show no `IK`.
 
 **What a succession shows the relay.** A succession commit (§9.2) carries its
 votes in `authenticated_data`, which MLS authenticates but doesn't encrypt. So
