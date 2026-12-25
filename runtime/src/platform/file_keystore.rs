@@ -52,10 +52,20 @@ fn backend(why: &str) -> KeyStoreError {
     KeyStoreError::Backend(why.to_owned())
 }
 
-/// An I/O failure by its kind only: its text may name a path.
+/// What to check when this user may not use a key file or `keys/`.
+const DENIED_FIX: &str = "check that keys/ (mode 0700) and each file in it (mode 0600) belong to \
+     the daemon's user";
+
+/// An I/O failure by its kind only: its text may name a path. One that has a
+/// likely cause says what to check.
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
 fn io(e: std::io::Error) -> KeyStoreError {
-    KeyStoreError::Backend(format!("key file: {:?}", e.kind()))
+    let kind = e.kind();
+    KeyStoreError::Backend(if kind == ErrorKind::PermissionDenied {
+        format!("key file: {kind:?}: {DENIED_FIX}")
+    } else {
+        format!("key file: {kind:?}")
+    })
 }
 
 /// A temporary file that won't be renamed into place, removed: the
