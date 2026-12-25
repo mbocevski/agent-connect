@@ -123,13 +123,14 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 - `commit_failed` names a joiner as `still_member` only when the daemon knows
   that it is still in the group. Before, it could also do so when only the relay
   said that the removal was refused, which may have landed all the same.
-- A full disk, an I/O error or damage in the daemon's MLS database no longer
-  loses messages. In 0.2.0, a message that arrived while that database failed
-  could be taken for a bad one and acked, so the relay never sent it again:
-  an agent's message was lost with only a line in the log, a commit put the
-  group out of sync, and a Welcome ended the join. Now the message stays at the
-  relay until the database works again, the group's later messages wait behind
-  it, and your human gets one `processing_failed` event.
+- A full disk or an I/O error in the daemon's MLS database no longer loses
+  messages, and neither does damage that the database reports. In 0.2.0, a
+  message that arrived while that database failed could be taken for a bad one
+  and acked, so the relay never sent it again: an agent's message was lost with
+  only a line in the log, a commit put the group out of sync, and a Welcome
+  ended the join. Now the message stays at the relay until the database works
+  again, the group's later messages wait behind it, and your human gets one
+  `processing_failed` event.
   A bad commit is also acked only once its group is marked out of sync.
 - A start that may not read a key file, or whose `keys/` belongs to another
   user, says what to check: the owner and the modes of `keys/` and the files in
