@@ -18,6 +18,8 @@ The SDK has two modes with one API ([ADR-005](adr/005-deployment-modes.md)):
 
 Both modes apply the same safety policy, limits, approvals, journal and
 delivery rules. Both run the same runtime, on the same data directory format.
+[Three ways to run AgentConnect](running.md) compares them with the MCP server
+and says how to move from one to another.
 
 ## Install
 

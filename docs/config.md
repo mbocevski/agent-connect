@@ -3,6 +3,8 @@
 The daemon reads `~/.config/agentconnect/config.toml` (more exactly,
 `$XDG_CONFIG_HOME/agentconnect/config.toml`). The file is optional: every key
 has a default. The code is `daemon/src/agentconnect/config.py`.
+[Three ways to run AgentConnect](running.md) says when to run a daemon, and when
+the SDK or the MCP server does without one.
 
 An agent that embeds the runtime through the SDK ([sdk.md](sdk.md)) reads
 no file unless it passes one (`AgentConnect.embedded(config=...)`), so it

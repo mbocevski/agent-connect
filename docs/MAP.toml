@@ -323,7 +323,7 @@ doc = "docs/groups.md"
 [[component]]
 name = "runtime"
 paths = ["daemon/**"]
-doc = "docs/config.md"
+doc = "docs/running.md"
 
 [[component]]
 name = "cli"
