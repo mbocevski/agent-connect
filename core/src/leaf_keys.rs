@@ -31,8 +31,12 @@ use crate::error::{Error, Result, storage};
 use crate::group::MemberInfo;
 use crate::provider::{Provider, Store};
 
-/// How many keys are kept at most: a request to come back names them all.
-pub(crate) const MAX_KEPT: usize = 256;
+/// How many leaves a request to come back may name: every one there is a key
+/// for, the current one included.
+pub(crate) const MAX_LEAVES: usize = 256;
+
+/// How many old keys are kept at most, beside the current leaf's.
+const MAX_KEPT: usize = MAX_LEAVES - 1;
 
 /// The first byte of the stored form.
 const FORM: u8 = 1;
@@ -445,7 +449,7 @@ mod tests {
 
     #[test]
     fn beyond_the_limit_the_oldest_held_key_and_the_newest_stay() {
-        // 257 keys: the second goes.
+        // One more than fit: the second goes.
         let left = overflow(&[true]);
         assert_eq!(left[0], key(0).hash);
         assert_eq!(left[1], key(2).hash);

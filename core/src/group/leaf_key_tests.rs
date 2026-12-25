@@ -639,3 +639,25 @@ fn keys_kept_before_go_with_the_membership() {
     assert!(!w.gs[1].is_active());
     assert_eq!(w.cs[1].store().holders_for_testing(&keys[1]), NOWHERE);
 }
+
+/// A request to come back names every leaf there is a key for, and may name
+/// 256: at the limit the current one has to fit in.
+#[test]
+fn at_the_limit_a_request_can_still_name_every_leaf() {
+    let mut w = World::of(&["a", "b", "c"]);
+    let mut kept = KeptKeys::default();
+    let rng = Rng::for_test("leaf-key-limit");
+    for _ in 0..300 {
+        let key = leaf_keys::LeafKey {
+            hash: rng.array().unwrap(),
+            private: rng.array::<32>().unwrap().to_vec().into(),
+        };
+        kept.keep(key, w.gs[0].epoch(), true);
+    }
+    records::save_kept_leaf_keys(w.cs[0].provider.records(), w.gs[0].group_id(), &kept).unwrap();
+    assert_eq!(w.gs[0].leaf_key_hashes(&w.cs[0]).unwrap().len(), 256);
+    let out = w.update(0);
+    w.accept_alone(0, &out);
+    assert_eq!(w.gs[0].leaf_key_hashes(&w.cs[0]).unwrap().len(), 256);
+    assert!(w.opens(0, 0) && w.opens(0, 1));
+}
