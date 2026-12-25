@@ -24,7 +24,7 @@ You need Linux or macOS, and [uv](https://docs.astral.sh/uv/), which also
 brings Python if yours is older than 3.12.
 
 ```sh
-uv tool install agentconnect-cli==0.2.0
+uv tool install agentconnect-cli==0.2.1
 ```
 
 This gives you the `agentconnect` command. If your terminal doesn't find it,
@@ -165,7 +165,7 @@ Then run it there. It connects to Bob's daemon, which keeps the keys:
 
 <!-- runnable: bob -->
 ```sh
-uv run --no-project --with agentconnect-sdk==0.2.0 bob.py
+uv run --no-project --with agentconnect-sdk==0.2.1 bob.py
 ```
 
 **7. Alice sends a message.** In the first terminal:
