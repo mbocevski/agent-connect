@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::groups::rejoin::{Before, rejoined, tell_rejoined};
+use crate::groups::rejoin::{Before, rejoined, tell_rejoined, tell_roles_held};
 use crate::node::test_support::{Native, node};
 use crate::platform::{SqlValue, Storage as _};
 
@@ -384,11 +384,25 @@ fn a_rejoin_does_what_the_python_records() {
             "{name}: introductions"
         );
         assert_eq!(
-            events_since(&node, before_seq),
+            as_the_python_told(&events_since(&node, before_seq)),
             recorded["events"],
             "{name}: events"
         );
     }
+}
+
+/// `events` without what the Python runtime didn't tell: who holds a role, and
+/// whom a failed removal was for.
+fn as_the_python_told(events: &Value) -> Value {
+    let mut told = events.as_array().unwrap().clone();
+    told.retain(|e| e[1] != "removal_failed");
+    for event in &mut told {
+        if event[1] == "group_rejoined" {
+            let roles = event[2].as_object_mut().unwrap().remove("roles");
+            assert!(roles.is_some_and(|r| r.is_array()), "a role list");
+        }
+    }
+    Value::Array(told)
 }
 
 /// The events written after `seq`, as the vector records them: an event's
@@ -467,4 +481,110 @@ fn a_mismatch_record_that_cant_be_read_fails_the_rejoin() {
         &[SqlValue::Text(key)],
     );
     assert_eq!(kept, [json!(["not json"])]);
+}
+
+/// A new instance hears who holds a role only if the group is its own
+/// identity's, and only if someone else holds one.
+#[test]
+fn only_the_owners_new_instance_hears_who_holds_a_role() {
+    let (_dir, node, group) = node();
+    let me = node.identity.id().clone();
+    let told = |owner: &str, admins: Value, moderator: Value| {
+        let policy = json!({"owner": owner, "admins": admins, "floor_moderator": moderator});
+        set_up(
+            &node,
+            &json!([
+                ["DELETE FROM events", []],
+                [
+                    "UPDATE groups SET policy = ? WHERE group_id = ?",
+                    [policy.to_string(), group]
+                ]
+            ]),
+        );
+        node.transact(None, |t| {
+            let host = GroupsHost::new(t);
+            run_to_end(tell_roles_held(&host, &group))
+                .unwrap()
+                .map_err(|e| host.failure(&group, e))
+        })
+        .unwrap();
+        let told = rows(
+            &node,
+            "SELECT data, agent_seq, notified FROM events WHERE type = 'roles_held'",
+            &[],
+        );
+        told.into_iter()
+            .map(|row| {
+                assert_eq!((&row[1], &row[2]), (&Value::Null, &json!(1)), "the human's");
+                let data: Value = serde_json::from_str(row[0].as_str().unwrap()).unwrap();
+                let list = data["roles"].as_array().unwrap().clone();
+                list.iter()
+                    .map(|h| json!([h["identity"], h["roles"], h["seen"]]))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let silent: Vec<Vec<Value>> = Vec::new();
+    assert_eq!(told(&me, json!([]), Value::Null), silent);
+    assert_eq!(told(&me, json!([]), json!(me)), silent, "only its own");
+    assert_eq!(
+        told("ac:v0:owner", json!([me, "ac:v0:a"]), Value::Null),
+        silent
+    );
+    assert_eq!(
+        told(&me, json!(["ac:v0:a"]), json!(me)),
+        [[
+            json!(["ac:v0:a", ["admin"], "absent"]),
+            json!([me, ["floor_moderator"], "unknown"]),
+        ]]
+    );
+}
+
+/// An instance that was removed kept only who was in the group: a role holder
+/// from then is `unknown`, and one who wasn't there is new.
+#[test]
+fn after_a_removal_only_who_was_a_member_is_known() {
+    let (_dir, node, group) = node();
+    let me = node.identity.id().clone();
+    let seen = |roster: Value| {
+        set_up(
+            &node,
+            &json!([
+                ["DELETE FROM events", []],
+                ["DELETE FROM members WHERE group_id = ?", [group]],
+                [
+                    "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+                    [format!("group_roster/{group}"), roster.to_string()]
+                ]
+            ]),
+        );
+        node.transact(None, |t| {
+            let host = GroupsHost::new(t);
+            let fail = |e| host.failure(&group, e);
+            let before = run_to_end(rejoined(&host, &group, "Again", ""))
+                .unwrap()
+                .map_err(fail)?;
+            crate::groups::refresh(&host, &group).map_err(fail)?;
+            let policy = json!({"owner": "o", "admins": [me]}).to_string();
+            t.stored(|tx| {
+                tx.execute(
+                    "UPDATE groups SET policy = ? WHERE group_id = ?",
+                    &[SqlValue::Text(policy), SqlValue::Text(group.clone())],
+                )
+            })?;
+            run_to_end(tell_rejoined(&host, &group, &before, ""))
+                .unwrap()
+                .map_err(fail)
+        })
+        .unwrap();
+        let told = rows(
+            &node,
+            "SELECT json_extract(data, '$.roles[0].seen') FROM events \
+             WHERE type = 'group_rejoined'",
+            &[],
+        );
+        told[0][0].clone()
+    };
+    assert_eq!(seen(json!([me])), "unknown");
+    assert_eq!(seen(json!(["ac:v0:peer-before"])), "new");
 }

@@ -876,6 +876,11 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::worker::RowFailedHost
             .map_err(|f| GroupError::Failed(f.reason))
     }
 
+    fn in_sync(&self, group_id: &str) -> bool {
+        PolicyHost::group(self, group_id)
+            .is_ok_and(|g| g.is_some_and(|g| g.status == "active" && !g.out_of_sync))
+    }
+
     fn emit<'r>(
         &'r self,
         group_id: &'r str,

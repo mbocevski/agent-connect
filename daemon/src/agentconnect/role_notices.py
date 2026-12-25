@@ -1,0 +1,73 @@
+"""What ``agentconnect events`` tells the human below the events about who
+holds a role and about a removal that failed (docs/groups.md, "Departed
+roles"). Identities and names come from peers: every value is cleaned."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from agentconnect.cli_support import clean
+
+#: What each value of ``seen`` says of a role holder's instances.
+SEEN = {
+    "new": "none of its instances was in the group when this node last saw it",
+    "known": "its instances were there before, which doesn't prove that it never left",
+    "mixed": "some of its instances were there before, some are new",
+    "unknown": "this node can't tell whether its instances were there before",
+    "absent": "not in the group: it gets the role back if it joins again",
+}
+CHECK = (
+    "Check everyone on this list: an admin who was removed and added again can "
+    "still hold the role, and shows as known if it came back with the same instance."
+)
+UNKNOWN_OUTCOME = (
+    "This node lost sync with the group before it knew, so the removal may have "
+    "landed all the same. Look at the group as another member sees it."
+)
+
+
+def notice(event: Mapping[str, Any]) -> list[str]:
+    """The lines below ``event``: none for one that isn't explained."""
+    data = event.get("data")
+    if not isinstance(data, Mapping):
+        return []
+    match event.get("type"):
+        case "roles_held":
+            return [
+                "This is a new instance of yours. Who holds a role in the group:",
+                *_holders(event, data),
+            ]
+        case "group_rejoined" if data.get("roles"):
+            return ["Who holds a role in the group:", *_holders(event, data)]
+        case "removal_failed":
+            return _removal(data)
+        case _:
+            return []
+
+
+def _holders(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
+    lines = []
+    for holder in data.get("roles") or []:
+        roles = ", ".join(clean(r) for r in holder.get("roles") or [])
+        seen = holder.get("seen")
+        what = SEEN.get(seen, "")
+        lines.append(f"  {clean(holder.get('identity'))}  {roles}  {clean(seen)}: {what}")
+    group = clean(event.get("group_id"))
+    return [
+        *lines,
+        CHECK,
+        f"The owner takes a role away with `agentconnect group role {group} <identity> member`,"
+        f" or `agentconnect group policy {group} --moderator none` for the floor moderator.",
+    ]
+
+
+def _removal(data: Mapping[str, Any]) -> list[str]:
+    named = data.get("instances")
+    whom = clean(data.get("identity"))
+    if named:
+        whom = f"{len(named)} instance(s) of {whom}"
+    code = clean(data.get("code"))
+    if data.get("outcome") == "failed":
+        return [f"The removal of {whom} failed ({code})."]
+    return [f"Whether the removal of {whom} went through is unknown ({code}).", UNKNOWN_OUTCOME]

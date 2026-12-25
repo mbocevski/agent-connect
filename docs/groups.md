@@ -108,7 +108,8 @@ removal takes the roles alone. Removing one of several instances changes
 no role.
 
 A relay can withhold the owner's commit altogether, and then neither the
-identity nor its role goes. You get `commit_failed` for the removal: look at
+identity nor its role goes. You get `commit_failed` for the removal, and
+`removal_failed`, which says whom it was for: look at
 the group again, and at who holds a role, before you count on it.
 
 When another member committed the removal, the owner's change comes after
@@ -127,10 +128,35 @@ too.
 The change needs an instance of the owner that saw the departure. One that
 fell out of sync (`out_of_sync`) before it did, or that joined the group
 later, can't tell a role that was left over from one that was granted, and
-leaves it. So after your daemon was out of sync, or joined as a new instance
-of yours, look at who holds a role (`agentconnect groups show <group>`), and
-take away what you don't want with `group role <group> <identity> member`.
-That works for an identity that isn't in the group any more too.
+leaves it. So your daemon tells you who holds a role when it rejoins a group
+(`group_rejoined`), and when it joins one you own as a new instance of yours
+and someone else holds a role there (`roles_held`). `agentconnect events` shows
+the list. Check everyone on it, and take away what you don't want with
+`group role <group> <identity> member`, or `group policy <group> --moderator none`
+for the floor moderator. That works for an identity that isn't in the
+group any more too.
+
+Each entry of the list, `roles` in both events, has:
+
+| Field | Meaning |
+|---|---|
+| `identity` | An identity in `admins`, or the `floor_moderator` |
+| `roles` | `admin`, `floor_moderator` or both |
+| `seen` | What this daemon can say about its instances, below |
+| `known_instances` | The ids of its instances that were in the group when this daemon last saw it |
+| `new_instances` | The ids of those that weren't |
+
+| `seen` | Meaning |
+|---|---|
+| `new` | None of its instances was in the group when this daemon last saw it. |
+| `known` | All of them were. **That doesn't mean that the role is right**: an admin that was removed and rejoined with the same instance is `known` too. |
+| `mixed` | Some were, and some are new. |
+| `unknown` | This daemon kept too little to compare: it is a new instance, or it was removed from the group and kept only who was in it. Both lists of instances are empty. |
+| `absent` | The identity holds a role and isn't in the group. It has the role again as soon as it rejoins. |
+
+An instance that rejoins keeps its id, and the group doesn't record who left
+and came back. That is why the list has everyone on it and not only those who
+look suspicious.
 
 A role change for a member that left before its commit was built (the
 owner's daemon was offline, say) isn't made: `commit_failed` with `code:
@@ -621,7 +647,8 @@ verification: every member is `unverified` again until the codes are
 compared anew. The human token gets `group_rejoined` (`inviter`, the
 identity that sent the Welcome; `inviter_name`, the name it claimed, which
 anyone can choose; `owner_before`, `owner_after`, `members_added`, `members_gone`,
-`verification: "reset"`); both tokens get `joined` and then `rejoined`,
+`verification: "reset"`, and `roles`, who holds a role now:
+[Departed roles](#departed-roles)); both tokens get `joined` and then `rejoined`,
 which tells the agent that what it knew of the group may not hold any
 more. Nothing of its earlier membership carries over. Its view of the
 members, roles and verification comes from the group as it is now, and its
@@ -728,10 +755,12 @@ identity of the member that made the commit.
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
 | `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. With `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome: the commit may have landed all the same, so look at the group as another member sees it. The same goes for `attempts_exhausted` while the group is out of sync. `still_member` is there only when the daemon couldn't undo a failed join and the joiner is still in the group: its identity, for someone who may remove it. The agent gets it too, as it does the list of the members. |
 
-Three more events go to the human token only, never to the agent:
+These events go to the human token only, never to the agent:
 
 | Event | Data | When |
 |---|---|---|
+| `roles_held` | `roles` | This daemon joined a group you own as a new instance of yours, and someone else holds a role in it ([Departed roles](#departed-roles)). |
+| `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `unknown` when this instance lost the group's state before it knew (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync): the removal may have landed all the same. Otherwise it is `failed`. |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
 | `mismatch_leave` | `outcome` | The leave after a mismatch you reported ended: `through`, `timed_out`, `cannot_follow` or `no_owner` ([After a short-code mismatch](#after-a-short-code-mismatch)). |
 | `owner_succeeded` | `old_owner`, `new_owner`, `by`, `voters`, `epoch` | A quorum of admins replaced the owner; `voters` are those whose votes the commit carried. The same commit raises `policy_changed`, `role_changed` and `member_removed`. |

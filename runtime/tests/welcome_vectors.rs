@@ -19,6 +19,7 @@ use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::{Error as CoreError, InviteLink, Rejoin};
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::groups::rejoin::Before;
+use agentconnect_runtime::groups::roles::Known;
 use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::joins::malformed::Unread;
 use agentconnect_runtime::platform::{
@@ -255,12 +256,16 @@ impl JoinTx for Fake<'_, '_, '_> {
         Ok(Before {
             owner: None,
             members: Vec::new(),
+            known: Known::default(),
         })
     }
     fn tell_rejoined(&self, group_id: &str, _: &Before, inviter: &str) -> Result<(), Failure> {
         self.host
             .call(json!(["groups_tell_rejoined", group_id, inviter]));
         Ok(())
+    }
+    fn tell_roles_held(&self, _: &str) -> Result<(), Failure> {
+        Ok(()) // the Python told nothing here: not one of the recorded calls
     }
     fn refresh(&self, group_id: &str) -> Result<(), Failure> {
         self.host.call(json!(["refresh", group_id]));

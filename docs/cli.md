@@ -531,7 +531,7 @@ agentconnect send [OPTIONS] GROUP TEXT
 
 ### `agentconnect events`
 
-Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
+Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Without --json it explains the events about who holds a role in a group and about a removal that failed. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
 
 ```text
 agentconnect events [OPTIONS]

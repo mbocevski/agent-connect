@@ -153,6 +153,10 @@ pub trait WorkerHost: Sync {
         None
     }
 
+    /// Whether this instance is in the group and in sync with it, so that it
+    /// knows what became of a commit it queued; not if that can't be told.
+    fn in_sync(&self, group_id: &str) -> bool;
+
     /// Emit an event about the group; `cause`, if any, names it (the
     /// Python's `emit(..., cause=...)`, from which its id comes), and is
     /// never part of its data.
@@ -247,6 +251,10 @@ pub trait RowFailedHost {
         None
     }
 
+    /// Whether this instance is in the group and in sync with it, so that it
+    /// knows what became of a commit it queued; not if that can't be told.
+    fn in_sync(&self, group_id: &str) -> bool;
+
     /// Emit an event about the group, named by `cause` if any.
     fn emit<'a>(
         &'a self,
@@ -276,6 +284,10 @@ impl<H: WorkerHost + ?Sized> RowFailedHost for H {
         WorkerHost::still_there(self, group_id, intent)
     }
 
+    fn in_sync(&self, group_id: &str) -> bool {
+        WorkerHost::in_sync(self, group_id)
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -285,6 +297,41 @@ impl<H: WorkerHost + ?Sized> RowFailedHost for H {
     ) -> BoxFuture<'a, Result<(), Stop>> {
         WorkerHost::emit(self, group_id, kind, cause, data)
     }
+}
+
+/// The data of `removal_failed`, which tells the human whom the removal
+/// `intent` was for: `commit_failed`, for the agent too, doesn't. The outcome
+/// is unknown if this instance lost the group's state before it knew it: the
+/// removal may have landed all the same. `cause` is the `commit_failed`'s,
+/// whose id the human can match the two by.
+#[must_use]
+pub fn removal_failed_data(
+    group_id: &str,
+    intent: &Json,
+    code: &str,
+    in_sync: bool,
+    cause: &str,
+) -> Json {
+    let known = in_sync && !matches!(code, "out_of_sync" | "rejoined");
+    let mut data = json_object! {"identity": json_of(intent.get("identity"))};
+    if let Json::Object(members) = &mut data {
+        if let Some(named) = intent.get("instances") {
+            members.push(("instances".into(), named.clone()));
+        }
+        let failed = crate::emit::caused_id(Some(group_id), "commit_failed", cause);
+        for (key, value) in [
+            ("intent", json_of(intent.get("type"))),
+            ("code", Json::from(code)),
+            (
+                "outcome",
+                Json::from(if known { "failed" } else { "unknown" }),
+            ),
+            ("commit_failed_event_id", Json::String(failed)),
+        ] {
+            members.push((key.into(), value));
+        }
+    }
+    data
 }
 
 /// Tell whoever waits for a row that failed for good with `code`
@@ -321,7 +368,9 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
             // Whoever's join this was to undo is gone already: nothing failed.
             return Ok(());
         }
-        if matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances") {
+        let removal =
+            matches!(kind, Some(Json::String(k)) if k == "remove" || k == "remove_instances");
+        if removal {
             // The removal that ends a rule's connection: the human hears.
             let identity = py_str(intent.and_then(|i| i.get("identity")));
             host.removal_failed(group_id, &identity, code)?;
@@ -347,6 +396,11 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         }
         host.emit(group_id, "commit_failed", Some(&cause), data)
             .await?;
+        if removal && let Some(i) = intent {
+            let data = removal_failed_data(group_id, i, code, host.in_sync(group_id), &cause);
+            host.emit(group_id, "removal_failed", Some(&cause), data)
+                .await?;
+        }
     }
     Ok(())
 }

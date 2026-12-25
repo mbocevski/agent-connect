@@ -573,6 +573,9 @@ impl JoinTx for KnockJoin<'_, '_> {
     fn tell_rejoined(&self, _: &str, _: &Before, _: &str) -> Result<(), Failure> {
         unreachable!("a knock makes a new group")
     }
+    fn tell_roles_held(&self, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
     fn refresh(&self, group_id: &str) -> Result<(), Failure> {
         self.host.call(json!(["refresh", group_id]));
         let owner = self.host.context["welcome"]["owner"]

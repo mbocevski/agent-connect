@@ -575,6 +575,12 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         )
     }
 
+    fn in_sync(&self, group_id: &str) -> bool {
+        self.node
+            .outbox_stored(|tx| store::groups::get(tx, group_id))
+            .is_ok_and(|g| g.is_some_and(|g| g.status == "active" && !g.out_of_sync))
+    }
+
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -2046,6 +2052,74 @@ pub(super) mod tests {
                 r#"{"intent": "remove_instances", "code": "failed"}"#.into()
             )]]
         );
+    }
+
+    /// A removal that failed names whom it was for in an event of its own, for
+    /// the human alone. The outcome is unknown unless the instance is in the
+    /// group and in sync with it, whatever the code is.
+    #[tokio::test]
+    async fn a_failed_removal_names_whom_it_was_for_to_the_human_only() {
+        let (_dir, node, group, _peer) = connected_to_peer().await;
+        let nowhere = agentconnect_core::encoding::b64(b"a group the core never had");
+        for (sql, group, code, outcome) in [
+            (
+                "UPDATE groups SET out_of_sync = 0",
+                &group,
+                "not_built",
+                "failed",
+            ),
+            (
+                "UPDATE groups SET out_of_sync = 0",
+                &nowhere,
+                "failed",
+                "unknown",
+            ),
+            (
+                "UPDATE groups SET out_of_sync = 1",
+                &group,
+                "out_of_sync",
+                "unknown",
+            ),
+        ] {
+            write(&node, sql);
+            let intent = json!({"type": "remove", "identity": "ac:v0:nobody"});
+            write(
+                &node,
+                &format!(
+                    "INSERT INTO outbox (kind, group_id, payload, created_at) \
+                     VALUES ('commit', '{group}', '{}', 0)",
+                    json!({"intent": intent})
+                ),
+            );
+            step(&node).await;
+            let of = |kind: &str| {
+                let sql = format!(
+                    "SELECT event_id, data, agent_seq FROM events WHERE type = '{kind}' \
+                     ORDER BY seq DESC LIMIT 1"
+                );
+                query(&node, &sql).remove(0)
+            };
+            let (failed, named) = (of("commit_failed"), of("removal_failed"));
+            // Nothing of a group the store doesn't have is the agent's to see.
+            let heard = failed[2] != SqlValue::Null;
+            assert_eq!(heard, *group != nowhere, "the agent hears of the failure");
+            assert_eq!(named[2], SqlValue::Null, "and not whom it was for");
+            let text = |v: &SqlValue| match v {
+                SqlValue::Text(s) => s.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                text(&failed[1]),
+                format!(r#"{{"intent": "remove", "code": "{code}"}}"#)
+            );
+            let id = text(&failed[0]);
+            assert_eq!(
+                text(&named[1]),
+                format!(
+                    r#"{{"identity": "ac:v0:nobody", "intent": "remove", "code": "{code}", "outcome": "{outcome}", "commit_failed_event_id": "{id}"}}"#
+                )
+            );
+        }
     }
 
     /// A removal that undoes a join fails for good: the event names the joiner

@@ -190,6 +190,9 @@ everyone to leave; leaving is the human's decision) and the delivery events
 (`adapter_unavailable`, `adapter_available`, `delivery_stalled`,
 `delivery_resumed`, [config.md](config.md#several-adapters)) and
 `group_rejoined` (what a rejoin changed, [groups.md](groups.md#removing)),
+`roles_held` (who holds a role, for a new instance of the owner) and
+`removal_failed` (whom a failed removal was for,
+[groups.md](groups.md#membership-events)),
 and `succession_vote` and `owner_succeeded` ([owner
 succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave
 after a short-code mismatch ended,

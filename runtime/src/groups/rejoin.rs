@@ -8,6 +8,7 @@
 //! its id, its creator and its members, and only the humans' comparison of
 //! short codes tells them apart.
 
+use super::roles::{Known, role_holders};
 use super::{FollowupHost, GroupError, PolicyHost, close_invites, object};
 use crate::pyjson::Json;
 use crate::send::BoxFuture;
@@ -21,6 +22,8 @@ pub struct Before {
     /// The old members' identities, sorted; the roster kept when the
     /// group ended, when no member row is left.
     pub members: Vec<String>,
+    /// Those members' instances, as far as they were kept.
+    pub known: Known,
 }
 
 /// What a rejoin asks beyond the groups' follow-up host.
@@ -116,12 +119,14 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
 ) -> Result<Before, GroupError> {
     let owner = PolicyHost::group(host, group_id)?.and_then(|g| owner_of(&g.policy));
     let mut members = identities(host, group_id)?;
+    let mut known = Known::from_rows(&PolicyHost::members(host, group_id)?);
     let roster_key = format!("group_roster/{group_id}");
     if members.is_empty() {
         let roster = host.kv(&roster_key)?.unwrap_or_default();
         members =
             serde_json::from_str::<Vec<String>>(if roster.is_empty() { "[]" } else { &roster })
                 .map_err(|_| GroupError::Corrupt(format!("kv: {roster_key}")))?;
+        known = Known::from_identities(&members);
     }
     // A mismatch the human reported, its hand-over still waited for: they
     // are told now, as its record goes with the old membership.
@@ -163,7 +168,11 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
     }
     host.sas_state_ended(group_id)?;
     host.forget_safety_later(group_id);
-    Ok(Before { owner, members })
+    Ok(Before {
+        owner,
+        members,
+        known,
+    })
 }
 
 /// [`rejoined`] for a rejoin whose bookkeeping failed for good: only what
@@ -196,7 +205,7 @@ pub async fn rejoined_unread<H: RejoinHost + ?Sized>(
 /// (`GroupService.tell_rejoined`): the human hears what changed
 /// (`group_rejoined`: who invited, by the identity that sent the Welcome
 /// and the name it claimed, the owner before and after, who joined or went
-/// meanwhile) and that every member is unverified again, so the short codes
+/// meanwhile, who holds a role) and that every member is unverified again, so the short codes
 /// are compared anew; the agent gets `rejoined`, as what it knew of the
 /// group may not hold any more.
 ///
@@ -209,7 +218,9 @@ pub async fn tell_rejoined<H: RejoinHost + ?Sized>(
     before: &Before,
     inviter_name: &str,
 ) -> Result<(), GroupError> {
-    let owner_after = PolicyHost::group(host, group_id)?.and_then(|g| owner_of(&g.policy));
+    let policy = PolicyHost::group(host, group_id)?.map(|g| g.policy);
+    let owner_after = policy.as_ref().and_then(owner_of);
+    let holders = holders(host, group_id, policy.as_ref(), &before.known)?;
     let now = identities(host, group_id)?;
     let names =
         |list: Vec<&String>| Json::Array(list.into_iter().cloned().map(Json::String).collect());
@@ -224,8 +235,46 @@ pub async fn tell_rejoined<H: RejoinHost + ?Sized>(
         ("members_added", added),
         ("members_gone", gone),
         ("verification", Json::String("reset".into())),
+        ("roles", Json::Array(holders)),
     ]);
     host.emit(group_id, "group_rejoined", None, data).await?;
     host.emit(group_id, "rejoined", None, Json::Object(Vec::new()))
         .await
+}
+
+fn holders<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    policy: Option<&serde_json::Value>,
+    before: &Known,
+) -> Result<Vec<Json>, GroupError> {
+    let policy = policy.map_or(Json::Null, Json::from);
+    let now = PolicyHost::members(host, group_id)?;
+    Ok(role_holders(&policy, &now, before))
+}
+
+/// After a first join, once the group is read from the core: if this is an
+/// instance of the owner and someone else holds a role, the human hears who
+/// (`roles_held`). It saw none of what happened before, so it can't tell a
+/// role left over from one that was granted, and has nothing to compare with.
+///
+/// # Errors
+///
+/// The store's.
+pub async fn tell_roles_held<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<(), GroupError> {
+    let policy = PolicyHost::group(host, group_id)?.map(|g| g.policy);
+    let me = host.me();
+    if policy.as_ref().and_then(owner_of).as_deref() != Some(me) {
+        return Ok(());
+    }
+    let holders = holders(host, group_id, policy.as_ref(), &Known::default())?;
+    let own = Json::from(me);
+    if holders.iter().all(|h| h.get("identity") == Some(&own)) {
+        return Ok(());
+    }
+    let data = object(vec![("roles", Json::Array(holders))]);
+    host.emit(group_id, "roles_held", None, data).await
 }

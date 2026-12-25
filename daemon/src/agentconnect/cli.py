@@ -73,6 +73,7 @@ from agentconnect.cli_support import (
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirAccessError, DataDirLockedError, KeystoreError
+from agentconnect.role_notices import notice
 from agentconnect.runtime import SchemaTooNewError, SchemaTooOldError
 from agentconnect.succession_notices import QUORUM_ONE_WARNING, VOTE_NOTICE
 
@@ -2133,8 +2134,10 @@ def events(
 ) -> None:
     """Print daemon events (one JSON object per line with --json). Uses the
     human token: the safety policy's events (held messages, violations) are
-    the human's, and kept until read here. Warns on stderr when events it
-    asks for are gone (daemon.event_retention_days)."""
+    the human's, and kept until read here. Without --json it explains the
+    events about who holds a role in a group and about a removal that failed.
+    Warns on stderr when events it asks for are gone
+    (daemon.event_retention_days)."""
     with guard(as_json):
         api = connect(config, human=True)
         try:
@@ -2146,6 +2149,8 @@ def events(
                     else:
                         scope = f" {ev['group_id']}" if ev["group_id"] else ""
                         typer.echo(f"{ev['seq']}  {_when(ev['at'])}  {ev['type']}{scope}")
+                        for line in notice(ev):
+                            typer.echo(f"    {line}")
                 if not follow:
                     return
                 cli_support.pause(FOLLOW_POLL_SECS)

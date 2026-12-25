@@ -130,7 +130,11 @@ fn events_are_recorded_as_the_python_records_them() {
     log_hygiene::capture();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/runtime-emit.json");
     let (v, ordered) = ordered::load(path);
-    assert_eq!(strings(&v["human_events"]), HUMAN_EVENTS);
+    // The Python's, and those the Rust runtime has added since.
+    let mut human = strings(&v["human_events"]);
+    human.extend(["removal_failed", "roles_held"].map(str::to_owned));
+    human.sort();
+    assert_eq!(human, HUMAN_EVENTS);
     let cases = v["cases"].as_array().unwrap();
     let ordered_cases = ordered::items(ordered::at(&ordered, "cases"));
     assert!(cases.len() > 200);
