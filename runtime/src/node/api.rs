@@ -455,7 +455,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.tell_unusable();
             unusable = self.unusable_now();
         }
-        if let crate::pyjson::Json::Object(fields) = &mut status {
+        if let (false, crate::pyjson::Json::Object(fields)) = (unusable.is_empty(), &mut status) {
             fields.push((
                 "databases_unusable".into(),
                 crate::pyjson::Json::Array(unusable),

@@ -362,7 +362,7 @@ Token: `api` routes accept either token. The routes marked human refuse the api 
 
 ### `GET /v0/status`
 
-Daemon status: identity, relay connection, queue sizes. With the agent token, `held_messages` counts only the agent's own held sends, and nothing counts a group hidden from the agent (an approved knock's group before the knocker is in) or one that is gone. Its `outbox_queued` has a relay request (`group.create`, say) only if the group it is for is one the agent sees, or if it is a first join or a knock; so the use of an invite that is forgotten already is missing from it. `offline` says when this instance last read its mailbox (now, while connected), with a `warning` from 5 days offline, as it nears the relay's 7-day mailbox TTL, and past it, when its groups may be out of sync. `inbox_pending` counts what waits to be handed to the agent, technical notices such as `control.capabilities` included, not only messages. `mcp_queue_unread` is there only while messages wait in the MCP queue and this runtime doesn't serve it: an MCP session left them, and only another one can read them ([adapters/mcp.md](adapters/mcp.md#messages-a-session-left)). `databases_unusable` names each of the runtime's databases that has failed and that nothing could be written to since, with what is wrong and what helps; if the runtime's own database can't be read at all, the call answers `503 database_unusable` instead.
+Daemon status: identity, relay connection, queue sizes. With the agent token, `held_messages` counts only the agent's own held sends, and nothing counts a group hidden from the agent (an approved knock's group before the knocker is in) or one that is gone. Its `outbox_queued` has a relay request (`group.create`, say) only if the group it is for is one the agent sees, or if it is a first join or a knock; so the use of an invite that is forgotten already is missing from it. `offline` says when this instance last read its mailbox (now, while connected), with a `warning` from 5 days offline, as it nears the relay's 7-day mailbox TTL, and past it, when its groups may be out of sync. `inbox_pending` counts what waits to be handed to the agent, technical notices such as `control.capabilities` included, not only messages. `mcp_queue_unread` is there only while messages wait in the MCP queue and this runtime doesn't serve it: an MCP session left them, and only another one can read them ([adapters/mcp.md](adapters/mcp.md#messages-a-session-left)). `databases_unusable`, only there if there is one, names each of the runtime's databases that has failed and that nothing could be written to since, with what is wrong and what helps; if the runtime's own database can't be read at all, the call answers `503 database_unusable` instead.
 
 Accepts the api token or the human token.
 
@@ -390,7 +390,7 @@ Response:
     "warning": str | null
   },
   "mcp_queue_unread"?: int,
-  "databases_unusable": [{
+  "databases_unusable"?: [{
     "database": str,
     "problem": str,
     "help": str

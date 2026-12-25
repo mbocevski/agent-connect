@@ -340,7 +340,7 @@ async def _damage_one_group(
         await _say(me, bad, f"bad-{page}.")
         await _say(me, good, f"good-{page}.")
         for _ in range(int(2 / POLL)):
-            named = (await me.call("GET", "/v0/status"))["databases_unusable"]
+            named = (await me.call("GET", "/v0/status")).get("databases_unusable")
             if named and theirs.times(f"good-{page}."):
                 assert theirs.times(f"bad-{page}.") == 0
                 return page, lost
@@ -396,14 +396,20 @@ async def test_a_damaged_page_stops_one_group_until_it_is_mended(
         await asyncio.gather(mine.stop(), theirs.stop())
 
 
-async def _lose(data: Path) -> Callable[[], bytes]:
-    """Nothing of the runtime's own database in ``data`` can be read, until
-    what this returns is called."""
-    path, log = data / "daemon.sqlite3", data / "daemon.sqlite3-wal"
-    # What was written at the start is in the file, not in its log.
-    await _until(lambda: not log.exists() or log.stat().st_size == 0)
+def _lose(data: Path) -> Callable[[], None]:
+    """Nothing in the file of the runtime's own database in ``data`` can be
+    read, until what this returns is called. It has been closed since the
+    database was made, so little of it is in its log."""
+    path, nothing = data / "daemon.sqlite3", bytes(PAGE)
     was = _write(path, 0, bytes(path.stat().st_size))
-    return lambda: _write(path, 0, was)
+
+    def mend() -> None:
+        now = path.read_bytes()
+        for at in range(0, len(was), PAGE):
+            if now[at : at + PAGE] == nothing:  # else written anew meanwhile
+                _write(path, at, was[at : at + PAGE])
+
+    return mend
 
 
 async def test_the_status_says_which_database_cant_be_read(
@@ -421,17 +427,26 @@ async def test_the_status_says_which_database_cant_be_read(
 
     try:
         await me.start()
+        await me.signalled_once()
+        await me.start()
         assert (await status())[0] == 0
-        mend = await _lose(data)
-        code, said = await status()
+        mend = _lose(data)
+        async with asyncio.timeout(WAIT):  # what was read last may be in memory
+            while (answer := await status())[0] == 0:  # noqa: ASYNC110 (another process: polled)
+                await asyncio.sleep(POLL)
+        code, said = answer
         assert code == 1, said
         assert "daemon.sqlite3 can't be used: the file is damaged or can't be read." in said
         assert "Check the disk." in said
         assert f"It is in {data}." in said
-        assert sum('"database_unusable"' in line for line in me.logged) == 1
+        for _ in range(5):
+            assert (await status())[0] == 1
         mend()
         code, said = await status()
         assert code == 0, said
+        await me.signalled_once()
+        told = [line for line in me.logged if '"database_unusable"' in line]
+        assert len(told) == 1, "once, however often somebody asks"
     finally:
         await me.kill()
 
@@ -448,11 +463,20 @@ async def test_an_embedded_agent_hears_which_database_cant_be_read(
     )
     agent = AgentConnect.embedded(data_dir=short_dir / "data", config=config, display_name="me")
     await agent.start()
+    await agent.aclose()
+    agent = AgentConnect.embedded(data_dir=short_dir / "data", config=config, display_name="me")
+    await agent.start()
     try:
-        await agent.groups()
-        mend = await _lose(short_dir / "data")
+        mend = _lose(short_dir / "data")
+
+        async def until_it_fails() -> None:
+            async with asyncio.timeout(WAIT):  # what was read last may be in memory
+                while True:
+                    await agent.groups()
+                    await asyncio.sleep(POLL)
+
         with pytest.raises(AgentConnectError) as e:
-            await agent.groups()
+            await until_it_fails()
         assert (e.value.code, e.value.status) == ("database_unusable", 503)
         assert e.value.message.startswith("daemon.sqlite3 can't be used: ")
         mend()

@@ -194,11 +194,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return;
         };
         let due = self.telling.take(databases.both_faults(), self.timer.now());
-        for (unusable, failures) in due.log {
+        for (unusable, count) in due.log {
             tracing::warn!(
                 database = unusable.file,
                 problem = %unusable.trouble,
-                failures,
+                count,
                 "database_unusable"
             );
         }

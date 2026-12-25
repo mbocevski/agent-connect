@@ -326,17 +326,6 @@ fn undraw(payload: &mut Json, case: &Value, label: &str) {
     }
 }
 
-/// Takes out of the status what the recorded runtime didn't say, once it is
-/// checked: no database fails here.
-fn without_new_fields(payload: &mut Json, case: &Value, label: &str) {
-    if let (Some("/v0/status"), Json::Object(fields)) = (case["target"].as_str(), payload) {
-        let new = |(k, _): &mut (String, Json)| k == "databases_unusable";
-        for (_, value) in fields.extract_if(.., new) {
-            assert_eq!(value, Json::Array(Vec::new()), "{label}");
-        }
-    }
-}
-
 /// Every case of every file, against the node.
 #[tokio::test]
 async fn the_node_answers_each_bound_route_as_the_python_does() {
@@ -349,7 +338,6 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
             let label = format!("{name}: {}", case["name"].as_str().unwrap());
             let mut got = answer(&router, case, &head_text(case, &tokens)).await;
             undraw(&mut got.payload, case, &label);
-            without_new_fields(&mut got.payload, case, &label);
             let body = pyjson::dumps(&got.payload);
             match case["kind"].as_str().unwrap() {
                 "same" => {
