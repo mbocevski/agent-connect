@@ -990,13 +990,16 @@ def test_a_recorded_mismatch_is_told_whatever_happens_to_the_daemon(
     assert "Tell the other members over a trusted channel" in result.stdout
     assert "couldn't be checked" in result.stdout
     assert "If you were the owner" in result.stdout
-    assert "`agentconnect events --json`" in result.stdout  # the plain list has no hand-over
+    said = " ".join(result.stdout.split())
+    assert "`agentconnect events --json`" in said  # the plain list has no hand-over
+    # An owner with another instance in the group hands nothing over, and the
+    # event has no `transfer`: that group needs no recreating.
+    assert "If it has a `transfer` that isn't `confirmed`, the members must recreate" in said
     fake.routes[f"GET /v0/groups/{GID}"] = [shown, GONE]
     code, out = fake.json("verify", GID, input=answers)
     assert code == 6
     hint = out.pop("hint")
-    assert "`agentconnect events --json`" in hint
-    assert hint in " ".join(result.stdout.split())
+    assert hint in said
     assert conforms({**out, "hint": hint}, SCHEMAS["verify (mismatch)"])
     assert out == {
         "outcome": "mismatch",
@@ -1024,6 +1027,10 @@ def test_a_hand_over_read_only_in_part_is_unknown(fake: Fake) -> None:
         GONE,
         ApiClientError(0, "not_running", "cannot reach the daemon"),
         ApiClientError(500, "error", "the answer isn't JSON"),
+        ApiClientError(200, "error", "the answer isn't JSON"),
+        ApiClientError(401, "auth_failed", "bad token"),
+        ApiClientError(409, "conflict", "another change is under way"),
+        ApiClientError(429, "rate_limited", "too many requests"),
     ],
 )
 @pytest.mark.parametrize("answers", [DIFFER, LABELS_DIFFER])
@@ -1046,6 +1053,25 @@ def test_a_mismatch_the_daemon_didnt_confirm_is_never_all_well(
     code, out = fake.json("verify", GID, input=answers)
     assert (code, out["error"]["code"]) == (1, "mismatch_unconfirmed")
     assert "may still be in the group" in out["error"]["message"]
+
+
+@pytest.mark.parametrize("answers", [DIFFER, LABELS_DIFFER])
+def test_ctrl_c_does_not_hide_a_mismatch(fake: Fake, answers: str) -> None:
+    """While it is being recorded it may be through already, and after that
+    the group is left."""
+
+    def ctrl_c(_body: object) -> None:
+        raise KeyboardInterrupt
+
+    mismatch_routes(fake)
+    fake.routes["GET /v0/events?after=0"] = ctrl_c
+    code, out = fake.json("verify", GID, input=answers)
+    assert (code, out["status"]) == (6, "left")
+    assert out["ownership_transfer_unknown"] is True
+    fake.routes[f"POST /v0/groups/{GID}/sas/mismatch"] = ctrl_c
+    fake.routes[f"POST /v0/groups/{GID}/sas/runs/{RUN}/labels"] = ctrl_c
+    code, out = fake.json("verify", GID, input=answers)
+    assert (code, out["error"]["code"]) == (1, "mismatch_unconfirmed")
 
 
 def test_labels_the_daemon_refused_are_its_refusal(fake: Fake) -> None:
