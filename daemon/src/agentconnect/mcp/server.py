@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import io
 import json
 import os
 import signal
+import stat
 import tomllib
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -263,14 +265,23 @@ class Written:
 
 class LineReader:
     """The client's messages, one per line, from a pipe or terminal; closable
-    from another task (a signal), which ends the iteration as EOF would."""
+    from another task (a signal), which ends the iteration as EOF would.
+
+    The event loop can't watch a file or the null device: epoll refuses them,
+    and asyncio only logs that. Those are read in a thread. A read of them
+    returns at once, so one that is under way doesn't hold up the stop."""
 
     def __init__(self, fd: int) -> None:
         self._fd = fd
         self._reader = asyncio.StreamReader(limit=MAX_LINE)
         self._transport: asyncio.ReadTransport | None = None
+        self._file: io.BufferedReader | None = None
+        self._closed = False
 
     async def open(self) -> None:
+        if not _watchable(self._fd):
+            self._file = os.fdopen(self._fd, "rb", closefd=False)
+            return
         loop = asyncio.get_running_loop()
         pipe = os.fdopen(self._fd, "rb", buffering=0, closefd=False)
         protocol = asyncio.StreamReaderProtocol(self._reader)
@@ -278,6 +289,7 @@ class LineReader:
 
     def close(self) -> None:
         """End the input now: the server sees EOF and stops."""
+        self._closed = True
         if self._transport is not None:
             self._transport.close()
         self._reader.feed_eof()
@@ -288,7 +300,7 @@ class LineReader:
     async def _lines(self) -> AsyncIterator[str]:
         while True:
             try:
-                line = await self._reader.readline()
+                line = await self._line()
             except (ValueError, asyncio.LimitOverrunError):
                 LOG.warning("mcp_line_too_long")
                 return
@@ -296,6 +308,31 @@ class LineReader:
                 return
             if line.strip():
                 yield line.decode("utf-8", "replace")
+
+    async def _line(self) -> bytes:
+        """The next line, or nothing at the end of the input."""
+        if self._file is None:
+            return await self._reader.readline()
+        line = b"" if self._closed else await asyncio.to_thread(self._file.readline, MAX_LINE + 1)
+        if len(line) > MAX_LINE:
+            msg = "the line is too long"
+            raise ValueError(msg)
+        return b"" if self._closed else line
+
+
+def _watchable(fd: int) -> bool:
+    """Whether the event loop can wait for input on ``fd``."""
+    mode = os.fstat(fd).st_mode
+    return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or os.isatty(fd)
+
+
+def _readable(fd: int) -> bool:
+    """Whether ``fd`` is open for reading, and no directory."""
+    try:
+        access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+        return access != os.O_WRONLY and not stat.S_ISDIR(os.fstat(fd).st_mode)
+    except OSError:
+        return False
 
 
 @dataclass
@@ -309,7 +346,11 @@ class StdioFds:
 def claim_stdio() -> StdioFds:
     """Keep private copies of fd 0 and 1 for MCP, then point fd 0 at the
     null device and fd 1 at stderr, so nothing else in the process (or a
-    child) reads the client's input or writes into the channel."""
+    child) reads the client's input or writes into the channel. An input that
+    can't be read is refused (``no_input``) before that."""
+    if not _readable(0):
+        msg = "no input to read: the server needs an MCP client on its standard input"
+        raise ToolError("no_input", msg)
     fds = StdioFds(os.dup(0), os.dup(1))
     devnull = os.open(os.devnull, os.O_RDONLY)
     try:

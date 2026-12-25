@@ -319,7 +319,10 @@ the identity.
 ## Lifecycle and logs
 
 The server stops on stdin EOF (the agent tool ended the session) or SIGTERM
-or SIGINT. Tool calls in flight are cancelled, queued sends get up to 3
+or SIGINT. An input that has already ended, such as `/dev/null`, ends the
+server at once with exit code 0. One that can't be read at all is refused with
+exit code 2: the server needs an MCP client on its standard input. When the
+server stops, tool calls in flight are cancelled, queued sends get up to 3
 seconds to go out while the relay is connected, and the lock is released.
 What didn't go out stays in the encrypted outbox for the next session.
 

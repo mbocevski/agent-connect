@@ -329,8 +329,10 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     the daemon or MCP session that runs on it. Its tools are agent-scope only;
     approvals, verify and safety stay CLI commands for the human
     (docs/adapters/mcp.md). stdout carries MCP only; logs go to stderr or
-    --log-file. Stops on stdin EOF, SIGTERM or SIGINT. It turns core dumps
-    off for itself, so a crash doesn't write its memory to disk.
+    --log-file. Stops on stdin EOF, SIGTERM or SIGINT: at once when the input
+    has already ended (/dev/null), and with exit code 2 when it can't be read.
+    It turns core dumps off for itself, so a crash doesn't write its memory to
+    disk.
     """
     from agentconnect import mcp as mcp_host  # noqa: PLC0415 - heavy, and this command only
 
@@ -346,9 +348,9 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     log.configure()
     coredump.report()
     log.forward_node_logs()
-    fds = mcp_host.claim_stdio()
     with guard(False):
         try:
+            fds = mcp_host.claim_stdio()
             asyncio.run(mcp_host.serve(cfg, source, fds))
             log.wait_for_last_line()
         except mcp_host.ToolError as e:
