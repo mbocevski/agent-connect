@@ -1732,6 +1732,14 @@ impl std::fmt::Debug for SqliteStore {
     }
 }
 
+#[cfg(all(test, feature = "sqlite"))]
+impl SqliteStore {
+    /// The connection, for a test to read every row.
+    pub(crate) fn conn_for_testing(&self) -> &Connection {
+        self.conn()
+    }
+}
+
 #[cfg(feature = "sqlite")]
 impl sealed::Backend for SqliteStore {
     type Inner = SqliteMls;

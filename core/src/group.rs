@@ -1048,9 +1048,8 @@ impl<S: Store> Client<S> {
                 replayed: true,
             });
         }
-        self.begin_step();
         let tx = Tx::begin(self.store())?;
-        match self.settled(self.join_inner(joining, wrapped)) {
+        match self.join_inner(joining, wrapped) {
             Ok(group) => {
                 if let Some((key, context)) = journal_as {
                     journal::record(
@@ -1106,7 +1105,15 @@ impl<S: Store> Client<S> {
         records::delete_group(self.provider.records(), gid.as_slice())
     }
 
+    /// Opens and joins a Welcome in the caller's transaction. A failure of
+    /// the store meanwhile is one, whatever OpenMLS made of it
+    /// ([`Client::settled`]), so it doesn't use the KeyPackage up.
     fn join_inner(&self, joining: &Joining<'_>, wrapped: &[u8]) -> Result<Group> {
+        self.begin_step();
+        self.settled(self.join_unsettled(joining, wrapped))
+    }
+
+    fn join_unsettled(&self, joining: &Joining<'_>, wrapped: &[u8]) -> Result<Group> {
         let welcome_bytes = match joining {
             Joining::Invite {
                 invite, expected, ..
@@ -3762,5 +3769,7 @@ mod knock_tests;
 mod rejoin_tests;
 #[cfg(test)]
 mod sas_grind_tests;
+#[cfg(all(test, feature = "sqlite"))]
+mod store_refusal_tests;
 #[cfg(test)]
 mod tests;
