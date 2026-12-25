@@ -181,16 +181,26 @@ each that isn't a success:
 | What comes | What happens |
 |---|---|
 | Another member's commit, the ordinary conflict | As soon as it arrives and passes the checks, it is merged. The same transaction discards the pending commit and saves its key. The change is built again on the new epoch at once, if it is still needed and allowed |
-| The commit's own copy | It is merged, and the change has landed. An Add's Welcome goes out. If the human was told that the change failed, `change_landed` says that it took effect after all. `relay_misbehaviour` says that the relay refused what it delivered |
+| The commit's own copy | It is merged, and the change has landed. An Add's Welcome goes out. If the human was told that the change failed, `change_landed` comes with the usual event for it, and names the `commit_failed` it corrects. `relay_misbehaviour` says that the relay refused what it delivered |
 | Neither, and the relay names a later epoch | As today: 60 seconds after each refusal, and at the third the group is out of sync (`no_winning_commit`). The commit is discarded, its key saved, and the instance asks for its way back. The human gets `commit_failed` for the change |
-| Neither, and the relay names no later epoch | The same bytes go again, at most 8 times. Then the change fails with `commit_failed`, which says that it may still take effect in this epoch. The commit stays pending, and is no longer sent |
+| Neither, and the relay names no later epoch | The same bytes go again, at most 8 times. Then the change fails with `commit_failed`. The commit stays pending, and is no longer sent |
 | A refusal that sending again can't change (`bad_request`, say) | The change fails at once with the same event. The commit stays pending, and is no longer sent |
 | No answer, or only "not now" (`rate_limited`, say) | The same bytes go again for as long as it takes. A change made by a human that has neither landed nor failed after 10 minutes raises `change_waiting` once, also while the instance is offline |
 
-A removal that fails also raises `removal_failed`, as today. Its `outcome` is
-`unknown` once a commit was sent, since only the relay says that it was
-refused. A human who tries again after a failure makes a new change: if it is
-the same one in the same epoch, the pending bytes are sent again.
+**The event says that the outcome is unknown.** `commit_failed` carries
+`outcome: unknown` for every kind of change whose commit was sent, since only
+the relay says that it was refused. It says too that the change may still take
+effect in this epoch. `removal_failed` has that field today, and still comes
+with a removal.
+
+**A late Add must still be wanted.** If the human has withdrawn the approval or
+revoked the invite by the time a refused Add lands, no Welcome goes out, and
+the instance removes the joiner again, as it does today for an approval
+withdrawn after its Add.
+
+Once a change has failed, the queue goes on in the current epoch. A human who
+tries again after a failure makes a new change: if it is the same one in the
+same epoch, the pending bytes are sent again.
 
 At most 256 keys are kept, since the request names them all. With one more, the
 instance keeps the oldest, which is the last leaf the group was seen to hold,
@@ -666,12 +676,14 @@ feature is off until slice 7.
    `change_waiting`. In a 1:1 where an Add is refused for good, a message still
    goes out, and the peer's leave is taken in; a refused Add that the relay
    delivers later raises `change_landed`; a withdrawn change isn't sent again;
-   no message is sealed while the relay's answer is still open. The key is
-   saved both when the winner is merged and when an own commit takes the place.
-   The same cases run against a relay of 0.2.x, whose refusal codes they rest
-   on. With one peer and a second instance on either side, with an owner's own
-   replicas only (where the keys wait for a replica), and with nobody else, the
-   keys go too.
+   a refused Add that lands after its approval was withdrawn sends no Welcome,
+   and its joiner is removed; `outcome` is `unknown` for each kind of change
+   that was sent; a message goes out after a change has failed; no message is
+   sealed while the relay's answer is still open. The key is saved both when
+   the winner is merged and when an own commit takes the place. The same cases
+   run against a relay of 0.2.x, whose refusal codes they rest on. With one
+   peer and a second instance on either side, with an owner's own replicas only
+   (where the keys wait for a replica), and with nobody else, the keys go too.
 
 2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
    Update in every Add; the daily Update of the owner's and admins' instances.
@@ -743,7 +755,7 @@ commits, in the core and the runtime.
 
 Slices 1, 2, 3 and 5 can be built side by side. 4 needs 1 and 3, and the fix
 that lets a join skip the lifetime check; 6 and 7 need 4 and 5. Slices 4, 6 and
-7 get a security review each.
+7, and the second pull request of slice 1, get a security review each.
 
 ## Changes to ADR-013
 
