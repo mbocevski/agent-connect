@@ -101,7 +101,7 @@ async def test_a_removal_seen_to_land_isnt_reported_as_failed(
 
     if seen:
         assert told(a, gid) == ["member_removed", "epoch_changed"]
-        assert a.epoch(gid) == b.epoch(gid)
+        await b.wait(lambda: b.epoch(gid) == a.epoch(gid))
     else:
         assert told(a, gid) == ["commit_failed", "removal_failed"]
         (failed,) = a.human_events(gid, "removal_failed")
@@ -173,7 +173,9 @@ async def test_a_member_out_of_sync_applies_another_members_commit(group: GroupF
     await a.remove_member(gid, c.me)
     await b.wait(lambda: "epoch_changed" in told(b, gid))
     assert told(b, gid) == ["member_removed", "epoch_changed"]
-    assert (b.epoch(gid), c.me in identities(b, gid)) == (a.epoch(gid), False)
+    assert c.me not in identities(b, gid)
+    # Alice merges it once the relay's answer reaches her, which may be later.
+    await a.wait(lambda: a.epoch(gid) == b.epoch(gid))
     assert info(b, gid)["out_of_sync"]
 
 
