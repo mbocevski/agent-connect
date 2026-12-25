@@ -58,7 +58,7 @@ ResyncRequest = {
   "v": 0,
   "group_id": "<b64url>",
   "epoch": <the last epoch the instance shared, below; the envelope's `epoch` too>,
-  "leaves": ["<b64url SHA-256 of a leaf's encryption_key>", …],   // 1 to 32
+  "leaves": ["<b64url SHA-256 of a leaf's encryption_key>", …],   // 1 to 256
   "key_package": "<b64url KeyPackage>",
   "issued_at": <unix seconds>,
   "expires_at": <unix seconds, 1 s to 7 days after issued_at>,
@@ -126,12 +126,44 @@ identity isn't enough where there are more: the relay could show the commit to
 one dishonest member only, and have it answer. All of them are erased when the
 instance leaves, is removed, or its human deletes the group.
 
-**The limit is 32, and none is dropped to make room.** Otherwise a relay that
-accepts commit after commit, and delivers only the first few, could wait until
-the one key that matters is gone. Own commits may use 16. After that, until the
-group is seen to follow, the instance makes no Update by itself, its Adds go
-without one, and its other commits are refused (`409 group_silent`). The rest
-is for requests. When they are used up it stops asking, and tells its human.
+**How many.** Each own commit with an update path adds one key, until the group
+is seen to have followed. No commit is ever refused for this: an owner may have
+to remove someone in a hurry, after a theft for instance.
+
+| Own commit | Adds a key |
+|---|---|
+| Automatic Update | Yes. None is made while 64 keys are kept |
+| Add | Yes, up to 64 keys. After that it goes without an Update, as today, and adds none |
+| Add that also changes the policy, removal, policy change, owner transfer | Yes, always |
+| A new request | Yes, its KeyPackage's |
+
+At most 256 keys are kept, since the request names them all. With one more, the
+instance keeps the oldest, which is the last leaf the group was seen to hold,
+and the 255 newest.
+
+An ordinary group stays far below that. A joining instance sends
+`control.capabilities` to the whole group at once, so two joiners of different
+identities are enough for the keys before them to go. Setting up a group for 30
+agents never gets near 64. Neither do holidays: if every other member is
+offline, an owner that stays online makes one Update a day, and reaches 64
+after two months. The Updates then pause until members are back. Only removals
+and policy changes made by a human can lead from there to 256, about 190 of
+them without a sign of life from the group.
+
+So what remains for a lying relay is this: it accepts more than 255 such
+commits, delivers only some of them, and nobody is heard all that time. The
+human has been told long before:
+
+- **The group's details** show how many own changes the others haven't been seen
+  to follow, and since when. That is worth knowing after any removal: until the
+  others follow, the one removed still reads what they send.
+- **At 64 keys** there is one event, `changes_unseen`, with that number and that
+  date. It says that the members may be offline or the relay may be holding the
+  changes back, and advises asking the members some other way. If they are
+  online and don't see the changes, the relay is at fault, and the way out is a
+  new group through another relay.
+- **At 256** it comes once more. It adds that further changes still work, but
+  that a re-sync may fail if the relay didn't pass on what it accepted.
 
 Coming back, the instance commits an Update at once, so that this can happen
 soon. An instance of the owner doesn't while `succession` is set, since that
@@ -139,8 +171,7 @@ would void the votes. It keeps the keys until its next commit. Until then a
 held request can cause one more re-sync, but no lockout.
 
 **What keeping them costs.** Usually a key lives on until `k` members have sent
-something after the next commit. In a silent group it is up to 16 own commits:
-16 days with a daily Update.
+something after the next commit. In a silent group it can be months.
 
 | Someone has | What the kept keys change |
 |---|---|
@@ -371,6 +402,7 @@ is possible 24 hours after the last one, or at once when the human asks for it.
 |---|---|---|
 | The instance's human | `resync_requested` | Out of sync; asked the group for a way back |
 | | `group_resynced` | Who answered; members, roles and policy before and after; verification reset; confirmed by whom, or what is needed |
+| | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
 | The instance's agent | `resynced` | What it knew of the group may not hold any more |
 | Every other member's human | `member_resynced` | Whose instance came back, its role, who answered |
@@ -412,8 +444,8 @@ The last line is what remains. The commits are gone once the real instance
 acked them, or after 7 days. To keep the window short, an instance of the owner
 or an admin commits an Update when it is connected and its last commit is 24
 hours old, also when it sends nothing. Then a copy older than a day is of no
-use, unless the instance has been offline or out of sync since, or has reached
-the limit of 16 commits in a silent group.
+use, unless the instance has been offline or out of sync since, or its
+automatic Updates have paused after 64 days in a silent group.
 
 An instance of the owner doesn't do this while `succession` is set. Each commit
 of the owner ends the round and voids every vote (ADR-008), so a lost device
@@ -458,7 +490,7 @@ so they can write messages and commits as that leaf.
 
 The relay's own rules for a `resync_request`: the sender is in the group's
 member set (`not_member` otherwise, which tells a removed instance that it
-needs an invite), `ct` is at most 16 KiB, its `epoch` is before the current one
+needs an invite), `ct` is at most 32 KiB, its `epoch` is before the current one
 (`epoch_conflict`), at most 10 an hour per mailbox and group, and it goes to
 every other member as group traffic. The commit and the Welcome need no new
 rule: a commit whose `routing` removes and adds the same mailbox keeps it as a
@@ -498,7 +530,7 @@ so that member would be out of sync itself. So:
 | SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; the key of a refused commit), §9.2, §9.5 (the daily Update belongs in §3.1), §12 |
 | Protocol version | Stays 0: nothing existing changes its meaning, and the capability keeps the new commit away from those who don't know it |
 | Group policy | None. A new field would make 0.2.x reject every policy that has it |
-| Local API and events | The events above; `resync` in the group's details; the two commands; `409 resync_unconfirmed`, `409 group_silent` |
+| Local API and events | The events above; `resync` in the group's details; the two commands; `409 resync_unconfirmed`; the number of own changes not seen to be followed, in the group's details |
 | Store | The live request, the leaf's keys, the last confirmed epoch and roster, and the unconfirmed state |
 
 ## What it doesn't solve
@@ -543,8 +575,9 @@ feature is off until slice 7.
    with a crash on either side. *Negative:* nothing is erased on the word of
    fewer than `k` identities, or of an unconfirmed one; no `init_key` is left
    after a join; nothing is left once it
-   is, or after a leave or a removal; a relay that accepts 17 commits and
-   delivers three doesn't make it drop a key.
+   is, or after a leave or a removal; a removal is
+   still made at 64 keys and at 256; at 257 the oldest stays; at 64 no automatic
+   Update is made, and an Add adds no key.
 
 2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
    Update in every Add; the daily Update of the owner's and admins' instances. It
@@ -557,7 +590,7 @@ feature is off until slice 7.
 3. **The request, in the core.** `ResyncRequest`, its label, vectors in
    `testdata/resync.json` for both languages.
    *Negative:* each field changed; another `SK`; a certificate of another
-   instance; a second encoding; a lifetime over 7 days; no leaf, and 33; its own
+   instance; a second encoding; a lifetime over 7 days; no leaf, and 257; its own
    KeyPackage's leaf among `leaves`; a KeyPackage that expires too early.
 
 4. **The commit and the Welcome, in the core.** Build, authorise, seal, open.
@@ -571,8 +604,7 @@ feature is off until slice 7.
    that can't open the Welcome; a Welcome from a member the instance didn't know,
    or from one it tried to remove. **An unanswered request after the instance is
    back:** a second request that names the first one's KeyPackage is committed
-   before and after the second one's expiry. Before the instance's Update it can
-   join; after it, every member rejects the commit.
+   before and after the second one's expiry. Before the instance's Update it can join; after it, every member rejects the commit.
 
 5. **The relay.** The new kind and its limits.
    *Tests:* fan-out, `not_member`, the current epoch, size and rate, no `ct` in
@@ -589,7 +621,8 @@ feature is off until slice 7.
 7. **The asking side, in the runtime.** The request and its repeats, the
    unconfirmed state, what waits, the events, the CLI and the guide.
    *Tests:* each way of confirming; a crash at each step; queued messages go once
-   and in order; an answer without a Welcome, twice in a row. *Negative:* while
+   and in order; an answer without a Welcome, twice in a row; `changes_unseen` comes
+   once at 64 keys and once at 256, and never while a group of 30 is set up. *Negative:* while
    unconfirmed, nothing leaves the agent, and no invite or policy change is made.
    **Two instances out of sync in a removed member's fork** don't confirm it to
    each other. **A pair whose peer removed an instance:** an answer from that
