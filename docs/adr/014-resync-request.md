@@ -309,11 +309,11 @@ Anything else is `unauthorized_commit`. If the checks pass, `remove`, `invite`,
 "only the owner may remove the owner's instances" and "the owner must keep an
 instance" don't apply: the leaf replaced counts as kept.
 
-**The KeyPackage's lifetime.** OpenMLS checks it against each member's clock,
-which would split the members that are online from those that process the
-commit later. So a commit whose `authenticated_data` carries `ac_resync` is
-processed without that check (`process_message_with_lifetime_policy`). Check 4
-takes its place, and needs no clock.
+**The KeyPackage's lifetime.** No receiver of a commit checks it against its
+clock (SPEC §6.2, "KeyPackage lifetime"), as that would split the members that
+are online from those that process the commit later. For an ordinary Add only
+the inviter checks it. Here every member does, by check 4, which needs no
+clock.
 
 **"Unused"** is what each member remembers, as for any Add today, so one that
 joined later can't tell. What is left is a dishonest member that commits a used
@@ -392,11 +392,9 @@ So opening it takes the private key of the leaf that was in the group, as well
 as `SK` and the KeyPackage's keys. That is the answer to a copied device key:
 see [below](#someone-with-a-copy-of-the-instances-key).
 
-OpenMLS also checks, on joining, the lifetime of each leaf that still comes
-from a KeyPackage. A member that only reads never renews its leaf, so after 84
-days it would block every Welcome. So every join has to skip that check, which
-RFC 9420 leaves to the application. That is a fix of its own, for invites as
-well, and the re-sync relies on it.
+The lifetime of the other leaves in the Welcome's tree isn't checked, as for any
+join (SPEC §6.3): a member that only reads never renews its leaf, so after 84
+days it would block every Welcome.
 
 The instance accepts the Welcome only if it opens so, passes SPEC §6.3's checks
 and a rejoin's (the group it named, the recorded `created_by`), and the member
@@ -745,8 +743,8 @@ feature is off until slice 7.
    leaf of a refused own commit, and the one before a commit merged alone, are
    named and open. *Negative:* forged request; replay after a re-sync and after
    a rejoin; a removed instance; a leaf not named; a used KeyPackage; the
-   leaf's holder as committer; each extra proposal; an ordinary Add of an
-   expired KeyPackage, in a commit that carries `ac_resync`; a leaf without the
+   leaf's holder as committer; each extra proposal; a KeyPackage that
+   fails check 4, from a committer that skipped it; a leaf without the
    capability; an old copy that can't open the Welcome; a Welcome from a member
    the instance didn't know, or from one it tried to remove. **An unanswered
    request after the instance is back:** a second request that names the first
@@ -793,9 +791,9 @@ feature is off until slice 7.
 Slice 1 is two pull requests: first the keys in the core, then the refused
 commits, in the core and the runtime.
 
-Slices 1, 2, 3 and 5 can be built side by side. 4 needs 1 and 3, and the fix
-that lets a join skip the lifetime check; 6 and 7 need 4 and 5. Slices 4, 6 and
-7, and the second pull request of slice 1, get a security review each.
+Slices 1, 2, 3 and 5 can be built side by side. 4 needs 1 and 3; 6 and
+7 need 4 and 5. Slices 4, 6 and 7, and the second pull request of slice 1, get a
+security review each.
 
 ## Changes to ADR-013
 
