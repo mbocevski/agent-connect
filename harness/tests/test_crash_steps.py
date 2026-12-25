@@ -615,6 +615,7 @@ async def test_a_message_queued_while_offline_waits_for_the_drain_of_the_new_con
     await b.send(gid, {"text": "held"})
     b.proxy.heal()
     await advance_until(advance, 1, lambda: bool(back))
+    await b.connected()  # signed in: the step below is longer than a sign-in may take
     with pytest.raises(TimeoutError):
         await a.adapter.wait_for(lambda: bool(texts(a, gid)), 1.0)
     assert b.outbox_queued == 1
