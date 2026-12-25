@@ -675,6 +675,35 @@ async fn a_missing_adapter_is_told_at_the_start() {
     }
 }
 
+/// Groups that can't be checked at the start don't keep the adapters from
+/// starting: messages are handed over once the store reads again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_that_cant_be_checked_stops_no_adapter() {
+    let records = crate::node::test_support::log_records();
+    for (broken, mended) in [
+        (
+            "INSERT INTO kv (key, value) VALUES ('delivery/unavailable', 'cut')",
+            "DELETE FROM kv WHERE key = 'delivery/unavailable'",
+        ),
+        (
+            "UPDATE groups SET origin = 'cut'",
+            "UPDATE groups SET origin = NULL",
+        ),
+    ] {
+        let (_dir, node, group, _timer) = opened();
+        write(&node, broken, &[]);
+        let a = Recorder::new("a", Mode::Ack);
+        start(&node, &[&a], &["a"]);
+        let mut logged = std::mem::take(&mut *records.lock().unwrap());
+        logged.retain(|r| r.event == "held_groups_unchecked");
+        assert_eq!(logged.len(), 1, "{broken}: {logged:?}");
+        write(&node, mended, &[]);
+        receive(&node, &group, "m-0", "a2a.message", "{}");
+        settle().await;
+        assert_eq!(a.msg_ids(), ["m-0"], "{broken}");
+    }
+}
+
 /// A message whose relay ack was kept back for its delivery is acked at
 /// the relay once it is done, and once only; one that was acked when it
 /// came is not acked again.

@@ -873,6 +873,46 @@ mod tests {
         }
     }
 
+    /// A group whose register can't be read keeps no other group's grant
+    /// from being taken back. With a group that can't be read itself nothing
+    /// is, and the node still starts.
+    #[tokio::test]
+    async fn a_register_that_cant_be_read_stops_no_other_group() {
+        let records = crate::node::test_support::log_records();
+        for (broken, taken_back) in [
+            (
+                "UPDATE floor_state SET state = 'cut' WHERE group_id = ?",
+                true,
+            ),
+            ("UPDATE groups SET origin = 'cut' WHERE group_id = ?", false),
+        ] {
+            let (_dir, node, group) = node();
+            let node = std::sync::Arc::new(node);
+            {
+                // The seeded node's first id is the fixture's group's.
+                let databases = node.databases().unwrap();
+                let client = databases.client().lock().unwrap();
+                assert!(client.create_group("", "").is_err());
+            }
+            let digest = crate::tokens::HumanDigest::for_tests("human token");
+            let human = crate::node::api::Caller::Human(digest.admit("human token").unwrap());
+            let named = pyjson::loads(br#"{"name": "Ops"}"#, 8).unwrap();
+            let made = Value::from(&node.create_group(&human, &named).unwrap());
+            let other = made["group_id"].as_str().unwrap();
+            pending_grant(&node, other, &json!({}));
+            node.stored(|tx| tx.execute(broken, &[SqlValue::Text(group)]).map(drop))
+                .unwrap();
+            node.start(&crate::platform::TokioSpawn::new(
+                tokio::runtime::Handle::current(),
+            ));
+            let pending = floor_row(&node, other).1["pending"].get("m-own").is_some();
+            assert_eq!(pending, !taken_back, "{broken}");
+            let mut logged = std::mem::take(&mut *records.lock().unwrap());
+            logged.retain(|r| r.event == "floor_reconcile_failed");
+            assert_eq!(logged.len(), 1, "{broken}: {logged:?}");
+        }
+    }
+
     /// Once the relay took this instance's grant, it is no longer pending.
     /// A msg id that isn't one of its pending grants, and a group with no
     /// floor row, change nothing.
