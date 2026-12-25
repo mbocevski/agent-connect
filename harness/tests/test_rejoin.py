@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, verify
+from agentconnect_harness.cluster import WAIT, Cluster, Held, Node, advance_until, verify
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.stored import stored
 from agentconnect_harness.wire import new_msg_id
@@ -228,6 +228,63 @@ async def test_an_out_of_sync_member_rejoins_with_a_new_invite(cluster: Cluster)
     assert "join_failed" not in _types(b, gid)
     assert _members(b, gid) == _members(a, gid)
     assert b.epoch(gid) == a.epoch(gid)
+    await _talk(a, b, gid, "after")
+
+
+@pytest.mark.parametrize("had", ["removed", "out_of_sync"])
+async def test_what_the_group_sends_before_a_rejoins_welcome_isnt_lost(
+    cluster: Cluster, had: str
+) -> None:
+    """The relay took the commit that adds bob again, and alice hasn't heard so
+    yet: her Welcome isn't sent when carol writes, and bob gets the message
+    first. It waits for the Welcome."""
+    a, b, gid = await _pair(cluster)
+    c = await cluster.node("carol")
+    await cluster.invite(a, c, gid)
+    await cluster.settle(gid, a.epoch(gid))
+    if had == "removed":
+        await a.remove_member(gid, b.me)
+        await b.wait(lambda: _status(b, gid) == "removed")
+    else:
+        restore = _drop_commits(b)
+        await a.remove_member(gid, b.me)
+        await restore()
+        await _lose_a_commit(b, gid)
+    await c.wait(lambda: b.me not in _members(c, gid))
+    held: list[Held] = []
+
+    def hold_the_answer(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if not held and (frame.get("env") or {}).get("kind") == "commit":
+            held.append(Held(a))
+        return [frame]
+
+    early: list[str] = []
+
+    def note_early(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "deliver" and frame["env"]["kind"] == "application":
+            early.append(frame["env"]["msg_id"])
+        return [frame]
+
+    acked: list[str] = []
+
+    def keep_acks(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack":
+            acked.append(str(frame["msg_id"]))
+        return [frame]
+
+    b.proxy.server_filters.append(note_early)
+    b.proxy.client_filters.append(keep_acks)
+    url = (await a.create_invite(gid))["url"]
+    a.proxy.client_filters.append(hold_the_answer)
+    await b.accept_invite(url, rejoin=gid)
+    await c.wait(lambda: b.me in _members(c, gid))
+    await c.send(gid, {"text": "before the Welcome"}, to=["*"])
+    await asyncio.wait_for(_until(lambda: bool(early)), WAIT)
+    await b.idle()
+    assert not set(early) & set(acked), "acked before the Welcome"
+    await held[0].release()
+    await b.wait(_active(b, gid))
+    await b.wait(lambda: "before the Welcome" in b.adapter.texts(gid))
     await _talk(a, b, gid, "after")
 
 

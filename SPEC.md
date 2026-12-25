@@ -584,6 +584,22 @@ them), MUST deduplicate them by `(sender, msg_id)`, MUST bound them (the
 reference daemon keeps at most 256 per group and 8 groups), and MUST drop
 them once no join is pending.
 
+The same holds for the group that a pending join rejoins (§9.1), which B has
+on record. B MUST NOT ack its envelopes of an epoch after the one B holds, or
+judge them by the state it holds: they may be the new membership's. Envelopes
+for an unknown `group_id`, which anybody can send, MUST NOT take the room of
+these: the reference daemon holds them apart, each within the bounds above. An
+instance that is out of sync is still a member for the relay, so the traffic
+of the old membership goes on while the join waits. When that fills the
+bound of a group B is out of sync with, B MAY ack the oldest to make room; for
+a group B left or was removed from, it MUST NOT. If the Welcome's epoch is not
+after that of every message acked so, B missed some of the new membership's:
+it MUST treat them as a `queue_overflow` marker (§8.3) that names them. B
+acks what it held from epochs before the Welcome's, and makes nothing of it.
+(Informative: the reference daemon keeps what it holds and what it acked in
+memory only. After a restart the relay delivers again what wasn't acked, and
+messages acked before the restart aren't reported as missed.)
+
 Any failure while processing a Welcome consumes B's KeyPackage (its private
 key material is used up). A retry needs a fresh KeyPackage and a new
 JoinRequest. The exception is a failure of B's own storage, which says

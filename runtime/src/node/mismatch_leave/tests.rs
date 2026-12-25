@@ -505,6 +505,40 @@ async fn a_rejoin_that_couldnt_be_recorded_keeps_its_keys() {
     }
 }
 
+/// A leave under way goes on while a rejoin of its group is pending: the
+/// commits of the old membership are followed, though the record of the group
+/// doesn't move with them. What comes after them, for the new membership,
+/// waits for the Welcome and doesn't end the leave.
+#[tokio::test]
+async fn a_pending_rejoin_doesnt_stop_the_leave() {
+    let mut w = World::reported().await;
+    w.pass(&["accepted", "accepted"]).await;
+    let target = json!({"group_id": w.id, "created_by": "x", "roster": []}).to_string();
+    let meta = crate::pyjson::loads(b"{}", 8).unwrap();
+    w.node
+        .tx(|tx| {
+            crate::store::invites::add_join(tx, "again", &meta, "Bob", 0)?;
+            kv::set(
+                tx,
+                &format!("{}/again", crate::invites::REJOIN_KEY),
+                &target,
+            )
+        })
+        .unwrap();
+    for _ in 0..2 {
+        let (before, update) = (w.epoch(), w.update());
+        w.node.route_env(&update).await.unwrap();
+        assert_eq!(w.epoch(), before + 1, "followed");
+    }
+    let _missed = w.update();
+    let ahead = w.update();
+    let acks = w.node.acks_sent();
+    w.node.route_env(&ahead).await.unwrap();
+    assert_eq!(w.node.acks_sent(), acks, "it waits, unacked");
+    assert!(w.node.any_parked());
+    assert_eq!(w.state(), "pending");
+}
+
 /// The limit counts from the report. A leave whose time passed while the
 /// node was stopped ends at the start, before anything is sent.
 #[tokio::test]

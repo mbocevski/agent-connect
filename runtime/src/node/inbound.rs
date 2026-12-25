@@ -36,6 +36,10 @@ pub(super) struct InboundState {
     followups: Mutex<VecDeque<Value>>,
     /// Frames held for groups a Welcome may be about to join (`_parked`).
     parked: Mutex<crate::welcome::Parked>,
+    /// Frames held for groups on record that a pending join rejoins. Apart
+    /// from `parked`: only the human names such a group, and anybody's
+    /// messages for unknown ones mustn't take its places.
+    rejoining: Mutex<crate::welcome::Parked>,
     /// The journal entry the last replay stopped at.
     pub(super) stopped: Mutex<Option<JournalEntry>>,
     /// What the frame being handled has counted: the worker's counter and
@@ -397,21 +401,72 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// Hold `env` for `group_id`, a group on record that this node is about
+    /// to rejoin; with `make_room`, ack the oldest of the group that go for it.
+    pub(super) fn hold(&self, group_id: &str, env: &Value, make_room: bool) {
+        let mut held = lock(&self.inbound.rejoining);
+        let pushed_out = if make_room {
+            held.hold(group_id, env)
+        } else {
+            held.park(group_id, env);
+            Vec::new()
+        };
+        drop(held);
+        if !pushed_out.is_empty() {
+            let group = crate::log::hid_str(Some(group_id));
+            tracing::warn!(group = %group, "rejoin_held_full");
+        }
+        for old in &pushed_out {
+            self.send_ack(&crate::envelope::msg_id(old));
+        }
+    }
+
     /// Whether any frame is parked.
     pub(super) fn any_parked(&self) -> bool {
-        !lock(&self.inbound.parked).is_empty()
+        !lock(&self.inbound.parked).is_empty() || !lock(&self.inbound.rejoining).is_empty()
     }
 
     /// Drop every parked frame (`_parked.clear()`): no join can come.
     pub(super) fn clear_parked(&self) {
         lock(&self.inbound.parked).clear();
+        lock(&self.inbound.rejoining).clear();
     }
 
     /// The frames parked for `group_id`, joined now, queued to follow the
-    /// frame being handled.
+    /// frame being handled. One from an epoch before the Welcome's belongs to
+    /// a membership that is over: acked, and nothing is made of it.
+    ///
+    /// Before them comes what the group sent since the Welcome's epoch and the
+    /// parking had no room for, told as what a relay's full queue dropped is
+    /// ([`receive::dispatch_frame`]).
     pub(super) fn release_parked(&self, group_id: &str) {
-        let released = lock(&self.inbound.parked).release(group_id);
-        lock(&self.inbound.followups).extend(released);
+        let joined = self.group_epoch(group_id).unwrap_or(0);
+        let mut released = lock(&self.inbound.parked).release(group_id);
+        let missed = {
+            let mut held = lock(&self.inbound.rejoining);
+            released.extend(held.release(group_id));
+            held.missed(group_id, joined)
+        };
+        let (old, new): (Vec<_>, Vec<_>) = released.into_iter().partition(|env| {
+            let epoch = env.get("epoch").and_then(Value::as_u64);
+            epoch.is_some_and(|epoch| epoch < joined)
+        });
+        for env in &old {
+            self.send_ack(&crate::envelope::msg_id(env));
+        }
+        let missed = missed.into_iter().map(|m| {
+            let lost = if m.handshake {
+                "handshake"
+            } else {
+                "application"
+            };
+            json!({"t": "queue_overflow", "group_id": group_id, "msg_id": m.msg_id,
+                "epoch": m.epoch, "lost": lost})
+        });
+        let new = new
+            .into_iter()
+            .map(|env| json!({"t": "deliver", "env": env}));
+        lock(&self.inbound.followups).extend(missed.chain(new));
     }
 
     /// Consume the entry `key` in the core's journal, under `group_id` for a
@@ -643,9 +698,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
     }
 
     fn followup(&self) -> Option<Value> {
-        lock(&self.inbound.followups)
-            .pop_front()
-            .map(|env| json!({"t": "deliver", "env": env}))
+        lock(&self.inbound.followups).pop_front()
     }
 
     fn processed(&self, _: &Value) {}

@@ -1748,3 +1748,463 @@ async fn a_lapsed_join_recorded_only_as_failed_shows_its_group() {
     assert_eq!(join_of(&w, &invite)[0][0], text("joined"));
     assert_eq!(journal_pending(&w.node), 0);
 }
+
+/// How the node has a group on record when its human rejoins it.
+const ON_RECORD: [&str; 4] = ["none", "left", "removed", "out_of_sync"];
+
+/// The node was in the inviter's group and isn't a working member any more:
+/// `had` is how it has the group on record.
+fn in_the_group_once(w: &World, inviter: &mut Inviter, had: &str) {
+    let me = {
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        core.instance().identity().to_owned()
+    };
+    let first = inviter.invite();
+    pending(w, &first, "Trip");
+    let wrapped = inviter.welcome(w, &first);
+    take(w, &deliver(&inviter.env("w-0", &wrapped)));
+    if had == "out_of_sync" {
+        let sql = "UPDATE groups SET out_of_sync = 1";
+        w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+        return;
+    }
+    let epoch = inviter.group.epoch();
+    let out = inviter.group.remove(&inviter.client, &me).unwrap();
+    inviter
+        .group
+        .confirm_pending_commit(&inviter.client, &out.msg_id)
+        .unwrap();
+    take(
+        w,
+        &deliver(&inviter.sent("commit", "c-0", epoch, &out.commit)),
+    );
+    assert_eq!(status_of(w, &inviter.group_id()).0, "removed");
+    let sql = format!("UPDATE groups SET status = '{had}'");
+    w.node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+}
+
+/// A pending join that rejoins the inviter's group, as accepting its new
+/// invite leaves one.
+fn rejoins(w: &World, inviter: &Inviter) -> Invite {
+    let invite = inviter.invite();
+    pending(w, &invite, "Trip");
+    let ann = inviter.client.instance().identity();
+    let target = json!({"group_id": inviter.group_id(), "created_by": ann, "roster": [ann]});
+    let key = format!(
+        "{}/{}",
+        crate::invites::REJOIN_KEY,
+        invite.secret().id_b64()
+    );
+    w.node
+        .tx(|tx| crate::store::kv::set(tx, &key, &target.to_string()))
+        .unwrap();
+    invite
+}
+
+/// The inviter adds the node, removing the instance it still lists first: the
+/// Welcome, and what the group sent right after the Add (a message, a commit,
+/// a message).
+fn the_add(w: &World, inviter: &mut Inviter, invite: &Invite) -> Vec<Value> {
+    let me = {
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        core.instance().identity().to_owned()
+    };
+    if inviter
+        .group
+        .members()
+        .unwrap()
+        .iter()
+        .any(|m| m.identity == me)
+    {
+        let out = inviter.group.remove(&inviter.client, &me).unwrap();
+        inviter
+            .group
+            .confirm_pending_commit(&inviter.client, &out.msg_id)
+            .unwrap();
+    }
+    let wrapped = inviter.welcome(w, invite);
+    vec![
+        deliver(&inviter.env("w-1", &wrapped)),
+        deliver(&inviter.message("m-1")),
+        deliver(&inviter.commit("c-1")),
+        deliver(&inviter.message("m-2")),
+    ]
+}
+
+/// The node on its way into the inviter's group, back into it unless `had`
+/// is `none`, and [`the_add`].
+fn on_the_way_back(w: &World, inviter: &mut Inviter, had: &str) -> (Invite, Vec<Value>) {
+    let invite = if had == "none" {
+        let invite = inviter.invite();
+        pending(w, &invite, "Trip");
+        invite
+    } else {
+        in_the_group_once(w, inviter, had);
+        rejoins(w, inviter)
+    };
+    let frames = the_add(w, inviter, &invite);
+    (invite, frames)
+}
+
+impl Inviter {
+    fn sent(&self, kind: &str, msg_id: &str, epoch: u64, ct: &[u8]) -> Value {
+        json!({"v": 0, "kind": kind, "msg_id": named_id(msg_id),
+            "sender": self.client.instance().mailbox_id(), "group_id": self.group_id(),
+            "epoch": epoch, "ct": b64(ct)})
+    }
+
+    fn message(&mut self, msg_id: &str) -> Value {
+        let instance = self.client.instance();
+        let inner = json!({"v": 0, "seq": 1, "sender": instance.identity(),
+            "instance_id": instance.cert().instance_id_hex(), "to": ["*"], "hop": 0,
+            "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": msg_id}]}});
+        let ct = self
+            .group
+            .seal(&self.client, inner.to_string().as_bytes())
+            .unwrap();
+        self.sent("application", msg_id, self.group.epoch(), &ct)
+    }
+
+    fn commit(&mut self, msg_id: &str) -> Value {
+        let epoch = self.group.epoch();
+        let out = self.group.update(&self.client).unwrap();
+        self.group
+            .confirm_pending_commit(&self.client, &out.msg_id)
+            .unwrap();
+        self.sent("commit", msg_id, epoch, &out.commit)
+    }
+}
+
+fn deliver(env: &Value) -> Value {
+    json!({"t": "deliver", "env": env})
+}
+
+/// The node's inbound worker handles `frame`, its pauses passing at once:
+/// how many acks it sent.
+fn take(w: &World, frame: &Value) -> u64 {
+    use crate::backoff::Backoff;
+    use crate::inbound::{Counter, Inbound};
+    use crate::platform::ManualTimer;
+    use std::task::{Context, Waker};
+
+    let acks = w.node.acks_sent();
+    let timer = ManualTimer::new(Arc::clone(&w.clock));
+    let counter = Counter::new(&*w.node, w.clock.as_ref());
+    let backoff = Backoff::new(1.0, 300.0, 2.0, Rng::for_test("joiner/take")).unwrap();
+    let mut worker = Inbound::new(&*w.node, &counter, w.clock.as_ref(), &timer, backoff);
+    let mut taken = Box::pin(worker.take(frame.clone()));
+    let mut waited = Duration::ZERO;
+    while taken
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending()
+    {
+        assert!(waited < Duration::from_hours(1), "it never ends");
+        timer.advance(Duration::from_secs(1));
+        waited += Duration::from_secs(1);
+    }
+    w.node.acks_sent() - acks
+}
+
+fn status_of(w: &World, group_id: &str) -> (String, i64, i64) {
+    let group = w
+        .node
+        .tx(|tx| crate::store::groups::get(tx, group_id))
+        .unwrap()
+        .unwrap();
+    (group.status, group.out_of_sync.into(), group.epoch)
+}
+
+/// The node is in the group, in sync, and has every message sent since the
+/// Add.
+fn all_arrived(w: &World, inviter: &Inviter, what: &str) {
+    let epoch = i64::try_from(inviter.group.epoch()).unwrap();
+    assert_eq!(
+        status_of(w, &inviter.group_id()),
+        ("active".to_owned(), 0, epoch),
+        "{what}"
+    );
+    for msg_id in ["m-1", "c-1", "m-2"] {
+        let state = one(
+            &w.node,
+            &format!(
+                "SELECT state FROM inbox WHERE msg_id = '{}'",
+                named_id(msg_id)
+            ),
+        );
+        assert_eq!(state.len(), 1, "{what}: {msg_id} is lost");
+    }
+}
+
+/// Group traffic can reach the node before the Welcome it follows (SPEC
+/// §6.3). It waits, unacked, and none of it is lost, however the node has the
+/// group on record.
+#[tokio::test]
+async fn what_overtakes_a_welcome_isnt_lost() {
+    for had in ON_RECORD {
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        let (_, frames) = on_the_way_back(&w, &mut ann, had);
+        for frame in &frames[1..] {
+            assert_eq!(take(&w, frame), 0, "{had}: acked before the Welcome");
+        }
+        assert_eq!(take(&w, &frames[0]), 4, "{had}");
+        all_arrived(&w, &ann, had);
+    }
+}
+
+/// The same for what follows a Welcome given up while a database fails or
+/// the keystore is locked.
+#[tokio::test]
+async fn what_follows_a_welcome_given_up_isnt_lost() {
+    for fails in ["database", "keystore"] {
+        for had in ON_RECORD {
+            let what = format!("{fails}, {had}");
+            let w = world();
+            let mut ann = inviter(&w, "ann");
+            let (_, frames) = on_the_way_back(&w, &mut ann, had);
+            let databases = w.node.databases().unwrap();
+            if fails == "database" {
+                databases.core_faults().fail("", 10);
+            } else {
+                w.keys.locked.store(true, Ordering::SeqCst);
+            }
+            assert_eq!(take(&w, &frames[0]), 0, "{what}: given up");
+            databases.core_faults().heal();
+            for frame in &frames[1..] {
+                assert_eq!(take(&w, frame), 0, "{what}: acked without the Welcome");
+            }
+            w.keys.locked.store(false, Ordering::SeqCst);
+            assert_eq!(take(&w, &frames[0]), 4, "{what}");
+            all_arrived(&w, &ann, &what);
+        }
+    }
+}
+
+/// A node that is out of sync still gets the group's traffic while its
+/// rejoin waits for the inviter: more of it than is held costs only the
+/// oldest, and nothing of the old membership is told as wrong once the node
+/// is in the new one.
+#[tokio::test]
+async fn an_old_memberships_traffic_doesnt_get_in_a_rejoins_way() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    in_the_group_once(&w, &mut ann, "out_of_sync");
+    let invite = rejoins(&w, &ann);
+    // The node missed a commit, so what follows is from an epoch ahead.
+    let _missed = ann.commit("missed");
+    let cat = inviter(&w, "cat");
+    let theirs = ann.invite();
+    let request = cat
+        .client
+        .create_join_request(theirs.secret(), "Cat")
+        .unwrap();
+    let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+    let verified = ann
+        .client
+        .verify_join_request(&request, &theirs, &request.mailbox_id)
+        .unwrap();
+    let out = ann
+        .group
+        .add_member(&ann.client, &verified, &theirs, true)
+        .unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    let meta = agentconnect_core::InviteMeta::expected(theirs.secret().id(), "Trip", "Plan");
+    let mut cats = cat
+        .client
+        .join_from_wrapped_welcome(theirs.secret(), &meta, &out.welcome.unwrap())
+        .unwrap();
+    let leaves = cats.propose_leave(&cat.client).unwrap();
+    let mut proposal = ann.sent("proposal", "old-p", ann.group.epoch(), &leaves);
+    proposal["sender"] = json!(cat.client.instance().mailbox_id());
+
+    let old = ann.message("old");
+    let held = crate::welcome::MAX_PARKED_PER_GROUP;
+    let mut acked = 0;
+    for n in 0..held {
+        let mut copy = old.clone();
+        copy["msg_id"] = json!(named_id(&format!("old-{n}")));
+        acked += take(&w, &deliver(&copy));
+    }
+    assert_eq!(acked, 0);
+    assert_eq!(take(&w, &deliver(&proposal)), 1, "the oldest makes room");
+    let old_commit = ann.commit("old-c");
+    assert_eq!(take(&w, &deliver(&old_commit)), 1);
+
+    let frames = the_add(&w, &mut ann, &invite);
+    for frame in &frames[1..] {
+        assert_eq!(take(&w, frame), 1, "the oldest makes room");
+    }
+    let held = u64::try_from(held).unwrap();
+    assert_eq!(take(&w, &frames[0]), held + 1, "nothing is left unacked");
+    all_arrived(&w, &ann, "out_of_sync");
+    assert_eq!(events(&w.node, "relay_misbehaviour").len(), 0);
+}
+
+/// Anybody can send for a group this node has no record of, and while a join
+/// is pending that is held as well. It takes no place and no room from the
+/// group that is rejoined.
+#[tokio::test]
+async fn others_messages_take_no_place_from_a_rejoin() {
+    for (had, flood) in [
+        ("removed", "groups"),
+        ("out_of_sync", "groups"),
+        ("out_of_sync", "bytes"),
+    ] {
+        let what = format!("{had}, {flood}");
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        let (_, frames) = on_the_way_back(&w, &mut ann, had);
+        let stranger = inviter(&w, "stranger");
+        let unknown = |n: usize, group: usize, ct: usize| {
+            let mut env = stranger.sent("application", &format!("x-{n}"), 1, b"");
+            env["group_id"] = json!(b64(&[u8::try_from(group).unwrap(); 16]));
+            env["ct"] = json!("A".repeat(ct));
+            deliver(&env)
+        };
+        if flood == "groups" {
+            for n in 0..crate::welcome::MAX_PARKED_GROUPS {
+                assert_eq!(take(&w, &unknown(n, n, 4)), 0, "{what}");
+            }
+        } else {
+            // Full but for less than the big message below.
+            let half = crate::relay::MAX_FRAME / 8 * 4 - 1024;
+            for (n, ct) in [half; 32].into_iter().chain([100_000; 4]).enumerate() {
+                assert_eq!(take(&w, &unknown(n, 1, ct)), 0, "{what}");
+            }
+        }
+        for frame in &frames[1..] {
+            assert_eq!(take(&w, frame), 0, "{what}");
+        }
+        let mut big = ann.message("big");
+        big["ct"] = json!("A".repeat(400_000));
+        assert_eq!(take(&w, &deliver(&big)), 0, "{what}: nothing goes for it");
+        assert_eq!(take(&w, &frames[0]), 5, "{what}: all were held");
+        all_arrived(&w, &ann, &what);
+    }
+}
+
+/// More than is held, sent since the Add, costs the oldest: that is told as
+/// what a relay's full queue dropped is. The conversation has a gap, or, with
+/// a commit gone, the group is out of sync.
+#[tokio::test]
+async fn what_the_new_membership_misses_is_told() {
+    for lost in ["message", "commit"] {
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        let (_, frames) = on_the_way_back(&w, &mut ann, "out_of_sync");
+        let since = if lost == "message" { 1 } else { 2 };
+        for frame in &frames[1..] {
+            assert_eq!(take(&w, frame), 0);
+        }
+        let fill = crate::welcome::MAX_PARKED_PER_GROUP - 3 + since;
+        for n in 0..fill {
+            take(&w, &deliver(&ann.message(&format!("more-{n}"))));
+        }
+        take(&w, &frames[0]);
+        let gaps = events(&w.node, "application_gap");
+        assert_eq!(gaps.len(), 1, "{lost}");
+        assert_eq!(gaps[0]["msg_id"], json!(named_id("m-1")), "{lost}");
+        let (status, out_of_sync, _) = status_of(&w, &ann.group_id());
+        assert_eq!(
+            (status.as_str(), out_of_sync),
+            ("active", i64::from(lost == "commit"))
+        );
+        let marks = events(&w.node, "out_of_sync");
+        let reasons: Vec<_> = marks.iter().map(|e| e["reason"].clone()).collect();
+        let expected: &[Value] = if lost == "commit" {
+            &[json!("queue_overflow")]
+        } else {
+            &[]
+        };
+        assert_eq!(reasons, expected);
+    }
+}
+
+/// For a group on record as left or removed nothing is acked to make room:
+/// past the bound the relay keeps it, as for a first join.
+#[tokio::test]
+async fn past_the_bound_the_relay_keeps_what_a_removed_instance_is_sent() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let (_, frames) = on_the_way_back(&w, &mut ann, "removed");
+    for frame in &frames[1..] {
+        take(&w, frame);
+    }
+    let acks = w.node.acks_sent();
+    for n in 0..crate::welcome::MAX_PARKED_PER_GROUP {
+        take(&w, &deliver(&ann.message(&format!("more-{n}"))));
+    }
+    assert_eq!(w.node.acks_sent(), acks);
+}
+
+/// A rejoin that lapses leaves nothing held: what waited was never acked, so
+/// the relay delivers it again, and it is judged by the record as before.
+#[tokio::test]
+async fn a_lapsed_rejoin_holds_nothing_any_more() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let (invite, frames) = on_the_way_back(&w, &mut ann, "left");
+    assert_eq!(take(&w, &frames[1]), 0);
+    assert!(w.node.any_parked());
+    w.node
+        .tx(|tx| invites::finish_join(tx, &invite.secret().id_b64(), "expired", None))
+        .unwrap();
+    w.node.housekeep().await;
+    assert!(!w.node.any_parked());
+    assert_eq!(take(&w, &frames[1]), 1, "the group is left");
+}
+
+/// Only a join that names the group to rejoin holds its messages, only those
+/// from after the epoch on record, and never those of a working membership.
+#[tokio::test]
+async fn nothing_else_is_held_for_a_rejoin() {
+    use crate::receive::{Route, route};
+
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    in_the_group_once(&w, &mut ann, "left");
+    let group_id = ann.group_id();
+    let held = u64::try_from(status_of(&w, &group_id).2).unwrap();
+    let at = |epoch: u64| route(&ann.sent("application", "m", epoch, b"ct"), &*w.node).unwrap();
+    let held_as = |make_room| Route::Hold {
+        group_id: group_id.clone(),
+        make_room,
+    };
+    let plain = ann.invite();
+    pending(&w, &plain, "Trip");
+    assert_eq!(at(held + 1), Route::Dropped, "it names no group");
+    let invite = ann.invite();
+    pending(&w, &invite, "Trip");
+    let key = |invite: &Invite| {
+        let id = invite.secret().id_b64();
+        format!("{}/{id}", crate::invites::REJOIN_KEY)
+    };
+    let set = |key: &str, value: &str| {
+        w.node
+            .tx(|tx| crate::store::kv::set(tx, key, value))
+            .unwrap();
+    };
+    let names = |id: &str| json!({"group_id": id, "created_by": "x", "roster": []}).to_string();
+    set(&key(&plain), "not a target");
+    set(&key(&invite), &names(&b64(&[7; 16])));
+    assert_eq!(at(held + 1), Route::Dropped, "another group");
+    set(&key(&invite), &names(&group_id));
+    assert_eq!(at(held + 1), held_as(false));
+    assert_eq!(at(held), Route::Dropped, "the old membership's");
+    let status = |sql: &str| w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    status("UPDATE groups SET status = 'active', out_of_sync = 1");
+    assert_eq!(at(held + 1), held_as(true));
+    assert_eq!(at(held), Route::Group(group_id.clone()));
+    status("UPDATE groups SET out_of_sync = 0");
+    assert_eq!(at(held + 1), Route::Group(group_id.clone()));
+    status("UPDATE groups SET status = 'left'");
+    w.node
+        .tx(|tx| invites::finish_join(tx, &invite.secret().id_b64(), "failed", None))
+        .unwrap();
+    assert_eq!(at(held + 1), Route::Dropped, "the join is over");
+}

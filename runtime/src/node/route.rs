@@ -40,7 +40,7 @@ use crate::emit::{Scope, Step};
 use crate::envelope;
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::journal;
-use crate::platform::{Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
 use crate::receive::{
     self, CoreRefusal, Finishing, Grouping, Handling, Lookups, Malforming, core_error,
@@ -67,6 +67,33 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         crate::emit::causing_in(&scope, handled).await
     }
 
+    /// Whether a pending join names the group to rejoin.
+    fn rejoin_pending(&self, group_id: &str) -> Result<bool, Failure> {
+        let Ok(gid) = b64_decode(group_id, "group_id") else {
+            return Ok(false);
+        };
+        self.tx(|tx| {
+            for join in invites::pending_joins(tx)? {
+                match crate::welcome::rejoin_target(tx, &join.invite_id) {
+                    Ok(target) if target.as_ref().is_some_and(|t| t.group_id == gid) => {
+                        return Ok(true);
+                    }
+                    // A target that doesn't read names no group: its own
+                    // Welcome fails on it.
+                    Ok(_) | Err(StorageError::Corrupt(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// The epoch the core holds of a group followed for its leave.
+    fn followed_epoch(&self, group_id: &str) -> Result<u64, Failure> {
+        let gid = b64_decode(group_id, "group_id").unwrap_or_default();
+        self.core_epoch(&gid)
+    }
+
     fn group_row(&self, group_id: &str) -> Result<Option<crate::store::GroupRow>, Failure> {
         self.tx(|tx| groups::get(tx, group_id))
     }
@@ -79,6 +106,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Lookups for Node<T, M> {
 
     fn group_status(&self, group_id: &str) -> Result<Option<String>, Failure> {
         Ok(self.group_row(group_id)?.map(|g| g.status))
+    }
+
+    fn rejoins(&self, group_id: &str, epoch: Option<u64>) -> Result<bool, Failure> {
+        let (Some(epoch), Some(group)) = (epoch, self.group_row(group_id)?) else {
+            return Ok(false);
+        };
+        if !crate::invites::rejoinable(&group) || !self.rejoin_pending(group_id)? {
+            return Ok(false);
+        }
+        // A group followed for its leave moves on in the core alone.
+        let held = if self.follows(group_id)? {
+            self.followed_epoch(group_id)?
+        } else {
+            u64::try_from(group.epoch).unwrap_or(0)
+        };
+        Ok(epoch > held)
     }
 
     fn follows(&self, group_id: &str) -> Result<bool, Failure> {
@@ -162,6 +205,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
     /// its group's join completes.
     fn park(&self, group_id: &str, env: &Value) {
         Node::park(self, group_id, env);
+    }
+
+    fn hold(&self, group_id: &str, env: &Value, make_room: bool) {
+        Node::hold(self, group_id, env, make_room);
     }
 
     fn group_message<'a>(

@@ -657,6 +657,16 @@ The inviter must also be a member the daemon last saw in the group
 creators and members can't be rejoined (`rejoin_unverifiable`); invite the
 instance to a new group instead.
 
+What the group sends once the inviter has added the instance can arrive
+before the Welcome. The daemon keeps up to 256 such messages waiting and
+handles them after it. An instance that fell out of sync also still gets the
+old membership's messages while its rejoin waits for the approval; past 256
+the oldest are dropped. If any of those was sent after the inviter added the
+instance, the daemon says so once it is in the group, as for
+[messages missed while offline](#messages-missed-while-offline):
+`application_gap`, or out of sync if a commit or proposal was among them. It
+can't say so if it was restarted in between.
+
 A member of the group could still give another group its id, its creator
 and its members, so these checks stop strangers and mistakes, not a
 member. The humans' short code tells the two apart. So a rejoin resets
