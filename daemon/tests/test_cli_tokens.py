@@ -36,7 +36,7 @@ def config(data_dir: Path) -> Config:
 def test_no_tokens_at_all_means_the_daemon_isnt_running(tmp_path: Path) -> None:
     for human in (False, True):
         with pytest.raises(ApiClientError) as e:
-            ApiClient(config(tmp_path), human=human, sleep=lambda _: None)
+            ApiClient(config(tmp_path), human=human)
         assert e.value.code == "not_running"
 
 

@@ -1547,7 +1547,8 @@ runtime has the data directory, the CLI waits up to 5 seconds for it and says so
 in one line on stderr. Then the command fails with `daemon_unreachable` (exit 5).
 When no runtime has the directory, that takes a second. It is the same for an
 agent's user in the separate-OS-user mode, who can't see whether the daemon has
-it. Only a connection that was never made is tried again.
+it. Only a connection that was never made is tried again. A command that loses
+the daemon after its first answer doesn't wait.
 
 When the connection breaks before the daemon has answered a request that
 changes something, the command fails with `interrupted` (exit 1): it may or may

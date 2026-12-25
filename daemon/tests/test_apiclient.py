@@ -10,14 +10,16 @@ import os
 import re
 import secrets
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import typer
+from typer.testing import CliRunner
 
-from agentconnect import cli_support
+from agentconnect import cli, cli_support
 from agentconnect.apiclient import WAITING, ApiClient, ApiClientError
 from agentconnect.config import Config
 from agentconnect.keystore import DataDirLock
@@ -443,12 +445,49 @@ def test_a_request_that_may_have_been_sent_isnt_repeated(
         raise error("lost", request=request)
 
     config = Config(relay_url="", relay_host="", data_dir=held)
-    api = ApiClient(config, transport=httpx.MockTransport(breaks), sleep=daemon.sleep)
+    api = ApiClient(
+        config, transport=httpx.MockTransport(breaks), sleep=daemon.sleep, notice=daemon.told.append
+    )
     for method, code in (("POST", "interrupted"), ("GET", "interrupted")):
         with pytest.raises(ApiClientError) as info:
             api.request(method, "/v0/groups")
         assert info.value.code == code
     assert (sent, daemon.waits) == (["POST", "GET"], [])
+
+
+def test_a_daemon_lost_after_an_answer_isnt_waited_for(held: Path) -> None:
+    """A command that polls would wait again at every try."""
+    daemon = Starting(held, after=0)
+    api = daemon.client()
+    assert api.request("GET", "/v0/status") == {"ok": "yes"}
+    daemon.after = 1_000
+    with pytest.raises(ApiClientError) as info:
+        api.request("GET", "/v0/status")
+    assert (info.value.code, daemon.waits, daemon.told) == ("not_running", [], [])
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_only_a_client_that_asks_for_it_waits(held: Path, token: bool) -> None:
+    daemon = Starting(held, after=1_000, token=token)
+    config = Config(relay_url="", relay_host="", data_dir=held)
+    with pytest.raises(ApiClientError) as info:
+        ApiClient(config, transport=httpx.MockTransport(daemon), sleep=daemon.sleep).request(
+            "GET", "/v0/status"
+        )
+    assert (info.value.code, daemon.waits) == ("not_running", [])
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_status_without_a_daemon_keeps_its_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: bool
+) -> None:
+    daemon = Starting(tmp_path, after=1_000, token=token)
+    monkeypatch.setattr(cli_support, "ApiClient", partial(ApiClient, sleep=daemon.sleep))
+    monkeypatch.setenv("AC_DATA_DIR", str(tmp_path))
+    result = CliRunner().invoke(cli.app, ["status", "--json"])
+    assert result.exit_code == cli_support.EXIT_UNREACHABLE == 5
+    assert json.loads(result.stdout)["error"]["code"] == "daemon_unreachable"
+    assert (result.stderr, sum(daemon.waits)) == ("", pytest.approx(1))
 
 
 def test_another_users_socket_isnt_waited_for(held: Path) -> None:
@@ -459,7 +498,12 @@ def test_another_users_socket_isnt_waited_for(held: Path) -> None:
         raise PeerMismatchError(msg)
 
     config = Config(relay_url="", relay_host="", data_dir=held)
-    api = ApiClient(config, transport=httpx.MockTransport(mismatch), sleep=daemon.sleep)
+    api = ApiClient(
+        config,
+        transport=httpx.MockTransport(mismatch),
+        sleep=daemon.sleep,
+        notice=daemon.told.append,
+    )
     with pytest.raises(ApiClientError) as info:
         api.request("GET", "/v0/status")
     assert (info.value.code, daemon.waits) == (PeerMismatchError.code, [])
@@ -486,5 +530,5 @@ def test_an_agent_directory_refuses_the_human_token_at_once(tmp_path: Path) -> N
     daemon = Starting(tmp_path, after=0)
     config = Config(relay_url="", relay_host="", data_dir=tmp_path)
     with pytest.raises(ApiClientError) as info:
-        ApiClient(config, human=True, sleep=daemon.sleep)
+        ApiClient(config, human=True, sleep=daemon.sleep, notice=daemon.told.append)
     assert (info.value.code, daemon.waits) == ("human_only", [])

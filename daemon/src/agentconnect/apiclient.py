@@ -73,9 +73,10 @@ class ApiClientError(RuntimeError):
 
 
 class ApiClient:
-    """Talks to a running daemon over its Unix socket (or loopback TCP). One
-    that is still starting is waited for (:data:`STARTING_SECS`), which
-    ``notice`` is told once."""
+    """Talks to a running daemon over its Unix socket (or loopback TCP). With
+    ``notice``, one that is still starting is waited for
+    (:data:`STARTING_SECS`), until its first answer: for a command a person
+    types. ``notice`` is told once."""
 
     def __init__(
         self,
@@ -88,7 +89,9 @@ class ApiClient:
     ) -> None:
         self._sleep, self._notice = sleep, notice
         self._data_dir = config.data_dir
-        self._tries = 0  # since the last answer
+        # The waits for a daemon that may be starting; None: none (any more).
+        self._waits: int | None = None if notice is None else 0
+        self._told = False
         self._changed = False  # a call with side effects was done
         token_file = config.data_dir / (HUMAN_TOKEN_FILE if human else API_TOKEN_FILE)
         try:
@@ -144,13 +147,15 @@ class ApiClient:
     def _starting(self) -> bool:
         """Wait a moment for a daemon that may be starting. ``False`` once the
         time for it is over: longer if a runtime has the data directory."""
-        held = DataDirLock.is_held(self._data_dir)
-        if self._tries >= (STARTING_SECS if held else UNSEEN_SECS) * TRIES_PER_SEC:
+        if self._waits is None or self._notice is None:
             return False
-        if held and self._notice is not None:
+        held = DataDirLock.is_held(self._data_dir)
+        if self._waits >= (STARTING_SECS if held else UNSEEN_SECS) * TRIES_PER_SEC:
+            return False
+        if held and not self._told:
             self._notice(WAITING)
-            self._notice = None
-        self._tries += 1
+            self._told = True
+        self._waits += 1
         self._sleep(1 / TRIES_PER_SEC)
         return True
 
@@ -169,7 +174,7 @@ class ApiClient:
                 if not self._starting():
                     raise
             else:
-                self._tries = 0
+                self._waits = None
                 return resp
 
     def _send(self, method: str, path: str, body: dict[str, Any] | None) -> tuple[int, Any]:
