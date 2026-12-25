@@ -50,6 +50,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// the inbound worker's counting. If it stops, the entry it stopped at
     /// is kept for the worker.
     pub(super) async fn replay(&self) -> Result<(), Failure> {
+        self.finish_refused_joins()?;
         let clock = super::ClockRef(Arc::clone(&self.clock));
         let counter = Counter::sharing(self, &clock, Arc::clone(&self.inbound.counted));
         match journal::replay(self, &counter).await {

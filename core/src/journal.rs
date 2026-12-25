@@ -46,6 +46,71 @@ pub(crate) enum Stored {
     },
     /// A processed Welcome; the entry's `group_id` is the joined group.
     Joined,
+    /// A refused Welcome whose group is to be left
+    /// ([`crate::Client::join_journaled_or_leave`]).
+    Refused {
+        /// Why it was refused.
+        why: Refusal,
+        /// The leave proposal's bytes.
+        #[serde(with = "crate::encoding::b64_serde")]
+        leave: Vec<u8>,
+        /// The envelope `msg_id` it is sent under.
+        msg_id: String,
+    },
+}
+
+/// Why a Welcome that is left again was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Refusal {
+    /// [`Error::GroupIdInUse`].
+    InUse,
+    /// [`Error::RejoinMismatch`] `"group_id"`.
+    GroupId,
+    /// [`Error::RejoinMismatch`] `"created_by"`.
+    CreatedBy,
+    /// [`Error::RejoinMismatch`] `"inviter"`.
+    Inviter,
+}
+
+impl Refusal {
+    /// The refusal `e` is, if it is one of these.
+    pub(crate) fn of(e: &Error) -> Option<Self> {
+        match e {
+            Error::GroupIdInUse => Some(Self::InUse),
+            Error::RejoinMismatch("group_id") => Some(Self::GroupId),
+            Error::RejoinMismatch("created_by") => Some(Self::CreatedBy),
+            Error::RejoinMismatch("inviter") => Some(Self::Inviter),
+            _ => None,
+        }
+    }
+
+    /// The error the Welcome was refused with.
+    pub(crate) fn error(self) -> Error {
+        match self {
+            Self::InUse => Error::GroupIdInUse,
+            Self::GroupId => Error::RejoinMismatch("group_id"),
+            Self::CreatedBy => Error::RejoinMismatch("created_by"),
+            Self::Inviter => Error::RejoinMismatch("inviter"),
+        }
+    }
+}
+
+/// A refused Welcome whose leave isn't recorded by the caller yet, from
+/// [`crate::Client::refused_joins`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefusedJoin {
+    /// The caller's key.
+    pub key: String,
+    /// The caller's context bytes, as given.
+    pub context: Vec<u8>,
+    /// What the Welcome was refused with.
+    pub error: Error,
+    /// The leave proposal (an MLS `PrivateMessage`): send these bytes only.
+    pub leave: Vec<u8>,
+    /// The envelope `msg_id` to send it under, the same however often the
+    /// entry is read (base64url of 16 random bytes).
+    pub msg_id: String,
 }
 
 /// An entry not consumed yet, from [`crate::Client::journal_pending`].
@@ -134,17 +199,36 @@ pub(crate) fn record<S: Store>(
     })
 }
 
-pub(crate) fn entry(row: JournalRow) -> Result<JournalEntry> {
-    let stored = decode(row.result.as_deref().unwrap_or_default())?;
-    Ok(JournalEntry {
+/// A pending row as an entry; `None` for a refused Welcome ([`refused`]).
+pub(crate) fn entry(row: JournalRow) -> Result<Option<JournalEntry>> {
+    let event = match decode(row.result.as_deref().unwrap_or_default())? {
+        Stored::Event { event } => Some(event),
+        Stored::Joined => None,
+        Stored::Refused { .. } => return Ok(None),
+    };
+    Ok(Some(JournalEntry {
         welcome: row.scope == WELCOME_SCOPE,
         group_id: row.group_id,
         key: row.key,
         context: row.context.unwrap_or_default(),
-        event: match stored {
-            Stored::Event { event } => Some(event),
-            Stored::Joined => None,
-        },
+        event,
+    }))
+}
+
+/// A pending row as a refused Welcome, if it is one.
+pub(crate) fn refused(row: JournalRow) -> Result<Option<RefusedJoin>> {
+    if row.scope != WELCOME_SCOPE {
+        return Ok(None);
+    }
+    Ok(match decode(row.result.as_deref().unwrap_or_default())? {
+        Stored::Refused { why, leave, msg_id } => Some(RefusedJoin {
+            key: row.key,
+            context: row.context.unwrap_or_default(),
+            error: why.error(),
+            leave,
+            msg_id,
+        }),
+        _ => None,
     })
 }
 
@@ -169,6 +253,14 @@ impl<'a, S: Store> Tx<'a, S> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Rolls back now and tells of a failure, which the drop can't. After
+    /// one, what this transaction did is still in the one around it: that
+    /// must not be committed.
+    pub(crate) fn rollback(mut self) -> Result<()> {
+        self.open = false;
+        self.store.rollback()
     }
 }
 
@@ -240,7 +332,7 @@ mod tests {
             .journal_pending()
             .unwrap()
             .into_iter()
-            .map(|r| entry(r).unwrap())
+            .map(|r| entry(r).unwrap().unwrap())
             .collect();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].event, Some(Event::OwnEcho));

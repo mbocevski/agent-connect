@@ -357,3 +357,49 @@ fn ids_of_other_types_are_printed_as_python_prints_them() {
         );
     }
 }
+
+/// The leave of a refused join (SPEC §9.1): whatever the relay answers is
+/// about that entry, so the group on record hears of none of it. "Not now"
+/// keeps the row, which holds the same bytes; anything else ends it.
+#[tokio::test]
+async fn an_answer_to_a_refused_joins_leave_never_reaches_the_group() {
+    for (answer, ends) in [
+        ("ok", Ok(Ran::Done)),
+        ("not_member", Ok(Ran::Failed("failed".into()))),
+        ("unknown_group", Ok(Ran::Failed("failed".into()))),
+        ("epoch_conflict", Ok(Ran::Failed("failed".into()))),
+        ("internal", Err(Stop::Transient)),
+        ("rate_limited", Err(Stop::RateLimited)),
+    ] {
+        let case = json!({"answers": [answer], "invite": null, "knock": null});
+        let host = Host {
+            case: &case,
+            calls: Mutex::default(),
+            taken: Mutex::default(),
+            scheduler: Mutex::new(Scheduler::new(Box::new(|| 0.5))),
+        };
+        let env = json!({"kind": "proposal", "group_id": "g", "msg_id": "m"});
+        let mut row = OutboxRow {
+            seq: 1,
+            kind: "frame".into(),
+            group_id: None,
+            payload: loads(
+                &json!({"frame": {"t": "send", "env": env}, "msg_id": "m", "refused_join": true})
+                    .to_string(),
+            ),
+            state: "queued".into(),
+        };
+        assert_eq!(run_frame(&host, &row).await, ends, "{answer}");
+        let calls = host.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{answer}: {calls:?}");
+        assert!(calls[0].starts_with("request:"));
+        // Without the mark, the same answer is the group's.
+        if answer == "not_member" {
+            row.payload =
+                loads(&json!({"frame": {"t": "send", "env": env}, "msg_id": "m"}).to_string());
+            run_frame(&host, &row).await.unwrap();
+            let last = host.calls.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last, "on_group_refused:g:not_member");
+        }
+    }
+}

@@ -27,8 +27,9 @@ use crate::emit::Recording;
 use crate::emit::Scope;
 use crate::groups::GroupError;
 use crate::groups::rejoin::{self, Before};
-use crate::inbound::Failure;
+use crate::inbound::{Failure, Kind};
 use crate::joins::malformed::Unread;
+use crate::journal::{self, Step};
 use crate::platform::{FailpointError, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::Store;
@@ -103,9 +104,10 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
         (key, context): (&str, &[u8]),
         known: &[Vec<u8>],
         rejoin: Option<&Rejoin>,
+        in_use: &[Vec<u8>],
     ) -> Result<Vec<u8>, CoreError> {
         let expected = InviteMeta::from_json(meta)?;
-        let joined = self.client().join_journaled_rejoining(
+        let joined = self.client().join_journaled_or_leave(
             link.secret(),
             &expected,
             wrapped,
@@ -113,8 +115,28 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
             context,
             known,
             rejoin,
+            in_use,
         )?;
         Ok(joined.value.group_id().to_vec())
+    }
+    fn refused_leave(&self, key: &str) -> Result<Option<Json>, Failure> {
+        let kept = self
+            .client()
+            .refused_joins()
+            .map_err(super::inbound::storage)?;
+        let Some(refused) = kept.into_iter().find(|r| r.key == key) else {
+            return Ok(None);
+        };
+        welcome::leave_row(&refused.leave, &self.node.mailbox(), &refused.msg_id)
+            .map(Some)
+            .map_err(|e| Failure {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: e.kind().as_str().to_owned(),
+            })
+    }
+    fn wake_outbox(&self) {
+        self.node.wake_outbox();
     }
     fn group_meta(&self, gid: &[u8]) -> Result<GroupMeta, CoreError> {
         let meta = self.group(gid)?.meta()?;
@@ -233,6 +255,42 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // Each is a message of its own: handled after this frame, so
             // that a failure in one is neither the Welcome's nor another's.
             self.release_parked(&group_id);
+        }
+        Ok(())
+    }
+
+    /// Record what a crash left of the joins the core refused and leaves
+    /// again ([`welcome::finish_refused`]), before the journal's own entries.
+    /// One whose context doesn't read is dropped: this runtime wrote none.
+    pub(super) fn finish_refused_joins(&self) -> Result<(), Failure> {
+        let joiner = NodeJoiner::new(self)?;
+        let kept = joiner
+            .client()
+            .refused_joins()
+            .map_err(super::inbound::storage)?;
+        for refused in kept {
+            let step = journal::step(&refused.key, &refused.context, true);
+            let Step::Welcome {
+                env,
+                invite_id,
+                sender,
+            } = step
+            else {
+                tracing::warn!("refused_join_dropped");
+                joiner.journal_consume(&refused.key)?;
+                continue;
+            };
+            let env = Value::Object(env);
+            let done =
+                welcome::finish_refused(&joiner, &env, &invite_id, &refused.error, Some(&sender));
+            match done {
+                // No retry passes it: it must not hold up the journal's
+                // entries, and is there at the next start.
+                Err(f) if f.kind == Kind::Fails => {
+                    tracing::warn!(reason = %f.reason, "refused_join_not_recorded");
+                }
+                done => done?,
+            }
         }
         Ok(())
     }

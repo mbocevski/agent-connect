@@ -23,6 +23,10 @@ use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::invites::InviteRow;
 use crate::store::outbox::OutboxRow;
 
+/// Marks the payload of the row that sends the leave of a refused join
+/// ([`crate::welcome::leave_row`]).
+pub const REFUSED_JOIN: &str = "refused_join";
+
 /// What [`run_frame`] asks of the rest of the runtime.
 pub trait FrameHost: Sync {
     /// Send `frame` and wait for the relay's answer.
@@ -215,6 +219,16 @@ pub async fn run_frame<H: FrameHost + ?Sized>(host: &H, row: &OutboxRow) -> Resu
         if let Some(env @ Json::Object(_)) = frame.get("env")
             && let Some(Json::String(group_id)) = env.get("group_id")
         {
+            if row.payload.get(REFUSED_JOIN) == Some(&Json::Bool(true)) {
+                // The leave of a join this node refused: the answer is about
+                // that entry, never about the group on record under the same
+                // id. Only these bytes are ever sent, so "not now" sends
+                // them again and anything else is the end of it.
+                if retryable(code) {
+                    not_now(host.refused(row.seq, code))?;
+                }
+                return Ok(failed());
+            }
             // A group-bound send queued as a frame (a leave proposal).
             host.on_group_refused(group_id, code).await?;
         }

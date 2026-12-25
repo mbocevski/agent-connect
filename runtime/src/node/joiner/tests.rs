@@ -740,7 +740,7 @@ async fn a_join_the_core_journalled_is_finished_by_the_replay() {
         let context = crate::journal::context(&env, true, Some(&invite.secret().id_b64()), None);
         let ct = b64_decode_ct(&env);
         joiner
-            .join(&link, &meta, &ct, (&key, &context), &[], None)
+            .join(&link, &meta, &ct, (&key, &context), &[], None, &[])
             .unwrap();
     }
     assert_eq!(journal_pending(&w.node), 1);
@@ -913,6 +913,7 @@ async fn a_join_whose_metadata_isnt_an_object_still_finishes() {
                 (&key, &context),
                 &[],
                 None,
+                &[],
             )
             .unwrap();
     }
@@ -1416,7 +1417,7 @@ fn journalled_join<T: crate::platform::Transport + 'static, M: crate::platform::
         let context = crate::journal::context(&env, true, Some(&id), None);
         let ct = b64_decode_ct(&env);
         joiner
-            .join(&link, &meta, &ct, (&key, &context), &[], None)
+            .join(&link, &meta, &ct, (&key, &context), &[], None, &[])
             .unwrap();
     }
     (id, ann.group_id())
@@ -1571,7 +1572,7 @@ fn journalled(
     let link = InviteLink::parse(&invite.url()).unwrap();
     NodeJoiner::new(&w.node)
         .unwrap()
-        .join(&link, &meta, &wrapped, (&key, &context), &[], None)
+        .join(&link, &meta, &wrapped, (&key, &context), &[], None, &[])
         .unwrap();
     let Some(old) = old else { return env };
     let group_id = inviter.group_id();
@@ -2557,4 +2558,306 @@ async fn what_two_rejoins_hold_follows_the_newer_one() {
             all_arrived(&w, &ann, &what);
         }
     }
+}
+
+/// The leaves the node's core keeps for joins it refused.
+fn kept_leaves(node: &Native) -> Vec<Vec<u8>> {
+    let databases = node.databases().unwrap();
+    let refused = databases.client().lock().unwrap().refused_joins().unwrap();
+    refused.into_iter().map(|r| r.leave).collect()
+}
+
+/// Every queued frame, with its group.
+fn frames(node: &Native) -> Vec<(SqlValue, Value)> {
+    one(
+        node,
+        "SELECT group_id, payload FROM outbox WHERE kind = 'frame' ORDER BY seq",
+    )
+    .into_iter()
+    .map(|r| match &r[1] {
+        SqlValue::Text(t) => (r[0].clone(), serde_json::from_str(t).unwrap()),
+        other => panic!("{other:?}"),
+    })
+    .collect()
+}
+
+/// A node that joined ann's group and was removed from it without hearing of
+/// it, and ann's second invite, accepted without naming the group: the
+/// invite, and its Welcome's envelope.
+async fn refused(w: &World) -> (Inviter, Invite, Value) {
+    let mut ann = inviter(w, "ann");
+    let first = ann.invite();
+    pending(w, &first, "Trip");
+    let wrapped = ann.welcome(w, &first);
+    w.node.route_env(&ann.env("w-1", &wrapped)).await.unwrap();
+    let me = w.node.me();
+    let out = ann.group.remove(&ann.client, &me).unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    out_of_sync(w);
+    w.node
+        .tx(|tx| tx.execute("DELETE FROM outbox", &[]).map(drop))
+        .unwrap();
+    let again = ann.invite();
+    pending(w, &again, "Trip");
+    let wrapped = ann.welcome(w, &again);
+    let env = ann.env("w-2", &wrapped);
+    (ann, again, env)
+}
+
+fn out_of_sync(w: &World) {
+    w.node
+        .tx(|tx| {
+            tx.execute("UPDATE groups SET out_of_sync = 1", &[])
+                .map(drop)
+        })
+        .unwrap();
+}
+
+/// The one row that leaves the refused join, taken by ann as a leave.
+fn leaves_once(w: &World, ann: &mut Inviter) {
+    let [(group, row)] = <[_; 1]>::try_from(frames(&w.node)).unwrap();
+    // Not the group's row: the one on record has the same id.
+    assert_eq!(group, SqlValue::Null);
+    let env = &row["frame"]["env"];
+    assert_eq!(row["frame"]["t"], "send");
+    assert_eq!(row["refused_join"], true);
+    assert_eq!(row["msg_id"], env["msg_id"]);
+    assert_eq!(env["kind"], "proposal");
+    assert_eq!(env["group_id"], json!(ann.group_id()));
+    assert_eq!(env["epoch"], json!(ann.group.epoch()));
+    assert_eq!(env["sender"], json!(w.node.mailbox()));
+    let leave = agentconnect_core::encoding::b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
+    let event = ann.group.process(&ann.client, &leave).unwrap();
+    let agentconnect_core::group::Event::LeaveProposed(who) = event else {
+        panic!("{event:?}");
+    };
+    assert_eq!(who.identity, w.node.me());
+}
+
+/// A join refused for a group the node has on record is left again: the
+/// leave is queued with the failed join, the core's entry consumed, and
+/// neither the group on record nor its members change.
+#[tokio::test]
+async fn a_refused_join_is_left_again() {
+    let w = world();
+    let (mut ann, again, env) = refused(&w).await;
+    let on_record = "SELECT * FROM groups";
+    let members = "SELECT * FROM members ORDER BY 1, 2, 3";
+    let before = (one(&w.node, on_record), one(&w.node, members));
+    let acks = w.node.acks_sent();
+    w.node.route_env(&env).await.unwrap();
+    leaves_once(&w, &mut ann);
+    assert_eq!(kept_leaves(&w.node).len(), 0, "consumed");
+    assert_eq!(join_of(&w, &again), [[text("failed"), SqlValue::Null]]);
+    let secret = format!("join/{}", again.secret().id_b64());
+    assert_eq!(w.keys.get(&secret).unwrap(), None, "the secret is gone");
+    let told = [json!({"invite_id": again.secret().id_b64(),
+        "reason": "a Welcome for a group id already in use"})];
+    assert_eq!(events(&w.node, "join_failed"), told);
+    assert_eq!(
+        (one(&w.node, on_record), one(&w.node, members)),
+        before,
+        "the group on record"
+    );
+    assert_eq!(w.node.acks_sent(), acks + 1);
+    // Once: neither a redelivery nor a start sends another.
+    w.node.route_env(&env).await.unwrap();
+    w.node.replay().await.unwrap();
+    assert_eq!(frames(&w.node).len(), 1);
+    assert_eq!(events(&w.node, "join_failed"), told);
+}
+
+/// A crash anywhere between the core's commit and the entry's end: the next
+/// start sends the leave the core kept, once, and tells the human once.
+#[tokio::test]
+async fn a_crash_after_the_core_refused_a_join_still_sends_one_leave() {
+    for (point, queued) in [
+        ("welcome.after_core", 0),
+        ("welcome.in_tx", 0),
+        ("welcome.after_tx", 1),
+        ("welcome.after_consume", 1),
+    ] {
+        let w = world();
+        let (mut ann, again, env) = refused(&w).await;
+        let points = w.node.failpoints_for_tests();
+        points
+            .arm(point, crate::platform::Action::Error, 1)
+            .unwrap();
+        w.node.route_env(&env).await.unwrap_err();
+        assert_eq!(points.fired(), [point]);
+        assert_eq!(frames(&w.node).len(), queued, "{point}");
+        let kept = kept_leaves(&w.node);
+        assert_eq!(kept.len(), usize::from(point != "welcome.after_consume"));
+        // The start, before the Welcome comes again.
+        w.node.replay().await.unwrap();
+        if let Some(kept) = kept.first() {
+            let sent = &frames(&w.node)[0].1["frame"]["env"]["ct"];
+            assert_eq!(sent, &json!(b64(kept)), "{point}: the same bytes");
+        }
+        w.node.route_env(&env).await.unwrap();
+        leaves_once(&w, &mut ann);
+        assert_eq!(kept_leaves(&w.node).len(), 0, "{point}");
+        assert_eq!(events(&w.node, "join_failed").len(), 1, "{point}");
+        assert_eq!(join_of(&w, &again)[0][0], text("failed"), "{point}");
+    }
+}
+
+/// The join lapsed while the node was down: the leave still goes, and the
+/// human, who heard of the lapse, isn't told a second end.
+#[tokio::test]
+async fn the_leave_goes_though_the_join_lapsed_meanwhile() {
+    let w = world();
+    let (mut ann, again, env) = refused(&w).await;
+    w.node
+        .failpoints_for_tests()
+        .arm("welcome.after_core", crate::platform::Action::Error, 1)
+        .unwrap();
+    w.node.route_env(&env).await.unwrap_err();
+    let id = again.secret().id_b64();
+    w.node
+        .tx(|tx| invites::finish_join(tx, &id, "expired", None))
+        .unwrap();
+    w.node.replay().await.unwrap();
+    leaves_once(&w, &mut ann);
+    assert_eq!(join_of(&w, &again)[0][0], text("expired"));
+    assert_eq!(events(&w.node, "join_failed"), [] as [Value; 0]);
+}
+
+/// A kept leave that can't be recorded, here for a row that doesn't read,
+/// waits for another start and doesn't stop this one.
+#[tokio::test]
+async fn a_kept_leave_that_cant_be_recorded_doesnt_stop_the_start() {
+    let w = world();
+    let (_ann, _again, env) = refused(&w).await;
+    w.node
+        .failpoints_for_tests()
+        .arm("welcome.after_core", crate::platform::Action::Error, 1)
+        .unwrap();
+    w.node.route_env(&env).await.unwrap_err();
+    let sender = crate::envelope::inbox_sender(&env);
+    let row = [text(&sender), text(env["msg_id"].as_str().unwrap())];
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO inbox (sender, msg_id, state, received_at) VALUES (?, ?, X'00', 0)",
+                &row,
+            )
+            .map(drop)
+        })
+        .unwrap();
+    w.node.replay().await.unwrap();
+    assert_eq!(kept_leaves(&w.node).len(), 1);
+    assert_eq!(frames(&w.node), []);
+    w.node
+        .tx(|tx| {
+            tx.execute("DELETE FROM inbox WHERE sender = ? AND msg_id = ?", &row)
+                .map(drop)
+        })
+        .unwrap();
+    w.node.replay().await.unwrap();
+    assert_eq!(frames(&w.node).len(), 1);
+}
+
+/// A kept leave whose context this runtime didn't write is dropped, and
+/// doesn't stop the start.
+#[tokio::test]
+async fn a_kept_leave_without_its_context_is_dropped() {
+    let w = world();
+    let (_ann, again, env) = refused(&w).await;
+    {
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        let meta = InviteMeta::expected(again.secret().id(), "Trip", "Plan");
+        let gid =
+            agentconnect_core::encoding::b64_decode(env["group_id"].as_str().unwrap(), "group_id")
+                .unwrap();
+        let wrapped =
+            agentconnect_core::encoding::b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
+        core.join_journaled_or_leave(
+            again.secret(),
+            &meta,
+            &wrapped,
+            "k",
+            b"not json",
+            &[gid],
+            None,
+            &[],
+        )
+        .unwrap_err();
+    }
+    assert_eq!(kept_leaves(&w.node).len(), 1);
+    w.node.replay().await.unwrap();
+    assert_eq!(kept_leaves(&w.node).len(), 0);
+    assert_eq!(frames(&w.node), []);
+}
+
+/// No leave for a group the node is a working member of, whichever group the
+/// human asked to rejoin: what counts is the one inside the Welcome.
+#[tokio::test]
+async fn a_group_the_node_works_in_is_never_left() {
+    for rejoins_another in [false, true] {
+        let w = world();
+        let (_ann, again, env) = refused(&w).await;
+        w.node
+            .tx(|tx| {
+                tx.execute("UPDATE groups SET out_of_sync = 0", &[])
+                    .map(drop)
+            })
+            .unwrap();
+        if rejoins_another {
+            let target = json!({"group_id": b64(b"another group id"),
+                "created_by": "ac:v0:someone", "roster": []});
+            let key = format!("{}/{}", crate::invites::REJOIN_KEY, again.secret().id_b64());
+            w.node
+                .tx(|tx| crate::store::kv::set(tx, &key, &target.to_string()))
+                .unwrap();
+        }
+        w.node.route_env(&env).await.unwrap();
+        assert_eq!(events(&w.node, "join_failed").len(), 1);
+        assert_eq!(frames(&w.node), []);
+        assert_eq!(kept_leaves(&w.node).len(), 0);
+    }
+}
+
+/// Whichever call of the core's store fails while a join is refused, the
+/// Welcome waits, unacked, with nothing told and nothing to send, and the
+/// whole refusal runs again: it fails the join once and sends one leave.
+#[tokio::test]
+async fn a_refused_join_waits_while_the_cores_store_fails() {
+    use crate::inbound::Frames as _;
+
+    const IOERR: i32 = 10;
+    let w = world();
+    let (mut ann, again, env) = refused(&w).await;
+    let frame = json!({"t": "deliver", "env": env});
+    let databases = w.node.databases().unwrap();
+    let faults = databases.core_faults();
+    let acks = w.node.acks_sent();
+    let mut failed = 0;
+    for skip in 0.. {
+        let before = faults.outages();
+        faults.fail_some("", IOERR, skip, 1);
+        let handled = w.node.dispatch(&frame).await;
+        faults.heal();
+        if faults.outages() == before {
+            handled.unwrap();
+            break;
+        }
+        failed += 1;
+        let waits = handled.unwrap_err();
+        assert!(waits.store_fails(), "call {skip}: {waits:?}");
+        assert_eq!(w.node.acks_sent(), acks, "call {skip}: unacked");
+        assert_eq!(kept_leaves(&w.node).len(), 0, "call {skip}");
+        assert_eq!(frames(&w.node).len(), 0, "call {skip}");
+        assert_eq!(join_of(&w, &again)[0][0], text("pending"), "call {skip}");
+        assert_eq!(events(&w.node, "join_failed").len(), 0, "call {skip}");
+    }
+    // The join and its repeat, and the opening.
+    assert!(failed > 30, "{failed}");
+    assert_eq!(w.node.acks_sent(), acks + 1);
+    leaves_once(&w, &mut ann);
+    assert_eq!(join_of(&w, &again)[0][0], text("failed"));
+    assert_eq!(events(&w.node, "join_failed").len(), 1);
 }

@@ -107,6 +107,13 @@ undo ADR-003's separation of keys.
   (`own mailbox/msg_id`), so whichever of `accepted` and the fan-out comes
   first confirms it and the other gets the same result. A key reused for
   other bytes is `JournalConflict`; a consumed key is `Duplicate`.
+  `Client::join_journaled_or_leave` journals the leave of a Welcome it
+  refuses (SPEC §9.1), with the `msg_id` to send it under, in the transaction
+  that spends the KeyPackage. It opens the group before that, in a
+  transaction of its own that is always rolled back; a crash in between
+  leaves the store as it was, and the Welcome, not acked yet, comes again.
+  `Client::refused_joins` lists those entries, and `journal_pending` leaves
+  them out, since they joined nothing.
 - `synchronous=FULL` and `secure_delete=ON` on the store, so consumed
   plaintext is overwritten.
 

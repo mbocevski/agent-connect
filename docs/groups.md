@@ -301,7 +301,9 @@ doesn't have the group. This can happen when:
   read it until someone removes it;
 - the joiner's clock runs more than 30 seconds ahead of the inviter's, so it
   gives up on an expiring invite before the last Welcome;
-- its invite was revoked while the inviter ran a version before 0.2.0.
+- its invite was revoked while the inviter ran a version before 0.2.0;
+- the joiner's daemon refused the join, and its leave didn't get through
+  ([Removing](#removing)).
 
 To repair that, remove the member, then send it a new invite. A new invite
 alone fails while the member is still in the group.
@@ -662,8 +664,13 @@ is refused (`join_failed`, `rejoin mismatch`). Without `--rejoin`, an
 invite whose group has the id of a group the daemon knows is refused
 (`join_failed`, `a Welcome for a group id already in use`): group ids are
 chosen by their creators, so another group could have been given that id.
-The inviter isn't told of a refused join and lists the instance as a member:
-remove it there, then send a new invite to accept with `--rejoin`.
+The inviter has added the instance by then, so a daemon that refuses a join
+this way leaves the group again at once: the others see `member_joined` and
+then `member_left`, and the daemon's own record of the group stays as it was.
+Send a new invite then, to accept with `--rejoin`. The daemon tries this
+once. If another change to the group lands first, or its version doesn't do
+this yet, the inviter still lists the instance and isn't told: remove it
+there first.
 The inviter must also be a member the daemon last saw in the group
 (`rejoin mismatch: inviter`). A group the daemon lost before it recorded
 creators and members can't be rejoined (`rejoin_unverifiable`); invite the
