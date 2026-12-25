@@ -2251,10 +2251,11 @@ Notes on the table:
     refuses the same Welcome again. It makes one proposal, which is void if
     another commit lands first (§9.2); a member removes the instance then.
   - The leave tells the group's members, the inviter among them, that the
-    instance has that group id on record and isn't a member of the group in
-    sync. That an instance sends none tells them less: it may be in sync, or
-    have failed to open the Welcome, or not do this at all. Its human has
-    accepted an invite of that inviter's before it reveals either.
+    instance isn't a member of the group in sync, and that it has that group
+    id on record or that its human asked to rejoin another group. That an
+    instance sends none tells them less: it may be in sync, or have failed to
+    open the Welcome, or not do this at all. Its human has accepted an invite
+    of that inviter's before it reveals either.
   - The relay's answer to that proposal says nothing of the group the
     instance has on record under the same id, and MUST NOT change it.
 - **One leaf per instance.** Within an identity, an `instance_id`
