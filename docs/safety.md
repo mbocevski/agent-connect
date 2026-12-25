@@ -138,8 +138,10 @@ message isn't acked and isn't counted. It is tried 8 times with growing
 pauses, then again after each reconnect, whose pauses grow too, and after a
 restart, until the database works. It never fails alone for that, and it
 doesn't put its group out of sync. Later messages of the same group wait at
-the relay until it is handled, so they stay in order; the messages of other
-groups go on. A Welcome waits the same way, and no pending join lapses
+the relay until it is handled, so they stay in order. The messages of other
+groups aren't held back behind it, but they are delayed while it is being
+retried: about a minute and a half each time the relay delivers it. A Welcome
+waits the same way, and no pending join lapses
 meanwhile. Your human sees `processing_failed` with reason `StorageError`
 once for each such outage, if the event can be recorded. The relay keeps a
 message for up to 7 days, so free the disk or restore the data directory

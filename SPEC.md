@@ -1043,8 +1043,9 @@ Inner = {
   that, never one that a message can bring about. Since messages then wait
   without bound, the receiver SHOULD tell its human when a failure of its
   database lasts. Later messages of the same group wait behind that message,
-  unacked, since a commit among them can't be applied before it; other
-  groups' messages don't wait for it.
+  unacked, since a commit among them can't be applied before it. Other
+  groups' messages aren't held back behind it, but a receiver that handles
+  one message at a time delays them while it retries.
   A message that fails alone counts against its sender like a
   malformed one (§10.2), after the sender's rates and size limits were
   applied to it. If it failed before the receiver checked its sender, the
