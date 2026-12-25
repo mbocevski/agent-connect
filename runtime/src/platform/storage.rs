@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use agentconnect_core::DbKey;
 pub use agentconnect_core::db::{Executed, SqlValue};
 #[cfg(feature = "sqlite")]
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params_from_iter};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params_from_iter};
 
 /// A storage failure. A transaction that fails changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -255,11 +255,17 @@ struct Sql {
     conn: Mutex<Connection>,
 }
 
+/// How the SQL that rolls a step back starts.
+#[cfg(feature = "sqlite")]
+const UNDO_STEP: &str = "ROLLBACK TO ";
+
 #[cfg(feature = "sqlite")]
 struct SqlTx<'c> {
     tx: &'c rusqlite::Transaction<'c>,
     /// A step's writes couldn't be undone: the transaction won't commit.
     poisoned: bool,
+    /// A step was rolled back ([`RolledBack`]).
+    step_undone: bool,
 }
 
 #[cfg(feature = "sqlite")]
@@ -281,6 +287,8 @@ impl Tx for SqlTx<'_> {
     }
 
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<Executed, StorageError> {
+        // Every rollback of a step comes through here as SQL.
+        self.step_undone |= sql.starts_with(UNDO_STEP);
         let mut stmt = self.tx.prepare_cached(sql).map_err(backend)?;
         let mut rows = stmt.query(params_from_iter(params)).map_err(backend)?;
         while rows.next().map_err(backend)?.is_some() {}
@@ -323,7 +331,7 @@ impl Sql {
     ) -> Result<R, StorageError> {
         Self::may_open()?;
         let conn = self.lock();
-        Self::run(conn, f)
+        Self::run(&conn, f)
     }
 
     /// Whether a transaction may open on this thread now.
@@ -380,32 +388,58 @@ impl Sql {
                 }
             }
         };
-        Self::run(conn, f)
+        Self::run(&conn, f)
     }
 
     /// Run `f` in one transaction on `conn`, the connection's lock held.
     fn run<R>(
-        mut conn: MutexGuard<'_, Connection>,
+        conn: &Connection,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         let _open = Open::enter();
         // IMMEDIATE: the write lock is taken at the start, so a transaction
         // never fails half-way for want of it. Dropped without a commit (an
         // error, a panic) it rolls back.
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(backend)?;
+        let mut undone = RolledBack { conn, kept: false };
+        // Declared after `undone`, so it rolls back before that is dropped.
+        // `may_open` has refused a nested one.
+        let tx =
+            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(backend)?;
         let mut sql_tx = SqlTx {
             tx: &tx,
             poisoned: false,
+            step_undone: false,
         };
         let out = f(&mut sql_tx)?;
         if sql_tx.poisoned {
             // Dropped: it rolls back.
             return Err(StorageError::Aborted(POISONED.into()));
         }
+        let step_undone = sql_tx.step_undone;
         tx.commit().map_err(backend)?;
+        undone.kept = !step_undone;
         Ok(out)
+    }
+}
+
+/// Drops the connection's cached pages when a transaction has ended that was
+/// or may have been rolled back, all of it (an error, a panic) or one step: see
+/// [`drop_cached_pages`](agentconnect_core::provider::drop_cached_pages).
+/// The browser's stores need it, which keep a rollback journal; a write-ahead
+/// log loses nothing by it.
+#[cfg(feature = "sqlite")]
+struct RolledBack<'a> {
+    conn: &'a Connection,
+    /// It committed, and no step in it was rolled back.
+    kept: bool,
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for RolledBack<'_> {
+    fn drop(&mut self) {
+        if !self.kept && agentconnect_core::provider::drop_cached_pages(self.conn).is_err() {
+            tracing::warn!("cached_pages_kept");
+        }
     }
 }
 
@@ -708,7 +742,15 @@ impl SqlCipherStorage {
     /// [`StorageError::Backend`]: the statements before the failing one
     /// stay done.
     pub fn execute_batch(&self, sql: &str) -> Result<(), StorageError> {
-        self.sql.lock().execute_batch(sql).map_err(backend)
+        let conn = self.sql.lock();
+        // A statement that fails is rolled back.
+        let mut undone = RolledBack {
+            conn: &conn,
+            kept: false,
+        };
+        conn.execute_batch(sql).map_err(backend)?;
+        undone.kept = true;
+        Ok(())
     }
 
     /// The file's schema version (`PRAGMA user_version`).

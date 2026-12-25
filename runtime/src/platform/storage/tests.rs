@@ -584,3 +584,64 @@ fn a_transaction_with_a_limit_gives_up_on_a_store_held_past_it() {
     });
     wrote.unwrap();
 }
+
+/// How a transaction of [`undone_and_read`] undoes its writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Undo {
+    Error,
+    Panic,
+    /// A step inside it, rolled back while the transaction commits.
+    Step,
+}
+
+/// Regression: in the browser's journal mode, a transaction that rolled back,
+/// all of it or one step, could leave the schema unreadable ("database disk
+/// image is malformed"). About one rollback in 5,000 did, by bytes from
+/// OpenSSL's generator that no test seeds: with the fix every run passes, and
+/// without it few do.
+fn undone_and_read(how: Undo) {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("rolled-back");
+    let path = made(&dir, &k);
+    let s = SqlCipherStorage::open_in("unix", path.to_str().unwrap(), &k).unwrap();
+    s.execute_batch("PRAGMA synchronous = OFF").unwrap();
+    let undo = || {
+        s.transaction(|tx| -> Result<(), StorageError> {
+            if how == Undo::Step {
+                tx.execute("SAVEPOINT step", &[])?;
+            }
+            // New pages, so page 1 is written and rolled back.
+            tx.execute("INSERT INTO t VALUES ('k', zeroblob(5000))", &[])?;
+            match how {
+                Undo::Error => Err(StorageError::Aborted("undone".into())),
+                Undo::Panic => std::panic::resume_unwind(Box::new(())),
+                Undo::Step => {
+                    tx.execute("ROLLBACK TO step", &[])?;
+                    tx.execute("RELEASE step", &[]).map(drop)
+                }
+            }
+        })
+    };
+    for round in 0..20_000 {
+        let undone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo));
+        assert_eq!(undone.is_err(), how == Undo::Panic);
+        let listed = s.transaction(|tx| tx.query("SELECT name FROM sqlite_master", &[]));
+        let listed = listed.map(|rows| rows.len()).map_err(|e| e.to_string());
+        assert_eq!(listed, Ok(2), "round {round}, {how:?}");
+    }
+}
+
+#[test]
+fn an_error_leaves_the_schema_readable() {
+    undone_and_read(Undo::Error);
+}
+
+#[test]
+fn a_panic_leaves_the_schema_readable() {
+    undone_and_read(Undo::Panic);
+}
+
+#[test]
+fn a_step_rolled_back_leaves_the_schema_readable() {
+    undone_and_read(Undo::Step);
+}

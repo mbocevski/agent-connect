@@ -45,6 +45,10 @@ assert.match(await wasm.storageRandomness(fresh(), true), /randomness source is 
 // WebAssembly that needs the browser's clock (time's wasm-bindgen feature).
 assert.equal(wasm.mlsStoreMigrates(), "migrated");
 
+// A rollback never leaves the schema unreadable. Without the drop of the
+// cached pages about one in 5,000 does, so a run of this many rarely passes.
+assert.equal(wasm.storageRollbacks(fresh(), 20_000) ?? null, null);
+
 // Node has no storage manager: nothing is persistent there.
 assert.equal(await wasm.storagePersisted(), false);
 

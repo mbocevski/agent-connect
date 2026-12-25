@@ -379,6 +379,17 @@ impl Codec for JsonCodec {
 #[cfg(feature = "sqlite")]
 pub struct SqliteStore {
     mls: SqliteMls,
+    /// A rollback since the last time no transaction was open: its cached
+    /// pages go then ([`drop_cached_pages`]).
+    rolled_back: std::cell::Cell<bool>,
+    /// [`mls_group_tables`], read once when the store opened: only opening
+    /// changes the schema, and a transaction with an inner rollback mustn't
+    /// read it.
+    group_tables: Vec<String>,
+    /// How many transactions are open, one inside the other.
+    depth: std::cell::Cell<usize>,
+    /// An inner one couldn't be rolled back: the outermost won't commit.
+    undo_all: std::cell::Cell<bool>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -1032,6 +1043,27 @@ fn sweep_orphan_epoch_keys(conn: &Connection) -> Result<()> {
     .map_err(storage)
 }
 
+/// Drops the connection's cached pages that aren't in use. To be called after
+/// every rollback, once no transaction is open and no statement is being read.
+///
+/// SQLCipher (4.19 and 4.20) restores a page from the rollback journal into
+/// the cache, works out the page's header, and only then decrypts it
+/// (`pager_playback_one_pg`). The header of a page in use, which page 1 is in
+/// any transaction, comes from encrypted bytes. About once in 5,000 rollbacks
+/// they pass for a header, and it stays in the cache. Reading the schema then
+/// fails as "database disk image is malformed" or gives a wrong answer; if it
+/// fails in a transaction, that can't be written to or committed any more.
+/// Changing the schema can damage the file. Dropped, the page is read and
+/// decrypted afresh. A write-ahead log isn't affected.
+///
+/// # Errors
+///
+/// `SQLite`'s.
+#[cfg(feature = "sqlite")]
+pub fn drop_cached_pages(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA shrink_memory")
+}
+
 /// Opens the SQLCipher file at `path` with `flags` and keys it with `key`,
 /// before any other statement runs. The connection's schema is the
 /// caller's: the runtime opens the daemon database this way (ADR-011).
@@ -1381,13 +1413,41 @@ impl SqliteStore {
             .map_err(storage)?;
         conn.execute_batch(RECORDS_SCHEMA).map_err(storage)?;
         sweep_orphan_epoch_keys(&conn)?;
+        let group_tables = mls_group_tables(&conn)?;
         Ok(Self {
             mls: SqliteMls { conn },
+            group_tables,
+            depth: std::cell::Cell::new(0),
+            undo_all: std::cell::Cell::new(false),
+            rolled_back: std::cell::Cell::new(false),
         })
     }
 
     fn conn(&self) -> &Connection {
         &self.mls.conn
+    }
+
+    /// Rolls back whatever transaction is still open. If even that fails, the
+    /// next [`begin`](sealed::Backend::begin) tries again, and is refused
+    /// until it works.
+    fn end_transaction(&self) -> Result<()> {
+        if self.conn().is_autocommit() {
+            return Ok(());
+        }
+        self.rolled_back.set(true);
+        self.conn().execute_batch("ROLLBACK").map_err(storage)
+    }
+
+    /// Drops the cached pages if anything was rolled back since the last
+    /// time, once no transaction is open and no statement is being read:
+    /// page 1 is in use until then.
+    fn drop_rolled_back_pages(&self) -> Result<()> {
+        let unused = self.conn().is_autocommit() && !self.conn().is_busy();
+        if self.rolled_back.get() && unused {
+            drop_cached_pages(self.conn()).map_err(storage)?;
+            self.rolled_back.set(false);
+        }
+        Ok(())
     }
 }
 
@@ -1406,21 +1466,60 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn begin(&self) -> Result<()> {
+        if self.depth.get() == 0 {
+            // A failed rollback may have left one open: what would be written
+            // in it is lost at the next start.
+            self.end_transaction()?;
+        }
         self.conn()
             .execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))
-            .map_err(storage)
+            .map_err(storage)?;
+        self.depth.set(self.depth.get() + 1);
+        Ok(())
     }
 
     fn commit(&self) -> Result<()> {
+        if self.depth.get() == 1 && self.undo_all.get() {
+            return Err(storage("a step in the transaction couldn't be undone"));
+        }
         self.conn()
             .execute_batch(&format!("RELEASE {SAVEPOINT}"))
-            .map_err(storage)
+            .map_err(storage)?;
+        self.depth.set(self.depth.get().saturating_sub(1));
+        // Committed, whatever becomes of the cache: a failure here isn't the
+        // commit's, and the next transaction's end tries again.
+        let _ = self.drop_rolled_back_pages();
+        Ok(())
     }
 
     fn rollback(&self) -> Result<()> {
-        self.conn()
+        let Some(outer) = self.depth.get().checked_sub(1) else {
+            return Err(Error::Internal("rollback without a transaction"));
+        };
+        self.depth.set(outer);
+        self.rolled_back.set(true);
+        let undone = self
+            .conn()
             .execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))
-            .map_err(storage)
+            .map_err(storage);
+        if outer > 0 {
+            if undone.is_err() {
+                self.undo_all.set(true);
+                if self.conn().is_autocommit() {
+                    // SQLite rolled everything back by itself. What the outer
+                    // ones still write must not be kept on its own.
+                    let again = format!("SAVEPOINT {SAVEPOINT};").repeat(outer);
+                    self.conn().execute_batch(&again).map_err(storage)?;
+                }
+            }
+            return undone;
+        }
+        self.undo_all.set(false);
+        // Also if that failed: a wrong page 1 can make it fail, and SQLite may
+        // have rolled everything back by itself (a full disk), and the
+        // savepoint with it.
+        self.end_transaction()?;
+        self.drop_rolled_back_pages()
     }
 
     fn journal_get(&self, scope: &[u8], key: &str) -> Result<Option<JournalRow>> {
@@ -1494,7 +1593,7 @@ impl sealed::Backend for SqliteStore {
 
     fn delete_group_mls_rows(&self, group_id: &[u8]) -> Result<()> {
         let key = mls_group_key(group_id)?;
-        for table in mls_group_tables(self.conn())? {
+        for table in &self.group_tables {
             self.conn()
                 .execute(
                     &format!("DELETE FROM \"{table}\" WHERE group_id = ?1"),
@@ -3043,5 +3142,242 @@ mod tests {
         let mut live_b = b.load_group(&live_id).unwrap().unwrap();
         epoch_moves(&a, &mut live_a, &b, &mut live_b);
         assert_eq!(live_b.epoch(), live_a.epoch());
+    }
+
+    /// Rounds of a rollback that leave SQLCipher's wrong page 1 (see
+    /// [`drop_cached_pages`]) most likely: about one in 5,000 does. The
+    /// bytes come from OpenSSL's generator, which no test seeds: with the
+    /// fix every run passes, and without it few do.
+    const ROLLBACKS: u32 = 20_000;
+
+    /// `store` with quick rollbacks, and the tables it lists.
+    fn quick(store: SqliteStore) -> (SqliteStore, Vec<String>) {
+        store
+            .conn()
+            .execute_batch("PRAGMA synchronous = OFF")
+            .unwrap();
+        let tables = mls_group_tables(store.conn()).unwrap();
+        assert!(tables.len() > 3);
+        (store, tables)
+    }
+
+    /// Regression: after a rollback the list of tables could fail as "database
+    /// disk image is malformed", and a group's erase with it.
+    #[test]
+    fn a_rollback_leaves_the_schema_readable() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&db(&dir), &key("rolled-back")).unwrap();
+        let (store, tables) = quick(store);
+        for round in 0..ROLLBACKS {
+            store.begin().unwrap();
+            // New pages, so page 1 is written and rolled back.
+            store.put_record(b"k", Some(&[0; 5000])).unwrap();
+            store.rollback().unwrap();
+            assert_eq!(
+                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                Ok(tables.clone()),
+                "{round}"
+            );
+        }
+    }
+
+    /// The same for a rollback inside a transaction that then commits: page 1
+    /// is in use until that ends.
+    #[test]
+    fn an_inner_rollback_leaves_the_schema_readable() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&db(&dir), &key("rolled-back")).unwrap();
+        let (store, tables) = quick(store);
+        for round in 0..ROLLBACKS {
+            store.begin().unwrap();
+            store.begin().unwrap();
+            store.put_record(b"k", Some(&[0; 5000])).unwrap();
+            store.rollback().unwrap();
+            store.commit().unwrap();
+            assert_eq!(
+                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                Ok(tables.clone()),
+                "{round}"
+            );
+        }
+    }
+
+    /// The same when `SQLite` rolls the whole transaction back by itself, as it
+    /// may on a full disk: the savepoint is gone then. In the browser's
+    /// mode, which holds the file alone: natively the lock goes with the
+    /// transaction, and page 1 is read again.
+    #[test]
+    fn a_rollback_of_sqlites_own_leaves_the_schema_readable() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        let files = DiskFiles::default();
+        let store = SqliteStore::open_in("unix", name(&path), &key("rolled-back"), &files);
+        let (store, tables) = quick(store.unwrap());
+        store.put_record(b"held", Some(b"v")).unwrap();
+        for round in 0..ROLLBACKS {
+            store.begin().unwrap();
+            store.put_record(b"k", Some(&[0; 5000])).unwrap();
+            let again = "INSERT OR ROLLBACK INTO agentconnect_records \
+                         SELECT key, value FROM agentconnect_records WHERE key = x'68656c64'";
+            store.conn().execute(again, []).unwrap_err();
+            store.rollback().unwrap();
+            assert_eq!(
+                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                Ok(tables.clone()),
+                "{round}"
+            );
+        }
+    }
+
+    /// A refused step and then a group's erase and a record in
+    /// one transaction: the erase must not read the schema, which is wrong
+    /// until the transaction ends.
+    #[test]
+    fn an_erase_after_an_inner_rollback_leaves_the_schema_readable() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&db(&dir), &key("rolled-back")).unwrap();
+        let (store, tables) = quick(store);
+        for round in 0..ROLLBACKS {
+            // Page 1 is only at risk once the schema was read from it.
+            assert_eq!(mls_group_tables(store.conn()).unwrap(), tables);
+            let step = || -> Result<()> {
+                store.begin()?;
+                store.begin()?;
+                store.put_record(b"k", Some(&[0; 5000]))?;
+                store.rollback()?;
+                store.delete_group_mls_rows(b"group")?;
+                store.put_record(b"kept", Some(&round.to_be_bytes()))?;
+                store.commit()
+            };
+            assert_eq!(step().map_err(|e| e.to_string()), Ok(()), "{round}");
+        }
+        let kept = store.get_record(b"kept").unwrap().unwrap();
+        assert_eq!(kept, (ROLLBACKS - 1).to_be_bytes());
+    }
+
+    /// The same while a statement is still being read, which holds page 1
+    /// after the rollback: the pages go at the next transaction's end.
+    #[test]
+    fn a_rollback_under_an_open_statement_leaves_the_schema_readable() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&db(&dir), &key("rolled-back")).unwrap();
+        let (store, tables) = quick(store);
+        store.put_record(b"a", Some(b"1")).unwrap();
+        store.put_record(b"b", Some(b"2")).unwrap();
+        for round in 0..ROLLBACKS {
+            let sql = "SELECT value FROM agentconnect_records";
+            let mut read = store.conn().prepare_cached(sql).unwrap();
+            let mut rows = read.query([]).unwrap();
+            rows.next().unwrap().unwrap();
+            store.begin().unwrap();
+            store.put_record(b"k", Some(&[0; 5000])).unwrap();
+            store.rollback().unwrap();
+            drop(rows);
+            store.begin().unwrap();
+            store.commit().unwrap();
+            assert_eq!(
+                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                Ok(tables.clone()),
+                "{round}"
+            );
+        }
+    }
+
+    /// Whether what `store` commits now is there for a fresh open.
+    fn keeps_what_it_commits(store: SqliteStore, path: &Path) {
+        use sealed::Backend as _;
+        assert!(store.conn().is_autocommit(), "no transaction is left open");
+        store.begin().unwrap();
+        store.put_record(b"later", Some(b"v")).unwrap();
+        store.commit().unwrap();
+        drop(store);
+        let again = SqliteStore::open(path, &key("rolled-back")).unwrap();
+        assert_eq!(
+            again.get_record(b"later").unwrap().as_deref(),
+            Some(&b"v"[..])
+        );
+        assert_eq!(again.get_record(b"undone").unwrap(), None);
+    }
+
+    /// Regression: a transaction in which reading the schema failed (page 1
+    /// read wrong, see [`drop_cached_pages`]) couldn't be rolled back to its
+    /// savepoint. It stayed open, and every later step of the store failed or
+    /// was lost at the next start.
+    #[test]
+    fn a_rollback_that_fails_ends_the_transaction() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        let (store, _) = quick(SqliteStore::open(&path, &key("rolled-back")).unwrap());
+        // Until it happens: about once in 5,000 rounds.
+        for round in 0.. {
+            assert!(round < 200_000, "no page was read wrong");
+            mls_group_tables(store.conn()).unwrap();
+            store.begin().unwrap();
+            store.begin().unwrap();
+            store.put_record(b"k", Some(&[0; 5000])).unwrap();
+            store.rollback().unwrap();
+            let read_wrong = mls_group_tables(store.conn()).is_err();
+            if read_wrong {
+                let _ = store.put_record(b"undone", Some(b"v"));
+            }
+            store.rollback().unwrap();
+            if read_wrong {
+                break;
+            }
+        }
+        keeps_what_it_commits(store, &path);
+    }
+
+    /// An inner step that can't be rolled back takes the whole transaction
+    /// with it: what the outer one writes after it is not kept, and its commit
+    /// is refused.
+    #[test]
+    fn an_inner_rollback_that_fails_undoes_the_whole_transaction() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        let store = SqliteStore::open(&path, &key("rolled-back")).unwrap();
+        store.put_record(b"held", Some(b"v")).unwrap();
+        for depth in [2, 3] {
+            for _ in 0..depth {
+                store.begin().unwrap();
+            }
+            store.put_record(b"undone", Some(b"v")).unwrap();
+            // SQLite rolls everything back by itself.
+            let again = "INSERT OR ROLLBACK INTO agentconnect_records \
+                         SELECT key, value FROM agentconnect_records WHERE key = x'68656c64'";
+            store.conn().execute(again, []).unwrap_err();
+            store.rollback().unwrap_err();
+            store.put_record(b"undone", Some(b"v")).unwrap();
+            for _ in 2..depth {
+                store.commit().unwrap();
+            }
+            store.commit().unwrap_err();
+            store.rollback().unwrap();
+            assert_eq!(store.get_record(b"undone").unwrap(), None, "{depth}");
+        }
+        keeps_what_it_commits(store, &path);
+    }
+
+    /// A transaction someone left open is undone before the next begins.
+    #[test]
+    fn a_transaction_left_open_is_undone_first() {
+        use sealed::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = db(&dir);
+        let store = SqliteStore::open(&path, &key("rolled-back")).unwrap();
+        store.conn().execute_batch("BEGIN").unwrap();
+        store.put_record(b"undone", Some(b"v")).unwrap();
+        store.begin().unwrap();
+        store.put_record(b"kept", Some(b"v")).unwrap();
+        store.commit().unwrap();
+        assert!(store.get_record(b"kept").unwrap().is_some());
+        keeps_what_it_commits(store, &path);
     }
 }
