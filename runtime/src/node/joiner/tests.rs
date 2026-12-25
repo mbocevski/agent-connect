@@ -2159,6 +2159,65 @@ async fn a_join_the_replay_finishes_is_followed_by_what_was_held() {
     }
 }
 
+/// The core processed the node's removal, but the node couldn't record it before
+/// it recorded its rejoin. The replay, or the removal delivered again, doesn't
+/// end the new membership. A message from before the removal, held up the same
+/// way, still arrives.
+#[tokio::test]
+async fn a_removal_recorded_late_doesnt_undo_the_rejoin() {
+    for again in [false, true] {
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        in_the_group_once(&w, &mut ann, "out_of_sync");
+        let invite = rejoins(&w, &ann);
+        let me = {
+            let databases = w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            core.instance().identity().to_owned()
+        };
+        let old = deliver(&ann.message("m-0"));
+        let epoch = ann.group.epoch();
+        let out = ann.group.remove(&ann.client, &me).unwrap();
+        ann.group
+            .confirm_pending_commit(&ann.client, &out.msg_id)
+            .unwrap();
+        let removal = deliver(&ann.sent("commit", "c-0", epoch, &out.commit));
+        w.node
+            .failpoints_for_tests()
+            .arm(
+                "receive.after_core",
+                crate::platform::Action::Error,
+                2 * crate::inbound::MAX_TRANSIENT_RETRIES,
+            )
+            .unwrap();
+        assert_eq!(take(&w, &old), 0, "not recorded");
+        assert_eq!(take(&w, &removal), 0, "not recorded");
+        assert_eq!(journal_pending(&w.node), 2);
+        assert_eq!(status_of(&w, &ann.group_id()).0, "active");
+
+        let frames = the_add(&w, &mut ann, &invite);
+        for frame in &frames {
+            take(&w, frame);
+        }
+        all_arrived(&w, &ann, "rejoined");
+        if again {
+            take(&w, &removal);
+        }
+        take(&w, &json!({"t": crate::inbound::REPLAY_JOURNAL}));
+        all_arrived(&w, &ann, "still");
+        assert_eq!(journal_pending(&w.node), 0);
+        let state = |msg_id| {
+            let id = named_id(msg_id);
+            one(
+                &w.node,
+                &format!("SELECT state FROM inbox WHERE msg_id = '{id}'"),
+            )
+        };
+        assert_eq!(state("c-0"), [[text("dropped")]]);
+        assert_eq!(state("m-0"), state("m-1"), "delivered");
+    }
+}
+
 /// For a group on record as left or removed nothing is acked to make room:
 /// past the bound the relay keeps it, as for a first join.
 #[tokio::test]
