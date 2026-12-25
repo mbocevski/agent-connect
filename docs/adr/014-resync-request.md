@@ -223,7 +223,8 @@ same epoch, the pending bytes are sent again.
 
 At most 256 keys are kept, since the request names them all. With one more, the
 instance keeps the oldest, which is the last leaf the group was seen to hold,
-and the 255 newest.
+and the 255 newest. Both limits, 64 and 256, count the current leaf's key, which
+is the newest.
 
 An ordinary group stays far below that. A joining instance sends
 `control.capabilities` to the whole group at once, so two joiners of different
