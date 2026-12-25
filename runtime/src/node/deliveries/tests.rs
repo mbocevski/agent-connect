@@ -638,6 +638,72 @@ async fn a_group_without_a_running_adapter_is_flagged_and_told() {
     );
 }
 
+/// The human hears of a group none of whose listed adapters runs when the
+/// node starts, not with the group's first message; once, however often it
+/// starts, and once more when one runs again. A group that has ended, or
+/// that has its adapters, is told nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_missing_adapter_is_told_at_the_start() {
+    let (dir, node, group, _timer) = opened();
+    let gone: &[&str] = &["adapter_unavailable"];
+    let back: &[&str] = &["adapter_unavailable", "adapter_available"];
+    let mut node = Some(node);
+    for (config, status, told) in [
+        ("a", "active", &[][..]),
+        ("gone", "left", &[]),
+        ("gone", "active", gone),
+        ("gone", "active", gone),
+        ("a", "active", back),
+        ("a", "active", back),
+    ] {
+        let running = node.take().unwrap_or_else(|| {
+            let clock = Arc::new(FakeClock::default());
+            let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+            Arc::new(open_at(dir.path(), clock, timer).unwrap())
+        });
+        write(&running, "UPDATE groups SET status = ?", &[text(status)]);
+        let a = Recorder::new("a", Mode::Ack);
+        start(&running, &[&a], &[config]);
+        settle().await;
+        let sql = "SELECT type FROM events WHERE type LIKE 'adapter_%' AND group_id = ? \
+                   ORDER BY rowid";
+        let events = running.tx(|tx| tx.query(sql, &[text(&group)])).unwrap();
+        let told: Vec<_> = told.iter().map(|kind| vec![text(kind)]).collect();
+        assert_eq!(events, told, "{config}, {status}");
+        assert_eq!(a.events.load(Ordering::SeqCst), 0, "the human's only");
+        running.stop_within(Some(Duration::ZERO)).await;
+    }
+}
+
+/// Groups that can't be checked at the start don't keep the adapters from
+/// starting: messages are handed over once the store reads again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_that_cant_be_checked_stops_no_adapter() {
+    let records = crate::node::test_support::log_records();
+    for (broken, mended) in [
+        (
+            "INSERT INTO kv (key, value) VALUES ('delivery/unavailable', 'cut')",
+            "DELETE FROM kv WHERE key = 'delivery/unavailable'",
+        ),
+        (
+            "UPDATE groups SET origin = 'cut'",
+            "UPDATE groups SET origin = NULL",
+        ),
+    ] {
+        let (_dir, node, group, _timer) = opened();
+        write(&node, broken, &[]);
+        let a = Recorder::new("a", Mode::Ack);
+        start(&node, &[&a], &["a"]);
+        let mut logged = std::mem::take(&mut *records.lock().unwrap());
+        logged.retain(|r| r.event == "held_groups_unchecked");
+        assert_eq!(logged.len(), 1, "{broken}: {logged:?}");
+        write(&node, mended, &[]);
+        receive(&node, &group, "m-0", "a2a.message", "{}");
+        settle().await;
+        assert_eq!(a.msg_ids(), ["m-0"], "{broken}");
+    }
+}
+
 /// A message whose relay ack was kept back for its delivery is acked at
 /// the relay once it is done, and once only; one that was acked when it
 /// came is not acked again.

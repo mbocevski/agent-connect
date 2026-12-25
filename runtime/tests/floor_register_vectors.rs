@@ -169,14 +169,6 @@ impl Host for StandIn<'_> {
         Ok(self.world["status"].as_str().map(str::to_owned))
     }
 
-    fn groups(&mut self) -> Result<Vec<(String, String)>, Error> {
-        Ok(self.world["status"]
-            .as_str()
-            .map(|status| (self.group().to_owned(), status.to_owned()))
-            .into_iter()
-            .collect())
-    }
-
     fn outbox_state(&mut self, msg_id: &str) -> Result<Option<String>, Error> {
         Ok(self
             .outbox
@@ -288,7 +280,7 @@ fn run(h: &mut StandIn<'_>, op: &str, args: &Value) -> Result<Value, Error> {
             Value::Null
         }
         "unsent" => register::unsent(h, g, &s("msg_id"))?.unwrap_or(Value::Null),
-        "reconcile" => Value::from(register::reconcile(h)?),
+        "reconcile" => Value::from(register::reconcile(h, g)?),
         "ensure" => {
             register::ensure(h, g)?;
             Value::Null

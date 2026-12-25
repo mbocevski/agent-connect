@@ -183,13 +183,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for FloorHost<'_, '_, T, M
         Ok(groups::get(self.tx(), group_id)?.map(|g| g.status))
     }
 
-    fn groups(&mut self) -> Result<Vec<(String, String)>, Error> {
-        Ok(groups::all(self.tx())?
-            .into_iter()
-            .map(|g| (g.group_id, g.status))
-            .collect())
-    }
-
     fn outbox_state(&mut self, msg_id: &str) -> Result<Option<String>, Error> {
         Ok(outbox::state_of(self.tx(), msg_id)?)
     }
@@ -506,6 +499,37 @@ pub(super) fn unsent<T: Transport + 'static, M: Timer + 'static>(
     host.settled(group_id, taken).map(drop)
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Take back each own grant that counts as never sent
+    /// ([`register::reconcile`]): at the start, and once a row that can't be
+    /// read was failed. Each group in its own transaction; one that fails is
+    /// logged, and the next start tries again.
+    pub(super) fn reconcile_floor(&self) {
+        let groups = match self.tx(|tx| groups::all(tx)) {
+            Ok(groups) => groups,
+            Err(e) => {
+                tracing::warn!(reason = %e.reason, "floor_reconcile_failed");
+                return;
+            }
+        };
+        for group in groups {
+            let group = group.group_id;
+            let done = self.transact(None, |t| {
+                let mut host = FloorHost::new(t);
+                let taken = register::reconcile(&mut host, &group);
+                host.settled(&group, taken).map(drop)
+            });
+            if let Err(failure) = done {
+                tracing::warn!(
+                    group = %crate::log::hid_str(Some(&group)),
+                    reason = %failure.reason,
+                    "floor_reconcile_failed"
+                );
+            }
+        }
+    }
+}
+
 /// The register's failure as the node reports it, against the group: the
 /// store's as every store failure is read ([`Failure::of_storage`]: tried
 /// again, unless no retry passes); the rest fail the message alone.
@@ -561,7 +585,6 @@ mod tests {
             assert_eq!(members.len(), 1);
             assert_eq!(members[0].identity, node.me());
             assert_eq!(host.epoch(&group).unwrap(), 0);
-            assert_eq!(host.groups().unwrap(), [(group.clone(), "active".into())]);
             assert_eq!(host.outbox_state("nothing").unwrap(), None);
             assert_eq!(
                 host.group_status(&group).unwrap().as_deref(),
@@ -823,6 +846,71 @@ mod tests {
                 .map(drop)
             })
             .unwrap();
+    }
+
+    /// A pending grant whose row is gone never went out: the node's start
+    /// takes it back and tells it. One that is still queued stays.
+    #[tokio::test]
+    async fn the_start_takes_back_a_grant_that_never_went_out() {
+        for queued in [false, true] {
+            let (_dir, node, group) = node();
+            let node = std::sync::Arc::new(node);
+            pending_grant(&node, &group, &json!({}));
+            if queued {
+                node.stored(|tx| {
+                    let sql = "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                               VALUES ('app', ?, '{\"msg_id\": \"m-own\"}', 'queued', 1)";
+                    tx.execute(sql, &[SqlValue::Text(group.clone())]).map(drop)
+                })
+                .unwrap();
+            }
+            let spawn = crate::platform::TokioSpawn::new(tokio::runtime::Handle::current());
+            node.start(&spawn);
+            let pending = floor_row(&node, &group).1["pending"].get("m-own").is_some();
+            let writes = query(&node, "SELECT COUNT(*) FROM floor_writes");
+            assert_eq!(pending, queued);
+            assert_eq!(writes, [vec![SqlValue::Integer(i64::from(queued))]]);
+        }
+    }
+
+    /// A group whose register can't be read keeps no other group's grant
+    /// from being taken back. With a group that can't be read itself nothing
+    /// is, and the node still starts.
+    #[tokio::test]
+    async fn a_register_that_cant_be_read_stops_no_other_group() {
+        let records = crate::node::test_support::log_records();
+        for (broken, taken_back) in [
+            (
+                "UPDATE floor_state SET state = 'cut' WHERE group_id = ?",
+                true,
+            ),
+            ("UPDATE groups SET origin = 'cut' WHERE group_id = ?", false),
+        ] {
+            let (_dir, node, group) = node();
+            let node = std::sync::Arc::new(node);
+            {
+                // The seeded node's first id is the fixture's group's.
+                let databases = node.databases().unwrap();
+                let client = databases.client().lock().unwrap();
+                assert!(client.create_group("", "").is_err());
+            }
+            let digest = crate::tokens::HumanDigest::for_tests("human token");
+            let human = crate::node::api::Caller::Human(digest.admit("human token").unwrap());
+            let named = pyjson::loads(br#"{"name": "Ops"}"#, 8).unwrap();
+            let made = Value::from(&node.create_group(&human, &named).unwrap());
+            let other = made["group_id"].as_str().unwrap();
+            pending_grant(&node, other, &json!({}));
+            node.stored(|tx| tx.execute(broken, &[SqlValue::Text(group)]).map(drop))
+                .unwrap();
+            node.start(&crate::platform::TokioSpawn::new(
+                tokio::runtime::Handle::current(),
+            ));
+            let pending = floor_row(&node, other).1["pending"].get("m-own").is_some();
+            assert_eq!(pending, !taken_back, "{broken}");
+            let mut logged = std::mem::take(&mut *records.lock().unwrap());
+            logged.retain(|r| r.event == "floor_reconcile_failed");
+            assert_eq!(logged.len(), 1, "{broken}: {logged:?}");
+        }
     }
 
     /// Once the relay took this instance's grant, it is no longer pending.

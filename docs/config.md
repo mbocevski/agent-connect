@@ -151,8 +151,8 @@ agent or facade stop the start.
   (`adapter_not_registered`). When none of the group's listed adapters
   runs, the group is held: its messages and events wait for them, they go
   nowhere else, `groups show` says `delivery_held`, and the human hears of
-  it once (`adapter_unavailable`) and once more when one is back
-  (`adapter_available`). Only a list that names no adapter at all
+  it once (`adapter_unavailable`), when the runtime starts, and once more
+  when one is back (`adapter_available`). Only a list that names no adapter at all
   (`default_adapter = "none"`) delivers to the first adapter the runtime
   has.
 - **The A2A adapter runs whenever `[a2a]` is set**, listed or not, so the

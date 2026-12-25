@@ -830,11 +830,6 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
             .collect())
     }
 
-    /// The node registers no invites yet (`Engine._registering` is empty).
-    fn registering_invites(&self) -> Result<Vec<InviteRow>, GroupError> {
-        Ok(Vec::new())
-    }
-
     fn pending_approval(&self, group_id: &str) -> Result<bool, GroupError> {
         Ok(self
             .stored(|tx| invites::approvals(tx, "pending"))?
@@ -1219,7 +1214,6 @@ mod tests {
             assert_eq!(rows.last().map(|r| r.kind.as_str()), Some("commit"));
             assert!(!h.pending_approval(&group).unwrap());
             assert_eq!(h.auto_connections(&group).unwrap().len(), 0);
-            assert_eq!(h.registering_invites().unwrap().len(), 0);
             assert_eq!(h.new_msg_id().len(), 22, "16 bytes, base64url");
             assert_eq!(h.seam(), None);
             Ok(())

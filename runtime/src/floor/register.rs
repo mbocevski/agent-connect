@@ -103,12 +103,6 @@ pub trait Host {
     ///
     /// The store's failure.
     fn group_status(&mut self, group_id: &str) -> Result<Option<String>, Error>;
-    /// Every group's id and status, oldest first.
-    ///
-    /// # Errors
-    ///
-    /// The store's failure.
-    fn groups(&mut self) -> Result<Vec<(String, String)>, Error>;
     /// The state of the outbox row that sends `msg_id`, if one is kept.
     ///
     /// # Errors
@@ -1070,32 +1064,34 @@ pub fn unsent(h: &mut dyn Host, group_id: &str, msg_id: &str) -> Result<Option<V
     }
 }
 
-/// At start: a pending own grant whose outbox row failed, or is gone, never
-/// went out, so it is taken back; one whose row is done went out. Returns
-/// what [`Host::record`] gave for each `floor_changed` to tell.
+/// A pending own grant of the group whose outbox row failed, or is gone, is
+/// taken back; one whose row is done went out. For the start, and for a row
+/// that failed without its grant being known. Such a grant normally never
+/// went out. It may have if the relay took it, recording that failed, and the
+/// row was damaged since: this node then shows no holder until the next grant,
+/// while the others have one.
+/// Returns what [`Host::record`] gave for each `floor_changed` to tell.
 ///
 /// # Errors
 ///
 /// [`Error`].
-pub fn reconcile(h: &mut dyn Host) -> Result<Vec<Value>, Error> {
+pub fn reconcile(h: &mut dyn Host, group_id: &str) -> Result<Vec<Value>, Error> {
     let mut events = Vec::new();
-    for (group_id, status) in h.groups()? {
-        let Some((_, state)) = store::floor::get(h.tx(), &group_id)? else {
-            continue;
-        };
-        if status != "active" {
-            continue;
-        }
-        let pending: Vec<String> = state
-            .get("pending")
-            .and_then(Value::as_object)
-            .map_or_else(Vec::new, |p| p.keys().cloned().collect());
-        for msg_id in pending {
-            match h.outbox_state(&msg_id)?.as_deref() {
-                Some("done") => confirmed(h, &group_id, &msg_id)?,
-                None | Some("failed") => events.extend(unsent(h, &group_id, &msg_id)?),
-                Some(_) => {}
-            }
+    if h.group_status(group_id)?.as_deref() != Some("active") {
+        return Ok(events);
+    }
+    let Some((_, state)) = store::floor::get(h.tx(), group_id)? else {
+        return Ok(events);
+    };
+    let pending: Vec<String> = state
+        .get("pending")
+        .and_then(Value::as_object)
+        .map_or_else(Vec::new, |p| p.keys().cloned().collect());
+    for msg_id in pending {
+        match h.outbox_state(&msg_id)?.as_deref() {
+            Some("done") => confirmed(h, group_id, &msg_id)?,
+            None | Some("failed") => events.extend(unsent(h, group_id, &msg_id)?),
+            Some(_) => {}
         }
     }
     Ok(events)

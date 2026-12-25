@@ -582,13 +582,6 @@ impl<T: Transport + 'static, M: Timer + 'static> floor::Host for FloorNode<'_, '
         Ok(crate::store::groups::get(self.tx(), group_id)?.map(|g| g.status))
     }
 
-    fn groups(&mut self) -> Result<Vec<(String, String)>, floor::Error> {
-        Ok(crate::store::groups::all(self.tx())?
-            .into_iter()
-            .map(|g| (g.group_id, g.status))
-            .collect())
-    }
-
     fn outbox_state(&mut self, msg_id: &str) -> Result<Option<String>, floor::Error> {
         Ok(outbox::state_of(self.tx(), msg_id)?)
     }
@@ -1107,7 +1100,6 @@ mod tests {
             let _ = f.epoch(&group).unwrap();
             assert_ne!(f.members(&group).unwrap().len(), 0);
             assert_eq!(f.group_status(&group).unwrap().as_deref(), Some("active"));
-            assert!(f.groups().unwrap().iter().any(|(g, _)| *g == group));
             assert_eq!(f.outbox_state("no such message").unwrap(), None);
             let before = count(f.tx(), "SELECT 1 FROM events");
             f.emit(&group, "floor_changed", Json::Object(vec![]))

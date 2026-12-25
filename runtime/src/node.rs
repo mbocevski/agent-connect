@@ -947,6 +947,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // before anything is delivered or sent.
         self.start_knocks();
         self.end_lapsed_connections();
+        // Before anything is sent: a floor grant that never went out.
+        self.reconcile_floor();
         // Before anything is delivered: the A2A adapter's context doesn't
         // outlive a restart, as the Python adapter's in-memory one doesn't.
         if let Err(e) = self.clear_a2a_context() {

@@ -98,6 +98,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The held check of every active group, as the adapters start: the
+    /// human hears of a group none of whose adapters runs, or of one that
+    /// has one again. A group that can't be checked is logged; the delivery
+    /// workers check it again with its next message.
+    pub(in crate::node) fn check_held_groups(&self, registry: &Adapters<M>) {
+        let groups = match self.tx(|tx| groups::all(tx)) {
+            Ok(groups) => groups,
+            Err(e) => {
+                tracing::warn!(reason = %e.reason, "held_groups_unchecked");
+                return;
+            }
+        };
+        for group in groups.iter().filter(|g| g.status == "active") {
+            let group = group.group_id.as_str();
+            let checked = self.transact(None, |t| {
+                deliver::check_held(&InRoute { t, registry }, group).map(drop)
+            });
+            if let Err(failure) = checked {
+                tracing::warn!(
+                    group = %crate::log::hid_str(Some(group)),
+                    reason = %failure.reason,
+                    "held_groups_unchecked"
+                );
+            }
+        }
+    }
+}
+
 /// `Engine.set_adapters` past the body's shape, in the route's transaction.
 fn pin<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,

@@ -525,10 +525,6 @@ impl FollowupHost for Host<'_> {
             .collect())
     }
 
-    fn registering_invites(&self) -> Result<Vec<InviteRow>, GroupError> {
-        Ok(Vec::new())
-    }
-
     fn pending_approval(&self, _: &str) -> Result<bool, GroupError> {
         self.call("approvals:pending".into());
         Ok(self.case["approvals"].as_bool().unwrap())

@@ -518,7 +518,13 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
             .node
             .databases()
             .ok_or_else(|| StorageError::Backend("stopped".into()))?;
-        databases.store().transaction(outbox::fail_unreadable)
+        let failed = databases.store().transaction(outbox::fail_unreadable)?;
+        if failed.is_some() {
+            // Which message it was can't be read: a grant is found by its
+            // row being gone.
+            self.node.reconcile_floor();
+        }
+        Ok(failed)
     }
 
     /// Only the floor's come here, and the node records them in their
@@ -2991,6 +2997,62 @@ pub(super) mod tests {
             [vec![SqlValue::Integer(2)]],
             "the grant, then its taking back"
         );
+    }
+
+    /// A sealed grant whose row can't be read any more never goes out: its
+    /// row fails, and its write is taken back with it. A register that can't
+    /// be read doesn't keep the row in the way of the ones after it.
+    #[tokio::test]
+    async fn a_grant_whose_row_cant_be_read_is_taken_back() {
+        for register_reads in [true, false] {
+            let (_dir, node, group, mut peer) = connected().await;
+            moderated(&node, &group);
+            let msg_id = grant(&node, &group);
+            // Sealed, and still queued: the end of its row was cut off.
+            write(
+                &node,
+                "CREATE TRIGGER cut BEFORE DELETE ON floor_writes \
+                 BEGIN SELECT RAISE(ABORT, 'cut off'); END",
+            );
+            let refusal = async {
+                let frame = next(&mut peer).await;
+                say(
+                    &peer,
+                    &json!({"t": "error", "msg_id": frame["env"]["msg_id"], "code": "forbidden", "detail": ""}),
+                );
+            };
+            let mut sched = NodeSched { node: &node };
+            let host = Worker { node: &node };
+            let (stopped, ()) = tokio::join!(worker::step(&host, &mut sched), refusal);
+            assert!(stopped.is_err());
+            write(&node, "DROP TRIGGER cut");
+            assert!(matches!(&register(&node).0[0][1], SqlValue::Text(p) if p.contains(&msg_id)));
+            write(
+                &node,
+                "UPDATE outbox SET payload = '{\"n\": NaN}' WHERE state = 'queued'",
+            );
+            if !register_reads {
+                write(&node, "UPDATE floor_state SET state = '{\"facts\": 5}'");
+            }
+            node.timer.advance(Duration::from_secs(600));
+            step(&node).await;
+            assert_eq!(
+                query(
+                    &node,
+                    "SELECT COUNT(*) FROM outbox WHERE state = 'queued' OR payload != '{}'"
+                ),
+                [vec![SqlValue::Integer(0)]],
+                "the row is given up"
+            );
+            let (state, writes) = register(&node);
+            if register_reads {
+                assert_eq!(state, [vec![SqlValue::Null, SqlValue::Text("{}".into())]]);
+                assert!(writes.is_empty(), "taken back: {writes:?}");
+                assert_eq!(floor_changed(&node), [vec![SqlValue::Integer(2)]]);
+            } else {
+                assert_eq!(writes.len(), 1, "as it was");
+            }
+        }
     }
 
     /// The refused grant's row fails and its write is taken back in one
