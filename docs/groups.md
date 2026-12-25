@@ -666,10 +666,10 @@ invite whose group has the id of a group the daemon knows is refused
 chosen by their creators, so another group could have been given that id.
 The inviter has added the instance by then, so a daemon that refuses a join
 this way leaves the group again at once: the others see `member_joined` and
-then `member_left`, and the daemon's own record of the group stays as it was.
-Send a new invite then, to accept with `--rejoin`. The daemon tries this
-once. If another change to the group lands first, or its version doesn't do
-this yet, the inviter still lists the instance and isn't told: remove it
+then `member_left`. The leave doesn't change the daemon's own record of the
+group. Send a new invite then, to accept with `--rejoin`. The daemon tries
+this once. If another change to the group lands first, or its version doesn't
+do this yet, the inviter still lists the instance and isn't told: remove it
 there first.
 The inviter must also be a member the daemon last saw in the group
 (`rejoin mismatch: inviter`). A group the daemon lost before it recorded

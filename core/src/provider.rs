@@ -230,6 +230,8 @@ pub const UNDO: &str = "core.undo";
 pub struct StoreFaults(Arc<Faults>);
 
 /// Calls that fail for a test ([`StoreFaults::fail_some`]).
+// Only the SQLite store fails on request.
+#[cfg_attr(not(feature = "sqlite"), expect(dead_code))]
 struct Injected {
     name: &'static str,
     code: i32,

@@ -558,8 +558,6 @@ fn a_store_that_fails_uses_nothing_up() {
         (POINT, Action::Error),
         (POINT, Action::Panic),
         ("refused_join.opened", Action::Error),
-        // Inside the opening.
-        ("join.after_stage", Action::Error),
     ] {
         let mut w = world();
         let again = w.invite_b();
@@ -696,4 +694,28 @@ fn a_full_disk_uses_nothing_up() {
         assert_eq!(b.refused_joins().unwrap().len(), 1);
     }
     assert!(full > 0, "the disk was never full");
+}
+
+/// A group on record that doesn't read any more can't be opened over, now or
+/// on a later try: the Welcome is refused at once, only without a leave.
+/// Regression: that was taken for a store that can't work, and the Welcome
+/// came again and again.
+#[test]
+fn an_unreadable_group_on_record_only_costs_the_leave() {
+    let mut w = world();
+    let again = w.invite_b();
+    let conn = w.b.store().conn_for_testing();
+    let damaged = conn
+        .execute("UPDATE openmls_group_data SET group_data = x'00'", ())
+        .unwrap();
+    assert!(damaged > 0);
+    let outages = w.b.store_faults().outages();
+    assert_eq!(w.refuse(&again), Error::GroupIdInUse);
+    assert_eq!(w.b.store_faults().outages(), outages);
+    assert_eq!(w.b.refused_joins().unwrap(), []);
+    // The KeyPackage is gone.
+    assert!(!matches!(
+        w.refuse(&again),
+        Error::GroupIdInUse | Error::Storage(_)
+    ));
 }

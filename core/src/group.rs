@@ -1007,11 +1007,15 @@ impl<S: Store> Client<S> {
 
     /// The leave proposal of the entry a refused Welcome gave this instance,
     /// from the group it opens, of which nothing is kept; `None` if it
-    /// doesn't open, is in use, or can't be left. Only a failure of the store
-    /// is an error: any other, a panic in the MLS library included, would
-    /// come again on every try, and the Welcome would never be settled.
+    /// doesn't open, is in use, or can't be left. Only a store that couldn't
+    /// work ([`StoreFaults::outages`]) or roll back is an error: any other, a
+    /// panic in the MLS library or a group on record that doesn't read
+    /// included, would come again on every try, and hold the Welcome up for
+    /// nothing.
     fn leave_refused(&self, refused: &Joining<'_>, wrapped: &[u8]) -> Result<Option<Vec<u8>>> {
         let opening = Tx::begin(self.store())?;
+        let faults = self.store_faults();
+        let outages = faults.outages();
         let leave = self.join_inner(refused, wrapped).and_then(|mut group| {
             // Not `propose_leave`: it would open a transaction in this one.
             guard(|| group.propose_leave_inner(self))
@@ -1023,7 +1027,7 @@ impl<S: Store> Client<S> {
         opening.rollback()?;
         match leave {
             Ok(leave) => Ok(Some(leave)),
-            Err(e @ (Error::Storage(_) | Error::StorageKey)) => Err(e),
+            Err(e) if faults.outages() != outages => Err(e),
             Err(_) => Ok(None),
         }
     }
