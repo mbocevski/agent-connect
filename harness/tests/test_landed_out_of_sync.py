@@ -138,6 +138,7 @@ async def test_a_joiner_whose_add_was_seen_to_land_still_gets_in(
     await kept.all()
     await lose_sync(a, gid)
     await kept.hand_on("commit")
+    await a.wait(lambda: "epoch_changed" in told(a, gid))
     await advance_until(advance, 30, lambda: a.outbox_queued == 0)
     await a.idle()
     assert "commit_failed" not in told(a, gid)
