@@ -354,7 +354,7 @@ mod tests {
     proptest! {
         /// Whatever arrives, finding and reading the head never panics,
         /// never takes a head past its reach, and never reads a length past
-        /// MAX_BODY.
+        /// `MAX_BODY`.
         #[test]
         fn any_bytes_are_answered_within_the_limits(bytes in prop::collection::vec(any::<u8>(), 0..20_000)) {
             if let Ok(Some(n)) = end_of_head(&bytes) {
