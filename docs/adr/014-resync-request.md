@@ -735,10 +735,13 @@ feature is off until slice 7.
 4. **The commit and the Welcome, in the core.** Build, authorise, seal, open.
    The request sets its KeyPackage's lifetime itself, from the clock that
    `issued_at` comes from: with two clocks, or one that was set back in between,
-   the request would fail check 4.
+   the request would fail check 4. It starts one hour before `issued_at`, because
+   OpenMLS checks it against the committer's clock when the Add is built, and
+   that clock may be 300 seconds behind.
    *Tests:* for an owner's only instance, an admin, a member, and with
    `succession` set; a Welcome with an expired leaf in the tree; members whose
    clocks lie on either side of the KeyPackage's end accept the same commit; a
+   committer whose clock is 300 seconds behind answers a fresh request; a
    refused Welcome, then the next one, with the store reopened in between; the
    leaf of a refused own commit, and the one before a commit merged alone, are
    named and open. *Negative:* forged request; replay after a re-sync and after
