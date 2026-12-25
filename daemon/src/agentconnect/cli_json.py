@@ -421,6 +421,8 @@ SCHEMAS: dict[str, Any] = {
         "ownership_transfer": Opt(
             {"new_owner": "str", "new_owner_name": Opt("str"), "confirmed": "bool"}
         ),
+        "ownership_transfer_unknown?": "bool",
+        "hint?": "str",
         "mismatch_leave": Opt({"state": "str", "until": "int"}),
     },
     "leave": {"group_id": "str", "status": "str"},
@@ -563,7 +565,8 @@ NOTES: dict[str, str] = {
     "verify (mismatch)": (
         "`outcome` is `mismatch` and `status` is `left`. When `confirmed` is "
         "false, or the view was forked, the members must recreate the group "
-        "(SPEC 11)."
+        "(SPEC 11). `ownership_transfer_unknown` (`true`) and `hint`, which says how to "
+        "check, are there only when the daemon was gone before the hand-over could be read."
     ),
     "leave": "`status` is `left` or `leaving`.",
     "stay": "`status` is `staying`.",

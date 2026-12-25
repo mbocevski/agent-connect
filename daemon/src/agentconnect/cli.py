@@ -1901,9 +1901,13 @@ def _labels_differ(
     path = f"/v0/groups/{gid}/sas/runs/{view['run']}/labels"
     try:
         out = api.request("POST", path, {"self": parts[0], "peer": parts[1]})
+    except KeyboardInterrupt:
+        raise _unconfirmed(gid, LABELS_REPORTED, STOPPED) from None
     except ApiClientError as e:
-        if e.code != "not_found":
+        if e.code == "bad_request":
             raise
+        if e.code != "not_found":
+            raise _unconfirmed(gid, LABELS_REPORTED, e.message or e.code) from None
         # The daemon no longer knows the run (a restart, or long after the
         # code): the human can still take the mismatch action.
         _say(clean(e.message), as_json=as_json)
@@ -1919,8 +1923,31 @@ def _labels_differ(
 def _mismatch(
     api: ApiClient, gid: str, info: dict[str, Any], as_json: bool, run: str | None = None
 ) -> None:
-    api.request("POST", f"/v0/groups/{gid}/sas/mismatch", {} if run is None else {"run": run})
+    try:
+        api.request("POST", f"/v0/groups/{gid}/sas/mismatch", {} if run is None else {"run": run})
+    except KeyboardInterrupt:
+        raise _unconfirmed(gid, CODES_REPORTED, STOPPED) from None
+    except ApiClientError as e:
+        raise _unconfirmed(gid, CODES_REPORTED, e.message or e.code) from None
     _report_mismatch(api, gid, info, as_json)
+
+
+CODES_REPORTED = "You reported that the codes differ"
+LABELS_REPORTED = "The labels you compared may not match"
+STOPPED = "you stopped the command"
+
+
+def _unconfirmed(gid: str, what: str, why: str) -> CliError:
+    """The human's answer may not be recorded, so the group may not be left."""
+    msg = (
+        f"{what}, and the daemon didn't confirm that it recorded this: your agent may still be "
+        "in the group.\n"
+        f"Don't rely on this group. Check with `agentconnect groups show {gid}`: if its status "
+        f"isn't `left`, run `agentconnect verify {gid}` again and give the same answers.\n"
+        "Tell the other members over a trusted channel.\n"
+        f"What went wrong: {why}"
+    )
+    return CliError("mismatch_unconfirmed", msg, EXIT_FAILED)
 
 
 def _echo_own_leave(view: dict[str, Any]) -> None:
@@ -1946,25 +1973,49 @@ def _mismatch_leave(leave: dict[str, Any]) -> str:
     }.get(leave["state"], clean(str(leave["state"])))
 
 
-def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bool) -> None:
+HANDOVER_UNKNOWN = (
+    "Whether the group's ownership was handed over couldn't be checked.",
+    "If you were the owner, run `agentconnect events --json` when the daemon runs and",
+    "look for the group's `sas_mismatch` event. It can come a little later, as a",
+    "restarted daemon finishes the hand-over first. If it has a `transfer` that isn't",
+    "`confirmed`, the members must recreate the group (new invites).",
+)
+
+
+def _hand_over(api: ApiClient, gid: str) -> tuple[dict[str, Any] | None, bool]:
+    """The hand-over of ownership the mismatch led to, if any, and whether
+    that couldn't be read."""
     transfer = None
-    for ev in events_after(api):
-        if ev["type"] == "sas_mismatch" and ev["group_id"] == gid:
-            transfer = ev["data"].get("transfer")
+    try:
+        for ev in events_after(api):
+            if ev["type"] == "sas_mismatch" and ev["group_id"] == gid:
+                transfer = ev["data"].get("transfer")
+    except (ApiClientError, KeyboardInterrupt):
+        return None, True
+    return transfer, False
+
+
+def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bool) -> None:
+    # The answer is recorded: a daemon that is gone by now changes nothing, nor
+    # does Ctrl-C, and the human hears it.
+    transfer, unknown = _hand_over(api, gid)
     if transfer is not None:
         names = {m["identity"]: m["display_name"] for m in info["members"]}
         transfer = {**transfer, "new_owner_name": names.get(transfer["new_owner"])}
-    # The answer is recorded: a view that can't be read now changes nothing.
-    with contextlib.suppress(ApiClientError):
+    with contextlib.suppress(ApiClientError, KeyboardInterrupt):
         info = {**info, "mismatch_leave": None, **api.request("GET", f"/v0/groups/{gid}")}
     leave = info.get("mismatch_leave")
     if as_json:
+        unread: dict[str, Any] = {}
+        if unknown:
+            unread = {"ownership_transfer_unknown": True, "hint": " ".join(HANDOVER_UNKNOWN)}
         emit_json(
             {
                 "outcome": "mismatch",
                 "group_id": gid,
                 "status": "left",
                 "ownership_transfer": transfer,
+                **unread,
                 "mismatch_leave": leave,
             }
         )
@@ -1974,6 +2025,9 @@ def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bo
         if leave is not None:
             typer.echo(f"  {_mismatch_leave(leave)}")
             typer.echo(f"  See `agentconnect groups show {gid}`.")
+        if unknown:
+            for line in HANDOVER_UNKNOWN:
+                typer.echo(line)
         if transfer is None:
             typer.echo(
                 "Tell the other members over a trusted channel, and don't rejoin by the same link."
