@@ -161,6 +161,30 @@ async def test_not_now_holds_the_groups_messages(group: GroupFixture, advance: A
     assert len(events(a, gid, "change_waiting")) == 1
 
 
+async def test_a_commit_the_relay_never_answers_doesnt_hold_the_group_for_good(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """The human hears that it waits, and then that it failed. The rest goes on."""
+    (a, b, c), gid = await group(3)
+    lie = Lie(a, "internal")
+    await a.remove_member(gid, c.me)
+    await c.wait(lambda: status(c, gid) == "removed")
+    await a.send(gid, {"text": "later"})
+    await advance_until(advance, 30, lambda: bool(events(a, gid, "commit_failed")))
+    assert events(a, gid, "change_waiting")
+    (failed,) = events(a, gid, "commit_failed")
+    assert failed["data"] == {
+        "intent": "remove",
+        "code": "attempts_exhausted",
+        "outcome": "unknown",
+    }
+    await advance_until(advance, 30, lambda: "later" in b.adapter.texts(gid))
+    await lie.hand_on()
+    await a.wait(lambda: bool(events(a, gid, "change_landed")))
+    assert c.me not in members(a, gid)
+    assert not events(a, gid, "relay_misbehaviour")
+
+
 async def test_a_key_update_without_an_answer_holds_up_only_its_own_group(
     group: GroupFixture, advance: Advance
 ) -> None:

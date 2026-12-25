@@ -61,7 +61,7 @@ use crate::pyjson::{self, Json};
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::invites::Approval;
 use crate::store::outbox::OutboxRow;
-use crate::store::{self, GroupRow, inbox, invites, membership, outbox};
+use crate::store::{self, GroupRow, events, inbox, invites, membership, outbox};
 use crate::worker::UNDOES_JOIN;
 
 /// The intents a policy change commits (`POLICY_INTENTS`).
@@ -514,10 +514,18 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         let failed = crate::emit::caused_id(Some(&group.group_id), "commit_failed", &cause);
         let data = Json::Object(vec![
             ("intent".into(), kind.into()),
-            ("commit_failed_event_id".into(), Json::String(failed)),
+            ("commit_failed_event_id".into(), failed.as_str().into()),
         ]);
+        let gid = Some(group.group_id.as_str());
         self.node
-            .outbox_emit(&group.group_id, "change_landed", Some(&cause), &data)
+            .transact(None, |t| {
+                // The key update a message begins with fails silently.
+                if !t.stored(|tx| events::recorded(tx, &failed))? {
+                    return Ok(());
+                }
+                t.emit(gid, "change_landed", Some(&cause), &data)
+            })
+            .map_err(stop_of)
     }
 
     fn invite_revoked(&self, invite_id: &str) -> Result<bool, Stop> {
@@ -549,7 +557,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             return Ok(Room::Same(env, part("welcome")));
         }
         let kind = intent.and_then(|i| text(i, "type")).unwrap_or_default();
-        if OWN_INTENTS.contains(&kind) || row.payload.get(UNDOES_JOIN).is_some() {
+        // The removal of a joiner whose join was undone isn't one of them:
+        // there is only one for each Add that landed.
+        if OWN_INTENTS.contains(&kind) {
             let key = format!("refused-replaced/{group_id}");
             let epoch = self.group(group_id)?.map_or(group.epoch, |g| g.epoch);
             let before = self.kv_get(&key)?;
@@ -661,6 +671,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
     fn refused(&self, seq: i64, code: &str) -> Refused {
         self.node.outbox_refused(seq, code)
+    }
+
+    fn never_answered(&self, seq: i64) -> bool {
+        self.node.outbox_never_answered(seq)
     }
 
     fn requeue(&self, seq: i64) -> Result<(), Stop> {
@@ -1985,7 +1999,17 @@ mod tests {
             (Ok(Ran::Failed(crate::commit::BENIGN.into())), vec![])
         );
 
-        let seq = queue_commit(&node, &group, &remove);
+        // Nor is the removal of a joiner held back whose join was undone.
+        let floor = r#"{"type": "policy", "changes": {"floor": "moderated"}}"#;
+        refused_row(&node, &mut peer, &group, floor).await;
+        let undo = pyjson::loads(
+            format!(r#"{{"intent": {remove}, "undoes_join": true}}"#).as_bytes(),
+            8,
+        );
+        let now = node.now_secs();
+        let seq = node
+            .outbox_stored(|tx| outbox::enqueue(tx, "commit", Some(&group), &undo.unwrap(), now))
+            .unwrap();
         let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
         assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
         // A new epoch counts from the start.
@@ -2026,23 +2050,93 @@ mod tests {
     }
 
     /// While the relay only says "not now", the same bytes go again under the
-    /// same id, nothing is given up and no message goes out beside the commit.
+    /// same id, and no message goes out beside the commit. Only `internal` ends
+    /// that: at the eighth, and not before 15 minutes. The commit then stays
+    /// pending as a refused one does.
     #[tokio::test]
-    async fn not_now_never_ends_the_wait_or_lets_messages_out() {
+    async fn not_now_ends_only_after_a_quarter_of_an_hour_of_internal() {
+        for (code, step, ends) in [
+            ("internal", 50, Some(19)),
+            ("internal", 200, Some(8)),
+            ("internal", 0, None),
+            ("over_budget", 100, None),
+        ] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+            let refused_in_core = || {
+                let c = Committer::new(&node);
+                c.core(&group, |c, g| g.pending_refused(c)).ok().unwrap()
+            };
+            let mut first = None;
+            for n in 1..=20 {
+                let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused(code)).await;
+                let sent = sent[0]["env"].clone();
+                assert_eq!(*first.get_or_insert_with(|| sent.clone()), sent);
+                if Some(n) == ends {
+                    assert_eq!(
+                        ran,
+                        Ok(Ran::Refused("attempts_exhausted".into())),
+                        "{code} {step}"
+                    );
+                    assert!(refused_in_core());
+                    break;
+                }
+                assert_eq!(ran, Err(Stop::Transient), "{code} {step} {n}");
+                assert!(!refused_in_core());
+                assert!(n < 20 || ends.is_none());
+                node.timer.advance(Duration::from_secs(step));
+            }
+        }
+    }
+
+    /// A commit given up on after `internal` lands after all: the failure is
+    /// corrected. The relay said neither yes nor no, so it isn't reported.
+    #[tokio::test]
+    async fn a_commit_without_an_answer_that_lands_corrects_its_failure() {
         let (_dir, node, group, mut peer) = connected().await;
         let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
-        let mut first = None;
-        for _ in 0..=crate::outbox::MAX_COMMIT_ATTEMPTS + 1 {
-            let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
-            assert_eq!(ran, Err(Stop::Transient));
-            let sent = sent[0]["env"].clone();
-            assert_eq!(*first.get_or_insert_with(|| sent.clone()), sent);
-            let c = Committer::new(&node);
-            assert!(matches!(
-                c.core(&group, |c, g| g.pending_refused(c)),
-                Ok(false)
-            ));
-        }
+        let mut tries = 0;
+        let env = loop {
+            tries += 1;
+            assert!(tries < 20, "never given up");
+            let answer = refused("internal");
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, answer).await;
+            if ran == Ok(Ran::Refused("attempts_exhausted".into())) {
+                break sent[0]["env"].clone();
+            }
+            node.timer.advance(Duration::from_secs(200));
+        };
+        tell_failed(&node, &group, seq);
+        node.outbox_stored(|tx| outbox::set_refused(tx, seq, None))
+            .unwrap();
+        own_copy(&node, &group, &env).await;
+        let (ran, _) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        let told = "SELECT type FROM events WHERE type IN ('change_landed', 'relay_misbehaviour')";
+        assert_eq!(
+            query(&node, told),
+            [[SqlValue::Text("change_landed".into())]]
+        );
+    }
+
+    /// The failure of row `seq`, as the outbox tells it.
+    fn tell_failed(node: &Memory, group: &str, seq: i64) {
+        let cause = format!("outbox/{seq}");
+        node.outbox_emit(group, "commit_failed", Some(&cause), &Json::Object(vec![]))
+            .unwrap();
+    }
+
+    /// A key update that a message began with fails silently, so nothing is
+    /// corrected when it lands after all.
+    #[tokio::test]
+    async fn a_late_landing_is_told_only_if_its_failure_was() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let (seq, env) = refused_row(&node, &mut peer, &group, r#"{"type": "update"}"#).await;
+        own_copy(&node, &group, &env).await;
+        let (ran, _) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        let told = query(&node, "SELECT 1 FROM events WHERE type = 'change_landed'");
+        assert_eq!(told, Vec::<Vec<SqlValue>>::new());
     }
 
     /// A change that landed after its failure is told once, by the failure it
@@ -2051,6 +2145,7 @@ mod tests {
     async fn a_late_landing_corrects_the_failure() {
         let (_dir, node, group, mut peer) = connected().await;
         let (seq, env) = refused_row(&node, &mut peer, &group, r#"{"type": "update"}"#).await;
+        tell_failed(&node, &group, seq);
         own_copy(&node, &group, &env).await;
         for _ in 0..2 {
             let (ran, _) = run_once(&node, &mut peer, seq, &group, accepted).await;

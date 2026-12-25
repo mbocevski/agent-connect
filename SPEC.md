@@ -1604,7 +1604,11 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   same bytes under the same `msg_id` rather than build a new commit, for as
   long as it takes. `msg_id` is idempotent, so a commit that was already
   accepted is not fanned out twice. The relay forgets a `msg_id` in time, so
-  it may later refuse a commit that it accepted.
+  it may later refuse a commit that it accepted. Only `internal` MAY end this:
+  a relay that answers a commit with it time after time would otherwise hold
+  the group's messages and changes up for good. After many tries over a long
+  time the sender MAY treat it as a refusal, whose outcome is unknown. The
+  reference daemon does so at the eighth, and not before 15 minutes.
 
 - **On `epoch_conflict`,** the sender waits for the winning commit from its
   queue, and resends the same bytes if none comes. A conforming relay delivers

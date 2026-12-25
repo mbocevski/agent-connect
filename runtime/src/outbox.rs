@@ -57,6 +57,10 @@ pub const MAX_COMMIT_ATTEMPTS: u32 = 8;
 /// follows don't count toward its [`MAX_COMMIT_ATTEMPTS`] tries: commits that
 /// never stop can't hold its lane for good.
 pub const BEHIND_SECS: f64 = 600.0;
+/// How long the relay answers a commit with `internal`, at least, before the
+/// commit is given up on. More than the ten minutes after which the human
+/// hears that a change waits.
+pub const NEVER_ANSWERED_SECS: f64 = 900.0;
 /// Relay answers that pause the whole outbox: the mailbox's send rate, or
 /// the relay's storage.
 pub const PAUSE_RELAY_ERRORS: [&str; 2] = ["rate_limited", "storage_full"];
@@ -208,6 +212,8 @@ struct Behind {
 pub struct Scheduler {
     postponed: BTreeMap<i64, Postponed>,
     refusals: BTreeMap<i64, u32>,
+    /// When a commit's first `internal` came, and how many did.
+    unanswered: BTreeMap<i64, (f64, u32)>,
     behind: BTreeMap<i64, Behind>,
     throttled_until: f64,
     throttle: Delays,
@@ -228,6 +234,7 @@ impl std::fmt::Debug for Scheduler {
         f.debug_struct("Scheduler")
             .field("postponed", &self.postponed)
             .field("refusals", &self.refusals)
+            .field("unanswered", &self.unanswered)
             .field("behind", &self.behind)
             .field("throttled_until", &self.throttled_until)
             .field("app_gate", &self.app_gate)
@@ -264,6 +271,7 @@ impl Scheduler {
         Self {
             postponed: BTreeMap::new(),
             refusals: BTreeMap::new(),
+            unanswered: BTreeMap::new(),
             behind: BTreeMap::new(),
             throttled_until: 0.0,
             throttle: Delays::default(),
@@ -457,6 +465,16 @@ impl Scheduler {
         Refused::Postpone
     }
 
+    /// The relay answered the commit of row `seq` with `internal`. Whether
+    /// that is the [`MAX_COMMIT_ATTEMPTS`]th time or later, and
+    /// [`NEVER_ANSWERED_SECS`] after the first. The count starts again with
+    /// the runtime.
+    pub fn never_answered(&mut self, seq: i64, now: f64) -> bool {
+        let (since, tries) = self.unanswered.entry(seq).or_insert((now, 0));
+        *tries += 1;
+        *tries >= MAX_COMMIT_ATTEMPTS && now - *since >= NEVER_ANSWERED_SECS
+    }
+
     /// The relay refused message `seq`, sealed in epoch `sealed` of
     /// `group_id`, as of an epoch it no longer takes. `at` is the group's
     /// epoch here now; `late`: commits the relay took haven't come yet, so
@@ -532,6 +550,7 @@ impl Scheduler {
     pub fn finished(&mut self, seq: i64, done: bool) {
         self.postponed.remove(&seq);
         self.refusals.remove(&seq);
+        self.unanswered.remove(&seq);
         self.behind.remove(&seq);
         if done {
             self.throttle = Delays::default();

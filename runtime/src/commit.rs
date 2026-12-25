@@ -419,6 +419,11 @@ pub trait CommitHost: Sync {
     /// The relay answered row `seq`'s own send "not now".
     fn refused(&self, seq: i64, code: &str) -> Refused;
 
+    /// The relay answered row `seq`'s commit with `internal`: whether it has
+    /// done so for so long that no answer is to be expected
+    /// ([`crate::outbox::Scheduler::never_answered`]).
+    fn never_answered(&self, seq: i64) -> bool;
+
     /// Move row `seq`, not built, to the end of the queue and postpone it
     /// there ([`NotBuilt::Requeue`]), so its lane goes on without it.
     ///
@@ -862,6 +867,21 @@ async fn refused_for_good<H: CommitHost + ?Sized>(
     Ok(Ran::Refused(refusal.code.to_string()))
 }
 
+/// The row's commit was sent often enough, each time answered with `code`: it
+/// is no longer sent, and stays pending.
+fn given_up<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    payload: &mut Json,
+    code: &str,
+) -> Result<Ran, Stop> {
+    let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
+    fail_intent(host, &intent, "attempts_exhausted")?;
+    set(payload, REFUSED_CODE, Json::from(code));
+    host.store_payload(row.seq, payload)?;
+    Ok(Ran::Refused("attempts_exhausted".into()))
+}
+
 /// What came of a commit refused as out of date ([`await_settled`]).
 enum Settled {
     /// The core merged its own copy.
@@ -1156,13 +1176,24 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                     if retryable(&refusal.code) && !merged {
                         // SPEC 8.3: the same bytes under the same msg_id,
                         // after a backoff.
-                        match host.refused(row.seq, &refusal.code) {
-                            Refused::Pause => return Err(Stop::RateLimited),
-                            // Never given up: what the relay did with it isn't
-                            // known, and only a refusal ends the wait.
-                            Refused::Postpone | Refused::Fail => {
-                                return Err(Stop::Transient);
-                            }
+                        if host.refused(row.seq, &refusal.code) == Refused::Pause {
+                            return Err(Stop::RateLimited);
+                        }
+                        if &*refusal.code != "internal" || !host.never_answered(row.seq) {
+                            return Err(Stop::Transient);
+                        }
+                        // What the relay did with it isn't known. It ends as
+                        // a refused one does, so that it can't hold the
+                        // group's messages and changes up for ever.
+                        if let Some(ct) = ct.as_deref() {
+                            let msg_id = py_str(env.get("msg_id"));
+                            merged = host
+                                .keep_refused(&group.group_id, &msg_id, ct)
+                                .map_err(core_stop)?
+                                == Keep::Merged;
+                        }
+                        if !merged {
+                            return given_up(host, row, &mut payload, &refusal.code);
                         }
                     }
                     // Not merged means its bytes were read to tell: the same
@@ -1218,12 +1249,8 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
         return Ok(Ran::Done);
     }
     if has(&payload, "env") && !truthy(payload.get("confirmed")) {
-        // Refused as out of date each time, and nothing came that settles it:
-        // no longer sent, and still pending.
-        fail_intent(host, &intent, "attempts_exhausted")?;
-        set(&mut payload, REFUSED_CODE, Json::from("epoch_conflict"));
-        host.store_payload(row.seq, &payload)?;
-        return Ok(Ran::Refused("attempts_exhausted".into()));
+        // Refused as out of date each time, and nothing came that settles it.
+        return given_up(host, row, &mut payload, "epoch_conflict");
     }
     fail_intent(host, &intent, "attempts_exhausted")?;
     Ok(Ran::Failed("attempts_exhausted".into()))

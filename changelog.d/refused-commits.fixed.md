@@ -4,8 +4,9 @@
   finished and `change_landed` corrects the failure. Before, such a member was
   out of sync and needed another instance of its owner to come back. A
   change that has neither landed nor failed after 10 minutes raises
-  `change_waiting` for the human. A commit that the relay keeps answering with
-  `internal` is sent until the relay takes or refuses it, and the messages of
-  that group wait for it: `change_waiting` then says how many, also for a key
-  update that the daemon made by itself. `send_failed` has `sent: false` for a
+  `change_waiting` for the human. While the relay keeps answering a commit
+  with `internal`, the messages of that group wait for it: `change_waiting`
+  then says how many, also for a key update that the daemon made by itself.
+  After 15 minutes of that the change fails with `outcome: unknown`, and the
+  messages go out. `send_failed` has `sent: false` for a
   message that was never sent to the relay.
