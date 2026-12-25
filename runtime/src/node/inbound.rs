@@ -661,7 +661,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
     fn atomically(&self, writes: Vec<Write>) -> BoxFuture<'_, Result<(), String>> {
         let now = self.now_secs();
         let made = self.transact(None, |t| {
-            let mut recorded = false;
+            let mut joined = false;
             for write in &writes {
                 match write {
                     Write::RecordFailed {
@@ -672,10 +672,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                     } => {
                         // `_record_failed`: unless recorded already, under
                         // either key.
-                        recorded = t.stored(|tx| {
-                            let recorded = inbox::state(tx, sender, msg_id)?.is_some()
-                                || inbox::state(tx, row, msg_id)?.is_some();
-                            if !recorded {
+                        joined = t.stored(|tx| {
+                            let state = inbox::state(tx, sender, msg_id)?;
+                            if state.is_none() && inbox::state(tx, row, msg_id)?.is_none() {
                                 inbox::record(
                                     tx,
                                     row,
@@ -687,13 +686,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                                     None,
                                 )?;
                             }
-                            Ok(recorded)
+                            // A Welcome is `done` once its join is recorded
+                            // with it, and `failed` with or without.
+                            Ok(state.as_deref() == Some("done"))
                         })?;
                     }
                     // Recorded with its Welcome: only the entry is left to
                     // consume, and the group is as it was since.
                     Write::JoinedOutOfSync { group_id, .. }
-                        if recorded && t.stored(|tx| groups::get(tx, group_id))?.is_some() => {}
+                        if joined && t.stored(|tx| groups::get(tx, group_id))?.is_some() => {}
                     // A joined group recorded out of sync, so the human can
                     // see and leave it, and its join over
                     // (`_joined_out_of_sync`).

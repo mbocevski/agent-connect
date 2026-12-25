@@ -1510,3 +1510,71 @@ async fn an_entry_that_stays_changes_nothing_of_its_group() {
         }
     }
 }
+
+/// A Welcome recorded as failed only, while the journal couldn't be read,
+/// has its join still to record: the last resort shows the group it rejoined
+/// out of sync, over the row of an earlier membership, by an invite and by a
+/// knock. The core has joined, so the human must see the group to leave it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rejoin_recorded_only_as_failed_shows_its_group() {
+    for (by_invite, old) in [
+        (true, "left"),
+        (true, "removed"),
+        (false, "left"),
+        (false, "removed"),
+    ] {
+        let w = world();
+        let mut inviter = inviter(&w, "ann");
+        let invite = inviter.invite();
+        let id = invite.secret().id_b64();
+        pending(&w, &invite, "Trip");
+        let wrapped = inviter.welcome(&w, &invite);
+        let env = inviter.env("w-1", &wrapped);
+        let key = envelope::journal_key(&envelope::inbox_sender(&env), &envelope::msg_id(&env));
+        let context = if by_invite {
+            crate::journal::context(&env, true, Some(&id), None)
+        } else {
+            crate::journal::context(&env, true, None, Some("a-knock"))
+        };
+        let meta = w.node.tx(|tx| invites::pending_joins(tx)).unwrap();
+        let meta = crate::send::canonical(&meta[0].meta);
+        let link = InviteLink::parse(&invite.url()).unwrap();
+        NodeJoiner::new(&w.node)
+            .unwrap()
+            .join(&link, &meta, &wrapped, (&key, &context), &[], None)
+            .unwrap();
+        let group_id = inviter.group_id();
+        let now = w.node.now_secs();
+        w.node
+            .tx(|tx| {
+                let joined = crate::welcome::Joined {
+                    group_id: &group_id,
+                    name: "Trip",
+                    purpose: "Plan",
+                    epoch: 0,
+                };
+                crate::welcome::add_joined_group(tx, &joined, "", now, None)?;
+                tx.execute(
+                    "UPDATE groups SET status = ? WHERE group_id = ?",
+                    &[text(old), text(&group_id)],
+                )?;
+                let row = envelope::unchecked_sender(&env);
+                let msg_id = envelope::msg_id(&env);
+                crate::store::inbox::record(tx, &row, &msg_id, None, "failed", now, None, None)
+            })
+            .unwrap();
+
+        assert!(crate::settle::fail_bare(&*w.node, &env).await);
+
+        let held = one(
+            &w.node,
+            &format!("SELECT status, out_of_sync FROM groups WHERE group_id = '{group_id}'"),
+        );
+        let case = format!("by an invite: {by_invite}, {old}");
+        assert_eq!(held, [[text("active"), SqlValue::Integer(1)]], "{case}");
+        assert_eq!(journal_pending(&w.node), 0, "{case}");
+        if by_invite {
+            assert_eq!(join_of(&w, &invite)[0][0], text("joined"), "{case}");
+        }
+    }
+}
