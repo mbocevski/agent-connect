@@ -124,14 +124,29 @@ re-sync keeps, per group and in the core's encrypted store:
 **When they are erased.** Once the group is seen to have followed: the instance
 has authenticated a message or a commit from each of `k` other identities
 ([below](#until-the-group-is-confirmed)), or from all of them if there are
-fewer, sealed after a commit of its own that renewed its leaf and that isn't
-named by any request. If the roster holds no other identity, the other
-instances of its own count, `k` of them or all if there are fewer. Alone in the
-group, the instance erases at once. Everything older goes then, which voids
-every request still under way as well. In an unconfirmed group nothing is
-erased. One identity isn't enough where there are more: the relay could show
-the commit to one dishonest member only, and have it answer. All of them are
-erased when the instance leaves, is removed, or its human deletes the group.
+fewer, sealed in an epoch of its own view that no longer has that leaf, and that
+no open request names. For a leaf it held, that is any epoch after its own
+commit that replaced it. For a refused commit's leaf, it is any epoch after the
+one that commit was made in, whoever's commit led there: a member takes one
+commit per epoch, so whoever is heard later took another one. If the roster
+holds no other identity, the other instances of its own count, `k` of them or
+all if there are fewer. Alone in the group, the instance erases at once. Once
+this has happened after a commit of its own that renewed its leaf, everything
+older has gone, which voids every request still under way as well. In an
+unconfirmed group nothing is erased. One identity isn't enough where there are
+more: the relay could show the commit to one dishonest member only, and have it
+answer. All of them are erased when the instance leaves, is removed, or its
+human deletes the group.
+
+**From when on.** A key is kept if every other leaf lists `ac_resync` ([Members on
+0.2.x](#members-on-02x)), in the instance's view before the commit or in the one
+after it. Otherwise the instance couldn't ask for its way back, and the key would
+be of no use. Its own leaf doesn't count, since the commit the relay lies about
+may be the one that adds the capability. Either view is enough: a commit that
+removes the last member on 0.2.x may reach nobody, and so may one that adds such a
+member. This decides only what is kept, never what is erased. Adding one old
+instance must not wipe the keys. There is no limit in time, since a relay would
+only have to wait for it.
 
 **How many.** Each own commit with an update path adds one key, until the group
 is seen to have followed. No commit is ever refused for this: an owner may have
@@ -657,6 +672,10 @@ feature is off until slice 7.
    - after the discard, and after a commit merged alone, nothing holds the key
      that is needed. That is the lockout this slice ends.
 
+   Nothing is kept yet in this slice. Slice 2 switches it on, as it brings the
+   capability the keeping depends on, and only once the refused commits are in:
+   until then a relay could fill the 256 places by refusing.
+
    *Tests:* each of these, kept, so that an OpenMLS upgrade that changes the
    serialised form fails a test. The key is saved in the discard's transaction,
    with a crash on either side. *Negative:* nothing is erased on the word of
@@ -686,12 +705,17 @@ feature is off until slice 7.
    (where the keys wait for a replica), and with nobody else, the keys go too.
 
 2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
-   Update in every Add; the daily Update of the owner's and admins' instances.
+   Update in every Add; the daily Update of the owner's and admins' instances; the
+   keeping of the leaf's keys, switched on, with its text in SPEC §8.3.
    It can ship ahead of the rest, so that groups are ready.
    *Tests:* a stored 0.2.0 group accepts the new leaf; no daily Update by a
-   plain member, by the owner while `succession` is set, during a short-code
-   run or while leaving. *Negative:* an Update that drops the capability, in a
-   group where all list it, is rejected; where one doesn't, it is accepted.
+   plain member, by the owner while `succession` is set, during a short-code run
+   or while leaving; the old key stays after a commit that removes the last
+   member on 0.2.x and reaches nobody, and after an Add of one that reaches
+   nobody. *Negative:* no key is kept while another member doesn't list it, and
+   none is erased because such a member is added; an Update that drops the
+   capability, in a group where all list it, is rejected; where one doesn't, it
+   is accepted.
 
 3. **The request, in the core.** `ResyncRequest`, its label, vectors in
    `testdata/resync.json` for both languages. *Negative:* each field changed;
@@ -741,7 +765,9 @@ feature is off until slice 7.
    agent, and no invite or policy change is made. **Two instances out of sync
    in a removed member's fork** don't confirm it to each other. **A pair whose
    peer removed an instance:** an answer from that instance isn't confirmed. A
-   request after a fork still uses the last confirmed roster and keys.
+   request after a fork still uses the last confirmed roster and keys. A request
+   made while an own commit was pending names that commit's leaf too: it is built
+   after the discard.
 
 8. **Acceptance, in the harness.** With the malicious relay: an owner's only
    instance misses a commit and gets back without an invite, then changes the
