@@ -12,7 +12,8 @@
 //!   and only then acked). The core's other failures are ignored: the host
 //!   erases what it couldn't.
 //! - **A Welcome the core joined is never consumed while its group has no
-//!   row here.** It is settled through its journal entry instead
+//!   row here**, nor while it is recorded only as failed, its join not
+//!   recorded. It is settled through its journal entry instead
 //!   ([`journal::fail_entry_bare`]), which records the group out of sync,
 //!   so the human can see and leave it. While the journal can't be read,
 //!   nothing is consumed: the entry may be a joined group's.
@@ -43,6 +44,17 @@ pub trait Settle: Bare {
 
     /// The status of the group `group_id`, if this instance holds it.
     fn group_status(&self, group_id: &str) -> Option<String>;
+
+    /// Whether the Welcome of `entry` is recorded only as failed: the core
+    /// joined its group, and that was never recorded here, though a row of
+    /// an earlier membership may be.
+    ///
+    /// # Errors
+    ///
+    /// It can't be told: the entry stays, and is settled again.
+    fn failed_unjoined(&self, _entry: &Self::Entry) -> Result<bool, String> {
+        Ok(false)
+    }
 
     /// Whether the group's core state stays for a leave after a mismatch
     /// (`MismatchLeaves.keeps`), or that can't be told.
@@ -81,8 +93,8 @@ fn journal_entry<S: Settle>(host: &S, env: &Value) -> Option<S::Entry> {
 
 /// Whether the Welcome entry `key` must not be consumed now: the journal
 /// can't be read (it may be a joined group's), or the core joined a group
-/// with no row here, which is then settled bare (or, if that fails, left
-/// pending) (`_unrecorded_join`).
+/// with no row here, or whose join was never recorded, which is then settled
+/// bare (or, if that fails, left pending) (`_unrecorded_join`).
 async fn unrecorded_join<S: Settle>(host: &S, key: &str) -> Result<bool, String> {
     let pending = host.pending().inspect_err(|_| {
         // Not its text: the core's own error.
@@ -96,15 +108,16 @@ async fn unrecorded_join<S: Settle>(host: &S, key: &str) -> Result<bool, String>
         host.group_id(&entry),
         host.context(&entry),
     );
-    match joined {
-        Some((group_id, _)) if host.group_status(&group_id).is_none() => {
-            if journal::fail_entry_bare(host, &entry).await {
-                Ok(true)
-            } else {
-                Err("the entry isn't settled".to_owned())
-            }
-        }
-        _ => Ok(false),
+    let Some((group_id, _)) = joined else {
+        return Ok(false);
+    };
+    if host.group_status(&group_id).is_some() && !host.failed_unjoined(&entry)? {
+        return Ok(false);
+    }
+    if journal::fail_entry_bare(host, &entry).await {
+        Ok(true)
+    } else {
+        Err("the entry isn't settled".to_owned())
     }
 }
 

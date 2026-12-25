@@ -1511,70 +1511,177 @@ async fn an_entry_that_stays_changes_nothing_of_its_group() {
     }
 }
 
-/// A Welcome recorded as failed only, while the journal couldn't be read,
-/// has its join still to record: the last resort shows the group it rejoined
-/// out of sync, over the row of an earlier membership, by an invite and by a
-/// knock. The core has joined, so the human must see the group to leave it.
+/// `w`'s core has joined the inviter's group, by an invite or a knock, over
+/// the row of an earlier membership with the status `old`, if any; none of
+/// it is recorded here, and the join's entry waits in the journal. The
+/// Welcome's envelope.
+fn journalled(
+    w: &World,
+    inviter: &mut Inviter,
+    invite: &Invite,
+    by_invite: bool,
+    old: Option<&str>,
+) -> Value {
+    let id = invite.secret().id_b64();
+    pending(w, invite, "Trip");
+    let wrapped = inviter.welcome(w, invite);
+    let env = inviter.env("w-1", &wrapped);
+    let key = envelope::journal_key(&envelope::inbox_sender(&env), &envelope::msg_id(&env));
+    let context = if by_invite {
+        crate::journal::context(&env, true, Some(&id), None)
+    } else {
+        crate::journal::context(&env, true, None, Some("a-knock"))
+    };
+    let meta = w.node.tx(|tx| invites::pending_joins(tx)).unwrap();
+    let meta = crate::send::canonical(&meta[0].meta);
+    let link = InviteLink::parse(&invite.url()).unwrap();
+    NodeJoiner::new(&w.node)
+        .unwrap()
+        .join(&link, &meta, &wrapped, (&key, &context), &[], None)
+        .unwrap();
+    let Some(old) = old else { return env };
+    let group_id = inviter.group_id();
+    let now = w.node.now_secs();
+    w.node
+        .tx(|tx| {
+            let joined = crate::welcome::Joined {
+                group_id: &group_id,
+                name: "Trip",
+                purpose: "Plan",
+                epoch: 0,
+            };
+            crate::welcome::add_joined_group(tx, &joined, "", now, None)?;
+            tx.execute(
+                "UPDATE groups SET status = ? WHERE group_id = ?",
+                &[text(old), text(&group_id)],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    env
+}
+
+/// Record the Welcome only as failed, as the last resort does while the
+/// journal can't be read.
+fn record_only_failed(w: &World, env: &Value) {
+    let now = w.node.now_secs();
+    let (row, msg_id) = (envelope::unchecked_sender(env), envelope::msg_id(env));
+    w.node
+        .tx(|tx| crate::store::inbox::record(tx, &row, &msg_id, None, "failed", now, None, None))
+        .unwrap();
+}
+
+/// The group's status here, and whether it is out of sync.
+fn shown(w: &World, group_id: &str) -> Vec<Vec<SqlValue>> {
+    one(
+        &w.node,
+        &format!("SELECT status, out_of_sync FROM groups WHERE group_id = '{group_id}'"),
+    )
+}
+
+/// A Welcome recorded only as failed has its join still to record: whichever
+/// comes next, the last resort, a replay or a redelivery, shows the group it
+/// joined out of sync, new here or over the row of an earlier membership, by
+/// an invite and by a knock. The core has joined, so the human must see the
+/// group to leave it. Regression: the replay and the redelivery took the
+/// failed row for the join's, and consumed the entry with the group hidden.
 #[tokio::test(flavor = "current_thread")]
-async fn a_rejoin_recorded_only_as_failed_shows_its_group() {
-    for (by_invite, old) in [
-        (true, "left"),
-        (true, "removed"),
-        (false, "left"),
-        (false, "removed"),
-    ] {
-        let w = world();
-        let mut inviter = inviter(&w, "ann");
-        let invite = inviter.invite();
-        let id = invite.secret().id_b64();
-        pending(&w, &invite, "Trip");
-        let wrapped = inviter.welcome(&w, &invite);
-        let env = inviter.env("w-1", &wrapped);
-        let key = envelope::journal_key(&envelope::inbox_sender(&env), &envelope::msg_id(&env));
-        let context = if by_invite {
-            crate::journal::context(&env, true, Some(&id), None)
-        } else {
-            crate::journal::context(&env, true, None, Some("a-knock"))
-        };
-        let meta = w.node.tx(|tx| invites::pending_joins(tx)).unwrap();
-        let meta = crate::send::canonical(&meta[0].meta);
-        let link = InviteLink::parse(&invite.url()).unwrap();
-        NodeJoiner::new(&w.node)
-            .unwrap()
-            .join(&link, &meta, &wrapped, (&key, &context), &[], None)
-            .unwrap();
-        let group_id = inviter.group_id();
-        let now = w.node.now_secs();
-        w.node
-            .tx(|tx| {
-                let joined = crate::welcome::Joined {
-                    group_id: &group_id,
-                    name: "Trip",
-                    purpose: "Plan",
-                    epoch: 0,
-                };
-                crate::welcome::add_joined_group(tx, &joined, "", now, None)?;
-                tx.execute(
-                    "UPDATE groups SET status = ? WHERE group_id = ?",
-                    &[text(old), text(&group_id)],
-                )?;
-                let row = envelope::unchecked_sender(&env);
-                let msg_id = envelope::msg_id(&env);
-                crate::store::inbox::record(tx, &row, &msg_id, None, "failed", now, None, None)
-            })
-            .unwrap();
-
-        assert!(crate::settle::fail_bare(&*w.node, &env).await);
-
-        let held = one(
-            &w.node,
-            &format!("SELECT status, out_of_sync FROM groups WHERE group_id = '{group_id}'"),
-        );
-        let case = format!("by an invite: {by_invite}, {old}");
-        assert_eq!(held, [[text("active"), SqlValue::Integer(1)]], "{case}");
-        assert_eq!(journal_pending(&w.node), 0, "{case}");
-        if by_invite {
-            assert_eq!(join_of(&w, &invite)[0][0], text("joined"), "{case}");
+async fn a_join_recorded_only_as_failed_shows_its_group() {
+    let mut hidden = Vec::new();
+    for via in ["the last resort", "a replay", "a redelivery"] {
+        for by_invite in [true, false] {
+            for old in [None, Some("left"), Some("removed")] {
+                let w = world();
+                let mut inviter = inviter(&w, "ann");
+                let invite = inviter.invite();
+                let env = journalled(&w, &mut inviter, &invite, by_invite, old);
+                record_only_failed(&w, &env);
+                match via {
+                    "the last resort" => {
+                        assert!(crate::settle::fail_bare(&*w.node, &env).await);
+                    }
+                    "a replay" => w.node.replay_journal().await.unwrap(),
+                    _ => w.node.route_env(&env).await.unwrap(),
+                }
+                let case = format!("{via}, by an invite: {by_invite}, {old:?}");
+                assert_eq!(journal_pending(&w.node), 0, "{case}");
+                let held = shown(&w, &inviter.group_id());
+                let over = join_of(&w, &invite)[0][0] == text("joined");
+                if held != [[text("active"), SqlValue::Integer(1)]] || over != by_invite {
+                    hidden.push(case);
+                }
+            }
         }
     }
+    assert!(hidden.is_empty(), "{hidden:#?}");
+}
+
+/// A Welcome recorded as failed together with its group was shown and told
+/// then. Its entry, consumed later, changes nothing: the group isn't told out
+/// of sync again, nor active again once the human left it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_join_shown_already_isnt_shown_again() {
+    for via in ["a replay", "a redelivery"] {
+        for status in ["active", "left"] {
+            let w = world();
+            let mut inviter = inviter(&w, "ann");
+            let invite = inviter.invite();
+            let env = journalled(&w, &mut inviter, &invite, true, None);
+            let group_id = inviter.group_id();
+            let joined = (group_id.clone(), Some(invite.secret().id_b64()));
+            let failure = Failure {
+                kind: Kind::Fails,
+                group_id: None,
+                reason: "ValueError".into(),
+            };
+            w.node
+                .fail_message(&env, &failure, None, Some(&joined), true)
+                .unwrap();
+            w.node
+                .tx(|tx| {
+                    tx.execute(
+                        "UPDATE groups SET status = ? WHERE group_id = ?",
+                        &[text(status), text(&group_id)],
+                    )
+                    .map(drop)
+                })
+                .unwrap();
+            let told = || {
+                let kinds = ["out_of_sync", "message_failed", "joined"];
+                (shown(&w, &group_id), kinds.map(|k| events(&w.node, k)))
+            };
+            let before = told();
+            assert_eq!(before.1[0].len(), 1);
+            match via {
+                "a replay" => w.node.replay_journal().await.unwrap(),
+                _ => w.node.route_env(&env).await.unwrap(),
+            }
+            assert_eq!(told(), before, "{via}, {status}");
+            assert_eq!(journal_pending(&w.node), 0, "{via}, {status}");
+        }
+    }
+}
+
+/// An invite's join that lapsed before the replay came is still one that
+/// nothing recorded: the group is shown all the same.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lapsed_join_recorded_only_as_failed_shows_its_group() {
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    let env = journalled(&w, &mut inviter, &invite, true, Some("left"));
+    record_only_failed(&w, &env);
+    let id = invite.secret().id_b64();
+    assert!(
+        w.node
+            .tx(|tx| invites::end_pending_join(tx, &id, "failed"))
+            .unwrap()
+    );
+    w.node.replay_journal().await.unwrap();
+    assert_eq!(
+        shown(&w, &inviter.group_id()),
+        [[text("active"), SqlValue::Integer(1)]]
+    );
+    assert_eq!(join_of(&w, &invite)[0][0], text("joined"));
+    assert_eq!(journal_pending(&w.node), 0);
 }

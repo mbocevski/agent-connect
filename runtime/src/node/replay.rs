@@ -130,6 +130,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Node<T, M> {
         step: Step,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
+            if self.failed_unjoined(entry)? {
+                // Its message is over; the group is shown, out of sync.
+                return if journal::fail_entry_bare(self, entry).await {
+                    Ok(())
+                } else {
+                    Err(storage("unsettled"))
+                };
+            }
             match step {
                 Step::Drop => {
                     let group_id = (!entry.welcome).then_some(entry.group_id.as_slice());
