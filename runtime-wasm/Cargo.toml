@@ -21,6 +21,7 @@ agentconnect-runtime = { workspace = true, features = ["sqlite"] }
 getrandom = { workspace = true, features = ["wasm_js"] }
 js-sys.workspace = true
 openmls = { workspace = true, features = ["js"] }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 sqlite-wasm-rs.workspace = true
 sqlite-wasm-vfs.workspace = true
@@ -52,7 +53,7 @@ zeroize.workspace = true
 [features]
 # The exports tests/transport.mjs drives: test builds only, never the
 # shipped module.
-testing = []
+testing = ["dep:serde"]
 
 [package.metadata.cargo-shear]
 # Here for their features only, which no code names: OpenMLS's `js` reads

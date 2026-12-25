@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import shutil
 import threading
 from collections.abc import AsyncIterator, Iterator
@@ -513,3 +514,82 @@ async def test_an_owner_ended_while_busy_is_waited_for(page: Page) -> None:
 async def test_the_storage_checks_the_randomness_source_again(page: Page) -> None:
     said = await in_worker(page, "storageRandomness", "member", False)
     assert "randomness source is broken" in said
+
+
+def receive_points(points: dict[str, list[str]]) -> list[tuple[int, str]]:
+    """Every point a receive passes, with the frame it is passed in: the
+    Welcome (0), a message (1) or a commit (2)."""
+    core, handover = points["core"], points["handover"]
+    after = [*handover, *(p for p in core if p.startswith("consume."))]
+    process = [p for p in core if p.startswith("process.")]
+    return [
+        *((0, p) for p in [*(p for p in core if p.startswith("join.")), *after]),
+        *((1, p) for p in [*process, *after] if p != "process.after_merge"),
+        *((2, p) for p in [*process, *after]),
+    ]
+
+
+async def ended_at(page: Page, case: dict[str, Any], stop: dict[str, Any]) -> str:
+    """The member's worker receives `case`'s frames, stops where `stop` says,
+    and is ended there. Where it was."""
+    async with page.expect_console_message(lambda m: "crash: " in m.text) as said:
+        await page.evaluate(
+            "([given, stop]) => window.startIn('main', 'crashReceive', 'member', given, stop)",
+            [json.dumps(case), json.dumps(stop)],
+        )
+    await page.evaluate("() => window.endWorker('main')")
+    return (await said.value).text.removeprefix("crash: ")
+
+
+async def received(page: Page, case: dict[str, Any]) -> dict[str, Any]:
+    """The member, in a new worker if its last one was ended, gets all of
+    `case`'s frames, and is where the member that was never stopped is. All of
+    them again change nothing."""
+    out = await in_worker(page, "crashReceive", "member", json.dumps(case), "{}")
+    assert out["state"] == case["expected"]
+    again = await in_worker(page, "crashReceive", "member", json.dumps(case), "{}")
+    assert again["found"] == {"new": 0, "replayed": 0, "done": len(case["frames"])}
+    assert again["state"] == case["expected"]
+    return out
+
+
+@pytest.mark.timeout(400)
+async def test_a_worker_ended_at_any_point_of_a_receive_loses_and_doubles_nothing(
+    page: Page,
+) -> None:
+    """A member's worker is ended at each point of a receive: the core's
+    failpoints, and around the inbox, between the two databases. A new worker
+    gets the same frames, and the member ends where one that was never stopped
+    is: the group's epoch and members, and each message in the inbox once."""
+    stops = receive_points(await in_worker(page, "crashPoints"))
+    cases = await in_worker(page, "crashPrepare", "member", len(stops))
+    for case, (frame, point) in zip(cases, stops, strict=True):
+        assert await ended_at(page, case, {"frame": frame, "point": point}) == f"stopped at {point}"
+        out = await received(page, case)
+        # Before the core's commit the frame is processed again; after it, the
+        # journal has the result.
+        replayed = int(not point.startswith(("join.", "process.")))
+        assert out["found"] == {
+            "done": frame,
+            "replayed": replayed,
+            "new": len(case["frames"]) - frame - replayed,
+        }, (frame, point)
+
+
+@pytest.mark.timeout(400)
+async def test_a_worker_ended_between_two_file_calls_loses_and_doubles_nothing(
+    page: Page, rng: random.Random
+) -> None:
+    """The same for a worker ended before a call that changes a file, or with
+    half of a write done, at places drawn from the run's seed."""
+    whole, *cases = await in_worker(page, "crashPrepare", "member", 17)
+    calls = (await received(page, whole))["file_calls"]
+    # One in each sixteenth of the receive, every fourth with half a write.
+    step = calls / len(cases)
+    for i, case in enumerate(cases):
+        nth = 1 + int((i + rng.random()) * step)
+        stop = {"file_call": nth, "half": i % 4 == 3}
+        assert await ended_at(page, case, stop) == f"stopped at file call {nth}"
+        found = (await received(page, case))["found"]
+        assert sum(found.values()) == len(case["frames"]), stop
+        assert found["replayed"] <= 1, stop
