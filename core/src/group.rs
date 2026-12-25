@@ -855,10 +855,9 @@ impl<S: Store> Client<S> {
     /// them is refused ([`Error::GroupIdInUse`]), since another group may
     /// reuse the id, unless it is `rejoin`. With `rejoin`, the Welcome must
     /// be for that group and that creator ([`Error::RejoinMismatch`]), be
-    /// newer than [`Rejoin::joined_at`], the
-    /// group not in use ([`Rejoin::in_use`], and nor may a join of it whose
-    /// journal entry is still pending be as new as this one), and any state
-    /// held for it is deleted and replaced in the join's own
+    /// newer than [`Rejoin::joined_at`] and than a join of the group whose
+    /// journal entry is still pending ([`Error::GroupIdInUse`]); any state
+    /// held for the group is deleted and replaced in the join's own
     /// transaction (restored if the join fails). Nothing is created or
     /// replaced by a refused Welcome.
     ///
@@ -1267,14 +1266,12 @@ pub struct Rejoin {
     pub created_by: String,
     /// The identities of its members as the caller last knew them.
     pub roster: Vec<String>,
-    /// Whether the caller is a member of the group in sync by now, by an
-    /// earlier Welcome: a rejoin never replaces such a group, so this one is
-    /// refused ([`Error::GroupIdInUse`]).
-    pub in_use: bool,
     /// The epoch of a join of the group that the caller recorded after its
     /// human asked for this rejoin, if there was one. A Welcome that isn't
     /// newer is refused ([`Error::RejoinMismatch`]), whatever became of the
-    /// group since: a real rejoin follows a removal, so it is newer.
+    /// group since: a real rejoin follows a removal, so it is newer. A newer
+    /// one replaces the group also while the caller is a member in sync: it
+    /// may not have heard of that removal.
     pub joined_at: Option<u64>,
 }
 
@@ -1313,9 +1310,6 @@ impl Joining<'_> {
                 if let Some(r) = rejoin {
                     if r.group_id.as_slice() != gid.as_slice() {
                         return Err(Error::RejoinMismatch("group_id"));
-                    }
-                    if r.in_use {
-                        return Err(Error::GroupIdInUse);
                     }
                 } else if known.iter().any(|k| k.as_slice() == gid.as_slice()) {
                     return Err(Error::GroupIdInUse);

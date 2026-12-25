@@ -1396,7 +1396,6 @@ impl Client {
             group_id,
             created_by,
             roster,
-            in_use: false,
             joined_at: None,
         });
         let id = py.detach(|| {

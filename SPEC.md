@@ -2183,16 +2183,14 @@ Notes on the table:
     creator recorded for that group, and the member that sent it MUST be
     one of the members the instance last knew in it. Otherwise it is
     refused.
-  - A rejoin's Welcome MUST be refused if the instance is a member of the
-    group in sync when the Welcome arrives, also if it wasn't when its human
-    asked: another Welcome may have come first, and an older one would take
-    the instance back to an epoch the group has left. A second rejoin needs
-    the instance to have left the group, been removed or lost sync again.
   - If the instance has joined the group since its human asked for a rejoin,
     that rejoin's Welcome MUST be refused unless its epoch is newer than the
-    one the instance joined at, whatever became of the group since. The epoch
-    the instance holds isn't the measure: on a fork it can be ahead of the
-    group's.
+    one the instance joined at, whatever became of the group since: an older
+    one would take the instance back to an epoch the group has left. A newer
+    one is a real rejoin also if the instance is a member in sync by its own
+    record, since the removal before it can arrive late or not at all. The
+    epoch the instance holds isn't the measure: on a fork it can be ahead of
+    the group's.
   - These checks stop an outsider and a mistake, not a member of the
     group: a member can give another group the same id, creator and
     members. So a rejoin MUST reset verification (every member is

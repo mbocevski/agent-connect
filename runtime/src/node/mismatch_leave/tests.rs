@@ -289,7 +289,6 @@ fn join(node: &Memory, them: &Client<MemoryStore>, theirs: &mut Group, key: &str
         group_id: theirs.group_id().to_vec(),
         created_by: them.instance().identity().to_owned(),
         roster: vec![them.instance().identity().to_owned()],
-        in_use: false,
         joined_at: None,
     };
     core.join_journaled_rejoining(

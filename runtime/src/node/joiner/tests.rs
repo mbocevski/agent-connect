@@ -2288,14 +2288,11 @@ fn working(w: &World, ann: &Inviter) -> bool {
     shown(w, &ann.group_id()) == [[text("active"), SqlValue::Integer(0)]]
 }
 
-const IN_USE: &str = "a Welcome for a group id already in use";
-
-/// Two rejoins of one group, and the older one's Welcome comes last: the node
-/// is in the group again by then, so that Welcome is refused, its join over
-/// and the human told, and the node stays in step with the group. Regression:
-/// it went back to the older epoch, shown in sync.
+/// Two rejoins of one group, and the older one's Welcome comes last: it is
+/// refused, its join over and the human told, and the node stays in step with
+/// the group. Regression: it went back to the older epoch, shown in sync.
 #[tokio::test]
-async fn an_older_rejoins_welcome_never_replaces_a_group_in_use() {
+async fn an_older_rejoins_welcome_never_replaces_the_newer_ones_group() {
     let w = world();
     let (mut ann, [(older, late), (newer, first)]) = two_rejoins(&w).await;
     w.node.route_env(&first).await.unwrap();
@@ -2308,12 +2305,29 @@ async fn an_older_rejoins_welcome_never_replaces_a_group_in_use() {
     assert_eq!(join_of(&w, &newer)[0][0], text("joined"));
     assert_eq!(
         events(&w.node, "join_failed"),
-        [json!({"invite_id": older.secret().id_b64(), "reason": IN_USE})]
+        [json!({"invite_id": older.secret().id_b64(), "reason": "rejoin mismatch: epoch"})]
     );
     // Again, as a relay may: nothing more comes of it.
     w.node.route_env(&late).await.unwrap();
     assert!(working(&w, &ann) && ann.in_step(&w));
     assert_eq!(events(&w.node, "join_failed").len(), 1);
+}
+
+/// The older Welcome first, and the removal between the two never comes: the
+/// node is a working member as far as it knows when the newer Welcome does,
+/// and still joins by it. The older one delivered again changes nothing.
+#[tokio::test]
+async fn a_newer_rejoins_welcome_joins_before_the_removal_is_heard_of() {
+    let w = world();
+    let (mut ann, [(_, late), (newer, first)]) = two_rejoins(&w).await;
+    w.node.route_env(&late).await.unwrap();
+    assert!(working(&w, &ann) && !ann.in_step(&w));
+    for env in [&first, &late] {
+        w.node.route_env(env).await.unwrap();
+        assert!(working(&w, &ann) && ann.in_step(&w));
+    }
+    assert_eq!(join_of(&w, &newer)[0][0], text("joined"));
+    assert_eq!(events(&w.node, "join_failed").len(), 0);
 }
 
 /// The node heard of its own removal between the two Welcomes: the second

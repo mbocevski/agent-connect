@@ -110,7 +110,6 @@ impl World {
                 self.a.instance().identity().to_owned(),
                 self.b.instance().identity().to_owned(),
             ],
-            in_use: false,
             joined_at: None,
         }
     }
@@ -445,23 +444,6 @@ fn a_tampered_or_wrong_secret_welcome_keeps_the_held_group() {
     w.untouched();
 }
 
-#[test]
-fn a_rejoin_never_replaces_a_group_in_use() {
-    // B is in G in sync by now: the right group, creator and inviter, and
-    // still refused. The KeyPackage is used up, as by any refusal.
-    let mut w = out_of_sync();
-    let again = invite(&w.a, &mut w.ga, &w.b, "g");
-    let rejoin = Rejoin {
-        in_use: true,
-        ..w.rejoin()
-    };
-    let refused = w.join(&again, "rejoin", Some(&rejoin));
-    assert_eq!(refused.unwrap_err(), Error::GroupIdInUse);
-    w.untouched();
-    assert!(w.join(&again, "again", Some(&w.rejoin())).is_err());
-    w.untouched();
-}
-
 /// Two Welcomes to rejoin G, B removed before each: the older, the newer, and
 /// the epoch of the older one.
 fn two_rejoins(w: &mut World) -> (Welcomed, Welcomed, u64) {
@@ -477,7 +459,7 @@ fn two_rejoins(w: &mut World) -> (Welcomed, Welcomed, u64) {
 #[test]
 fn an_older_welcome_never_undoes_a_join_that_isnt_recorded_yet() {
     // The caller hasn't consumed the entry of the Welcome it joined by, so it
-    // can't say that the group is in use, or at which epoch it joined.
+    // can't say at which epoch it joined.
     for older_first in [false, true] {
         let mut w = out_of_sync();
         let (older, newer, _) = two_rejoins(&mut w);

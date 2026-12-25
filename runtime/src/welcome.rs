@@ -724,8 +724,9 @@ fn failed_reason<'a>(e: &CoreError, kind: &'a str) -> &'a str {
     }
 }
 
-/// The group a pending join rejoins, its creator, the roster last known
-/// for it and whether it is in use by now (`_rejoin_target`, kept by `accept_invite` with `rejoin`).
+/// The group a pending join rejoins, its creator, the roster last known for it
+/// (`_rejoin_target`, kept by `accept_invite` with `rejoin`) and the epoch of a
+/// join of it recorded since ([`outdate`]).
 pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoin>, StorageError> {
     let corrupt = || StorageError::Corrupt(format!("kv.{REJOIN_KEY}"));
     let Some(raw) = kv::get(tx, &format!("{REJOIN_KEY}/{invite_id}"))?.filter(|r| !r.is_empty())
@@ -735,8 +736,6 @@ pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoi
     let target: Value = serde_json::from_str(&raw).map_err(|_| corrupt())?;
     let text = |key: &str| target.get(key).and_then(Value::as_str).ok_or_else(corrupt);
     let group_id = b64_decode(text("group_id")?, "group_id").map_err(|_| corrupt())?;
-    let in_use =
-        groups::get(tx, text("group_id")?)?.is_some_and(|g| !crate::invites::rejoinable(&g));
     let roster = match target.get("roster") {
         None => Vec::new(),
         Some(Value::Array(members)) => members
@@ -749,7 +748,6 @@ pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoi
         group_id,
         created_by: text("created_by")?.to_owned(),
         roster,
-        in_use,
         joined_at: match target.get(JOINED_AT) {
             None => None,
             Some(at) => Some(at.as_u64().ok_or_else(corrupt)?),

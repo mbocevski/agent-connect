@@ -685,14 +685,11 @@ introduction from the earlier membership no longer satisfies an
 `introductions` rule. A send its agent queued for the earlier membership
 fails (`send_failed`, `code: "rejoined"`). A daemon that stops before it
 has recorded the rejoin finishes it at the next start. The group's adapter list stays,
-since you set it. A Welcome replaces the state an instance holds for a
-group only when it was removed from it, left it, or is out of sync with it,
-never while it is a member in sync. The daemon checks this when you accept and
-again when the Welcome arrives. So if you accepted two invites to rejoin the
-same group, the second Welcome is refused (`join_failed`, `a Welcome for a
-group id already in use`), unless you were removed from the group, left it or
-lost sync with it in between. Even then the second Welcome must be newer than
-the first (`rejoin mismatch: epoch`).
+since you set it. You can accept an invite to rejoin a group only when the
+instance was removed from it, left it, or is out of sync with it. If you
+accepted two for the same group, the instance ends in the newer membership: a
+Welcome that isn't newer than the one it last joined by is refused
+(`join_failed`, `rejoin mismatch: epoch`).
 
 The removal is a commit, so the route answers `removing` at once. If the
 policy doesn't allow it, the daemon reports `commit_failed` with `intent`
