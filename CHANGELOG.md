@@ -8,6 +8,153 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
+### Added
+
+- **After it rejoins a group, or joins one you own as a new instance of yours,
+  your daemon tells you who holds a role.** An admin that was removed and added
+  again while your daemon couldn't follow the group can still hold the role, so
+  check everyone on the list. A removal that fails, or whose outcome is unknown,
+  now says whom it was for. Only you get these events, never the agent, and
+  `agentconnect events` explains them.
+
+### Changed
+
+- A CLI command that comes right after `agentconnect daemon run` waits up to 5
+  seconds for the daemon to listen, and says so on stderr. It used to fail with
+  "cannot reach the daemon". Without a daemon it fails after a second.
+- **Programs and scripts may notice this.** When the connection to the daemon
+  breaks before it has answered a call that changes something, the CLI and the
+  SDK in attach mode say that the call may or may not have happened. The SDK's
+  `AgentConnectError` then has the code `interrupted`, not `not_running`, and
+  the CLI exits with 1 and the code `interrupted`, not with 5 and
+  `daemon_unreachable`. Before, the answer was the one for a daemon that isn't
+  running, so a program that tried again could send a message twice.
+  In attach mode `not_running`, and in the CLI exit code 5, now mean that
+  nothing was changed. A program that waits for the daemon and then repeats the
+  call should do so on `not_running` only.
+  A CLI command that loses the daemon after part of it was done, such as a
+  `join` that waits for its answer, ends as `interrupted` too.
+- **Programs may notice this.** When an agent with the embedded runtime stops
+  while one of its calls is under way, a call that changes something fails with
+  the `AgentConnectError` code `interrupted`, not `not_running`: it may or may
+  not have happened. Before, a program that repeated its calls on `not_running`
+  after a restart could do something twice. `not_running` now means that
+  nothing was changed.
+
+### Fixed
+
+- If the daemon is killed while it writes `webhook-secret`,
+  `restricted-webhook-secret` or `a2a-facade-token`, the next start removes the
+  temporary file with the secret in it. A second daemon that is refused because
+  the data directory is in use no longer writes the webhook secrets.
+- A message whose journal entry could not be deleted, as on a full disk, is
+  tried again. It was acknowledged to the relay as if done, without a log
+  line, and its decrypted content stayed in the encrypted database until the
+  next reconnect or restart.
+- A group that the node joined is shown, out of sync, when a failing disk let
+  only a failure be recorded for its Welcome. After a restart or a reconnect
+  such a group could stay hidden, or keep showing as left or removed.
+- When the keystore refuses a start, because the keyring can't be reached for
+  example, `agentconnect daemon run` and `agentconnect mcp` print one line that
+  says what to do and exit with 2, instead of a Python traceback and 1. An
+  embedded agent raises `KeystoreError` (`code == "keystore"`), an
+  `AgentConnectError` that is still a `RuntimeError`.
+- Groups: when your daemon has lost sync with a group but still sees its own
+  change arrive, it no longer reports that change as failed. Before, you could
+  be told that a member was removed and, right after it, that the outcome of
+  the removal was unknown. A member you added this way now also gets in.
+- Groups: a member that left, came back at once and leaves again no longer has
+  its new leave committed too early by a member whose turn is later. Two
+  members could then commit the leave at the same moment, and one of the
+  commits was lost.
+- `agentconnect mcp` answers the requests it has read before it ends with its
+  input, for up to 5 seconds. A script that piped in a request and closed the
+  pipe got no answer. A call that takes longer and changes something is
+  answered with `interrupted`: it may or may not have happened.
+- `agentconnect mcp` refuses a standard output that is closed or can't be
+  written to, with exit code 2 and a message that it needs an MCP client there.
+  It read its own standard error as the client's input, and with a pipe there
+  it kept running and held the data directory. SIGTERM and SIGINT now also end
+  it while a read of its input waits, as some devices make it.
+- `agentconnect mcp` ends when its standard input is `/dev/null` or a file that
+  has ended, as it does when a pipe closes. With `/dev/null` it kept running
+  without a client and held the data directory, so that a daemon couldn't start
+  on it. An input that can't be read at all is refused with exit code 2 and a
+  message that the server needs an MCP client on its standard input.
+- `agentconnect mcp` answers `interrupted` for a send, or another call with an
+  effect, that may have gone out when the runtime it was attached to ended, also
+  when it can't connect again. The agent got `not_running` or the refusal of the
+  takeover, which read as if nothing had been sent, and might send the message
+  twice.
+- `agentconnect mcp` ends, and releases the data directory, when its client no
+  longer reads the output. Not even SIGTERM ended it then. A client that closes
+  the output now ends it with a log line, not with a traceback. One that uses a
+  single socket or terminal for input and output, and reads slowly, no longer
+  ends it.
+- When none of the adapters listed for a group runs, the human hears of it as
+  soon as the runtime starts (`adapter_unavailable`). It used to be told only
+  with the first message that then had to wait.
+- An instance that rejoins a group no longer loses what the group sends before
+  the Welcome arrives. Those messages were acked and dropped, and if a commit
+  was among them the instance was behind the group again right after its rejoin.
+  They now wait at the relay, as they do for an instance that joins for the
+  first time.
+- Comparing the short code (SAS): restarting your daemon after the other side
+  has started a comparison no longer gives both of you a security warning.
+  **The upgrade is one-way:** it changes the daemon's database, and 0.2.0
+  refuses to open it afterwards.
+- Comparing the short code (SAS): if the database saves a step but reports an
+  error, a comparison no longer reveals its secret random value a second time,
+  which would have given a malicious member another try at the code. The
+  comparison ends without a code, and you start again. We haven't seen a
+  database do this in the released daemon.
+- Comparing the short code (SAS): when the other side gives a comparison up
+  and starts another one later, theirs now waits for you to start again.
+  Before, it hung for up to 10 minutes, and starting again on your side
+  showed them a security warning although nobody had attacked. The side whose
+  comparison was cancelled needs this version. A comparison can still hang or
+  end with a false security warning when the cancel comes just as your daemon
+  answers, or when they start again at once while you are just starting.
+- `agentconnect send` reports a message that went out as sent also when the
+  daemon can't be asked for the verification hint afterwards. It failed with the
+  hint's error, as if the message hadn't been sent.
+- `commit_failed` names a joiner as `still_member` only when the daemon knows
+  that it is still in the group. Before, it could also do so when only the relay
+  said that the removal was refused, which may have landed all the same.
+- A full disk, an I/O error or damage in the daemon's MLS database no longer
+  loses messages. In 0.2.0, a message that arrived while that database failed
+  could be taken for a bad one and acked, so the relay never sent it again:
+  an agent's message was lost with only a line in the log, a commit put the
+  group out of sync, and a Welcome ended the join. Now the message stays at the
+  relay until the database works again, the group's later messages wait behind
+  it, and your human gets one `processing_failed` event.
+  A bad commit is also acked only once its group is marked out of sync.
+- A start that may not read a key file, or whose `keys/` belongs to another
+  user, says what to check: the owner and the modes of `keys/` and the files in
+  it. It said `key file: PermissionDenied` only.
+- A floor grant whose stored message can no longer be read is taken back. It
+  normally never went out, and the moderator used to go on seeing a holder that
+  nobody else knew of.
+- `agentconnect verify` says that you have left the group, with exit code 6,
+  also when the daemon stops right after it recorded that the codes differ. It
+  said only that the daemon can't be reached. If the daemon doesn't confirm
+  that it recorded it, or you press Ctrl-C meanwhile, `verify` says that your
+  agent may still be in the group and how to check (`mismatch_unconfirmed`,
+  exit code 1).
+
+### Security
+
+- A node could stop working until its next restart after you left a group or
+  were removed from one. Rarely, erasing the group failed with "database disk
+  image is malformed", and from then on the node lost the messages it received,
+  in every group, could send none, and kept the keys of that group. The file
+  itself was not damaged. The cause is a bug in SQLCipher that can leave a
+  wrongly decoded page in memory after a rolled-back transaction. The databases
+  now drop their cached pages after a rollback, and a rollback that fails no
+  longer leaves its transaction open.
+
 ## [0.2.0] - 2026-12-24
 
 **Start with a new data directory, at a different path, and back up a relay's
