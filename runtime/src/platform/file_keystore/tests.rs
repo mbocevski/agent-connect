@@ -194,6 +194,28 @@ fn a_key_file_that_isnt_private_says_what_to_fix() {
     );
 }
 
+/// A key file this user may not read, or a `keys/` that isn't theirs to
+/// change, says what to check, with no path and no key's name.
+#[test]
+fn a_key_file_this_user_may_not_read_says_what_to_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let store = FileKeyStore::open(&keys).unwrap();
+    store
+        .put("identity", &secret("file-keystore-denied"))
+        .unwrap();
+    chmod(&keys.join("identity"), 0o000);
+    let text = store.get("identity").unwrap_err().to_string();
+    assert_eq!(
+        text,
+        "keystore: key file: PermissionDenied: check that keys/ (mode 0700) and each file in it \
+         (mode 0600) belong to the daemon's user"
+    );
+    // Any other failure has its kind only: these aren't what to check.
+    let other = io(ErrorKind::StorageFull.into()).to_string();
+    assert_eq!(other, "keystore: key file: StorageFull");
+}
+
 /// Failures the filesystem gives: a directory path through a file, a key
 /// file this user can't read, a directory where a key file should be (to
 /// replace or delete), each by its kind, the temporary file removed.
