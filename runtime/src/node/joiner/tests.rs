@@ -13,7 +13,7 @@ use serde_json::json;
 
 use super::*;
 use crate::config::Config;
-use crate::envelope::named_id;
+use crate::envelope::{self, named_id};
 use crate::inbound::Kind;
 use crate::node::test_support::{Native, node_on_keys, query};
 use crate::platform::{KeyStore, KeyStoreError, MemoryKeyStore, SqlValue, TokioTimer};
@@ -1386,4 +1386,127 @@ fn journalled_join<T: crate::platform::Transport + 'static, M: crate::platform::
             .unwrap();
     }
     (id, ann.group_id())
+}
+
+/// A Welcome is acked only once its journal entry is consumed (ADR-004): a
+/// consume that fails, on the Welcome's first handling and again on the
+/// next, which finds it recorded, leaves it for another try. Regression:
+/// both dropped the failure and acked, so the entry stayed in the journal
+/// until the next reconnect.
+#[tokio::test(flavor = "current_thread")]
+async fn a_welcome_whose_entry_isnt_consumed_isnt_acked() {
+    use agentconnect_core::failpoint::Action;
+
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    let env = inviter.env("w-1", &wrapped);
+    let in_journal = || {
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        core.journal_pending().unwrap().len()
+    };
+    for handling in ["first", "recorded"] {
+        w.node
+            .arm_core_for_tests("consume.before_commit", Action::Error)
+            .unwrap();
+        let failed = w.node.route_env(&env).await.unwrap_err();
+        assert_eq!(failed.kind, Kind::Transient, "{handling}");
+        assert_eq!((in_journal(), w.node.acks_sent()), (1, 0), "{handling}");
+        assert_eq!(
+            join_of(&w, &invite),
+            [[text("joined"), text(&inviter.group_id())]]
+        );
+    }
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!((in_journal(), w.node.acks_sent()), (0, 1));
+}
+
+/// While a recorded Welcome's entry can't be consumed, for however long, the
+/// replay's last resort leaves its group as it is, in use or left since, and
+/// nothing is acked; each failure leaves a log line that names neither the
+/// message nor its sender. The entry goes with the first replay that can
+/// consume it. Regression: the last resort recorded the group out of sync,
+/// and active again if it had been left.
+#[tokio::test(flavor = "current_thread")]
+async fn an_entry_that_stays_changes_nothing_of_its_group() {
+    use agentconnect_core::failpoint::Action;
+
+    for status in ["active", "left"] {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&records);
+        let _logging = tracing::subscriber::set_default(crate::log::Collector::new(
+            tracing::Level::INFO,
+            move |r| sink.lock().unwrap().push(r),
+        ));
+        let w = world();
+        let mut inviter = inviter(&w, "ann");
+        let invite = inviter.invite();
+        pending(&w, &invite, "Trip");
+        let wrapped = inviter.welcome(&w, &invite);
+        let env = inviter.env("w-1", &wrapped);
+        let failpoints = |times: Option<u32>| {
+            let databases = w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            match times {
+                Some(n) => core
+                    .failpoints()
+                    .arm("consume.before_commit", Action::Error, n)
+                    .unwrap(),
+                None => core.failpoints().clear(),
+            }
+        };
+        failpoints(Some(1_000));
+        w.node.route_env(&env).await.unwrap_err();
+        let group = text(&inviter.group_id());
+        w.node
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE groups SET status = ? WHERE group_id = ?",
+                    &[text(status), group.clone()],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        // Its handlings have run out: the next replay fails it alone.
+        let key = envelope::journal_key(&envelope::inbox_sender(&env), &envelope::msg_id(&env));
+        for _ in 0..crate::inbound::MAX_ENTRY_ATTEMPTS {
+            w.node
+                .tx(|tx| crate::store::attempts::attempt(tx, &key, 0))
+                .unwrap();
+        }
+        let held = || {
+            one(
+                &w.node,
+                "SELECT status, out_of_sync, out_of_sync_reason FROM groups \
+                 WHERE group_id IN (SELECT group_id FROM joins)",
+            )
+        };
+        let before = held();
+        assert_eq!(before[0][0], text(status));
+        for _ in 0..3 {
+            w.node.replay_journal().await.unwrap();
+            assert_eq!(held(), before, "{status}");
+            assert_eq!((journal_pending(&w.node), w.node.acks_sent()), (1, 0));
+        }
+        failpoints(None);
+        w.node.replay_journal().await.unwrap();
+        assert_eq!(held(), before, "{status}");
+        assert_eq!(journal_pending(&w.node), 0);
+        assert_eq!(events(&w.node, "out_of_sync"), Vec::<Value>::new());
+        assert_eq!(events(&w.node, "message_failed"), Vec::<Value>::new());
+
+        let records = std::mem::take(&mut *records.lock().unwrap());
+        let logged: Vec<String> = records
+            .iter()
+            .filter(|r| r.event == "journal_entry_unconsumed")
+            .map(|r| format!("{r:?}"))
+            .collect();
+        assert!(logged.len() >= 4, "{logged:?}");
+        for said in [envelope::msg_id(&env), envelope::inbox_sender(&env)] {
+            assert!(!logged.iter().any(|l| l.contains(&said)), "{logged:?}");
+        }
+    }
 }

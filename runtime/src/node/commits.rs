@@ -689,8 +689,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
     fn settle_recorded<'a>(&'a self, env: &'a Json) -> BoxFuture<'a, Result<(), Stop>> {
         Box::pin(async move {
-            crate::settle::settle_recorded(self.node, &value(env)).await;
-            Ok(())
+            crate::settle::settle_recorded(self.node, &value(env))
+                .await
+                .map_err(|e| stop_of(super::inbound::storage(e)))
         })
     }
 

@@ -62,8 +62,8 @@ impl Handling for Router<'_> {
         self.done(format!("malformed:{problem}"))
     }
 
-    fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, ()> {
-        self.quiet("settle".into())
+    fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        self.done("settle".into())
     }
 
     fn ack_recorded<'a>(&'a self, _: &'a Value, state: &'a str) -> BoxFuture<'a, ()> {
@@ -335,9 +335,9 @@ impl Finishing for Finisher<'_> {
         Ok(self.case["recorded"].as_str().map(str::to_owned))
     }
 
-    fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, ()> {
+    fn settle_recorded<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         self.record("settle");
-        Box::pin(async {})
+        Box::pin(async { Ok(()) })
     }
 
     fn group_active(&self, _: &str) -> Result<bool, Failure> {

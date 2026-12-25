@@ -418,9 +418,12 @@ pub trait JoinerHost {
     ///
     /// The core's.
     fn group_epoch(&self, gid: &[u8]) -> Result<i64, CoreError>;
-    /// Consume a journal entry (`client.journal_consume`); a failure is
-    /// suppressed, as the Python's is.
-    fn journal_consume(&self, key: &str);
+    /// Consume a journal entry (`client.journal_consume`).
+    ///
+    /// # Errors
+    ///
+    /// The core's store's: the Welcome is retried, and not acked.
+    fn journal_consume(&self, key: &str) -> Result<(), Failure>;
     /// A Welcome no pending join opened, for one of this runtime's knocks
     /// (`knocks.on_welcome`, SPEC 6.6.5): the group joined, or `None`.
     ///
@@ -702,7 +705,7 @@ pub fn finish_welcome<H: JoinerHost + ?Sized>(
     let group_id = b64(gid);
     let key = envelope::journal_key(&sender, &msg_id);
     join_once(host, invite_id, gid, &group_id, (&sender, &msg_id))?;
-    host.journal_consume(&key);
+    host.journal_consume(&key)?;
     failpoint(host, "welcome.after_consume")?;
     host.ack(&msg_id);
     host.pulse();

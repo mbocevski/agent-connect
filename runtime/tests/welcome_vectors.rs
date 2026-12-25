@@ -179,8 +179,9 @@ impl JoinerHost for Host<'_> {
         self.call(json!(["core_epoch", b64(gid)]));
         Ok(1)
     }
-    fn journal_consume(&self, key: &str) {
+    fn journal_consume(&self, key: &str) -> Result<(), Failure> {
         self.call(json!(["journal_consume", key]));
+        Ok(())
     }
     fn knock_welcome(&self, _: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure> {
         self.call(json!(["knocks_on_welcome", b64(wrapped)]));

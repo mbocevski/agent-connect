@@ -356,13 +356,21 @@ async def test_the_welcome_of_an_approval_goes_once(world: World, mode: str) -> 
 
 
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("step", STEPS)
+@pytest.mark.parametrize("step", [*STEPS, "consume"])
 async def test_a_knocks_welcome_joins_once(world: World, step: str, mode: str) -> None:
     owner, k, ref = await world.pair()
+    acked: list[str] = []
+
+    def acks(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("t") == "ack":
+            acked.append(frame["msg_id"])
+        return [frame]
+
+    k.proxy.client_filters.append(acks)
     await knock(k, ref)
     request = await waiting(owner)
     await k.wait(lambda: k.outbox_queued == 0)
-    point = f"knock_welcome.{step}"
+    point = "core.consume.before_commit" if step == "consume" else f"knock_welcome.{step}"
     arm(k, point, mode)
     gid = (await owner.approve(request))["group_id"]
     await until(lambda: fired(k, point))
@@ -371,7 +379,7 @@ async def test_a_knocks_welcome_joins_once(world: World, step: str, mode: str) -
         # all; the knock keeps its secret until then.
         await k.stop()
         left = dump(k.data_dir, ("knocks", "groups", "events"))
-        recorded = step in ("after_tx", "after_consume")
+        recorded = step in ("after_tx", "consume", "after_consume")
         (row,) = left["knocks"]
         assert (row["status"], row["secret"] is None) == (
             ("joined", True) if recorded else ("sent", False)
@@ -381,8 +389,13 @@ async def test_a_knocks_welcome_joins_once(world: World, step: str, mode: str) -
     await world.goes_on(k, mode, lambda: status(k, gid) == "active" and not k.outbox_queued)
     await converged([owner, k], gid)
     # The Welcome's journal entry may go with a retry still to come, which may
-    # not be scheduled yet: move the clock as its timer is armed, not once.
-    await retried(k, world.advance, lambda: core_of(k).journal_pending() == [])
+    # not be scheduled yet: move the clock as its timer is armed, not once. The
+    # ack tells that it went: the running node's own core isn't opened to look,
+    # since opening one writes and would lock the node out.
+    (welcome,) = {
+        f["env"]["msg_id"] for f in k.proxy.delivered if f["env"].get("kind") == "welcome_wrapped"
+    }
+    await retried(k, world.advance, lambda: welcome in acked)
     await k.idle()
     left = await stored(k, "knocks", "groups", "events")
     assert [(r["status"], r["secret"]) for r in left["knocks"]] == [("joined", None)]

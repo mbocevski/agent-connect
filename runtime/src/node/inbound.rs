@@ -414,6 +414,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         lock(&self.inbound.followups).extend(released);
     }
 
+    /// Consume the entry `key` in the core's journal, under `group_id` for a
+    /// group message's. A failure is logged here, whatever the caller makes
+    /// of it: the entry stays, and its message isn't acked.
+    ///
+    /// # Errors
+    ///
+    /// The core's store's, or the node is stopped: tried again.
+    pub(super) fn consume_entry(&self, key: &str, group_id: Option<&[u8]>) -> Result<(), Failure> {
+        let databases = self.databases().ok_or_else(|| storage("stopped"))?;
+        let consumed = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .journal_consume(group_id, key);
+        consumed.map(drop).map_err(|e| {
+            let entry = crate::log::hid_str(Some(key));
+            let error = super::erase::core_error(&e);
+            tracing::warn!(entry = %entry, error = %error, "journal_entry_unconsumed");
+            storage(e)
+        })
+    }
+
     pub(super) fn send_ack(&self, msg_id: &str) {
         self.inbound.acks.fetch_add(1, Ordering::SeqCst);
         let _ = self.link.post(&json!({"t": "ack", "msg_id": msg_id}));
@@ -598,10 +620,7 @@ impl<T: Transport + 'static, M: Timer + 'static> FrameFailing for Node<T, M> {
     }
 
     fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
-        Box::pin(async move {
-            settle::settle_recorded(self, env).await;
-            Ok(())
-        })
+        Box::pin(async move { settle::settle_recorded(self, env).await.map_err(storage) })
     }
 
     fn ack_recorded<'a>(
@@ -642,6 +661,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
     fn atomically(&self, writes: Vec<Write>) -> BoxFuture<'_, Result<(), String>> {
         let now = self.now_secs();
         let made = self.transact(None, |t| {
+            let mut recorded = false;
             for write in &writes {
                 match write {
                     Write::RecordFailed {
@@ -652,10 +672,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                     } => {
                         // `_record_failed`: unless recorded already, under
                         // either key.
-                        t.stored(|tx| {
-                            if inbox::state(tx, sender, msg_id)?.is_none()
-                                && inbox::state(tx, row, msg_id)?.is_none()
-                            {
+                        recorded = t.stored(|tx| {
+                            let recorded = inbox::state(tx, sender, msg_id)?.is_some()
+                                || inbox::state(tx, row, msg_id)?.is_some();
+                            if !recorded {
                                 inbox::record(
                                     tx,
                                     row,
@@ -667,9 +687,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
                                     None,
                                 )?;
                             }
-                            Ok(())
+                            Ok(recorded)
                         })?;
                     }
+                    // Recorded with its Welcome: only the entry is left to
+                    // consume, and the group is as it was since.
+                    Write::JoinedOutOfSync { group_id, .. }
+                        if recorded && t.stored(|tx| groups::get(tx, group_id))?.is_some() => {}
                     // A joined group recorded out of sync, so the human can
                     // see and leave it, and its join over
                     // (`_joined_out_of_sync`).
@@ -685,15 +709,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Bare for Node<T, M> {
     }
 
     fn consume(&self, key: &str, group_id: Option<&[u8]>) -> Result<(), String> {
-        let databases = self.databases().ok_or("stopped")?;
-        let client = databases
-            .client()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        client
-            .journal_consume(group_id, key)
-            .map(drop)
-            .map_err(|e| e.to_string())
+        self.consume_entry(key, group_id).map_err(|f| f.reason)
     }
 
     /// Delete the secrets of joins that ended (`_forget_join_secrets`).
