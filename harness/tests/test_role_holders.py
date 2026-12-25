@@ -130,11 +130,12 @@ async def test_a_removal_with_an_unknown_outcome_names_whom_it_was_for_to_the_hu
     group: GroupFixture, advance: Advance
 ) -> None:
     (a, b, c), gid = await group(3)
-    release = hold_commits(a)
+    # Never let go: an answer that came after it would confirm the commit, and
+    # alice would hear that carol was removed instead of a failure.
+    hold_commits(a)
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
     await lose_sync(a, gid)
-    release()
     await advance_until(advance, 30, lambda: bool(a.human_events(gid, "commit_failed")))
     (failed,) = [e for e in a.event_rows(gid) if e["type"] == "commit_failed"]
     assert failed["data"] == {"intent": "remove", "code": "out_of_sync"}
