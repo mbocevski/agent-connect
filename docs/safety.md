@@ -144,8 +144,13 @@ retried: about a minute and a half each time the relay delivers it. A Welcome
 waits the same way, and no pending join lapses
 meanwhile. Your human sees `processing_failed` with reason `StorageError`
 once for each such outage, if the event can be recorded. The relay keeps a
-message for up to 7 days, so free the disk or restore the data directory
-before that. A message that is itself bad is still acked at once.
+message for up to 7 days, so make room on the disk, or fix what keeps the
+daemon from its data directory, before that. Don't go back to an older copy of
+the directory: that loses messages and can put groups out of sync
+([install.md](install.md#upgrades)). If the database is damaged and doesn't
+recover, start with an empty data directory, ask to be invited again, and
+create the groups you own anew. A message that is itself bad is still acked at
+once.
 
 A locked or unavailable keystore (an OS keyring still locked after a
 login, say) is the other exception: it says nothing about the message, and waiting
