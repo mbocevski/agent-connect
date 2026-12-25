@@ -12,6 +12,7 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any, cast, override
@@ -603,6 +604,27 @@ async def test_a_line_that_is_too_long_ends_a_file_too(
         assert [line async for line in reader] == ["{}\n"]
 
 
+async def test_a_close_ends_a_read_that_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An input the loop can't watch may be a device whose reads wait: the
+    stop doesn't wait for one."""
+    monkeypatch.setattr(server_module, "_watchable", lambda _fd: False)
+    r, w = os.pipe()
+    reader = LineReader(r)
+    await reader.open()
+    os.write(w, b'{"a": 1}\n{"b"')
+    lines = aiter(reader)
+    assert json.loads(await anext(lines)) == {"a": 1}
+    reading = asyncio.ensure_future(anext(lines, None))
+    await asyncio.sleep(0)  # one turn: the read starts
+    reader.close()
+    assert await asyncio.wait_for(reading, 5) is None
+    os.close(w)  # which ends the read in its thread
+    for thread in threading.enumerate():
+        if thread.name == "mcp-input":
+            await asyncio.to_thread(thread.join, 5)
+    os.close(r)
+
+
 def claim_with(kind: str, tmp_path: Path) -> ToolError:
     """What ``claim_stdio`` says about a standard input that can't be read."""
     saved = os.dup(0)
@@ -630,6 +652,45 @@ def test_an_input_that_cannot_be_read_is_refused(kind: str, tmp_path: Path) -> N
     assert refused.code == "no_input"
     assert "needs an MCP client" in str(refused)
     assert os.path.samestat(os.fstat(1), before)
+
+
+CLAIM = """
+import os
+from agentconnect.mcp import ToolError, claim_stdio
+try:
+    fds = claim_stdio()
+except ToolError as e:
+    os._exit(3 if e.code == "no_output" else 4)
+os.write(fds.stdout, os.read(fds.stdin, 5) + bytes([fds.stdin, fds.stdout]))
+os.write(1, b"stray")
+"""
+
+
+def claimed(redirect: str, stderr: int) -> subprocess.CompletedProcess[bytes]:
+    """``claim_stdio`` in a process of its own, some of whose descriptors are
+    closed: it echoes five bytes from the input to the output."""
+    argv = ["sh", "-c", f'exec "$0" -c "$1" {redirect}', sys.executable, CLAIM]
+    return subprocess.run(
+        argv, input=b"hello", stdout=subprocess.PIPE, stderr=stderr, timeout=30, check=False
+    )
+
+
+@pytest.mark.timeout(60)
+def test_the_claimed_descriptors_are_the_clients() -> None:
+    """Also with a closed stderr, whose number a copy would take."""
+    for redirect in ("", "2>&-"):
+        done = claimed(redirect, subprocess.PIPE)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout[:5] == b"hello"
+        assert min(done.stdout[5:]) > 2
+        assert len(done.stdout) == 7  # nothing stray in the channel
+    assert claimed("", subprocess.PIPE).stderr == b"stray"
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("redirect", [">&-", "1</dev/null"])
+def test_an_output_that_cannot_be_written_is_refused(redirect: str) -> None:
+    assert claimed(redirect, subprocess.PIPE).returncode == 3
 
 
 def test_claim_stdio_moves_fd_0_and_1_out_of_the_way() -> None:
@@ -885,15 +946,19 @@ def test_the_command_runs_a_session_until_stdin_ends(command: list[str], tmp_pat
     DataDirLock(tmp_path / "data").release()  # released
 
 
-def start_mcp(tmp_path: Path, stdin: int) -> subprocess.Popen[bytes]:
+def start_mcp(
+    tmp_path: Path, stdin: int, *more: str, redirect: str = "", before: str = ""
+) -> subprocess.Popen[bytes]:
     """The real command on the data directory ``data``, with a file keystore
-    and a relay that can't be reached."""
+    and a relay that can't be reached. ``before`` runs in it first."""
     toml = tmp_path / "mcp.toml"
     toml.write_text(
         '[relay]\nurl = "ws://127.0.0.1:9/"\n[daemon]\nkeystore = "file"\n', encoding="utf-8"
     )
     argv = [sys.executable, "-c", "from agentconnect.cli import app; app()", "mcp"]
-    argv += ["--data-dir", str(tmp_path / "data"), "--config", str(toml)]
+    argv += ["--data-dir", str(tmp_path / "data"), "--config", str(toml), *more]
+    argv[2] = f"{before}\n{argv[2]}"
+    argv = ["sh", "-c", f'exec "$@" {redirect}', "sh", *argv]
     env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
     pipe = subprocess.PIPE
     return subprocess.Popen(argv, stdin=stdin, stdout=pipe, stderr=pipe, env=env)
@@ -949,6 +1014,43 @@ def test_the_command_refuses_an_input_it_cannot_read(tmp_path: Path) -> None:
     assert "needs an MCP client on its standard input" in err
     assert "Traceback" not in err
     assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("log_file", [False, True])
+@pytest.mark.parametrize("redirect", [">&-", "1</dev/null"])
+def test_the_command_refuses_an_output_it_cannot_write(
+    tmp_path: Path, redirect: str, log_file: bool
+) -> None:
+    """A closed one's number would go to the next file that is opened: the
+    client's input, or the log."""
+    log = tmp_path / "mcp.log"
+    more = ("--log-file", str(log)) if log_file else ()
+    code, err = ended(start_mcp(tmp_path, subprocess.DEVNULL, *more, redirect=redirect))
+    assert code == 2, err
+    assert "refusing to start: " in err
+    assert "needs an MCP client on its standard output" in err
+    assert "Traceback" not in err
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_a_signal_ends_the_command_while_its_input_waits(tmp_path: Path, sig: int) -> None:
+    """The input is one the loop can't watch and whose reads wait, as some
+    devices are (here a pipe that the server takes for one)."""
+    unwatched = "import agentconnect.mcp.server as s; s._watchable = lambda fd: False"
+    server = start_mcp(tmp_path, subprocess.PIPE, before=unwatched)
+    try:
+        assert server.stderr is not None
+        assert any(b'"mcp_session"' in line for line in server.stderr)
+        server.send_signal(sig)
+        assert server.wait(20) == 0  # its input is still open
+    finally:
+        _, err = ended(server)
+    assert "Traceback" not in err
+    assert "Fatal" not in err
+    DataDirLock(tmp_path / "data").release()  # released
 
 
 def test_a_relay_that_cant_be_reached_is_on_stderr(tmp_path: Path) -> None:

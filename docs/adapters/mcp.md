@@ -327,8 +327,9 @@ what to do, and [cli.md](../cli.md#a-start-the-keystore-refuses) lists the cases
 
 The server stops on stdin EOF (the agent tool ended the session) or SIGTERM
 or SIGINT. An input that has already ended, such as `/dev/null`, ends the
-server at once with exit code 0. One that can't be read at all is refused with
-exit code 2: the server needs an MCP client on its standard input.
+server at once with exit code 0. An input that can't be read at all, and an
+output that is closed or can't be written to, are refused with exit code 2: the
+server needs an MCP client on both.
 
 At the end of the input the server first answers the requests it has read, so
 `agentconnect mcp < requests` works. They have 5 seconds. A call that takes

@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
-import io
 import json
 import os
 import signal
@@ -57,6 +56,7 @@ DEFAULT_AGENT = "mcp"
 MAX_LINE = 4 << 20  # bytes of one JSON-RPC message from the client
 ANSWER_SECS = 5.0  # for the calls still open when the input ends (docs/adapters/mcp.md)
 WRITE_SECS = 1.0  # for the last answers of a server that is stopping
+READ_SIZE = 64 << 10  # bytes of one read of an input the loop can't watch
 SIGNALS = (signal.SIGINT, signal.SIGTERM)
 UNENCODABLE = "the result holds text that can't be written as UTF-8"
 ENDED = "the client's input has ended and the server is stopping: nothing was done"
@@ -463,19 +463,18 @@ class LineReader:
     from another task (a signal), which ends the iteration as EOF would.
 
     The event loop can't watch a file or the null device: epoll refuses them,
-    and asyncio only logs that. Those are read in a thread. A read of them
-    returns at once, so one that is under way doesn't hold up the stop."""
+    and asyncio only logs that. Those are read in threads
+    (:class:`ThreadedInput`)."""
 
     def __init__(self, fd: int, ended: Callable[[], None] = lambda: None) -> None:
         self._fd, self._ended = fd, ended
         self._reader = asyncio.StreamReader(limit=MAX_LINE)
         self._transport: asyncio.ReadTransport | None = None
-        self._file: io.BufferedReader | None = None
-        self._closed = False
+        self._unwatched: ThreadedInput | None = None
 
     async def open(self) -> None:
         if not _watchable(self._fd):
-            self._file = os.fdopen(self._fd, "rb", closefd=False)
+            self._unwatched = ThreadedInput(self._fd)
             return
         loop = asyncio.get_running_loop()
         pipe = os.fdopen(self._fd, "rb", buffering=0, closefd=False)
@@ -484,7 +483,8 @@ class LineReader:
 
     def close(self) -> None:
         """End the input now: the server sees EOF and stops."""
-        self._closed = True
+        if self._unwatched is not None:
+            self._unwatched.close()
         if self._transport is not None:
             self._transport.close()
         self._reader.feed_eof()
@@ -506,13 +506,73 @@ class LineReader:
 
     async def _line(self) -> bytes:
         """The next line, or nothing at the end of the input."""
-        if self._file is None:
-            return await self._reader.readline()
-        line = b"" if self._closed else await asyncio.to_thread(self._file.readline, MAX_LINE + 1)
-        if len(line) > MAX_LINE:
+        source = self._reader if self._unwatched is None else self._unwatched
+        return await source.readline()
+
+
+class ThreadedInput:
+    """Lines from an input the event loop can't watch, one read at a time,
+    each in a thread of its own. A read of a file returns at once, but one of
+    a device may wait for ever. So nothing waits for the thread: :meth:`close`
+    ends the line that is being read, and a daemon thread doesn't keep the
+    process. It reads the descriptor itself, as a buffered file's lock, held
+    by such a thread, would abort the interpreter's exit."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._buffer = bytearray()
+        self._chunk: asyncio.Future[bytes] | None = None
+        self._ended = False
+
+    def close(self) -> None:
+        self._ended = True
+        self._buffer.clear()
+        if self._chunk is not None and not self._chunk.done():
+            self._chunk.set_result(b"")
+
+    async def readline(self) -> bytes:
+        """The next line, or nothing at the end; ``ValueError`` for one that is
+        too long."""
+        seen = 0
+        while (end := self._buffer.find(b"\n", seen) + 1) == 0 and not self._ended:
+            seen = len(self._buffer)
+            if seen > MAX_LINE:
+                break
+            chunk = await self._read()
+            self._ended = self._ended or not chunk
+            self._buffer += chunk
+        end = end or len(self._buffer)
+        if end > MAX_LINE:
             msg = "the line is too long"
             raise ValueError(msg)
-        return b"" if self._closed else line
+        line = bytes(self._buffer[:end])
+        del self._buffer[:end]
+        return line
+
+    async def _read(self) -> bytes:
+        loop = asyncio.get_running_loop()
+        chunk = asyncio.Future[bytes](loop=loop)
+        self._chunk = chunk
+
+        def settle(data: bytes, error: OSError | None) -> None:
+            if chunk.done():  # closed meanwhile
+                return
+            if error is None:
+                chunk.set_result(data)
+            else:
+                chunk.set_exception(error)
+
+        def read() -> None:
+            data, error = b"", None
+            try:
+                data = os.read(self._fd, READ_SIZE)
+            except OSError as e:
+                error = e
+            with contextlib.suppress(RuntimeError):  # the loop has ended
+                loop.call_soon_threadsafe(settle, data, error)
+
+        threading.Thread(target=read, name="mcp-input", daemon=True).start()
+        return await chunk
 
 
 def _watchable(fd: int) -> bool:
@@ -521,11 +581,12 @@ def _watchable(fd: int) -> bool:
     return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or os.isatty(fd)
 
 
-def _readable(fd: int) -> bool:
-    """Whether ``fd`` is open for reading, and no directory."""
+def _open_for(fd: int, unwanted: int) -> bool:
+    """Whether ``fd`` is open, in another mode than ``unwanted`` (read-only or
+    write-only), and no directory."""
     try:
         access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
-        return access != os.O_WRONLY and not stat.S_ISDIR(os.fstat(fd).st_mode)
+        return access != unwanted and not stat.S_ISDIR(os.fstat(fd).st_mode)
     except OSError:
         return False
 
@@ -542,17 +603,27 @@ def claim_stdio() -> StdioFds:
     """Keep private copies of fd 0 and 1 for MCP, then point fd 0 at the
     null device and fd 1 at stderr, so nothing else in the process (or a
     child) reads the client's input or writes into the channel. An input that
-    can't be read is refused (``no_input``) before that."""
-    if not _readable(0):
+    can't be read is refused (``no_input``) before that, and so is an output
+    that can't be written to (``no_output``).
+
+    Call it before anything opens a file to keep: with one of the two closed,
+    the file would get its number and be taken for the client's. The copies
+    are numbered above 2 for the same reason, whichever of those are closed."""
+    if not _open_for(0, os.O_WRONLY):
         msg = "no input to read: the server needs an MCP client on its standard input"
         raise ToolError("no_input", msg)
-    fds = StdioFds(os.dup(0), os.dup(1))
-    devnull = os.open(os.devnull, os.O_RDONLY)
+    if not _open_for(1, os.O_RDONLY):
+        msg = "no output to write to: the server needs an MCP client on its standard output"
+        raise ToolError("no_output", msg)
+    fds = StdioFds(*(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3) for fd in (0, 1)))
+    devnull = os.open(os.devnull, os.O_RDWR)
     try:
         os.dup2(devnull, 0)
+        # A closed stderr: what would go there goes nowhere.
+        os.dup2(2 if _open_for(2, os.O_RDONLY) else devnull, 1)
     finally:
-        os.close(devnull)
-    os.dup2(2, 1)
+        if devnull > 2:  # noqa: PLR2004 - else it stays as the closed stderr
+            os.close(devnull)
     return fds
 
 
