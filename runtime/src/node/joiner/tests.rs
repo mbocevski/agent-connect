@@ -2496,3 +2496,65 @@ async fn a_join_at_an_unknown_epoch_ends_the_other_rejoins() {
     w.node.route_env(&ann.env("w-4", &wrapped)).await.unwrap();
     assert!(working(&w, &ann) && ann.in_step(&w));
 }
+
+/// Two rejoins of one group wait, and what the group sent after each Add (and
+/// the removal between them) came before both Welcomes. Whichever Welcome is
+/// first, and also if the journal's replay finishes its join, the node ends in
+/// the newer membership, in sync, with everything sent in it handled once.
+#[tokio::test]
+async fn what_two_rejoins_hold_follows_the_newer_one() {
+    for had in ["out_of_sync", "removed"] {
+        for (older_first, replayed) in [(false, false), (true, false), (true, true)] {
+            let what = format!("{had}, older first: {older_first}, replayed: {replayed}");
+            let w = world();
+            let mut ann = inviter(&w, "ann");
+            in_the_group_once(&w, &mut ann, had);
+            if had == "out_of_sync" {
+                ann.remove(&w.node.me());
+            }
+            let older = rejoins(&w, &ann);
+            let wrapped = ann.welcome(&w, &older);
+            let older_welcome = deliver(&ann.env("w-older", &wrapped));
+            let old_message = deliver(&ann.message("old-m"));
+            let removal = deliver(&ann.remove(&w.node.me()));
+            let newer = rejoins(&w, &ann);
+            let frames = the_add(&w, &mut ann, &newer);
+            for frame in [&old_message, &removal].into_iter().chain(&frames[1..]) {
+                assert_eq!(take(&w, frame), 0, "{what}: acked before the Welcome");
+            }
+
+            let (first, second) = if older_first {
+                (&older_welcome, &frames[0])
+            } else {
+                (&frames[0], &older_welcome)
+            };
+            if replayed {
+                let points = w.node.failpoints_for_tests();
+                points
+                    .arm("welcome.after_core", crate::platform::Action::Error, 1)
+                    .unwrap();
+                w.node.route_env(&first["env"]).await.unwrap_err();
+                w.node.replay_journal().await.unwrap();
+                assert!(working(&w, &ann), "{what}: joined by the older one");
+            } else {
+                take(&w, first);
+            }
+            take(&w, second);
+            all_arrived(&w, &ann, &what);
+            assert!(ann.in_step(&w), "{what}");
+            assert!(!w.node.any_parked(), "{what}");
+            assert_eq!(join_of(&w, &newer)[0][0], text("joined"), "{what}");
+            let failed = usize::from(!older_first);
+            assert_eq!(events(&w.node, "join_failed").len(), failed, "{what}");
+            assert_eq!(events(&w.node, "out_of_sync").len(), 0, "{what}");
+            // Delivered again, all of it is only acked.
+            for frame in frames
+                .iter()
+                .chain([&older_welcome, &old_message, &removal])
+            {
+                assert_eq!(take(&w, frame), 1, "{what}");
+            }
+            all_arrived(&w, &ann, &what);
+        }
+    }
+}
