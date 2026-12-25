@@ -719,6 +719,7 @@ fn failed_reason<'a>(e: &CoreError, kind: &'a str) -> &'a str {
         CoreError::RejoinMismatch("group_id") => "rejoin mismatch: group_id",
         CoreError::RejoinMismatch("created_by") => "rejoin mismatch: created_by",
         CoreError::RejoinMismatch("inviter") => "rejoin mismatch: inviter",
+        CoreError::RejoinMismatch("epoch") => "rejoin mismatch: epoch",
         _ => kind,
     }
 }
@@ -749,7 +750,57 @@ pub(crate) fn rejoin_target(tx: &dyn Tx, invite_id: &str) -> Result<Option<Rejoi
         created_by: text("created_by")?.to_owned(),
         roster,
         in_use,
+        joined_at: match target.get(JOINED_AT) {
+            None => None,
+            Some(at) => Some(at.as_u64().ok_or_else(corrupt)?),
+        },
     }))
+}
+
+/// In a pending rejoin's target: the epoch of a join of its group recorded
+/// since it was accepted.
+const JOINED_AT: &str = "joined_at";
+
+/// The pending joins that rejoin `group_id`, but the one through `invite_id`:
+/// their targets, by kv key. One that doesn't read is left out: it fails its
+/// own join.
+pub(crate) fn other_rejoins(
+    tx: &dyn Tx,
+    group_id: &str,
+    invite_id: Option<&str>,
+) -> Result<Vec<(String, Value)>, StorageError> {
+    let mut others = Vec::new();
+    for join in invites::pending_joins(tx)? {
+        if Some(join.invite_id.as_str()) == invite_id {
+            continue;
+        }
+        let key = format!("{REJOIN_KEY}/{}", join.invite_id);
+        let target = kv::get(tx, &key)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        if let Some(target) = target
+            && target.get("group_id").and_then(Value::as_str) == Some(group_id)
+        {
+            others.push((key, target));
+        }
+    }
+    Ok(others)
+}
+
+/// This instance joined the group of these [`other_rejoins`] at `epoch`: they
+/// take only a newer Welcome from now on (SPEC §9.1). In the transaction that
+/// records the join.
+pub(crate) fn outdate(
+    tx: &mut dyn Tx,
+    others: &[(String, Value)],
+    epoch: i64,
+) -> Result<(), StorageError> {
+    let epoch = u64::try_from(epoch).unwrap_or(0);
+    for (key, target) in others {
+        let mut target = target.clone();
+        let before = target.get(JOINED_AT).and_then(Value::as_u64);
+        target[JOINED_AT] = epoch.max(before.unwrap_or(0)).into();
+        kv::set(tx, key, &target.to_string())?;
+    }
+    Ok(())
 }
 
 /// A stored value as the Python's `str()` spells it: a string as it is,
@@ -846,6 +897,15 @@ fn join_once<H: JoinerHost + ?Sized>(
             t.stored(&mut |tx| add_joined_group(tx, &joined, &adapter, now, None))?;
             None
         };
+        let mut others = Vec::new();
+        t.stored(&mut |tx| {
+            others = other_rejoins(tx, group_id, Some(invite_id))?;
+            Ok(())
+        })?;
+        if !others.is_empty() {
+            let epoch = host.group_epoch(gid).map_err(core)?;
+            t.stored(&mut |tx| outdate(tx, &others, epoch))?;
+        }
         t.refresh(group_id)?;
         let (me, fallback) = (host.me(), host.display_name());
         t.stored(&mut |tx| {

@@ -2372,3 +2372,73 @@ async fn a_join_not_recorded_yet_counts_for_the_other_welcome() {
         assert_eq!(join_of(&w, listed)[0][0], text("joined"));
     }
 }
+
+/// Once the newer rejoin is recorded, what becomes of the group since makes no
+/// difference: the older Welcome is refused also while the group is out of
+/// sync again (a relay can bring that about), or the node was removed from it
+/// or left it, or the join was recorded only as failed. A rejoin accepted
+/// after that joins. Regression: the group went back to the older epoch, shown
+/// active and in sync.
+#[tokio::test]
+async fn an_older_rejoins_welcome_is_refused_whatever_became_of_the_group() {
+    use crate::inbound::Frames as _;
+
+    let set = |w: &World, what: &str| {
+        let sql = format!("UPDATE groups SET {what}");
+        w.node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+    };
+    for case in ["out of sync", "removed", "left", "recorded as failed"] {
+        let w = world();
+        let (mut ann, [(older, late), (_, first)]) = two_rejoins(&w).await;
+        if case == "recorded as failed" {
+            let points = w.node.failpoints_for_tests();
+            points
+                .arm("welcome.after_core", crate::platform::Action::Error, 1)
+                .unwrap();
+            w.node.route_env(&first).await.unwrap_err();
+            record_only_failed(&w, &first);
+            w.node.replay_journal().await.unwrap();
+            assert_eq!(journal_pending(&w.node), 0);
+        } else {
+            w.node.route_env(&first).await.unwrap();
+            assert!(working(&w, &ann) && ann.in_step(&w));
+        }
+        match case {
+            "out of sync" => {
+                let lost = json!({"t": "queue_overflow", "group_id": ann.group_id(),
+                    "msg_id": named_id("o-1"), "epoch": ann.group.epoch(), "lost": "handshake"});
+                w.node.dispatch(&lost).await.unwrap();
+            }
+            "removed" => {
+                let removal = ann.remove(&w.node.me());
+                w.node.route_env(&removal).await.unwrap();
+            }
+            "left" => set(&w, "status = 'left'"),
+            _ => {}
+        }
+        let before = shown(&w, &ann.group_id());
+        assert_ne!(
+            before,
+            [[text("active"), SqlValue::Integer(0)]],
+            "{case}: may be rejoined"
+        );
+        w.node.route_env(&late).await.unwrap();
+        assert_eq!(shown(&w, &ann.group_id()), before, "{case}");
+        assert_eq!(join_of(&w, &older)[0][0], text("failed"), "{case}");
+        assert_eq!(
+            events(&w.node, "join_failed"),
+            [json!({"invite_id": older.secret().id_b64(), "reason": "rejoin mismatch: epoch"})],
+            "{case}"
+        );
+
+        if case != "removed" {
+            ann.remove(&w.node.me());
+        }
+        let again = ann.invite();
+        pending(&w, &again, "Trip");
+        rejoining(&w, &ann, &again);
+        let wrapped = ann.welcome(&w, &again);
+        w.node.route_env(&ann.env("w-4", &wrapped)).await.unwrap();
+        assert!(working(&w, &ann) && ann.in_step(&w), "{case}: a real one");
+    }
+}

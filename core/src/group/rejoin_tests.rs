@@ -111,6 +111,7 @@ impl World {
                 self.b.instance().identity().to_owned(),
             ],
             in_use: false,
+            joined_at: None,
         }
     }
 
@@ -461,40 +462,55 @@ fn a_rejoin_never_replaces_a_group_in_use() {
     w.untouched();
 }
 
+/// Two Welcomes to rejoin G, B removed before each: the older, the newer, and
+/// the epoch of the older one.
+fn two_rejoins(w: &mut World) -> (Welcomed, Welcomed, u64) {
+    let older = invite(&w.a, &mut w.ga, &w.b, "g");
+    let between = w.ga.epoch();
+    let me = w.b.instance().identity().to_owned();
+    let out = w.ga.remove(&w.a, &me).unwrap();
+    w.ga.confirm_pending_commit(&w.a, &out.msg_id).unwrap();
+    let newer = invite(&w.a, &mut w.ga, &w.b, "g");
+    (older, newer, between)
+}
+
 #[test]
 fn an_older_welcome_never_undoes_a_join_that_isnt_recorded_yet() {
-    // Two rejoins; the caller hasn't consumed the entry of the one it joined
-    // by, so it can't say that the group is in use.
-    for (older_first, consumed) in [(false, false), (true, false), (false, true)] {
+    // The caller hasn't consumed the entry of the Welcome it joined by, so it
+    // can't say that the group is in use, or at which epoch it joined.
+    for older_first in [false, true] {
         let mut w = out_of_sync();
-        let older = invite(&w.a, &mut w.ga, &w.b, "g");
-        let between = w.ga.epoch();
-        let me = w.b.instance().identity().to_owned();
-        let out = w.ga.remove(&w.a, &me).unwrap();
-        w.ga.confirm_pending_commit(&w.a, &out.msg_id).unwrap();
-        let newer = invite(&w.a, &mut w.ga, &w.b, "g");
-        let rejoin = w.rejoin();
+        let (older, newer, _) = two_rejoins(&mut w);
         let (first, second) = if older_first {
             (&older, &newer)
         } else {
             (&newer, &older)
         };
-        w.join(first, "first", Some(&rejoin)).unwrap();
-        if consumed {
-            // Recorded: the caller knows, and here it says out of sync again.
-            assert!(w.b.journal_consume(None, "first").unwrap());
-        }
-        let joined = w.join(second, "second", Some(&rejoin));
-        let held = w.b.load_group(&w.gid).unwrap().unwrap().epoch();
+        w.join(first, "first", Some(&w.rejoin())).unwrap();
+        let joined = w.join(second, "second", Some(&w.rejoin()));
         if older_first {
             joined.unwrap();
-            assert_eq!(held, w.ga.epoch());
-        } else if consumed {
-            joined.unwrap();
-            assert_eq!(held, between);
         } else {
             assert_eq!(joined.unwrap_err(), Error::GroupIdInUse);
-            assert_eq!(held, w.ga.epoch());
         }
+        let held = w.b.load_group(&w.gid).unwrap().unwrap();
+        assert_eq!(held.epoch(), w.ga.epoch());
     }
+}
+
+#[test]
+fn a_rejoin_is_newer_than_the_join_recorded_since_it_was_asked_for() {
+    // B joined at the older one's epoch and lost the group again since: that
+    // Welcome is no rejoin any more, the newer one is.
+    let mut w = out_of_sync();
+    let (older, newer, between) = two_rejoins(&mut w);
+    let rejoin = Rejoin {
+        joined_at: Some(between),
+        ..w.rejoin()
+    };
+    let refused = w.join(&older, "older", Some(&rejoin));
+    assert_eq!(refused.unwrap_err(), Error::RejoinMismatch("epoch"));
+    w.untouched();
+    let joined = w.join(&newer, "newer", Some(&rejoin)).unwrap();
+    assert_eq!(joined.value.epoch(), w.ga.epoch());
 }

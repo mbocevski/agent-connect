@@ -129,6 +129,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             t.emit(Some(group_id), "out_of_sync", None, &data)?;
         }
         t.stored(|tx| store::kv::set(tx, &format!("{MEMBERS_UNTOLD}/{group_id}"), "1"))?;
+        let others = t.stored(|tx| welcome::other_rejoins(tx, group_id, invite_id))?;
+        if !others.is_empty() {
+            let gid = b64_decode(group_id, "group_id").map_err(|_| storage("group_id"))?;
+            let (_, _, epoch) = self.core_joined(&gid);
+            t.stored(|tx| welcome::outdate(tx, &others, epoch))?;
+        }
         if let Some(invite_id) = invite_id {
             t.join_over(invite_id, group_id)?;
         }

@@ -854,7 +854,8 @@ impl<S: Store> Client<S> {
     /// `known` lists every group id the caller knows: a Welcome for one of
     /// them is refused ([`Error::GroupIdInUse`]), since another group may
     /// reuse the id, unless it is `rejoin`. With `rejoin`, the Welcome must
-    /// be for that group and that creator ([`Error::RejoinMismatch`]), the
+    /// be for that group and that creator ([`Error::RejoinMismatch`]), be
+    /// newer than [`Rejoin::joined_at`], the
     /// group not in use ([`Rejoin::in_use`], and nor may a join of it whose
     /// journal entry is still pending be as new as this one), and any state
     /// held for it is deleted and replaced in the join's own
@@ -1107,6 +1108,10 @@ impl<S: Store> Client<S> {
         if !rejoin.roster.iter().any(|m| m == inviter) {
             return Err(Error::RejoinMismatch("inviter"));
         }
+        // Not the epoch held: on a fork, that can be ahead of the group's.
+        if rejoin.joined_at.is_some_and(|at| epoch.as_u64() <= at) {
+            return Err(Error::RejoinMismatch("epoch"));
+        }
         if let Some(mut old) = MlsGroup::load(self.provider.storage(), gid).map_err(storage)? {
             // Joined by another Welcome that the caller hasn't recorded yet,
             // so it can't know: an older Welcome mustn't undo that one.
@@ -1266,6 +1271,11 @@ pub struct Rejoin {
     /// earlier Welcome: a rejoin never replaces such a group, so this one is
     /// refused ([`Error::GroupIdInUse`]).
     pub in_use: bool,
+    /// The epoch of a join of the group that the caller recorded after its
+    /// human asked for this rejoin, if there was one. A Welcome that isn't
+    /// newer is refused ([`Error::RejoinMismatch`]), whatever became of the
+    /// group since: a real rejoin follows a removal, so it is newer.
+    pub joined_at: Option<u64>,
 }
 
 /// What a Welcome is joined under and checked against.
