@@ -8,8 +8,12 @@ import asyncio
 import json
 import os
 import secrets
+import select
+import signal
+import socket
 import subprocess
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any, cast, override
@@ -23,7 +27,7 @@ import agentconnect.mcp.server as server_module
 import agentconnect.mcp.tools as tools_module
 import agentconnect_core as ac
 from agentconnect.cli import app
-from agentconnect.clock import FakeClock
+from agentconnect.clock import DEFAULT_FAKE_START, FakeClock
 from agentconnect.config import Config, ConfigError, ConfigSource, config_from_tables
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirLock
@@ -36,7 +40,13 @@ from agentconnect.mcp.backend import (
     Pulled,
     segment,
 )
-from agentconnect.mcp.server import LineReader, call_tool, mcp_tools
+from agentconnect.mcp.server import (
+    ANSWER_SECS,
+    LineReader,
+    McpServer,
+    call_tool,
+    mcp_tools,
+)
 from agentconnect.mcp.session import REPEATABLE, Session
 from agentconnect.mcp.tools import BY_NAME, TOOLS, check_args, message_view
 from agentconnect.payloads import LEASE_SECS
@@ -595,6 +605,27 @@ async def test_a_line_that_is_too_long_ends_a_file_too(
         assert [line async for line in reader] == ["{}\n"]
 
 
+async def test_a_close_ends_a_read_that_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An input the loop can't watch may be a device whose reads wait: the
+    stop doesn't wait for one."""
+    monkeypatch.setattr(server_module, "_watchable", lambda _fd: False)
+    r, w = os.pipe()
+    reader = LineReader(r)
+    await reader.open()
+    os.write(w, b'{"a": 1}\n{"b"')
+    lines = aiter(reader)
+    assert json.loads(await anext(lines)) == {"a": 1}
+    reading = asyncio.ensure_future(anext(lines, None))
+    await asyncio.sleep(0)  # one turn: the read starts
+    reader.close()
+    assert await asyncio.wait_for(reading, 5) is None
+    os.close(w)  # which ends the read in its thread
+    for thread in threading.enumerate():
+        if thread.name == "mcp-input":
+            await asyncio.to_thread(thread.join, 5)
+    os.close(r)
+
+
 def claim_with(kind: str, tmp_path: Path) -> ToolError:
     """What ``claim_stdio`` says about a standard input that can't be read."""
     saved = os.dup(0)
@@ -624,6 +655,45 @@ def test_an_input_that_cannot_be_read_is_refused(kind: str, tmp_path: Path) -> N
     assert os.path.samestat(os.fstat(1), before)
 
 
+CLAIM = """
+import os
+from agentconnect.mcp import ToolError, claim_stdio
+try:
+    fds = claim_stdio()
+except ToolError as e:
+    os._exit(3 if e.code == "no_output" else 4)
+os.write(fds.stdout, os.read(fds.stdin, 5) + bytes([fds.stdin, fds.stdout]))
+os.write(1, b"stray")
+"""
+
+
+def claimed(redirect: str, stderr: int) -> subprocess.CompletedProcess[bytes]:
+    """``claim_stdio`` in a process of its own, some of whose descriptors are
+    closed: it echoes five bytes from the input to the output."""
+    argv = ["sh", "-c", f'exec "$0" -c "$1" {redirect}', sys.executable, CLAIM]
+    return subprocess.run(
+        argv, input=b"hello", stdout=subprocess.PIPE, stderr=stderr, timeout=30, check=False
+    )
+
+
+@pytest.mark.timeout(60)
+def test_the_claimed_descriptors_are_the_clients() -> None:
+    """Also with a closed stderr, whose number a copy would take."""
+    for redirect in ("", "2>&-"):
+        done = claimed(redirect, subprocess.PIPE)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout[:5] == b"hello"
+        assert min(done.stdout[5:]) > 2
+        assert len(done.stdout) == 7  # nothing stray in the channel
+    assert claimed("", subprocess.PIPE).stderr == b"stray"
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("redirect", [">&-", "1</dev/null"])
+def test_an_output_that_cannot_be_written_is_refused(redirect: str) -> None:
+    assert claimed(redirect, subprocess.PIPE).returncode == 3
+
+
 def test_claim_stdio_moves_fd_0_and_1_out_of_the_way() -> None:
     saved = os.dup(0), os.dup(1)
     try:
@@ -643,6 +713,243 @@ def test_claim_stdio_moves_fd_0_and_1_out_of_the_way() -> None:
 
 
 # -- the command --------------------------------------------------------------------------
+
+
+# -- how a session ends ---------------------------------------------------------------------
+
+
+def rpc(n: int, method: str, **params: Any) -> bytes:
+    return json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}).encode()
+
+
+def tool(n: int, name: str, /, **args: Any) -> bytes:
+    return rpc(n, "tools/call", name=f"agentconnect_{name}", arguments=args)
+
+
+HELLO = rpc(
+    0,
+    "initialize",
+    protocolVersion="2025-06-18",
+    capabilities={},
+    clientInfo={"name": "client", "version": "1"},
+)
+READY = b'{"jsonrpc": "2.0", "method": "notifications/initialized"}'
+
+
+class Client:
+    """A client of an :class:`McpServer` in this process, attached to an
+    owner that never answers what ``silent`` names."""
+
+    def __init__(self, data: Path, silent: str = "/none") -> None:
+        self.owner, self.silent = Owner(), silent
+        self.asked = asyncio.Event()  # the silent request arrived
+        self.dropped = asyncio.Event()  # and the server gave up on it
+        config = Config(relay_url="", relay_host="", data_dir=data)
+        self.clock = FakeClock()
+        stdin, self.stdin = os.pipe()
+        self.stdout, stdout = os.pipe()
+        self.fds = [stdin, stdout, self.stdout]
+        self.server = McpServer(
+            config, cast("Any", None), stdin=stdin, stdout=stdout, clock=self.clock
+        )
+        transport = httpx.MockTransport(self.answer)
+        self.server.session = Session(config, self.clock, transport=transport)
+        self.running = asyncio.ensure_future(self.server.run())
+
+    async def answer(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == self.silent:
+            self.asked.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.dropped.set()
+        return self.owner.handle(request)
+
+    def say(self, *lines: bytes) -> None:
+        os.write(self.stdin, b"".join(line + b"\n" for line in (HELLO, READY, *lines)))
+
+    def hang_up(self) -> None:
+        os.close(self.stdin)
+
+    async def greeted(self) -> None:
+        """Until the first answer is written. Writes take real time, which a
+        clock moved meanwhile would take for a client that doesn't read."""
+        for _ in range(1_000_000):
+            readable = select.select([self.stdout], [], [], 0)[0]
+            if readable and self.server._output._writing is None:
+                return
+            await asyncio.sleep(0)
+
+    async def time_passes(self) -> None:
+        """Until the server has ended or given up on the silent request, a
+        tenth of a second at a time."""
+        while not self.running.done() and not self.dropped.is_set():
+            self.clock.advance(0.1)
+            await asyncio.sleep(0)
+
+    def answers(self) -> dict[Any, dict[str, Any]]:
+        lines = os.read(self.stdout, 1 << 20).decode().removesuffix("\n").split("\n")
+        return {a["id"]: a for a in map(json.loads, lines)}
+
+    def close(self) -> None:
+        for fd in self.fds:
+            os.close(fd)
+
+
+def refusal(answer: dict[str, Any]) -> dict[str, Any]:
+    assert answer["result"]["isError"]
+    return answer["result"]["structuredContent"]["error"]
+
+
+async def test_what_was_asked_before_the_input_ended_is_answered(owned: Path) -> None:
+    client = Client(owned)
+    client.say(rpc(1, "ping"), tool(2, "groups"), tool(3, "leave", group="g1"))
+    client.hang_up()
+    await client.running
+    answers = client.answers()
+    client.close()
+    assert answers.keys() == {0, 1, 2, 3}
+    assert not [a for a in answers.values() if "error" in a]
+    assert not answers[3]["result"]["isError"]
+
+
+async def test_a_wait_does_not_hold_up_the_end(owned: Path) -> None:
+    client = Client(owned, "/v0/deliveries")
+    client.say(tool(1, "wait", timeout_s=30))
+    await client.asked.wait()
+    client.hang_up()
+    await client.running  # with a clock that stands still
+    answers = client.answers()
+    client.close()
+    assert refusal(answers[1])["code"] == "not_running"
+
+
+async def test_a_wait_read_with_the_end_of_the_input_is_not_begun(owned: Path) -> None:
+    client = Client(owned, "/v0/deliveries")
+    client.say(tool(1, "wait", timeout_s=30))
+    client.hang_up()
+    await client.running
+    answers = client.answers()
+    client.close()
+    assert refusal(answers[1])["code"] == "not_running"
+
+
+@pytest.mark.parametrize(
+    ("silent", "call", "code"),
+    [
+        ("/v0/groups", tool(1, "create_group", purpose="Ops"), "interrupted"),
+        ("/v0/groups", tool(1, "groups"), "not_running"),
+    ],
+)
+async def test_a_call_past_the_limit_says_whether_it_may_have_happened(
+    owned: Path, silent: str, call: bytes, code: str
+) -> None:
+    client = Client(owned, silent)
+    client.say(call)
+    await client.asked.wait()
+    await client.greeted()
+    client.hang_up()
+    await client.time_passes()
+    took = client.clock.now() - DEFAULT_FAKE_START
+    await client.running
+    answers = client.answers()
+    client.close()
+    assert refusal(answers[1])["code"] == code
+    assert took.total_seconds() >= ANSWER_SECS
+
+
+async def test_a_call_the_client_cancelled_is_not_waited_for(owned: Path) -> None:
+    client = Client(owned, "/v0/groups")
+    client.say(tool(1, "create_group", purpose="Ops"))
+    await client.asked.wait()
+    cancel = {"method": "notifications/cancelled", "params": {"requestId": 1}}
+    os.write(client.stdin, json.dumps({"jsonrpc": "2.0", **cancel}).encode() + b"\n")
+    client.hang_up()
+    await client.running
+    answers = client.answers()
+    client.close()
+    assert answers.keys() == {0}
+
+
+async def test_an_answer_with_a_line_separator_in_it_counts_as_written(owned: Path) -> None:
+    """U+2028 ends a line for ``str.splitlines``, but not in the protocol."""
+    client = Client(owned)
+    message = payload("message", {"parts": [{"text": "a\u2028b"}]}, msg_id="m1")
+    client.owner.deliveries = [[{"delivery_id": "1", "message": message}]]
+    client.say(tool(1, "wait", timeout_s=0))
+    client.hang_up()
+    await client.running  # with a clock that stands still
+    answers = client.answers()
+    client.close()
+    assert not answers[1]["result"]["isError"]
+    assert client.owner.acks == [["1"]]
+
+
+async def test_a_signal_ends_the_wait_for_the_answers(owned: Path) -> None:
+    client = Client(owned, "/v0/groups")
+    client.say(tool(1, "create_group", purpose="Ops"))
+    await client.asked.wait()
+    client.hang_up()
+    for _ in range(50):  # the server is waiting for the call by now
+        await asyncio.sleep(0)
+    client.server.stop()
+    await client.running
+    client.close()
+
+
+#: Their answers are more than a pipe holds.
+MANY = [rpc(n, "tools/list") for n in range(1, 13)]
+
+
+async def test_a_full_output_that_does_not_block_is_not_a_closed_one(owned: Path) -> None:
+    """One socket for both ways: asyncio makes the input non-blocking, and the
+    output with it. The client is only slow to read."""
+    ours, servers = socket.socketpair()
+    servers.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)  # less than an answer
+    config = Config(relay_url="", relay_host="", data_dir=owned)
+    out = os.dup(servers.fileno())
+    server = McpServer(
+        config, cast("Any", None), stdin=servers.fileno(), stdout=out, clock=FakeClock()
+    )
+    server.session = session_for(owned, Owner())
+    running = asyncio.ensure_future(server.run())
+    ours.sendall(b"".join(line + b"\n" for line in (HELLO, READY, *MANY)))
+    full = 0
+    for _ in range(100_000):  # until the server's end has been full for a while
+        writing = server._output._writing is not None
+        full += writing and not select.select([], [out], [], 0)[1]
+        if full > 500 or running.done():
+            break
+        await asyncio.sleep(0)
+    assert not os.get_blocking(out)
+    answers = b""
+    while answers.count(b"\n") < 1 + len(MANY):
+        answers += await asyncio.wait_for(asyncio.to_thread(ours.recv, 1 << 16), 5)
+    ours.shutdown(socket.SHUT_WR)
+    await running
+    assert all("result" in json.loads(line) for line in answers.splitlines())
+    os.close(out)
+    ours.close()
+    servers.close()
+
+
+@pytest.mark.parametrize("last", [[], [b'{"id": 99, "method": 5}'] * 3])
+async def test_a_client_that_no_longer_reads_does_not_hold_up_the_end(
+    owned: Path, last: list[bytes]
+) -> None:
+    """Also when its last requests are malformed: the SDK answers those before
+    it reads on, so it doesn't come to the end of the input."""
+    client = Client(owned)
+    client.say(*MANY, *last)
+    for _ in range(100_000):  # until the pipe is full
+        if not select.select([], [client.fds[1]], [], 0)[1]:
+            break
+        await asyncio.sleep(0)
+    client.hang_up()
+    await client.time_passes()
+    client.close()  # which ends the write in its thread
+    await client.running
+    assert client.server.session.backend is None  # closed
 
 
 @pytest.fixture
@@ -672,15 +979,19 @@ def test_the_command_runs_a_session_until_stdin_ends(command: list[str], tmp_pat
     DataDirLock(tmp_path / "data").release()  # released
 
 
-def start_mcp(tmp_path: Path, stdin: int) -> subprocess.Popen[bytes]:
+def start_mcp(
+    tmp_path: Path, stdin: int, *more: str, redirect: str = "", before: str = ""
+) -> subprocess.Popen[bytes]:
     """The real command on the data directory ``data``, with a file keystore
-    and a relay that can't be reached."""
+    and a relay that can't be reached. ``before`` runs in it first."""
     toml = tmp_path / "mcp.toml"
     toml.write_text(
         '[relay]\nurl = "ws://127.0.0.1:9/"\n[daemon]\nkeystore = "file"\n', encoding="utf-8"
     )
     argv = [sys.executable, "-c", "from agentconnect.cli import app; app()", "mcp"]
-    argv += ["--data-dir", str(tmp_path / "data"), "--config", str(toml)]
+    argv += ["--data-dir", str(tmp_path / "data"), "--config", str(toml), *more]
+    argv[2] = f"{before}\n{argv[2]}"
+    argv = ["sh", "-c", f'exec "$@" {redirect}', "sh", *argv]
     env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
     pipe = subprocess.PIPE
     return subprocess.Popen(argv, stdin=stdin, stdout=pipe, stderr=pipe, env=env)
@@ -738,6 +1049,43 @@ def test_the_command_refuses_an_input_it_cannot_read(tmp_path: Path) -> None:
     assert not (tmp_path / "data").exists()
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("log_file", [False, True])
+@pytest.mark.parametrize("redirect", [">&-", "1</dev/null"])
+def test_the_command_refuses_an_output_it_cannot_write(
+    tmp_path: Path, redirect: str, log_file: bool
+) -> None:
+    """A closed one's number would go to the next file that is opened: the
+    client's input, or the log."""
+    log = tmp_path / "mcp.log"
+    more = ("--log-file", str(log)) if log_file else ()
+    code, err = ended(start_mcp(tmp_path, subprocess.DEVNULL, *more, redirect=redirect))
+    assert code == 2, err
+    assert "refusing to start: " in err
+    assert "needs an MCP client on its standard output" in err
+    assert "Traceback" not in err
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_a_signal_ends_the_command_while_its_input_waits(tmp_path: Path, sig: int) -> None:
+    """The input is one the loop can't watch and whose reads wait, as some
+    devices are (here a pipe that the server takes for one)."""
+    unwatched = "import agentconnect.mcp.server as s; s._watchable = lambda fd: False"
+    server = start_mcp(tmp_path, subprocess.PIPE, before=unwatched)
+    try:
+        assert server.stderr is not None
+        assert any(b'"mcp_session"' in line for line in server.stderr)
+        server.send_signal(sig)
+        assert server.wait(20) == 0  # its input is still open
+    finally:
+        _, err = ended(server)
+    assert "Traceback" not in err
+    assert "Fatal" not in err
+    DataDirLock(tmp_path / "data").release()  # released
+
+
 def test_a_relay_that_cant_be_reached_is_on_stderr(tmp_path: Path) -> None:
     """The server as a client starts it: whoever reads its stderr sees that
     the relay link is down and is tried again, with no URL in the line."""
@@ -772,6 +1120,63 @@ def test_a_relay_that_cant_be_reached_is_on_stderr(tmp_path: Path) -> None:
 
 
 #: ``agentconnect mcp`` whose log is still behind when its node has stopped.
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("source", ["pipe", "file"])
+def test_the_command_answers_before_it_ends(tmp_path: Path, source: str) -> None:
+    """``echo '...' | agentconnect mcp``, and the same from a file."""
+    asked = tmp_path / "requests"
+    asked.write_bytes(rpc(1, "ping") + b"\n")
+    with asked.open("rb") as file:
+        server = start_mcp(tmp_path, file.fileno() if source == "file" else subprocess.PIPE)
+    try:
+        given = asked.read_bytes() if source == "pipe" else None
+        out, err = server.communicate(given, timeout=30)
+    finally:
+        server.kill()
+    assert server.returncode == 0, err
+    assert json.loads(out) == {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+
+@pytest.mark.timeout(60)
+def test_a_signal_ends_the_command_whose_client_no_longer_reads(tmp_path: Path) -> None:
+    server = start_mcp(tmp_path, subprocess.PIPE)
+    try:
+        assert server.stdin is not None
+        assert server.stdout is not None
+        server.stdin.write(b"\n".join([HELLO, READY, *MANY, b""]))
+        server.stdin.flush()
+        server.stdout.read(1)  # the answers have begun; the client reads no more
+        server.send_signal(signal.SIGTERM)
+        assert server.wait(20) == 0
+    finally:
+        server.kill()
+        _, err = server.communicate()
+    assert b"Traceback" not in err
+    DataDirLock(tmp_path / "data").release()  # released
+
+
+@pytest.mark.timeout(60)
+def test_the_command_ends_when_its_output_is_closed(tmp_path: Path) -> None:
+    server = start_mcp(tmp_path, subprocess.PIPE)
+    try:
+        assert server.stdin is not None
+        assert server.stdout is not None
+        assert server.stderr is not None
+        server.stdout.close()
+        server.stdin.write(rpc(1, "ping") + b"\n")
+        server.stdin.flush()  # and it stays open
+        err = server.stderr.read()
+        assert server.wait(20) == 0
+    finally:
+        server.kill()
+        server.wait()
+        server.stdin.close()
+        server.stderr.close()
+    assert b"Traceback" not in err
+    assert b'"mcp_output_closed"' in err
+    DataDirLock(tmp_path / "data").release()  # released
+
+
 SLOW_LOG = """
 import time
 from agentconnect import log

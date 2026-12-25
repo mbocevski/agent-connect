@@ -327,8 +327,19 @@ what to do, and [cli.md](../cli.md#a-start-the-keystore-refuses) lists the cases
 
 The server stops on stdin EOF (the agent tool ended the session) or SIGTERM
 or SIGINT. An input that has already ended, such as `/dev/null`, ends the
-server at once with exit code 0. One that can't be read at all is refused with
-exit code 2: the server needs an MCP client on its standard input. When the
+server at once with exit code 0. An input that can't be read at all, and an
+output that is closed or can't be written to, are refused with exit code 2: the
+server needs an MCP client on both.
+
+At the end of the input the server first answers the requests it has read, so
+`agentconnect mcp < requests` works. They have 5 seconds. A call that takes
+longer gets an error: `interrupted` if it changes something, as it may or may
+not have happened, and `not_running` if it only looks something up.
+`agentconnect_wait` doesn't wait any more then: it gets `not_running` at once,
+unless its `timeout_s` is 0. A signal doesn't wait for the answers.
+
+A client that no longer reads the output doesn't keep the server from
+stopping, and one that closes it ends the server. When the
 server stops, tool calls in flight are cancelled, queued sends get up to 3
 seconds to go out while the relay is connected, and the lock is released.
 What didn't go out stays in the encrypted outbox for the next session.

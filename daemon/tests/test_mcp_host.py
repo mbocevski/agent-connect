@@ -535,6 +535,7 @@ def test_the_process_ends_cleanly_with_calls_in_flight(tmp_path: Path, ends: str
         ) as proc:
             assert proc.stdin is not None
             assert proc.stdout is not None
+            assert proc.stderr is not None
             proc.stdin.write(line("initialize", hello, 0) + line("notifications/initialized", {}))
             proc.stdin.write(call(1, "create_group", purpose="Busy"))
             proc.stdin.flush()
@@ -546,13 +547,29 @@ def test_the_process_ends_cleanly_with_calls_in_flight(tmp_path: Path, ends: str
             proc.stdin.write("".join(busy))
             proc.stdin.flush()
             first = proc.stdout.readline()
-            if ends != "eof":
+            if ends == "eof":
+                proc.stdin.close()
+            else:
                 proc.send_signal(signal.Signals[ends])
-            out, err = proc.communicate(timeout=20)
+            # Not communicate(): it skips what readline() has buffered.
+            out, err = proc.stdout.read(), proc.stderr.read()
+            proc.wait(20)
         assert proc.returncode == 0, err
         answers = [json.loads(answer) for answer in [first, *out.splitlines()]]
-        # The wait at least was in flight until the end, which cut it off.
-        assert 2 not in {answer["id"] for answer in answers if "result" in answer}
+        # The wait at least was in flight until the end, which cut it off. An
+        # input that ends leaves nothing without an answer, a signal does.
+        results = {answer["id"]: answer["result"] for answer in answers if "result" in answer}
+        if ends == "eof":
+            assert results.keys() == set(range(2, 143))
+            refused = {
+                n: r["structuredContent"]["error"]["code"]
+                for n, r in results.items()
+                if r["isError"]
+            }
+            assert refused.pop(2) == "not_running"
+            assert set(refused.values()) <= {"rate_limited"}  # of the sends
+        else:
+            assert 2 not in results
         DataDirLock(data).release()
 
 

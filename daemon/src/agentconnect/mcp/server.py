@@ -3,8 +3,9 @@
 It hosts the runtime in this process or attaches to the one that holds the
 data directory (:mod:`agentconnect.mcp.session`), answers ``tools/list``
 and ``tools/call`` with :mod:`agentconnect.mcp.tools`, and stops on stdin
-EOF (the agent tool ended the session) or SIGTERM/SIGINT. Stopping ends the
-tool calls in flight, gives queued sends the runtime's bounded flush and
+EOF (the agent tool ended the session) or SIGTERM/SIGINT. At EOF the requests
+it has read get their answers first, within a limit (:class:`Requests`).
+Stopping ends the tool calls in flight, gives queued sends the runtime's bounded flush and
 releases the lock (:meth:`agentconnect.mcp.backend.HostBackend.close`).
 
 stdout carries MCP only: the CLI moves the process's stdout to stderr before
@@ -17,16 +18,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
-import io
 import json
 import os
+import select
 import signal
 import stat
+import threading
 import tomllib
-from collections.abc import AsyncIterator, Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, override
 
 import anyio
 from mcp import types
@@ -35,7 +38,7 @@ from mcp.server.stdio import stdio_server
 
 from agentconnect import __version__, log
 from agentconnect.config import AGENT_NAME, ConfigSource, load_source, named_data_dir
-from agentconnect.mcp.backend import ToolError
+from agentconnect.mcp.backend import INTERRUPTED, ToolError
 from agentconnect.mcp.session import Session, current_request
 from agentconnect.mcp.tools import BY_NAME, HUMAN_ONLY_NOTE, INSTRUCTIONS, TOOLS, Tool, call
 from agentconnect.runtime import (
@@ -52,8 +55,13 @@ LOG = log.get("agentconnect.mcp")
 SERVER_NAME = "agentconnect"
 DEFAULT_AGENT = "mcp"
 MAX_LINE = 4 << 20  # bytes of one JSON-RPC message from the client
+ANSWER_SECS = 5.0  # for the calls still open when the input ends (docs/adapters/mcp.md)
+WRITE_SECS = 1.0  # for the last answers of a server that is stopping
+READ_SIZE = 64 << 10  # bytes of one read of an input the loop can't watch
 SIGNALS = (signal.SIGINT, signal.SIGTERM)
 UNENCODABLE = "the result holds text that can't be written as UTF-8"
+ENDED = "the client's input has ended and the server is stopping: nothing was done"
+WAIT_TOOL = "agentconnect_wait"
 
 
 def default_data_dir(agent: str, environ: Mapping[str, str]) -> Path:
@@ -209,7 +217,7 @@ async def call_tool(
             await session.abandon(request_id)
 
 
-def build_server(session: Session) -> Server[Any]:
+def build_server(session: Session, requests: Requests) -> Server[Any]:
     async def list_tools(
         _ctx: ServerRequestContext[Any], _params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
@@ -218,7 +226,10 @@ def build_server(session: Session) -> Server[Any]:
     async def on_call(
         ctx: ServerRequestContext[Any], params: types.CallToolRequestParams
     ) -> types.CallToolResult:
-        return await call_tool(session, params.name, params.arguments or {}, ctx.request_id)
+        args = params.arguments or {}
+        return await requests.call(
+            params.name, args, call_tool(session, params.name, args, ctx.request_id)
+        )
 
     return Server(
         SERVER_NAME,
@@ -239,28 +250,218 @@ def _msg_ids(message: dict[str, Any]) -> list[str]:
     return [str(m.get("msg_id")) for m in messages if isinstance(m, dict)]
 
 
-class Written:
-    """The server's stdout: once a response line is written and flushed,
-    the session hears of it, and acknowledges the batch of a wait whose
-    result that was (:meth:`Session.result_written`)."""
+class Requests:
+    """The client's requests that have no answer yet, so that the end of its
+    input doesn't lose them: :meth:`finish` waits for their answers.
 
-    def __init__(self, out: anyio.AsyncFile[str], session: Session) -> None:
-        self._out, self._session = out, session
-        self._lines: list[str] = []
+    A call still running after :data:`ANSWER_SECS` is ended with an error that
+    says whether it may have happened. A wait for messages is ended at once,
+    as it could take all of that time for nothing."""
+
+    def __init__(self, clock: Clock) -> None:
+        self._clock = clock
+        self._open: Counter[str] = Counter()  # by id: "7" and 7 are one to the SDK
+        self._calls: dict[anyio.CancelScope, bool] = {}  # whether it waits for messages
+        self._finishing = self._over = False
+        self._settled = asyncio.Event()
+
+    def read(self, line: str) -> None:
+        """The client sent ``line``."""
+        message = _message(line)
+        if message.get("method") == "notifications/cancelled":
+            params = message.get("params")
+            self._settle(params.get("requestId") if isinstance(params, dict) else None)
+        elif "method" in message and isinstance(message.get("id"), str | int):
+            self._open[str(message["id"])] += 1
+
+    def written(self, message: dict[str, Any]) -> None:
+        """``message`` went to the client."""
+        if "method" not in message:
+            self._settle(message.get("id"))
+
+    def _settle(self, request: object) -> None:
+        key = str(request)
+        if self._open[key] > 1:
+            self._open[key] -= 1
+        else:
+            del self._open[key]
+        if not self._open:
+            self._settled.set()
+
+    def stop(self) -> None:
+        """Wait for no answer any more."""
+        self._over = True
+        self._settled.set()
+
+    async def call(
+        self, name: str, args: Mapping[str, Any], result: Awaitable[types.CallToolResult]
+    ) -> types.CallToolResult:
+        """``result`` of a tool call, or the error for one that is ended."""
+        waits = name == WAIT_TOOL and args.get("timeout_s") != 0
+        with anyio.CancelScope() as scope:
+            self._calls[scope] = waits
+            if waits and self._finishing:
+                scope.cancel()
+            try:
+                return await result
+            finally:
+                del self._calls[scope]
+        tool = BY_NAME.get(name)
+        code, message = "interrupted", INTERRUPTED
+        if waits or tool is None or tool.read_only:
+            code, message = "not_running", ENDED
+        LOG.info("mcp_tool_ended", tool=name if tool is not None else "unknown", code=code)
+        return _result({"error": {"code": code, "message": message}}, error=True)
+
+    async def finish(self) -> None:
+        """The input has ended: until every request is answered, or the limit."""
+        self._finishing = True
+        self._end_calls(waits_only=True)
+        if not await self._answered(ANSWER_SECS):
+            self._end_calls(waits_only=False)
+            await self._answered(WRITE_SECS)
+
+    def _end_calls(self, *, waits_only: bool) -> None:
+        for scope, waits in list(self._calls.items()):
+            if waits or not waits_only:
+                scope.cancel()
+
+    async def _answered(self, limit: float) -> bool:
+        if not self._open or self._over:
+            return True
+        self._settled.clear()
+        settled = asyncio.ensure_future(self._settled.wait())
+        timer = asyncio.ensure_future(self._clock.sleep(limit, deadline=True))
+        try:
+            await asyncio.wait({settled, timer}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            settled.cancel()
+            timer.cancel()
+        return self._settled.is_set()
+
+
+def _message(line: str) -> dict[str, Any]:
+    """The JSON object in ``line``; an empty one for anything else."""
+    try:
+        message = json.loads(line)
+    except (ValueError, RecursionError):
+        return {}
+    return message if isinstance(message, dict) else {}
+
+
+class Output:
+    """The server's stdout, as the SDK's writer uses it. Once an answer is
+    written, ``written`` hears of it, and the session acknowledges the batch
+    of a wait whose result that was (:meth:`Session.result_written`).
+
+    A client may stop reading without closing its end, and then a write waits
+    for ever, also on a non-blocking descriptor: the output is one when the
+    client uses one socket or terminal for both ways, as asyncio makes the input
+    non-blocking. So each write runs in a daemon thread that nothing has to wait
+    for, and once the server is ending (:meth:`hurry`) it has a limit. After a
+    write that failed or ran out of time, :meth:`close`: nothing more is
+    written, and ``closed`` hears of it."""
+
+    def __init__(
+        self,
+        fd: int,
+        clock: Clock,
+        *,
+        written: Callable[[dict[str, Any]], None],
+        closed: Callable[[], None],
+    ) -> None:
+        self._fd, self._clock = fd, clock
+        self._written, self._on_close = written, closed
+        self._text = ""
+        self._limit: float | None = None
+        self._writing: asyncio.Future[bool] | None = None
+        self._timer: asyncio.Task[None] | None = None
+        self._closed = False
 
     async def write(self, text: str) -> None:
-        await self._out.write(text)
-        if self._session.awaiting_write():
-            self._lines.append(text)
+        self._text += text
 
     async def flush(self) -> None:
-        await self._out.flush()
-        lines, self._lines = self._lines, []
-        for line in lines:
-            with contextlib.suppress(ValueError):
-                message = json.loads(line)
-                if isinstance(message, dict) and "result" in message:
-                    self._session.result_written_soon(message.get("id"), _msg_ids(message))
+        text, self._text = self._text, ""
+        if self._closed or not await self._write(text.encode()):
+            return
+        for line in text.split("\n"):  # an answer may hold U+2028, as splitlines() ends one
+            self._written(_message(line))
+
+    def hurry(self, limit: float) -> None:
+        """From now on a write, also one under way, may take ``limit`` seconds."""
+        self._limit = limit
+        self._start_timer()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        LOG.warning("mcp_output_closed")
+        if self._writing is not None and not self._writing.done():
+            self._writing.set_result(False)
+        self._on_close()
+
+    def _start_timer(self) -> None:
+        self._stop_timer()
+        if self._limit is not None and self._writing is not None:
+            self._timer = asyncio.ensure_future(self._time_out(self._limit))
+
+    def _stop_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    async def _time_out(self, limit: float) -> None:
+        await self._clock.sleep(limit, deadline=True)
+        self.close()
+
+    async def _write(self, data: bytes) -> bool:
+        loop = asyncio.get_running_loop()
+        done = asyncio.Future[bool](loop=loop)
+        self._writing = done
+
+        def settle(ok: bool) -> None:
+            if done.done():  # closed meanwhile
+                return
+            done.set_result(ok)
+            if not ok:
+                self.close()
+
+        def write() -> None:
+            left, ok = memoryview(data), True
+            try:
+                while left:
+                    try:
+                        left = left[os.write(self._fd, left) :]
+                    except BlockingIOError:  # full
+                        select.select([], [self._fd], [])
+            except (OSError, ValueError):  # the client closed its end
+                ok = False
+            with contextlib.suppress(RuntimeError):  # the loop has ended
+                loop.call_soon_threadsafe(settle, ok)
+
+        threading.Thread(target=write, name="mcp-output", daemon=True).start()
+        self._start_timer()
+        try:
+            return await done
+        finally:
+            self._writing = None
+            self._stop_timer()
+
+
+class _InputProtocol(asyncio.StreamReaderProtocol):
+    """Tells ``ended`` that a pipe has ended, whether or not its last lines
+    have been read by then."""
+
+    def __init__(self, reader: asyncio.StreamReader, ended: Callable[[], None]) -> None:
+        super().__init__(reader)
+        self._ended = ended
+
+    @override
+    def connection_lost(self, exc: Exception | None) -> None:
+        super().connection_lost(exc)
+        self._ended()
 
 
 class LineReader:
@@ -268,28 +469,28 @@ class LineReader:
     from another task (a signal), which ends the iteration as EOF would.
 
     The event loop can't watch a file or the null device: epoll refuses them,
-    and asyncio only logs that. Those are read in a thread. A read of them
-    returns at once, so one that is under way doesn't hold up the stop."""
+    and asyncio only logs that. Those are read in threads
+    (:class:`ThreadedInput`)."""
 
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
+    def __init__(self, fd: int, ended: Callable[[], None] = lambda: None) -> None:
+        self._fd, self._ended = fd, ended
         self._reader = asyncio.StreamReader(limit=MAX_LINE)
         self._transport: asyncio.ReadTransport | None = None
-        self._file: io.BufferedReader | None = None
-        self._closed = False
+        self._unwatched: ThreadedInput | None = None
 
     async def open(self) -> None:
         if not _watchable(self._fd):
-            self._file = os.fdopen(self._fd, "rb", closefd=False)
+            self._unwatched = ThreadedInput(self._fd)
             return
         loop = asyncio.get_running_loop()
         pipe = os.fdopen(self._fd, "rb", buffering=0, closefd=False)
-        protocol = asyncio.StreamReaderProtocol(self._reader)
+        protocol = _InputProtocol(self._reader, self._ended)
         self._transport, _ = await loop.connect_read_pipe(lambda: protocol, pipe)
 
     def close(self) -> None:
         """End the input now: the server sees EOF and stops."""
-        self._closed = True
+        if self._unwatched is not None:
+            self._unwatched.close()
         if self._transport is not None:
             self._transport.close()
         self._reader.feed_eof()
@@ -311,13 +512,73 @@ class LineReader:
 
     async def _line(self) -> bytes:
         """The next line, or nothing at the end of the input."""
-        if self._file is None:
-            return await self._reader.readline()
-        line = b"" if self._closed else await asyncio.to_thread(self._file.readline, MAX_LINE + 1)
-        if len(line) > MAX_LINE:
+        source = self._reader if self._unwatched is None else self._unwatched
+        return await source.readline()
+
+
+class ThreadedInput:
+    """Lines from an input the event loop can't watch, one read at a time,
+    each in a thread of its own. A read of a file returns at once, but one of
+    a device may wait for ever. So nothing waits for the thread: :meth:`close`
+    ends the line that is being read, and a daemon thread doesn't keep the
+    process. It reads the descriptor itself, as a buffered file's lock, held
+    by such a thread, would abort the interpreter's exit."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._buffer = bytearray()
+        self._chunk: asyncio.Future[bytes] | None = None
+        self._ended = False
+
+    def close(self) -> None:
+        self._ended = True
+        self._buffer.clear()
+        if self._chunk is not None and not self._chunk.done():
+            self._chunk.set_result(b"")
+
+    async def readline(self) -> bytes:
+        """The next line, or nothing at the end; ``ValueError`` for one that is
+        too long."""
+        seen = 0
+        while (end := self._buffer.find(b"\n", seen) + 1) == 0 and not self._ended:
+            seen = len(self._buffer)
+            if seen > MAX_LINE:
+                break
+            chunk = await self._read()
+            self._ended = self._ended or not chunk
+            self._buffer += chunk
+        end = end or len(self._buffer)
+        if end > MAX_LINE:
             msg = "the line is too long"
             raise ValueError(msg)
-        return b"" if self._closed else line
+        line = bytes(self._buffer[:end])
+        del self._buffer[:end]
+        return line
+
+    async def _read(self) -> bytes:
+        loop = asyncio.get_running_loop()
+        chunk = asyncio.Future[bytes](loop=loop)
+        self._chunk = chunk
+
+        def settle(data: bytes, error: OSError | None) -> None:
+            if chunk.done():  # closed meanwhile
+                return
+            if error is None:
+                chunk.set_result(data)
+            else:
+                chunk.set_exception(error)
+
+        def read() -> None:
+            data, error = b"", None
+            try:
+                data = os.read(self._fd, READ_SIZE)
+            except OSError as e:
+                error = e
+            with contextlib.suppress(RuntimeError):  # the loop has ended
+                loop.call_soon_threadsafe(settle, data, error)
+
+        threading.Thread(target=read, name="mcp-input", daemon=True).start()
+        return await chunk
 
 
 def _watchable(fd: int) -> bool:
@@ -326,11 +587,12 @@ def _watchable(fd: int) -> bool:
     return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or os.isatty(fd)
 
 
-def _readable(fd: int) -> bool:
-    """Whether ``fd`` is open for reading, and no directory."""
+def _open_for(fd: int, unwanted: int) -> bool:
+    """Whether ``fd`` is open, in another mode than ``unwanted`` (read-only or
+    write-only), and no directory."""
     try:
         access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
-        return access != os.O_WRONLY and not stat.S_ISDIR(os.fstat(fd).st_mode)
+        return access != unwanted and not stat.S_ISDIR(os.fstat(fd).st_mode)
     except OSError:
         return False
 
@@ -347,17 +609,27 @@ def claim_stdio() -> StdioFds:
     """Keep private copies of fd 0 and 1 for MCP, then point fd 0 at the
     null device and fd 1 at stderr, so nothing else in the process (or a
     child) reads the client's input or writes into the channel. An input that
-    can't be read is refused (``no_input``) before that."""
-    if not _readable(0):
+    can't be read is refused (``no_input``) before that, and so is an output
+    that can't be written to (``no_output``).
+
+    Call it before anything opens a file to keep: with one of the two closed,
+    the file would get its number and be taken for the client's. The copies
+    are numbered above 2 for the same reason, whichever of those are closed."""
+    if not _open_for(0, os.O_WRONLY):
         msg = "no input to read: the server needs an MCP client on its standard input"
         raise ToolError("no_input", msg)
-    fds = StdioFds(os.dup(0), os.dup(1))
-    devnull = os.open(os.devnull, os.O_RDONLY)
+    if not _open_for(1, os.O_RDONLY):
+        msg = "no output to write to: the server needs an MCP client on its standard output"
+        raise ToolError("no_output", msg)
+    fds = StdioFds(*(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3) for fd in (0, 1)))
+    devnull = os.open(os.devnull, os.O_RDWR)
     try:
         os.dup2(devnull, 0)
+        # A closed stderr: what would go there goes nowhere.
+        os.dup2(2 if _open_for(2, os.O_RDONLY) else devnull, 1)
     finally:
-        os.close(devnull)
-    os.dup2(2, 1)
+        if devnull > 2:  # noqa: PLR2004 - else it stays as the closed stderr
+            os.close(devnull)
     return fds
 
 
@@ -377,11 +649,46 @@ class McpServer:
     ) -> None:
         self.session = Session(config, clock or SystemClock(), source=source, options=options)
         self._stdin, self._stdout = stdin, stdout
-        self._reader = LineReader(stdin)
+        self._reader = LineReader(stdin, self._input_ended)
+        self._stopping = False
+        self._requests = Requests(clock or SystemClock())
+        self._output = Output(
+            stdout, clock or SystemClock(), written=self._written, closed=self._output_closed
+        )
 
     def stop(self) -> None:
-        """Stop as on stdin EOF (signal handlers call this)."""
+        """Stop now, without the answers to open calls (signal handlers call
+        this)."""
+        self._stopping = True
+        self._output.hurry(WRITE_SECS)
+        self._output_closed()
+
+    def _input_ended(self) -> None:
+        """The client is done, though the SDK may not have read all it sent:
+        with an output that nobody reads, it may never."""
+        if not self._stopping:
+            self._output.hurry(ANSWER_SECS)
+
+    def _output_closed(self) -> None:
+        """No answer can or should go out any more: as at the end of the input."""
+        self._requests.stop()
         self._reader.close()
+
+    def _written(self, message: dict[str, Any]) -> None:
+        if "result" in message:
+            self.session.result_written_soon(message.get("id"), _msg_ids(message))
+        self._requests.written(message)
+
+    async def _lines(self) -> AsyncIterator[str]:
+        """The client's messages. The SDK ends the open calls at their end, so
+        that comes after the answers."""
+        async for line in self._reader:
+            self._requests.read(line)
+            yield line
+        self._input_ended()
+        await self._requests.finish()
+        self._stopping = True
+        self._output.hurry(WRITE_SECS)
 
     async def run(self, ready: asyncio.Event | None = None) -> None:
         """Open the session (host or attach), serve MCP until stdin EOF or
@@ -391,19 +698,14 @@ class McpServer:
         await self.session.open()
         try:
             await self._reader.open()
-            out = io.TextIOWrapper(
-                os.fdopen(self._stdout, "wb", closefd=False), encoding="utf-8", newline="\n"
-            )
-            stdout = cast("anyio.AsyncFile[str]", Written(anyio.wrap_file(out), self.session))
-            server = build_server(self.session)
-            # The SDK reads the client's lines by iterating `stdin` only.
-            stdin = cast("anyio.AsyncFile[str]", self._reader)
+            server = build_server(self.session, self._requests)
+            # The SDK iterates `stdin`, and writes and flushes `stdout`, no more.
+            stdin = cast("anyio.AsyncFile[str]", self._lines())
+            stdout = cast("anyio.AsyncFile[str]", self._output)
             async with stdio_server(stdin, stdout) as (read, write):
                 if ready is not None:
                     ready.set()
                 await server.run(read, write, server.create_initialization_options())
-            with contextlib.suppress(ValueError):
-                out.detach()  # the descriptor is the caller's
         finally:
             self._reader.close()
             await self.session.close()

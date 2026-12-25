@@ -409,7 +409,7 @@ agentconnect status [OPTIONS]
 
 Run the MCP server on stdin and stdout (an agent tool starts it).
 
-It runs the runtime itself when the data directory is free, or attaches to the daemon or MCP session that runs on it. Its tools are agent-scope only; approvals, verify and safety stay CLI commands for the human (docs/adapters/mcp.md). stdout carries MCP only; logs go to stderr or --log-file. Stops on stdin EOF, SIGTERM or SIGINT: at once when the input has already ended (/dev/null), and with exit code 2 when it can't be read. It turns core dumps off for itself, so a crash doesn't write its memory to disk.
+It runs the runtime itself when the data directory is free, or attaches to the daemon or MCP session that runs on it. Its tools are agent-scope only; approvals, verify and safety stay CLI commands for the human (docs/adapters/mcp.md). stdout carries MCP only; logs go to stderr or --log-file. Stops on stdin EOF, SIGTERM or SIGINT: at once when the input has already ended (/dev/null). Refuses with exit code 2 an input that can't be read or an output that can't be written to. It turns core dumps off for itself, so a crash doesn't write its memory to disk.
 
 ```text
 agentconnect mcp [OPTIONS]

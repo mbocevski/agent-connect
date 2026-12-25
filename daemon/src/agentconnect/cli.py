@@ -335,7 +335,8 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     approvals, verify and safety stay CLI commands for the human
     (docs/adapters/mcp.md). stdout carries MCP only; logs go to stderr or
     --log-file. Stops on stdin EOF, SIGTERM or SIGINT: at once when the input
-    has already ended (/dev/null), and with exit code 2 when it can't be read.
+    has already ended (/dev/null). Refuses with exit code 2 an input that can't
+    be read or an output that can't be written to.
     It turns core dumps off for itself, so a crash doesn't write its memory to
     disk.
     """
@@ -348,6 +349,10 @@ def mcp_run(  # noqa: PLR0913, PLR0917
             )
         except (ConfigError, IsolationError) as e:
             raise CliError("bad_config", f"refusing to start: {e}", EXIT_USAGE) from None
+        try:
+            fds = mcp_host.claim_stdio()  # before the log file is opened
+        except mcp_host.ToolError as e:
+            raise CliError(e.code, f"refusing to start: {e}", EXIT_USAGE) from None
     if log_file is not None:
         sys.stderr = log_file.expanduser().open("a", encoding="utf-8", buffering=1)
     log.configure()
@@ -355,7 +360,6 @@ def mcp_run(  # noqa: PLR0913, PLR0917
     log.forward_node_logs()
     with guard(False):
         try:
-            fds = mcp_host.claim_stdio()
             asyncio.run(mcp_host.serve(cfg, source, fds))
             log.wait_for_last_line()
         except mcp_host.ToolError as e:
