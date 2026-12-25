@@ -4026,6 +4026,16 @@ impl Group {
         }
     }
 
+    /// Whether `commit`, made in `epoch`, is the fan-out copy of our own,
+    /// already merged on `accepted`.
+    fn is_own_echo<S: Store>(&self, client: &Client<S>, epoch: u64, commit: &[u8]) -> Result<bool> {
+        if epoch.checked_add(1) != Some(self.epoch()) {
+            return Ok(false);
+        }
+        let own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
+        Ok(own.confirmed == Some(wire_hash(commit)))
+    }
+
     /// The body of [`Group::process`], inside its transaction.
     fn process_inner<S: Store>(&mut self, client: &Client<S>, bytes: &[u8]) -> Result<Event> {
         client.fail("process.before_mls")?;
@@ -4036,14 +4046,9 @@ impl Group {
         if msg.group_id().as_slice() != self.group_id() {
             return Err(Error::WrongGroup);
         }
-        let content_type = msg.content_type();
-        let epoch = msg.epoch().as_u64();
-        if content_type == ContentType::Commit && epoch.checked_add(1) == Some(self.epoch()) {
-            // The fan-out copy of our own commit, already merged on `accepted`.
-            let own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
-            if own.confirmed == Some(wire_hash(bytes)) {
-                return Ok(Event::OwnEcho);
-            }
+        let (content_type, epoch) = (msg.content_type(), msg.epoch().as_u64());
+        if content_type == ContentType::Commit && self.is_own_echo(client, epoch, bytes)? {
+            return Ok(Event::OwnEcho);
         }
         // A commit's UpdatePath KEM ciphertexts are only readable once
         // OpenMLS has decrypted the commit, and it decapsulates ours in the
