@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -352,7 +353,7 @@ def test_repr_hides_the_secret(adapter: WebhookAdapter, secret: str) -> None:
     assert adapter.capabilities().originates is False
 
 
-def test_build_adapters_follows_the_config(tmp_path: Path, fake_clock: FakeClock) -> None:
+async def test_build_adapters_follows_the_config(tmp_path: Path, fake_clock: FakeClock) -> None:
     base = Config(relay_url="ws://127.0.0.1:1", relay_host="127.0.0.1:1", data_dir=tmp_path)
     assert build_adapters(base, fake_clock) == []
     # The node runs these itself (test_node_runtime.py).
@@ -361,10 +362,15 @@ def test_build_adapters_follows_the_config(tmp_path: Path, fake_clock: FakeClock
     (hook,) = build_adapters(cfg, fake_clock)
     assert isinstance(hook, WebhookAdapter)
     secret_file = tmp_path / "webhook-secret"
+    # Nothing is written before the adapter starts: the node holds the data
+    # directory's lock by then.
+    assert not secret_file.exists()
+    await hook.on_outbound(AsyncMock())
     assert secret_file.stat().st_mode & 0o777 == 0o600
     # The same secret on the next start.
     (again,) = build_adapters(cfg, fake_clock)
     assert isinstance(again, WebhookAdapter)
+    await again.on_outbound(AsyncMock())
     assert again._secret == hook._secret == secret_file.read_text().strip()
 
 

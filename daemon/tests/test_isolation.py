@@ -24,10 +24,13 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from agentconnect.adapters import build_adapters
 from agentconnect.apiclient import ApiClientError
 from agentconnect.cli import app
 from agentconnect.cli_support import EXIT_REFUSED, EXIT_USAGE, map_api_error
-from agentconnect.config import ConfigError, load_config
+from agentconnect.clock import FakeClock
+from agentconnect.config import Config, ConfigError, load_config
+from agentconnect.identity import Seeded
 from agentconnect.isolation import (
     IsolationError,
     PeerCred,
@@ -37,6 +40,8 @@ from agentconnect.isolation import (
     resolve_uid,
 )
 from agentconnect.keystore import DataDirLock
+from agentconnect.runtime import Options, Runtime
+from agentconnect.webhook import SECRET_FILE
 
 EUID = os.geteuid()
 GID = os.getgid()
@@ -197,6 +202,35 @@ def test_daemon_run_refuses_an_unsafe_setup(tmp_path: Path) -> None:
     assert result.exit_code == EXIT_USAGE
     assert "refusing to start" in result.output
     assert not (tmp_path / "data").exists()  # refused before anything was created
+
+
+async def test_the_agents_get_the_webhook_secret_at_the_first_start(
+    short_dir: Path, rng: random.Random
+) -> None:
+    """The adapter makes it as it starts, the node copies it for the agents
+    when the API opens: a copy made too early would be missing, silently."""
+    data, shared = short_dir / "data", short_dir / "agents"
+    shared.mkdir(mode=0o750)
+    config = Config(
+        relay_url="ws://127.0.0.1:1",
+        relay_host="127.0.0.1:1",
+        data_dir=data,
+        keystore="file",
+        adapters=("webhook",),
+        webhook_socket=short_dir / "hook.sock",
+        isolation=True,
+        isolation_group=str(GID),
+        isolation_agent_dir=shared,
+        isolation_agent_users=(str(_uid(rng)),),
+    )
+    clock = FakeClock()
+    options = Options(testing=Seeded(rng.getrandbits(63)))
+    async with Runtime(
+        config, adapters=build_adapters(config, clock), clock=clock, options=options
+    ):
+        secret = (data / SECRET_FILE).read_bytes()
+        assert secret
+        assert (shared / SECRET_FILE).read_bytes() == secret
 
 
 def test_daemon_run_refuses_a_held_data_directory_without_a_traceback(tmp_path: Path) -> None:

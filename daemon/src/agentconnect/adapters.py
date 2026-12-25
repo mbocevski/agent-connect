@@ -7,7 +7,6 @@ from agentconnect.clock import Clock
 from agentconnect.config import Config
 from agentconnect.isolation import receiver_uids, restricted_receiver_uids
 from agentconnect.sockets import receiver_async_transport
-from agentconnect.tokens import load_token
 from agentconnect.webhook import (
     RESTRICTED_SECRET_FILE,
     SECRET_FILE,
@@ -31,13 +30,12 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
     in the inbound queue.
 
     The webhook secret lives in ``<data_dir>/webhook-secret`` (0600, created
-    on first use) next to ``api-token``; the SDK reads both. It signs
-    deliveries. It grants no access to the daemon."""
+    when the adapter starts, under the data directory's lock) next to
+    ``api-token``; the SDK reads both. It signs deliveries. It grants no access
+    to the daemon. Building the adapters writes nothing."""
     adapters: list[Adapter] = []
     names = config.adapter_names
     if "webhook" in names and (config.webhook_url or config.webhook_socket) is not None:
-        config.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        secret = load_token(config.data_dir / SECRET_FILE)
         transport = (
             None
             if config.webhook_socket is None
@@ -46,7 +44,7 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
         adapters.append(
             WebhookAdapter(
                 config.webhook_url or SOCKET_URL,
-                secret,
+                config.data_dir / SECRET_FILE,
                 clock,
                 transport=transport,
                 timeout=config.webhook_timeout,
@@ -55,11 +53,10 @@ def build_adapters(config: Config, clock: Clock) -> list[Adapter]:
     if config.webhook_restricted_socket is not None:
         # The restricted tier's receiver: a tier group delivers here and
         # nowhere else (ADR-007 Decision 6), whatever the names above say.
-        config.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         adapters.append(
             WebhookAdapter(
                 SOCKET_URL,
-                load_token(config.data_dir / RESTRICTED_SECRET_FILE),
+                config.data_dir / RESTRICTED_SECRET_FILE,
                 clock,
                 transport=receiver_async_transport(
                     config.webhook_restricted_socket, restricted_receiver_uids(config)

@@ -83,11 +83,8 @@ fn is_temporary(file: &str) -> bool {
     let Some((key, run)) = leftovers::parts(file) else {
         return false;
     };
-    let random = run.len() == 8
-        && run
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'));
-    (leftovers::is_numbered(run) || random) && check_name(&key.replacen("__", "/", 1)).is_ok()
+    (leftovers::is_numbered(run) || leftovers::is_random(run))
+        && check_name(&key.replacen("__", "/", 1)).is_ok()
 }
 
 /// [`KeyStore`] over a directory of key files, as the Python keeps them.

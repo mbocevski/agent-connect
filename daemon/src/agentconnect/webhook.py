@@ -39,6 +39,7 @@ import copy
 import hashlib
 import hmac
 from collections import deque
+from pathlib import Path
 from typing import Any, override
 from urllib.parse import urlsplit
 
@@ -59,6 +60,7 @@ from agentconnect.clock import Clock, unix_seconds
 from agentconnect.payloads import encode, event_payload, message_payload
 from agentconnect.sockets import PeerMismatchError
 from agentconnect.tasks import cancel_and_wait
+from agentconnect.tokens import load_token
 
 LOG = log.get("agentconnect.webhook")
 
@@ -96,7 +98,7 @@ class WebhookAdapter:
     def __init__(  # noqa: PLR0913
         self,
         url: str,
-        secret: str,
+        secret: str | Path,
         clock: Clock,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -107,6 +109,7 @@ class WebhookAdapter:
         if restricted:
             self.name, self.restricted = RESTRICTED_NAME, True
         self.url = url
+        # The secret, or the file it is read from, and made in, at the start.
         self._secret = secret
         self._clock = clock
         self._transport, self._timeout = transport, timeout
@@ -140,6 +143,11 @@ class WebhookAdapter:
         return Capabilities(accepts=["text", "data"], originates=False)
 
     async def on_outbound(self, send: OutboundSend) -> None:
+        # The first thing the runtime calls, before any delivery or event. It
+        # holds the data directory's lock by now, so no other daemon writes
+        # this file, and the agents' copies of it are made later.
+        if isinstance(self._secret, Path):
+            self._secret = load_token(self._secret)
         # Outbound messages go through the local API; start the event workers.
         for group in self._events:
             self._ensure_worker(group)
@@ -164,6 +172,9 @@ class WebhookAdapter:
                 self._client = None
 
     async def _post(self, payload: dict[str, Any]) -> bool:
+        if isinstance(self._secret, Path):
+            msg = "the adapter has not been started"
+            raise RuntimeError(msg)
         body = encode(payload)
         stamp = str(unix_seconds(self._clock))
         headers = {
