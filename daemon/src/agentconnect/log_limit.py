@@ -53,6 +53,8 @@ UNLIMITED = frozenset(
         "node_log_dropped",
         "restricted_dir_published",
         "stop_flush_store_failed",
+        "stop_overdue",
+        "stop_waiting",
     }
 )
 #: The line a runtime's stop ends with: what was left out is reported before

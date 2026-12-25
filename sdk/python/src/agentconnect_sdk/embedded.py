@@ -48,7 +48,7 @@ from agentconnect.runtime import (
     host_options,
     load_config,
 )
-from agentconnect_core import CallInterruptedError
+from agentconnect_core import CallInterruptedError, StopOverdueError
 from agentconnect_sdk import _log
 from agentconnect_sdk.dedupe import DEFAULT_CAPACITY, Deduper
 from agentconnect_sdk.errors import AgentConnectError
@@ -469,6 +469,8 @@ class EmbeddedHost:
             if runtime is not None:
                 # No grace: the handlers have had theirs, the drain.
                 await runtime.stop(flush=window, grace=0)
+        except StopOverdueError as e:
+            raise AgentConnectError("stop_overdue", str(e)) from None
         finally:
             self._stopping = None
             if runtime is None or not runtime.running:

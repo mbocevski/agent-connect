@@ -84,17 +84,21 @@ def callers() -> Iterator[ThreadPoolExecutor]:
 class Host:
     """A started node over ``relay``, called as its human."""
 
-    def __init__(self, data: Path, relay: SilentRelay) -> None:
+    def __init__(self, data: Path, relay: SilentRelay, *, test_clock: bool = False) -> None:
         tables = {
             "relay": {"url": f"ws://127.0.0.1:{relay.port}", "host": "relay.test"},
             "daemon": {"data_dir": str(data), "keystore": "file"},
         }
-        self.node = ac.Node.open(
-            json.dumps(tables),
-            config_path=data.parent / "config.toml",
-            root_owned=False,
-            environ={},
-        )
+        opening: dict[str, Any] = {
+            "config_path": data.parent / "config.toml",
+            "root_owned": False,
+            "environ": {},
+        }
+        if test_clock:
+            opening |= {"seed": 1, "now_secs": 1_800_000_000.0}
+            self.node = ac.Node._open_for_testing(json.dumps(tables), **opening)
+        else:
+            self.node = ac.Node.open(json.dumps(tables), **opening)
         self.node.start()
         self._token = (data / "human-token").read_text().strip()
 
@@ -262,6 +266,82 @@ async def test_a_stop_cancelled_at_once_still_ends_the_calls(
             await first
         await asyncio.wait_for(host.node.stop(), PROMPT_SECS)
         _interrupted(call)
+
+
+async def _overdue(host: Host, stopping: asyncio.Future[None]) -> None:
+    """Move the test's clock on, a second at a time, until the stop is given
+    up on: not before ten of them. The watch runs on another thread, so how
+    many more pass until it is seen depends on the machine."""
+    passed = 0
+    async with asyncio.timeout(PROMPT_SECS):
+        while not stopping.done():
+            host.node._advance_for_testing(1)
+            passed += 1
+            await asyncio.sleep(0)
+    assert passed >= 10
+
+
+async def _ended(host: Host) -> None:
+    """An overdue stop has ended by itself."""
+    async with asyncio.timeout(PROMPT_SECS):
+        while True:
+            try:
+                await host.node.stop()
+                return
+            except ac.StopOverdueError:
+                await asyncio.sleep(0)
+
+
+async def test_a_stop_that_blocks_its_own_thread_says_so(
+    tmp_path: Path, relay: SilentRelay
+) -> None:
+    """As one does inside the store while the disk doesn't answer: the watch
+    was told of the step just before, and must run all the same."""
+    native = ac._native
+    data = tmp_path / "data"
+    host = Host(data, relay, test_clock=True)
+    native._arm_drop_gate_for_testing()
+    try:
+        stopping = asyncio.ensure_future(host.node.stop())
+        await asyncio.to_thread(_until_it_waits)
+        await _overdue(host, stopping)
+        with pytest.raises(ac.StopOverdueError, match=r"for a test's gate; .* locked"):
+            await stopping
+        with pytest.raises(ac.DataDirLockedError):
+            Host(data, relay)
+    finally:
+        native._open_drop_gate_for_testing()
+    await _ended(host)
+    again = Host(data, relay)
+    await again.node.stop()
+
+
+async def test_a_stop_that_takes_far_too_long_says_so_and_keeps_the_directory_locked(
+    tmp_path: Path, relay: SilentRelay, callers: ThreadPoolExecutor
+) -> None:
+    """A call holds the node and doesn't end. The stop gives its callers an
+    error that names it, goes on, and lets go of the directory once it ends."""
+    native = ac._native
+    data = tmp_path / "data"
+    host = Host(data, relay, test_clock=True)
+    native._arm_drop_gate_for_testing()
+    call = callers.submit(host.call, "GET", "/v0/groups")
+    await asyncio.to_thread(_until_it_waits)
+    try:
+        stopping = asyncio.ensure_future(host.node.stop())
+        await _overdue(host, stopping)
+        with pytest.raises(ac.StopOverdueError, match=r"for the host's calls; .* locked"):
+            await stopping
+        with pytest.raises(ac.StopOverdueError, match="the host's calls"):  # another caller's
+            await host.node.stop()
+        with pytest.raises(ac.DataDirLockedError):
+            Host(data, relay)
+    finally:
+        native._open_drop_gate_for_testing()
+    assert call.result(timeout=PROMPT_SECS) is not None
+    await _ended(host)
+    again = Host(data, relay)
+    await again.node.stop()
 
 
 def _until_it_waits() -> None:

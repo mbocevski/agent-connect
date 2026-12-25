@@ -210,6 +210,30 @@ async def test_a_stop_that_fails_says_so(tmp_path: Path, monkeypatch: pytest.Mon
     await ac.aclose()  # stopped all the same
 
 
+async def test_a_stop_that_is_overdue_has_a_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The client counts as stopped, and starts again once the lock is free."""
+    config = tmp_path / "c.toml"
+    config.write_text(f'[daemon]\nkeystore = "file"\n[relay]\nurl = "{RELAY}"\n')
+    agent = AgentConnect.embedded(data_dir=tmp_path / "bot", config=config)
+    stop = Runtime.stop
+
+    async def overdue(runtime: Runtime, **waits: Any) -> None:
+        await stop(runtime, **waits)
+        msg = "the stop still waits for the workers (outbox)"
+        raise ac.StopOverdueError(msg)
+
+    await agent.start()
+    with monkeypatch.context() as patched:
+        patched.setattr(Runtime, "stop", overdue)
+        with pytest.raises(AgentConnectError, match="workers") as raised:
+            await agent.aclose()
+    assert raised.value.code == "stop_overdue"
+    await agent.start()
+    await agent.aclose()
+
+
 @pytest.mark.parametrize("flush", [math.inf, math.nan])
 async def test_a_stop_with_no_length_of_time_changes_nothing(tmp_path: Path, flush: float) -> None:
     config = tmp_path / "c.toml"

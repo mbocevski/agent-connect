@@ -21,6 +21,7 @@ from typer.core import TyperCommand
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.config import Config, ConfigError, load_config, named_data_dir
 from agentconnect.sas_emoji import describe_emoji, render_emoji
+from agentconnect_core import StopOverdueError
 
 # Exit codes (documented in docs/cli.md and `agentconnect --help`).
 EXIT_OK = 0
@@ -253,6 +254,10 @@ def guard(as_json: bool) -> Generator[None]:
         err = map_api_error(e)
         emit_error(err, as_json)
         raise typer.Exit(err.exit_code) from None
+    except StopOverdueError as e:
+        # The process ends next, and with it whatever holds the runtime's stop.
+        emit_error(CliError("stop_overdue", str(e), EXIT_FAILED), as_json)
+        raise typer.Exit(EXIT_FAILED) from None
     except typer.Abort:
         emit_error(CliError("aborted", "aborted; nothing was changed", EXIT_REFUSED), as_json)
         raise typer.Exit(EXIT_REFUSED) from None

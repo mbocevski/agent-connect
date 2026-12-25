@@ -112,8 +112,8 @@ impl ManualTimer {
             .min()
     }
 
-    /// Run `fut` to its end, moving the clock to the next sleeper due
-    /// whenever `fut` has made no progress for `tick` of the system's time:
+    /// Run `fut` to its end, moving the clock to the next sleeper due (a
+    /// guard only when nothing else waits) whenever `fut` has made no progress for `tick` of the system's time:
     /// for a test's teardown, so a wait on this clock (a stop's grace for a
     /// handler that never returns) ends instead of holding it for good.
     #[cfg(feature = "native")]
@@ -123,7 +123,7 @@ impl ManualTimer {
             tokio::select! {
                 out = &mut fut => return out,
                 () = tokio::time::sleep(tick) => {
-                    if let Some(at) = self.next_due() {
+                    if let Some(at) = self.next_wake().or_else(|| self.next_due()) {
                         self.advance(at.duration_since(self.clock.now()).unwrap_or(Duration::ZERO));
                     }
                 }

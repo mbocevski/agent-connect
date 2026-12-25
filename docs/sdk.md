@@ -146,6 +146,14 @@ instead. The message says what to do, and
   for handlers, three for sends, and one for a handler that ignores its
   cancellation. Keep that in mind where something ends the process after a
   while; Docker, for example, does so after ten seconds by default.
+- **A stop that hangs.** Should a step of the stop not end, because a disk
+  doesn't answer, say, the log names what it waits for after five seconds
+  (`stop_waiting`). After ten (`stop_overdue`) `aclose()` raises
+  `AgentConnectError` with the code `stop_overdue`. The stop goes on in the
+  background. Until it ends, the data directory stays locked: another start on
+  it is refused, and you must not copy or delete it. Python's exit waits up to
+  ten more seconds for such a stop, then the process ends. The next start
+  recovers as after a crash.
 - **Always stop it.** Use `async with`, or call `await ac.aclose()`. A
   runtime left open is stopped when `asyncio.run` ends, without time for its
   handlers and queued sends. On a loop you run yourself, call

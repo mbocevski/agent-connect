@@ -33,7 +33,7 @@ pub const REPORT_SECS: f64 = 60.0;
 /// here only if that holds at every place that logs it. A store that fails is
 /// not here: many of its lines come once per frame. The same list as
 /// `log_limit.UNLIMITED`.
-pub const UNLIMITED: [&str; 17] = [
+pub const UNLIMITED: [&str; 19] = [
     "a2a_facade_started",
     "adapter_close_failed",
     "agent_dir_published",
@@ -51,6 +51,8 @@ pub const UNLIMITED: [&str; 17] = [
     "node_log_dropped",
     "restricted_dir_published",
     "stop_flush_store_failed",
+    "stop_overdue",
+    "stop_waiting",
 ];
 
 /// The line a runtime's stop ends with: what was left out is reported

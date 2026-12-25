@@ -425,7 +425,9 @@ class Runtime:
         still running after the flush get ``grace`` seconds to finish
         (``None``: the node's own 5) before they are cancelled. Idempotent.
         It stops even if the caller is cancelled meanwhile; that cancellation
-        propagates once the lock is released. A time that is no number of
+        propagates once the lock is released. A stop of which one step lasts
+        10 s past its own limit, if it has one, goes on in the background with
+        the lock held, and this raises ``StopOverdueError``. A time that is no number of
         seconds is a ``ValueError``, and the runtime goes on."""
         if self._stopped:
             return

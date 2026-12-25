@@ -252,7 +252,9 @@ def daemon_run(
     the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On
     SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the
     relay is connected; the rest stay in the encrypted outbox for the next
-    start. Deliveries still running then get up to 5 seconds to finish. It
+    start. Deliveries still running then get up to 5 seconds to finish. A
+    stop that hangs is given up on after 10 more seconds: one line on stderr
+    says what it waited for, and the exit code is 1. It
     refuses to start, with one line on stderr and exit 2, when
     another runtime holds the data directory (stop it, or use another
     directory), a newer version has migrated its database (run that

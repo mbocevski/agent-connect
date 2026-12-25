@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{ClockRef, Node, deliveries, lock, notify};
+use super::{ClockRef, Node, deliveries, lock, notify, step};
 use crate::deliver::Cursors;
 use crate::delivery::{
     Adapter, Capabilities, Deliveries, Gate, Handlers, Outcome, Settings, WithdrawRefused,
@@ -62,8 +62,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Spawn for Counted<T, M> {
         let Some(node) = self.node.upgrade() else {
             return; // the node is gone: nothing to run for
         };
-        node.running.send_modify(|n| *n += 1);
-        let done = super::Tracked(Arc::downgrade(&node));
+        let done = node.work_begins("deliveries");
         self.inner.spawn(Box::pin(async move {
             // Taken off the count however the task ends: done, panicked,
             // or dropped unfinished.
@@ -454,6 +453,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         match self.adapters.running.get() {
             Some(running) => {
                 let grace = grace.unwrap_or(running.grace);
+                let within = grace.saturating_add(running.grace);
+                self.stop_step(step::HANDLERS, within);
                 running.gate.close(grace, &running.handlers).await
             }
             None => true,
@@ -470,6 +471,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return;
         };
         for handlers in &running.handlers {
+            let within = CLOSE_LIMIT.saturating_add(running.grace);
+            let name = Some(handlers.name().to_string());
+            self.stopping.step(step::ADAPTER_CLOSE, name, within);
             let Some(closing) = handlers.close() else {
                 continue;
             };

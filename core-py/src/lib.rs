@@ -26,7 +26,9 @@ use agentconnect_core::db::SqlValue;
 use agentconnect_core::group::{CommitOut, CommitSummary, Event, MemberInfo};
 use agentconnect_core::{DbKey, EncryptedDb, Group, MemoryStore, SqliteStore};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyException, PyOSError, PyRuntimeError, PyTimeoutError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt as _;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -67,6 +69,14 @@ create_exception!(
     CallInterruptedError,
     PyRuntimeError,
     "The node stopped while the call was under way: it may have taken effect."
+);
+
+create_exception!(
+    _native,
+    StopOverdueError,
+    PyTimeoutError,
+    "A node's stop takes far longer than it may: what it waits for. It goes on \
+     in the background, and the data directory stays locked until it ends."
 );
 
 create_exception!(
@@ -2518,6 +2528,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "CallInterruptedError",
         m.py().get_type::<CallInterruptedError>(),
     )?;
+    m.add("StopOverdueError", m.py().get_type::<StopOverdueError>())?;
     m.add("AdapterSendError", m.py().get_type::<AdapterSendError>())?;
     m.add(
         "DataDirAccessError",
