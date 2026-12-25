@@ -50,8 +50,8 @@ use super::Node;
 use super::outbox::stop_of;
 use super::tx::InTx;
 use crate::commit::{
-    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, Keep, NotBuilt, REBUILD_WAIT_SECS,
-    Refusal,
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Keep, MAX_REPLACED, NotBuilt,
+    REBUILD_WAIT_SECS, Refusal, Room,
 };
 use crate::groups::GroupError;
 use crate::joins::add::AddError;
@@ -66,6 +66,10 @@ use crate::worker::UNDOES_JOIN;
 
 /// The intents a policy change commits (`POLICY_INTENTS`).
 const POLICY_INTENTS: [&str; 4] = ["policy", "owner", "role", "drop_roles"];
+
+/// The changes the runtime makes by itself: they may not take the place of a
+/// refused commit without end ([`CommitHost::make_room`]).
+pub(super) const OWN_INTENTS: [&str; 4] = ["update", "proposals", "present", "drop_roles"];
 
 /// Why a call into the core didn't answer.
 enum Call {
@@ -501,24 +505,72 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         answer.map(built).map_err(not_built)
     }
 
-    fn discard_pending_commit(&self, group_id: &str) {
-        let _ = self.core(group_id, |c, g| g.discard_pending_commit(c));
+    fn change_landed(&self, seq: i64, group: &GroupRow, intent: &Json) -> Result<(), Stop> {
+        let kind = text(intent, "type").unwrap_or_default();
+        if matches!(kind, "knock_add" | "succession") {
+            return Ok(()); // they tell their failure and their success themselves
+        }
+        let cause = format!("outbox/{seq}");
+        let failed = crate::emit::caused_id(Some(&group.group_id), "commit_failed", &cause);
+        let data = Json::Object(vec![
+            ("intent".into(), kind.into()),
+            ("commit_failed_event_id".into(), Json::String(failed)),
+        ]);
+        self.node
+            .outbox_emit(&group.group_id, "change_landed", Some(&cause), &data)
     }
 
-    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard {
-        let merged = self.core(group_id, |c, g| {
-            if g.own_commit_merged(c, commit).unwrap_or(false) {
-                return Ok(true);
+    fn invite_revoked(&self, invite_id: &str) -> Result<bool, Stop> {
+        let invite = self.stored(|tx| invites::invite(tx, invite_id))?;
+        Ok(invite.is_none_or(|i| i.revoked()))
+    }
+
+    fn make_room(&self, row: &OutboxRow, group: &GroupRow) -> Result<Room, Stop> {
+        let group_id = &group.group_id;
+        let Some(old) = self.stored(|tx| outbox::refused(tx, group_id))? else {
+            return Ok(Room::Free);
+        };
+        let part = |name| old.payload.get(name).filter(|v| **v != Json::Null).cloned();
+        let intent = row.payload.get("intent");
+        if let Some(env) = part("env")
+            && old.payload.get("intent") == intent
+            && self.has_pending_commit(group_id) == Ok(true)
+        {
+            // In one step: the commit always has a row that names it.
+            let mut taken = row.payload.clone();
+            if let Json::Object(members) = &mut taken {
+                members.push(("env".into(), env.clone()));
+                members.extend(part("welcome").map(|w| ("welcome".into(), w)));
             }
-            // Its failure to discard is ignored, as the Python's.
-            let _ = g.discard_pending_commit(c);
-            Ok(false)
-        });
-        if matches!(merged, Ok(true)) {
-            Discard::Merged
-        } else {
-            Discard::Discarded
+            self.stored(|tx| {
+                outbox::update(tx, row.seq, Some(&taken), None)?;
+                outbox::update(tx, old.seq, None, Some("failed"))
+            })?;
+            return Ok(Room::Same(env, part("welcome")));
         }
+        let kind = intent.and_then(|i| text(i, "type")).unwrap_or_default();
+        if OWN_INTENTS.contains(&kind) || row.payload.get(UNDOES_JOIN).is_some() {
+            let key = format!("refused-replaced/{group_id}");
+            let epoch = self.group(group_id)?.map_or(group.epoch, |g| g.epoch);
+            let before = self.kv_get(&key)?;
+            let count = before
+                .as_deref()
+                .and_then(|v| v.split_once(':'))
+                .filter(|(e, _)| *e == epoch.to_string())
+                .and_then(|(_, n)| n.parse::<u32>().ok())
+                .unwrap_or(0);
+            if count >= MAX_REPLACED {
+                return Ok(Room::Full);
+            }
+            self.kv_set(&key, &format!("{epoch}:{}", count + 1))?;
+        }
+        self.discard_pending_commit(group_id);
+        self.stored(|tx| outbox::end_refused(tx, group_id, None))?;
+        Ok(Room::Free)
+    }
+
+    fn discard_pending_commit(&self, group_id: &str) {
+        let _ = self.core(group_id, |c, g| g.discard_pending_commit(c));
     }
 
     fn keep_refused(&self, group_id: &str, msg_id: &str, commit: &[u8]) -> Result<Keep, CoreError> {
@@ -1229,8 +1281,8 @@ mod tests {
         let ct =
             agentconnect_core::encoding::b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
         assert_eq!(
-            Committer::new(&node).discard_pending_unless_merged(&group, &ct),
-            Discard::Merged
+            Committer::new(&node).keep_refused(&group, env["msg_id"].as_str().unwrap(), &ct),
+            Ok(Keep::Merged)
         );
     }
 
@@ -1496,7 +1548,7 @@ mod tests {
     }
 
     /// A commit the relay refuses for good, end to end through the commit
-    /// host: the row fails, the pending commit is discarded, and the
+    /// host: the row is refused, the commit stays pending, and the
     /// group's refusal follows: `unknown_group` leaves the group out of
     /// sync, `not_member` reports the relay once, any other code leaves the
     /// group as it is.
@@ -1512,11 +1564,11 @@ mod tests {
             let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
             let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused(code)).await;
             assert_eq!(sent.len(), 1, "{code}");
-            assert_eq!(ran, Ok(Ran::Failed(code.into())), "{code}");
+            assert_eq!(ran, Ok(Ran::Refused(code.into())), "{code}");
             assert_eq!(epoch(&node, &group), before, "{code}");
             assert_eq!(
                 Committer::new(&node).has_pending_commit(&group),
-                Ok(false),
+                Ok(true),
                 "{code}"
             );
             assert_eq!(
@@ -1563,38 +1615,6 @@ mod tests {
             [vec![SqlValue::Text(
                 r#"{"reason": "own_commit_lost"}"#.into()
             )]]
-        );
-    }
-
-    /// The relay's "not now" keeps the same commit, resent under the same
-    /// id; the row's eighth such answer (`MAX_COMMIT_ATTEMPTS`) ends it as
-    /// the Python's does: the pending commit discarded and the row failed,
-    /// never retried for ever.
-    #[tokio::test]
-    async fn not_now_resends_the_same_commit_until_the_tries_run_out() {
-        let (_dir, node, group, mut peer) = connected().await;
-        let before = epoch(&node, &group);
-        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
-        let mut sent = Vec::new();
-        for attempt in 1..=crate::outbox::MAX_COMMIT_ATTEMPTS {
-            let (ran, frames) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
-            sent.extend(frames);
-            if attempt < crate::outbox::MAX_COMMIT_ATTEMPTS {
-                assert_eq!(ran, Err(Stop::Transient), "try {attempt}");
-            } else {
-                assert_eq!(ran, Ok(Ran::Failed("attempts_exhausted".into())));
-            }
-        }
-        assert_eq!(sent.len(), 8);
-        assert!(
-            sent.iter().all(|f| f["env"] == sent[0]["env"]),
-            "the same bytes, the same id"
-        );
-        assert_eq!(epoch(&node, &group), before);
-        assert_eq!(
-            Committer::new(&node).has_pending_commit(&group),
-            Ok(false),
-            "discarded"
         );
     }
 
@@ -1862,6 +1882,213 @@ mod tests {
         );
     }
 
+    /// A commit row that ran and was refused for good, ended as the worker
+    /// ends it; its envelope.
+    async fn refused_row(
+        node: &Memory,
+        peer: &mut Peer,
+        group: &str,
+        intent: &str,
+    ) -> (i64, Value) {
+        let seq = queue_commit(node, group, intent);
+        let (ran, sent) = run_once(node, peer, seq, group, refused("bad_request")).await;
+        assert_eq!(ran, Ok(Ran::Refused("bad_request".into())));
+        node.outbox_stored(|tx| outbox::set_refused(tx, seq, None))
+            .unwrap();
+        (seq, sent[0]["env"].clone())
+    }
+
+    /// The commit in `env` merges from its own copy, as the inbound worker
+    /// has it.
+    async fn own_copy(node: &Memory, group: &str, env: &Value) {
+        let msg_id = env["msg_id"].as_str().unwrap();
+        let key = crate::envelope::journal_key(&node.mailbox(), msg_id);
+        let summary = Committer::new(node)
+            .confirm_pending_commit(group, msg_id, &key, &Json::from(env))
+            .unwrap();
+        let mut event = value(&summary);
+        event["type"] = "own_commit_confirmed".into();
+        receive::finish(node, env, &event, false, "receive")
+            .await
+            .unwrap();
+    }
+
+    fn text_state(node: &Memory, seq: i64) -> String {
+        match state(node, seq) {
+            SqlValue::Text(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A commit refused for good stays pending, and messages go out beside
+    /// it. If its own copy comes, the row runs again and is finished, without
+    /// anything being sent.
+    #[tokio::test]
+    async fn a_change_that_failed_and_lands_after_all_is_finished() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let before = epoch(&node, &group);
+        let (seq, env) = refused_row(&node, &mut peer, &group, r#"{"type": "update"}"#).await;
+        let c = Committer::new(&node);
+        assert_eq!(c.has_pending_commit(&group), Ok(true));
+        assert!(matches!(
+            c.core(&group, |c, g| g.pending_refused(c)),
+            Ok(true)
+        ));
+        // A start in between keeps it: its row still names it.
+        node.discard_unsent_commit(&group);
+        assert_eq!(c.has_pending_commit(&group), Ok(true));
+
+        own_copy(&node, &group, &env).await;
+        assert_eq!(text_state(&node, seq), "queued");
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!((ran, sent), (Ok(Ran::Done), vec![]));
+        assert_eq!(epoch(&node, &group), before + 1);
+    }
+
+    /// Asked for again in the same epoch, the change goes out as the same
+    /// commit. Another one takes its place, and the old row ends.
+    #[tokio::test]
+    async fn a_refused_commit_goes_again_or_makes_room() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let other = super::super::group_timer::tests::core_peer(&node, &group);
+        let remove = json!({"type": "remove", "identity": other}).to_string();
+        let (first, env) = refused_row(&node, &mut peer, &group, &remove).await;
+        let (second, again) = refused_row(&node, &mut peer, &group, &remove).await;
+        assert_eq!(env, again);
+        assert_eq!(text_state(&node, first), "failed");
+        assert_eq!(text_state(&node, second), "refused");
+
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        assert_ne!(sent[0]["env"]["msg_id"], env["msg_id"]);
+        assert_eq!(text_state(&node, second), "failed");
+    }
+
+    /// A relay that refuses everything gets a limited number of commits out
+    /// of the runtime in one epoch. What a human asks for always goes.
+    #[tokio::test]
+    async fn the_runtimes_own_commits_replace_a_refused_one_three_times() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let other = super::super::group_timer::tests::core_peer(&node, &group);
+        let remove = json!({"type": "remove", "identity": other}).to_string();
+        let update = r#"{"type": "update"}"#;
+        for _ in 0..3 {
+            refused_row(&node, &mut peer, &group, &remove).await;
+            refused_row(&node, &mut peer, &group, update).await;
+        }
+        refused_row(&node, &mut peer, &group, &remove).await;
+        let seq = queue_commit(&node, &group, update);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(
+            (ran, sent),
+            (Ok(Ran::Failed(crate::commit::BENIGN.into())), vec![])
+        );
+
+        let seq = queue_commit(&node, &group, &remove);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        // A new epoch counts from the start.
+        let rng = agentconnect_core::Rng::for_test("node/a second peer");
+        let second = agentconnect_core::Identity::generate(&rng).unwrap();
+        let second = super::super::group_timer::tests::core_instance(&node, &group, &second);
+        let remove = json!({"type": "remove", "identity": second}).to_string();
+        refused_row(&node, &mut peer, &group, &remove).await;
+        refused_row(&node, &mut peer, &group, update).await;
+    }
+
+    /// The commit's own copy comes after the refusal and before its row is
+    /// set aside: the row runs again all the same. Another commit in that gap
+    /// ends it.
+    #[tokio::test]
+    async fn a_commit_settled_before_its_row_is_set_aside_is_not_forgotten() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (_, sent) = run_once(&node, &mut peer, seq, &group, refused("bad_request")).await;
+        own_copy(&node, &group, &sent[0]["env"]).await;
+        node.outbox_stored(|tx| outbox::set_refused(tx, seq, None))
+            .unwrap();
+        assert_eq!(text_state(&node, seq), "queued");
+        let (ran, _) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        run_once(&node, &mut peer, seq, &group, refused("bad_request"))
+            .await
+            .0
+            .unwrap();
+        node.outbox_stored(|tx| {
+            tx.execute("UPDATE groups SET epoch = epoch + 1", &[])?;
+            outbox::set_refused(tx, seq, None)
+        })
+        .unwrap();
+        assert_eq!(text_state(&node, seq), "failed");
+    }
+
+    /// While the relay only says "not now", the same bytes go again under the
+    /// same id, nothing is given up and no message goes out beside the commit.
+    #[tokio::test]
+    async fn not_now_never_ends_the_wait_or_lets_messages_out() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let mut first = None;
+        for _ in 0..=crate::outbox::MAX_COMMIT_ATTEMPTS + 1 {
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
+            assert_eq!(ran, Err(Stop::Transient));
+            let sent = sent[0]["env"].clone();
+            assert_eq!(*first.get_or_insert_with(|| sent.clone()), sent);
+            let c = Committer::new(&node);
+            assert!(matches!(
+                c.core(&group, |c, g| g.pending_refused(c)),
+                Ok(false)
+            ));
+        }
+    }
+
+    /// A change that landed after its failure is told once, by the failure it
+    /// corrects, and the relay for delivering what it refused.
+    #[tokio::test]
+    async fn a_late_landing_corrects_the_failure() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let (seq, env) = refused_row(&node, &mut peer, &group, r#"{"type": "update"}"#).await;
+        own_copy(&node, &group, &env).await;
+        for _ in 0..2 {
+            let (ran, _) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            assert_eq!(ran, Ok(Ran::Done));
+        }
+        let id = crate::emit::caused_id(Some(&group), "commit_failed", &format!("outbox/{seq}"));
+        assert_eq!(
+            query(
+                &node,
+                "SELECT data FROM events WHERE type = 'change_landed'"
+            ),
+            [[SqlValue::Text(format!(
+                r#"{{"intent": "update", "commit_failed_event_id": "{id}"}}"#
+            ))]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                "SELECT json_extract(data, '$.reason'), json_extract(data, '$.code') \
+                 FROM events WHERE type = 'relay_misbehaviour'"
+            ),
+            [[
+                SqlValue::Text("refused_delivered_commit".into()),
+                SqlValue::Text("bad_request".into())
+            ]]
+        );
+    }
+
+    /// Out of sync, or out of the group, nothing is left of it.
+    #[tokio::test]
+    async fn a_refused_commit_ends_with_the_group() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let (seq, _) = refused_row(&node, &mut peer, &group, r#"{"type": "update"}"#).await;
+        node.out_of_sync(&group, "epoch_ahead", None, Vec::new())
+            .unwrap();
+        assert_eq!(text_state(&node, seq), "failed");
+    }
+
     /// A removal whose commit the relay said it refused may have landed all
     /// the same, and the row keeps that once the commit is dropped from it;
     /// one that was never built can't have.
@@ -1887,10 +2114,8 @@ mod tests {
         let (ran, sent) = run_once(&node, &mut peer, seq, &group, refused("bad_request")).await;
         assert_eq!(
             (ran, sent.len()),
-            (Ok(Ran::Failed("bad_request".into())), 1)
+            (Ok(Ran::Refused("bad_request".into())), 1)
         );
-        let (row, _) = row_and_group(&node, seq, &group);
-        assert_eq!(row.payload.get("env"), None, "dropped");
         assert!(landed(seq));
     }
 
@@ -2967,10 +3192,6 @@ mod tests {
         // A human's approval (no rule connection) stands.
         assert_eq!(c.join_withdrawn(&group, &approval), Ok(false));
         // Nothing pending: nothing to discard, and nothing merged.
-        assert_eq!(
-            c.discard_pending_unless_merged(&group, b"x"),
-            Discard::Discarded
-        );
         c.discard_pending_commit(&group);
         assert_eq!(c.own_commit_merged(&group, b"x"), Ok(false));
         assert_eq!(

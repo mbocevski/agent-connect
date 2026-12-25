@@ -184,7 +184,7 @@ impl ProposalHost for Host<'_> {
 fn outcome(ran: Result<Ran, Stop>) -> String {
     match ran {
         Ok(Ran::Done) => "done".into(),
-        Ok(Ran::Failed(code)) => code,
+        Ok(Ran::Failed(code) | Ran::Refused(code)) => code,
         Err(Stop::NotConnected) => "raises:NotConnectedError".into(),
         // The core's `CoreError` and the relay's "not now"
         // (`TransientError`) are one here.

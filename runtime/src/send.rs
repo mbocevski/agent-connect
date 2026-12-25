@@ -108,6 +108,9 @@ pub enum Ran {
     Done,
     /// It failed for good, and why (`Engine._fail_codes`).
     Failed(String),
+    /// A change failed, and why, since the relay refused its commit. The
+    /// commit stays pending: it may have been delivered all the same.
+    Refused(String),
 }
 
 /// Why a message fails when nobody else is in the group to receive it: the

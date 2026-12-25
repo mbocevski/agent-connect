@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
-    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, Keep, NO_WINNER_LIMIT, NotBuilt,
-    REBUILD_WAIT_SECS, Refusal, run_commit,
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Keep, NO_WINNER_LIMIT, NotBuilt,
+    REBUILD_WAIT_SECS, Refusal, Room, run_commit,
 };
 use agentconnect_runtime::log::{Collector, Record, hid_str};
 use agentconnect_runtime::outbox::{MAX_COMMIT_ATTEMPTS, Refused, Scheduler};
@@ -317,28 +317,20 @@ impl CommitHost for Host<'_> {
         }
     }
 
-    fn discard_pending_commit(&self, group_id: &str) {
-        self.call(format!("discard_pending_commit:{group_id}"));
+    fn change_landed(&self, _: i64, _: &GroupRow, _: &Json) -> Result<(), Stop> {
+        unreachable!("no recorded row landed late")
     }
 
-    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard {
-        // Only the commit the relay refused, checked and discarded as the
-        // same bytes.
-        assert_eq!(
-            self.sent.lock().unwrap().as_deref(),
-            Some(commit),
-            "the discard is of the bytes sent"
-        );
-        // A merge landing between the check before and this discard.
-        if self.case["merges_before_discard"]
-            .as_bool()
-            .unwrap_or(false)
-        {
-            self.call(format!("discard_pending_unless_merged:{group_id}:merged"));
-            return Discard::Merged;
-        }
+    fn invite_revoked(&self, _: &str) -> Result<bool, Stop> {
+        unreachable!("no recorded row landed late")
+    }
+
+    fn make_room(&self, _: &OutboxRow, _: &GroupRow) -> Result<Room, Stop> {
+        Ok(Room::Free)
+    }
+
+    fn discard_pending_commit(&self, group_id: &str) {
         self.call(format!("discard_pending_commit:{group_id}"));
-        Discard::Discarded
     }
 
     fn keep_refused(&self, group_id: &str, msg_id: &str, commit: &[u8]) -> Result<Keep, CoreError> {
@@ -587,6 +579,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
     match result {
         Ok(Ran::Done) => json!({"state": "done"}),
         Ok(Ran::Failed(code)) => json!({"state": "failed", "code": code}),
+        Ok(Ran::Refused(code)) => json!({"state": "refused", "code": code}),
         Err(Stop::RateLimited) => json!({"raised": "RateLimitedError"}),
         Err(Stop::Transient) => json!({"raised": "TransientError"}),
         Err(Stop::ProposalPending) => json!({"raised": "ProposalPendingError"}),

@@ -391,7 +391,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
 
     fn own_confirmed(&self) -> Result<(), Failure> {
         let key = own_confirmed_key(self.group_id);
-        self.t.stored(|tx| kv::set(tx, &key, self.msg_id))
+        self.t.stored(|tx| kv::set(tx, &key, self.msg_id))?;
+        // Reported as failed, and landed all the same.
+        self.t
+            .stored(|tx| crate::store::outbox::landed(tx, self.group_id, self.msg_id))
     }
 
     /// What a merged commit does to the group (`GroupService.after_commit`),
@@ -404,6 +407,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         // Messages that waited for this commit may go.
         self.t.wake_outbox();
+        let merged = own.then_some(self.msg_id);
+        if let Err(e) = self
+            .t
+            .stored(|tx| crate::store::outbox::end_refused(tx, self.group_id, merged))
+        {
+            return ready(Err(e));
+        }
         let env = self.relay_env();
         let summary = Json::from(event);
         let done = self.groups(|host| {
@@ -430,6 +440,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     fn removed<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         // Messages that waited for a commit end with the group.
         self.t.wake_outbox();
+        if let Err(e) = self
+            .t
+            .stored(|tx| crate::store::outbox::end_refused(tx, self.group_id, None))
+        {
+            return ready(Err(e));
+        }
         let legacy = self.older_daemon();
         ready(legacy.and_then(|legacy| {
             self.groups(|host| {

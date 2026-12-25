@@ -125,9 +125,15 @@ impl<T: Transport + 'static, M: Timer + 'static> ProposalHost for Proposer<'_, T
     }
 
     fn propose_leave(&self, group_id: &str) -> Result<Option<(Vec<u8>, i64)>, Stop> {
+        let node = self.node;
+        node.outbox_stored(|tx| crate::store::outbox::end_refused(tx, group_id, None))?;
         // Both under one lock: the envelope names the epoch the proposal is
         // made in, whatever commit is followed next.
         let proposed = self.core(group_id, |c, g| {
+            if g.pending_refused(c)? {
+                // Its own leave takes the place of a commit the relay refused.
+                g.discard_pending_commit(c)?;
+            }
             let epoch = g.epoch();
             Ok((g.propose_leave(c)?, epoch))
         })?;

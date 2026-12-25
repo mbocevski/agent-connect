@@ -51,6 +51,8 @@ use crate::store::{self, GroupRow, inbox, members, outbox, tasks, trust};
 pub(super) struct SendState {
     /// Wakes the outbox worker (`_outbox_wake`).
     wake: Notify,
+    /// Wakes the watch over changes that wait ([`super::waiting`]).
+    changes: Notify,
     /// The outbox's wake-ups, for the node's own checks.
     wakes: AtomicU64,
     /// Called at each wake, for a test to see what the outbox would find.
@@ -66,6 +68,7 @@ impl SendState {
         }
         self.wakes.fetch_add(1, Ordering::SeqCst);
         self.wake.notify_one();
+        self.changes.notify_one();
     }
 }
 
@@ -87,6 +90,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// the worker last waited).
     pub(super) fn outbox_woken(&self) -> tokio::sync::futures::Notified<'_> {
         self.send.wake.notified()
+    }
+
+    /// Resolves once a row was queued since the watch over the waiting
+    /// changes last looked.
+    pub(super) fn changes_woken(&self) -> tokio::sync::futures::Notified<'_> {
+        self.send.changes.notified()
     }
 
     /// How many times the outbox was woken.

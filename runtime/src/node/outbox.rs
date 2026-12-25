@@ -499,6 +499,11 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         state: &str,
         unsent: Option<(&str, &str)>,
     ) -> Result<Option<Json>, Stop> {
+        if state == outbox::REFUSED {
+            self.node
+                .outbox_stored(|tx| outbox::set_refused(tx, seq, None))?;
+            return Ok(None);
+        }
         let Some((group_id, msg_id)) = unsent else {
             self.node
                 .outbox_stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
@@ -883,8 +888,10 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         payload: Option<&Json>,
         state: Option<&str>,
     ) -> Result<(), Stop> {
-        self.node
-            .outbox_stored(|tx| outbox::update(tx, seq, payload, state))
+        self.node.outbox_stored(|tx| match state {
+            Some(outbox::REFUSED) => outbox::set_refused(tx, seq, payload),
+            _ => outbox::update(tx, seq, payload, state),
+        })
     }
 
     fn outbox_row(&self, seq: i64) -> Result<Option<OutboxRow>, Stop> {
@@ -897,7 +904,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
     }
 
     /// The cadence Update's commit, run by the node's commit host in its
-    /// own row: `done` or `failed`.
+    /// own row: `done`, `failed` or [`outbox::REFUSED`].
     fn run_commit<'a>(
         &'a self,
         row: &'a OutboxRow,
@@ -910,6 +917,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
             Ok(match Committer::new(self.node).run(row, group).await? {
                 Ran::Done => "done".to_owned(),
                 Ran::Failed(_) => "failed".to_owned(),
+                Ran::Refused(_) => outbox::REFUSED.to_owned(),
             })
         })
     }
@@ -2132,7 +2140,11 @@ pub(super) mod tests {
             };
             assert_eq!(
                 text(&failed[1]),
-                format!(r#"{{"intent": "remove", "code": "{code}"}}"#)
+                if sql == DROPPED {
+                    format!(r#"{{"intent": "remove", "code": "{code}", "outcome": "unknown"}}"#)
+                } else {
+                    format!(r#"{{"intent": "remove", "code": "{code}"}}"#)
+                }
             );
             let id = text(&failed[0]);
             assert_eq!(
@@ -2193,7 +2205,8 @@ pub(super) mod tests {
         // The relay said that it refused a commit made before.
         undo(Some(refused), true);
         step(&node).await;
-        let unnamed = r#"{"intent": "remove_instances", "code": "not_built"}"#;
+        let unnamed =
+            r#"{"intent": "remove_instances", "code": "not_built", "outcome": "unknown"}"#;
         assert_eq!(events()[1..], [text(unnamed)]);
         // The store's view ended, the core's didn't.
         write(&node, "UPDATE groups SET status = 'left'");
@@ -2287,7 +2300,7 @@ pub(super) mod tests {
                 "SELECT data FROM events WHERE type = 'commit_failed'"
             ),
             [[SqlValue::Text(format!(
-                r#"{{"intent": "remove_instances", "code": "{code}"}}"#
+                r#"{{"intent": "remove_instances", "code": "{code}", "outcome": "unknown"}}"#
             ))]]
         );
     }
@@ -4054,7 +4067,7 @@ pub(super) mod tests {
                             let id = &frame["env"]["msg_id"];
                             if frame["env"]["kind"] == "commit" {
                                 refused += 1;
-                                say(&peer, &json!({"t": "error", "msg_id": id, "code": "internal", "detail": ""}));
+                                say(&peer, &json!({"t": "error", "msg_id": id, "code": "bad_request", "detail": ""}));
                             } else {
                                 say(&peer, &json!({"t": "accepted", "msg_id": id}));
                             }
@@ -4063,8 +4076,8 @@ pub(super) mod tests {
                 }
             }
         }
-        assert!(refused > 1, "{refused}");
-        assert_eq!(rows(&node), ["app:done", "commit:failed"]);
+        assert_eq!(refused, 1);
+        assert_eq!(rows(&node), ["app:done", "commit:refused"]);
         let told = query(&node, "SELECT data FROM events WHERE type LIKE '%failed'");
         assert!(told.is_empty(), "{told:?}");
     }
