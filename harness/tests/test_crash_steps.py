@@ -10,6 +10,7 @@ counts once."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -41,6 +42,7 @@ from agentconnect_harness.crash import (
     moderated_by,
     nothing_left,
     retried,
+    started,
     until,
 )
 from agentconnect_harness.limits import APP_HOLD_SECS
@@ -95,7 +97,13 @@ async def commit(node: Node, gid: str, turns: int) -> None:
 
 @pytest.mark.parametrize(
     ("point", "mode"),
-    points("receive", "process.before_mls", "process.after_mls", "process.before_commit"),
+    points(
+        "receive",
+        "process.before_mls",
+        "process.after_mls",
+        "process.before_commit",
+        "consume.before_commit",
+    ),
 )
 async def test_an_application_message_is_delivered_exactly_once(
     cluster: Cluster, advance: Advance, point: str, mode: str
@@ -112,6 +120,76 @@ async def test_an_application_message_is_delivered_exactly_once(
     await nothing_left(b)
     inbox = [r for r in dump(b.data_dir, ["inbox"])["inbox"] if r["group_id"] == gid]
     assert [r for r in inbox if r["state"] == "pending"] == []
+
+
+async def test_a_recorded_message_is_retried_until_its_entry_is_consumed(
+    cluster: Cluster, advance: Advance
+) -> None:
+    """The retry finds the message recorded, so only its journal entry is
+    left to consume: when that fails too, there is another retry."""
+    (a, b), gid = await members(cluster, 2)
+    arm(b, "receive.after_tx", "raise")
+    arm(b, "core.consume.before_commit", "raise")
+    await a.send(gid, {"text": "one"})
+    await until(lambda: fired(b, "receive.after_tx"))
+    await retried(b, advance, lambda: fired(b, "core.consume.before_commit"))
+    # Read after the first is through, whichever way it went.
+    await a.send(gid, {"text": "two"})
+    await retried(b, advance, lambda: "two" in texts(b, gid))
+    await exactly(b, gid, ["one", "two"])
+    await nothing_left(b)
+
+
+@pytest.mark.parametrize("then", ["reconnect", "restart"])
+async def test_an_entry_that_cant_be_consumed_holds_up_nobody_for_good(
+    cluster: Cluster, advance: Advance, then: str
+) -> None:
+    """Every try to consume a message's entry fails, as on a full disk: the
+    message is given up for now, unacked, the human is told, and the message
+    after it goes on. A reconnect or a restart consumes the entry."""
+    tries, point = 8, "core.consume.before_commit"
+    (a, b), gid = await members(cluster, 2)
+    acked: list[str] = []
+
+    def acks(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "ack":
+            acked.append(frame["msg_id"])
+        return [frame]
+
+    b.proxy.client_filters.append(acks)
+
+    def failures() -> int:
+        return started(b)._node_failpoints_fired_for_testing().count(point)
+
+    def failed() -> list[dict[str, Any]]:
+        page = b.api_now("GET", "/v0/events?after=0") or {"events": []}
+        return [e for e in page["events"] if e["type"] == "processing_failed"]
+
+    arm(b, point, "raise")
+    one = await a.send(gid, {"text": "one"})
+    await a.send(gid, {"text": "two"})
+    for n in range(1, tries + 1):
+        await until(lambda n=n: failures() == n)
+        assert one not in acked
+        if n < tries:
+            arm(b, point, "raise")  # for the next try, which waits for the clock
+            async with asyncio.timeout(WAIT):
+                while failures() == n:
+                    wake = started(b)._next_wake_for_testing()
+                    if wake is not None:
+                        await advance(wake + 0.001)
+                    await asyncio.sleep(0.005)
+    # Given up. The next message is handled on the same connection.
+    await b.wait(lambda: "two" in texts(b, gid))
+    await until(lambda: [e["data"]["reason"] for e in failed()] == ["StorageError"])
+    assert one not in acked
+    if then == "restart":
+        await b.restart()
+        await until(lambda: one in acked)
+    else:
+        await retried(b, advance, lambda: one in acked)
+    await exactly(b, gid, ["one", "two"])
+    await nothing_left(b)
 
 
 @pytest.mark.parametrize(
@@ -170,7 +248,8 @@ async def test_an_own_commit_is_confirmed_once(
 
 
 @pytest.mark.parametrize(
-    ("point", "mode"), points("welcome", "join.after_stage", "join.before_commit")
+    ("point", "mode"),
+    points("welcome", "join.after_stage", "join.before_commit", "consume.before_commit"),
 )
 async def test_a_welcome_joins_once(
     cluster: Cluster, advance: Advance, point: str, mode: str

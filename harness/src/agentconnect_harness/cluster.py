@@ -70,7 +70,12 @@ QUIET = 0.25
 
 
 def core_of(node: Node) -> ac.Client:
-    """The stopped ``node``'s core, opened from its files and keys."""
+    """The stopped ``node``'s core, opened from its files and keys. Refused
+    while it runs: opening a core writes, which can lock the node out of its
+    own database."""
+    if node.native is not None:
+        msg = "the node runs: stop it before its core is opened"
+        raise RuntimeError(msg)
     data_dir = node.data_dir
     keys = FileKeystore(data_dir / "keys")
     instance, db_key = keys.get("instance"), keys.get("db_key")

@@ -107,8 +107,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
         Box::pin(receive::malformed(self, env, problem))
     }
 
-    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()> {
-        Box::pin(settle::settle_recorded(self, env))
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move { settle::settle_recorded(self, env).await.map_err(storage) })
     }
 
     fn ack_recorded<'a>(&'a self, env: &'a Value, state: &'a str) -> BoxFuture<'a, ()> {
@@ -429,8 +429,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
         Lookups::inbox_state(self, sender, msg_id)
     }
 
-    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()> {
-        Box::pin(settle::settle_recorded(self, env))
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move { settle::settle_recorded(self, env).await.map_err(storage) })
     }
 
     fn group_active(&self, group_id: &str) -> Result<bool, Failure> {
@@ -477,20 +477,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
     }
 
     fn consume(&self, env: &Value) -> Result<(), Failure> {
-        let databases = self.databases().ok_or_else(|| storage("stopped"))?;
         let key = envelope::journal_key(
             text(env, "sender").unwrap_or_default(),
             &envelope::msg_id(env),
         );
         let group_id = text(env, "group_id").and_then(|g| b64_decode(g, "group_id").ok());
-        let client = databases
-            .client()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        client
-            .journal_consume(group_id.as_deref(), &key)
-            .map(drop)
-            .map_err(storage)
+        self.consume_entry(&key, group_id.as_deref())
     }
 
     fn wake_delivery(&self) {

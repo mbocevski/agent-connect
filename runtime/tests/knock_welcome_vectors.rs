@@ -518,8 +518,9 @@ impl KnockSender for Host {
         }
         Ok(())
     }
-    fn journal_consume(&self, key: &str) {
+    fn journal_consume(&self, key: &str) -> Result<(), Failure> {
         self.call(json!(["journal_consume", key]));
+        Ok(())
     }
     fn ack(&self, msg_id: &str) {
         self.call(json!(["ack", msg_id]));

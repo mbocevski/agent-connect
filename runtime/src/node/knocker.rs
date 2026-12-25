@@ -332,15 +332,9 @@ where
             Ok(())
         })
     }
-    fn journal_consume(&self, key: &str) {
-        if let Ok(databases) = self.databases() {
-            // Suppressed, as the Python's is: the entry is consumed again.
-            let _ = databases
-                .client()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .journal_consume(None, key);
-        }
+    fn journal_consume(&self, key: &str) -> Result<(), Failure> {
+        let node = self.node.get().ok_or_else(super::inbound::stopped)?;
+        node.consume_entry(key, None)
     }
     fn ack(&self, msg_id: &str) {
         if let Some(node) = self.node.get() {
@@ -814,7 +808,7 @@ mod tests {
         })
         .unwrap();
         assert_ne!(capabilities(), before, "queued with the join");
-        host.journal_consume("no/such-entry");
+        host.journal_consume("no/such-entry").unwrap();
         assert_eq!(host.journal_pending_knocks().unwrap(), Vec::<String>::new());
         let acks = node.acks_sent();
         host.ack("m-welcome");
@@ -856,7 +850,7 @@ mod tests {
         // A join's body runs nowhere: the node stopped.
         let ran = host.apply(None, &mut |_| unreachable!("no node to run it on"));
         assert_eq!(ran.unwrap_err().reason, "stopped");
-        host.journal_consume("no/such-entry");
+        assert!(host.journal_consume("no/such-entry").is_err());
         host.ack("m-1");
         host.wake();
     }

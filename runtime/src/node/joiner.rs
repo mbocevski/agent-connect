@@ -127,9 +127,8 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     fn group_epoch(&self, gid: &[u8]) -> Result<i64, CoreError> {
         Ok(i64::try_from(self.group(gid)?.epoch()).unwrap_or(i64::MAX))
     }
-    fn journal_consume(&self, key: &str) {
-        // Suppressed, as the Python's is: the entry is consumed again.
-        let _ = self.client().journal_consume(None, key);
+    fn journal_consume(&self, key: &str) -> Result<(), Failure> {
+        self.node.consume_entry(key, None)
     }
     fn knock_welcome(&self, env: &Value, wrapped: &[u8]) -> Result<Option<String>, Failure> {
         self.node.knock_welcome(env, wrapped)

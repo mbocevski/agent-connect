@@ -2158,7 +2158,9 @@ mod tests {
         .unwrap();
         // Settling a message the journal has no entry for leaves nothing.
         let settled = env(&group, "m-settle");
-        crate::receive::Finishing::settle_recorded(&node, &settled).await;
+        crate::receive::Finishing::settle_recorded(&node, &settled)
+            .await
+            .unwrap();
         assert_eq!(
             query(
                 &node,

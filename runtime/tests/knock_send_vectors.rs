@@ -428,7 +428,7 @@ impl KnockSender for Host {
     ) -> Result<(), Failure> {
         unreachable!("no Welcome comes here")
     }
-    fn journal_consume(&self, _: &str) {
+    fn journal_consume(&self, _: &str) -> Result<(), Failure> {
         unreachable!("no Welcome comes here")
     }
     fn ack(&self, _: &str) {

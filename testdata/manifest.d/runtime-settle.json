@@ -1,0 +1,5 @@
+{
+  "description": "The Python runtime's last resorts for a recorded or failing message on a stand-in world (inbox, groups, journal, finished joins, forgotten secrets, relay acks, groups deleted in the core, delivery wake-ups): Engine._fail_bare, the replay's Engine._fail_entry_bare and Engine._settle_recorded with _unrecorded_join, alone and in turn as a redelivery and a replay race after a reconnect, each step with its own failing operations; each answer and the state after each step; journal keys and inbox rows in their key spaces (a Welcome's welcome:, an older daemon's bare key, a failure the core never checked under unchecked:). Recorded from the Python engine, but for the ack of a message whose entry the core may still hold, which the Rust runtime doesn't send; runtime/tests/settle_vectors.rs replays it and writes the expected values of a case that is new or changed (TESTING.md).",
+  "suites": ["rust"],
+  "written_by": "runtime/tests/settle_vectors.rs"
+}

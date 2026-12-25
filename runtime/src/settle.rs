@@ -7,8 +7,10 @@
 //!   ([`settle_recorded`]): its journal entry consumed, a join's secrets
 //!   forgotten, a group that is no longer active deleted in the core unless
 //!   a leave after a mismatch still needs its state. All of it is
-//!   idempotent, and the core's failures are ignored: the next sight of the
-//!   message tries again, and the host erases what it couldn't.
+//!   idempotent. While the entry can't be consumed the message isn't
+//!   settled: the caller doesn't ack it and tries again (ADR-004: consumed,
+//!   and only then acked). The core's other failures are ignored: the host
+//!   erases what it couldn't.
 //! - **A Welcome the core joined is never consumed while its group has no
 //!   row here.** It is settled through its journal entry instead
 //!   ([`journal::fail_entry_bare`]), which records the group out of sync,
@@ -19,7 +21,8 @@
 //!   a message the core journalled through its entry, so a joined group
 //!   stays visible whichever of the replay and the relay's redelivery gets
 //!   there first after a reconnect; any other message is marked failed and
-//!   settled as recorded. Either way the relay's copy is acked.
+//!   settled as recorded. Either way the relay's copy is acked, but never
+//!   while the core may still hold the message's entry.
 
 use agentconnect_core::encoding::b64_decode;
 use serde_json::Value;
@@ -80,14 +83,13 @@ fn journal_entry<S: Settle>(host: &S, env: &Value) -> Option<S::Entry> {
 /// can't be read (it may be a joined group's), or the core joined a group
 /// with no row here, which is then settled bare (or, if that fails, left
 /// pending) (`_unrecorded_join`).
-async fn unrecorded_join<S: Settle>(host: &S, key: &str) -> bool {
-    let Ok(pending) = host.pending() else {
+async fn unrecorded_join<S: Settle>(host: &S, key: &str) -> Result<bool, String> {
+    let pending = host.pending().inspect_err(|_| {
         // Not its text: the core's own error.
         tracing::warn!(error = "CoreError", "welcome_settle_deferred");
-        return true;
-    };
+    })?;
     let Some(entry) = pending.into_iter().find(|e| host.key(e) == key) else {
-        return false;
+        return Ok(false);
     };
     let joined = journal::joined(
         host.welcome(&entry),
@@ -96,36 +98,49 @@ async fn unrecorded_join<S: Settle>(host: &S, key: &str) -> bool {
     );
     match joined {
         Some((group_id, _)) if host.group_status(&group_id).is_none() => {
-            journal::fail_entry_bare(host, &entry).await;
-            true
+            if journal::fail_entry_bare(host, &entry).await {
+                Ok(true)
+            } else {
+                Err("the entry isn't settled".to_owned())
+            }
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
 /// Finish what follows a recorded message's effects (`_settle_recorded`).
-pub async fn settle_recorded<S: Settle>(host: &S, env: &Value) {
+///
+/// # Errors
+///
+/// The message's journal entry is still pending, or may be: the message
+/// isn't acked, and is settled again.
+pub async fn settle_recorded<S: Settle>(host: &S, env: &Value) -> Result<(), String> {
+    let settled = consume_recorded(host, env).await;
+    host.wake_delivery();
+    settled
+}
+
+/// [`settle_recorded`], but for the delivery workers' wake.
+async fn consume_recorded<S: Settle>(host: &S, env: &Value) -> Result<(), String> {
     let key = key(env);
-    let welcome = text(env, "kind") == Some("welcome_wrapped");
-    if welcome && unrecorded_join(host, &key).await {
-        host.wake_delivery();
-        return;
-    }
-    if welcome {
-        if host.consume(&key, None).is_ok() {
+    if text(env, "kind") == Some("welcome_wrapped") {
+        if !unrecorded_join(host, &key).await? {
+            host.consume(&key, None)?;
             let _ = host.forget_join_secrets();
         }
     } else if let Some(group_id) = text(env, "group_id")
         && let Ok(gid) = b64_decode(group_id, "group_id")
-        && host.consume(&key, Some(&gid)).is_ok()
-        && host
+    {
+        host.consume(&key, Some(&gid))?;
+        if host
             .group_status(group_id)
             .is_some_and(|status| status != "active")
-        && !host.kept_for_leave(group_id)
-    {
-        host.delete_group(&gid);
+            && !host.kept_for_leave(group_id)
+        {
+            host.delete_group(&gid);
+        }
     }
-    host.wake_delivery();
+    Ok(())
 }
 
 /// The last resort for a message whose failure couldn't be recorded in
@@ -157,7 +172,11 @@ pub async fn fail_bare<S: Settle>(host: &S, env: &Value) -> bool {
         tracing::error!(error = "StorageError", "inbound_unsettled");
         return false;
     }
-    settle_recorded(host, env).await;
+    if settle_recorded(host, env).await.is_err() {
+        // The core may hold its entry still: only the relay's next copy or a
+        // replay settles it.
+        return false;
+    }
     host.ack(msg_id).await;
     tracing::error!(group = %crate::log::hid_str(group_id), "message_failed_unreported");
     true

@@ -313,7 +313,11 @@ pub trait Handling: Lookups + Sync {
     ) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Finish what follows a recorded message (`_settle_recorded`).
-    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()>;
+    ///
+    /// # Errors
+    ///
+    /// Its journal entry isn't consumed: retried, and not acked.
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Ack a message recorded in `state` ([`ack_recorded`]).
     fn ack_recorded<'a>(&'a self, env: &'a Value, state: &'a str) -> BoxFuture<'a, ()>;
@@ -363,7 +367,7 @@ pub async fn handle_env<H: Handling>(h: &H, env: &Value) -> Result<(), Failure> 
     match route(env, h)? {
         Route::Malformed(problem) => h.malformed(env, problem).await,
         Route::Recorded(state) => {
-            h.settle_recorded(env).await;
+            h.settle_recorded(env).await?;
             h.ack_recorded(env, &state).await;
             let msg = crate::log::hid_str(text(env, "msg_id"));
             tracing::debug!(msg = %msg, "duplicate_ignored");
@@ -872,7 +876,11 @@ pub trait Finishing {
     /// Finish what follows a recorded message's effects
     /// (`_settle_recorded`, [`crate::settle::settle_recorded`]);
     /// idempotent.
-    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, ()>;
+    ///
+    /// # Errors
+    ///
+    /// Its journal entry isn't consumed: the message is retried.
+    fn settle_recorded<'a>(&'a self, env: &'a Value) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Whether this instance holds the group and it is active.
     ///
@@ -992,7 +1000,7 @@ pub async fn finish<F: Finishing + ?Sized>(
     );
     let mut state = f.inbox_state(sender, msg_id)?;
     if state.is_some() {
-        f.settle_recorded(env).await;
+        f.settle_recorded(env).await?;
     } else if !f.group_active(group_id)? {
         state = Some(f.apply_dropped(path, env)?);
     } else {

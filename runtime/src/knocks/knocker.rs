@@ -146,9 +146,12 @@ pub trait KnockSender: KnockerHost {
         scope: Option<&emit::Scope>,
         body: &mut dyn FnMut(&dyn JoinTx) -> Result<(), Failure>,
     ) -> Result<(), Failure>;
-    /// Consume a journal entry (`client.journal_consume`); a failure is
-    /// suppressed, as the Python's is.
-    fn journal_consume(&self, key: &str);
+    /// Consume a journal entry (`client.journal_consume`).
+    ///
+    /// # Errors
+    ///
+    /// The core's store's: the Welcome is retried, and not acked.
+    fn journal_consume(&self, key: &str) -> Result<(), Failure>;
     /// Ack the relay's message (`_ack`).
     fn ack(&self, msg_id: &str);
     /// The knocks whose join the core journalled and hasn't consumed
@@ -931,7 +934,7 @@ impl<H: KnockSender> Knocks<H> {
         let msg_id = env["msg_id"].as_str().unwrap_or_default().to_owned();
         let group_id = b64(gid);
         self.join_once(knock_id, gid, &group_id, (&sender, &msg_id))?;
-        host.journal_consume(&crate::envelope::journal_key(&sender, &msg_id));
+        host.journal_consume(&crate::envelope::journal_key(&sender, &msg_id))?;
         host.failpoint("knock_welcome.after_consume")
             .map_err(|e| failed(&e.to_string()))?;
         host.ack(&msg_id);

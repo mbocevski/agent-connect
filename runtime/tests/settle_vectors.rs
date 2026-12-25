@@ -4,7 +4,9 @@
 //! as a redelivery and a replay race after a reconnect, leave the stand-in
 //! world as the Python runtime's `Engine._fail_bare`, `_fail_entry_bare` and
 //! `_settle_recorded` do: a Welcome the core joined is never consumed without
-//! its group (ADR-011).
+//! its group (ADR-011). But for one thing: no message is acked while the core
+//! may still hold its entry. The file, recorded from the Python, is written
+//! by this suite now (`TESTING.md`).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -18,6 +20,10 @@ use serde_json::{Value, json};
 
 #[path = "common/log_hygiene.rs"]
 mod log_hygiene;
+#[path = "common/replay.rs"]
+mod replay;
+
+const FILE: &str = "runtime-settle.json";
 
 fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
@@ -87,6 +93,10 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    fn acks(&self) -> usize {
+        self.state.borrow()["acked"].as_array().unwrap().len()
     }
 
     fn pending_now(&self) -> bool {
@@ -192,55 +202,74 @@ impl Settle for World {
     }
 }
 
-#[test]
-fn settling_leaves_what_the_python_runtime_leaves() {
-    log_hygiene::capture();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-settle.json");
-    let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let cases = vectors["cases"].as_array().unwrap();
-    assert!(cases.len() > 250);
-    for case in cases {
-        let name = case["name"].as_str().unwrap();
-        let e = &case["entry"];
-        let world = World {
-            fails: RefCell::default(),
-            state: RefCell::new(case["before"].clone()),
-            leaving: case["start"]["leaving"].as_bool().unwrap_or(false),
-            entry: Entry {
-                key: e["key"].as_str().unwrap().to_owned(),
-                welcome: e["welcome"].as_bool().unwrap(),
-                group_id: b64_decode(e["group_id"].as_str().unwrap(), "group").unwrap(),
-                context: e["context"].as_str().unwrap().as_bytes().to_vec(),
-            },
+/// One case's steps, each with its answer and the world after it.
+fn stepped(case: &Value) -> Value {
+    let name = case["name"].as_str().unwrap();
+    let e = &case["entry"];
+    let world = World {
+        fails: RefCell::default(),
+        state: RefCell::new(case["before"].clone()),
+        leaving: case["start"]["leaving"].as_bool().unwrap_or(false),
+        entry: Entry {
+            key: e["key"].as_str().unwrap().to_owned(),
+            welcome: e["welcome"].as_bool().unwrap(),
+            group_id: b64_decode(e["group_id"].as_str().unwrap(), "group").unwrap(),
+            context: e["context"].as_str().unwrap().as_bytes().to_vec(),
+        },
+    };
+    // An entry that no retry consumes: a group id that doesn't read, or an
+    // older daemon's key.
+    let message = case["start"]["message"].as_str().unwrap();
+    let never = ["message_odd_group", "welcome_legacy"].contains(&message);
+    let env = &case["env"];
+    let mut steps = case["steps"].clone();
+    for (i, step) in steps.as_array_mut().unwrap().iter_mut().enumerate() {
+        *world.fails.borrow_mut() = step["fails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect();
+        let failed = !world.fails.borrow().is_empty();
+        let acked = world.acks();
+        let answer = match step["op"].as_str().unwrap() {
+            "fail_bare" => json!(block_on(settle::fail_bare(&world, env))),
+            "fail_entry_bare" if world.pending_now() => {
+                json!(block_on(journal::fail_entry_bare(&world, &world.entry)))
+            }
+            "fail_entry_bare" => json!("skipped"),
+            _ => {
+                let settled = block_on(settle::settle_recorded(&world, env));
+                // Settled, so acked, only once its entry is gone.
+                assert!(
+                    settled.is_err() || never || !world.pending_now(),
+                    "{name}, step {i}: {case}"
+                );
+                // And tried again only for a failure of the step's.
+                assert!(settled.is_ok() || failed, "{name}, step {i}: {case}");
+                Value::Null
+            }
         };
-        let env = &case["env"];
-        for (i, step) in case["steps"].as_array().unwrap().iter().enumerate() {
-            *world.fails.borrow_mut() = step["fails"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|f| f.as_str().unwrap().to_owned())
-                .collect();
-            let answer = match step["op"].as_str().unwrap() {
-                "fail_bare" => json!(block_on(settle::fail_bare(&world, env))),
-                "fail_entry_bare" if world.pending_now() => {
-                    json!(block_on(journal::fail_entry_bare(&world, &world.entry)))
-                }
-                "fail_entry_bare" => json!("skipped"),
-                _ => {
-                    block_on(settle::settle_recorded(&world, env));
-                    Value::Null
-                }
-            };
-            world.fails.borrow_mut().clear();
-            assert_eq!(answer, step["answer"], "{name}, step {i}: {case}");
-            assert_eq!(
-                *world.state.borrow(),
-                step["after"],
-                "{name}, step {i}: {case}"
-            );
-        }
+        assert!(
+            world.acks() == acked || never || !world.pending_now(),
+            "{name}, step {i}: acked with its entry pending: {case}"
+        );
+        world.fails.borrow_mut().clear();
+        step["answer"] = answer;
+        step["after"] = world.state.borrow().clone();
     }
+    json!({"steps": steps})
+}
+
+#[test]
+fn settling_leaves_what_the_vectors_say() {
+    log_hygiene::capture();
+    replay::check(FILE, &["steps"], stepped);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(FILE);
+    let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(vectors["cases"].as_array().unwrap().len() > 250);
     log_hygiene::check(
         &vectors,
         &[
@@ -250,4 +279,37 @@ fn settling_leaves_what_the_python_runtime_leaves() {
             "welcome_settle_deferred",
         ],
     );
+}
+
+/// The last resort doesn't ack a message whose entry the core may still hold:
+/// the journal can't be read, so nothing says that the entry went.
+#[test]
+fn the_last_resort_acks_nothing_while_the_journal_cant_be_read() {
+    let gid = b64(b"group");
+    for (kind, key, welcome) in [
+        ("welcome_wrapped", "welcome:s/m", true),
+        ("application", "s/m", false),
+    ] {
+        let env = json!({"v": 0, "kind": kind, "msg_id": "m", "sender": "s", "group_id": gid});
+        let world = World {
+            fails: RefCell::new(["pending".to_owned(), "consume".to_owned()].into()),
+            state: RefCell::new(json!({
+                "inbox": {}, "groups": {}, "joins": [], "journal": [key], "consumed": [],
+                "forgets": 0, "acked": [], "deleted": [], "wakes": 0,
+            })),
+            leaving: false,
+            entry: Entry {
+                key: key.to_owned(),
+                welcome,
+                group_id: b"group".to_vec(),
+                context: json!({"env": env}).to_string().into_bytes(),
+            },
+        };
+        assert!(!block_on(settle::fail_bare(&world, &env)), "{kind}");
+        assert_eq!((world.acks(), world.pending_now()), (0, true), "{kind}");
+        // The relay's next copy finds the journal in order.
+        world.fails.borrow_mut().clear();
+        assert!(block_on(settle::fail_bare(&world, &env)), "{kind}");
+        assert_eq!((world.acks(), world.pending_now()), (1, false), "{kind}");
+    }
 }
