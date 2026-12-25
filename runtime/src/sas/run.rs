@@ -802,6 +802,16 @@ fn pair(
     maybe_reveal(h, runs, i)
 }
 
+/// Whether this instance's commitment `own` is on record as sent and not
+/// revealed. The store is asked, not the run: a transaction that queued the
+/// reveal may have taken effect though its commit reported an error, and the
+/// run went back to before it.
+fn unrevealed(h: &mut dyn Host, group_id: &str, own: Option<[u8; 32]>) -> Result<bool, Error> {
+    Ok(store::sas::sent(h.tx())?
+        .iter()
+        .any(|s| s.group_id == group_id && own.is_some_and(|c| s.commitment == c)))
+}
+
 /// Step 3: the reveal, once paired and once the relay accepted this
 /// instance's commitment. The answered commitment is stored in the same
 /// transaction that queues the reveal, so before the reveal goes out.
@@ -813,6 +823,13 @@ fn maybe_reveal(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error
     if run.reveal_queued || !run.commit_accepted || !run.under_way() {
         return Ok(());
     }
+    let (group_id, own) = (run.group_id.clone(), run.commitment);
+    if !unrevealed(h, &group_id, own)? {
+        // The peer may know the nonce: revealed again, for a commitment made
+        // since, it would give the peer a second try at the code.
+        return abort(h, runs, i, "failed", None);
+    }
+    let run = &runs.all[i];
     let nonce = run
         .nonce
         .as_ref()
@@ -822,8 +839,8 @@ fn maybe_reveal(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error
         ("epoch".into(), opt_u64(run.epoch)),
         ("nonce".into(), text(&b64(nonce.expose()))),
     ]);
-    let (group_id, epoch, peer) = (run.group_id.clone(), run.epoch_or_zero(), run.peer.clone());
-    let own = run.commitment.map_or_else(Vec::new, |c| c.to_vec());
+    let (epoch, peer) = (run.epoch_or_zero(), run.peer.clone());
+    let own = own.map_or_else(Vec::new, |c| c.to_vec());
     store::sas::add_answered(h.tx(), &group_id, epoch, &commitment)?;
     store::sas::forget_sent(h.tx(), &group_id, &own)?;
     send(h, runs, i, SAS_REVEAL, body, vec![peer])?;
@@ -1629,14 +1646,9 @@ fn on_cancel(
             && !run.revealed
         {
             // The peer may hold this run's commitment, and would pair its
-            // next run with it. The store is asked too: a commit that took
-            // effect but reported an error queued a reveal that the run
-            // doesn't know of.
+            // next run with it.
             let own = run.commitment;
-            let unrevealed = store::sas::sent(h.tx())?
-                .iter()
-                .any(|s| s.group_id == group_id && own.is_some_and(|c| s.commitment == c));
-            if unrevealed {
+            if unrevealed(h, &group_id, own)? {
                 send_cancel(h, runs, i)?;
             }
             abort(h, runs, i, "peer_cancelled", None)?;

@@ -402,9 +402,10 @@ enum Tamper {
 }
 
 /// Seal and send every message `from` queued (the relay accepts them in
-/// order), and hand them to `to`, changed as `tamper` says.
+/// order), and hand them to `to`, changed as `tamper` says; each side keeps to
+/// its own store.
 fn deliver(
-    store: &Store<SqlCipherStorage>,
+    (store_from, store_to): (&Store<SqlCipherStorage>, &Store<SqlCipherStorage>),
     from: &mut Side,
     to: &mut Side,
     tamper: Tamper,
@@ -414,7 +415,7 @@ fn deliver(
     for q in &queued {
         // The runs are the side's own; they are taken out for the call.
         let mut runs = std::mem::take(&mut from.runs);
-        act(store, from, |h| {
+        act(store_from, from, |h| {
             run::on_sealed(h, &mut runs, Some(&q.meta)).unwrap();
             run::on_sent(h, &mut runs, &q.meta).unwrap();
         });
@@ -446,7 +447,7 @@ fn deliver(
         // A message carries the epoch it was sealed in: the sender's.
         let epoch = from.group.epoch();
         let mut runs = std::mem::take(&mut to.runs);
-        act(store, to, |h| {
+        act(store_to, to, |h| {
             let group_id = h.side.group_id();
             // A step that fails is kept for the test, as the node would
             // keep the message for another try.
@@ -551,8 +552,8 @@ fn exchange_between(
     for _ in 0..6 {
         nonce_a = nonce_a.or(revealed(&a));
         nonce_b = nonce_b.or(revealed(&b));
-        let moved =
-            deliver(store_a, &mut a, &mut b, a_to_b) + deliver(store_b, &mut b, &mut a, b_to_a);
+        let moved = deliver((store_a, store_b), &mut a, &mut b, a_to_b)
+            + deliver((store_b, store_a), &mut b, &mut a, b_to_a);
         if moved == 0 {
             break;
         }
@@ -684,8 +685,8 @@ fn a_forked_view_never_pairs_and_its_code_would_differ() {
     let run_a = start(&sa.1, &human, &mut a, &b_id);
     let run_b = start(&sb.1, &human, &mut b, &a_id);
     for _ in 0..4 {
-        deliver(&sa.1, &mut a, &mut b, Tamper::None);
-        deliver(&sb.1, &mut b, &mut a, Tamper::None);
+        deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
+        deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None);
     }
     let (va, vb) = (
         view(&sa.1, &human, &mut a, &run_a),
@@ -803,8 +804,8 @@ fn a_store_failure_checking_the_reveal_or_deriving_the_code_is_retried() {
         start(&sb.1, &human, &mut b, &a_id);
         a.fail = Some((op, disk()));
         for _ in 0..6 {
-            let moved = deliver(&sa.1, &mut a, &mut b, Tamper::None)
-                + deliver(&sb.1, &mut b, &mut a, Tamper::None);
+            let moved = deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None)
+                + deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None);
             if moved == 0 {
                 break;
             }
@@ -1144,7 +1145,7 @@ fn the_paired_commitment_arriving_again_is_ignored() {
         .unwrap()
         .inner
         .clone();
-    deliver(&sa.1, &mut a, &mut b, Tamper::None);
+    deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
     let before = (
         view(&sb.1, &human, &mut b, &run_b),
         b.queued.len(),
@@ -1367,8 +1368,8 @@ fn a_flood_under_the_peers_instance_id_leaves_the_peers_budget() {
     );
     let run_a = start(&sa.1, &human, &mut a, &b_id);
     let run_b = start(&sb.1, &human, &mut b, &a_id);
-    while deliver(&sa.1, &mut a, &mut b, Tamper::None)
-        + deliver(&sb.1, &mut b, &mut a, Tamper::None)
+    while deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None)
+        + deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None)
         > 0
     {}
     let va = view(&sa.1, &human, &mut a, &run_a);
@@ -1628,6 +1629,144 @@ fn a_run_whose_reveal_only_the_store_knows_cancels_nothing() {
     assert!(a.queued.is_empty(), "{:?}", queued(&a));
 }
 
+/// A's run, waiting, its commitment accepted by the relay and no longer in
+/// what it queued: a peer's commitment is answered with the reveal at once.
+fn waiting_accepted(
+    store: &Store<SqlCipherStorage>,
+    human: &Human<'_>,
+    a: &mut Side,
+    b: &Side,
+) -> String {
+    let run_a = start(store, human, a, &b.identity());
+    let commit = a.queued.remove(0);
+    assert_eq!(commit.inner["kind"], "control.sas_commit");
+    on_runs(store, a, |h, runs| {
+        run::on_sealed(h, runs, Some(&commit.meta)).unwrap();
+        run::on_sent(h, runs, &commit.meta).unwrap();
+    });
+    run_a
+}
+
+/// The run gave its nonce away at most once: it ended without a code, and
+/// what it queued holds the one reveal. A warning if that one was sealed.
+fn ended_after_one_reveal(a: &Side, view: &Value, sealed: bool) {
+    assert_eq!(queued(a), ["control.sas_reveal"], "sealed: {sealed}");
+    assert_eq!(
+        (&view["state"], &view["reason"], &view["warning"]),
+        (&json!("aborted"), &json!("failed"), &json!(sealed)),
+        "{view}"
+    );
+    assert!(view.get("sas").is_none_or(Value::is_null), "{view}");
+}
+
+/// The transaction that paired the run and queued its reveal took effect, but
+/// its commit reported an error, so the runs went back to before it. The peer
+/// may know the nonce by now: a commitment it sends next isn't answered with
+/// the same nonce, which would give it a second try at the code.
+#[test]
+fn a_nonce_whose_reveal_only_the_store_knows_is_not_revealed_again() {
+    for sealed in [false, true] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let run_a = waiting_accepted(&store, &human, &mut a, &b);
+        let rng = Rng::for_test("sas-e2e/two-commitments");
+        let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+        let commit = |c: &[u8; 32]| ceremony(&b, "control.sas_commit", &a_id, c);
+        let (first, second) = (rng.array::<32>().unwrap(), rng.array::<32>().unwrap());
+        let mark = a.runs.mark();
+        hear(&store, &mut a, (&b_id, &b_instance), &commit(&first));
+        assert_eq!(queued(&a), ["control.sas_reveal"]);
+        assert!(a.runs.back_to(mark).is_empty(), "the run goes on");
+        if sealed {
+            let meta = a.queued[0].meta.clone();
+            on_runs(&store, &mut a, |h, runs| {
+                run::on_sealed(h, runs, Some(&meta)).unwrap();
+            });
+        }
+        hear(&store, &mut a, (&b_id, &b_instance), &commit(&second));
+        let view = view(&store, &human, &mut a, &run_a);
+        ended_after_one_reveal(&a, &view, sealed);
+    }
+}
+
+/// The same when the relay's `accepted` queued the reveal: heard again, it
+/// queues no second one.
+#[test]
+fn an_accepted_whose_reveal_only_the_store_knows_queues_no_second_one() {
+    for sealed in [false, true] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (run_a, _) = paired_unrevealed(&store, &human, &mut a, &b);
+        let commit = a.queued.remove(0);
+        let accepted = |a: &mut Side| {
+            on_runs(&store, a, |h, runs| {
+                run::on_sent(h, runs, &commit.meta).unwrap();
+            });
+        };
+        let mark = a.runs.mark();
+        accepted(&mut a);
+        assert_eq!(queued(&a), ["control.sas_reveal"]);
+        assert!(a.runs.back_to(mark).is_empty(), "the run goes on");
+        if sealed {
+            let meta = a.queued[0].meta.clone();
+            on_runs(&store, &mut a, |h, runs| {
+                run::on_sealed(h, runs, Some(&meta)).unwrap();
+            });
+        }
+        accepted(&mut a);
+        let view = view(&store, &human, &mut a, &run_a);
+        ended_after_one_reveal(&a, &view, sealed);
+    }
+}
+
+/// A step that really rolled back revealed nothing: the run pairs and reveals
+/// when the commitment is handled again.
+#[test]
+fn a_run_whose_reveal_was_rolled_back_reveals_on_the_next_try() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let run_a = waiting_accepted(&store, &human, &mut a, &b);
+    let theirs = Rng::for_test("sas-e2e/theirs").array::<32>().unwrap();
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+    let (group_id, epoch) = (a.group_id(), a.group.epoch());
+    let mark = a.runs.mark();
+    let mut runs = std::mem::take(&mut a.runs);
+    let rolled_back = store.transaction(|tx| {
+        let mut host = RealHost {
+            tx,
+            me: a_id.clone(),
+            instance: a.instance(),
+            side: &mut a,
+        };
+        run::on_message(
+            &mut host,
+            &mut runs,
+            &group_id,
+            &b_id,
+            &b_instance,
+            epoch,
+            &commit,
+        )
+        .unwrap();
+        Err::<(), _>(StorageError::Backend("disk".into()))
+    });
+    assert!(rolled_back.is_err());
+    a.runs = runs;
+    assert_eq!(queued(&a), ["control.sas_reveal"]);
+    a.queued.clear(); // its outbox row rolled back too
+    assert!(a.runs.back_to(mark).is_empty(), "the run goes on");
+    hear(&store, &mut a, (&b_id, &b_instance), &commit);
+    assert_eq!(queued(&a), ["control.sas_reveal"]);
+    assert_eq!(view(&store, &human, &mut a, &run_a)["state"], "exchanging");
+}
+
 /// Cancels use the sender's budget as commitments do: once it is spent, a
 /// cancel isn't looked at, and neither is a commitment.
 #[test]
@@ -1733,14 +1872,14 @@ fn no_code_before_this_sides_own_reveal_is_sealed() {
     let (b_id, a_id) = (b.identity(), a.identity());
     let run_a = start(&sa.1, &human, &mut a, &b_id);
     let run_b = start(&sb.1, &human, &mut b, &a_id);
-    deliver(&sa.1, &mut a, &mut b, Tamper::None);
-    deliver(&sb.1, &mut b, &mut a, Tamper::None);
+    deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
+    deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None);
     // Both reveals are queued; B's arrives while A's still waits.
-    deliver(&sb.1, &mut b, &mut a, Tamper::None);
+    deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None);
     let early = view(&sa.1, &human, &mut a, &run_a);
     assert_eq!(early["state"], "exchanging", "{early}");
     assert!(early.get("sas").is_none(), "{early}");
-    deliver(&sa.1, &mut a, &mut b, Tamper::None);
+    deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
     let (va, vb) = (
         view(&sa.1, &human, &mut a, &run_a),
         view(&sb.1, &human, &mut b, &run_b),
@@ -1763,8 +1902,8 @@ fn a_comparison_with_another_member_leaves_the_code_answerable() {
     let (b_id, a_id) = (b.identity(), a.identity());
     let run_a = start(&sa.1, &human, &mut a, &b_id);
     start(&sb.1, &human, &mut b, &a_id);
-    while deliver(&sa.1, &mut a, &mut b, Tamper::None)
-        + deliver(&sb.1, &mut b, &mut a, Tamper::None)
+    while deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None)
+        + deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None)
         > 0
     {}
     let mut answerable = |peer: &str| {
