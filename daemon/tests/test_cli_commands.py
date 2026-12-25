@@ -1337,6 +1337,21 @@ def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:
     assert "in order" in lines[2]
 
 
+def test_events_say_what_wasnt_done_and_that_it_may_have_landed(fake: Fake) -> None:
+    data = {"code": "attempts_exhausted", "outcome": "unknown"}
+    lines, _ = shown_event(fake, "commit_failed", {**data, "intent": "policy"})
+    assert "Not done, as far as this node knows: changing the group's policy." in lines[1]
+    assert "may have taken effect all the same" in lines[1]
+    assert "`change_landed` follows" in lines[2]
+    # What a removal means is said below its own event.
+    for intent in ("remove", "remove_instances", None, ["x"]):
+        assert len(shown_event(fake, "commit_failed", {**data, "intent": intent})[0]) == 1
+    lines, _ = shown_event(
+        fake, "change_landed", {"intent": "policy", "commit_failed_event_id": "e1"}
+    )
+    assert lines[1] == "    This change was reported as failed. It has taken effect after all."
+
+
 def test_events_say_that_a_message_was_never_sent(fake: Fake) -> None:
     data = {"msg_id": "m", "code": "failed"}
     assert len(shown_event(fake, "send_failed", data)[0]) == 1

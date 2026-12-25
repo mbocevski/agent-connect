@@ -212,8 +212,9 @@ struct Behind {
 pub struct Scheduler {
     postponed: BTreeMap<i64, Postponed>,
     refusals: BTreeMap<i64, u32>,
-    /// When a commit's first `internal` came, and how many did.
-    unanswered: BTreeMap<i64, (f64, u32)>,
+    /// A row's commit by its `msg_id`, when its first `internal` came, and
+    /// how many did.
+    unanswered: BTreeMap<i64, (String, f64, u32)>,
     behind: BTreeMap<i64, Behind>,
     throttled_until: f64,
     throttle: Delays,
@@ -465,12 +466,17 @@ impl Scheduler {
         Refused::Postpone
     }
 
-    /// The relay answered the commit of row `seq` with `internal`. Whether
-    /// that is the [`MAX_COMMIT_ATTEMPTS`]th time or later, and
-    /// [`NEVER_ANSWERED_SECS`] after the first. The count starts again with
-    /// the runtime.
-    pub fn never_answered(&mut self, seq: i64, now: f64) -> bool {
-        let (since, tries) = self.unanswered.entry(seq).or_insert((now, 0));
+    /// The relay answered `commit`, the `msg_id` of row `seq`'s commit, with
+    /// `internal`. Whether that is the [`MAX_COMMIT_ATTEMPTS`]th time or
+    /// later, and [`NEVER_ANSWERED_SECS`] after the first. The count starts
+    /// again with another commit, and with the runtime.
+    pub fn never_answered(&mut self, seq: i64, commit: &str, now: f64) -> bool {
+        let first = || (commit.to_owned(), now, 0);
+        let counted = self.unanswered.entry(seq).or_insert_with(first);
+        if counted.0 != commit {
+            *counted = first();
+        }
+        let (_, since, tries) = counted;
         *tries += 1;
         *tries >= MAX_COMMIT_ATTEMPTS && now - *since >= NEVER_ANSWERED_SECS
     }
@@ -543,6 +549,7 @@ impl Scheduler {
     /// once it ran (`_refusals.pop`).
     pub fn forget(&mut self, seq: i64) {
         self.refusals.remove(&seq);
+        self.unanswered.remove(&seq);
     }
 
     /// Row `seq` ran to an end: `done` if it went through, which resets the

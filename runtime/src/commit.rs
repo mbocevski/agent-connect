@@ -419,10 +419,10 @@ pub trait CommitHost: Sync {
     /// The relay answered row `seq`'s own send "not now".
     fn refused(&self, seq: i64, code: &str) -> Refused;
 
-    /// The relay answered row `seq`'s commit with `internal`: whether it has
-    /// done so for so long that no answer is to be expected
+    /// The relay answered `commit`, the `msg_id` of row `seq`'s commit, with
+    /// `internal`: whether it has done so for so long that no answer is to be expected
     /// ([`crate::outbox::Scheduler::never_answered`]).
-    fn never_answered(&self, seq: i64) -> bool;
+    fn never_answered(&self, seq: i64, commit: &str) -> bool;
 
     /// Move row `seq`, not built, to the end of the queue and postpone it
     /// there ([`NotBuilt::Requeue`]), so its lane goes on without it.
@@ -1179,14 +1179,14 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                         if host.refused(row.seq, &refusal.code) == Refused::Pause {
                             return Err(Stop::RateLimited);
                         }
-                        if &*refusal.code != "internal" || !host.never_answered(row.seq) {
+                        let msg_id = py_str(env.get("msg_id"));
+                        if &*refusal.code != "internal" || !host.never_answered(row.seq, &msg_id) {
                             return Err(Stop::Transient);
                         }
                         // What the relay did with it isn't known. It ends as
                         // a refused one does, so that it can't hold the
                         // group's messages and changes up for ever.
                         if let Some(ct) = ct.as_deref() {
-                            let msg_id = py_str(env.get("msg_id"));
                             merged = host
                                 .keep_refused(&group.group_id, &msg_id, ct)
                                 .map_err(core_stop)?

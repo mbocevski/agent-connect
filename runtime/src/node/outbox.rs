@@ -162,11 +162,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         lock(&self.outbox.sched).refused(seq, code)
     }
 
-    /// The relay answered row `seq`'s commit with `internal`: whether it has
-    /// done so for too long.
-    pub(super) fn outbox_never_answered(&self, seq: i64) -> bool {
+    /// The relay answered `commit`, row `seq`'s, with `internal`: whether it
+    /// has done so for too long.
+    pub(super) fn outbox_never_answered(&self, seq: i64, commit: &str) -> bool {
         let now = self.now_f64();
-        lock(&self.outbox.sched).never_answered(seq, now)
+        lock(&self.outbox.sched).never_answered(seq, commit, now)
     }
 
     /// Row `from` moved to the end of the queue as `to`: `to` waits out

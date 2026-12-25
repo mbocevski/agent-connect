@@ -441,9 +441,12 @@ impl CommitHost for Host<'_> {
         self.scheduler.lock().unwrap().refused(seq, code)
     }
 
-    fn never_answered(&self, seq: i64) -> bool {
+    fn never_answered(&self, seq: i64, commit: &str) -> bool {
         // No time passes in a case.
-        self.scheduler.lock().unwrap().never_answered(seq, 0.0)
+        self.scheduler
+            .lock()
+            .unwrap()
+            .never_answered(seq, commit, 0.0)
     }
 
     fn requeue(&self, seq: i64) -> Result<(), Stop> {

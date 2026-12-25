@@ -673,8 +673,8 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.node.outbox_refused(seq, code)
     }
 
-    fn never_answered(&self, seq: i64) -> bool {
-        self.node.outbox_never_answered(seq)
+    fn never_answered(&self, seq: i64, commit: &str) -> bool {
+        self.node.outbox_never_answered(seq, commit)
     }
 
     fn requeue(&self, seq: i64) -> Result<(), Stop> {
@@ -1894,6 +1894,42 @@ mod tests {
             sent[0]["env"]["msg_id"], sent[1]["env"]["msg_id"],
             "built again"
         );
+    }
+
+    /// The count of `internal` is the commit's: one built again on the next
+    /// epoch isn't given up on at its first.
+    #[tokio::test]
+    async fn a_commit_built_again_has_its_own_count_of_internal() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        for _ in 0..8 {
+            let (ran, _) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
+            assert_eq!(ran, Err(Stop::Transient));
+            node.timer.advance(Duration::from_secs(110));
+        }
+        node.timer.advance(Duration::from_secs(60));
+        let base = node.timer.waiting();
+        let winner = async {
+            waiting_for_the_winner(&node, &group, base).await;
+            super::super::outbox::tests::write(&node, "UPDATE groups SET epoch = epoch + 1");
+            node.frame_done();
+        };
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let answer = |frame: &Value| match sends.fetch_add(1, Ordering::SeqCst) {
+            0 => refused("epoch_conflict")(frame),
+            _ => refused("internal")(frame),
+        };
+        let ((ran, sent), ()) =
+            tokio::join!(run_once(&node, &mut peer, seq, &group, answer), winner);
+        assert_eq!((ran, sent.len()), (Err(Stop::Transient), 2));
+        assert_ne!(sent[0]["env"]["msg_id"], sent[1]["env"]["msg_id"]);
+        // Its own eight, and its own quarter of an hour.
+        for n in 2..=8 {
+            node.timer.advance(Duration::from_secs(150));
+            let (ran, _) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
+            let given_up = Ok(Ran::Refused("attempts_exhausted".into()));
+            assert_eq!(ran == given_up, n == 8, "{n}: {ran:?}");
+        }
     }
 
     /// A commit row that ran and was refused for good, ended as the worker

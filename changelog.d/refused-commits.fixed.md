@@ -8,5 +8,6 @@
   with `internal`, the messages of that group wait for it: `change_waiting`
   then says how many, also for a key update that the daemon made by itself.
   After 15 minutes of that the change fails with `outcome: unknown`, and the
-  messages go out. `send_failed` has `sent: false` for a
+  messages go out. `agentconnect events` says in words what wasn't done and
+  that it may have taken effect. `send_failed` has `sent: false` for a
   message that was never sent to the relay.
