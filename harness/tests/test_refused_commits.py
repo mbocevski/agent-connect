@@ -83,7 +83,7 @@ async def test_a_refused_removal_that_landed_is_corrected(group: GroupFixture) -
     (landed,) = events(a, gid, "change_landed")
     assert landed["data"]["commit_failed_event_id"] == failed["event_id"]
     assert c.me not in members(a, gid)
-    assert a.epoch(gid) == b.epoch(gid)
+    await b.wait(lambda: a.epoch(gid) == b.epoch(gid))
     await a.wait(lambda: a.outbox_queued == 0)
     await a.send(gid, {"text": "in step"})
     await b.wait(lambda: "in step" in b.adapter.texts(gid))
@@ -94,7 +94,8 @@ async def test_a_removal_asked_for_again_goes_out_as_the_same_commit(group: Grou
     lie = Lie(a)
     await a.remove_member(gid, c.me)
     await a.wait(lambda: bool(events(a, gid, "commit_failed")))
-    epoch = b.epoch(gid)
+    epoch = a.epoch(gid) + 1
+    await b.wait(lambda: b.epoch(gid) == epoch)
     await a.remove_member(gid, c.me)
     await a.wait(lambda: len(events(a, gid, "commit_failed")) == 2)
     await lie.hand_on()
