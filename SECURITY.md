@@ -131,7 +131,7 @@ mapping and the recommended external review, is in
   removing the package rather than ignoring it. `libgcc_s.so.1`, which the
   Rust binaries need (static libgcc doesn't remove that dependency), is
   copied from the build stage, under its multiarch directory, because the
-  base lacks it. It comes from the pinned `rust:1.100.0-bookworm` builder and
+  base lacks it. It comes from the pinned `rust` bookworm builder image and
   is updated with it. The builder (Debian 12, glibc 2.36) is older than the
   base (Debian 13, glibc 2.41); a binary linked against the older glibc runs on
   the newer one. It isn't a dpkg package in the final image, so Trivy

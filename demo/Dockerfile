@@ -11,8 +11,9 @@
 
 FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /usr/local/bin/uv
-# rust-toolchain.toml asks for clippy and llvm-tools, which a build doesn't need.
-ENV RUSTUP_TOOLCHAIN=1.100.0 \
+# rust-toolchain.toml asks for clippy and llvm-tools, which a build doesn't need:
+# build with the toolchain the image already has (RUST_VERSION is the image's).
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} \
     UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \

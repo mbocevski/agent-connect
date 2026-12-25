@@ -55,3 +55,11 @@ def test_buildkit_is_pinned_the_same_wherever_the_release_builds_with_it() -> No
     assert len(pins) == release.count("uses: docker/setup-buildx-action@")
     assert len(set(pins)) == 1, pins
     assert DIGEST.search(pins[0]), pins
+
+
+def test_no_dockerfile_names_a_rust_toolchain_of_its_own() -> None:
+    """The image tag says which compiler builds, and Dependabot moves it; a
+    number beside it stays behind and makes the build download another."""
+    for path in _tracked("*Dockerfile*"):
+        for value in re.findall(r"RUSTUP_TOOLCHAIN=(\S+)", path.read_text(encoding="utf-8")):
+            assert value == "${RUST_VERSION}", f"{path.relative_to(ROOT)}: {value}"
