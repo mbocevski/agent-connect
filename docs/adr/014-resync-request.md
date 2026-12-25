@@ -204,7 +204,7 @@ each that isn't a success:
 | Neither, and the relay names a later epoch | As today: 60 seconds after each refusal, and at the third the group is out of sync (`no_winning_commit`). The commit is discarded, its key saved, and the instance asks for its way back. The human gets `commit_failed` for the change |
 | Neither, and the relay names no later epoch | The same bytes go again, at most 8 times. Then the change fails with `commit_failed`. The commit stays pending, and is no longer sent |
 | A refusal that sending again can't change (`bad_request`, say) | The change fails at once with the same event. The commit stays pending, and is no longer sent |
-| No answer, or only "not now" (`rate_limited`, say) | The same bytes go again for as long as it takes. A change made by a human that has neither landed nor failed after 10 minutes raises `change_waiting` once, also while the instance is offline. So does any change, the runtime's own included, whose commit was sent and has kept messages of the group waiting that long |
+| No answer, or only "not now" (`rate_limited`, say) | The same bytes go again for as long as it takes. A change made by a human that has neither landed nor failed after 10 minutes raises `change_waiting` once, also while the instance is offline. So does any change, the runtime's own included, that has had no final answer for that long while messages of the group wait for it |
 
 **The event says that the outcome is unknown.** `commit_failed` carries
 `outcome: unknown` for every kind of change whose commit was sent, since only
@@ -510,7 +510,7 @@ is possible 24 hours after the last one, or at once when the human asks for it.
 |---|---|---|
 | The instance's human | `resync_requested` | Out of sync; asked the group for a way back |
 | | `group_resynced` | Who answered; members, roles and policy before and after; verification reset; confirmed by whom, or what is needed |
-| | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes, or messages of the group wait because the relay hasn't given a final answer to a change, an automatic one included |
+| | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes, or a change, an automatic one included, has had no final answer from the relay for that long and messages of the group wait for it |
 | | `change_landed` | A change they were told had failed took effect after all |
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
@@ -700,7 +700,8 @@ feature is off until slice 7.
    crash in between; neither commit ever comes, and an owner's removal ends
    with `commit_failed` and `removal_failed`, with and without a later epoch in
    the refusal; a relay that only ever says "not now", or nothing, raises
-   `change_waiting`. In a 1:1 where an Add is refused for good, a message still
+   `change_waiting`; an automatic key update that gets no final answer raises it
+   once if a message waits, and not if none does. In a 1:1 where an Add is refused for good, a message still
    goes out, and the peer's leave is taken in; a refused Add that the relay
    delivers later raises `change_landed`; a withdrawn change isn't sent again;
    a refused Add that lands after its approval was withdrawn sends no Welcome,
