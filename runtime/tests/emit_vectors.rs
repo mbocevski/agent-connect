@@ -132,7 +132,7 @@ fn events_are_recorded_as_the_python_records_them() {
     let (v, ordered) = ordered::load(path);
     // The Python's, and those the Rust runtime has added since.
     let mut human = strings(&v["human_events"]);
-    human.extend(["removal_failed", "roles_held"].map(str::to_owned));
+    human.extend(["member_silent", "removal_failed", "roles_held"].map(str::to_owned));
     human.sort();
     assert_eq!(human, HUMAN_EVENTS);
     let cases = v["cases"].as_array().unwrap();

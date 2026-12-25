@@ -52,6 +52,7 @@ use crate::policy::{Decision, Settings};
 use crate::pyjson;
 use crate::pyjson::Json;
 use crate::sas::SAS_KINDS;
+use crate::silent;
 use crate::store::policy::{AuditRow, TranscriptKeep, TranscriptRow, audit_add, transcript_add};
 use crate::store::{MemberRow, groups as groups_store, inbox, kv, members, membership};
 use crate::violations::VIOLATIONS;
@@ -198,7 +199,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         let mut forks = Forks::new(self.t);
         let heard = forkwatch::heard(&mut forks, self.group_id, mailbox_id, epoch, replayed)
             .map_err(|e| fork_failure(self.group_id, &e));
-        ready(heard)
+        drop(forks);
+        ready(heard.and_then(|()| {
+            self.t
+                .stored(|tx| silent::heard(tx, self.group_id, mailbox_id))
+        }))
     }
 
     /// A message the daemon keeps to itself, never delivered to an adapter
@@ -401,11 +406,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         self.t.wake_outbox();
         let env = self.relay_env();
         let summary = Json::from(event);
-        ready(self.groups(|host| {
+        let done = self.groups(|host| {
             run_to_end(async {
                 groups::forget_leaves(host, self.group_id, &summary)?;
                 groups::after_commit(host, self.group_id, &summary, env.as_ref(), own).await
             })
+        });
+        ready(done.and_then(|()| {
+            let now = self.t.now_secs();
+            let added = self
+                .t
+                .stored(|tx| silent::after_commit(tx, self.group_id, event, own, now))?;
+            if added {
+                self.t.node.wake_groups(); // it names them when their time is up
+            }
+            Ok(())
         }))
     }
 
@@ -431,9 +446,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// Another member's leave proposal (`GroupService.on_leave_proposed`).
     fn leave_proposed<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
         let member = Json::from(event.get("member").unwrap_or(&Value::Null));
-        ready(
-            self.groups(|host| run_to_end(groups::on_leave_proposed(host, self.group_id, &member))),
-        )
+        let mailbox = event["member"]["mailbox_id"].as_str().unwrap_or_default();
+        let done =
+            self.groups(|host| run_to_end(groups::on_leave_proposed(host, self.group_id, &member)));
+        ready(done.and_then(|()| {
+            self.t
+                .stored(|tx| silent::heard(tx, self.group_id, mailbox))
+        }))
     }
 }
 

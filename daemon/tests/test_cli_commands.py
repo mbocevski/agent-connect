@@ -1297,6 +1297,17 @@ def test_events_say_when_a_removals_outcome_is_unknown(fake: Fake) -> None:
     assert lines[1:] == [f"    The removal of 1 instance(s) of {BOB} failed (not_permitted)."]
 
 
+def test_events_say_what_a_silent_member_may_mean(fake: Fake) -> None:
+    data = {"identity": BOB, "instance_id": "0a", "mailbox_id": "mb", "added_at": 0}
+    lines, _ = shown_event(fake, "member_silent", data)
+    text = " ".join(line.strip() for line in lines[1:])
+    assert f"You added {BOB}" in text
+    assert "nothing has arrived from it yet" in text
+    assert "It may be offline" in text
+    assert f"`agentconnect remove {GID} {BOB}`" in text
+    assert "failed" not in text
+
+
 def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
     bad = "ac:v0:\x1b[2J\n\u202eowner"
     holder = {"identity": bad, "roles": [bad], "seen": bad}
@@ -1304,6 +1315,7 @@ def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
         ("roles_held", {"roles": [holder]}),
         ("group_rejoined", {"roles": [holder]}),
         ("removal_failed", {"identity": bad, "code": bad, "outcome": "unknown"}),
+        ("member_silent", {"identity": bad}),
     ):
         lines, _ = shown_event(fake, kind, data)
         assert any("ac:v0:?[2J??owner" in line for line in lines)

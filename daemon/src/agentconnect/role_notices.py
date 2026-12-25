@@ -1,6 +1,7 @@
 """What ``agentconnect events`` tells the human below the events about who
-holds a role and about a removal that failed (docs/groups.md, "Departed
-roles"). Identities and names come from peers: every value is cleaned."""
+holds a role, about a removal that failed and about a member that has sent
+nothing (docs/groups.md, "Departed roles" and "Membership events"). Identities
+and names come from peers: every value is cleaned."""
 
 from __future__ import annotations
 
@@ -43,6 +44,8 @@ def notice(event: Mapping[str, Any]) -> list[str]:
             return ["Who holds a role in the group:", *_holders(event, data)]
         case "removal_failed":
             return _removal(data)
+        case "member_silent":
+            return _silent(event, data)
         case _:
             return []
 
@@ -60,6 +63,16 @@ def _holders(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
         CHECK,
         f"The owner takes a role away with `agentconnect group role {group} <identity> member`,"
         f" or `agentconnect group policy {group} --moderator none` for the floor moderator.",
+    ]
+
+
+def _silent(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
+    group, whom = clean(event.get("group_id")), clean(data.get("identity"))
+    return [
+        f"You added {whom} a day ago or more, and nothing has arrived from it yet, not",
+        "even the message its software sends by itself. It may be offline, or its software",
+        "may not have taken the group up. If its human says that it can't see the group,",
+        f"remove it (`agentconnect remove {group} {whom}`) and send a new invite.",
     ]
 
 

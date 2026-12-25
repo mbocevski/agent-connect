@@ -196,7 +196,9 @@ everyone to leave; leaving is the human's decision) and the delivery events
 and `succession_vote` and `owner_succeeded` ([owner
 succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave
 after a short-code mismatch ended,
-[groups.md](groups.md#after-a-short-code-mismatch)); the human token sees them.
+[groups.md](groups.md#after-a-short-code-mismatch)), and `member_silent` (an
+instance you added has sent nothing for a day,
+[groups.md](groups.md#a-member-that-has-sent-nothing)); the human token sees them.
 
 `relay_misbehaviour` reports something a conforming relay doesn't do; both
 tokens see it. Its `reason` is, for example, `routing_mismatch`,

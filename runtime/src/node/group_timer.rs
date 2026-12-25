@@ -2,8 +2,9 @@
 //! secrets of the invites a commit closed and revokes them at the relay
 //! ([`crate::groups::revoke_closed_invites`]), then the per-group checks:
 //! the pending leaves' ([`crate::groups::check_leaves`]), this instance's
-//! own leave's timeout ([`crate::groups::leave_timeout`]) and the
-//! succession's ([`crate::succession::check`]).
+//! own leave's timeout ([`crate::groups::leave_timeout`]), the
+//! succession's ([`crate::succession::check`]) and the added instances that
+//! sent nothing ([`crate::silent`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
@@ -14,14 +15,17 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::tx::InTx;
 use super::{Node, child};
 use crate::after_commit;
 use crate::backoff::Backoff;
 use crate::expire::KEPT_SECRETS;
 use crate::groups::{Delay, GroupError, InviteHost, InviteRevokeHost, RevokeFailure, Revoked};
+use crate::inbound::Failure;
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
+use crate::silent;
 use crate::store::invites::{self, InviteRow};
 use crate::store::{GroupRow, groups, kv, membership};
 
@@ -130,7 +134,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         Ok(due)
                     })?;
                     let succession = self.transact(None, |t| super::succession::check(t, gid))?;
-                    Ok([leaves, timeout, succession])
+                    let silent = self.transact(None, |t| self.name_silent(t, gid))?;
+                    Ok([leaves, timeout, succession, silent])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
@@ -143,6 +148,27 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         }
         Ok(times.into_iter().reduce(f64::min))
+    }
+
+    /// Name the instances this one added that have sent nothing since
+    /// ([`silent`]), and when the next one's time is up. Nothing is decided
+    /// while the relay may still hold what they sent: the drain's end wakes
+    /// the timer.
+    fn name_silent(&self, t: &InTx<'_, T, M>, group_id: &str) -> Result<Option<i64>, Failure> {
+        if !self.link_drained() {
+            return Ok(None);
+        }
+        let now = t.now_secs();
+        let (notices, next) = t.stored(|tx| silent::due(tx, group_id, now))?;
+        for notice in notices {
+            t.emit(
+                Some(group_id),
+                silent::EVENT,
+                Some(&notice.cause),
+                &notice.data,
+            )?;
+        }
+        Ok(next)
     }
 
     pub(super) fn timer_backoff(&self) -> Backoff {
