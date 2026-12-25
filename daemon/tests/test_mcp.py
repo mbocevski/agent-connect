@@ -10,6 +10,7 @@ import os
 import secrets
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -898,6 +899,38 @@ async def test_a_signal_ends_the_wait_for_the_answers(owned: Path) -> None:
 
 #: Their answers are more than a pipe holds.
 MANY = [rpc(n, "tools/list") for n in range(1, 13)]
+
+
+async def test_a_full_output_that_does_not_block_is_not_a_closed_one(owned: Path) -> None:
+    """One socket for both ways: asyncio makes the input non-blocking, and the
+    output with it. The client is only slow to read."""
+    ours, servers = socket.socketpair()
+    servers.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)  # less than an answer
+    config = Config(relay_url="", relay_host="", data_dir=owned)
+    out = os.dup(servers.fileno())
+    server = McpServer(
+        config, cast("Any", None), stdin=servers.fileno(), stdout=out, clock=FakeClock()
+    )
+    server.session = session_for(owned, Owner())
+    running = asyncio.ensure_future(server.run())
+    ours.sendall(b"".join(line + b"\n" for line in (HELLO, READY, *MANY)))
+    full = 0
+    for _ in range(100_000):  # until the server's end has been full for a while
+        writing = server._output._writing is not None
+        full += writing and not select.select([], [out], [], 0)[1]
+        if full > 500 or running.done():
+            break
+        await asyncio.sleep(0)
+    assert not os.get_blocking(out)
+    answers = b""
+    while answers.count(b"\n") < 1 + len(MANY):
+        answers += await asyncio.wait_for(asyncio.to_thread(ours.recv, 1 << 16), 5)
+    ours.shutdown(socket.SHUT_WR)
+    await running
+    assert all("result" in json.loads(line) for line in answers.splitlines())
+    os.close(out)
+    ours.close()
+    servers.close()
 
 
 @pytest.mark.parametrize("last", [[], [b'{"id": 99, "method": 5}'] * 3])

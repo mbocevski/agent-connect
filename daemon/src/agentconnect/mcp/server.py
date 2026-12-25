@@ -20,6 +20,7 @@ import contextlib
 import fcntl
 import json
 import os
+import select
 import signal
 import stat
 import threading
@@ -354,7 +355,9 @@ class Output:
     of a wait whose result that was (:meth:`Session.result_written`).
 
     A client may stop reading without closing its end, and then a write waits
-    for ever. So each write runs in a daemon thread that nothing has to wait
+    for ever, also on a non-blocking descriptor: the output is one when the
+    client uses one socket or terminal for both ways, as asyncio makes the input
+    non-blocking. So each write runs in a daemon thread that nothing has to wait
     for, and once the server is ending (:meth:`hurry`) it has a limit. After a
     write that failed or ran out of time, :meth:`close`: nothing more is
     written, and ``closed`` hears of it."""
@@ -429,8 +432,11 @@ class Output:
             left, ok = memoryview(data), True
             try:
                 while left:
-                    left = left[os.write(self._fd, left) :]
-            except OSError:  # the client closed its end
+                    try:
+                        left = left[os.write(self._fd, left) :]
+                    except BlockingIOError:  # full
+                        select.select([], [self._fd], [])
+            except (OSError, ValueError):  # the client closed its end
                 ok = False
             with contextlib.suppress(RuntimeError):  # the loop has ended
                 loop.call_soon_threadsafe(settle, ok)
