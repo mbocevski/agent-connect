@@ -136,7 +136,7 @@ pub use capabilities::CapabilitiesError;
 pub use deliveries::{DELIVERABLE_WAIT, deliverable_in};
 pub use flush::STOP_FLUSH;
 pub use send::Queued;
-pub use stopping::{STOP_GIVE_UP, STOP_WARN, StopWatch, step};
+pub use stopping::{STOP_GIVE_UP, STOP_WARN, StopWatch, Tracked, step};
 #[cfg(feature = "native")]
 pub use stopping::{apart, unless_overdue};
 #[cfg(test)]
@@ -335,7 +335,7 @@ pub struct Node<T: Transport, M: Timer> {
     relay_url: String,
     backoff_rng: Rng,
     stop: watch::Sender<bool>,
-    running: watch::Sender<usize>,
+    running: Arc<watch::Sender<usize>>,
     /// Which step the stop is in, and the names of the running work.
     stopping: stopping::Stopping,
     /// The calls from outside the workers holding the databases
@@ -707,7 +707,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             relay_url: config.relay_url.clone(),
             backoff_rng,
             stop: watch::Sender::new(false),
-            running: watch::Sender::new(0),
+            running: Arc::new(watch::Sender::new(0)),
             stopping: stopping::Stopping::new(),
             host_calls: watch::Sender::new(0),
             inbound: inbound::InboundState::new(frames_in),
@@ -1094,7 +1094,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         name: &'static str,
         worker: impl Fn() -> Task + Send + 'static,
     ) {
-        let node = Arc::clone(self);
         let stop = self.stop.subscribe();
         let backoff = Backoff::new(
             SUPERVISOR_BASE,
@@ -1103,11 +1102,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             child(&self.backoff_rng),
         )
         .expect("constant settings");
-        self.work_begins(name);
+        let running = self.work_begins(name);
+        let node = Arc::clone(self);
         spawn.spawn(Box::pin(async move {
+            // Dropped in reverse: off the count only once the node is let go.
+            let _running = running;
+            let node = node;
             let (clock, timer) = (Arc::clone(&node.clock), Arc::clone(&node.timer));
             supervised(name, worker, stop, clock.as_ref(), timer.as_ref(), backoff).await;
-            node.work_ended(name);
         }));
     }
 
@@ -1117,17 +1119,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// databases. `None` once the node is stopping: the work isn't run.
     /// The guard takes it off the count however it ends.
     #[must_use]
-    pub fn track(self: &Arc<Self>) -> Option<Tracked<T, M>> {
+    pub fn track(&self) -> Option<Tracked> {
         self.track_as("handler")
     }
 
     /// [`Node::track`], for work the stop's watch names `name`.
-    fn track_as(self: &Arc<Self>, name: &'static str) -> Option<Tracked<T, M>> {
+    fn track_as(&self, name: &'static str) -> Option<Tracked> {
         if *self.stop.borrow() {
             return None;
         }
-        self.work_begins(name);
-        let tracked = Tracked(Arc::downgrade(self), name);
+        let tracked = self.work_begins(name);
         // Counted first, then the stop read again: a stop that began in
         // between either sees this count and waits for it, or is seen here.
         if *self.stop.borrow() {
@@ -1211,22 +1212,6 @@ impl<'a> Counted<'a> {
 impl Drop for Counted<'_> {
     fn drop(&mut self) {
         self.0.send_modify(|n| *n -= 1);
-    }
-}
-
-/// A piece of work counted among a node's running ones ([`Node::track`]):
-/// taken off the count when dropped, however the work ends (done,
-/// panicked, or dropped unfinished).
-pub struct Tracked<T: Transport + 'static, M: Timer + 'static>(
-    std::sync::Weak<Node<T, M>>,
-    &'static str,
-);
-
-impl<T: Transport + 'static, M: Timer + 'static> Drop for Tracked<T, M> {
-    fn drop(&mut self) {
-        if let Some(node) = self.0.upgrade() {
-            node.work_ended(self.1);
-        }
     }
 }
 
@@ -1582,6 +1567,49 @@ mod track_tests {
         for _ in 0..100 {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Notes, as it is woken, how many still hold the node.
+    struct Holders<N>(std::sync::Weak<N>, std::sync::Mutex<Vec<usize>>);
+
+    impl<N: Send + Sync> std::task::Wake for Holders<N> {
+        fn wake(self: Arc<Self>) {
+            self.1.lock().unwrap().push(self.0.strong_count());
+        }
+    }
+
+    /// The work that ends no longer holds the node once a stop hears of it:
+    /// the stop may run on another thread and answer at once, and the node
+    /// is gone then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn work_that_ends_lets_go_of_the_node_before_the_stop_hears_of_it() {
+        let (_dir, node, _group) = crate::node::test_support::node();
+        let node = Arc::new(node);
+        let holders = Arc::new(Holders(Arc::downgrade(&node), std::sync::Mutex::default()));
+        let waker = std::task::Waker::from(Arc::clone(&holders));
+        let spawn = crate::platform::TokioSpawn::new(tokio::runtime::Handle::current());
+        node.spawn_worker(&spawn, "a worker", || Box::pin(std::future::pending()));
+        let tracked = node.track().expect("a running node tracks work");
+        settle().await;
+        for end in [
+            Box::new(|| drop(tracked)) as Box<dyn FnOnce()>,
+            Box::new(|| {
+                node.stop.send_replace(true);
+            }),
+        ] {
+            let mut running = node.running.subscribe();
+            let mut ended = std::pin::pin!(running.changed());
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(ended.as_mut().poll(&mut context).is_pending());
+            end();
+            settle().await;
+        }
+        assert_eq!(*node.running.borrow(), 0);
+        assert_eq!(
+            *holders.1.lock().unwrap(),
+            [2, 1],
+            "the worker, then only this test"
+        );
     }
 
     /// Work tracked on a node holds its stop until the guard goes, however

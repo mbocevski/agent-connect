@@ -62,8 +62,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Spawn for Counted<T, M> {
         let Some(node) = self.node.upgrade() else {
             return; // the node is gone: nothing to run for
         };
-        node.work_begins("deliveries");
-        let done = super::Tracked(Arc::downgrade(&node), "deliveries");
+        let done = node.work_begins("deliveries");
         self.inner.spawn(Box::pin(async move {
             // Taken off the count however the task ends: done, panicked,
             // or dropped unfinished.

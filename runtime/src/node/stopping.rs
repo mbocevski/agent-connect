@@ -101,20 +101,39 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// Count a piece of work named `name` among the running ones.
-    pub(super) fn work_begins(&self, name: &'static str) {
+    /// Count a piece of work named `name` among the running ones, until the
+    /// guard is dropped.
+    pub(super) fn work_begins(&self, name: &'static str) -> Tracked {
         *lock(&self.stopping.names).entry(name).or_default() += 1;
         self.running.send_modify(|n| *n += 1);
+        Tracked {
+            name,
+            names: Arc::clone(&self.stopping.names),
+            running: Arc::clone(&self.running),
+        }
     }
+}
 
-    /// Take it off the count.
-    pub(super) fn work_ended(&self, name: &'static str) {
+/// A piece of work counted among a node's running ones ([`Node::track`]):
+/// taken off the count when dropped, however the work ends (done, panicked,
+/// or dropped unfinished). It doesn't hold the node: a stop that hears of the
+/// last one's end may answer at once, on another thread, and the node has to
+/// be gone then.
+#[derive(Debug)]
+pub struct Tracked {
+    name: &'static str,
+    names: Names,
+    running: Arc<watch::Sender<usize>>,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
         {
-            let mut names = lock(&self.stopping.names);
-            if let Some(n) = names.get_mut(name) {
+            let mut names = lock(&self.names);
+            if let Some(n) = names.get_mut(self.name) {
                 *n -= 1;
                 if *n == 0 {
-                    names.remove(name);
+                    names.remove(self.name);
                 }
             }
         }
