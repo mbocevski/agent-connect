@@ -69,6 +69,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`_fail_entry`): whether it went. If anything of it fails, it is
     /// logged and the entry stays, as before.
     pub(super) fn fail_entry(&self, entry: &JournalEntry, failure: &Failure) -> bool {
+        if self.failed_unjoined(entry) != Ok(false) {
+            // Its message is recorded as failed already, without the group it
+            // joined: the bare record shows that.
+            return false;
+        }
         let failed = (|| {
             let ctx =
                 limits::loads(&entry.context, MAX_PAYLOAD_DEPTH).map_err(|_| storage("context"))?;

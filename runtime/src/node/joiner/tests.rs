@@ -1581,27 +1581,44 @@ fn shown(w: &World, group_id: &str) -> Vec<Vec<SqlValue>> {
 
 /// A Welcome recorded only as failed has its join still to record: whichever
 /// comes next, the last resort, a replay or a redelivery, shows the group it
-/// joined out of sync, new here or over the row of an earlier membership, by
-/// an invite and by a knock. The core has joined, so the human must see the
-/// group to leave it. Regression: the replay and the redelivery took the
-/// failed row for the join's, and consumed the entry with the group hidden.
+/// joined out of sync, new here or, by an invite, over the row of an earlier
+/// membership (a knock never joins a group with a row here). The core has
+/// joined, so the human must see the group to leave it. Regression: the replay,
+/// also with its tries used up, and the redelivery took the failed row for the
+/// join's, and consumed the entry with the group hidden.
 #[tokio::test(flavor = "current_thread")]
 async fn a_join_recorded_only_as_failed_shows_its_group() {
     let mut hidden = Vec::new();
-    for via in ["the last resort", "a replay", "a redelivery"] {
+    let last_replay = "a replay with no tries left";
+    for via in ["the last resort", "a replay", last_replay, "a redelivery"] {
         for by_invite in [true, false] {
             for old in [None, Some("left"), Some("removed")] {
+                if !by_invite && old.is_some() {
+                    continue;
+                }
                 let w = world();
                 let mut inviter = inviter(&w, "ann");
                 let invite = inviter.invite();
                 let env = journalled(&w, &mut inviter, &invite, by_invite, old);
                 record_only_failed(&w, &env);
+                if via == last_replay {
+                    let key = envelope::journal_key(
+                        &envelope::inbox_sender(&env),
+                        &envelope::msg_id(&env),
+                    );
+                    let now = w.node.now_secs();
+                    for _ in 0..crate::inbound::MAX_ENTRY_ATTEMPTS {
+                        w.node
+                            .tx(|tx| crate::store::attempts::attempt(tx, &key, now).map(drop))
+                            .unwrap();
+                    }
+                }
                 match via {
                     "the last resort" => {
                         assert!(crate::settle::fail_bare(&*w.node, &env).await);
                     }
-                    "a replay" => w.node.replay_journal().await.unwrap(),
-                    _ => w.node.route_env(&env).await.unwrap(),
+                    "a redelivery" => w.node.route_env(&env).await.unwrap(),
+                    _ => w.node.replay_journal().await.unwrap(),
                 }
                 let case = format!("{via}, by an invite: {by_invite}, {old:?}");
                 assert_eq!(journal_pending(&w.node), 0, "{case}");
@@ -1621,14 +1638,22 @@ async fn a_join_recorded_only_as_failed_shows_its_group() {
 /// of sync again, nor active again once the human left it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_join_shown_already_isnt_shown_again() {
-    for via in ["a replay", "a redelivery"] {
+    for (via, by_invite) in [
+        ("a replay", true),
+        ("a replay", false),
+        ("a redelivery", true),
+        ("a redelivery", false),
+    ] {
         for status in ["active", "left"] {
             let w = world();
             let mut inviter = inviter(&w, "ann");
             let invite = inviter.invite();
-            let env = journalled(&w, &mut inviter, &invite, true, None);
+            let env = journalled(&w, &mut inviter, &invite, by_invite, None);
             let group_id = inviter.group_id();
-            let joined = (group_id.clone(), Some(invite.secret().id_b64()));
+            let joined = (
+                group_id.clone(),
+                by_invite.then(|| invite.secret().id_b64()),
+            );
             let failure = Failure {
                 kind: Kind::Fails,
                 group_id: None,
@@ -1656,8 +1681,12 @@ async fn a_failed_join_shown_already_isnt_shown_again() {
                 "a replay" => w.node.replay_journal().await.unwrap(),
                 _ => w.node.route_env(&env).await.unwrap(),
             }
-            assert_eq!(told(), before, "{via}, {status}");
-            assert_eq!(journal_pending(&w.node), 0, "{via}, {status}");
+            assert_eq!(told(), before, "{via}, by an invite: {by_invite}, {status}");
+            assert_eq!(
+                journal_pending(&w.node),
+                0,
+                "{via}, by an invite: {by_invite}, {status}"
+            );
         }
     }
 }

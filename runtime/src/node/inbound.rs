@@ -439,7 +439,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Whether the Welcome of `entry` is recorded only as failed: the last
     /// resort recorded it while the journal couldn't be read, so nothing
     /// showed the group that the core joined. An invite's join isn't
-    /// `joined` then; a knock's group has no active row. One recorded as
+    /// `joined` then; a knock's group has no row. One recorded as
     /// failed together with its group isn't: that was shown.
     ///
     /// # Errors
@@ -464,13 +464,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if inbox::state(tx, &sender, &msg_id)?.as_deref() != Some("failed") {
                 return Ok(false);
             }
-            let Some(group) = groups::get(tx, &group_id)? else {
+            if groups::get(tx, &group_id)?.is_none() {
                 return Ok(true);
-            };
+            }
             Ok(match invite_id {
                 Some(id) => crate::store::invites::join_status(tx, &id)?
                     .is_none_or(|(status, _)| status != "joined"),
-                None => group.status != "active",
+                // A knock never joins a group with a row here: this join made
+                // it, whatever became of the group since.
+                None => false,
             })
         })
     }
