@@ -150,9 +150,8 @@ commit again, up to 8 times, and tries other members' leaves again every
 minute. Each of those would add a key, and a relay that refuses them all could
 fill the store by itself. So:
 
-- A refused commit stays pending until another commit of its epoch is merged.
-  The group's queue
-  waits for that commit as today. To try the same change again in the same
+- A refused commit stays pending until another commit of its epoch is merged. The group's
+  queue waits for that commit as today. To try the same change again in the same
   epoch, the instance sends the same bytes under the same `msg_id`.
 - In that epoch only a change made by a human, or the instance's own leave, may
   take its place. The runtime's own commits wait for the next epoch. Otherwise
@@ -162,6 +161,23 @@ fill the store by itself. So:
 That changes SPEC §8.3, which has the sender discard the commit on the refusal.
 It also helps on its own: if the relay did deliver the refused commit, its copy
 confirms it, and the instance stays in step.
+
+**How a refused commit ends.** Every way has an end, and the human hears of
+each that isn't a success:
+
+| What comes | What happens |
+|---|---|
+| Another member's commit, the ordinary conflict | As soon as it arrives and passes the checks, it is merged. The same transaction discards the pending commit and saves its key. The change is built again on the new epoch at once, if it is still needed and allowed |
+| The commit's own copy | It is merged, and the change has landed. An Add's Welcome goes out. `relay_misbehaviour` says that the relay refused what it delivered |
+| Neither, and the relay names a later epoch | As today: 60 seconds after each refusal, and at the third the group is out of sync (`no_winning_commit`). The commit is discarded, its key saved, and the instance asks for its way back. The human gets `commit_failed` for the change |
+| Neither, and the relay names no later epoch | The same bytes go again, at most 8 times. Then the change fails with `commit_failed`. The commit stays pending, and is no longer sent |
+| A refusal that sending again can't change (`bad_request`, say) | The change fails at once with `commit_failed`. The commit stays pending, and is no longer sent |
+| No answer, or only "not now" (`rate_limited`, say) | The same bytes go again for as long as it takes. A change made by a human that has neither landed nor failed after 10 minutes raises `change_waiting` once, also while the instance is offline |
+
+A removal that fails also raises `removal_failed`, as today. Its `outcome` is
+`unknown` once a commit was sent, since only the relay says that it was
+refused. A human who tries again after a failure makes a new change: if it is
+the same one in the same epoch, the pending bytes are sent again.
 
 At most 256 keys are kept, since the request names them all. With one more, the
 instance keeps the oldest, which is the last leaf the group was seen to hold,
@@ -448,6 +464,7 @@ is possible 24 hours after the last one, or at once when the human asks for it.
 |---|---|---|
 | The instance's human | `resync_requested` | Out of sync; asked the group for a way back |
 | | `group_resynced` | Who answered; members, roles and policy before and after; verification reset; confirmed by whom, or what is needed |
+| | `change_waiting` | A change of theirs, a removal for instance, has neither landed nor failed for 10 minutes |
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
 | The instance's agent | `resynced` | What it knew of the group may not hold any more |
@@ -573,7 +590,7 @@ so that member would be out of sync itself. So:
 | | |
 |---|---|
 | Wire format | The `resync_request` kind, `ResyncRequest`, `ac_resync`, the sealed Welcome, two labels in SPEC §3.5 |
-| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; when a refused commit is discarded, and its key), §9.2, §9.5 (the daily Update belongs in §3.1), §12 |
+| SPEC | §3.2, §3.5, §6.3, §7.1, §7.3 (`control.beacon` outside `freshness`, and its `unconfirmed`), §8.3 (the relay's rules; when a refused commit is discarded, how each case ends, and its key), §9.2, §9.5 (the daily Update belongs in §3.1), §12 |
 | Protocol version | Stays 0: nothing existing changes its meaning, and the capability keeps the new commit away from those who don't know it |
 | Group policy | None. A new field would make 0.2.x reject every policy that has it |
 | Local API and events | The events above; `resync` in the group's details; the two commands; `409 resync_unconfirmed`; the number of own changes not seen to be followed, in the group's details |
@@ -626,9 +643,16 @@ feature is off until slice 7.
    automatic Update is made, and an Add adds no key; a relay that refuses the
    commit of a leave 300 times and delivers the third costs one key, and the
    instance merges its own copy, or comes back if that is withheld; a leave and
-   an Update that are refused in turn cost one key. With one peer and a second
-   instance on either side, with an owner's own replicas only (where the keys
-   wait for a replica), and with nobody else, the keys go too.
+   an Update that are refused in turn cost one key. **Refused commits:**
+   another member's commit wins, the pending one goes in the same transaction,
+   and the change lands on the new epoch, also with a crash in between; neither
+   commit ever comes, and an owner's removal ends with `commit_failed` and
+   `removal_failed`, with and without a later epoch in the refusal; a relay
+   that only ever says "not now", or nothing, raises `change_waiting`. The same
+   cases run against a relay of 0.2.x, whose refusal codes they rest on. With
+   one peer and a second instance on either side, with an owner's own replicas
+   only (where the keys wait for a replica), and with nobody else, the keys go
+   too.
 
 2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
    Update in every Add; the daily Update of the owner's and admins' instances.
@@ -694,6 +718,9 @@ feature is off until slice 7.
    in both directions; a pair; a removed member's fork, with one and with two
    instances out of sync; a lost Welcome; a withheld request; a group with a
    0.2.x member asks nobody. A removed instance still has to rejoin.
+
+Slice 1 is two pull requests: first the keys in the core, then the refused
+commits, in the core and the runtime.
 
 Slices 1, 2, 3 and 5 can be built side by side. 4 needs 1 and 3, and the fix
 that lets a join skip the lifetime check; 6 and 7 need 4 and 5. Slices 4, 6 and
