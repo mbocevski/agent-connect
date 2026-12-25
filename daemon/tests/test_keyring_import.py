@@ -210,6 +210,9 @@ def test_the_advice_for_two_identities_settles_it(data: Path, kind: str, right: 
 
     refused = start(kind, data, config, keyring=True)
     assert refused.returncode != 0
+    if kind == "mcp":
+        assert refused.returncode == 2
+        assert len(refused.stderr.strip().splitlines()) == 1
     assert in_files.fingerprint in refused.stderr
     assert 'Set daemon.keystore to "keyring" or "file" in a config file' in refused.stderr
     assert "(--config, or config= in the SDK)" in refused.stderr

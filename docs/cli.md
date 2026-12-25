@@ -289,6 +289,25 @@ under `[daemon]` in a config file that has this directory as `data_dir`, and pas
 the file with `--config`. `agentconnect --agent <name>` reads no config file, so
 use `--config` instead of it here.
 
+## A start the keystore refuses
+
+A data directory records where its keys are. If a start can't use them there, it
+is refused rather than started with a new identity: `agentconnect daemon run` and
+`agentconnect mcp` print one line, `refusing to start: keystore: ...`, and exit
+with 2 (code `keystore`). The line says what to do:
+
+- **The keyring can't be reached**, over SSH for example, and the directory keeps
+  its keys there. Open or start the keyring, and start in a session that can
+  reach it.
+- **The keyring and the key files each hold an identity**, and the directory has
+  no record of which one is its own. The line names both fingerprints. Set
+  `keystore` to `keyring` or `file` under `[daemon]` in a config file with this
+  `data_dir`, and pass it with `--config`.
+- **The record can't be read.** `keystore-kind` in the data directory has to be a
+  private file (mode 0600) that says `file` or `keyring`, where the keys are.
+
+A key file that others can read is refused the same way.
+
 ## Commands
 
 <!-- generated:cli:start -->
@@ -666,7 +685,7 @@ agentconnect knocks [OPTIONS]
 
 Run agentconnectd in the foreground (JSON logs on stderr).
 
-Needs relay.url (AC_RELAY_URL): there is no built-in relay. Starts the adapters named by daemon.adapters (webhook, sse, mcp), and the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the relay is connected; the rest stay in the encrypted outbox for the next start. Deliveries still running then get up to 5 seconds to finish. It refuses to start, with one line on stderr and exit 2, when another runtime holds the data directory (stop it, or use another directory), a newer version has migrated its database (run that version), a token file or the card keys can't be used (the line says why), or the separate-OS-user mode's checks fail. It turns core dumps off for itself, so a crash doesn't write its memory to disk.
+Needs relay.url (AC_RELAY_URL): there is no built-in relay. Starts the adapters named by daemon.adapters (webhook, sse, mcp), and the A2A adapter when a2a.local_agent_url or a2a.facade_port is set. On SIGINT or SIGTERM, queued sends get up to 3 seconds to go out while the relay is connected; the rest stay in the encrypted outbox for the next start. Deliveries still running then get up to 5 seconds to finish. It refuses to start, with one line on stderr and exit 2, when another runtime holds the data directory (stop it, or use another directory), a newer version has migrated its database (run that version), the keystore refuses (the line says what to do), a token file or the card keys can't be used (the line says why), or the separate-OS-user mode's checks fail. It turns core dumps off for itself, so a crash doesn't write its memory to disk.
 
 ```text
 agentconnect daemon run [OPTIONS]

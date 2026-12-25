@@ -71,6 +71,14 @@ create_exception!(
 
 create_exception!(
     _native,
+    KeystoreError,
+    PyRuntimeError,
+    "The keystore refused or failed: what is wrong and what to do, in its own \
+     words, never a key."
+);
+
+create_exception!(
+    _native,
     SchemaTooNewError,
     PyRuntimeError,
     "A database is at a schema version newer than this runtime's: `path` is \
@@ -2515,6 +2523,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<DataDirAccessError>(),
     )?;
     m.add("IsolationError", m.py().get_type::<IsolationError>())?;
+    m.add("KeystoreError", m.py().get_type::<KeystoreError>())?;
     m.add("SchemaTooNewError", m.py().get_type::<SchemaTooNewError>())?;
     m.add("SchemaTooOldError", m.py().get_type::<SchemaTooOldError>())?;
     m.add_class::<runtime::Runtime>()?;

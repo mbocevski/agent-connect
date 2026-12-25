@@ -95,7 +95,7 @@ def test_a_keystore_that_cant_open_fails_the_node(tmp_path: Path) -> None:
     data.mkdir()
     elsewhere.mkdir()
     (data / "keys").symlink_to(elsewhere)
-    with pytest.raises(RuntimeError, match="keystore"):
+    with pytest.raises(ac.KeystoreError, match="keystore"):
         _open(data)
     assert not list(elsewhere.iterdir())
     assert not (data / "daemon.sqlite3").exists()
@@ -108,6 +108,23 @@ def test_a_keystore_that_cant_open_fails_the_node(tmp_path: Path) -> None:
             root_owned=False,
             environ={},
         )
+
+
+def test_a_keystore_refusal_has_a_type_of_its_own(tmp_path: Path) -> None:
+    """For a node and for an import's or export's keys alike. It is still a
+    ``RuntimeError``, for whoever catches that."""
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    record = data / "keystore-kind"
+    record.write_text("nonsense")
+    record.chmod(0o600)
+    said = r"^keystore: this data directory's keystore record can't be read"
+    with pytest.raises(ac.KeystoreError, match=said) as refused:
+        _open(data)
+    assert isinstance(refused.value, RuntimeError)
+    assert "nonsense" not in str(refused.value)
+    with pytest.raises(ac.KeystoreError, match=said):
+        ac.IdentityKeys("file", data)
 
 
 @pytest.mark.parametrize("name", ["db_key", "identity", "instance"])
@@ -123,7 +140,7 @@ async def test_a_key_that_cant_be_read_fails_the_node_in_the_keystores_words(
     key = data / "keys" / name
     secret = key.read_bytes()
     key.chmod(0o644)
-    with pytest.raises(RuntimeError, match=r"^keystore: .*chmod 600") as refused:
+    with pytest.raises(ac.KeystoreError, match=r"^keystore: .*chmod 600") as refused:
         _open(data)
     said = str(refused.value)
     assert str(tmp_path) not in said

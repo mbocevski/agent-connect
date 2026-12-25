@@ -32,6 +32,7 @@ class DataDirLockedError(RuntimeError):
     path: Path
 
 class DataDirAccessError(OSError): ...
+class KeystoreError(RuntimeError): ...
 
 class SchemaTooNewError(RuntimeError):
     path: Path
@@ -49,7 +50,7 @@ class IdentityKeys:
     """The keys of the data directory ``data_dir`` with ``keystore`` configured,
     in the keystore every start of it uses. Opening and reading them writes
     nothing. Hold the directory's lock. A keystore that fails or can't be told
-    apart is a ``RuntimeError`` in its own words."""
+    apart is a ``KeystoreError`` in its own words."""
 
     def __new__(cls, keystore: str, data_dir: str | os.PathLike[str]) -> IdentityKeys: ...
     @property

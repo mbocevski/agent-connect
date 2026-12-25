@@ -43,6 +43,15 @@ class DataDirLockedError(AgentConnectError):
         self.holder = holder
 
 
+class KeystoreError(AgentConnectError):
+    """The keystore refused the embedded agent's start: its keyring can't be
+    reached, say, or it isn't clear which keystore holds the identity. The
+    message says what to do; no new identity is made in its place."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("keystore", message)
+
+
 class SchemaTooNewError(AgentConnectError):
     """A newer AgentConnect version migrated the embedded agent's data
     directory (a downgrade since): this version doesn't know its schema and

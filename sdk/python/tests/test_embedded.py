@@ -24,6 +24,7 @@ from agentconnect_sdk import (
     AgentConnectError,
     Deduper,
     Group,
+    KeystoreError,
     Message,
     SchemaTooNewError,
     SchemaTooOldError,
@@ -416,6 +417,23 @@ async def test_a_data_directory_an_older_release_wrote_is_an_sdk_error(tmp_path:
         await agent.start()
     assert e.value.code == "schema_too_old"
     assert "identity export" in e.value.message
+    assert isinstance(e.value, AgentConnectError)
+    await agent.aclose()
+
+
+async def test_a_keystore_refusal_is_an_sdk_error(tmp_path: Path) -> None:
+    agent = AgentConnect.embedded("bot", data_dir=tmp_path / "bot", relay=RELAY)
+    host = agent._host
+    assert host is not None
+    host.config = config = host.config.with_overrides(keystore="file")
+    config.data_dir.mkdir(mode=0o700, parents=True)
+    record = config.data_dir / "keystore-kind"
+    record.write_text("nonsense")
+    record.chmod(0o600)
+    with pytest.raises(KeystoreError) as e:
+        await agent.start()
+    assert e.value.code == "keystore"
+    assert "keystore record can't be read" in e.value.message
     assert isinstance(e.value, AgentConnectError)
     await agent.aclose()
 

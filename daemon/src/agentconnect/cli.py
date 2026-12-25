@@ -255,9 +255,10 @@ def daemon_run(
     refuses to start, with one line on stderr and exit 2, when
     another runtime holds the data directory (stop it, or use another
     directory), a newer version has migrated its database (run that
-    version), a token file or the card keys can't be used (the line says
-    why), or the separate-OS-user mode's checks fail. It turns core dumps off
-    for itself, so a crash doesn't write its memory to disk.
+    version), the keystore refuses (the line says what to do), a token file
+    or the card keys can't be used (the line says why), or the
+    separate-OS-user mode's checks fail. It turns core dumps off for itself,
+    so a crash doesn't write its memory to disk.
     """
     with guard(False):
         cfg = load(config, need_relay=True)
@@ -283,6 +284,9 @@ def daemon_run(
         except SchemaTooOldError as e:
             # 0.1.x wrote the data directory: left as it is.
             raise CliError("schema_too_old", f"refusing to start: {e}", EXIT_USAGE) from None
+        except KeystoreError as e:
+            # The keyring is out of reach, say: the message says what to do.
+            raise CliError("keystore", f"refusing to start: {e}", EXIT_USAGE) from None
         except (PermissionError, DataDirAccessError) as e:
             # Another user's data directory, or a token file others can read.
             raise CliError("not_private", f"refusing to start: {e}", EXIT_USAGE) from None

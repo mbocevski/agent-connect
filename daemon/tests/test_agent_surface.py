@@ -91,6 +91,7 @@ SDK_OTHER = {
     "Deduper",
     "Event",
     "GroupInfo",
+    "KeystoreError",
     "Message",
     "PayloadError",
     "ReplayError",

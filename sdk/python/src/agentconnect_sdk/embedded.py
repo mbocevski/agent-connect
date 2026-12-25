@@ -38,6 +38,7 @@ from agentconnect.runtime import (
     Config,
     ConfigError,
     DataDirLockedError,
+    KeystoreError,
     Options,
     Runtime,
     SchemaTooNewError,
@@ -51,6 +52,7 @@ from agentconnect_sdk import _log
 from agentconnect_sdk.dedupe import DEFAULT_CAPACITY, Deduper
 from agentconnect_sdk.errors import AgentConnectError
 from agentconnect_sdk.errors import DataDirLockedError as LockedError
+from agentconnect_sdk.errors import KeystoreError as KeystoreRefusedError
 from agentconnect_sdk.errors import SchemaTooNewError as TooNewError
 from agentconnect_sdk.errors import SchemaTooOldError as TooOldError
 
@@ -371,6 +373,9 @@ class EmbeddedHost:
             raise TooNewError(str(e)) from None
         except SchemaTooOldError as e:
             raise TooOldError(str(e)) from None
+        except KeystoreError as e:
+            # The code says "keystore" already.
+            raise KeystoreRefusedError(str(e).removeprefix("keystore: ")) from None
         except ConfigError as e:
             raise AgentConnectError("bad_config", str(e)) from None
         await runtime.start()  # stops it again itself if this fails

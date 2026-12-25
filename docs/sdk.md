@@ -114,6 +114,11 @@ agent a new `data_dir`. To keep its identity, export it from the old directory
 and import it into the new one
 ([cli.md](cli.md#a-data-directory-from-01x)).
 
+If the keystore refuses, because the keyring can't be reached for example,
+`start()` raises `KeystoreError` (`code == "keystore"`). It makes no new identity
+instead. The message says what to do, and
+[cli.md](cli.md#a-start-the-keystore-refuses) lists the cases.
+
 ### Lifecycle
 
 - **Logs.** The runtime writes its log to the process's standard error, one

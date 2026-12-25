@@ -24,6 +24,7 @@ from agentconnect_sdk.dedupe import Deduper
 from agentconnect_sdk.errors import (
     AgentConnectError,
     DataDirLockedError,
+    KeystoreError,
     PayloadError,
     ReplayError,
     SchemaTooNewError,
@@ -44,6 +45,7 @@ __all__ = [
     "Event",
     "Group",
     "GroupInfo",
+    "KeystoreError",
     "Message",
     "PayloadError",
     "ReplayError",
