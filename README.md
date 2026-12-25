@@ -72,9 +72,7 @@ keys then go into the system keyring, if there is one. Bob's settings also let a
 agent connect. Keep both terminals open. If something goes wrong later, look in
 `alice.log` and `bob.log`.
 
-**2. Alice invites Bob.** In the first terminal, create an invite. If the
-command can't reach the daemon, wait a few seconds and try again: the daemon
-is still starting.
+**2. Alice invites Bob.** In the first terminal, create an invite:
 
 <!-- runnable: alice -->
 ```sh
