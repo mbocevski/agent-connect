@@ -924,7 +924,8 @@ impl<S: Store> Client<S> {
     /// leave. After a rollback that failed nothing more runs.
     ///
     /// No leave is made for a group in `in_use` (those this instance is an
-    /// active member of, in sync), by the id in the Welcome; nor for a
+    /// active member of, in sync), or one it joined by a Welcome whose journal
+    /// entry is still pending, by the id in the Welcome; nor for a
     /// Welcome that fails another check, nor where this instance may not
     /// leave (the owner's last one). A crash before the last commit leaves the
     /// store as it was, and the leave of the next try is sealed under the same
@@ -1364,6 +1365,11 @@ impl<S: Store> Client<S> {
             let gid = processed.unverified_group_info().group_id().clone();
             let rejoin = joining.rejoin_of(&gid)?;
             if let Joining::Refused { .. } = joining {
+                // Joined by another Welcome, which the caller hasn't recorded
+                // yet and so doesn't list: not a group to leave either.
+                if self.join_pending(&gid)? {
+                    return Err(Error::GroupIdInUse);
+                }
                 // The caller rolls this back.
                 self.delete_held(&gid)?;
             }

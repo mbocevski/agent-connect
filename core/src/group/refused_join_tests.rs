@@ -719,3 +719,32 @@ fn an_unreadable_group_on_record_only_costs_the_leave() {
         Error::GroupIdInUse | Error::Storage(_)
     ));
 }
+
+/// The core joined by a Welcome that the caller hasn't recorded yet, so it
+/// doesn't list the group as in use: another Welcome for the group is refused
+/// without a leave, which would take this instance out of it again.
+/// Regression: the leave was made.
+#[test]
+fn a_join_not_recorded_yet_is_never_left() {
+    let mut w = world();
+    let again = w.invite_b();
+    let rejoined = w.join(&again, Some(&w.rejoin()), &[]).unwrap();
+    w.remove_b();
+    let other = w.invite_b();
+    let refused = w.b.join_journaled_or_leave(
+        other.invite.secret(),
+        &other.meta,
+        &other.wrapped,
+        "other",
+        b"ctx",
+        &w.known(),
+        None,
+        &[],
+    );
+    assert_eq!(refused.unwrap_err(), Error::GroupIdInUse);
+    assert_eq!(w.b.refused_joins().unwrap(), []);
+    let held = w.b.load_group(&w.gid).unwrap().unwrap();
+    assert_eq!(held.epoch(), rejoined.epoch());
+    // Once it is recorded, what the caller lists decides.
+    assert!(w.b.journal_consume(None, KEY).unwrap());
+}
