@@ -136,7 +136,8 @@ async def test_a_removal_with_an_unknown_outcome_names_whom_it_was_for_to_the_hu
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
     await lose_sync(a, gid)
-    await advance_until(advance, 30, lambda: bool(a.human_events(gid, "commit_failed")))
+    # `removal_failed` is written after `commit_failed`: wait for the second.
+    await advance_until(advance, 30, lambda: bool(a.human_events(gid, "removal_failed")))
     (failed,) = [e for e in a.event_rows(gid) if e["type"] == "commit_failed"]
     assert failed["data"] == {"intent": "remove", "code": "out_of_sync"}
     (told,) = a.human_events(gid, "removal_failed")
