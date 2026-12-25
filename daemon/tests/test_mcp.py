@@ -556,6 +556,74 @@ async def test_closing_the_reader_ends_it() -> None:
     os.close(r)
 
 
+async def test_the_reader_takes_a_file_as_it_takes_a_pipe(tmp_path: Path) -> None:
+    """A file can't be watched for input; its lines come all the same, and
+    its end is the end of the input."""
+    file = tmp_path / "requests"
+    file.write_bytes(b'{"a": 1}\n\n{"b": 2}')
+    with file.open("rb") as f:
+        reader = LineReader(f.fileno())
+        await reader.open()
+        lines = [line async for line in reader]
+        reader.close()
+    assert [json.loads(line) for line in lines] == [{"a": 1}, {"b": 2}]
+
+
+@pytest.mark.parametrize("closes", ["before", "between"])
+async def test_a_closed_reader_ends_a_file_too(tmp_path: Path, closes: str) -> None:
+    file = tmp_path / "requests"
+    file.write_bytes(b"{}\n" * 3)
+    with file.open("rb") as f:
+        reader = LineReader(f.fileno())
+        await reader.open()
+        lines = aiter(reader)
+        if closes == "between":
+            assert await anext(lines) == "{}\n"
+        reader.close()
+        assert await anext(lines, None) is None
+
+
+async def test_a_line_that_is_too_long_ends_a_file_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agentconnect.mcp.server.MAX_LINE", 8)
+    file = tmp_path / "requests"
+    file.write_bytes(b"{}\n" + b"x" * 9 + b"\n{}\n")
+    with file.open("rb") as f:
+        reader = LineReader(f.fileno())
+        await reader.open()
+        assert [line async for line in reader] == ["{}\n"]
+
+
+def claim_with(kind: str, tmp_path: Path) -> ToolError:
+    """What ``claim_stdio`` says about a standard input that can't be read."""
+    saved = os.dup(0)
+    r, w = os.pipe()
+    directory = os.open(tmp_path, os.O_RDONLY)
+    try:
+        if kind == "closed":
+            os.close(0)
+        else:  # the write end of a pipe: nothing ever comes
+            os.dup2(directory if kind == "directory" else w, 0)
+        with pytest.raises(ToolError) as e:
+            claim_stdio()
+        return e.value
+    finally:
+        os.dup2(saved, 0)
+        for fd in (saved, r, w, directory):
+            os.close(fd)
+
+
+@pytest.mark.parametrize("kind", ["closed", "directory", "write-only"])
+def test_an_input_that_cannot_be_read_is_refused(kind: str, tmp_path: Path) -> None:
+    """Before anything is claimed or started."""
+    before = os.fstat(1)
+    refused = claim_with(kind, tmp_path)
+    assert refused.code == "no_input"
+    assert "needs an MCP client" in str(refused)
+    assert os.path.samestat(os.fstat(1), before)
+
+
 def test_claim_stdio_moves_fd_0_and_1_out_of_the_way() -> None:
     saved = os.dup(0), os.dup(1)
     try:
@@ -602,6 +670,72 @@ def test_the_command_runs_a_session_until_stdin_ends(command: list[str], tmp_pat
     assert result.stdout == ""  # the MCP channel is the claimed descriptor, not stdout
     assert '"mcp_session"' in result.stderr
     DataDirLock(tmp_path / "data").release()  # released
+
+
+def start_mcp(tmp_path: Path, stdin: int) -> subprocess.Popen[bytes]:
+    """The real command on the data directory ``data``, with a file keystore
+    and a relay that can't be reached."""
+    toml = tmp_path / "mcp.toml"
+    toml.write_text(
+        '[relay]\nurl = "ws://127.0.0.1:9/"\n[daemon]\nkeystore = "file"\n', encoding="utf-8"
+    )
+    argv = [sys.executable, "-c", "from agentconnect.cli import app; app()", "mcp"]
+    argv += ["--data-dir", str(tmp_path / "data"), "--config", str(toml)]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+    pipe = subprocess.PIPE
+    return subprocess.Popen(argv, stdin=stdin, stdout=pipe, stderr=pipe, env=env)
+
+
+def ended(server: subprocess.Popen[bytes]) -> tuple[int, str]:
+    """How the command ended by itself: its exit code and its stderr."""
+    try:
+        out, err = server.communicate(timeout=30)
+    finally:
+        server.kill()
+    assert out == b""
+    return server.wait(), err.decode()
+
+
+@pytest.mark.timeout(60)
+def test_the_command_ends_with_an_input_that_has_ended(tmp_path: Path) -> None:
+    """The null device, as a script or a service gives it: the end of input,
+    as from a pipe that closes. Nothing stays running or locked."""
+    code, err = ended(start_mcp(tmp_path, subprocess.DEVNULL))
+    assert code == 0, err
+    assert '"mcp_session"' in err
+    assert "Traceback" not in err
+    DataDirLock(tmp_path / "data").release()  # released
+
+
+@pytest.mark.timeout(60)
+def test_an_attached_command_ends_with_an_input_that_has_ended(tmp_path: Path) -> None:
+    owner = start_mcp(tmp_path, subprocess.PIPE)
+    try:
+        assert owner.stderr is not None
+        assert any(b'"mcp_session"' in line for line in owner.stderr)
+        code, err = ended(start_mcp(tmp_path, subprocess.DEVNULL))
+        assert code == 0, err
+        assert '"mode": "attach"' in err
+        assert "Traceback" not in err
+        assert owner.poll() is None
+    finally:
+        code, err = ended(owner)  # closes its input
+    assert code == 0, err
+
+
+@pytest.mark.timeout(60)
+def test_the_command_refuses_an_input_it_cannot_read(tmp_path: Path) -> None:
+    r, w = os.pipe()
+    try:
+        code, err = ended(start_mcp(tmp_path, w))
+    finally:
+        os.close(r)
+        os.close(w)
+    assert code == 2, err
+    assert "refusing to start: " in err
+    assert "needs an MCP client on its standard input" in err
+    assert "Traceback" not in err
+    assert not (tmp_path / "data").exists()
 
 
 def test_a_relay_that_cant_be_reached_is_on_stderr(tmp_path: Path) -> None:
