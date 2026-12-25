@@ -151,7 +151,8 @@ minute. Each of those would add a key, and a relay that refuses them all could
 fill the store by itself. So:
 
 - A refused commit stays pending until another commit of its epoch is merged.
-  Messages still go out meanwhile. To try the same change again in the same
+  The group's queue
+  waits for that commit as today. To try the same change again in the same
   epoch, the instance sends the same bytes under the same `msg_id`.
 - In that epoch only a change made by a human, or the instance's own leave, may
   take its place. The runtime's own commits wait for the next epoch. Otherwise
@@ -269,7 +270,11 @@ one member saw:
   giving a high `last_sent`;
 - nor in an epoch later than the request's `last_sent`. After a fork that number
   can be higher than any epoch of the real group. Then this check stops nothing,
-  and at worst the group makes one re-sync more;
+  and at worst the group makes one re-sync more.
+  "In an epoch" means sealed in it, here and in the check above. A commit is
+  sealed in the epoch it ends, so the instance's own commit is no sign that it
+  reached the epoch the commit led to: the relay may have told it that the commit
+  was refused;
 - no leave of that leaf and no removal of it by this instance is waiting;
 - it was itself in the group at the request's epoch. The asking instance
   accepts no one else ([below](#the-welcome));
@@ -327,8 +332,9 @@ see [below](#someone-with-a-copy-of-the-instances-key).
 
 OpenMLS also checks, on joining, the lifetime of each leaf that still comes
 from a KeyPackage. A member that only reads never renews its leaf, so after 84
-days it would block every Welcome. The join skips that check, which RFC 9420
-leaves to the application.
+days it would block every Welcome. So every join has to skip that check, which
+RFC 9420 leaves to the application. That is a fix of its own, for invites as
+well, and the re-sync relies on it.
 
 The instance accepts the Welcome only if it opens so, passes SPEC §6.3's checks
 and a rejoin's (the group it named, the recorded `created_by`), and the member
@@ -619,10 +625,10 @@ feature is off until slice 7.
    still made at 64 keys and at 256; at 257 the oldest stays; at 64 no
    automatic Update is made, and an Add adds no key; a relay that refuses the
    commit of a leave 300 times and delivers the third costs one key, and the
-   instance merges its own copy, or comes back if that is withheld; a
-   leave and an Update that are refused in turn cost one key. With one peer and
-   a second instance on either side, with an owner's own replicas only (where
-   the keys wait for a replica), and with nobody else, the keys go too.
+   instance merges its own copy, or comes back if that is withheld; a leave and
+   an Update that are refused in turn cost one key. With one peer and a second
+   instance on either side, with an owner's own replicas only (where the keys
+   wait for a replica), and with nobody else, the keys go too.
 
 2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
    Update in every Add; the daily Update of the owner's and admins' instances.
@@ -646,7 +652,8 @@ feature is off until slice 7.
    leaf of a refused own commit, and the one before a commit merged alone, are
    named and open. *Negative:* forged request; replay after a re-sync and after
    a rejoin; a removed instance; a leaf not named; a used KeyPackage; the
-   leaf's holder as committer; each extra proposal; a leaf without the
+   leaf's holder as committer; each extra proposal; an ordinary Add of an
+   expired KeyPackage, in a commit that carries `ac_resync`; a leaf without the
    capability; an old copy that can't open the Welcome; a Welcome from a member
    the instance didn't know, or from one it tried to remove. **An unanswered
    request after the instance is back:** a second request that names the first
@@ -663,11 +670,12 @@ feature is off until slice 7.
    *Tests:* two members race, and one Welcome goes out; each limit on repeated
    requests, beacons and events; one mailbox's bad requests don't stop
    another's; a repeated request is answered once what stood in the way is
-   gone; a leaf heard after `last_sent`; one heard in the current epoch, with a
-   `last_sent` far above it; an answer to an instance that sent a message in an
-   epoch only its own commit led to, and to one that fell behind again while
-   unconfirmed; a waiting removal or leave; a crash between the commit and the
-   Welcome; an instance replaced by a copy.
+   gone; a leaf heard after `last_sent`; an answer to an instance whose own
+   commit led to the current epoch and was reported to it as refused; one heard
+   in the current epoch, with a `last_sent` far above it; an answer to an
+   instance that sent a message in an epoch only its own commit led to, and to
+   one that fell behind again while unconfirmed; a waiting removal or leave; a
+   crash between the commit and the Welcome; an instance replaced by a copy.
 
 7. **The asking side, in the runtime.** The request and its repeats, the
    unconfirmed state, what waits, the events, the CLI and the guide.
@@ -687,8 +695,9 @@ feature is off until slice 7.
    instances out of sync; a lost Welcome; a withheld request; a group with a
    0.2.x member asks nobody. A removed instance still has to rejoin.
 
-Slices 1, 2, 3 and 5 can be built side by side. 4 needs 1 and 3, 6 and 7 need 4
-and 5. Slices 4, 6 and 7 get a security review each.
+Slices 1, 2, 3 and 5 can be built side by side. 4 needs 1 and 3, and the fix
+that lets a join skip the lifetime check; 6 and 7 need 4 and 5. Slices 4, 6 and
+7 get a security review each.
 
 ## Changes to ADR-013
 
