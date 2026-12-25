@@ -2258,6 +2258,42 @@ impl Group {
         self.atomically(client, |g| g.discard_pending_commit_inner(client))
     }
 
+    /// Records whether the relay's last answer for the pending commit, sent
+    /// under `msg_id`, was a refusal. The commit stays pending either way:
+    /// the relay may have delivered it all the same (ADR-014). While it
+    /// counts as refused, [`Group::seal`] works.
+    ///
+    /// `true` only for an answer that says the relay didn't take the commit,
+    /// never for "not now" or for no answer. `false` before it is sent again,
+    /// since its answer is open then.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPendingCommit`], [`Error::PendingCommitMismatch`] or a
+    /// storage error.
+    pub fn set_pending_refused<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        msg_id: &str,
+        refused: bool,
+    ) -> Result<()> {
+        self.atomically(client, |g| {
+            if !g.has_pending_commit() {
+                return Err(Error::NoPendingCommit);
+            }
+            let mut own = g.own_commits(client)?;
+            match &mut own.pending {
+                Some(p) if p.msg_id == msg_id => p.refused = refused,
+                _ => return Err(Error::PendingCommitMismatch),
+            }
+            own.save(client.provider.records(), g.group_id())
+        })
+    }
+
+    fn own_commits<S: Store>(&self, client: &Client<S>) -> Result<OwnCommits> {
+        OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())
+    }
+
     /// Encrypts an inner message (SPEC §7.2) as an application message,
     /// padded to its bucket (SPEC §7.1). The inner `v`, `sender` and
     /// `instance_id` must be this instance's.
@@ -2265,7 +2301,9 @@ impl Group {
     /// # Errors
     ///
     /// [`Error::Malformed`]/[`Error::CredentialMismatch`] for a bad inner
-    /// header, [`Error::TooLarge`], [`Error::CommitPending`], or an MLS error.
+    /// header, [`Error::TooLarge`], [`Error::CommitPending`]
+    /// unless the relay refused that commit
+    /// ([`Group::set_pending_refused`]), or an MLS error.
     pub fn seal<S: Store>(&mut self, client: &Client<S>, inner: &[u8]) -> Result<Vec<u8>> {
         self.atomically(client, |g| g.seal_inner(client, inner))
     }
@@ -3217,6 +3255,7 @@ impl Group {
                 msg_id: msg_id.clone(),
                 hash: hash.clone(),
                 aad: b64(aad),
+                refused: false,
             });
             own.save(client.provider.records(), self.group_id())?;
             records::reserve_key_packages(
@@ -4009,7 +4048,12 @@ impl Group {
     }
 
     fn seal_inner<S: Store>(&mut self, client: &Client<S>, inner: &[u8]) -> Result<Vec<u8>> {
-        self.ready()?;
+        // A refused commit may stay pending for good, and the epoch goes on.
+        let refused = self.own_commits(client)?.pending.is_some_and(|p| p.refused);
+        match self.ready() {
+            Err(Error::CommitPending) if refused => {}
+            ready => ready?,
+        }
         let bucket = bucket_for(inner.len()).ok_or(Error::TooLarge)?;
         let me = self.member_info(self.mls.own_leaf_index())?;
         check_inner(inner, &me)?;
@@ -4217,6 +4261,8 @@ mod knock_tests;
 mod leaf_key_tests;
 #[cfg(test)]
 mod leaf_lifetime_tests;
+#[cfg(all(test, feature = "sqlite"))]
+mod refused_commit_tests;
 #[cfg(test)]
 mod refused_join_tests;
 #[cfg(test)]

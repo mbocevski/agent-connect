@@ -13,7 +13,7 @@ use crate::policy::Freshness;
 use crate::provider::sealed::Backend as _;
 use crate::provider::{DbKey, SqliteStore};
 
-type C = Client<SqliteStore>;
+pub(super) type C = Client<SqliteStore>;
 
 const INFO: &[u8] = b"leaf key test";
 
@@ -42,9 +42,9 @@ fn client(label: &str, clock: &Arc<FakeClock>) -> C {
 }
 
 /// The members of one group, each with its own store and view.
-struct World {
-    cs: Vec<C>,
-    gs: Vec<Group>,
+pub(super) struct World {
+    pub cs: Vec<C>,
+    pub gs: Vec<Group>,
 }
 
 impl World {
@@ -61,7 +61,7 @@ impl World {
 
     /// A group of these identities. Member 0 is the owner, and nothing is
     /// kept in its store.
-    fn of(labels: &[&str]) -> Self {
+    pub fn of(labels: &[&str]) -> Self {
         let clock = Arc::new(FakeClock::default());
         let mut w = Self::new(client(labels[0], &clock), None);
         for label in &labels[1..] {
@@ -88,19 +88,19 @@ impl World {
         self.gs.push(g);
     }
 
-    fn update(&mut self, by: usize) -> CommitOut {
+    pub fn update(&mut self, by: usize) -> CommitOut {
         self.gs[by].update(&self.cs[by]).unwrap()
     }
 
     /// The relay says `accepted` to `by` and delivers the commit to nobody.
-    fn accept_alone(&mut self, by: usize, out: &CommitOut) {
+    pub fn accept_alone(&mut self, by: usize, out: &CommitOut) {
         self.gs[by]
             .confirm_pending_commit(&self.cs[by], &out.msg_id)
             .unwrap();
     }
 
     /// The commit reaches everyone but `by`.
-    fn deliver(&mut self, by: usize, out: &CommitOut) {
+    pub fn deliver(&mut self, by: usize, out: &CommitOut) {
         for (i, g) in self.gs.iter_mut().enumerate() {
             if i != by && g.is_active() {
                 g.process(&self.cs[i], &out.commit).unwrap();
@@ -108,16 +108,16 @@ impl World {
         }
     }
 
-    fn accept(&mut self, by: usize, out: &CommitOut) {
+    pub fn accept(&mut self, by: usize, out: &CommitOut) {
         self.accept_alone(by, out);
         self.deliver(by, out);
     }
 
-    fn discard(&mut self, by: usize) {
+    pub fn discard(&mut self, by: usize) {
         self.gs[by].discard_pending_commit(&self.cs[by]).unwrap();
     }
 
-    fn sealed(&mut self, from: usize) -> Vec<u8> {
+    pub fn sealed(&mut self, from: usize) -> Vec<u8> {
         let me = self.cs[from].instance();
         let inner = serde_json::json!({
             "v": 0, "sender": me.identity(), "instance_id": format!("{:016x}", me.instance_id()),
@@ -144,13 +144,13 @@ impl World {
     }
 
     /// How many keys `i` keeps besides that of its own leaf.
-    fn kept(&self, i: usize) -> usize {
+    pub fn kept(&self, i: usize) -> usize {
         self.gs[i].leaf_key_hashes(&self.cs[i]).unwrap().len() - 1
     }
 
     /// Whether `i` opens a box sealed to the leaf that member `in_view_of`
     /// has for it.
-    fn opens(&self, i: usize, in_view_of: usize) -> bool {
+    pub fn opens(&self, i: usize, in_view_of: usize) -> bool {
         let public = self.public(i, in_view_of);
         opens(&self.cs[i], &self.gs[i], &public)
     }
