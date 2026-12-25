@@ -307,8 +307,13 @@ somewhere else. Over `tcp_port` the client speaks TLS and trusts only the
 certificate pinned in the data directory ([api.md](api.md#tls-on-loopback-tcp));
 another server on the port gets no request byte, and the call fails with
 `peer_mismatch` (it answered, but not as the daemon) or `not_running` (it
-hung up or stayed silent). Whoever redeems an invite still needs the human's approval
-at that daemon.
+hung up or stayed silent). When the connection breaks before the daemon has
+answered a call that changes something (`create_group`, `invite`, `send`,
+`reply`, `leave`, `accept`), the call fails with `interrupted`: it may or may
+not have happened, so check before you call again, or a message may go out
+twice. After `not_running` from an attached client nothing was changed, and
+calling again is safe. Whoever redeems an invite still needs the human's
+approval at that daemon.
 
 `serve(mode="auto")` picks `webhook` when the daemon config has a
 `callback_url` or a `callback_socket`, else `sse`. With `callback_socket`

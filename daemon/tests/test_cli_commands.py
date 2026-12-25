@@ -1052,6 +1052,17 @@ def test_send_to_one_instance(fake: Fake, rng: random.Random) -> None:
     assert fake.run("send", GID, "hello", "--instance", "XYZ").exit_code != 0
 
 
+def test_send_whose_hint_cannot_be_read_is_sent(fake: Fake) -> None:
+    """The hint is read after the message went out: a daemon that is gone by
+    then doesn't turn a sent message into a failure that invites a retry."""
+    fake.routes[f"POST /v0/groups/{GID}/messages"] = {"msg_id": "m1"}
+    fake.routes[f"GET /v0/groups/{GID}"] = ApiClientError(0, "interrupted", "gone")
+    code, out = fake.json("send", GID, "hello")
+    assert (code, out) == (0, {"msg_id": "m1", "group_id": GID, "hint": None})
+    assert conforms(out, SCHEMAS["send"])
+    assert fake.run("send", GID, "hello").stdout == "Sent m1.\n"
+
+
 def test_send_as_the_human(fake: Fake) -> None:
     """--as-human sends with the human token: the daemon makes it the
     human's message (origin human), which mention mode and `to: ["*"]`

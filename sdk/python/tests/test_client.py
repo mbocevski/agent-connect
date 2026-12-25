@@ -22,6 +22,7 @@ from agentconnect_sdk import (
     TaskState,
     sign,
 )
+from agentconnect_sdk.client import Operations
 
 Payload = Callable[..., dict[str, Any]]
 SRC = Path(agentconnect_sdk.__file__).parent
@@ -221,6 +222,77 @@ async def test_an_unreachable_daemon_is_not_running(isolated_env: None, data_dir
         with pytest.raises(AgentConnectError) as info:
             await ac.status()
         assert info.value.code == "not_running"
+
+
+LOOKUPS: dict[str, tuple[Any, ...]] = {"status": (), "list_groups": (), "group_info": ("g1",)}
+#: The operations with side effects: repeating one may do it twice.
+EFFECTS: dict[str, tuple[Any, ...]] = {
+    "create_group": ("Ops", ""),
+    "create_invite": ("g1", 1, 60),
+    "send": ("g1", {"text": "hi"}),
+    "leave": ("g1",),
+    "accept": ("https://relay.example.org/i/x", None),
+}
+NEVER_SENT = [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout]
+MAYBE_SENT = [
+    httpx.WriteError,  # the connection broke while the request was written
+    httpx.WriteTimeout,
+    httpx.ReadError,
+    httpx.ReadTimeout,
+    httpx.CloseError,
+    httpx.RemoteProtocolError,
+    httpx.DecodingError,
+]
+
+
+async def lost_answer(
+    data_dir: Path, lost: type[httpx.RequestError], op: str, args: tuple[Any, ...]
+) -> AgentConnectError:
+    def lose(_request: httpx.Request) -> httpx.Response:
+        raise lost("lost")
+
+    async with AgentConnect(data_dir=data_dir, transport=httpx.MockTransport(lose)) as ac:
+        with pytest.raises(AgentConnectError) as info:
+            await getattr(ac._ops, op)(*args)
+    return info.value
+
+
+def test_every_operation_is_a_lookup_or_has_effects() -> None:
+    """An operation added to the SDK has to be put in one of the two."""
+    operations = {name for name in vars(Operations) if not name.startswith("_")}
+    assert not LOOKUPS.keys() & EFFECTS.keys()
+    assert operations == LOOKUPS.keys() | EFFECTS.keys()
+
+
+@pytest.mark.parametrize("lost", MAYBE_SENT)
+@pytest.mark.parametrize("op", EFFECTS)
+async def test_an_operation_with_effects_that_lost_its_answer_may_have_happened(
+    isolated_env: None, data_dir: Path, op: str, lost: type[httpx.RequestError]
+) -> None:
+    """Not ``not_running``, on which a program may call again. The type stays
+    the one that programs already catch."""
+    error = await lost_answer(data_dir, lost, op, EFFECTS[op])
+    assert type(error) is AgentConnectError
+    assert (error.code, error.status) == ("interrupted", 0)
+    assert "may or may not have happened" in error.message
+
+
+@pytest.mark.parametrize("lost", NEVER_SENT)
+@pytest.mark.parametrize("op", EFFECTS)
+async def test_an_operation_that_never_reached_the_daemon_is_not_running(
+    isolated_env: None, data_dir: Path, op: str, lost: type[httpx.RequestError]
+) -> None:
+    error = await lost_answer(data_dir, lost, op, EFFECTS[op])
+    assert (error.code, error.message) == ("not_running", "cannot reach the daemon")
+
+
+@pytest.mark.parametrize("lost", NEVER_SENT + MAYBE_SENT)
+@pytest.mark.parametrize("op", LOOKUPS)
+async def test_a_lookup_that_lost_its_answer_is_not_running(
+    isolated_env: None, data_dir: Path, op: str, lost: type[httpx.RequestError]
+) -> None:
+    error = await lost_answer(data_dir, lost, op, LOOKUPS[op])
+    assert (error.code, error.message) == ("not_running", "cannot reach the daemon")
 
 
 def test_a_missing_token_means_the_daemon_never_ran(isolated_env: None, tmp_path: Path) -> None:

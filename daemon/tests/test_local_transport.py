@@ -33,6 +33,7 @@ from agentconnect.sockets import (
     token_owner,
 )
 from agentconnect.tokens import API_TOKEN_FILE, HUMAN_TOKEN_FILE
+from agentconnect_sdk import AgentConnect, AgentConnectError
 
 EUID = os.geteuid()
 OK = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"
@@ -40,10 +41,11 @@ OK = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\
 
 class Server:
     """A Unix socket server on a thread. It records what its one connection
-    sent before the client closed or finished its headers, and answers 200."""
+    sent before the client closed or got to ``until`` (the end of its
+    headers), and gives ``answer`` (200), or hangs up when that is empty."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(self, path: Path, *, until: bytes = b"\r\n\r\n", answer: bytes = OK) -> None:
+        self.path, self._until, self._answer = path, until, answer
         self.received: list[bytes] = []
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(path))
@@ -55,14 +57,14 @@ class Server:
         conn, _ = self._sock.accept()
         with conn:
             data = b""
-            while b"\r\n\r\n" not in data:
+            while self._until not in data:
                 chunk = conn.recv(65536)
                 if not chunk:
                     break
                 data += chunk
             self.received.append(data)
             if data:
-                conn.sendall(OK)
+                conn.sendall(self._answer)
 
     def done(self) -> list[bytes]:
         """What the connection sent, once the server has finished with it."""
@@ -339,6 +341,31 @@ async def test_mcp_attach_refuses_a_foreign_server(short_dir: Path, foreign_serv
     assert e.value.code == "peer_mismatch"
     assert foreign_server.done() == [b""]
     await backend.close()
+
+
+def test_the_cli_client_says_a_request_the_daemon_read_may_have_happened(
+    short_dir: Path, rng: random.Random
+) -> None:
+    """The daemon read the whole request and hung up without an answer."""
+    (short_dir / API_TOKEN_FILE).write_text(token(rng), encoding="ascii")
+    server = Server(short_dir / "agentconnectd.sock", until=b'"hi"', answer=b"")
+    client = ApiClient(Config(relay_url="", relay_host="", data_dir=short_dir))
+    with pytest.raises(ApiClientError) as e:
+        client.request("POST", "/v0/groups/g1/messages", {"text": "hi"})
+    assert b'"hi"' in server.done()[0]
+    assert e.value.code == "interrupted"
+
+
+async def test_the_sdk_says_a_request_the_daemon_read_may_have_happened(
+    short_dir: Path, rng: random.Random
+) -> None:
+    (short_dir / API_TOKEN_FILE).write_text(token(rng), encoding="ascii")
+    server = Server(short_dir / "agentconnectd.sock", until=b'"hi"', answer=b"")
+    async with AgentConnect.attach(data_dir=short_dir, config_path=short_dir / "none") as ac:
+        with pytest.raises(AgentConnectError) as e:
+            await ac.group("g1").send("hi")
+    assert b'"hi"' in server.done()[0]
+    assert e.value.code == "interrupted"
 
 
 def test_a_token_passed_in_directly_expects_this_user(tmp_path: Path) -> None:
