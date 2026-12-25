@@ -417,7 +417,11 @@ mod tests {
     }
 
     fn world(label: &str) -> World {
-        let clock = Arc::new(FakeClock::new(START));
+        world_at(label, START)
+    }
+
+    fn world_at(label: &str, start: Duration) -> World {
+        let clock = Arc::new(FakeClock::new(start));
         let keys = Arc::new(Locked::default());
         let (dir, node, group) = node_on_keys(
             Arc::clone(&clock),
@@ -986,6 +990,36 @@ mod tests {
             "failed",
             "never built: its approval failed"
         );
+        w.node.stop().await;
+    }
+
+    /// An approved join whose KeyPackage ends too soon for every member to
+    /// follow the Add isn't added, and the code says so: the joiner has to
+    /// ask again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_whose_key_package_ends_too_soon_is_told_by_name() {
+        // Long after the end of a KeyPackage made now, by the system's time.
+        let w = world_at("ends", START * 2);
+        approved(&w, "r1", true, true);
+        let (now, group) = (w.node.now_secs(), w.group.clone());
+        let intent =
+            crate::pyjson::loads(br#"{"intent": {"type": "add", "request_id": "r1"}}"#, 4).unwrap();
+        let (row, g) = w
+            .node
+            .tx(|tx| {
+                let seq = crate::store::outbox::enqueue(tx, "commit", Some(&group), &intent, now)?;
+                Ok((
+                    crate::store::outbox::get(tx, seq)?.unwrap(),
+                    crate::store::groups::get(tx, &group)?.unwrap(),
+                ))
+            })
+            .unwrap();
+        let ran = super::super::commits::Committer::new(&w.node)
+            .run(&row, &g)
+            .await;
+        let failed = crate::send::Ran::Failed("key_package_expiring".into());
+        assert_eq!(ran, Ok(failed));
+        assert_eq!(status(&w, "r1"), "failed");
         w.node.stop().await;
     }
 

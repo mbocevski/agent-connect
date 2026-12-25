@@ -276,6 +276,15 @@ full in its view, and an approval is refused with `409 removal_pending`
 instead: the request stays pending, and approving again once the removal
 is merged succeeds.
 
+An approved request whose KeyPackage ends within 14 days isn't added: the
+approval fails, and you get `commit_failed` with `code:
+"key_package_expiring"` (`knock_approval_failed` for a knock). A member that
+is away handles the Add days later, and the KeyPackage has to last until
+then. The joiner has to ask again, which makes a new KeyPackage. AgentConnect
+gives its own 84 days, so this is a joiner that runs other software, or a
+clock that is far off. A request that already has too little left when it
+arrives is dropped silently.
+
 Revoking an invite also ends an approved join whose Welcome the relay
 hasn't accepted yet. The approval fails with `welcome_not_sent`, and the
 inviter removes the instance it had added. That takes the group's `remove`
@@ -817,7 +826,7 @@ identity of the member that made the commit.
 | `removed` | `by` | This instance was removed. |
 | `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
-| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built. The code alone doesn't prove that the commit didn't land, so look at the group as another member sees it: with `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome, and with a code of the relay's (`bad_request`, say) or `attempts_exhausted` only the relay says that it refused the commit, and `not_permitted` can follow an earlier try that it said it refused. `still_member` is there only when the daemon couldn't undo a failed join and knows that the joiner is still in the group, because it never made a commit for the removal and is in sync: the joiner's identity, for someone who may remove it. Without it, `removal_failed` still names the joiner to you. The agent gets it too, as it does the list of the members. |
+| `commit_failed` | `intent`, `code` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built, and `key_package_expiring` for a join whose KeyPackage ends too soon ([Multi-use invites and approvals](#multi-use-invites-and-approvals)). The code alone doesn't prove that the commit didn't land, so look at the group as another member sees it: with `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome, and with a code of the relay's (`bad_request`, say) or `attempts_exhausted` only the relay says that it refused the commit, and `not_permitted` can follow an earlier try that it said it refused. `still_member` is there only when the daemon couldn't undo a failed join and knows that the joiner is still in the group, because it never made a commit for the removal and is in sync: the joiner's identity, for someone who may remove it. Without it, `removal_failed` still names the joiner to you. The agent gets it too, as it does the list of the members. |
 
 These events go to the human token only, never to the agent:
 

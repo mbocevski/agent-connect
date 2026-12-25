@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use openmls::group::{JoinBuilder, MlsGroup, ProcessedWelcome, QueuedProposal, StagedCommit};
+use openmls::group::{
+    JoinBuilder, LeafNodeLifetimePolicy, MlsGroup, ProcessedWelcome, QueuedProposal, StagedCommit,
+};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
     BasicCredential, ContentType, CredentialWithKey, GroupId, KeyPackage, LeafNodeIndex,
@@ -598,7 +600,8 @@ impl<S: Store> Client<S> {
 
     /// SPEC §6.2 step 3 on a peer's KeyPackage, before the MLS group sees
     /// it: everything [`validate_key_package`] checks, the mailbox id is
-    /// the one derived from its leaf signature key, and it is unused.
+    /// the one derived from its leaf signature key, and it is unused and
+    /// lasts long enough ([`MIN_KEY_PACKAGE_SECS_LEFT`]).
     /// Returns the KeyPackage, its `KeyPackageRef` and the leaf.
     pub(crate) fn check_peer_key_package(
         &self,
@@ -611,11 +614,23 @@ impl<S: Store> Client<S> {
                 "mailbox_id != key package signature key",
             ));
         }
+        self.check_lasts(&key_package)?;
         let kp_ref = key_package_ref(self, &key_package)?;
         if records::key_package_used(self.provider.records(), &kp_ref)? {
             return Err(Error::KeyPackageReused);
         }
         Ok((key_package, kp_ref, info))
+    }
+
+    /// The peer chose the lifetime. A member that is away handles the Add
+    /// later than the others, by its own clock: if the lifetime is over by
+    /// then, that member refuses the commit and is out of sync.
+    fn check_lasts(&self, key_package: &KeyPackage) -> Result<()> {
+        let needed = self.now().saturating_add(MIN_KEY_PACKAGE_SECS_LEFT);
+        if key_package.life_time().not_after() < needed {
+            return Err(Error::InvalidKeyPackage(KEY_PACKAGE_ENDS_TOO_SOON));
+        }
+        Ok(())
     }
 
     /// Deletes the private keys of a KeyPackage this instance made, given
@@ -1184,7 +1199,7 @@ impl<S: Store> Client<S> {
             // below, deleted only once everything else passed).
             //
             // A member that never committed keeps the lifetime of the
-            // KeyPackage it was added with, checked when that was added. It
+            // KeyPackage it was added with, which the inviter checked. It
             // isn't checked again (SPEC §6.3): once it is over, nobody could
             // join any more. The call skips nothing else about the leaves.
             let builder = JoinBuilder::new(&self.provider, processed).skip_lifetime_validation();
@@ -1252,6 +1267,14 @@ pub struct Rejoin {
     /// The identities of its members as the caller last knew them.
     pub roster: Vec<String>,
 }
+
+/// How long an added KeyPackage must still last (SPEC §6.2): the 7 days that
+/// the relay keeps the commit for a member that is away, and 7 more for the
+/// approval, a commit sent late and clocks that are off. Ours last 84 days.
+pub const MIN_KEY_PACKAGE_SECS_LEFT: u64 = 14 * 24 * 3600;
+
+/// The reason in [`Error::InvalidKeyPackage`] for one that ends sooner.
+pub const KEY_PACKAGE_ENDS_TOO_SOON: &str = "lifetime too short";
 
 /// What a Welcome is joined under and checked against.
 enum Joining<'a> {
@@ -2898,6 +2921,7 @@ impl Group {
         )? {
             return Err(Error::KeyPackageReused);
         }
+        client.check_lasts(&request.key_package)?;
         let ctx = check_group_context(self.mls.extensions())?;
         let me = client.instance.identity();
         if request.info.identity != me && !ctx.policy.may_invite(me) {
@@ -2951,6 +2975,7 @@ impl Group {
         if records::key_package_used(client.provider.records(), knock.key_package_ref())? {
             return Err(Error::KeyPackageReused);
         }
+        client.check_lasts(knock.key_package())?;
         let ctx = check_group_context(self.mls.extensions())?;
         if ctx.policy.owner != me || ctx.meta.created_by != me {
             return Err(Error::NotPermitted(
@@ -3639,10 +3664,18 @@ impl Group {
         // OpenMLS has decrypted the commit, and it decapsulates ours in the
         // same call; the provider rejects any `kem_output` that isn't
         // KEM_CIPHERTEXT_LEN bytes (SPEC §3.1).
+        // The lifetime of an added KeyPackage isn't checked: the answer would
+        // depend on when this member handles the commit, and on its clock,
+        // and one that differs from the others' is out of sync (SPEC §9.2).
+        // The policy reaches nothing else.
         // Settled before anything is merged on the strength of it.
         let processed = client.settled(guard(|| {
             self.mls
-                .process_message(&client.provider, msg)
+                .process_message_with_lifetime_policy(
+                    &client.provider,
+                    msg,
+                    LeafNodeLifetimePolicy::Skip,
+                )
                 .map_err(process_error)
         }))?;
         client.fail("process.after_mls")?;
@@ -3766,6 +3799,8 @@ fn delete_mls_group<S: Store>(client: &Client<S>, mls: &mut MlsGroup) -> Result<
     client.store().delete_group_mls_rows(&group_id)
 }
 
+#[cfg(test)]
+mod add_lifetime_tests;
 #[cfg(test)]
 mod group_mode_tests;
 #[cfg(test)]

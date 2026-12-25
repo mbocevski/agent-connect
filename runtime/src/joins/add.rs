@@ -4,6 +4,7 @@
 //! one the rule still approves, is verified again and added to the group.
 
 use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::group::KEY_PACKAGE_ENDS_TOO_SOON;
 use agentconnect_core::invite::Invite;
 use agentconnect_core::{Error as CoreError, ErrorKind};
 
@@ -84,6 +85,9 @@ impl AddError {
     #[must_use]
     pub fn not_built(&self) -> Option<NotBuilt> {
         match self {
+            Self::Core(CoreError::InvalidKeyPackage(KEY_PACKAGE_ENDS_TOO_SOON)) => {
+                Some(NotBuilt::KeyPackageEnds)
+            }
             Self::Core(e) => Some(match e.kind() {
                 ErrorKind::NothingToCommit => NotBuilt::Benign,
                 ErrorKind::Unauthorized | ErrorKind::NotPermitted => NotBuilt::Refused,

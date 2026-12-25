@@ -33,6 +33,7 @@ internal = [
     "core/src/group/leaf_lifetime_tests.rs",
     "core/src/group/rejoin_tests.rs",
     "core/src/group/sas_grind_tests.rs",
+    "core/src/group/add_lifetime_tests.rs",
     "core/src/group/store_refusal_tests.rs",
     "core/src/succession/tests.rs",
     "core/src/journal.rs",

@@ -1,7 +1,7 @@
 //! A leaf keeps the lifetime of the KeyPackage it was added with until its
 //! instance commits, so a member that only reads has an expired one after a
-//! while (RFC 9420 §7.3). Others can still join the group then (SPEC §6.3); a
-//! KeyPackage that has expired is never added (§6.2).
+//! while (RFC 9420 §7.3). Others can still join the group then (SPEC §6.3); an
+//! inviter never adds a KeyPackage that has expired (§6.2).
 
 use std::time::Duration;
 
@@ -128,13 +128,8 @@ fn a_group_with_an_expired_leaf_is_joined_and_rejoined() {
     in_step(&a, &mut ga, &b, &mut gb);
 }
 
-/// OpenMLS's own refusal of a lifetime that is over.
-fn is_past(e: &Error) -> bool {
-    matches!(e, Error::Mls(why) if why.contains("Lifetime is in the past"))
-}
-
 #[test]
-fn an_expired_key_package_is_never_added() {
+fn an_inviter_never_adds_an_expired_key_package() {
     let clock = Arc::new(FakeClock::default());
     let a = client("a", &clock);
     let mut ga = a.create_group("g", "p").unwrap();
@@ -163,11 +158,21 @@ fn an_expired_key_package_is_never_added() {
     verified.key_package = kp.clone();
     let epoch = ga.epoch();
     let refused = ga.add_member(&a, &verified, &invite, true);
-    assert!(is_past(&refused.unwrap_err()));
+    let short = Error::InvalidKeyPackage(KEY_PACKAGE_ENDS_TOO_SOON);
+    assert_eq!(refused.unwrap_err(), short);
     assert_eq!(ga.epoch(), epoch);
 
-    // Added by a member that doesn't check: the others refuse the commit.
+    // Added by a member that doesn't check: the others follow all the same,
+    // and the next one can still join.
     let commit = add_unchecked(&a, &mut ga, kp);
-    assert!(is_past(&gb.process(&b, &commit).unwrap_err()));
-    assert_eq!(gb.epoch(), epoch);
+    ga.mls.merge_pending_commit(&a.provider).unwrap();
+    assert!(matches!(gb.process(&b, &commit), Ok(Event::Commit(_))));
+    in_step(&a, &mut ga, &b, &mut gb);
+    let d = client("d", &clock);
+    let (last, welcome) = add(&a, &mut ga, &d);
+    let meta = InviteMeta::expected(last.secret().id(), "g", "p");
+    let mut gd = d
+        .join_from_wrapped_welcome(last.secret(), &meta, &welcome)
+        .unwrap();
+    in_step(&a, &mut ga, &d, &mut gd);
 }
