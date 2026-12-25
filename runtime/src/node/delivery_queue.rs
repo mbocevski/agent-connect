@@ -4,8 +4,15 @@
 use std::sync::{Arc, Weak};
 
 use super::Node;
-use crate::delivery_queue::{DeliveryQueue, QueueStore};
+use crate::delivery_queue::{ADAPTER_NAME, DeliveryQueue, QueueStore};
+use crate::inbound::Failure;
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::store::{kv, queue};
+
+/// The `kv` key of the newest queued message the human was told that
+/// nothing serves (`queue_unserved`), by its `seq` in the queue.
+const UNSERVED_TOLD: &str = "queue/unserved_told";
 
 /// The node's store as the queue reaches it: each call one transaction of
 /// the runtime database, failing once the node is gone or stopped. A stop
@@ -52,6 +59,40 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.serves_deliveries()
             .then(|| Arc::clone(&self.delivery_queue))
     }
+
+    /// As the adapters start without the queue: tell the human of the
+    /// messages an MCP session left in it (`queue_unserved`, with their
+    /// number alone), which no adapter here delivers. Told once: the newest
+    /// is remembered with the event, and a later start tells again only if
+    /// a newer one was left. A notice that can't be recorded is logged, and
+    /// the next start tries again.
+    pub(super) fn announce_unserved_queue(&self) {
+        let told = self.transact(None, |t| {
+            let Some((messages, newest)) = t.stored(|tx| queue::left(&*tx, ADAPTER_NAME))? else {
+                return Ok(None);
+            };
+            if t.stored(|tx| unserved_told(&*tx))? >= newest {
+                return Ok(None);
+            }
+            let data = Json::Object(vec![("messages".into(), Json::Number(messages.into()))]);
+            // Its id is the newest message's: never the same notice twice.
+            let newest = newest.to_string();
+            t.emit(None, "queue_unserved", Some(&newest), &data)?;
+            t.stored(|tx| kv::set(tx, UNSERVED_TOLD, &newest))?;
+            Ok::<_, Failure>(Some(messages))
+        });
+        match told {
+            Ok(Some(messages)) => tracing::warn!(count = messages, "queue_unserved"),
+            Ok(None) => {}
+            Err(failure) => tracing::warn!(reason = %failure.reason, "queue_unserved_untold"),
+        }
+    }
+}
+
+/// The `seq` of the newest message told ([`UNSERVED_TOLD`]); 0 for none, or
+/// for one that isn't a number, which the next notice writes anew.
+fn unserved_told(tx: &dyn Tx) -> Result<i64, StorageError> {
+    Ok(kv::get(tx, UNSERVED_TOLD)?.map_or(0, |raw| raw.parse().unwrap_or(0)))
 }
 
 #[cfg(test)]

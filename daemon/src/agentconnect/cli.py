@@ -213,10 +213,21 @@ def version(as_json: JsonOpt = False) -> None:
         typer.echo(f"agentconnect {info['version']} (protocol v{info['protocol']})")
 
 
+def _unread_queue(messages: object) -> str:
+    """How many messages an MCP session left, and how to read them
+    (docs/adapters/mcp.md, "Messages a session left")."""
+    return (
+        f"{clean(messages)} message(s) that no MCP session has read: to read them, stop this "
+        "runtime, start `agentconnect mcp` on its data directory and call agentconnect_wait "
+        "with addressed_only=false"
+    )
+
+
 @app.command()
 def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     """Show the running daemon's status (reads the local API), with a warning
-    when it has been offline for days: the relay keeps a mailbox for 7."""
+    when it has been offline for days: the relay keeps a mailbox for 7. Says so
+    too when an MCP session left messages that this runtime doesn't deliver."""
     with guard(as_json):
         info = connect(config).request("GET", "/v0/status")
         if as_json:
@@ -235,6 +246,8 @@ def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
         warning = (info.get("offline") or {}).get("warning")
         if warning:
             typer.echo(f"warning      {warning}")
+        if unread := info.get("mcp_queue_unread"):
+            typer.echo(f"mcp queue    {_unread_queue(unread)}")
 
 
 @daemon_app.command("run")
@@ -2204,7 +2217,8 @@ def events(
     """Print daemon events (one JSON object per line with --json). Uses the
     human token: the safety policy's events (held messages, violations) are
     the human's, and kept until read here. Without --json it explains the
-    events about who holds a role in a group and about a removal that failed.
+    events about who holds a role in a group, about a removal that failed and
+    about messages an MCP session left.
     Warns on stderr when events it asks for are gone
     (daemon.event_retention_days)."""
     with guard(as_json):
@@ -2218,6 +2232,8 @@ def events(
                     else:
                         scope = f" {ev['group_id']}" if ev["group_id"] else ""
                         typer.echo(f"{ev['seq']}  {_when(ev['at'])}  {ev['type']}{scope}")
+                        if ev["type"] == "queue_unserved":
+                            typer.echo(f"    {_unread_queue(ev['data'].get('messages'))}")
                         for line in notice(ev):
                             typer.echo(f"    {line}")
                 if not follow:

@@ -20,11 +20,12 @@
 use std::collections::HashSet;
 
 use crate::approvals::join_request_lapsed;
+use crate::delivery_queue::ADAPTER_NAME;
 use crate::held::held_shown;
 use crate::knocks::owner::knock_lapsed;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
-use crate::store::{groups, held, inbox, invites, knocks, kv, outbox};
+use crate::store::{groups, held, inbox, invites, knocks, kv, outbox, queue};
 
 use super::super::events::{flags, hidden};
 
@@ -61,6 +62,8 @@ pub struct Facts<'a> {
     pub keystore: &'a str,
     /// Whether the relay link is up.
     pub connected: bool,
+    /// Whether the MCP delivery queue is one of the node's adapters.
+    pub serves_queue: bool,
     /// Now, in seconds.
     pub now: i64,
 }
@@ -118,9 +121,20 @@ pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, Stor
             held_count += 1;
         }
     }
+    // What an MCP session left in a queue nothing here serves: for the
+    // agent, in a group it sees (a group with no row is hidden).
+    let mut unread = 0;
+    if !facts.serves_queue {
+        for (group, messages) in queue::counts(tx, ADAPTER_NAME)? {
+            let flags = group.map_or(Ok(None), |g| flags(tx, &g))?;
+            if !agent || !hidden(flags) {
+                unread += messages;
+            }
+        }
+    }
     let n = |v: usize| Json::Number(v.into());
     let s = |v: &str| Json::String(v.to_owned());
-    Ok(Json::Object(vec![
+    let mut status = vec![
         ("identity".into(), s(facts.identity)),
         ("fingerprint".into(), s(facts.fingerprint)),
         ("instance_id".into(), s(facts.instance_id)),
@@ -152,7 +166,11 @@ pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, Stor
         ("pending_approvals".into(), n(joins + knocking)),
         ("held_messages".into(), n(held_count)),
         ("offline".into(), offline(tx, now, facts.connected)?),
-    ]))
+    ];
+    if unread > 0 {
+        status.push(("mcp_queue_unread".into(), Json::Number(unread.into())));
+    }
+    Ok(Json::Object(status))
 }
 
 /// `status.offline` (ADR-005 Decision 3, `Engine.offline`): when this

@@ -426,6 +426,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             relay_url: &relay_url,
             keystore: self.keystore_kind,
             connected: self.link.connected(),
+            serves_queue: self.serves_deliveries(),
             now: self.now_secs(),
         };
         self.api_tx(|tx| status::status(tx, &facts, scope))

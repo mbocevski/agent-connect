@@ -73,6 +73,7 @@ fn the_status_is_the_pythons_for_the_human_and_the_agent() {
             relay_url: &origin,
             keystore: text("keystore"),
             connected: case["connected"].as_bool().unwrap(),
+            serves_queue: false,
             now: case["now"].as_i64().unwrap(),
         };
         for (scope, key) in [(Scope::Human, "human"), (Scope::Agent, "agent")] {

@@ -403,6 +403,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         // Told now, not with a group's first message.
         self.check_held_groups(&running.registry);
+        if !running.registry.queue {
+            self.announce_unserved_queue();
+        }
         // Counted, so the node's stop waits for every task they start.
         let counted: Arc<dyn Spawn> = Arc::new(Counted {
             inner: Arc::clone(spawn),
