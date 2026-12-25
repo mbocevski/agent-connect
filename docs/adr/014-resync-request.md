@@ -113,30 +113,50 @@ re-sync keeps, per group and in the core's encrypted store:
 - that of every own commit the relay refused, saved in the transaction that
   discards the commit;
 - the KeyPackages of its requests, whole, each saved before its request is sent.
+  A Welcome it accepts uses up that KeyPackage's `init_key`, as today, and only
+  the leaf's key stays.
 
 **When they are erased.** Once the group is seen to have followed: the instance
-has authenticated a message or a commit from each of `k` identities
-([below](#until-the-group-is-confirmed); in a pair, from the other one), sealed
-after a commit of its own that renewed its leaf and that isn't named by any
-request. Everything older goes then, which voids every request still under way
-as well. In an unconfirmed group nothing is erased. All of them are erased when
-the instance leaves, is removed, or its human deletes the group.
+has authenticated a message or a commit from each of `k` other identities
+([below](#until-the-group-is-confirmed)), or from all of them if there are
+fewer, sealed after a commit of its own that renewed its leaf and that isn't
+named by any request. Everything older goes then, which voids every request
+still under way as well. In an unconfirmed group nothing is erased. One
+identity isn't enough where there are more: the relay could show the commit to
+one dishonest member only, and have it answer. All of them are erased when the
+instance leaves, is removed, or its human deletes the group.
 
 **The limit is 32, and none is dropped to make room.** Otherwise a relay that
 accepts commit after commit, and delivers only the first few, could wait until
 the one key that matters is gone. Own commits may use 16. After that, until the
 group is seen to follow, the instance makes no Update by itself, its Adds go
-without one, and its other commits are refused (`409 group_silent`). The rest is
-for requests. When they are used up it stops asking, and tells its human.
+without one, and its other commits are refused (`409 group_silent`). The rest
+is for requests. When they are used up it stops asking, and tells its human.
 
 Coming back, the instance commits an Update at once, so that this can happen
 soon. An instance of the owner doesn't while `succession` is set, since that
 would void the votes. It keeps the keys until its next commit. Until then a
 held request can cause one more re-sync, but no lockout.
 
-These keys don't open old messages: each epoch's other secrets are deleted as
-today. And a copy of the store taken before a commit still lacks that commit's
-key.
+**What keeping them costs.** Usually a key lives on until `k` members have sent
+something after the next commit. In a silent group it is up to 16 own commits:
+16 days with a daily Update.
+
+| Someone has | What the kept keys change |
+|---|---|
+| A copy from before a commit the group merged | Nothing. The Welcome is sealed to the leaf the group holds now, whose key isn't in that copy. What the instance keeps doesn't matter. |
+| A copy from before a commit the group never got | Nothing. The group still holds the old leaf, so that copy is still the member, whether or not the instance keeps the key. Only a commit that arrives ends that. |
+| A copy from today | It holds the older leaves' keys too. They help only if the group holds one of those leaves, and then the instance needs them itself. |
+| A copy from today, and recorded traffic | A leaf's key opens the secrets that earlier commits sent to it. An epoch's keys also need the `init_secret` of the epoch before, which is deleted as today. |
+| The same, and a request's KeyPackage not used yet | It opens the Welcome for that request, and what follows until the instance's next commit. So the `init_key` goes when the instance joins, and every KeyPackage once its request is void. |
+
+So an old copy gains nothing from it. The protection from old copies comes from
+the group replacing the leaf, not from the instance forgetting the key.
+
+**Commits sent again.** A commit whose first answer was lost is sent again, and
+may be refused by a relay that has forgotten it. However long the instance
+waits before it discards that commit, the discard saves its key in the same
+way.
 
 ### The answer: one commit
 
@@ -210,10 +230,14 @@ hostile one can do so without end. Members bound it:
 
 | What arrives | What a member does |
 |---|---|
-| The same request again, under any `msg_id` | Nothing new: it is known by its SHA-256 until it expires |
-| A request that fails a check | Drops it, with a count in the log. After 10 in an hour for one group, it drops the rest of that hour unread |
-| A fifth valid request of one instance in 24 hours | Drops it unread |
+| The same request again, under any `msg_id` | Known by its SHA-256 until it expires, so it counts once. If it wasn't answered, the member looks at it again: what stood in the way may be gone |
+| A request that fails a check | Drops it, with a count in the log. After 10 in an hour from one mailbox, it drops that mailbox's requests for the rest of the hour unread |
+| A fifth different valid request of one instance in 24 hours | Drops it |
 | A valid one, after 3 re-syncs of that instance in 24 hours | Doesn't answer. Its human gets `resync_repeated` once, with the instance and what may be wrong: a damaged store, or two copies of one instance |
+
+Bad requests count per sender, so one member can't use up the limit of the
+others. The relay can name a false sender, but it could as well drop the
+request.
 
 A request alone shows a human nothing: only a re-sync does. These limits are
 each member's own. A dishonest member can go on answering, and each answer
@@ -379,17 +403,17 @@ The sealed Welcome closes this:
 | All state, from before the instance's last commit | Not in the group | The same |
 | All state, from after it | It is that member, if it gets the commits since | It is that member, also when those commits are gone |
 
-"Last commit" means one that renews the leaf. Today a plain Add doesn't: MLS
-lets a commit that only adds members leave the committer's key as it is. So an
-Add carries an Update from now on, which members on 0.2.x accept.
+"Last commit" means one that renews the leaf. Today an Add without a policy
+change doesn't: MLS lets a commit that only adds members leave the committer's
+key as it is. So an Add carries an Update from now on, which members on 0.2.x
+accept.
 
 The last line is what remains. The commits are gone once the real instance
 acked them, or after 7 days. To keep the window short, an instance of the owner
 or an admin commits an Update when it is connected and its last commit is 24
 hours old, also when it sends nothing. Then a copy older than a day is of no
-use, unless the instance has been
-offline or out of sync since, or has reached the limit of 16 commits in a silent
-group.
+use, unless the instance has been offline or out of sync since, or has reached
+the limit of 16 commits in a silent group.
 
 An instance of the owner doesn't do this while `succession` is set. Each commit
 of the owner ends the round and voids every vote (ADR-008), so a lost device
@@ -517,7 +541,8 @@ feature is off until slice 7.
    *Tests:* each of these, kept, so that an OpenMLS upgrade that changes the
    serialised form fails a test. The key is saved in the discard's transaction,
    with a crash on either side. *Negative:* nothing is erased on the word of
-   fewer than `k` identities, or of an unconfirmed one; nothing is left once it
+   fewer than `k` identities, or of an unconfirmed one; no `init_key` is left
+   after a join; nothing is left once it
    is, or after a leave or a removal; a relay that accepts 17 commits and
    delivers three doesn't make it drop a key.
 
@@ -537,7 +562,8 @@ feature is off until slice 7.
 
 4. **The commit and the Welcome, in the core.** Build, authorise, seal, open.
    *Tests:* for an owner's only instance, an admin, a member, and with
-   `succession` set; a refused Welcome, then the next one; the leaf of a refused
+   `succession` set; a refused Welcome, then the next one, with
+   the store reopened in between; the leaf of a refused
    own commit, and the one before a commit merged alone, are named and open.
    *Negative:* forged request; replay after a re-sync and after a rejoin; a
    removed instance; a leaf not named; a used KeyPackage; the leaf's holder as
@@ -555,7 +581,8 @@ feature is off until slice 7.
 6. **The answering side, in the runtime.** Who commits, the delay, the beacon,
    `member_resynced`, `instance_replaced`.
    *Tests:* two members race, and one Welcome goes out; each limit on repeated
-   requests, beacons and events; a leaf heard from later; a waiting removal or
+   requests, beacons and events; one mailbox's bad requests don't stop another's;
+   a repeated request is answered once what stood in the way is gone; a leaf heard from later; a waiting removal or
    leave; a crash between the commit and the Welcome; an instance replaced by a
    copy.
 
