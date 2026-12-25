@@ -16,12 +16,16 @@ const KNOWN: [(&str, usize); 4] = [
 ];
 
 /// What starts or undoes a transaction, in SQL or in rusqlite, in lower case.
-const SIGNS: [&str; 7] = [
+/// The stores' own `transaction` takes a closure; rusqlite's takes nothing.
+const SIGNS: [&str; 10] = [
     "rollback to ",
     "\"rollback\"",
     "\"rollback;",
     "or rollback",
     ".savepoint(",
+    ".savepoint_with_name(",
+    ".transaction()",
+    "unchecked_transaction(",
     "transaction_with_behavior(",
     "transaction::new",
 ];
@@ -43,8 +47,10 @@ fn signs(source: &str) -> usize {
     let shipped = source.split("\nmod tests {").next().unwrap();
     shipped
         .lines()
-        .map(|l| l.trim().to_lowercase())
-        .filter(|l| !l.starts_with("//") && SIGNS.iter().any(|s| l.contains(s)))
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        // In capitals it is SQL, wherever in the statement it stands.
+        .filter(|l| l.contains("ROLLBACK") || SIGNS.iter().any(|s| l.to_lowercase().contains(s)))
         .count()
 }
 
@@ -83,6 +89,12 @@ fn a_bare_rollback_is_found() {
         "let tx = conn.transaction_with_behavior(b)?;",
         "let tx = Transaction::new(&mut conn, b)?;",
         "conn.savepoint()?",
+        "conn.savepoint_with_name(\"x\")?",
+        "conn.transaction()?",
+        "conn.unchecked_transaction()?",
+        "conn.execute_batch(\"DELETE FROM t; ROLLBACK\")",
+        "conn.execute_batch(\"ROLLBACK TRANSACTION\")",
+        "\"BEGIN SELECT RAISE(ROLLBACK, 'no'); END\"",
     ] {
         assert_eq!(signs(bare), 1, "{bare}");
         assert_eq!(signs(&format!("// {bare}")), 0, "{bare}");
