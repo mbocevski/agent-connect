@@ -1289,12 +1289,13 @@ impl<S: Store> Client<S> {
         if created_by != rejoin.created_by {
             return Err(Error::RejoinMismatch("created_by"));
         }
-        if !rejoin.roster.iter().any(|m| m == inviter) {
-            return Err(Error::RejoinMismatch("inviter"));
-        }
-        // Not the epoch held: on a fork, that can be ahead of the group's.
+        // Before the inviter: that refusal sends a leave, and an older rejoin
+        // mustn't. Not the epoch held: on a fork, that can be ahead of the group's.
         if rejoin.joined_at.is_some_and(|at| epoch.as_u64() <= at) {
             return Err(Error::RejoinMismatch("epoch"));
+        }
+        if !rejoin.roster.iter().any(|m| m == inviter) {
+            return Err(Error::RejoinMismatch("inviter"));
         }
         // Joined by another Welcome that the caller hasn't recorded yet, so it
         // can't know: an older Welcome mustn't undo that one.

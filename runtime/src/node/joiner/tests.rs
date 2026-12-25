@@ -2393,8 +2393,8 @@ async fn a_join_not_recorded_yet_counts_for_the_other_welcome() {
 /// difference: the older Welcome is refused also while the group is out of
 /// sync again (a relay can bring that about), or the node was removed from it
 /// or left it, or the join was recorded only as failed. It sends no leave,
-/// which could take the node out of the newer membership. A rejoin accepted
-/// after that joins. Regression: the group went back to the older epoch, shown
+/// which could take the node out of the newer membership, also if its inviter
+/// is one the node didn't know. A rejoin accepted after that joins. Regression: the group went back to the older epoch, shown
 /// active and in sync.
 #[tokio::test]
 async fn an_older_rejoins_welcome_is_refused_whatever_became_of_the_group() {
@@ -2404,9 +2404,21 @@ async fn an_older_rejoins_welcome_is_refused_whatever_became_of_the_group() {
         let sql = format!("UPDATE groups SET {what}");
         w.node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
     };
-    for case in ["out of sync", "removed", "left", "recorded as failed"] {
+    let cases = ["out of sync", "removed", "left", "recorded as failed"];
+    let cases = cases.into_iter().flat_map(|c| [(c, true), (c, false)]);
+    for (case, known) in cases {
         let w = world();
         let (mut ann, [(older, late), (_, first)]) = two_rejoins(&w).await;
+        if !known {
+            // Another refusal would send a leave: too old comes first.
+            let (key, id) = (crate::invites::REJOIN_KEY, older.secret().id_b64());
+            let sql = format!(
+                "UPDATE kv SET value = json_set(value, '$.roster', json_array('ac:v0:else')) \
+                 WHERE key = '{key}/{id}'"
+            );
+            let set = w.node.tx(|tx| tx.execute(&sql, &[])).unwrap();
+            assert_eq!(set.changes, 1);
+        }
         if case == "recorded as failed" {
             let points = w.node.failpoints_for_tests();
             points
