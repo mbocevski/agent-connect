@@ -2145,6 +2145,15 @@ impl sealed::Backend for SqliteStore {
             if self.reopen.is_some() && look_first {
                 crate::reopen::check(self.conn(), &self.mls.faults).map_err(storage)?;
             }
+            // With an undone step it can't be looked at yet, and once it is
+            // committed it is too late to say that it failed. With a page
+            // written here the commit itself fails if the connection has broken.
+            #[cfg(unix)]
+            if self.reopen.is_some() && changed && !look_first {
+                const KEY: &[u8] = b"ac/commit-writes";
+                self.put_record(KEY, Some(b"1"))?;
+                self.put_record(KEY, None)?;
+            }
             commit_check::commit(self.conn(), &self.mls.faults, self.changes.get(), release)
                 .map_err(|failed| match failed {
                     CommitFailed::Undone(e) => storage(e),
@@ -2158,11 +2167,8 @@ impl sealed::Backend for SqliteStore {
         // commit's, and the next transaction's end tries again.
         let _ = self.drop_rolled_back_pages();
         // One that only read says what it read, which may be wrong. One that
-        // changed something was looked at above, while it could still be undone,
-        // but for one with an undone step. If that wrote, it has just been
-        // committed on a connection that worked, so this fails only if the
-        // disk does so this moment.
-        if self.depth.get() == 0 && !look_first {
+        // changed something was looked at above, while it could be undone.
+        if self.depth.get() == 0 && !changed {
             self.mls.check().map_err(storage)?;
         }
         Ok(())

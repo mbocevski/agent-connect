@@ -148,8 +148,9 @@ impl Reopen {
 ///   that is set to what it already is, but writes no page for it. Page 1 stays
 ///   cached in a transaction, so the schema must need more than that one, as
 ///   those of both databases do (their tests fail otherwise).
-/// - after any other transaction, one with an undone step and a rollback
-///   journal among them, and after a read outside one.
+///   With a rollback journal and an undone step in it, that isn't possible
+///   yet: the store then writes a page itself, on which the commit fails.
+/// - after any other transaction, and after a read outside one.
 ///
 /// Another connection's lock isn't an error, so a read goes unlooked at while
 /// another program holds the file. Any other is noted in `faults`.
@@ -330,6 +331,68 @@ mod tests {
         let again = Reopen::new(&path, &k, true, |_| Ok(())).unwrap();
         again.replace(&mut conn, &StoreFaults::default()).unwrap();
         assert_eq!(log(), before);
+    }
+
+    /// A page is damaged while a transaction is under way, with a step undone
+    /// in it or not. What the caller is told is what is in the file after.
+    #[test]
+    fn beside_a_damaged_page_the_caller_is_told_what_was_saved() {
+        const PAGE: usize = 4096;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, k) = (dir.path().join("mls.sqlite3"), key("told"));
+        let long = vec![b'v'; 18000];
+        let store = SqliteStore::open(&path, &k).unwrap();
+        store.put_record(b"k", Some(&long)).unwrap();
+        drop(store);
+        let bytes = std::fs::read(&path).unwrap();
+        let undone = |store: &SqliteStore| {
+            store.begin()?;
+            store.put_record(b"undone", Some(&[1; 6000]))?;
+            store.rollback()
+        };
+        for undo in ["no", "before", "after"] {
+            for read in [false, true] {
+                let (mut saved, mut refused) = (0, 0);
+                for page in 0..bytes.len() / PAGE {
+                    let at = format!("page {page}, undone {undo}, read {read}");
+                    let right = &bytes[page * PAGE..(page + 1) * PAGE];
+                    let mut wrong = right.to_vec();
+                    wrong[100..164].fill(0x5a);
+                    std::fs::write(&path, &bytes).unwrap();
+                    let store = SqliteStore::open(&path, &k).unwrap();
+                    drop_cached(&store);
+                    let mut seen = false;
+                    let done = crate::journal::Tx::begin(&store).and_then(|tx| {
+                        store.get_record(b"none")?;
+                        overwrite(&path, (page * PAGE) as u64, &wrong);
+                        if undo == "before" {
+                            undone(&store)?;
+                        }
+                        store.put_record(b"other", Some(b"1"))?;
+                        if read {
+                            seen = store.get_record(b"k")?.as_ref() != Some(&long);
+                        }
+                        if undo == "after" {
+                            undone(&store)?;
+                        }
+                        tx.commit()
+                    });
+                    drop(store);
+                    assert!(!seen || done.is_err(), "{at}: a wrong value");
+                    // Right again, unless the transaction wrote that page.
+                    let now = std::fs::read(&path).unwrap();
+                    if now[page * PAGE..(page + 1) * PAGE] == wrong[..] {
+                        overwrite(&path, (page * PAGE) as u64, right);
+                    }
+                    let store = SqliteStore::open(&path, &k).unwrap();
+                    let there = store.get_record(b"other").unwrap().is_some();
+                    assert_eq!(there, done.is_ok(), "{at}");
+                    assert!(store.get_record(b"undone").unwrap().is_none(), "{at}");
+                    if there { saved += 1 } else { refused += 1 }
+                }
+                assert!(saved > 0 && refused > 0, "{saved}, {refused}");
+            }
+        }
     }
 
     /// A record is set to what it already is: a change is counted, but no page
