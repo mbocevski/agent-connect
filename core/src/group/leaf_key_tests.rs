@@ -271,6 +271,22 @@ fn a_commit_that_loses_twice_keeps_both_keys() {
     }
 }
 
+#[test]
+fn a_refused_add_keeps_no_key() {
+    let mut w = World::of(&["a", "b", "c"]);
+    let joiner = client("d", &Arc::new(FakeClock::default()));
+    let (c, g) = (&w.cs[0], &mut w.gs[0]);
+    let minute = Duration::from_mins(1);
+    let inv = Invite::create(c.rng(), c.clock(), "r.example", minute).unwrap();
+    let req = joiner.create_join_request(inv.secret(), "j").unwrap();
+    let v = c.verify_join_request(&req, &inv, &req.mailbox_id).unwrap();
+    let out = g.add_member(c, &v, &inv, true).unwrap();
+    w.discard(0);
+    w.deliver(0, &out);
+    assert_eq!(w.kept(0), 0);
+    assert!(w.opens(0, 1), "the leaf is the same in both views");
+}
+
 /// An Add without a policy change has no update path: the leaf stays, so
 /// there is nothing to keep, and only a commit with a path adds a key.
 #[test]
