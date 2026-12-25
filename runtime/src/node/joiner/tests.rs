@@ -2456,3 +2456,43 @@ async fn an_older_rejoins_welcome_is_refused_whatever_became_of_the_group() {
         assert!(working(&w, &ann) && ann.in_step(&w), "{case}: a real one");
     }
 }
+
+/// The join is recorded only as failed, and the core can't say at which epoch
+/// it was: no other pending rejoin of the group is known to be newer, so each
+/// is refused. One accepted after that joins. Regression: the older one joined.
+#[tokio::test]
+async fn a_join_at_an_unknown_epoch_ends_the_other_rejoins() {
+    let w = world();
+    let (mut ann, rejoins) = two_rejoins(&w).await;
+    let row = shown(&w, &ann.group_id());
+    let databases = w.node.databases().unwrap();
+    databases.core_faults().fail("", 10);
+    let failure = crate::inbound::Failure {
+        kind: crate::inbound::Kind::Fails,
+        group_id: None,
+        reason: "ValueError".into(),
+    };
+    let joined = (ann.group_id(), None);
+    w.node
+        .fail_message(&ann.env("w-0", b""), &failure, None, Some(&joined), true)
+        .unwrap();
+    databases.core_faults().heal();
+    for (invite, env) in &rejoins {
+        w.node.route_env(env).await.unwrap();
+        assert_eq!(join_of(&w, invite)[0][0], text("failed"));
+        assert_eq!(shown(&w, &ann.group_id()), row);
+    }
+    let failed = events(&w.node, "join_failed");
+    assert_eq!(failed.len(), 2);
+    for event in failed {
+        assert_eq!(event["reason"], json!("rejoin mismatch: epoch"));
+    }
+
+    ann.remove(&w.node.me());
+    let again = ann.invite();
+    pending(&w, &again, "Trip");
+    rejoining(&w, &ann, &again);
+    let wrapped = ann.welcome(&w, &again);
+    w.node.route_env(&ann.env("w-4", &wrapped)).await.unwrap();
+    assert!(working(&w, &ann) && ann.in_step(&w));
+}

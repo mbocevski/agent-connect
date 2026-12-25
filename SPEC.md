@@ -2190,7 +2190,8 @@ Notes on the table:
     one is a real rejoin also if the instance is a member in sync by its own
     record, since the removal before it can arrive late or not at all. The
     epoch the instance holds isn't the measure: on a fork it can be ahead of
-    the group's.
+    the group's. An instance that can't tell the epoch it joined at MUST
+    refuse that rejoin's Welcome.
   - These checks stop an outsider and a mistake, not a member of the
     group: a member can give another group the same id, creator and
     members. So a rejoin MUST reset verification (every member is
