@@ -6,6 +6,7 @@ use std::task::{Context, Waker};
 use std::time::Duration;
 
 use agentconnect_core::encoding::b64;
+use agentconnect_core::provider::UNDO;
 use agentconnect_core::{
     Client, Group, Identity, Invite, InviteLink, InviteMeta, JoinRequest, MemoryStore, Rng,
 };
@@ -412,6 +413,35 @@ fn a_message_under_a_wrong_sender_is_acked_only_once_its_warning_is_kept() {
     w.take(&wrong);
     let events = w.rows("SELECT 1 FROM events WHERE type = 'relay_misbehaviour'");
     assert_eq!((w.node.acks_sent(), events.len()), (1, 1));
+}
+
+/// A refused message whose step the core's store can't undo leaves a
+/// transaction open. While that can't be ended, the next message waits,
+/// uncounted; then it is handled.
+#[test]
+fn a_transaction_that_cant_be_undone_loses_nothing() {
+    let mut w = world();
+    let mut bad = w.message("m-bad");
+    let ct = bad["env"]["ct"].as_str().unwrap().to_owned();
+    let mut raw = agentconnect_core::encoding::b64_decode(&ct, "ct").unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    bad["env"]["ct"] = json!(b64(&raw));
+    let good = w.message("m-good");
+    let key = Frames::key(&w.node, &good).unwrap();
+    let databases = w.node.databases().unwrap();
+    databases.core_faults().fail(UNDO, IOERR);
+    w.take(&bad);
+    assert_eq!(w.node.acks_sent(), 1, "refused before the store failed");
+    for _ in 0..=MAX_ENTRY_ATTEMPTS {
+        w.take(&good);
+    }
+    assert_eq!(w.node.acks_sent(), 1);
+    assert_eq!(w.node.count(&key).unwrap(), 0, "uncounted");
+    assert_eq!((w.state("m-good"), w.told()), (None, 1));
+    w.heal();
+    w.take(&good);
+    assert_eq!(w.node.acks_sent(), 2);
+    assert_eq!(w.state("m-good"), Some(SqlValue::Text("pending".into())));
 }
 
 /// The human hears of an outage once, whatever the number of messages and

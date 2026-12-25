@@ -1995,6 +1995,70 @@ mod tests {
     use super::*;
     use crate::clock::FakeClock;
 
+    /// Each statement of the store's own that SQLite refuses is a storage
+    /// error and noted, so no step over a message takes it for the message's.
+    /// A table that is gone isn't an outage: only what the machine does is.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn every_statement_that_fails_is_noted() {
+        use sealed::Backend as _;
+
+        type Call = fn(&SqliteStore) -> Result<()>;
+        let calls: [(&str, Call); 11] = [
+            ("journal_get", |s| s.journal_get(b"g", "k").map(drop)),
+            ("journal_put", |s| {
+                s.journal_put(&JournalRow {
+                    scope: b"g".to_vec(),
+                    key: "k".into(),
+                    group_id: b"g".to_vec(),
+                    hash: "hash".into(),
+                    at: 12,
+                    result: None,
+                    context: None,
+                })
+            }),
+            ("journal_pending", |s| s.journal_pending().map(drop)),
+            ("journal_delete_group", |s| s.journal_delete_group(b"g")),
+            ("journal_purge", |s| s.journal_purge(1).map(drop)),
+            ("delete_group_mls_rows", |s| s.delete_group_mls_rows(b"g")),
+            ("get_record", |s| s.get_record(b"k").map(drop)),
+            ("put_record", |s| s.put_record(b"k", Some(b"v"))),
+            ("delete_record", |s| s.put_record(b"k", None)),
+            ("commit", |s| s.commit()),
+            ("rollback", |s| {
+                s.begin()?;
+                s.begin()?;
+                s.conn().execute_batch("ROLLBACK").unwrap();
+                s.rollback()
+            }),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let key = DbKey::generate(&Rng::for_test("noted")).unwrap();
+        let store = SqliteStore::open(&dir.path().join("core.db"), &key).unwrap();
+        let tables: Vec<String> = store
+            .conn()
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map((), |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for table in tables {
+            let drop = format!("DROP TABLE \"{table}\"");
+            store.conn().execute_batch(&drop).unwrap();
+        }
+        let faults = store.faults().unwrap();
+        for (name, call) in calls {
+            faults.begin();
+            let refused = call(&store).unwrap_err();
+            assert!(matches!(refused, Error::Storage(_)), "{name}: {refused:?}");
+            assert!(faults.failed(), "{name}");
+        }
+        assert_eq!(faults.outages(), 0);
+    }
+
     /// The journal keeps a message's decrypted result until it is consumed:
     /// neither its row nor the store in memory prints what they hold.
     #[test]
