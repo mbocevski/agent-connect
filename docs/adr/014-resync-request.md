@@ -791,6 +791,9 @@ that lets a join skip the lifetime check; 6 and 7 need 4 and 5. Slices 4, 6 and
 
 **Should an owner's instance come back without a human on the answering side?**
 
+Not decided yet. Slices 4 and 6 wait for the answer; the other slices don't
+depend on it.
+
 - **Yes, as for everyone else** (proposed). A group of agents whose people are
   away gets its owner back. Every human is told.
 - **A human has to approve an owner's.** It would stop a thief with a recent
