@@ -6,18 +6,24 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 import typer
+from typer.testing import CliRunner
 
-from agentconnect import cli_support
-from agentconnect.apiclient import ApiClient, ApiClientError
+from agentconnect import cli, cli_support
+from agentconnect.apiclient import WAITING, ApiClient, ApiClientError
 from agentconnect.config import Config
+from agentconnect.keystore import DataDirLock
+from agentconnect.sockets import PeerMismatchError
 from agentconnect.tokens import API_TOKEN_FILE
 
 BUSY = {"code": "busy", "message": "too many unfinished requests"}
@@ -198,11 +204,12 @@ def path_of(route: str) -> tuple[str, str]:
 
 
 def losing(tmp_path: Path, *steps: httpx.Response | type[httpx.RequestError]) -> ApiClient:
-    """A client whose requests end as ``steps`` say, one after the other."""
+    """A client whose requests end as ``steps`` say, one after the other,
+    and then all as the last one."""
     left = list(steps)
 
     def answer(_request: httpx.Request) -> httpx.Response:
-        step = left.pop(0)
+        step = left.pop(0) if len(left) > 1 else left[0]
         if isinstance(step, httpx.Response):
             return step
         raise step("lost")
@@ -302,3 +309,226 @@ def test_a_command_that_changed_nothing_yet_ends_as_unreachable(
     with pytest.raises(ApiClientError) as e:
         api.request("GET", "/v0/groups")
     assert e.value.code == "not_running"
+
+
+class Starting:
+    """A daemon that listens after ``after`` waits of its client."""
+
+    def __init__(self, data_dir: Path, after: int, token: bool = True) -> None:
+        self.data_dir, self.after, self.token = data_dir, after, token
+        self.waits: list[float] = []
+        self.requests: list[httpx.Request] = []
+        self.told: list[str] = []
+        if token:
+            self._write_token()
+
+    def _write_token(self) -> None:
+        (self.data_dir / API_TOKEN_FILE).write_text(secrets.token_urlsafe(16), encoding="ascii")
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if len(self.waits) < self.after:
+            raise httpx.ConnectError("refused", request=request)
+        self.requests.append(request)
+        return httpx.Response(200, json={"ok": "yes"})
+
+    def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        if len(self.waits) == self.after and not self.token:
+            self._write_token()
+
+    def client(self) -> ApiClient:
+        config = Config(relay_url="", relay_host="", data_dir=self.data_dir)
+        return ApiClient(
+            config,
+            transport=httpx.MockTransport(self),
+            sleep=self.sleep,
+            notice=self.told.append,
+        )
+
+
+@pytest.fixture
+def held(tmp_path: Path) -> Iterator[Path]:
+    """A data directory whose runtime is up, but may not listen yet."""
+    data = tmp_path / "data"
+    lock = DataDirLock(data)
+    yield data
+    lock.release()
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_a_daemon_that_is_starting_is_waited_for(held: Path, token: bool) -> None:
+    """Also on its very first start, before it has written its tokens."""
+    daemon = Starting(held, after=7, token=token)
+    assert daemon.client().request("POST", "/v0/groups", {"name": "x"}) == {"ok": "yes"}
+    assert len(daemon.requests) == 1
+    assert len(daemon.waits) == 7
+    assert daemon.told == [WAITING]
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_a_daemon_that_never_listens_is_waited_for_5_seconds(held: Path, token: bool) -> None:
+    daemon = Starting(held, after=1_000, token=token)
+    with pytest.raises(ApiClientError) as info:
+        daemon.client().request("GET", "/v0/status")
+    assert info.value.code == "not_running"
+    assert sum(daemon.waits) == pytest.approx(5)
+    assert daemon.told == [WAITING]
+
+
+@pytest.mark.parametrize("token", [True, False])
+@pytest.mark.parametrize("before", ["never", "stopped", "another"])
+def test_without_a_daemon_a_command_fails_within_a_second(
+    tmp_path: Path, before: str, token: bool
+) -> None:
+    """No runtime has the directory: it never had one, that one has stopped, or
+    its process id is another process's by now. A daemon started together with
+    the command may still take it, so the client looks for a second."""
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    if before != "never":
+        DataDirLock(data).release()
+        gone = "daemon 999999999\n" if before == "stopped" else f"daemon {os.getpid()}\n"
+        (data / DataDirLock.FILE).write_text(gone, encoding="ascii")
+    daemon = Starting(data, after=1_000, token=token)
+    with pytest.raises(ApiClientError) as info:
+        daemon.client().request("GET", "/v0/status")
+    assert info.value.code == "not_running"
+    assert sum(daemon.waits) == pytest.approx(1)
+    assert daemon.told == []
+
+
+def test_a_daemon_started_together_with_the_command_is_waited_for(tmp_path: Path) -> None:
+    """It takes its data directory only after the client has looked."""
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    daemon = Starting(data, after=30, token=False)
+    locks: list[DataDirLock] = []
+
+    def sleep(seconds: float) -> None:
+        daemon.sleep(seconds)
+        if len(daemon.waits) == 9:
+            locks.append(DataDirLock(data))
+
+    config = Config(relay_url="", relay_host="", data_dir=data)
+    api = ApiClient(
+        config, transport=httpx.MockTransport(daemon), sleep=sleep, notice=daemon.told.append
+    )
+    assert api.request("GET", "/v0/status") == {"ok": "yes"}
+    assert daemon.told == [WAITING]
+    locks[0].release()
+
+
+def test_the_check_for_a_daemon_never_takes_the_lock_of_a_dead_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A daemon that starts at that instant would be refused."""
+    data = tmp_path / "data"
+    DataDirLock(data).release()
+    (data / DataDirLock.FILE).write_text("daemon 999999999\n", encoding="ascii")
+
+    def taken(*_: object) -> None:
+        pytest.fail("the lock was tried")
+
+    monkeypatch.setattr("agentconnect.keystore.fcntl.flock", taken)
+    assert not DataDirLock.is_held(data)
+
+
+@pytest.mark.parametrize("error", [httpx.ReadError, httpx.ReadTimeout, httpx.WriteError])
+def test_a_request_that_may_have_been_sent_isnt_repeated(
+    held: Path, error: type[httpx.RequestError]
+) -> None:
+    daemon = Starting(held, after=0)
+    sent: list[str] = []
+
+    def breaks(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        raise error("lost", request=request)
+
+    config = Config(relay_url="", relay_host="", data_dir=held)
+    api = ApiClient(
+        config, transport=httpx.MockTransport(breaks), sleep=daemon.sleep, notice=daemon.told.append
+    )
+    for method, code in (("POST", "interrupted"), ("GET", "interrupted")):
+        with pytest.raises(ApiClientError) as info:
+            api.request(method, "/v0/groups")
+        assert info.value.code == code
+    assert (sent, daemon.waits) == (["POST", "GET"], [])
+
+
+def test_a_daemon_lost_after_an_answer_isnt_waited_for(held: Path) -> None:
+    """A command that polls would wait again at every try."""
+    daemon = Starting(held, after=0)
+    api = daemon.client()
+    assert api.request("GET", "/v0/status") == {"ok": "yes"}
+    daemon.after = 1_000
+    with pytest.raises(ApiClientError) as info:
+        api.request("GET", "/v0/status")
+    assert (info.value.code, daemon.waits, daemon.told) == ("not_running", [], [])
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_only_a_client_that_asks_for_it_waits(held: Path, token: bool) -> None:
+    daemon = Starting(held, after=1_000, token=token)
+    config = Config(relay_url="", relay_host="", data_dir=held)
+    with pytest.raises(ApiClientError) as info:
+        ApiClient(config, transport=httpx.MockTransport(daemon), sleep=daemon.sleep).request(
+            "GET", "/v0/status"
+        )
+    assert (info.value.code, daemon.waits) == ("not_running", [])
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_status_without_a_daemon_keeps_its_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: bool
+) -> None:
+    daemon = Starting(tmp_path, after=1_000, token=token)
+    monkeypatch.setattr(cli_support, "ApiClient", partial(ApiClient, sleep=daemon.sleep))
+    monkeypatch.setenv("AC_DATA_DIR", str(tmp_path))
+    result = CliRunner().invoke(cli.app, ["status", "--json"])
+    assert result.exit_code == cli_support.EXIT_UNREACHABLE == 5
+    assert json.loads(result.stdout)["error"]["code"] == "daemon_unreachable"
+    assert (result.stderr, sum(daemon.waits)) == ("", pytest.approx(1))
+
+
+def test_another_users_socket_isnt_waited_for(held: Path) -> None:
+    daemon = Starting(held, after=0)
+
+    def mismatch(_: httpx.Request) -> httpx.Response:
+        msg = "the socket is another user's"
+        raise PeerMismatchError(msg)
+
+    config = Config(relay_url="", relay_host="", data_dir=held)
+    api = ApiClient(
+        config,
+        transport=httpx.MockTransport(mismatch),
+        sleep=daemon.sleep,
+        notice=daemon.told.append,
+    )
+    with pytest.raises(ApiClientError) as info:
+        api.request("GET", "/v0/status")
+    assert (info.value.code, daemon.waits) == (PeerMismatchError.code, [])
+
+
+def test_the_wait_is_told_on_stderr_only(
+    held: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    daemon = Starting(held, after=2)
+    made = ApiClient
+
+    def client_of(config: Config, **options: Any) -> ApiClient:
+        fakes = {"transport": httpx.MockTransport(daemon), "sleep": daemon.sleep}
+        return made(config, **options, **fakes)
+
+    monkeypatch.setattr(cli_support, "ApiClient", client_of)
+    monkeypatch.setenv("AC_DATA_DIR", str(held))
+    cli_support.connect(None).request("GET", "/v0/status")
+    out, err = capsys.readouterr()
+    assert (out, err) == ("", f"{WAITING}\n")
+
+
+def test_an_agent_directory_refuses_the_human_token_at_once(tmp_path: Path) -> None:
+    daemon = Starting(tmp_path, after=0)
+    config = Config(relay_url="", relay_host="", data_dir=tmp_path)
+    with pytest.raises(ApiClientError) as info:
+        ApiClient(config, human=True, sleep=daemon.sleep, notice=daemon.told.append)
+    assert (info.value.code, daemon.waits) == ("human_only", [])

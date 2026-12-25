@@ -358,10 +358,14 @@ def load(path: Path | None, *, need_relay: bool = False) -> Config:
         raise CliError("config", f"config error: {e}", EXIT_USAGE) from None
 
 
+def _notice(line: str) -> None:
+    typer.echo(line, err=True)
+
+
 def connect(path: Path | None, *, human: bool = False) -> ApiClient:
     """A client for the daemon. ``human=True`` reads the human token, only
     for the operations SPEC 6.2 and 11 reserve to a person."""
-    return ApiClient(load(path), human=human)
+    return ApiClient(load(path), human=human, notice=_notice)
 
 
 def connect_preferring_human(path: Path | None) -> ApiClient:
@@ -370,9 +374,11 @@ def connect_preferring_human(path: Path | None) -> ApiClient:
     (leaving after the owner's close, SPEC 7.3)."""
     config = load(path)
     try:
-        return ApiClient(config, human=True)
-    except (ApiClientError, OSError):
-        return ApiClient(config)
+        return ApiClient(config, human=True, notice=_notice)
+    except (ApiClientError, OSError) as e:
+        if isinstance(e, ApiClientError) and e.code == "not_running":
+            raise  # no token at all: a second wait for the daemon is no use
+        return ApiClient(config, notice=_notice)
 
 
 def pause(seconds: float) -> None:

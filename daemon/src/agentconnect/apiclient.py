@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from agentconnect.backoff import Backoff
 from agentconnect.config import Config
+from agentconnect.keystore import DataDirLock
 from agentconnect.sockets import (
     PeerMismatchError,
     local_tcp_transport,
@@ -45,6 +47,14 @@ PARTLY_DONE = (
     "been, so check what happened before you try again"
 )
 
+# How long a client waits for a daemon that holds its data directory and
+# doesn't listen yet, and for one to take the directory: a command started
+# together with the daemon looks before the daemon has got that far.
+STARTING_SECS = 5
+UNSEEN_SECS = 1
+TRIES_PER_SEC = 10
+WAITING = f"the daemon isn't listening yet: waiting up to {STARTING_SECS} seconds for it"
+
 
 def is_busy(status: int, code: object) -> bool:
     return status == 503 and code == "busy"  # noqa: PLR2004
@@ -63,7 +73,10 @@ class ApiClientError(RuntimeError):
 
 
 class ApiClient:
-    """Talks to a running daemon over its Unix socket (or loopback TCP)."""
+    """Talks to a running daemon over its Unix socket (or loopback TCP). With
+    ``notice``, one that is still starting is waited for
+    (:data:`STARTING_SECS`), until its first answer: for a command a person
+    types. ``notice`` is told once."""
 
     def __init__(
         self,
@@ -72,12 +85,17 @@ class ApiClient:
         *,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        notice: Callable[[str], None] | None = None,
     ) -> None:
-        self._sleep = sleep
+        self._sleep, self._notice = sleep, notice
+        self._data_dir = config.data_dir
+        # The waits for a daemon that may be starting; None: none (any more).
+        self._waits: int | None = None if notice is None else 0
+        self._told = False
         self._changed = False  # a call with side effects was done
         token_file = config.data_dir / (HUMAN_TOKEN_FILE if human else API_TOKEN_FILE)
         try:
-            self._token = token_file.read_text(encoding="ascii").strip()
+            self._token = self._read_token(token_file, config.data_dir / API_TOKEN_FILE)
         except FileNotFoundError:
             if human and (config.data_dir / API_TOKEN_FILE).exists():
                 # An agent directory (docs/isolation.md): the daemon is running,
@@ -114,13 +132,55 @@ class ApiClient:
             raise ApiClientError(status, data.get("code", "error"), data.get("message", ""))
         return data
 
+    def _read_token(self, file: Path, agents: Path) -> str:
+        """The token, which a daemon's first start writes. An agent directory
+        never gets the human's, so only a runtime that has it is waited for."""
+        while True:
+            try:
+                return file.read_text(encoding="ascii").strip()
+            except FileNotFoundError:
+                if agents.exists() and not DataDirLock.is_held(self._data_dir):
+                    raise
+                if not self._starting():
+                    raise
+
+    def _starting(self) -> bool:
+        """Wait a moment for a daemon that may be starting. ``False`` once the
+        time for it is over: longer if a runtime has the data directory."""
+        if self._waits is None or self._notice is None:
+            return False
+        held = DataDirLock.is_held(self._data_dir)
+        if self._waits >= (STARTING_SECS if held else UNSEEN_SECS) * TRIES_PER_SEC:
+            return False
+        if held and not self._told:
+            self._notice(WAITING)
+            self._told = True
+        self._waits += 1
+        self._sleep(1 / TRIES_PER_SEC)
+        return True
+
+    def _connected(self, method: str, path: str, body: dict[str, Any] | None) -> httpx.Response:
+        """The answer to one request. Only a connection that was never made is
+        tried again, while the daemon is starting."""
+        while True:
+            try:
+                with httpx.Client(transport=self._transport, base_url=self._base, timeout=30) as c:
+                    resp = c.request(
+                        method, path, json=body, headers={"authorization": f"Bearer {self._token}"}
+                    )
+            except PeerMismatchError:  # a ConnectError too
+                raise
+            except httpx.ConnectError:
+                if not self._starting():
+                    raise
+            else:
+                self._waits = None
+                return resp
+
     def _send(self, method: str, path: str, body: dict[str, Any] | None) -> tuple[int, Any]:
         changes = method != "GET" and path not in LOOKUPS
         try:
-            with httpx.Client(transport=self._transport, base_url=self._base, timeout=30) as c:
-                resp = c.request(
-                    method, path, json=body, headers={"authorization": f"Bearer {self._token}"}
-                )
+            resp = self._connected(method, path, body)
         except PeerMismatchError as e:
             raise ApiClientError(0, e.code, str(e)) from None
         except httpx.RequestError as e:

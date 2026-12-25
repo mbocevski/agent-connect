@@ -169,6 +169,33 @@ class DataDirLock:
         finally:
             os.close(fd)
 
+    @classmethod
+    def is_held(cls, data_dir: Path) -> bool:
+        """Whether a runtime holds ``data_dir`` now, for a check that comes
+        while one may be starting: the lock is tried, as :meth:`probe` does,
+        only if the process its note names lives. So it isn't taken from under
+        a runtime that starts. ``False`` for a directory this user can't read."""
+        try:
+            fd = os.open(data_dir / cls.FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            note = cls._note(fd)
+        finally:
+            os.close(fd)
+        if note is None:
+            return False
+        try:
+            os.kill(int(note[1]), 0)
+        except PermissionError:
+            pass  # another user's process
+        except (ProcessLookupError, OverflowError):
+            return False
+        try:
+            return cls.probe(data_dir)[0]
+        except OSError:
+            return False
+
     @staticmethod
     def _note(fd: int) -> tuple[str, str] | None:
         """``(kind, pid)`` from the holder's note, or ``None`` when it's

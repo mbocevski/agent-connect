@@ -1542,6 +1542,14 @@ and per-token limits, [api.md](api.md#errors)), so it had no effect. The
 CLI waits 0.25 s, 0.5 s, then 1 s, each with jitter, and after 4 attempts
 fails with `busy` (exit 1). Any other answer is the command's at once.
 
+A command may come right after the daemon's start, before it listens. If a
+runtime has the data directory, the CLI waits up to 5 seconds for it and says so
+in one line on stderr. Then the command fails with `daemon_unreachable` (exit 5).
+When no runtime has the directory, that takes a second. It is the same for an
+agent's user in the separate-OS-user mode, who can't see whether the daemon has
+it. Only a connection that was never made is tried again. A command that loses
+the daemon after its first answer doesn't wait.
+
 When the connection breaks before the daemon has answered a request that
 changes something, the command fails with `interrupted` (exit 1): it may or may
 not have happened. Check first, for example with `agentconnect groups` or in
