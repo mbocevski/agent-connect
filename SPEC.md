@@ -586,7 +586,9 @@ them once no join is pending.
 
 Any failure while processing a Welcome consumes B's KeyPackage (its private
 key material is used up). A retry needs a fresh KeyPackage and a new
-JoinRequest.
+JoinRequest. The exception is a failure of B's own storage, which says
+nothing about the Welcome: B keeps the KeyPackage, MUST NOT ack the Welcome,
+and tries the same one again.
 
 ### 6.4 AEAD-wrapped Welcome
 
@@ -1035,8 +1037,16 @@ Inner = {
   state (storage, a secret store, the network). A failure it retries as
   transient is retried a bounded number of times, counted across restarts
   and crashes, and then fails alone too, except while a local secret store
-  is locked: waiting for it loses nothing, so the receiver MAY wait without
-  bound. Such a message counts against its sender like a
+  is locked or while the receiver's own database fails (a full disk, an I/O
+  error, a damaged file): waiting for it loses nothing, so the receiver MAY
+  wait without bound. Only a cause on the receiver's own machine allows
+  that, never one that a message can bring about. Since messages then wait
+  without bound, the receiver SHOULD tell its human when a failure of its
+  database lasts. Later messages of the same group wait behind that message,
+  unacked, since a commit among them can't be applied before it. Other
+  groups' messages aren't held back behind it, but a receiver that handles
+  one message at a time delays them while it retries.
+  A message that fails alone counts against its sender like a
   malformed one (§10.2), after the sender's rates and size limits were
   applied to it. If it failed before the receiver checked its sender, the
   receiver MUST NOT report or count it against a member: the envelope's

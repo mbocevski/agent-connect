@@ -287,16 +287,13 @@ fn the_checks_before_the_core_answer_as_the_python() {
             assert_eq!(failure.kind, Kind::Transient, "{case}");
             grouper.1.lock().unwrap().push("raised:transient".into());
         }
-        // The one place the Rust is stricter: a message that marks its group
-        // out of sync is acked after the mark, where the Python acks first,
-        // so a mark that fails leaves it unacked. The calls are otherwise
+        // The one place the Rust is stricter: a message is acked after what
+        // it leaves behind (a warning, a mark), where the Python acks first,
+        // so a record that fails leaves it unacked. The calls are otherwise
         // the Python's, in its order.
         let mut want = strings(&case["calls"]);
-        let first = usize::from(want.first().is_some_and(|c| c == "core_epoch"));
-        if want.iter().any(|c| c.starts_with("out_of_sync:"))
-            && want.get(first).is_some_and(|c| c == "ack")
-        {
-            let ack = want.remove(first);
+        if let Some(ack) = want.iter().position(|c| c == "ack") {
+            let ack = want.remove(ack);
             want.push(ack);
         }
         assert_eq!(grouper.1.into_inner().unwrap(), want, "{case}");

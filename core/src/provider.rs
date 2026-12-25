@@ -26,7 +26,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 #[cfg(feature = "sqlite")]
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hkdf::Hkdf;
 use openmls_libcrux_crypto::CryptoProvider;
@@ -163,6 +164,7 @@ pub(crate) mod sealed {
     #[cfg(feature = "sqlite")]
     pub struct SqliteMls {
         pub(crate) conn: rusqlite::Connection,
+        pub(crate) faults: super::StoreFaults,
     }
 
     /// The OpenMLS storage behind a [`super::Store`], plus `core`'s own
@@ -172,6 +174,10 @@ pub(crate) mod sealed {
         type Inner: openmls::storage::StorageProvider;
         /// Borrows it.
         fn inner(&self) -> &Self::Inner;
+        /// What failed in the store itself, for a store that can fail.
+        fn faults(&self) -> Option<&super::StoreFaults> {
+            None
+        }
         /// Reads one of `core`'s records.
         fn get_record(&self, key: &[u8]) -> crate::Result<Option<Vec<u8>>>;
         /// Writes (`Some`) or deletes (`None`) one of `core`'s records.
@@ -203,6 +209,138 @@ pub(crate) mod sealed {
 pub(crate) use sealed::JournalRow;
 #[cfg(feature = "sqlite")]
 use sealed::SqliteMls;
+
+/// The name of a read of `core`'s own records, for [`StoreFaults::fail`].
+#[doc(hidden)]
+pub const RECORD_READ: &str = "core.get_record";
+
+/// The name of undoing a transaction, for [`StoreFaults::fail`]: it stays
+/// open while that fails.
+#[doc(hidden)]
+pub const UNDO: &str = "core.undo";
+
+/// The failures of a store, noted where they happen.
+///
+/// OpenMLS hides some: it gives a read that failed as an error of the
+/// message, or takes it for a missing key and calls the message bad. What it
+/// returns can't tell a store that fails from a peer that sent a bad message,
+/// so the store says it, and nothing a peer sends can: only an error of
+/// SQLite's or of a stored row's is noted.
+#[derive(Clone, Default)]
+pub struct StoreFaults(Arc<Faults>);
+
+#[derive(Default)]
+struct Faults {
+    /// Whether a call failed since [`StoreFaults::begin`].
+    failed: AtomicBool,
+    /// How many failed because the store couldn't work
+    /// ([`StoreFaults::outages`]).
+    outages: AtomicU64,
+    /// Test-only: the calls that fail, and with which SQLite result code.
+    injected: Mutex<Option<(&'static str, i32)>>,
+    armed: AtomicBool,
+}
+
+impl std::fmt::Debug for StoreFaults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreFaults")
+            .field("outages", &self.outages())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreFaults {
+    /// How many calls have failed because the store couldn't work
+    /// ([`is_outage`]): a caller that compares two readings knows whether
+    /// one did in between.
+    #[must_use]
+    pub fn outages(&self) -> u64 {
+        self.0.outages.load(Ordering::SeqCst)
+    }
+
+    /// Makes the store fail with SQLite's result `code`: every call of
+    /// OpenMLS's, or only the call `name` if it isn't empty (one of
+    /// OpenMLS's, [`RECORD_READ`] or [`UNDO`]). **Tests only**; inert
+    /// otherwise, at the cost of one relaxed load per call.
+    #[doc(hidden)]
+    pub fn fail(&self, name: &'static str, code: i32) {
+        *self.lock() = Some((name, code));
+        self.0.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends [`StoreFaults::fail`]. **Tests only.**
+    #[doc(hidden)]
+    pub fn heal(&self) {
+        *self.lock() = None;
+        self.0.armed.store(false, Ordering::SeqCst);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(&'static str, i32)>> {
+        self.0
+            .injected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The failure [`StoreFaults::fail`] asked for the call `name`.
+    #[cfg(feature = "sqlite")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn injected(&self, name: &str) -> Option<rusqlite::Error> {
+        if !self.0.armed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (only, code) = (*self.lock())?;
+        ((only.is_empty() && !name.starts_with("core.")) || only == name)
+            .then(|| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None))
+    }
+
+    /// Notes a call that failed with `e`.
+    #[cfg(feature = "sqlite")]
+    pub fn note(&self, e: &rusqlite::Error) {
+        self.0.failed.store(true, Ordering::SeqCst);
+        if is_outage(e) {
+            self.0.outages.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Forgets what failed before: a new step begins.
+    pub(crate) fn begin(&self) {
+        self.0.failed.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a call failed since [`StoreFaults::begin`].
+    pub(crate) fn failed(&self) -> bool {
+        self.0.failed.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether `e` says that the database couldn't work (a full disk, an I/O
+/// error, a damaged page, a lock, no memory), not that this statement or its
+/// values were wrong. It passes, if it does, whatever the message was, so
+/// waiting for it is safe: no message can bring one about by what is in it.
+#[cfg(feature = "sqlite")]
+#[must_use]
+pub fn is_outage(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(
+            ErrorCode::PermissionDenied
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::OutOfMemory
+                | ErrorCode::ReadOnly
+                | ErrorCode::OperationInterrupted
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DatabaseCorrupt
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed
+                | ErrorCode::NoLargeFileSupport
+                | ErrorCode::NotADatabase
+        )
+    )
+}
 
 /// A storage backend for MLS state. Implemented by [`MemoryStore`] (tests)
 /// and [`SqliteStore`] (daemons).
@@ -428,6 +566,21 @@ impl SqliteMls {
     fn provider(&self) -> SqliteStorageProvider<JsonCodec, &Connection> {
         SqliteStorageProvider::new(&self.conn)
     }
+
+    /// Runs one call of OpenMLS's, `name`, and notes its failure: OpenMLS
+    /// reports some as an error of the message it was processing, and reads
+    /// others as "not there" ([`StoreFaults`]).
+    fn noted<T>(
+        &self,
+        name: &'static str,
+        call: impl FnOnce() -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let out = match self.faults.injected(name) {
+            Some(e) => Err(e),
+            None => call(),
+        };
+        out.inspect_err(|e| self.faults.note(e))
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -447,8 +600,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         config: &MlsGroupJoinConfig,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_mls_join_config::<GroupId, MlsGroupJoinConfig>(group_id, config)
+        self.noted("write_mls_join_config", || {
+            self.provider()
+                .write_mls_join_config::<GroupId, MlsGroupJoinConfig>(group_id, config)
+        })
     }
 
     fn append_own_leaf_node<GroupId: traits::GroupId<V>, LeafNode: traits::LeafNode<V>>(
@@ -456,8 +611,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         leaf_node: &LeafNode,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .append_own_leaf_node::<GroupId, LeafNode>(group_id, leaf_node)
+        self.noted("append_own_leaf_node", || {
+            self.provider()
+                .append_own_leaf_node::<GroupId, LeafNode>(group_id, leaf_node)
+        })
     }
 
     fn queue_proposal<
@@ -470,12 +627,14 @@ impl StorageProvider<V> for SqliteMls {
         proposal_ref: &ProposalRef,
         proposal: &QueuedProposal,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .queue_proposal::<GroupId, ProposalRef, QueuedProposal>(
-                group_id,
-                proposal_ref,
-                proposal,
-            )
+        self.noted("queue_proposal", || {
+            self.provider()
+                .queue_proposal::<GroupId, ProposalRef, QueuedProposal>(
+                    group_id,
+                    proposal_ref,
+                    proposal,
+                )
+        })
     }
 
     fn write_tree<GroupId: traits::GroupId<V>, TreeSync: traits::TreeSync<V>>(
@@ -483,8 +642,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         tree: &TreeSync,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_tree::<GroupId, TreeSync>(group_id, tree)
+        self.noted("write_tree", || {
+            self.provider()
+                .write_tree::<GroupId, TreeSync>(group_id, tree)
+        })
     }
 
     fn write_interim_transcript_hash<
@@ -495,11 +656,13 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         interim_transcript_hash: &InterimTranscriptHash,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_interim_transcript_hash::<GroupId, InterimTranscriptHash>(
-                group_id,
-                interim_transcript_hash,
-            )
+        self.noted("write_interim_transcript_hash", || {
+            self.provider()
+                .write_interim_transcript_hash::<GroupId, InterimTranscriptHash>(
+                    group_id,
+                    interim_transcript_hash,
+                )
+        })
     }
 
     fn write_context<GroupId: traits::GroupId<V>, GroupContext: traits::GroupContext<V>>(
@@ -507,8 +670,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         group_context: &GroupContext,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_context::<GroupId, GroupContext>(group_id, group_context)
+        self.noted("write_context", || {
+            self.provider()
+                .write_context::<GroupId, GroupContext>(group_id, group_context)
+        })
     }
 
     fn write_confirmation_tag<
@@ -519,8 +684,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         confirmation_tag: &ConfirmationTag,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_confirmation_tag::<GroupId, ConfirmationTag>(group_id, confirmation_tag)
+        self.noted("write_confirmation_tag", || {
+            self.provider()
+                .write_confirmation_tag::<GroupId, ConfirmationTag>(group_id, confirmation_tag)
+        })
     }
 
     fn write_group_state<GroupState: traits::GroupState<V>, GroupId: traits::GroupId<V>>(
@@ -528,8 +695,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         group_state: &GroupState,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_group_state::<GroupState, GroupId>(group_id, group_state)
+        self.noted("write_group_state", || {
+            self.provider()
+                .write_group_state::<GroupState, GroupId>(group_id, group_state)
+        })
     }
 
     fn write_message_secrets<
@@ -540,8 +709,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         message_secrets: &MessageSecrets,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_message_secrets::<GroupId, MessageSecrets>(group_id, message_secrets)
+        self.noted("write_message_secrets", || {
+            self.provider()
+                .write_message_secrets::<GroupId, MessageSecrets>(group_id, message_secrets)
+        })
     }
 
     fn write_resumption_psk_store<
@@ -552,11 +723,13 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         resumption_psk_store: &ResumptionPskStore,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_resumption_psk_store::<GroupId, ResumptionPskStore>(
-                group_id,
-                resumption_psk_store,
-            )
+        self.noted("write_resumption_psk_store", || {
+            self.provider()
+                .write_resumption_psk_store::<GroupId, ResumptionPskStore>(
+                    group_id,
+                    resumption_psk_store,
+                )
+        })
     }
 
     fn write_own_leaf_index<
@@ -567,8 +740,10 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         own_leaf_index: &LeafNodeIndex,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_own_leaf_index::<GroupId, LeafNodeIndex>(group_id, own_leaf_index)
+        self.noted("write_own_leaf_index", || {
+            self.provider()
+                .write_own_leaf_index::<GroupId, LeafNodeIndex>(group_id, own_leaf_index)
+        })
     }
 
     fn write_group_epoch_secrets<
@@ -579,8 +754,13 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         group_epoch_secrets: &GroupEpochSecrets,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_group_epoch_secrets::<GroupId, GroupEpochSecrets>(group_id, group_epoch_secrets)
+        self.noted("write_group_epoch_secrets", || {
+            self.provider()
+                .write_group_epoch_secrets::<GroupId, GroupEpochSecrets>(
+                    group_id,
+                    group_epoch_secrets,
+                )
+        })
     }
 
     fn write_signature_key_pair<
@@ -591,11 +771,13 @@ impl StorageProvider<V> for SqliteMls {
         public_key: &SignaturePublicKey,
         signature_key_pair: &SignatureKeyPair,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_signature_key_pair::<SignaturePublicKey, SignatureKeyPair>(
-                public_key,
-                signature_key_pair,
-            )
+        self.noted("write_signature_key_pair", || {
+            self.provider()
+                .write_signature_key_pair::<SignaturePublicKey, SignatureKeyPair>(
+                    public_key,
+                    signature_key_pair,
+                )
+        })
     }
 
     fn write_encryption_key_pair<
@@ -606,8 +788,10 @@ impl StorageProvider<V> for SqliteMls {
         public_key: &EncryptionKey,
         key_pair: &HpkeKeyPair,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_encryption_key_pair::<EncryptionKey, HpkeKeyPair>(public_key, key_pair)
+        self.noted("write_encryption_key_pair", || {
+            self.provider()
+                .write_encryption_key_pair::<EncryptionKey, HpkeKeyPair>(public_key, key_pair)
+        })
     }
 
     fn write_encryption_epoch_key_pairs<
@@ -621,10 +805,12 @@ impl StorageProvider<V> for SqliteMls {
         leaf_index: u32,
         key_pairs: &[HpkeKeyPair],
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_encryption_epoch_key_pairs::<GroupId, EpochKey, HpkeKeyPair>(
-                group_id, epoch, leaf_index, key_pairs,
-            )
+        self.noted("write_encryption_epoch_key_pairs", || {
+            self.provider()
+                .write_encryption_epoch_key_pairs::<GroupId, EpochKey, HpkeKeyPair>(
+                    group_id, epoch, leaf_index, key_pairs,
+                )
+        })
     }
 
     fn write_key_package<
@@ -635,8 +821,10 @@ impl StorageProvider<V> for SqliteMls {
         hash_ref: &HashReference,
         key_package: &KeyPackage,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .write_key_package::<HashReference, KeyPackage>(hash_ref, key_package)
+        self.noted("write_key_package", || {
+            self.provider()
+                .write_key_package::<HashReference, KeyPackage>(hash_ref, key_package)
+        })
     }
 
     fn write_psk<PskId: traits::PskId<V>, PskBundle: traits::PskBundle<V>>(
@@ -644,7 +832,9 @@ impl StorageProvider<V> for SqliteMls {
         psk_id: &PskId,
         psk: &PskBundle,
     ) -> Result<(), Self::Error> {
-        self.provider().write_psk::<PskId, PskBundle>(psk_id, psk)
+        self.noted("write_psk", || {
+            self.provider().write_psk::<PskId, PskBundle>(psk_id, psk)
+        })
     }
 
     fn mls_group_join_config<
@@ -654,24 +844,30 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<MlsGroupJoinConfig>, Self::Error> {
-        self.provider()
-            .mls_group_join_config::<GroupId, MlsGroupJoinConfig>(group_id)
+        self.noted("mls_group_join_config", || {
+            self.provider()
+                .mls_group_join_config::<GroupId, MlsGroupJoinConfig>(group_id)
+        })
     }
 
     fn own_leaf_nodes<GroupId: traits::GroupId<V>, LeafNode: traits::LeafNode<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<LeafNode>, Self::Error> {
-        self.provider()
-            .own_leaf_nodes::<GroupId, LeafNode>(group_id)
+        self.noted("own_leaf_nodes", || {
+            self.provider()
+                .own_leaf_nodes::<GroupId, LeafNode>(group_id)
+        })
     }
 
     fn queued_proposal_refs<GroupId: traits::GroupId<V>, ProposalRef: traits::ProposalRef<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<ProposalRef>, Self::Error> {
-        self.provider()
-            .queued_proposal_refs::<GroupId, ProposalRef>(group_id)
+        self.noted("queued_proposal_refs", || {
+            self.provider()
+                .queued_proposal_refs::<GroupId, ProposalRef>(group_id)
+        })
     }
 
     fn queued_proposals<
@@ -682,23 +878,29 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<(ProposalRef, QueuedProposal)>, Self::Error> {
-        self.provider()
-            .queued_proposals::<GroupId, ProposalRef, QueuedProposal>(group_id)
+        self.noted("queued_proposals", || {
+            self.provider()
+                .queued_proposals::<GroupId, ProposalRef, QueuedProposal>(group_id)
+        })
     }
 
     fn tree<GroupId: traits::GroupId<V>, TreeSync: traits::TreeSync<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<Option<TreeSync>, Self::Error> {
-        self.provider().tree::<GroupId, TreeSync>(group_id)
+        self.noted("tree", || {
+            self.provider().tree::<GroupId, TreeSync>(group_id)
+        })
     }
 
     fn group_context<GroupId: traits::GroupId<V>, GroupContext: traits::GroupContext<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<Option<GroupContext>, Self::Error> {
-        self.provider()
-            .group_context::<GroupId, GroupContext>(group_id)
+        self.noted("group_context", || {
+            self.provider()
+                .group_context::<GroupId, GroupContext>(group_id)
+        })
     }
 
     fn interim_transcript_hash<
@@ -708,8 +910,10 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<InterimTranscriptHash>, Self::Error> {
-        self.provider()
-            .interim_transcript_hash::<GroupId, InterimTranscriptHash>(group_id)
+        self.noted("interim_transcript_hash", || {
+            self.provider()
+                .interim_transcript_hash::<GroupId, InterimTranscriptHash>(group_id)
+        })
     }
 
     fn confirmation_tag<
@@ -719,23 +923,29 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<ConfirmationTag>, Self::Error> {
-        self.provider()
-            .confirmation_tag::<GroupId, ConfirmationTag>(group_id)
+        self.noted("confirmation_tag", || {
+            self.provider()
+                .confirmation_tag::<GroupId, ConfirmationTag>(group_id)
+        })
     }
 
     fn group_state<GroupState: traits::GroupState<V>, GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<Option<GroupState>, Self::Error> {
-        self.provider().group_state::<GroupState, GroupId>(group_id)
+        self.noted("group_state", || {
+            self.provider().group_state::<GroupState, GroupId>(group_id)
+        })
     }
 
     fn message_secrets<GroupId: traits::GroupId<V>, MessageSecrets: traits::MessageSecrets<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<Option<MessageSecrets>, Self::Error> {
-        self.provider()
-            .message_secrets::<GroupId, MessageSecrets>(group_id)
+        self.noted("message_secrets", || {
+            self.provider()
+                .message_secrets::<GroupId, MessageSecrets>(group_id)
+        })
     }
 
     fn resumption_psk_store<
@@ -745,16 +955,20 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<ResumptionPskStore>, Self::Error> {
-        self.provider()
-            .resumption_psk_store::<GroupId, ResumptionPskStore>(group_id)
+        self.noted("resumption_psk_store", || {
+            self.provider()
+                .resumption_psk_store::<GroupId, ResumptionPskStore>(group_id)
+        })
     }
 
     fn own_leaf_index<GroupId: traits::GroupId<V>, LeafNodeIndex: traits::LeafNodeIndex<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<Option<LeafNodeIndex>, Self::Error> {
-        self.provider()
-            .own_leaf_index::<GroupId, LeafNodeIndex>(group_id)
+        self.noted("own_leaf_index", || {
+            self.provider()
+                .own_leaf_index::<GroupId, LeafNodeIndex>(group_id)
+        })
     }
 
     fn group_epoch_secrets<
@@ -764,8 +978,10 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<GroupEpochSecrets>, Self::Error> {
-        self.provider()
-            .group_epoch_secrets::<GroupId, GroupEpochSecrets>(group_id)
+        self.noted("group_epoch_secrets", || {
+            self.provider()
+                .group_epoch_secrets::<GroupId, GroupEpochSecrets>(group_id)
+        })
     }
 
     fn signature_key_pair<
@@ -775,8 +991,10 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         public_key: &SignaturePublicKey,
     ) -> Result<Option<SignatureKeyPair>, Self::Error> {
-        self.provider()
-            .signature_key_pair::<SignaturePublicKey, SignatureKeyPair>(public_key)
+        self.noted("signature_key_pair", || {
+            self.provider()
+                .signature_key_pair::<SignaturePublicKey, SignatureKeyPair>(public_key)
+        })
     }
 
     fn encryption_key_pair<
@@ -786,8 +1004,10 @@ impl StorageProvider<V> for SqliteMls {
         &self,
         public_key: &EncryptionKey,
     ) -> Result<Option<HpkeKeyPair>, Self::Error> {
-        self.provider()
-            .encryption_key_pair::<HpkeKeyPair, EncryptionKey>(public_key)
+        self.noted("encryption_key_pair", || {
+            self.provider()
+                .encryption_key_pair::<HpkeKeyPair, EncryptionKey>(public_key)
+        })
     }
 
     fn encryption_epoch_key_pairs<
@@ -800,25 +1020,29 @@ impl StorageProvider<V> for SqliteMls {
         epoch: &EpochKey,
         leaf_index: u32,
     ) -> Result<Vec<HpkeKeyPair>, Self::Error> {
-        self.provider()
-            .encryption_epoch_key_pairs::<GroupId, EpochKey, HpkeKeyPair>(
-                group_id, epoch, leaf_index,
-            )
+        self.noted("encryption_epoch_key_pairs", || {
+            self.provider()
+                .encryption_epoch_key_pairs::<GroupId, EpochKey, HpkeKeyPair>(
+                    group_id, epoch, leaf_index,
+                )
+        })
     }
 
     fn key_package<KeyPackageRef: traits::HashReference<V>, KeyPackage: traits::KeyPackage<V>>(
         &self,
         hash_ref: &KeyPackageRef,
     ) -> Result<Option<KeyPackage>, Self::Error> {
-        self.provider()
-            .key_package::<KeyPackageRef, KeyPackage>(hash_ref)
+        self.noted("key_package", || {
+            self.provider()
+                .key_package::<KeyPackageRef, KeyPackage>(hash_ref)
+        })
     }
 
     fn psk<PskBundle: traits::PskBundle<V>, PskId: traits::PskId<V>>(
         &self,
         psk_id: &PskId,
     ) -> Result<Option<PskBundle>, Self::Error> {
-        self.provider().psk::<PskBundle, PskId>(psk_id)
+        self.noted("psk", || self.provider().psk::<PskBundle, PskId>(psk_id))
     }
 
     fn remove_proposal<GroupId: traits::GroupId<V>, ProposalRef: traits::ProposalRef<V>>(
@@ -826,112 +1050,142 @@ impl StorageProvider<V> for SqliteMls {
         group_id: &GroupId,
         proposal_ref: &ProposalRef,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .remove_proposal::<GroupId, ProposalRef>(group_id, proposal_ref)
+        self.noted("remove_proposal", || {
+            self.provider()
+                .remove_proposal::<GroupId, ProposalRef>(group_id, proposal_ref)
+        })
     }
 
     fn delete_own_leaf_nodes<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_own_leaf_nodes::<GroupId>(group_id)
+        self.noted("delete_own_leaf_nodes", || {
+            self.provider().delete_own_leaf_nodes::<GroupId>(group_id)
+        })
     }
 
     fn delete_group_config<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_group_config::<GroupId>(group_id)
+        self.noted("delete_group_config", || {
+            self.provider().delete_group_config::<GroupId>(group_id)
+        })
     }
 
     fn delete_tree<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_tree::<GroupId>(group_id)
+        self.noted("delete_tree", || {
+            self.provider().delete_tree::<GroupId>(group_id)
+        })
     }
 
     fn delete_confirmation_tag<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_confirmation_tag::<GroupId>(group_id)
+        self.noted("delete_confirmation_tag", || {
+            self.provider().delete_confirmation_tag::<GroupId>(group_id)
+        })
     }
 
     fn delete_group_state<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_group_state::<GroupId>(group_id)
+        self.noted("delete_group_state", || {
+            self.provider().delete_group_state::<GroupId>(group_id)
+        })
     }
 
     fn delete_context<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_context::<GroupId>(group_id)
+        self.noted("delete_context", || {
+            self.provider().delete_context::<GroupId>(group_id)
+        })
     }
 
     fn delete_interim_transcript_hash<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .delete_interim_transcript_hash::<GroupId>(group_id)
+        self.noted("delete_interim_transcript_hash", || {
+            self.provider()
+                .delete_interim_transcript_hash::<GroupId>(group_id)
+        })
     }
 
     fn delete_message_secrets<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_message_secrets::<GroupId>(group_id)
+        self.noted("delete_message_secrets", || {
+            self.provider().delete_message_secrets::<GroupId>(group_id)
+        })
     }
 
     fn delete_all_resumption_psk_secrets<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .delete_all_resumption_psk_secrets::<GroupId>(group_id)
+        self.noted("delete_all_resumption_psk_secrets", || {
+            self.provider()
+                .delete_all_resumption_psk_secrets::<GroupId>(group_id)
+        })
     }
 
     fn delete_own_leaf_index<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider().delete_own_leaf_index::<GroupId>(group_id)
+        self.noted("delete_own_leaf_index", || {
+            self.provider().delete_own_leaf_index::<GroupId>(group_id)
+        })
     }
 
     fn delete_group_epoch_secrets<GroupId: traits::GroupId<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .delete_group_epoch_secrets::<GroupId>(group_id)
+        self.noted("delete_group_epoch_secrets", || {
+            self.provider()
+                .delete_group_epoch_secrets::<GroupId>(group_id)
+        })
     }
 
     fn clear_proposal_queue<GroupId: traits::GroupId<V>, ProposalRef: traits::ProposalRef<V>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .clear_proposal_queue::<GroupId, ProposalRef>(group_id)
+        self.noted("clear_proposal_queue", || {
+            self.provider()
+                .clear_proposal_queue::<GroupId, ProposalRef>(group_id)
+        })
     }
 
     fn delete_signature_key_pair<SignaturePublicKey: traits::SignaturePublicKey<V>>(
         &self,
         public_key: &SignaturePublicKey,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .delete_signature_key_pair::<SignaturePublicKey>(public_key)
+        self.noted("delete_signature_key_pair", || {
+            self.provider()
+                .delete_signature_key_pair::<SignaturePublicKey>(public_key)
+        })
     }
 
     fn delete_encryption_key_pair<EncryptionKey: traits::EncryptionKey<V>>(
         &self,
         public_key: &EncryptionKey,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .delete_encryption_key_pair::<EncryptionKey>(public_key)
+        self.noted("delete_encryption_key_pair", || {
+            self.provider()
+                .delete_encryption_key_pair::<EncryptionKey>(public_key)
+        })
     }
 
     fn delete_encryption_epoch_key_pairs<
@@ -943,20 +1197,26 @@ impl StorageProvider<V> for SqliteMls {
         epoch: &EpochKey,
         leaf_index: u32,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .delete_encryption_epoch_key_pairs::<GroupId, EpochKey>(group_id, epoch, leaf_index)
+        self.noted("delete_encryption_epoch_key_pairs", || {
+            self.provider()
+                .delete_encryption_epoch_key_pairs::<GroupId, EpochKey>(group_id, epoch, leaf_index)
+        })
     }
 
     fn delete_key_package<KeyPackageRef: traits::HashReference<V>>(
         &self,
         hash_ref: &KeyPackageRef,
     ) -> Result<(), Self::Error> {
-        self.provider()
-            .delete_key_package::<KeyPackageRef>(hash_ref)
+        self.noted("delete_key_package", || {
+            self.provider()
+                .delete_key_package::<KeyPackageRef>(hash_ref)
+        })
     }
 
     fn delete_psk<PskKey: traits::PskId<V>>(&self, psk_id: &PskKey) -> Result<(), Self::Error> {
-        self.provider().delete_psk::<PskKey>(psk_id)
+        self.noted("delete_psk", || {
+            self.provider().delete_psk::<PskKey>(psk_id)
+        })
     }
 }
 
@@ -1415,7 +1675,10 @@ impl SqliteStore {
         sweep_orphan_epoch_keys(&conn)?;
         let group_tables = mls_group_tables(&conn)?;
         Ok(Self {
-            mls: SqliteMls { conn },
+            mls: SqliteMls {
+                conn,
+                faults: StoreFaults::default(),
+            },
             group_tables,
             depth: std::cell::Cell::new(0),
             undo_all: std::cell::Cell::new(false),
@@ -1427,6 +1690,12 @@ impl SqliteStore {
         &self.mls.conn
     }
 
+    /// A statement of `core`'s own that failed, noted as OpenMLS's are.
+    fn failed(&self, e: rusqlite::Error) -> Error {
+        self.mls.faults.note(&e);
+        storage(e)
+    }
+
     /// Rolls back whatever transaction is still open. If even that fails, the
     /// next [`begin`](sealed::Backend::begin) tries again, and is refused
     /// until it works.
@@ -1435,7 +1704,12 @@ impl SqliteStore {
             return Ok(());
         }
         self.rolled_back.set(true);
-        self.conn().execute_batch("ROLLBACK").map_err(storage)
+        if let Some(e) = self.mls.faults.injected(UNDO) {
+            return Err(self.failed(e));
+        }
+        self.conn()
+            .execute_batch("ROLLBACK")
+            .map_err(|e| self.failed(e))
     }
 
     /// Drops the cached pages if anything was rolled back since the last
@@ -1444,7 +1718,7 @@ impl SqliteStore {
     fn drop_rolled_back_pages(&self) -> Result<()> {
         let unused = self.conn().is_autocommit() && !self.conn().is_busy();
         if self.rolled_back.get() && unused {
-            drop_cached_pages(self.conn()).map_err(storage)?;
+            drop_cached_pages(self.conn()).map_err(|e| self.failed(e))?;
             self.rolled_back.set(false);
         }
         Ok(())
@@ -1458,11 +1732,23 @@ impl std::fmt::Debug for SqliteStore {
     }
 }
 
+#[cfg(all(test, feature = "sqlite"))]
+impl SqliteStore {
+    /// The connection, for a test to read every row.
+    pub(crate) fn conn_for_testing(&self) -> &Connection {
+        self.conn()
+    }
+}
+
 #[cfg(feature = "sqlite")]
 impl sealed::Backend for SqliteStore {
     type Inner = SqliteMls;
     fn inner(&self) -> &Self::Inner {
         &self.mls
+    }
+
+    fn faults(&self) -> Option<&StoreFaults> {
+        Some(&self.mls.faults)
     }
 
     fn begin(&self) -> Result<()> {
@@ -1473,7 +1759,7 @@ impl sealed::Backend for SqliteStore {
         }
         self.conn()
             .execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))
-            .map_err(storage)?;
+            .map_err(|e| self.failed(e))?;
         self.depth.set(self.depth.get() + 1);
         Ok(())
     }
@@ -1484,7 +1770,7 @@ impl sealed::Backend for SqliteStore {
         }
         self.conn()
             .execute_batch(&format!("RELEASE {SAVEPOINT}"))
-            .map_err(storage)?;
+            .map_err(|e| self.failed(e))?;
         self.depth.set(self.depth.get().saturating_sub(1));
         // Committed, whatever becomes of the cache: a failure here isn't the
         // commit's, and the next transaction's end tries again.
@@ -1499,9 +1785,17 @@ impl sealed::Backend for SqliteStore {
         self.depth.set(outer);
         self.rolled_back.set(true);
         let undone = self
-            .conn()
-            .execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))
-            .map_err(storage);
+            .mls
+            .faults
+            .injected(UNDO)
+            .map_or_else(
+                || {
+                    self.conn()
+                        .execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))
+                },
+                Err,
+            )
+            .map_err(|e| self.failed(e));
         if outer > 0 {
             if undone.is_err() {
                 self.undo_all.set(true);
@@ -1509,7 +1803,9 @@ impl sealed::Backend for SqliteStore {
                     // SQLite rolled everything back by itself. What the outer
                     // ones still write must not be kept on its own.
                     let again = format!("SAVEPOINT {SAVEPOINT};").repeat(outer);
-                    self.conn().execute_batch(&again).map_err(storage)?;
+                    self.conn()
+                        .execute_batch(&again)
+                        .map_err(|e| self.failed(e))?;
                 }
             }
             return undone;
@@ -1533,7 +1829,7 @@ impl sealed::Backend for SqliteStore {
                 journal_row,
             )
             .optional()
-            .map_err(storage)
+            .map_err(|e| self.failed(e))
     }
 
     fn journal_put(&self, row: &JournalRow) -> Result<()> {
@@ -1554,7 +1850,7 @@ impl sealed::Backend for SqliteStore {
                 ),
             )
             .map(drop)
-            .map_err(storage)
+            .map_err(|e| self.failed(e))
     }
 
     fn journal_pending(&self) -> Result<Vec<JournalRow>> {
@@ -1564,11 +1860,11 @@ impl sealed::Backend for SqliteStore {
                 "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
                  WHERE result IS NOT NULL ORDER BY at, rowid"
             ))
-            .map_err(storage)?;
+            .map_err(|e| self.failed(e))?;
         stmt.query_map((), journal_row)
-            .map_err(storage)?
+            .map_err(|e| self.failed(e))?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage)
+            .map_err(|e| self.failed(e))
     }
 
     fn journal_delete_group(&self, group_id: &[u8]) -> Result<()> {
@@ -1578,7 +1874,7 @@ impl sealed::Backend for SqliteStore {
                 (group_id,),
             )
             .map(drop)
-            .map_err(storage)
+            .map_err(|e| self.failed(e))
     }
 
     fn journal_purge(&self, before: u64) -> Result<u64> {
@@ -1588,7 +1884,7 @@ impl sealed::Backend for SqliteStore {
                 (i64::try_from(before).unwrap_or(i64::MAX),),
             )
             .map(|n| n as u64)
-            .map_err(storage)
+            .map_err(|e| self.failed(e))
     }
 
     fn delete_group_mls_rows(&self, group_id: &[u8]) -> Result<()> {
@@ -1599,19 +1895,22 @@ impl sealed::Backend for SqliteStore {
                     &format!("DELETE FROM \"{table}\" WHERE group_id = ?1"),
                     (&key,),
                 )
-                .map_err(storage)?;
+                .map_err(|e| self.failed(e))?;
         }
         Ok(())
     }
 
     fn get_record(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(e) = self.mls.faults.injected(RECORD_READ) {
+            return Err(self.failed(e));
+        }
         let mut stmt = self
             .conn()
             .prepare_cached("SELECT value FROM agentconnect_records WHERE key = ?1")
-            .map_err(storage)?;
-        let mut rows = stmt.query((key,)).map_err(storage)?;
-        match rows.next().map_err(storage)? {
-            Some(row) => Ok(Some(row.get(0).map_err(storage)?)),
+            .map_err(|e| self.failed(e))?;
+        let mut rows = stmt.query((key,)).map_err(|e| self.failed(e))?;
+        match rows.next().map_err(|e| self.failed(e))? {
+            Some(row) => Ok(Some(row.get(0).map_err(|e| self.failed(e))?)),
             None => Ok(None),
         }
     }
@@ -1628,7 +1927,7 @@ impl sealed::Backend for SqliteStore {
                 .execute("DELETE FROM agentconnect_records WHERE key = ?1", (key,)),
         }
         .map(|_| ())
-        .map_err(storage)
+        .map_err(|e| self.failed(e))
     }
 }
 
@@ -1699,11 +1998,74 @@ mod tests {
     }
 
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
     use crate::clock::FakeClock;
+
+    /// Each statement of the store's own that SQLite refuses is a storage
+    /// error and noted, so no step over a message takes it for the message's.
+    /// A table that is gone isn't an outage: only what the machine does is.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn every_statement_that_fails_is_noted() {
+        use sealed::Backend as _;
+
+        type Call = fn(&SqliteStore) -> Result<()>;
+        let calls: [(&str, Call); 11] = [
+            ("journal_get", |s| s.journal_get(b"g", "k").map(drop)),
+            ("journal_put", |s| {
+                s.journal_put(&JournalRow {
+                    scope: b"g".to_vec(),
+                    key: "k".into(),
+                    group_id: b"g".to_vec(),
+                    hash: "hash".into(),
+                    at: 12,
+                    result: None,
+                    context: None,
+                })
+            }),
+            ("journal_pending", |s| s.journal_pending().map(drop)),
+            ("journal_delete_group", |s| s.journal_delete_group(b"g")),
+            ("journal_purge", |s| s.journal_purge(1).map(drop)),
+            ("delete_group_mls_rows", |s| s.delete_group_mls_rows(b"g")),
+            ("get_record", |s| s.get_record(b"k").map(drop)),
+            ("put_record", |s| s.put_record(b"k", Some(b"v"))),
+            ("delete_record", |s| s.put_record(b"k", None)),
+            ("commit", |s| s.commit()),
+            ("rollback", |s| {
+                s.begin()?;
+                s.begin()?;
+                s.conn().execute_batch("ROLLBACK").unwrap();
+                s.rollback()
+            }),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let key = DbKey::generate(&Rng::for_test("noted")).unwrap();
+        let store = SqliteStore::open(&dir.path().join("core.db"), &key).unwrap();
+        let tables: Vec<String> = store
+            .conn()
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map((), |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for table in tables {
+            let drop = format!("DROP TABLE \"{table}\"");
+            store.conn().execute_batch(&drop).unwrap();
+        }
+        let faults = store.faults().unwrap();
+        for (name, call) in calls {
+            faults.begin();
+            let refused = call(&store).unwrap_err();
+            assert!(matches!(refused, Error::Storage(_)), "{name}: {refused:?}");
+            assert!(faults.failed(), "{name}");
+        }
+        assert_eq!(faults.outages(), 0);
+    }
 
     /// The journal keeps a message's decrypted result until it is consumed:
     /// neither its row nor the store in memory prints what they hold.

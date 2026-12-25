@@ -12,7 +12,8 @@
 //!   retried in place, in order, after a backoff, up to
 //!   [`MAX_TRANSIENT_RETRIES`] tries; then it is given up for now (the relay
 //!   redelivers it after a reconnect the engine asks for, and a journal
-//!   entry is replayed). A locked keystore ([`Kind::WaitsUnbounded`]) is
+//!   entry is replayed). A locked keystore, or a database that can't work
+//!   ([`Kind::WaitsUnbounded`]), is
 //!   never counted: it says nothing about the message. One nothing on the
 //!   node serves now ([`Kind::NotServed`]) is tried once, never counted,
 //!   and given up at once, so it holds up no frame behind it.
@@ -67,8 +68,9 @@ pub enum Kind {
     Fails,
     /// It may pass if tried again (local state, a connection): retried.
     Transient,
-    /// The local secret store is locked or unavailable: retried for as long
-    /// as it takes, never counted.
+    /// The local secret store is locked or unavailable, or a database of the
+    /// node's can't work ([`STORE_FAILS`]): retried for as long as it takes,
+    /// never counted.
     WaitsUnbounded,
     /// Not transient, but kept for another try: the bookkeeping of a
     /// Welcome the core has joined, whose journal entry stays.
@@ -105,6 +107,10 @@ pub const RETRIES_EXHAUSTED: &str = "RetriesExhausted";
 
 /// The reason of what waits for a locked keystore, as the human reads it.
 pub const KEYSTORE_LOCKED: &str = "KeystoreError";
+
+/// The reason of what waits for a database that can't work, as the human
+/// reads it.
+pub const STORE_FAILS: &str = "StorageError";
 
 /// The longest reason an event carries.
 const MAX_REASON: usize = 64;
@@ -194,6 +200,12 @@ impl Failure {
 
     fn waits_unbounded(&self) -> bool {
         self.kind == Kind::WaitsUnbounded
+    }
+
+    /// Whether it waits for a database that can't work.
+    #[must_use]
+    pub fn store_fails(&self) -> bool {
+        self.waits_unbounded() && self.reason == STORE_FAILS
     }
 
     /// Whether nothing on the node serves it now ([`Kind::NotServed`]).

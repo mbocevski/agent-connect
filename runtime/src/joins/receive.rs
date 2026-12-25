@@ -435,6 +435,11 @@ async fn verify_join<H: ReceiveHost + ?Sized>(
         Ok(verified) => return Ok(Some(verified)),
         Err(e) => e,
     };
+    if e.kind() == ErrorKind::Transient {
+        // Not about the request (the core's store, randomness): it waits,
+        // unacked, and nothing is recorded.
+        return Err(GroupError::Failed(e.kind().as_str().into()));
+    }
     // Its kind and the core's own messages, never its text, which may
     // quote the request.
     let message = e.to_string();

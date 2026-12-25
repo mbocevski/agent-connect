@@ -266,7 +266,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
             // A commit for the current (or a later) epoch that this
             // instance can't merge: the group moves on without it.
             // (Replays of older commits are harmless and don't count.) The
-            // core's epoch is read before the ack: a refused message has no
+            // core's epoch is read strictly: a refused message has no
             // journal entry, so a read that may pass retries it rather than
             // give it up.
             let behind = meaning != "own_commit_lost"
@@ -278,9 +278,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
                     }
                     None => false,
                 };
-            // Refused, so its sender is unchecked: no inbox row takes the
-            // key (SPEC 7.1). A redelivery is refused again.
-            self.send_ack(&msg_id);
             let (group, kind) = (
                 crate::log::hid_str(Some(group_id)),
                 text(env, "kind").unwrap_or(""),
@@ -289,11 +286,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
             tracing::info!(group = %group, kind, reason = meaning, error, "message_rejected");
             // Once per group and epoch, never per message: the relay
             // chooses msg_id, and can send a refused commit again under new
-            // ones.
+            // ones. That also makes a retry safe, so all of it comes before the
+            // ack: a mark that can't be written leaves the message unacked.
             let epoch = self.group_row(group_id)?.map_or(0, |g| g.epoch);
             if meaning == "own_commit_lost" {
                 let cause = format!("out_of_sync/{group_id}/own_commit_lost/{epoch}");
-                return Node::out_of_sync(self, group_id, meaning, Some(&cause), Vec::new());
+                Node::out_of_sync(self, group_id, meaning, Some(&cause), Vec::new())?;
             }
             if meaning == "unauthorized_commit" {
                 let detail = refusal.detail.clone().unwrap_or_default();
@@ -306,6 +304,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Grouping for Node<T, M> {
                 let data = vec![("error".into(), Json::String(meaning.into()))];
                 Node::out_of_sync(self, group_id, "commit_rejected", Some(&cause), data)?;
             }
+            // Refused, so its sender is unchecked: no inbox row takes the
+            // key (SPEC 7.1). A redelivery is refused again.
+            self.send_ack(&msg_id);
             Ok(())
         })
     }
@@ -450,7 +451,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Finishing for Node<T, M> {
         event: &Value,
         from_relay: bool,
     ) -> Result<String, Failure> {
+        let outages = self.outages();
         Node::apply_effects(self, path, env, event, from_relay)
+            .map_err(|failure| self.judged(outages, failure))
     }
 
     /// The store's view of the group follows the core again, in a

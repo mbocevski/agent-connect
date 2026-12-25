@@ -1071,6 +1071,32 @@ async fn a_request_waits_for_a_locked_keystore() {
     w.node.stop().await;
 }
 
+/// A request the core couldn't check because its store failed waits,
+/// unacked, with nothing recorded; it isn't dropped as a bad one.
+#[tokio::test]
+async fn a_request_waits_while_the_cores_store_fails() {
+    use crate::inbound::Frames as _;
+    use agentconnect_core::provider::RECORD_READ;
+
+    let w = world("core-store-fails", |_| {});
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    let frame = json!({"t": "deliver", "env": env});
+    let databases = w.node.databases().unwrap();
+    // SQLite's code for a disk I/O error.
+    databases.core_faults().fail(RECORD_READ, 10);
+    let acks = w.node.acks_sent();
+    let waits = w.node.dispatch(&frame).await.unwrap_err();
+    assert!(waits.store_fails(), "{waits:?}");
+    assert_eq!(w.node.acks_sent(), acks, "left unacked");
+    assert_eq!(inbox_state(&w, &env), None);
+    databases.core_faults().heal();
+    w.node.dispatch(&frame).await.unwrap();
+    assert_eq!(w.node.acks_sent(), acks + 1);
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 1);
+}
+
 /// Past the ledger (its rows purged on a clock that ran ahead while the
 /// invite is still open), a request whose KeyPackage a pending approval
 /// holds is still a replay: dropped as `join_replay`, no second approval.

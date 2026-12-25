@@ -683,6 +683,40 @@ async fn a_welcome_waits_while_the_keystore_is_locked() {
     );
 }
 
+/// While the core's store fails a Welcome waits as long as that lasts,
+/// unacked, its KeyPackage unspent and its join still pending, and no
+/// pending join lapses meanwhile; once the store works the same Welcome
+/// joins.
+#[tokio::test]
+async fn a_welcome_waits_while_the_cores_store_fails() {
+    use crate::inbound::Frames as _;
+
+    let w = world();
+    let mut inviter = inviter(&w, "ann");
+    let invite = inviter.invite();
+    pending(&w, &invite, "Trip");
+    let wrapped = inviter.welcome(&w, &invite);
+    let frame = serde_json::json!({"t": "deliver", "env": inviter.env("w-1", &wrapped)});
+    let databases = w.node.databases().unwrap();
+    let mark = "SELECT value FROM kv WHERE key = 'welcome_waiting'";
+    let acks = w.node.acks_sent();
+    // SQLite's codes for a disk I/O error, a damaged page and a full disk.
+    for code in [10, 11, 13] {
+        databases.core_faults().fail("", code);
+        let waits = w.node.dispatch(&frame).await.unwrap_err();
+        databases.core_faults().heal();
+        assert!(waits.store_fails(), "{waits:?}");
+        assert_eq!(w.node.acks_sent(), acks, "unacked");
+        assert_eq!(join_of(&w, &invite), [[text("pending"), SqlValue::Null]]);
+        let now = w.node.now_secs().to_string();
+        assert_eq!(one(&w.node, mark), [[text(&now)]]);
+    }
+    assert_eq!(events(&w.node, "join_failed").len(), 0);
+    w.node.dispatch(&frame).await.unwrap();
+    assert_eq!(join_of(&w, &invite)[0][0], text("joined"));
+    assert_eq!(one(&w.node, mark), [[text("")]], "it waits no more");
+}
+
 /// A join the core journalled but whose bookkeeping never ran (a crash
 /// between the two) is finished once by the journal's replay, and the
 /// Welcome redelivered after it is only acked.

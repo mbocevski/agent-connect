@@ -41,7 +41,7 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
-use agentconnect_core::provider::SqliteStore;
+use agentconnect_core::provider::{SqliteStore, StoreFaults};
 use agentconnect_core::{Client, Identity, Instance, Rng};
 use tokio::sync::watch;
 
@@ -119,6 +119,7 @@ mod listing;
 mod mismatch;
 mod mismatch_leave;
 mod notify;
+mod outage;
 mod outbox;
 mod proposals;
 mod recover;
@@ -223,6 +224,8 @@ pub struct Databases {
     // `Some` until dropped: `Drop` takes them out to close them first.
     client: Option<CoreClient>,
     store: Option<SqlCipherStorage>,
+    /// The failures of the core's store, read without the client's lock.
+    core_faults: StoreFaults,
     lock: DataDirLock,
 }
 
@@ -247,6 +250,20 @@ impl Databases {
         self.store
             .as_ref()
             .unwrap_or_else(|| unreachable!("open until dropped"))
+    }
+
+    /// The failures of the core's store.
+    #[must_use]
+    pub fn core_faults(&self) -> &StoreFaults {
+        &self.core_faults
+    }
+
+    /// How many calls of either database have failed because it couldn't
+    /// work: a full disk, an I/O error, a damaged page. Nothing a peer sends
+    /// makes one ([`agentconnect_core::provider::is_outage`]).
+    #[must_use]
+    pub fn outages(&self) -> u64 {
+        self.store().faults().outages() + self.core_faults.outages()
     }
 
     /// The core's client, over the MLS store, behind its lock: a leaf
@@ -337,6 +354,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// [`Node::stop`] waits for the work in `running`.
     host_calls: watch::Sender<usize>,
     inbound: inbound::InboundState,
+    /// What a database that couldn't work left waiting.
+    outage: outage::Outage,
     events: events::EventsState,
     /// Queueing's wake-ups of the outbox.
     send: Arc<send::SendState>,
@@ -660,6 +679,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             frames_tx,
         )?;
         let databases = Arc::new(Databases {
+            core_faults: client.store_faults(),
             client: Some(CoreClient(Mutex::new(client))),
             store: Some(daemon),
             lock: held,
@@ -704,6 +724,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             running: watch::Sender::new(0),
             host_calls: watch::Sender::new(0),
             inbound: inbound::InboundState::new(frames_in),
+            outage: outage::Outage::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             send: Arc::default(),
             outbox: outbox::OutboxState::new(rng(options.testing, "outbox")?),
