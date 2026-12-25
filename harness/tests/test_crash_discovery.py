@@ -380,8 +380,9 @@ async def test_a_knocks_welcome_joins_once(world: World, step: str, mode: str) -
         assert len(told(left, "joined")) == int(recorded)
     await world.goes_on(k, mode, lambda: status(k, gid) == "active" and not k.outbox_queued)
     await converged([owner, k], gid)
-    # The Welcome's journal entry may go with a retry still to come.
-    await world.advance(60)
+    # The Welcome's journal entry may go with a retry still to come, which may
+    # not be scheduled yet: move the clock as its timer is armed, not once.
+    await retried(k, world.advance, lambda: core_of(k).journal_pending() == [])
     await k.idle()
     left = await stored(k, "knocks", "groups", "events")
     assert [(r["status"], r["secret"]) for r in left["knocks"]] == [("joined", None)]
