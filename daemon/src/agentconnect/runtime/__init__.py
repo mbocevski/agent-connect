@@ -12,7 +12,13 @@ from agentconnect.callback import CallbackAdapter, PayloadCallback
 from agentconnect.clock import Clock, SystemClock
 from agentconnect.config import Config, ConfigError, load_config
 from agentconnect.isolation import IsolationError
-from agentconnect.keystore import DataDirLockedError, Keystore, SchemaTooNewError, SchemaTooOldError
+from agentconnect.keystore import (
+    DataDirLockedError,
+    Keystore,
+    KeystoreError,
+    SchemaTooNewError,
+    SchemaTooOldError,
+)
 from agentconnect.runtime.errors import ApiError, error_reply
 from agentconnect.runtime.options import STOP_FLUSH_SECS, Options, host_options
 from agentconnect.runtime.registry import AdapterRegistry
@@ -33,6 +39,7 @@ __all__ = [
     "DataDirLockedError",
     "IsolationError",
     "Keystore",
+    "KeystoreError",
     "Options",
     "PayloadCallback",
     "Runtime",

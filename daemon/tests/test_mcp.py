@@ -941,6 +941,23 @@ async def test_a_database_an_older_release_wrote_is_a_clear_error(tmp_path: Path
     assert "identity export" in str(e.value)
 
 
+async def test_a_keystore_refusal_is_a_clear_error(tmp_path: Path) -> None:
+    """The real node refuses it, and the session says so as a tool error."""
+    tables = {
+        "relay": {"url": "wss://relay.invalid"},
+        "daemon": {"data_dir": str(tmp_path / "data"), "keystore": "file"},
+    }
+    config = config_from_tables(tables, False, tmp_path / "config.toml", {})
+    config.data_dir.mkdir(mode=0o700)
+    record = config.data_dir / "keystore-kind"
+    record.write_text("nonsense")
+    record.chmod(0o600)
+    source = ConfigSource(tables, tmp_path / "config.toml", root_owned=False, environ={})
+    with pytest.raises(ToolError, match="keystore record can't be read") as e:
+        await Session(config, FakeClock(), source=source).open()
+    assert e.value.code == "keystore"
+
+
 async def test_a_search_result_keeps_its_own_notice_ahead_of_the_general_one() -> None:
     from agentconnect.mcp import tools  # noqa: PLC0415 - only this test
 

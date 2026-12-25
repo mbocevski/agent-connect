@@ -7,17 +7,17 @@ use std::path::PathBuf;
 
 use agentconnect_runtime::identity::{IDENTITY, INSTANCE};
 use agentconnect_runtime::platform::{DirectoryKeys, KeyStoreError};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::guarded;
+use crate::{KeystoreError, guarded};
 
 /// The keystore's own words: what is wrong and what to do, never a key, what
 /// an entry holds or a path.
 #[allow(clippy::needless_pass_by_value)] // the shape `map_err` takes
 fn failed(e: KeyStoreError) -> PyErr {
-    PyRuntimeError::new_err(e.to_string())
+    KeystoreError::new_err(e.to_string())
 }
 
 /// The keys of the data directory `data_dir`, with `keystore` configured.

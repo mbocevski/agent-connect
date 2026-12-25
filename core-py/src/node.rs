@@ -52,7 +52,7 @@ use zeroize::{Zeroize, Zeroizing};
 use self::calls::Calls;
 use crate::runtime::lock_attached;
 use crate::{
-    CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError,
+    CallInterruptedError, DataDirAccessError, DataDirLockedError, IsolationError, KeystoreError,
     SchemaTooNewError, SchemaTooOldError,
 };
 
@@ -209,7 +209,7 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
         NodeError::Isolation(e) => IsolationError::new_err(e.to_string()),
         NodeError::NoRelay => PyValueError::new_err("the config names no relay"),
         // The keystore's own words, as below.
-        NodeError::Identity(IdentityError::KeyStore(e)) => PyRuntimeError::new_err(e.to_string()),
+        NodeError::Identity(IdentityError::KeyStore(e)) => KeystoreError::new_err(e.to_string()),
         NodeError::Identity(_) => PyRuntimeError::new_err("the identity didn't load"),
         NodeError::Storage(_) => PyRuntimeError::new_err("a database didn't open"),
         NodeError::Core(e) => PyRuntimeError::new_err(format!("core: {}", e.kind().as_str())),
@@ -227,7 +227,7 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
         )),
         // The keystore's own words: what is wrong and what to do, never a
         // key, what an entry holds or a path.
-        NodeError::Keystore(e) => PyRuntimeError::new_err(e.to_string()),
+        NodeError::Keystore(e) => KeystoreError::new_err(e.to_string()),
     }
 }
 
@@ -550,8 +550,8 @@ impl Node {
     /// Its keys are in the keystore the config names (`daemon.keystore`),
     /// opened once the data directory's lock is held, which is taken only
     /// after the separate-OS-user setup was checked; a keystore that can't
-    /// be opened raises `RuntimeError` saying its kind, and nothing else is
-    /// opened in its place.
+    /// be opened, or that refuses a key, raises `KeystoreError` (a
+    /// `RuntimeError`) saying why, and nothing else is opened in its place.
     ///
     /// Raises `DataDirLockedError` when another runtime holds the data
     /// directory, saying which; `DataDirAccessError` (an `OSError`) for

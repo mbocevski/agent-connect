@@ -162,6 +162,8 @@ class Session:
             except ac.SchemaTooOldError as e:
                 # 0.1.x wrote it: left as it is.
                 raise ToolError("schema_too_old", str(e), 409) from None
+            except ac.KeystoreError as e:
+                raise ToolError("keystore", str(e), 409) from None
         return AttachBackend(self.config, holder, self._transport)
 
     def _connected(self) -> Backend | None:

@@ -298,6 +298,10 @@ A data directory that 0.1.x wrote is refused (`schema_too_old`), and its databas
 is left as it is. [cli.md](../cli.md#a-data-directory-from-01x) says how to keep
 the identity.
 
+A session whose keystore refuses, because the keyring can't be reached for
+example, refuses too (`keystore`; at start, one line and exit 2). The message says
+what to do, and [cli.md](../cli.md#a-start-the-keystore-refuses) lists the cases.
+
 - **Takeover.** When the session that runs the runtime ends, an attached
   session looks at the lock again on its next call, as it is then: free, it
   takes the lock and runs the runtime itself; held, it attaches to the

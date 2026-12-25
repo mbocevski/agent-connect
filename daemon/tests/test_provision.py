@@ -579,6 +579,8 @@ def without_a_keyring(code: str, tmp_path: Path, input: str = "") -> Any:
     """Run ``code`` in a session of its own that has no keyring service."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
     env |= {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path / 'no-bus'}", "HOME": str(tmp_path)}
+    # Else the CLI frames a traceback to the terminal's width, source and all.
+    env["TYPER_STANDARD_TRACEBACK"] = "1"
     return subprocess.run(
         [sys.executable, "-c", code],
         input=input,
@@ -588,6 +590,15 @@ def without_a_keyring(code: str, tmp_path: Path, input: str = "") -> Any:
         check=False,
         env=env,
     )
+
+
+def refused_in_one_line(done: Any) -> None:
+    """A start the keystore refused: what to do and exit 2, no traceback."""
+    assert done.returncode == 2, done.stderr
+    assert len(done.stderr.strip().splitlines()) == 1, done.stderr
+    assert "refusing to start: keystore: " in done.stderr
+    assert "Traceback" not in done.stderr
+    assert not done.stdout
 
 
 def tree(data_dir: Path) -> dict[str, bytes]:
@@ -668,10 +679,78 @@ def test_a_start_that_cant_reach_the_imports_keyring_makes_no_identity(
         f'[relay]\nurl = "ws://127.0.0.1:9"\n[daemon]\ndata_dir = "{data}"\n', encoding="utf-8"
     )
     done = without_a_keyring(_START[start].format(config=str(path), data=str(data)), tmp_path)
-    assert done.returncode != 0
+    if start == "sdk":
+        assert done.returncode != 0
+        assert "KeystoreError: keystore: this data directory" in done.stderr
+    else:
+        refused_in_one_line(done)
     assert "keeps its keys in the OS keyring" in done.stderr
     assert tree(data) == {"keystore-kind": b"keyring\n"}
     assert not (data / "keys").exists()
+
+
+#: The commands that run the runtime, on a config file that names the key
+#: files, so that no keyring is asked for on any system.
+_RUN = {
+    "daemon": "from agentconnect.cli import app; app(['daemon', 'run', '--config', {config!r}])",
+    "mcp": "from agentconnect.cli import app; app(['mcp', '--config', {config!r}])",
+}
+#: Has the node's open fail with an error given.
+_FAILING = """
+import agentconnect_core as ac
+from agentconnect import _node
+def fail(*_args):
+    raise {error}
+_node._open_once = fail
+"""
+
+
+def key_files_config(tmp_path: Path, data: Path) -> str:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[relay]\nurl = "ws://127.0.0.1:9"\n[daemon]\ndata_dir = "{data}"\nkeystore = "file"\n',
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize("command", _RUN)
+def test_an_unreadable_keystore_record_is_refused_in_one_line(tmp_path: Path, command: str) -> None:
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    record = data / "keystore-kind"
+    record.write_text("nonsense")
+    record.chmod(0o600)
+    config = key_files_config(tmp_path, data)
+    done = without_a_keyring(_RUN[command].format(config=config), tmp_path)
+    refused_in_one_line(done)
+    assert "this data directory's keystore record can't be read" in done.stderr
+    assert "nonsense" not in done.stderr
+    assert tree(data) == {"keystore-kind": b"nonsense"}
+
+
+@pytest.mark.parametrize("command", _RUN)
+def test_an_identity_in_both_keystores_is_refused_in_one_line(tmp_path: Path, command: str) -> None:
+    """The node's refusal is given here, since a real one needs a keyring:
+    `test_keyring_import.py` has it, where there is one."""
+    said = "keystore: the OS keyring and the key files in keys/ each hold an identity"
+    failing = _FAILING.format(error=f"ac.KeystoreError({said!r})")
+    config = key_files_config(tmp_path, tmp_path / "data")
+    done = without_a_keyring(failing + _RUN[command].format(config=config), tmp_path)
+    refused_in_one_line(done)
+    assert done.stderr.strip().endswith(said)
+
+
+@pytest.mark.parametrize("command", _RUN)
+def test_an_unexpected_error_at_the_start_still_shows_a_traceback(
+    tmp_path: Path, command: str
+) -> None:
+    failing = _FAILING.format(error="RuntimeError('a database did not open')")
+    config = key_files_config(tmp_path, tmp_path / "data")
+    done = without_a_keyring(failing + _RUN[command].format(config=config), tmp_path)
+    assert done.returncode == 1
+    assert "Traceback" in done.stderr
+    assert done.stderr.splitlines()[-1] == "RuntimeError: a database did not open"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux's keyring can be out of reach")
