@@ -1,11 +1,12 @@
 {
   "description": "The daemon database's schema version (PRAGMA user_version, SCHEMA_VERSION in runtime/src/store/schema.rs) and, for each version, the SHA-256 of the schema a new file gets (sqlite_master as JSON, by type and name). Kept by hand: a schema change adds its version (TESTING.md).",
-  "version": 5,
+  "version": 6,
   "versions": {
     "1": "fa9bf715d942860cae1aeb8c008181b1cf7911782f171bc596fb9dae6fd82cf8",
     "2": "081d96e4d36921c8d84815a9fd90cae0337118298880aee980151510801e1b6d",
     "3": "35efdbbb35774cf10cd5693918f3b54666630965e2f48a72df2f33c065598267",
     "4": "5e68dfdb88f35fab31fd66b3491dd70a9831247b07a7baad81c3b31c83a545d4",
-    "5": "46aaf8a27feaee0468ddca1494c95419190c5c8424e9f304b7470e9ae7bf3a2e"
+    "5": "46aaf8a27feaee0468ddca1494c95419190c5c8424e9f304b7470e9ae7bf3a2e",
+    "6": "85e8631ab4e45de4c8fba2ce6dcfb8d6f9eae13a25b29aef210371e9b483b958"
   }
 }

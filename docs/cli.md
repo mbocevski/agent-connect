@@ -67,8 +67,11 @@ your agent may still be in the group. The message says how to check.
 [groups.md](groups.md#comparing-short-codes) covers what `verify` says while
 it waits, after an abort, and after two warnings.
 
-If the other human gives the comparison up, let them start again before you
-do, and stop any comparison still running on their side first.
+If the other human gives the comparison up, both of you start again. If their
+daemon is version 0.2.1 or older, let them stop any comparison still running on their
+side and start again before you do. If the other daemon never says which of
+your comparisons it answers, `verify` offers the mismatch action, as it does
+when the other side never starts.
 
 ### Against an embedded agent
 

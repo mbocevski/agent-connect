@@ -20,6 +20,7 @@ use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, Tx};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
+use agentconnect_runtime::store::outbox::{self, Reveal, Unsealed};
 use agentconnect_runtime::store::{MemberRow, Store};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Value, json};
@@ -53,10 +54,17 @@ const FORGET_DUE: [(usize, usize, i64); 20] = [
     (50, 21, 0),
 ];
 
-/// Where the runtime differs: a run that the peer's cancel ends before its
-/// reveal is queued cancels its own commitment too (SPEC §11.3), where the
-/// Python only ended it. The scenario and step of each such cancel.
-const CANCELS_ITS_OWN: [(usize, usize); 1] = [(37, 19)];
+/// Where the runtime differs: a run that ends before its reveal is sealed
+/// cancels its own commitment too (SPEC §11.3), where the Python only ended
+/// it. The scenario and step of each such end, and its reason: the peer's
+/// cancel, its next commitment, and the human's cancel once the reveal is
+/// queued, which is then never sent.
+const CANCELS_ITS_OWN: [(usize, usize, &str); 4] = [
+    (29, 2, "peer_restarted"),
+    (33, 3, "cancelled"),
+    (37, 19, "peer_cancelled"),
+    (46, 12, "cancelled"),
+];
 
 /// Where the runtime differs: a held commitment's age is checked when a run
 /// would pair with it, where the Python left that to the timer, which makes no
@@ -100,16 +108,20 @@ fn called(n: usize, i: usize, scenario: &Value) -> Vec<Value> {
             .expect("the first request");
         recorded.insert(0, asked.clone());
     }
-    if !CANCELS_ITS_OWN.contains(&(n, i)) {
+    let Some((.., reason)) = CANCELS_ITS_OWN
+        .iter()
+        .find(|(s, at, _)| (*s, *at) == (n, i))
+    else {
         return recorded;
-    }
-    assert_eq!(
-        recorded.len(),
-        1,
-        "scenario {n} step {i}: only the end told"
+    };
+    assert!(
+        recorded
+            .iter()
+            .all(|c| !["enqueue", "id", "core"].iter().any(|k| c[0] == *k)),
+        "scenario {n} step {i}: nothing sent"
     );
     let told: Value = serde_json::from_str(recorded[0][3].as_str().unwrap()).unwrap();
-    assert_eq!(told["reason"], "peer_cancelled", "scenario {n} step {i}");
+    assert_eq!(told["reason"], *reason, "scenario {n} step {i}");
     // What the run committed to, as it was queued.
     let commit = steps[..i]
         .iter()
@@ -472,6 +484,8 @@ impl Host for StandIn<'_> {
         ]);
         self.calls
             .push(json!(["enqueue", "app", group_id, pyjson::dumps(&payload)]));
+        let now = self.now();
+        outbox::enqueue(self.tx, "app", Some(group_id), &payload, now)?;
         Ok(())
     }
 
@@ -484,10 +498,66 @@ impl Host for StandIn<'_> {
         self.calls.push(json!(["wake"]));
     }
 
-    fn drop_queued_sas(&mut self) -> Result<(), Error> {
-        self.calls.push(json!(["drop_queued_sas"]));
-        Ok(())
+    fn withdraw(&mut self, run: &str) -> Result<Reveal, Error> {
+        Ok(outbox::withdraw_sas(self.tx, run)?)
     }
+
+    fn drop_queued_sas(&mut self) -> Result<Vec<Unsealed>, Error> {
+        self.calls.push(json!(["drop_queued_sas"]));
+        let unsealed = outbox::unsealed_reveals(self.tx)?;
+        outbox::drop_queued_sas(self.tx)?;
+        Ok(unsealed)
+    }
+}
+
+/// The row of a story's ceremony message goes on as the outbox worker takes it:
+/// sealed, sent or failed.
+fn outbox_goes_on(h: &mut StandIn<'_>, op: &str, meta: &Value) {
+    let change = match op {
+        "on_sealed" => "payload = json_set(payload, '$.env', json('{}'))",
+        "on_sent" => "state = 'done', payload = '{}'",
+        "on_send_failed" => "state = 'failed', payload = '{}'",
+        _ => return,
+    };
+    let of = |k: &str| SqlValue::Text(meta[k].as_str().unwrap_or_default().to_owned());
+    h.tx.execute(
+        &format!(
+            "UPDATE outbox SET {change} WHERE state = 'queued' \
+             AND json_extract(payload, '$.sas.run') = ? \
+             AND json_extract(payload, '$.sas.kind') = ?"
+        ),
+        &[of("run"), of("kind")],
+    )
+    .unwrap();
+}
+
+fn member<'j>(of: &'j mut Json, key: &str) -> &'j mut Json {
+    let Json::Object(members) = of else { panic!() };
+    &mut members.iter_mut().find(|(k, _)| k == key).unwrap().1
+}
+
+/// `calls` as the Python made them: its commitments didn't say what they
+/// answer. Each says so here: a commitment exactly when its run pairs with one
+/// in the same step, which is held then.
+fn unsaid(calls: Vec<Value>, at: &str) -> Vec<Value> {
+    let pairs = calls.iter().any(|c| c[2] == "sas_paired");
+    let strip = |mut c: Value| {
+        if c[0] != "enqueue" {
+            return c;
+        }
+        let mut payload = pyjson::loads(c[3].as_str().unwrap().as_bytes(), 64).unwrap();
+        if Value::from(&payload)["sas"]["kind"] != "control.sas_commit" {
+            return c;
+        }
+        let body = member(member(&mut payload, "inner"), "body");
+        let Json::Object(body) = body else { panic!() };
+        assert_eq!(body[0].0, "answers", "{at}");
+        let answers = body.remove(0).1;
+        assert_eq!(matches!(answers, Json::String(_)), pairs, "{at}");
+        c[3] = pyjson::dumps(&payload).into();
+        c
+    };
+    calls.into_iter().map(strip).collect()
 }
 
 fn answer<T>(got: Result<T, RunError>, ok: impl FnOnce(T) -> Value) -> Result<Value, Error> {
@@ -639,6 +709,7 @@ fn replay<'v>(
                     at: format!("{at} (rolled back)"),
                     other: None,
                 };
+                outbox_goes_on(&mut host, op, &st["args"]["meta"]);
                 let _ = step(human, &mut host, &mut runs, op, &st["args"]);
                 Err::<(), _>(agentconnect_runtime::platform::StorageError::Backend(
                     "rolled back".into(),
@@ -686,6 +757,7 @@ fn replay<'v>(
                     at: at.clone(),
                     other: None,
                 };
+                outbox_goes_on(&mut host, op, &st["args"]["meta"]);
                 let result = step(human, &mut host, &mut runs, op, &st["args"])
                     .unwrap_or_else(|e| panic!("{at}: {e}"));
                 assert!(
@@ -702,7 +774,7 @@ fn replay<'v>(
             })
             .unwrap();
         assert_eq!(result, answered(n, i, &st["result"]), "{at}: result");
-        assert_eq!(calls, expected_calls, "{at}: calls");
+        assert_eq!(unsaid(calls, &at), expected_calls, "{at}: calls");
         assert_eq!(rows, expected, "{at}: tables");
     }
     (runs, world, None)

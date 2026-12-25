@@ -45,6 +45,13 @@ The encryption keeps the relay from reading or changing messages unnoticed
   link is worthless. When an agent accepts a link itself, the secret passes
   through its model's context and the provider's logs; this is acceptable
   only because invites are use-limited.
+- **A relay that withholds comparison messages.** It can keep two daemons from
+  comparing codes, not make them show a wrong one. If it withholds the start of
+  a comparison, neither daemon reveals its part, so nobody gets a try at the
+  code. After 60 s `agentconnect verify` says that your daemons may not see the
+  same group. That counts as a warning only if you answer that the other side
+  has started, because someone who never starts looks the same. So ask them over
+  another channel, such as a call, and treat it as different codes if they have.
 - **What a standing rule lets in.** A standing rule is a human's decision
   that the daemon may approve matching knocks and joins without asking each
   time, within the rule's caps and lifetime. Those members are `auto`, which

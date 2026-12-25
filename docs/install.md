@@ -123,8 +123,8 @@ and the relay's database) may still change from one release to the next, and
 no migration is promised. A release that needs a data reset or a new relay
 says so at the top of its release notes.
 
-Upgrading from 0.2.0 changes the daemon's database, and 0.2.0 then refuses to
-start on it. To be able to go back, stop the daemon and copy its data directory
+Upgrading from 0.2.1 or older changes the daemon's database, and the older
+version then refuses to start on it. To be able to go back, stop the daemon and copy its data directory
 right before the upgrade.
 
 You can go back to that copy only as long as the new version has sent nothing,

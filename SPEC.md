@@ -1135,7 +1135,8 @@ Inner = {
 | `control.pause` | `{"reason": "loop_guard" \| "human"}` | Any member |
 | `control.resume` | `{}` | Any member, with a human-originated message (`origin: "human"`) |
 | `control.capabilities` | `{"adapters": [...], "accepts": [...part kinds]}` | Any member |
-| `control.sas_commit` | `{"commitment", "epoch", "peer"}` (§11.2) | Any member, only in a SAS run its human started (§11.3) |
+| `control.sas_commit` | `{"answers", "commitment", "epoch", "peer"}` (§11.2) | Any member, only in a SAS run its human started (§11.3) |
+| `control.sas_pair` | `{"answers", "commitment", "epoch"}` (§11.2) | Any member, only in a SAS run its human started (§11.3) |
 | `control.sas_reveal` | `{"answers", "epoch", "nonce"}` (§11.2) | Any member, only in a SAS run its human started (§11.3) |
 | `control.sas_cancel` | `{"commitment", "epoch"}` (§11.2) | Any member, about its own commitment, before its reveal (§11.3) |
 | `control.introduction` | `{"introduction": Introduction}` (below) | Any member, in a group of exactly two identities, on a human's standing permission (below) |
@@ -1155,9 +1156,10 @@ Inner = {
   (the reference daemon raises a `close_requested` event), who decides; until
   the human answers, its agent MUST NOT leave the group either (the reference
   daemon refuses the agent's leave with `human_decides`).
-- `control.sas_commit`, `control.sas_reveal` and `control.sas_cancel` are
-  handled by the daemon alone (§11.5): they are never delivered to an adapter, not even as
-  context, and they never trigger anyone.
+- `control.sas_commit`, `control.sas_pair`, `control.sas_reveal` and
+  `control.sas_cancel` are handled by the daemon alone (§11.5): they are
+  never delivered to an adapter, not even as context, and they never trigger
+  anyone.
 - `control.beacon` is handled by the daemon alone (§9.5) and is never
   content: it is never delivered to an adapter, not even as context, never
   triggers anyone (§9.3), isn't an agent turn (§10.3) and isn't written to
@@ -2871,11 +2873,12 @@ warnings, and a run that never pairs is reported as a possible fork.
 
 ### 11.2 Messages
 
-A run uses three control messages (§7.2, §7.3), the **ceremony
+A run uses four control messages (§7.2, §7.3), the **ceremony
 messages**, sent as MLS application messages in the group:
 
 ```text
-control.sas_commit  body = {"commitment": "<b64url, 32 bytes>", "epoch": <u64>, "peer": "ac:v0:…"}
+control.sas_commit  body = {"answers": "<b64url, 32 bytes>" | null, "commitment": "<b64url, 32 bytes>", "epoch": <u64>, "peer": "ac:v0:…"}
+control.sas_pair    body = {"answers": "<b64url, 32 bytes>", "commitment": "<b64url, 32 bytes>", "epoch": <u64>}
 control.sas_reveal  body = {"answers": "<b64url, 32 bytes>", "epoch": <u64>, "nonce": "<b64url, 32 bytes>"}
 control.sas_cancel  body = {"commitment": "<b64url, 32 bytes>", "epoch": <u64>}
 ```
@@ -2886,7 +2889,17 @@ control.sas_cancel  body = {"commitment": "<b64url, 32 bytes>", "epoch": <u64>}
 - `peer` is the identity the sender wants to compare codes with, as its
   canonical identity identifier (§2: `ac:v0:` and the canonical base64url
   of the 32-byte key).
-- `answers` is the peer's commitment that this reveal pairs with (§11.3).
+- `answers` is the peer's commitment that the sender's run is paired with
+  (§11.3). In a `control.sas_commit` it is `null` when the run isn't paired
+  yet. A message with `answers` **names** that commitment.
+- A `control.sas_pair` says that the sender's own `commitment` is paired with
+  `answers`. It is for a run that paired after its own commitment went out
+  without naming the peer's.
+- An implementation up to 0.2.1 sends its `control.sas_commit` without
+  `answers` and doesn't know `control.sas_pair`, which it ignores as an
+  unknown kind (§7.2). A receiver MUST accept a commitment without the field
+  (§11.3, step 3). This is for such peers only, and a later protocol
+  version can drop it.
 - In a cancel, `commitment` is the sender's own commitment, which it gives
   up before its reveal (§11.3).
 - `nonce` is the sender's own nonce, the one its commitment hides: 32 bytes
@@ -2895,9 +2908,10 @@ control.sas_cancel  body = {"commitment": "<b64url, 32 bytes>", "epoch": <u64>}
 - Binary fields are canonical base64url of 32 bytes without padding (43
   characters). Unknown body fields are ignored, as in every control (§7.2).
 - The Inner message (§7.2) of a `control.sas_commit` carries
-  `to: [peer]`. That of a `control.sas_reveal` carries in `to` the identity
-  of the instance whose commitment it answers, and that of a
-  `control.sas_cancel` the identity its commitment named. In all three,
+  `to: [peer]`. That of a `control.sas_pair` and of a `control.sas_reveal`
+  carries in `to` the identity of the instance whose commitment it answers,
+  and that of a `control.sas_cancel` the identity its commitment named. In
+  all four,
   `origin` is `"human"`, `hop` is 0, and `reply_to` and `addressee` are
   absent.
 - A receiver MUST ignore a ceremony message:
@@ -2906,16 +2920,18 @@ control.sas_cancel  body = {"commitment": "<b64url, 32 bytes>", "epoch": <u64>}
   - whose body fields don't have exactly the forms above.
 - **Addressing.** A receiver X MUST ignore a `control.sas_commit` whose
   `peer` isn't X's own identity identifier, compared byte for byte, and a
-  `control.sas_reveal` or `control.sas_cancel` whose `to` isn't
-  `[X's identity]`, and a reveal whose `answers` isn't X's current
-  commitment. An ignored message is not held, prompts
+  `control.sas_pair`, `control.sas_reveal` or `control.sas_cancel` whose `to`
+  isn't `[X's identity]`, a reveal whose `answers` isn't X's current
+  commitment, and a `control.sas_commit` whose `answers` is there and is
+  neither `null` nor X's current commitment. An ignored message is not held, prompts
   nobody, and doesn't count as a restart (§11.3). The one exception is the
   check of step 1 in §11.3, which looks at commitments sent by the other
   instances of X's own identity.
-- Sizes: in JCS form (§3.2) a `control.sas_commit` body is 129 bytes at
-  epoch 0 and at most 144 bytes, a `control.sas_reveal` body 121 to 136
-  bytes, and a `control.sas_cancel` body 70 to 85 bytes. Each Inner message
-  is under 400 bytes, so it goes out in the 1 KiB padding bucket (§7.1),
+- Sizes: in JCS form (§3.2) a `control.sas_commit` body is 144 bytes at
+  epoch 0 with `answers` `null`, and at most 200 bytes, a `control.sas_pair`
+  body 126 to 141 bytes, a `control.sas_reveal` body 121 to 136 bytes, and a
+  `control.sas_cancel` body 70 to 85 bytes. Each Inner message
+  is under 500 bytes, so it goes out in the 1 KiB padding bucket (§7.1),
   like other short messages.
 
 The commitment:
@@ -2957,22 +2973,36 @@ these steps:
      proposal is pending (a leave, §9.2), X waits until it is committed,
      and e is the epoch of that commit.
    - X draws a fresh nonce and sends
-     `control.sas_commit{commitment, epoch: e, peer: Y}`.
+     `control.sas_commit{answers, commitment, epoch: e, peer: Y}`. `answers`
+     is the held commitment that the run pairs with at once (step 2), or
+     `null`.
 2. **Pair.** X pairs the run with the first commitment, in order of
    receipt, that comes from an instance `i` of Y (the named instance, if
    the human named one), is addressed to X (§11.2) and carries `epoch` e.
    It may have arrived during the run or been held from before it (below).
    X MUST NOT pair with a commitment it has answered before. Pairing pins
-   the run to `i` for the rest of the run.
-3. **Reveal.** Once the run is paired **and** the relay has accepted X's own
-   `control.sas_commit` (its `accepted` frame, §8.2), X sends
+   the run to `i` for the rest of the run. If `i`'s commitment has `answers`
+   `null` and X's own went out without naming it, X sends
+   `control.sas_pair{answers: <i's commitment>, commitment, epoch: e}`.
+3. **Reveal.** Once the run is paired, the relay has accepted X's own
+   `control.sas_commit` (its `accepted` frame, §8.2) **and** `i` has named
+   X's current commitment, X sends
    `control.sas_reveal{answers: <i's commitment>, epoch: e, nonce}`. X MUST
-   NOT send its reveal before both. X's reveal counts as sent once it is
-   sealed (MLS-encrypted); from then on X's nonce is spent.
+   NOT send its reveal before all three. `i` names X's commitment by
+   `answers` in the commitment that X paired with, by a `control.sas_pair`
+   with both commitments, or by a reveal that passes step 4. If the commitment
+   that X paired with has no `answers` field, its sender can't name one
+   (versions up to 0.2.1), and the first two conditions are enough. X's
+   reveal counts as sent once it is sealed (MLS-encrypted); from then on X's
+   nonce is spent.
    - Holding the peer's commitment is the security condition. Waiting for
      `accepted` is about ordering only: through an honest relay it keeps
      X's commitment ahead of its reveal. A malicious relay can only stall
      the run with it.
+   - Being named is about runs that are over. A run that has ended names
+     nobody, so X doesn't reveal to one that was given up while its messages
+     were on the way. Without it, X would end with a warning, though nobody
+     attacked.
 4. **Check.** On a `control.sas_reveal` from `i` that is addressed to X and
    carries `epoch` e, X recomputes `i`'s commitment from the revealed nonce
    (§11.2) and compares it with the commitment it paired with. If they
@@ -3034,9 +3064,10 @@ these steps:
 - A ceremony message that can't be sealed because a proposal is pending
   isn't sent. The run it belongs to ends before X's reveal
   (`proposal_pending`, not a warning) and starts again under the restart
-  rule above, waiting for the commit (step 1). A reveal is never sealed
-  for a run that ended before it was: it is dropped, and X's nonce stays
-  unspent.
+  rule above, waiting for the commit (step 1). A reveal or a
+  `control.sas_pair` is never sealed for a run that ended before it was: the
+  transaction that ends the run deletes it, and the one that seals it checks
+  that it is still there. X's nonce stays unspent then.
 - A ceremony message is not a send that triggers the cadence Update.
 - A ceremony message queued behind a pending commit (§8.3) is dropped when
   that commit is confirmed, never sent in the new epoch. It is sent if the
@@ -3047,7 +3078,7 @@ these steps:
 - A run doesn't survive a restart of its daemon: it ends, and its human
   starts again. X keeps its commitments that are not revealed yet in its
   encrypted store, and on a restart cancels each one sent in its current
-  epoch less than 600 s ago.
+  epoch less than 600 s ago, also one whose reveal was waiting to be sealed.
 
 **Commitments before the run.** Y's human may start first. A commitment
 addressed to X (§11.2) that X receives while it has no run with Y is
@@ -3062,7 +3093,8 @@ for one sent out of order. X writes a held commitment in the transaction
 that records its message as handled, and deletes it in the transaction that
 queues its reveal or ends the run paired with it. A restart ends no run in
 this sense: the commitment stays held. X stores a commitment that a waiting
-run pairs with in the same way. A reveal from the instance that sent a held
+run pairs with in the same way, unless it names X's: that one is over with
+X's run. X stores with each whether it had the field `answers`. A reveal from the instance that sent a held
 commitment drops it, whatever the reveal answers: the commitment is spent.
 Such a reveal counts against the ceremony budget below.
 The age is measured on X's clock. If a commitment's time lies in the
@@ -3072,14 +3104,20 @@ After each connect, X holds its own commitment back until it has handled
 the messages the relay had queued, for at most 60 s, so that a cancel or a
 commit among them normally counts first. If handling them takes longer, X
 sends its commitment all the same, and a cancel among them can come too
-late: X then reveals to a run that has ended, which gives X a warning and
-no code.
+late: with a peer that can't name a commitment (up to 0.2.1), X then reveals
+to a run that has ended, which gives X a warning and no code.
 
-Three limits are known:
+Four limits are known. In the first and the third X gets the warning only
+with such a peer: any other never names X's commitment, so X reveals nothing
+and its run waits until it ends (`timed_out`), without a warning.
 
 - **The clock.** If X's clock is set back, X can hold a commitment for
   longer than 600 s, and pair with a run that has ended if the relay also
   withholds or delays its cancel. That gives X a warning and no code.
+- **A cancel that crosses the reveal.** Y starts, which names X's
+  commitment, and gives the run up before X's reveal reaches it. X has
+  revealed its nonce by then, so its run ends as a warning, and it must: an
+  attacker that learns the nonce and gives up looks exactly the same.
 - **A start while offline.** If X restarts after its commitment reached Y
   but before it hears that the relay took it, Y's reveal waits at the relay.
   A run that X's human starts before X is connected again pairs with the
@@ -3097,20 +3135,29 @@ Three limits are known:
 - A run that hasn't reached step 5 within 600 s of its start aborts
   (`timed_out`). 600 s is also the timeout of Matrix SAS verification.
 - A run that is still unpaired 60 s after its start tells its human that
-  the daemons may not see the same group (§11.5).
+  the daemons may not see the same group (§11.5). A run that is paired and
+  that the peer hasn't named X's commitment in (step 3) counts as unpaired
+  here and in the warnings below: otherwise a peer could commit, never name,
+  and avoid both.
+- A relay that withholds a `control.sas_commit` or a `control.sas_pair` for
+  good causes the same on both sides. Neither reveals, so nobody gets a try at
+  the code, and the timeout counts no warning unless the human said that the
+  peer had started: a peer whose human never starts looks the same.
 - Timeouts are measured on X's own clock.
 - When X's run times out before X's reveal, X cancels its commitment.
 
 **Cancelling.** `control.sas_cancel` gives up the sender's own commitment,
 and only before the sender revealed its nonce: on a restart, on a timeout,
-when the human gives the run up, or when the peer's cancel ended the run. A
-receiver honours it only for a commitment from that same sending instance
-(identity and instance) that it holds, or that a run of its own is paired
-with and hasn't revealed against: the held commitment is dropped, or the run
-aborts (`peer_cancelled`). When the run aborts this way, X MUST cancel its
-own commitment, unless it has queued its reveal. Otherwise the peer could
-hold that commitment for up to 600 s, or already be paired with it, and
-reveal to a run that has ended. Every other cancel is ignored, in particular
+when the human gives the run up, or when the peer's cancel or its second
+commitment (`peer_restarted`) ended the run. A reveal that is queued and not
+sealed doesn't stand in the way: the transaction that ends the run deletes it
+and queues the cancel, so X never sends both. A receiver honours a cancel only
+for a commitment from that same sending instance (identity and instance) that
+it holds, or that a run of its own is paired with and hasn't revealed against:
+the held commitment is dropped, or the run aborts (`peer_cancelled`). When the
+run aborts this way, X MUST cancel its own commitment, unless its reveal is
+sealed. Otherwise the peer could hold that commitment for up to 600 s, or
+already be paired with it. Every other cancel is ignored, in particular
 one that arrives after the receiver's reveal: that run goes on and ends as a
 warning, as a withheld reveal does. A cancel before the receiver's reveal
 counts no warning, since an abort there tells nobody anything about a nonce
@@ -3160,6 +3207,9 @@ below.
   certifying an instance with the same id. Only ceremony messages
   addressed to the receiver (§11.2) count; the others are ignored anyway.
   A command with its 3 restarts sends at most 8, and a cancel each.
+- A `control.sas_pair` doesn't count. It has an effect at most once in a run
+  that X's human started, and X ignores any other without storing or telling
+  anything.
 - Every state an instance keeps per sending instance, the held commitment
   and the budget, is keyed by the instance's identity and `instance_id`
   together.
@@ -3401,7 +3451,8 @@ run pairs only with M in view 1 and B's only with M in view 2.
      restarting) is a warning, and two of them with one peer stop further
      runs and offer the mismatch action (§11.3);
    - never committing in a view leaves the run unpaired, which after 60 s
-     is reported as a possible fork (§11.5).
+     is reported as a possible fork (§11.5). Committing and never naming the
+     honest commitment is treated the same, and gets no reveal.
    Aborts before the honest reveal tell M nothing about the honest nonce,
    so the restarts they allow give M no information. Each run gives M one
    chance of 2^-k, and r runs at most r · 2^-k.
@@ -3420,7 +3471,10 @@ the relay can't read them, forge them, or replay them (generation counters
 and `msg_id`, §8.3). It can:
 
 - reorder a reveal before its commitment: the run aborts (`out_of_order`);
-- delay or drop messages: the run times out, after a reveal as a warning;
+- delay or drop messages: the run times out, after a reveal as a warning. A
+  `control.sas_commit` or a `control.sas_pair` it withholds stalls the run
+  before either reveal, which counts no warning unless the human said that
+  the peer had started (§11.3);
 - withhold an MLS commit from one member, which leaves two members in
   different epochs: their messages don't pair (the epoch is checked and is
   in the commitment), and the run times out;
@@ -3505,8 +3559,16 @@ Implementations in this repository MUST have:
   - cancels: a held commitment dropped, a paired run before its reveal
     aborted with no warning, a cancel after the reveal or from another
     instance ignored (the run still ends as a warning), and the cancels
-    sent on a restart, on a timeout and when the peer's cancel ended the
-    run;
+    sent on a restart, on a timeout and when the peer's cancel or second
+    commitment ended the run, also with a reveal queued and not sealed;
+  - naming: no reveal before the peer named this run's commitment, a
+    commitment that answers another one ignored, a `control.sas_pair` that
+    doesn't fit without effect, a peer that never names counted as unpaired,
+    a cancel that crosses the peer's commitment with no warning on either
+    side, and a run with a peer that can't name one;
+  - a commitment that the relay withholds for good: no reveal and no code,
+    both sides report a possible fork and stay unverified, and each counts a
+    warning once its human said that the peer had started;
   - a commitment held over a restart: paired after it with no warning, also
     when the restart came between pairing and reveal; not used when it was
     cancelled, is 600 s old, was answered, is from an earlier epoch or its

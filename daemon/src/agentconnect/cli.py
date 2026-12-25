@@ -1801,10 +1801,17 @@ def _aborted(
     if view["stopped"]:
         _say(clean(view["stop_text"]), as_json=as_json)
         _offer_mismatch(api, gid, info, view["run"], as_json)
-    elif "peer_instance" not in view and view.get("unpaired_text"):
-        # It never paired: one way a fork shows (SPEC 12).
+    elif view.get("unpaired_text"):
+        # It never paired, or the other side never named this side's
+        # commitment: one way a fork shows (SPEC 12).
         _say(clean(view["unpaired_text"]), as_json=as_json)
         _offer_mismatch(api, gid, info, view["run"], as_json)
+        raise CliError(
+            f"sas_{reason}",
+            "no code, and the member stays unverified: check over another channel, such as a "
+            "call, that you have both started before you run `agentconnect verify` again",
+            EXIT_FAILED,
+        )
     raise CliError(f"sas_{reason}", "no code: run `agentconnect verify` again", EXIT_FAILED)
 
 

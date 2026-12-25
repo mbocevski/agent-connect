@@ -4,8 +4,8 @@
 //! A run is between this instance and one instance of another member. Its
 //! human starts it; the daemon sends its commitment, pairs the run with the
 //! first commitment addressed to it from an instance of the peer, reveals
-//! its nonce once the run is paired and the relay accepted its own
-//! commitment, checks the peer's reveal and derives the code with the core
+//! its nonce once the run is paired, the relay accepted its own commitment and
+//! the peer named that commitment, checks the peer's reveal and derives the code with the core
 //! (`agentconnect_core::sas`). Every ceremony message stays in the runtime:
 //! none reaches an adapter.
 //!
@@ -29,10 +29,13 @@ pub use crate::tokens::Human;
 pub const SAS_COMMIT: &str = "control.sas_commit";
 /// A run's reveal of its nonce (step 3).
 pub const SAS_REVEAL: &str = "control.sas_reveal";
+/// Names the peer's commitment that a run paired with after its own went out
+/// (step 2).
+pub const SAS_PAIR: &str = "control.sas_pair";
 /// A commitment given up before its reveal.
 pub const SAS_CANCEL: &str = "control.sas_cancel";
 /// The ceremony's kinds: taken by the runtime, never delivered.
-pub const SAS_KINDS: [&str; 3] = [SAS_COMMIT, SAS_REVEAL, SAS_CANCEL];
+pub const SAS_KINDS: [&str; 4] = [SAS_COMMIT, SAS_REVEAL, SAS_CANCEL, SAS_PAIR];
 
 /// How long a run waits for its code (SPEC §11.3), in seconds.
 pub const RUN_TIMEOUT_SECS: i64 = 600;

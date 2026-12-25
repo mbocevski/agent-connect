@@ -553,6 +553,7 @@ CREATE TABLE IF NOT EXISTS sas_held (
     epoch INTEGER NOT NULL,
     commitment BLOB NOT NULL,
     at INTEGER NOT NULL,
+    names INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, peer, instance)
 );
 CREATE TABLE IF NOT EXISTS sas_warnings (

@@ -204,6 +204,9 @@ pub struct Held {
     pub commitment: Vec<u8>,
     /// When it was received (unix seconds).
     pub at: i64,
+    /// Whether it said which commitment it answers, if any: its sender names
+    /// the commitment it pairs with. A peer up to 0.2.1 doesn't.
+    pub names: bool,
 }
 
 /// What [`hold`] did.
@@ -227,6 +230,7 @@ pub fn hold(tx: &mut dyn Tx, held: &Held) -> Result<Holding, StorageError> {
         epoch_value(held.epoch)?,
         SqlValue::Blob(held.commitment.clone()),
         SqlValue::Integer(held.at),
+        SqlValue::Integer(held.names.into()),
         t(&held.group_id),
         t(&held.peer),
         t(&held.instance),
@@ -234,7 +238,7 @@ pub fn hold(tx: &mut dyn Tx, held: &Held) -> Result<Holding, StorageError> {
     // Updated in place: the row keeps its rowid, by which rows of one second
     // are ordered.
     let replaced = tx.execute(
-        "UPDATE sas_held SET epoch = ?, commitment = ?, at = ? \
+        "UPDATE sas_held SET epoch = ?, commitment = ?, at = ?, names = ? \
          WHERE group_id = ? AND peer = ? AND instance = ?",
         &row,
     )?;
@@ -251,8 +255,8 @@ pub fn hold(tx: &mut dyn Tx, held: &Held) -> Result<Holding, StorageError> {
         return Ok(Holding::Full);
     }
     tx.execute(
-        "INSERT INTO sas_held (epoch, commitment, at, group_id, peer, instance) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO sas_held (epoch, commitment, at, names, group_id, peer, instance) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
         &row,
     )?;
     Ok(Holding::New)
@@ -270,7 +274,7 @@ pub fn held(
     epoch: u64,
 ) -> Result<Vec<Held>, StorageError> {
     let rows = tx.query(
-        "SELECT instance, commitment, at FROM sas_held \
+        "SELECT instance, commitment, at, names FROM sas_held \
          WHERE group_id = ? AND peer = ? AND epoch = ? ORDER BY at, rowid",
         &[t(group_id), t(peer), epoch_value(epoch)?],
     )?;
@@ -283,6 +287,7 @@ pub fn held(
                 epoch,
                 commitment: blob(&r[1], "sas_held.commitment")?,
                 at: int(&r[2], "sas_held.at")?,
+                names: int(&r[3], "sas_held.names")? != 0,
             })
         })
         .collect()

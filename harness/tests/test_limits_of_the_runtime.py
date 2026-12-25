@@ -43,7 +43,7 @@ FILES = {
     ],
 }
 PREFIXES = ("FORK_", "SAS_", "VOTE_", "KNOCK_", "SILENT_")
-WIRE_NAMES = ("SAS_EVENTS", "SAS_COMMIT", "SAS_REVEAL", "SAS_CANCEL")
+WIRE_NAMES = ("SAS_EVENTS", "SAS_COMMIT", "SAS_PAIR", "SAS_REVEAL", "SAS_CANCEL")
 
 
 def runtimes_name(name: str) -> str:

@@ -858,6 +858,23 @@ def test_verify_an_unpaired_run_offers_the_mismatch(fake: Fake) -> None:
     assert fake.posts("/peer-started")
 
 
+def test_verify_offers_the_mismatch_after_a_run_the_other_side_never_named(fake: Fake) -> None:
+    """Their commitment came, but they never said which of ours it answers:
+    for the human that is a run that never paired (SPEC 11.3)."""
+    text = "If bob says they have started, your daemons don't see the same group."
+    ended = run_view("aborted", reason="timed_out", peer_instance="1" * 16, unpaired_text=text)
+    sas_routes(fake, ended)
+    result = fake.run("verify", GID, input="y\n")
+    assert result.exit_code == 6, result.output
+    assert text in result.stdout
+    assert fake.posts("/mismatch")[0] == (True, {"run": RUN})
+    # Kept, the group isn't one to start over in without asking first.
+    sas_routes(fake, ended)
+    result = fake.run("verify", GID, input="n\n")
+    assert result.exit_code == 1
+    assert "over another channel, such as a call, that you have both started" in result.stderr
+
+
 def test_verify_follows_a_restart_and_reports_warnings(fake: Fake) -> None:
     restarted = run_view("aborted", reason="epoch_changed", next="N" * 22)
     sas_routes(fake, restarted)

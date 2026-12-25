@@ -11,9 +11,23 @@ from typing import Any
 import pytest
 
 from agentconnect_harness.cluster import Node, advance_until
-from agentconnect_harness.limits import APP_HOLD_SECS, SAS_RUN_TIMEOUT_SECS
+from agentconnect_harness.limits import (
+    APP_HOLD_SECS,
+    SAS_RUN_TIMEOUT_SECS,
+    SAS_UNPAIRED_NOTICE_SECS,
+)
 
-from .test_sas_runs import act, committed, ended, last, moved_on, sent_out, start, view
+from .test_sas_runs import (
+    act,
+    committed,
+    ended,
+    last,
+    moved_on,
+    sent_out,
+    start,
+    verified,
+    view,
+)
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
@@ -207,44 +221,107 @@ async def test_a_commitment_is_too_old_after_a_long_stop(
     assert view(a, gid, run_a)["state"] == "waiting"
 
 
-async def test_a_commitment_the_relay_withheld_still_warns_after_a_restart(
-    group: GroupFixture, advance: Advance
-) -> None:
-    """The restart excuses nothing: a never got b's commitment, so b's reveal
-    is out of order, and b's run ends without a's."""
-    (a, b), gid = await group(2)
-    for node, peer in ((a, b), (b, a)):  # nothing older is on its way to a
-        await node.send(gid, {"text": "before"})
-        await peer.wait_texts(gid, 1)
-    sent: list[Frame] = []
-    withheld: list[str] = []
-    collecting = True
+class Withheld:
+    """The relay never hands ``to`` what ``sender`` sends while this is
+    ``on``: not now, and not when it delivers again."""
 
-    def see(frame: Frame) -> list[Frame]:
+    def __init__(self, sender: Node, to: Node) -> None:
+        self.on = True
+        self.sent: list[Frame] = []
+        self._kept: list[str] = []
+        sender.proxy.client_filters.append(self._see)
+        to.proxy.server_filters.append(self._withhold)
+
+    def _see(self, frame: Frame) -> list[Frame]:
         if (frame.get("env") or {}).get("kind") == "application":
-            sent.append(frame)
+            self.sent.append(frame)
         return [frame]
 
-    def withhold(frame: Frame) -> list[Frame]:
+    def _withhold(self, frame: Frame) -> list[Frame]:
         env = frame.get("env") or {}
         if frame.get("t") != "deliver" or env.get("kind") != "application":
             return [frame]
         this = json.dumps(env, sort_keys=True)
-        if collecting:
-            withheld.append(this)
-        return [] if this in withheld else [frame]
+        if self.on:
+            self._kept.append(this)
+        return [] if this in self._kept else [frame]
 
-    b.proxy.client_filters.append(see)
-    a.proxy.server_filters.append(withhold)
+    def count(self) -> int:
+        """How many messages were withheld so far."""
+        return len(self._kept)
+
+
+async def nothing_on_its_way(node: Node, peer: Node, gid: str) -> None:
+    """Nothing older is on its way between the two."""
+    for a, b in ((node, peer), (peer, node)):
+        await a.send(gid, {"text": "before"})
+        await b.wait_texts(gid, 1)
+
+
+@pytest.mark.parametrize("said", ["", "a", "b", "ab"], ids=["nobody", "a", "b", "both"])
+async def test_a_commitment_the_relay_withheld_still_warns_after_a_restart(
+    group: GroupFixture, advance: Advance, said: str
+) -> None:
+    """The restart excuses nothing: a never got b's commitment, so it can't
+    name it, and b reveals nothing. For both humans the runs don't pair, and
+    each side whose human says that the other has started counts a warning."""
+    (a, b), gid = await group(2)
+    await nothing_on_its_way(a, b, gid)
+    relay = Withheld(b, a)
     run_b = await started(b, gid, a)
-    await b.wait(lambda: bool(sent) and len(withheld) >= len(sent))
-    collecting = False
+    await b.wait(lambda: bool(relay.sent) and relay.count() >= len(relay.sent))
+    relay.on = False
     await a.restart()
     await a.connected()
     assert not a.human_events(gid, "sas_requested")
     run_a = await started(a, gid, b)
-    seen = await ended(a, gid, run_a)
-    assert (seen["reason"], seen["warnings"]) == ("out_of_order", 1)
-    await advance(SAS_RUN_TIMEOUT_SECS + 1)
-    seen = await ended(b, gid, run_b)
-    assert (seen["reason"], seen["warnings"]) == ("timed_out", 1)
+    await b.wait(lambda: view(b, gid, run_b)["state"] == "exchanging")
+    # b's commitment and its naming of a's; a reveal would be the third.
+    await b.wait(lambda: len(relay.sent) >= 2)
+    for node in (a, b, a):
+        await node.idle()
+    await advance(SAS_UNPAIRED_NOTICE_SECS + 1)
+    runs = (("a", a, run_a), ("b", b, run_b))
+    for name, node, run_id in runs:
+        await node.wait(lambda n=node, r=run_id: view(n, gid, r)["unpaired"])
+        assert "Treat this as different codes" in view(node, gid, run_id)["unpaired_text"]
+        if name in said:
+            await act(node, gid, run_id, "peer-started")
+    assert len(relay.sent) == 2
+    await advance(SAS_RUN_TIMEOUT_SECS)
+    for name, node, run_id in runs:
+        seen = await ended(node, gid, run_id)
+        warned = name in said
+        assert (seen["reason"], seen["warning"], seen["warnings"]) == ("timed_out", warned, warned)
+        assert "Treat this as different codes" in seen["unpaired_text"]
+        assert seen.get("sas") is None
+        assert verified(node, gid) == set()
+
+
+async def test_stalled_runs_count_nothing_against_a_later_one(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """A relay that withholds b's commitment twice stalls both runs before a
+    reveal. That adds nothing to the count that stops comparisons, and the
+    next run gives both the same code."""
+    (a, b), gid = await group(2)
+    await nothing_on_its_way(a, b, gid)
+    relay = Withheld(b, a)
+    for _ in range(2):
+        relay.on = True
+        before = relay.count()
+        run_b = await started(b, gid, a)
+        await a.wait(lambda n=before: relay.count() > n)
+        relay.on = False
+        run_a = await started(a, gid, b)
+        await b.wait(lambda r=run_b: view(b, gid, r)["state"] == "exchanging")
+        for node in (b, a):
+            await node.idle()
+        await advance(SAS_RUN_TIMEOUT_SECS + 1)
+        for node, run_id in ((a, run_a), (b, run_b)):
+            seen = await ended(node, gid, run_id)
+            assert (seen["reason"], seen["warnings"]) == ("timed_out", 0)
+        for node in (a, b, a):
+            await node.idle()
+    run_b = await sent_out(b, gid, a)
+    await both_done(gid, (a, await started(a, gid, b)), (b, run_b))

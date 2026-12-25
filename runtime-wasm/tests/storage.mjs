@@ -20,7 +20,7 @@ let n = 0;
 const fresh = () => `storage-test-${n++}`;
 
 // The daemon database's schema version (`SCHEMA_VERSION`, TESTING.md).
-const version = 5;
+const version = 6;
 assert.deepEqual(JSON.parse(await wasm.storageMemory(fresh())), {
   version,
   kept: true,

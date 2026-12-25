@@ -20,8 +20,10 @@ use crate::platform::{SqlValue, Storage, StorageError, Tx};
 pub const SCHEMA: &str = include_str!("schema.sql");
 
 /// The version this code leaves a file at. Version 5 added `sas_held`, which
-/// [`SCHEMA`] makes in an older file: there is nothing to migrate.
-pub const SCHEMA_VERSION: i64 = 5;
+/// [`SCHEMA`] makes in an older file: there is nothing to migrate. Version 6
+/// added its column `names`: a commitment held before is taken as one of a
+/// peer that names none.
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// The first version of 0.2.0. A lower one is a database of 0.1.x
 /// ([`refuse_retired`]).
@@ -144,6 +146,7 @@ pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
     )?;
     add_columns(db, "approvals", &[("instance_id", "TEXT")])?;
     add_columns(db, "feed", &[("at", "INTEGER NOT NULL DEFAULT 0")])?;
+    add_columns(db, "sas_held", &[("names", "INTEGER NOT NULL DEFAULT 0")])?;
     // Handled-id keys were bare ids before they were namespaced: an old
     // row can't be migrated and, being peer-chosen, could equal a new key
     // and hide a delivery; so old rows are cleared, once.

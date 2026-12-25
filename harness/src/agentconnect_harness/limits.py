@@ -35,6 +35,7 @@ SILENT_AFTER_SECS = 86_400
 SAS_COMMIT = "control.sas_commit"
 SAS_REVEAL = "control.sas_reveal"
 SAS_CANCEL = "control.sas_cancel"
+SAS_PAIR = "control.sas_pair"
 SAS_EVENTS = (
     "sas_aborted",
     "sas_code",
@@ -88,7 +89,7 @@ RELAY_CODES = (
 )
 
 # store/schema.rs
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # api_server
 EVICT_AFTER_MS = 500

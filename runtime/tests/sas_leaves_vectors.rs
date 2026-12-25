@@ -24,7 +24,9 @@ fn hex(bytes: &[u8]) -> String {
 fn the_limits_and_texts_are_the_pythons() {
     let v = vectors();
     let c = &v["constants"];
-    assert_eq!(c["kinds"], json!(SAS_KINDS));
+    // `control.sas_pair` is newer than the recording.
+    assert_eq!(c["kinds"], json!(SAS_KINDS[..3]));
+    assert_eq!(SAS_KINDS[3], "control.sas_pair");
     assert_eq!(c["run_timeout_secs"], sas::RUN_TIMEOUT_SECS);
     assert_eq!(c["held_ttl_secs"], sas::HELD_TTL_SECS);
     assert_eq!(c["unpaired_notice_secs"], sas::UNPAIRED_NOTICE_SECS);

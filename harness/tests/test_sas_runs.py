@@ -28,6 +28,7 @@ from agentconnect_harness.limits import (
     SAS_COMMIT,
     SAS_ENDED_KEEP_SECS,
     SAS_EVENTS,
+    SAS_PAIR,
     SAS_REVEAL,
     SAS_RUN_TIMEOUT_SECS,
     SAS_SAME_WINDOW_SECS,
@@ -43,7 +44,7 @@ Advance = Callable[[float], Awaitable[None]]
 Proxy = Callable[[Node], RelayProxy]
 ENDED = ("done", "aborted")
 #: The kinds of a run's messages.
-SAS_KINDS = {SAS_COMMIT, SAS_REVEAL, SAS_CANCEL}
+SAS_KINDS = {SAS_COMMIT, SAS_PAIR, SAS_REVEAL, SAS_CANCEL}
 
 
 async def moved_on(nodes: list[Node], gid: str, epoch: int) -> None:
@@ -379,6 +380,74 @@ async def test_a_run_started_after_a_cancel_waits_and_then_finishes(group: Group
     run_a = await sent_out(a, gid, b)
     assert view(a, gid, run_a)["state"] == "waiting"
     run_b = str((await start(b, gid, a.me))["run"])
+    seen = [await ended(n, gid, r) for n, r in ((a, run_a), (b, run_b))]
+    assert [(v["state"], v["reason"], v["warnings"]) for v in seen] == [("done", None, 0)] * 2
+    assert seen[0]["sas"] == seen[1]["sas"]
+
+
+async def test_a_cancel_after_the_relay_took_the_answer_warns_nobody(
+    group: GroupFixture,
+) -> None:
+    """b starts before a's cancel arrives, and the relay has taken b's
+    commitment by the time b handles the cancel. b has revealed nothing: a's
+    run never said that it is paired with b's commitment. So neither side is
+    warned, and started again they show the same code."""
+    (a, b), gid = await group(2)
+    run_a = await sent_out(a, gid, b)
+    held = Held(b)
+    await act(a, gid, run_a, "cancel")
+    await a.idle()
+    run_b = str((await start(b, gid, a.me))["run"])
+    await b.wait(lambda: held.answered("accepted"))
+    accepted = [f for f in held.frames if f.get("t") == "accepted"]
+    held.frames[:] = [f for f in held.frames if f.get("t") != "accepted"]
+    for frame in accepted:
+        await b.proxy.inject(frame)
+    await b.idle()
+    assert view(b, gid, run_b)["state"] == "exchanging"
+    await held.release()
+    gone = await ended(b, gid, run_b)
+    assert (gone["reason"], gone["warning"], gone["warnings"]) == ("peer_cancelled", False, 0)
+    await b.idle()
+    await b.send(gid, {"text": "sent after what the run sent"})
+    await a.wait_texts(gid, 1)
+    run_a = await sent_out(a, gid, b)
+    run_b = str((await start(b, gid, a.me))["run"])
+    seen = [await ended(n, gid, r) for n, r in ((a, run_a), (b, run_b))]
+    assert [(v["state"], v["reason"], v["warnings"]) for v in seen] == [("done", None, 0)] * 2
+    assert seen[0]["sas"] == seen[1]["sas"]
+
+
+@pytest.mark.parametrize("then", ["b starts", "a cancels, b starts", "a cancels and starts"])
+async def test_a_cancel_and_a_new_start_at_once_warn_nobody(group: GroupFixture, then: str) -> None:
+    """a gives up and starts again while b starts, so b answers a run that is
+    over. a's new run doesn't take that answer for its own and waits, and
+    whatever the humans do next, both get the same code with no warning."""
+    (a, b), gid = await group(2)
+    run_a = await sent_out(a, gid, b)
+    held = Held(b)
+    await act(a, gid, run_a, "cancel")
+    run_a = str((await start(a, gid, b.me))["run"])
+    await a.idle()
+    run_b = str((await start(b, gid, a.me))["run"])
+    await b.wait(lambda: held.answered("accepted"))
+    await held.release()
+    gone = await ended(b, gid, run_b)
+    assert (gone["reason"], gone["warning"], gone["warnings"]) == ("peer_cancelled", False, 0)
+    await b.idle()
+    await b.send(gid, {"text": "sent after what the run sent"})
+    await a.wait_texts(gid, 1)
+    assert view(a, gid, run_a)["state"] == "waiting"
+    if then != "b starts":
+        await act(a, gid, run_a, "cancel")
+        await a.idle()
+        await a.send(gid, {"text": "sent after the cancel"})
+        await b.wait_texts(gid, 1)
+    if then == "a cancels and starts":
+        run_a = await sent_out(a, gid, b)
+    run_b = str((await start(b, gid, a.me))["run"])
+    if then == "a cancels, b starts":
+        run_a = str((await start(a, gid, b.me))["run"])
     seen = [await ended(n, gid, r) for n, r in ((a, run_a), (b, run_b))]
     assert [(v["state"], v["reason"], v["warnings"]) for v in seen] == [("done", None, 0)] * 2
     assert seen[0]["sas"] == seen[1]["sas"]
