@@ -921,3 +921,76 @@ fn a_value_read_wrong_after_a_write_is_an_error() {
     }
     assert_eq!(wrong, 2, "one page is read wrong without an error");
 }
+
+/// The columns behind a long value can lie on its last page, too: a number
+/// there is read as 0 and a text as zero bytes, though nobody asked for the
+/// long one. Each row of these tables is read as it was written, or not.
+#[test]
+fn what_is_stored_behind_a_long_value_isnt_read_wrong() {
+    const PAGE: usize = 4096;
+    let tables = [
+        ("held", vec!["payload"]),
+        ("inbox", vec!["delivery"]),
+        ("knock_requests", vec!["knock"]),
+        ("listings", vec!["content", "published", "pending"]),
+        ("groups", vec!["policy"]),
+    ];
+    for (table, long) in tables {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(table);
+        let path = dir.path().join("daemon.sqlite3");
+        let s = SqlCipherStorage::create(&path, &k).unwrap();
+        crate::store::schema::prepare(&s).unwrap();
+        let info = format!("SELECT name, type FROM pragma_table_info('{table}')");
+        let columns = s.transaction(|tx| tx.query(&info, &[])).unwrap();
+        let (mut names, mut short, mut values) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, column) in columns.iter().enumerate() {
+            let [SqlValue::Text(name), SqlValue::Text(kind)] = &column[..] else {
+                panic!("{column:?}");
+            };
+            names.push(name.clone());
+            values.push(if long.contains(&name.as_str()) {
+                SqlValue::Text("x".repeat(9000))
+            } else {
+                short.push(name.clone());
+                match kind.as_str() {
+                    "INTEGER" => SqlValue::Integer(70_000 + i64::try_from(n).unwrap()),
+                    _ => SqlValue::Text(format!("value {n}")),
+                }
+            });
+        }
+        let marks = vec!["?"; names.len()].join(", ");
+        let insert = format!("INSERT INTO {table} VALUES ({marks})");
+        s.transaction(|tx| tx.execute(&insert, &values)).unwrap();
+        let asked = [
+            format!("SELECT {} FROM {table}", short.join(", ")),
+            format!("SELECT {} FROM {table}", names.join(", ")),
+        ];
+        let ask = |s: &SqlCipherStorage, sql: &str| s.transaction(|tx| tx.query(sql, &[]));
+        let right = asked.each_ref().map(|sql| ask(&s, sql).unwrap());
+        drop(s);
+        let bytes = std::fs::read(&path).unwrap();
+        // How often the database itself answers with something else.
+        let mut wrong = [0; 2];
+        for page in 1..bytes.len() / PAGE {
+            for (n, sql) in asked.iter().enumerate() {
+                std::fs::write(&path, &bytes).unwrap();
+                overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
+                let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+                    continue;
+                };
+                let answer = s.transaction(|tx| {
+                    let rows = tx.query(sql, &[])?;
+                    wrong[n] += usize::from(rows != right[n]);
+                    Ok(rows)
+                });
+                if let Ok(rows) = answer {
+                    assert!(rows == right[n], "{table}, page {page}");
+                } else {
+                    assert!(s.faults().outages() > 0, "{table}, page {page}");
+                }
+            }
+        }
+        assert!(wrong.iter().all(|n| *n > 0), "{table}: {wrong:?}");
+    }
+}

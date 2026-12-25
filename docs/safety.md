@@ -84,7 +84,7 @@ agent sends. For each message the policy makes one decision:
 | Decision | What happens |
 |---|---|
 | `deliver` | The adapter gets the message and the agent is triggered (`addressed_to_me: true`). |
-| `deliver_as_context` | The adapter gets the message with `addressed_to_me: false`: it wasn't for this member (SPEC [§9.3](../SPEC.md#93-floor-control-and-triggering)), or it came after too many agent turns (the loop guard, [§10.3](../SPEC.md#103-loop-guard)). |
+| `deliver_as_context` | The adapter gets the message with `addressed_to_me: false`: it wasn't for this member (SPEC [§9.3](../SPEC.md#93-floor-control-and-triggering)), or it came after too many agent turns (the loop guard, [§10.3](../SPEC.md#103-loop-guard)), or the group's policy isn't known here (it couldn't be read at the join). |
 | `hold_for_approval` | The message waits until a human approves it (`require_approval`). |
 | `drop` | The message never reaches the adapter, or never leaves, and the audit log records why. |
 

@@ -601,6 +601,36 @@ mod tests {
         w.node.stop().await;
     }
 
+    /// The runtime's database fails once the core has built the Add, as it
+    /// does when what the transaction read turns out wrong: the request stays
+    /// approved, the commit no row holds is discarded, and the next try builds.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_add_the_runtimes_database_lost_is_built_again() {
+        let w = world("lost");
+        approved(&w, "r1", true, true);
+        let databases = w.node.databases().unwrap();
+        let gid = agentconnect_core::encoding::b64_decode(&w.group, "group_id").unwrap();
+        let pending = || {
+            let client = databases.client().lock().unwrap();
+            let group = client.load_group(&gid).unwrap().unwrap();
+            (group.has_pending_commit(), group.epoch())
+        };
+        let (_, epoch) = pending();
+        let faults = databases.store().faults();
+        faults.fail(agentconnect_core::commit_check::COMMIT, 11);
+        let lost = build_join_add(&w.node, &w.group, "r1").unwrap_err();
+        assert!(matches!(&lost, AddError::Failed(_)), "{lost:?}");
+        assert_eq!(pending(), (true, epoch), "the core built it");
+        faults.heal();
+        assert_eq!(status(&w, "r1"), "approving");
+        // As the outbox does before it builds a row's commit.
+        w.node.discard_unsent_commit(&w.group);
+        assert_eq!(pending(), (false, epoch));
+        build_join_add(&w.node, &w.group, "r1").unwrap();
+        assert_eq!(pending(), (true, epoch), "one Add, not two");
+        w.node.stop().await;
+    }
+
     /// A stored secret or invite row the Add can't be built on fails it
     /// alone; one of a group the core doesn't hold is the core's refusal.
     #[tokio::test(flavor = "current_thread")]

@@ -74,14 +74,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The group's view as `_refresh` takes it (members, roles, policy, the
     /// floor row, the creator): a refresh that fails leaves nothing of
     /// itself, and the group stays recorded.
-    fn refresh_joined(t: &InTx<'_, T, M>, group_id: &str) {
+    ///
+    /// # Errors
+    ///
+    /// A database couldn't work: recorded without its policy, the group would
+    /// have the agent act on messages that it should only see.
+    fn refresh_joined(t: &InTx<'_, T, M>, group_id: &str) -> Result<(), Failure> {
+        let outages = t.node.outages();
         let refreshed = t.step(|| super::groups::refresh_view_in(t, group_id));
-        if refreshed.is_err() {
+        if let Err(failure) = refreshed {
+            if t.node.outages() > outages {
+                return Err(failure);
+            }
             tracing::info!(
                 group = %crate::log::hid_str(Some(group_id)),
                 "joined_refresh_failed"
             );
         }
+        Ok(())
     }
 
     /// The core joined `group_id` through a Welcome whose bookkeeping never
@@ -108,7 +118,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 run_to_end(rejoined_unread(&host, group_id))
                     .unwrap_or_else(|| Err(GroupError::Failed("suspended".into())))
                     .map_err(|e| host.failure(group_id, e))?;
-                Self::refresh_joined(t, group_id);
+                Self::refresh_joined(t, group_id)?;
             }
             Node::mark_out_of_sync(t, group_id, WELCOME_FAILED, None, Vec::new())?;
         } else {
@@ -131,7 +141,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     Some(WELCOME_FAILED),
                 )
             })?;
-            Self::refresh_joined(t, group_id);
+            Self::refresh_joined(t, group_id)?;
             let data = Json::Object(vec![(
                 "reason".to_owned(),
                 Json::String(WELCOME_FAILED.to_owned()),

@@ -587,3 +587,17 @@ fn a_core_that_cant_be_read_records_no_empty_group() {
     assert_eq!(recorded(), known);
     assert_eq!(rows(&node, "SELECT status FROM joins"), json!([["joined"]]));
 }
+
+/// A joined group whose policy the core's database can't give now isn't
+/// recorded without one; a group that the core refuses to show still is.
+#[test]
+fn a_group_isnt_kept_without_the_policy_a_database_couldnt_give() {
+    let (_dir, node, group) = node();
+    let refresh = |group: &str| node.transact(None, |t| Node::refresh_joined(t, group));
+    let databases = node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    refresh(&group).unwrap_err();
+    databases.core_faults().heal();
+    refresh(&group).unwrap();
+    refresh("AAAAAAAAAAAAAAAAAAAAAA").unwrap();
+}
