@@ -397,18 +397,21 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         // id comes from it, and it isn't part of the event.
         let cause = format!("outbox/{}", row.seq);
         let mut data = json_object! {"intent": json_of(kind), "code": code};
+        // Whether the removal can't have landed: no commit was ever made for
+        // it, and the group's state here is current.
+        let known = removal && !truthy(row.payload.get(COMMIT_DROPPED)) && host.in_sync(group_id);
         if still_there == Some(true)
+            && known
             && let Some(identity) = undone.and_then(|i| i.get("identity"))
             && let Json::Object(members) = &mut data
         {
             // Nobody asked for this removal: the human hears whom it left in
-            // the group.
+            // the group, and so does the agent.
             members.push(("still_member".into(), identity.clone()));
         }
         host.emit(group_id, "commit_failed", Some(&cause), data)
             .await?;
         if removal && let Some(i) = intent {
-            let known = !truthy(row.payload.get(COMMIT_DROPPED)) && host.in_sync(group_id);
             let data = removal_failed_data(group_id, i, code, known, &cause);
             host.emit(group_id, "removal_failed", Some(&cause), data)
                 .await?;

@@ -220,6 +220,47 @@ async def test_a_removal_the_relay_only_says_failed_has_an_unknown_outcome(
     await advance_until(advance, 30, lambda: bool(a.human_events(gid, "removal_failed")))
     (told,) = a.human_events(gid, "removal_failed")
     assert (told["identity"], told["outcome"]) == (c.me, "unknown")
+    assert told.get("instances") == ([c.instance_id] if named else None)
+
+
+@pytest.mark.parametrize("code", ["bad_request", "not_member", "internal", "epoch_conflict"])
+async def test_an_undone_join_the_relay_only_says_failed_names_no_member_to_the_agent(
+    cluster: Cluster, group: GroupFixture, advance: Advance, code: str
+) -> None:
+    """The inviter takes a joiner out again whose invite was revoked. The relay
+    hands that commit on, keeps the inviter's own copy back and answers with an
+    error. The joiner is gone, so nobody is told that it is still a member."""
+    (a, b), gid = await group(2)
+    joiner = await cluster.node("joiner")
+    refused: list[str] = []
+
+    def refuse_the_welcome(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "send" or env.get("kind") != "welcome_wrapped":
+            return [frame]
+        refused.append(env["msg_id"])
+        a.proxy._forged.append({"t": "error", "msg_id": env["msg_id"], "code": "internal"})
+        return []
+
+    a.proxy.client_filters.append(refuse_the_welcome)
+    invite = await a.create_invite(gid, ttl_secs=86_400)
+    await joiner.accept_invite(invite["url"])
+    await a.wait(lambda: bool(refused))
+    await b.wait(lambda: joiner.me in {m["identity"] for m in info(b, gid)["members"]})
+    refuse_landed(a, code)
+    await a.api("DELETE", f"/v0/invites/{invite['invite_id']}")
+    await advance_until(
+        advance, 2, lambda: joiner.me not in {m["identity"] for m in info(b, gid)["members"]}
+    )
+    await advance_until(advance, 30, lambda: bool(a.human_events(gid, "removal_failed")))
+    (told,) = a.human_events(gid, "removal_failed")
+    assert (told["identity"], told["instances"]) == (joiner.me, [joiner.instance_id])
+    assert told["outcome"] == "unknown"
+    for scope in ("human", "agent"):
+        page = await a.api("GET", "/v0/events", scope=scope)
+        failed = [e["data"] for e in page["events"] if e["type"] == "commit_failed"]
+        (undo,) = [d for d in failed if d["intent"] == "remove_instances"]
+        assert undo == {"intent": "remove_instances", "code": told["code"]}, scope
 
 
 HUMANS_EVENTS = {"group_rejoined", "removal_failed", "roles_held"}
