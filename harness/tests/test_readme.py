@@ -230,9 +230,20 @@ def signal_state(pid: int) -> str:
 async def ended(proc: asyncio.subprocess.Process, within: float = WAIT) -> str:
     """What the interrupted process wrote to stderr, once it has ended. One that
     hasn't within the limit fails the test and says why: how it handles its
-    signals, its output so far, and its stack."""
+    signals, its output so far, and its stack.
+
+    Python can miss a Ctrl+C: ``asyncio.run`` sets no wake-up descriptor for its
+    SIGINT handler, so a signal between Python's last check and the event loop's
+    wait is noted, and nothing ends the wait. In a terminal one presses it again.
+    Here the process is stopped and continued halfway through, which only ends
+    the wait: a second SIGINT would also end an agent that lost the first one."""
     outputs = asyncio.ensure_future(proc.communicate())
-    if not (await asyncio.wait({outputs}, timeout=within))[0]:
+    done, _ = await asyncio.wait({outputs}, timeout=within / 2)
+    if not done:
+        proc.send_signal(signal.SIGSTOP)
+        proc.send_signal(signal.SIGCONT)
+        done, _ = await asyncio.wait({outputs}, timeout=within / 2)
+    if not done:
         signals = signal_state(proc.pid)
         proc.send_signal(signal.SIGABRT)  # faulthandler writes the stack to stderr
         out, err = await asyncio.wait_for(outputs, WAIT)
