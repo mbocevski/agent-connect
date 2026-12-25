@@ -389,6 +389,38 @@ async fn a_knock_whose_key_package_ends_too_soon_is_told_by_name() {
     assert!(told.contains("key_package_expiring"), "{told}");
 }
 
+/// Nothing in the agent's status moves as a knock is approved into its hidden
+/// group while the relay can't be reached, nor as the approval is given up
+/// and that group goes, its queued rows left.
+#[tokio::test]
+async fn an_approval_and_its_end_dont_move_the_agents_counts() {
+    use crate::node::api::Caller;
+
+    let w = world(&["alice"]);
+    let bob = w.knocker("bob");
+    let proof = crate::tokens::HumanDigest::for_tests("human token");
+    let queued = || {
+        let human = Caller::Human(proof.admit("human token").unwrap());
+        [Caller::Agent, human].map(|caller| {
+            let status = Value::from(&w.node.status(&caller).unwrap());
+            status["outbox_queued"].as_i64().unwrap()
+        })
+    };
+    let [agent, human] = queued();
+    w.pinned("pinned", 5, &[&bob.identity]);
+    w.knock(&w.doors[0], &bob, None).await;
+    assert_eq!(w.knocks("status"), ["approving"]);
+    assert_eq!(queued(), [agent, human + 2], "its group and its Add");
+
+    w.clock.advance(Duration::from_hours(8 * 24));
+    w.pass().await;
+    assert_eq!(w.knocks("status"), ["failed"]);
+    let left = "SELECT kind FROM outbox WHERE state = 'queued' AND group_id NOT IN \
+                (SELECT group_id FROM groups)";
+    assert_eq!(w.texts(left), ["commit"], "it outlives its group");
+    assert_eq!(queued(), [agent, human + 2]);
+}
+
 /// A knock waiting for its owner domain's fetch is decided by an
 /// introduction that arrived meanwhile, ahead of the domain rule.
 #[tokio::test]

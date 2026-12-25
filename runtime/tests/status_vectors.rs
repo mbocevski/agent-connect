@@ -2,11 +2,13 @@
 //! does (`runtime-status.json`): for the human and for the agent, on seeded
 //! copies of the data-directory fixture. Python's status expires what is due
 //! before it counts; this count reads with the same rules and writes
-//! nothing, so the answers are the same either way. What the node's status
+//! nothing, so the answers are the same either way. The agent's counts leave
+//! out a group that is gone, which Python's had. What the node's status
 //! writes first is checked against the vectors' `after` on the node.
 
 use std::path::{Path, PathBuf};
 
+use agentconnect_runtime::approvals::APPROVAL_TIMEOUT_SECS;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::node::api::status::{Facts, Scope, status};
 use agentconnect_runtime::platform::{
@@ -37,6 +39,40 @@ fn seed(tx: &mut dyn Tx, statements: &Value) {
     }
 }
 
+/// What the recorded agent's answer counts and this runtime's doesn't: the
+/// rows of a group that is gone, and those of none that aren't a frame. By
+/// count, for the counts these rows are in.
+fn not_the_agents(tx: &dyn Tx, now: i64) -> [(&'static str, i64); 3] {
+    let gone = "(group_id IS NOT NULL AND group_id NOT IN (SELECT group_id FROM groups))";
+    let live = now - APPROVAL_TIMEOUT_SECS;
+    [
+        (
+            "outbox_queued",
+            format!(
+                "outbox WHERE state = 'queued' AND ({gone} OR (group_id IS NULL AND \
+                 json_extract(payload, '$.frame') IS NULL))"
+            ),
+        ),
+        (
+            "inbox_pending",
+            format!("inbox WHERE state = 'pending' AND ({gone} OR group_id IS NULL)"),
+        ),
+        (
+            "pending_approvals",
+            format!("approvals WHERE status = 'pending' AND received_at >= {live} AND {gone}"),
+        ),
+    ]
+    .map(|(count, rows)| {
+        let counted = tx
+            .query(&format!("SELECT COUNT(*) FROM {rows}"), &[])
+            .unwrap();
+        match counted[0][0] {
+            SqlValue::Integer(n) => (count, n),
+            ref other => panic!("a count: {other:?}"),
+        }
+    })
+}
+
 #[test]
 fn the_status_is_the_pythons_for_the_human_and_the_agent() {
     let vectors: Value =
@@ -49,6 +85,7 @@ fn the_status_is_the_pythons_for_the_human_and_the_agent() {
     )
     .unwrap();
     let cases = vectors["cases"].as_array().unwrap();
+    let mut left_out = [0; 3];
     for (c, case) in cases.iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         for f in ["mls.sqlite3", "daemon.sqlite3"] {
@@ -78,10 +115,21 @@ fn the_status_is_the_pythons_for_the_human_and_the_agent() {
         };
         for (scope, key) in [(Scope::Human, "human"), (Scope::Agent, "agent")] {
             let got = store.transaction(|tx| status(tx, &facts, scope)).unwrap();
-            assert_eq!(Value::from(&got), case[key], "case {c}, {key}");
+            let mut want = case[key].clone();
+            if scope == Scope::Agent {
+                let less = store
+                    .transaction(|tx| Ok(not_the_agents(&*tx, facts.now)))
+                    .unwrap();
+                for (i, (count, rows)) in less.into_iter().enumerate() {
+                    want[count] = (want[count].as_i64().unwrap() - rows).into();
+                    left_out[i] += rows;
+                }
+            }
+            assert_eq!(Value::from(&got), want, "case {c}, {key}");
         }
     }
     assert!(cases.len() > 40, "the generator's cases");
+    assert!(left_out.iter().all(|rows| *rows > 0), "{left_out:?}");
 }
 
 /// What the agent must never count, planted: a group hidden from it and a

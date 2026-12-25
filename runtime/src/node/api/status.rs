@@ -11,8 +11,11 @@
 //!
 //! [`Node::status`]: crate::node::Node::status
 //!
-//! For the agent, nothing counts a group hidden from it: an approved knock's
-//! group before the knocker is in, and the restricted tier's groups. Its
+//! For the agent, nothing counts a group hidden from it (an approved knock's
+//! group before the knocker is in, and the restricted tier's groups), or one
+//! that is gone. A queued frame names its group, if any, in its payload: the
+//! agent's count has it only if that group is one it sees, or if it is a
+//! first join or a knock (`FrameKind`). Its
 //! `held_messages` counts its own held sends in the groups it sees, never a
 //! peer's message (SPEC 10.2), and its `pending_approvals` the join requests
 //! only: the agent doesn't learn of incoming knocks.
@@ -22,9 +25,11 @@ use std::collections::HashSet;
 use crate::approvals::join_request_lapsed;
 use crate::delivery_queue::ADAPTER_NAME;
 use crate::held::held_shown;
+use crate::invites::REJOIN_KEY;
 use crate::knocks::owner::knock_lapsed;
+use crate::limits::MAX_DEPTH;
 use crate::platform::{StorageError, Tx};
-use crate::pyjson::Json;
+use crate::pyjson::{self, Json};
 use crate::store::{groups, held, inbox, invites, knocks, kv, outbox, queue};
 
 use super::super::events::{flags, hidden};
@@ -77,17 +82,13 @@ pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, Stor
     let agent = scope == Scope::Agent;
     let now = facts.now;
     let all = groups::all(tx)?;
-    // The groups hidden from the agent, of those with a row: a request or a
-    // queued row of a group with none is still counted (`Engine.status`).
-    let unseen: HashSet<&str> = if agent {
-        all.iter()
-            .filter(|g| hidden(Some((g.hidden, g.tier))))
-            .map(|g| g.group_id.as_str())
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    let counted = |group: Option<&str>| group.is_none_or(|g| !unseen.contains(g));
+    // The agent's are the groups it sees; one with no row is hidden from it.
+    let visible: HashSet<&str> = all
+        .iter()
+        .filter(|g| !hidden(Some((g.hidden, g.tier))))
+        .map(|g| g.group_id.as_str())
+        .collect();
+    let counted = |group: Option<&str>| !agent || group.is_some_and(|g| visible.contains(g));
     let shown: Vec<_> = all.iter().filter(|g| counted(Some(&g.group_id))).collect();
     let joins = invites::approvals(tx, "pending")?
         .into_iter()
@@ -101,10 +102,19 @@ pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, Stor
             .filter(|r| !knock_lapsed(now, r.lapses_at))
             .count()
     };
-    let queued = outbox::in_state(tx, "queued")?
-        .into_iter()
-        .filter(|r| counted(r.group_id.as_deref()))
-        .count();
+    let mut queued = 0;
+    for r in outbox::in_state(tx, "queued")? {
+        let has = match r.group_id.as_deref() {
+            _ if !agent => true,
+            None if r.kind == "frame" => match frame_group(tx, &r.payload)? {
+                FrameGroup::Of(group) => counted(Some(&group)),
+                FrameGroup::NoneYet => true,
+                FrameGroup::Unknown => false,
+            },
+            group => counted(group),
+        };
+        queued += usize::from(has);
+    }
     let waiting = inbox::pending(tx, None, None, None, 0)?
         .into_iter()
         .filter(|r| counted(r.group_id.as_deref()))
@@ -121,13 +131,11 @@ pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, Stor
             held_count += 1;
         }
     }
-    // What an MCP session left in a queue nothing here serves: for the
-    // agent, in a group it sees (a group with no row is hidden).
+    // What an MCP session left in a queue nothing here serves.
     let mut unread = 0;
     if !facts.serves_queue {
         for (group, messages) in queue::counts(tx, ADAPTER_NAME)? {
-            let flags = group.map_or(Ok(None), |g| flags(tx, &g))?;
-            if !agent || !hidden(flags) {
+            if counted(group.as_deref()) {
                 unread += messages;
             }
         }
@@ -214,3 +222,90 @@ pub fn offline(tx: &dyn Tx, now: i64, connected: bool) -> Result<Json, StorageEr
         ("warning".into(), warning.map_or(Json::Null, Json::String)),
     ]))
 }
+
+/// A request to the relay that is queued as a frame, by its `t`: every
+/// client frame of SPEC 8.2 but `auth` and `ack`, which are never queued. A
+/// kind that is none of these isn't in the agent's count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    Send,
+    GroupCreate,
+    GroupDelete,
+    InviteConsume,
+    Join,
+    Knock,
+}
+
+impl FrameKind {
+    fn of(t: &str) -> Option<Self> {
+        Some(match t {
+            "send" => Self::Send,
+            "group.create" => Self::GroupCreate,
+            "group.delete" => Self::GroupDelete,
+            "invite.consume" => Self::InviteConsume,
+            "join" => Self::Join,
+            "knock" => Self::Knock,
+            _ => return None,
+        })
+    }
+}
+
+/// The group a queued frame belongs to.
+enum FrameGroup {
+    /// This one.
+    Of(String),
+    /// None here yet: a first join, or a knock.
+    NoneYet,
+    /// It can't be told.
+    Unknown,
+}
+
+/// The group of the frame in a queued row's `payload`: the one place that
+/// maps each kind of frame to it.
+fn frame_group(tx: &dyn Tx, payload: &Json) -> Result<FrameGroup, StorageError> {
+    let text = |of: Option<&Json>, key: &str| match of.and_then(|o| o.get(key)) {
+        Some(Json::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let frame = payload.get("frame");
+    let Some(kind) = text(frame, "t").and_then(|t| FrameKind::of(&t)) else {
+        return Ok(FrameGroup::Unknown);
+    };
+    let group = match kind {
+        FrameKind::GroupCreate | FrameKind::GroupDelete => text(frame, "group_id"),
+        FrameKind::Send => text(frame.and_then(|f| f.get("env")), "group_id"),
+        FrameKind::InviteConsume => match text(frame, "invite_id") {
+            Some(id) => invites::invite(tx, &id)?.map(|invite| invite.group_id),
+            None => None,
+        },
+        FrameKind::Join => match text(frame, "invite_id") {
+            Some(id) => return Ok(join_group(tx, &id)?.unwrap_or(FrameGroup::Unknown)),
+            None => None,
+        },
+        FrameKind::Knock => return Ok(FrameGroup::NoneYet),
+    };
+    Ok(group.map_or(FrameGroup::Unknown, FrameGroup::Of))
+}
+
+/// The group of the join through `invite_id`; `None` for one that isn't
+/// kept. Once its Welcome came, the join has its group, and what it was to
+/// rejoin is forgotten, though its request may still wait for its answer.
+fn join_group(tx: &dyn Tx, invite_id: &str) -> Result<Option<FrameGroup>, StorageError> {
+    let Some((_, joined)) = invites::join_status(tx, invite_id)? else {
+        return Ok(None);
+    };
+    if let Some(group) = joined {
+        return Ok(Some(FrameGroup::Of(group)));
+    }
+    let Some(target) = kv::get(tx, &format!("{REJOIN_KEY}/{invite_id}"))? else {
+        return Ok(Some(FrameGroup::NoneYet));
+    };
+    let target = pyjson::loads(target.as_bytes(), MAX_DEPTH).ok();
+    Ok(match target.as_ref().and_then(|t| t.get("group_id")) {
+        Some(Json::String(group)) => Some(FrameGroup::Of(group.clone())),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests;
