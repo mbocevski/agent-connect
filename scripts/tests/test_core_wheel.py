@@ -56,15 +56,14 @@ def test_every_attempt_builds_the_same_thing() -> None:
 
 
 def test_maturin_runs_only_in_the_attempt_and_nothing_else_is_mounted_into_it() -> None:
-    """The workspace at its own path and the tmpfs HOME, and nothing else: no
-    other volume, env file or curl configuration."""
+    """The workspace at its own path, which holds HOME, and nothing else: no
+    other volume, tmpfs, env file or curl configuration."""
     assert "uses:" not in ATTEMPT
     assert "continue-on-error" not in ATTEMPT
     run = ATTEMPT.split("docker run ", 1)[1].split("||", 1)[0]
     mounts = re.findall(r"(?:^|\s)(-v|--volume|--mount|--env-file|--tmpfs)\s+(\S+)", run)
     assert mounts == [
         ("-v", '"$GITHUB_WORKSPACE:$GITHUB_WORKSPACE"'),
-        ("--tmpfs", '"${home}:exec"'),
     ]
     assert "CURL_HOME" not in run
 
