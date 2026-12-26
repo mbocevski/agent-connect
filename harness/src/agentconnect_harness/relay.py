@@ -1,7 +1,7 @@
 """The real relay binary, run on a random loopback port with a temp database.
 
-The binary is built once per session (:mod:`agentconnect_harness.binaries`;
-a no-op when it is up to date). ``AC_RELAY_BIN`` points at a prebuilt one.
+``just build-relay-dev`` builds the binary (:mod:`agentconnect_harness.binaries`).
+``AC_RELAY_BIN`` points at a prebuilt one.
 The relay uses the system clock: the harness controls daemon time only, so
 relay TTL behaviour stays covered by the relay's own Rust tests.
 """
@@ -25,7 +25,7 @@ READY_LINE = "relay listening"
 
 
 def relay_binary() -> Path:
-    """The relay binary, building it if missing or older than its sources
+    """The relay binary; an error if it is missing or older than its sources
     (:mod:`agentconnect_harness.binaries`)."""
     override = os.environ.get("AC_RELAY_BIN", "")
     if override:

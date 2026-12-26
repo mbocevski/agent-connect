@@ -1,8 +1,8 @@
 """The real directory binary on the in-memory store, for publish and
 withdraw scenarios (docs/discovery.md).
 
-Built like the relay (``cargo build -p agentconnect-directory``, a no-op
-when up to date; ``AC_DIRECTORY_BIN`` points at a prebuilt one). It runs on
+Built like the relay (``just build-relay-dev``; ``AC_DIRECTORY_BIN`` points at
+a prebuilt one). It runs on
 a random loopback port with ``AC_DIRECTORY_DB=memory:``, lists the harness
 relay, and pins one operator key derived from the run's seed. Listings in
 the harness claim no owner domain, so the directory's owner fetcher stays
@@ -29,7 +29,7 @@ READY_LINE = "directory listening"
 
 
 def directory_binary() -> Path:
-    """The directory binary, building it if missing or older than its
+    """The directory binary; an error if it is missing or older than its
     sources (:mod:`agentconnect_harness.binaries`)."""
     override = os.environ.get("AC_DIRECTORY_BIN", "")
     if override:
