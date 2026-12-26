@@ -827,6 +827,53 @@ fn a_broken_store_doesnt_take_up_another_file() {
     assert_eq!(read(&s, "good"), Ok(vec![vec![text("good")]]));
 }
 
+/// A newer runtime changed the file before a broken store opened it again: the
+/// store doesn't use a schema that it doesn't know.
+#[test]
+fn a_broken_store_doesnt_take_up_a_newer_schema() {
+    use crate::store::schema::SCHEMA_VERSION;
+
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("newer");
+    let (path, _) = two_tables(&dir, &k);
+    let s = SqlCipherStorage::open(&path, &k).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+    overwrite(&path, 0, &vec![0x5a; whole.len()]);
+    read(&s, "good").unwrap_err();
+    overwrite(&path, 0, &whole);
+
+    let newer = SqlCipherStorage::open(&path, &k).unwrap();
+    let set = |version: i64| {
+        let sql = format!("PRAGMA user_version = {version}");
+        newer.sql.lock().execute_batch(&sql).unwrap();
+    };
+    set(SCHEMA_VERSION + 1);
+    let before = s.faults().outages();
+    for _ in 0..2 {
+        let refused = read(&s, "good").unwrap_err();
+        assert!(
+            refused.to_string().contains("of another version"),
+            "{refused}"
+        );
+    }
+    assert_eq!(s.faults().outages(), before + 2, "a person hears of it");
+    set(SCHEMA_VERSION);
+    assert_eq!(read(&s, "good"), Ok(vec![vec![text("good")]]));
+}
+
+/// The file can fail again after a new connection's first read of it: that
+/// connection isn't used. Without its key, every read fails.
+#[test]
+fn a_connection_that_cant_be_set_up_isnt_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = two_tables(&dir, &key("set up"));
+    let conn =
+        agentconnect_core::db::open_connection(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    let failed = set_up_again(&conn).unwrap_err().to_string();
+    assert!(!failed.contains("of another version"), "{failed}");
+}
+
 /// A damaged page that continues a long value is read as zeros, and `SQLite`
 /// reports nothing. The store does: what it gives is what was written, or an
 /// error that counts as an outage. Other rows are read on the next try.

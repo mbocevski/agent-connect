@@ -1,12 +1,13 @@
 //! What a person hears of a database that can't work.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentconnect_core::commit_check::COMMIT;
 use serde_json::Value;
 
 use super::*;
+use crate::log::{Collector, Record};
 use crate::node::api::Caller;
 use crate::node::test_support::node_on;
 use crate::platform::{FakeClock, ManualTimer, NativeTransport, SqlValue};
@@ -174,6 +175,50 @@ fn the_event_waits_until_it_can_be_recorded() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, "daemon.sqlite3");
     assert_eq!(w.status(), []);
+}
+
+/// The log has the file, the problem in the runtime's own words and the number
+/// of failures, and nothing else: no path, and nothing that `SQLite` said.
+#[test]
+fn the_log_names_the_file_and_the_problem() {
+    let w = world();
+    w.core_fails_once(FULL);
+    let records = Arc::new(Mutex::new(Vec::<Record>::new()));
+    let kept = Arc::clone(&records);
+    let collector = Collector::new(tracing::Level::WARN, move |r| kept.lock().unwrap().push(r));
+    tracing::subscriber::with_default(collector, || {
+        w.node.tell_unusable();
+        w.node.tell_unusable();
+    });
+    let records = std::mem::take(&mut *records.lock().unwrap());
+    let told: Vec<_> = records
+        .into_iter()
+        .filter(|r| r.event == "database_unusable")
+        .map(|r| (r.level, r.fields))
+        .collect();
+    let fields = [
+        ("database", serde_json::json!("mls.sqlite3")),
+        ("problem", serde_json::json!("the disk is full")),
+        ("count", serde_json::json!(1)),
+    ]
+    .map(|(name, value)| (name.to_owned(), value));
+    assert_eq!(told, [(tracing::Level::WARN, fields.to_vec())]);
+}
+
+/// A call or a frame can come as the runtime stops, when its databases are
+/// closed already: the failure before says nothing of them any more.
+#[tokio::test]
+async fn a_stopped_runtime_blames_no_database() {
+    let w = world();
+    w.core_fails_once(FULL);
+    assert_eq!(w.node.unusable_now().len(), 1);
+    let file = ("database".to_owned(), Json::String("mls.sqlite3".into()));
+    assert_eq!(w.node.blamed()[0], file);
+    w.node.stop().await;
+    assert!(w.node.databases().is_none());
+    w.node.tell_unusable();
+    assert_eq!(w.node.unusable_now(), []);
+    assert_eq!(w.node.blamed(), []);
 }
 
 /// Every text is the runtime's own: a file's name and no path, in a sentence.

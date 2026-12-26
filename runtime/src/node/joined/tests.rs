@@ -630,3 +630,24 @@ fn a_core_that_cant_be_read_refuses_no_other_rejoin() {
     let epoch = rows(&node, "SELECT epoch FROM groups")[0][0].clone();
     assert_eq!(kept(), json!({"group_id": group, "joined_at": epoch}));
 }
+
+/// The runtime stops as a failed Welcome's group is looked up: nothing is
+/// known of it, and nothing can be recorded of it either, so the relay's next
+/// delivery finds it as it was.
+#[tokio::test]
+async fn a_stopped_runtime_records_no_joined_group() {
+    let (_dir, node, group) = node();
+    let gid = b64_decode(&group, "group_id").unwrap();
+    assert!(node.core_joined(&gid).unwrap().2.is_some());
+    node.stop().await;
+    let unknown = (String::new(), String::new(), None);
+    assert_eq!(node.core_joined(&gid).unwrap(), unknown);
+    node.fail_message(
+        &welcome("m-jw"),
+        &failure(),
+        None,
+        Some(&(group.clone(), None)),
+        true,
+    )
+    .unwrap_err();
+}
