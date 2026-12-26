@@ -52,6 +52,7 @@ pub mod invite;
 pub mod join;
 pub mod journal;
 pub mod knock;
+mod leaf_keys;
 pub mod ledger;
 pub mod listing;
 mod mls;

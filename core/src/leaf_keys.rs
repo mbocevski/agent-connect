@@ -1,0 +1,569 @@
+//! The private keys of the leaves a group may hold for this instance.
+//!
+//! An instance that fell out of sync can only come back with the private key
+//! of the leaf the group's tree holds for it. After an own commit the relay
+//! can leave it unsure which one that is: it can refuse a commit and deliver
+//! it, or accept one and deliver it to nobody. So the core keeps the key of
+//! each leaf an own commit replaced, and of the new leaf of each own commit
+//! that was dropped, until enough other members have shown that they are in a
+//! later epoch of this instance's view (ADR-014).
+//!
+//! OpenMLS has no public call for its key pairs. The current ones are read
+//! through the storage provider's own trait, those of a pending commit from
+//! the commit's serialised form. Both are the serialised form of OpenMLS's
+//! private types: the tests fail if an upgrade changes it.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::{self, Write};
+
+use openmls::group::{MlsGroup, StagedCommit};
+use openmls::prelude::LeafNode;
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _, VLBytes};
+use openmls_traits::OpenMlsProvider as _;
+use openmls_traits::storage::{CURRENT_VERSION, Entity, StorageProvider as _, traits};
+use openmls_traits::types::HpkePrivateKey;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::error::{Error, Result, storage};
+use crate::group::MemberInfo;
+use crate::provider::{Provider, Store};
+
+/// How many leaves a request to come back may name: every one there is a key
+/// for, the current one included.
+pub(crate) const MAX_LEAVES: usize = 256;
+
+/// How many old keys are kept at most, beside the current leaf's.
+const MAX_KEPT: usize = MAX_LEAVES - 1;
+
+/// The first byte of the stored form.
+const FORM: u8 = 1;
+
+const CORRUPT: &str = "corrupt leaf keys";
+
+#[derive(Serialize, Deserialize)]
+struct PublicPart {
+    key: VLBytes,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PrivatePart {
+    key: HpkePrivateKey,
+}
+
+/// OpenMLS's `EncryptionKeyPair`, by its serialised form.
+#[derive(Serialize, Deserialize)]
+struct Pair {
+    public_key: PublicPart,
+    private_key: PrivatePart,
+}
+
+impl Entity<CURRENT_VERSION> for Pair {}
+impl traits::HpkeKeyPair<CURRENT_VERSION> for Pair {}
+
+/// What a staged commit's serialised form is read for.
+#[derive(Deserialize)]
+struct Staged {
+    state: StagedState,
+}
+
+#[derive(Deserialize)]
+enum StagedState {
+    GroupMember(StagedKeys),
+}
+
+#[derive(Deserialize)]
+struct StagedKeys {
+    new_keypairs: Vec<Pair>,
+    new_leaf_keypair_option: Option<Pair>,
+}
+
+/// The private key of one leaf, named by the SHA-256 of the leaf's
+/// `encryption_key`.
+#[derive(Clone)]
+pub(crate) struct LeafKey {
+    pub hash: [u8; 32],
+    pub private: HpkePrivateKey,
+}
+
+impl fmt::Debug for LeafKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LeafKey")
+    }
+}
+
+/// The bytes of a leaf's `encryption_key`.
+pub(crate) fn public_of(leaf: &LeafNode) -> Result<Vec<u8>> {
+    let raw = leaf
+        .encryption_key()
+        .tls_serialize_detached()
+        .map_err(|_| Error::Internal("leaf key encoding"))?;
+    let key =
+        VLBytes::tls_deserialize_exact(&raw).map_err(|_| Error::Internal("leaf key encoding"))?;
+    Ok(key.as_slice().to_vec())
+}
+
+fn find(pairs: impl IntoIterator<Item = Pair>, leaf: &LeafNode) -> Result<LeafKey> {
+    let public = public_of(leaf)?;
+    pairs
+        .into_iter()
+        .find(|p| p.public_key.key.as_slice() == public)
+        .map(|p| LeafKey {
+            hash: Sha256::digest(&public).into(),
+            private: p.private_key.key,
+        })
+        .ok_or(Error::Internal("the leaf's private key is missing"))
+}
+
+/// The key of the leaf this instance has in `mls` now.
+pub(crate) fn current<S: Store>(provider: &Provider<S>, mls: &MlsGroup) -> Result<LeafKey> {
+    let leaf = mls
+        .own_leaf_node()
+        .ok_or(Error::Internal("own leaf missing"))?;
+    let pairs: Vec<Pair> = provider
+        .storage()
+        .encryption_epoch_key_pairs(mls.group_id(), &mls.epoch(), mls.own_leaf_index().u32())
+        .map_err(storage)?;
+    find(pairs, leaf)
+}
+
+/// Counts what is written to it.
+struct Count(usize);
+
+impl Write for Count {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `value` as JSON. Its size is counted first, so that the buffer never grows:
+/// growing would leave copies of the keys in it behind.
+fn exact_json<T: Serialize>(value: &T) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    let mut size = Count(0);
+    serde_json::to_writer(&mut size, value)?;
+    let mut json = Zeroizing::new(Vec::with_capacity(size.0));
+    serde_json::to_writer(&mut *json, value)?;
+    Ok(json)
+}
+
+/// The key of the leaf an own commit gives this instance; `None` if the
+/// commit has no update path, and so leaves the key as it is.
+pub(crate) fn of_commit(staged: &StagedCommit) -> Result<Option<LeafKey>> {
+    let Some(leaf) = staged.update_path_leaf_node() else {
+        return Ok(None);
+    };
+    let unread = |_| Error::Internal("staged commit encoding");
+    let read: Staged =
+        serde_json::from_slice(&exact_json(staged).map_err(unread)?).map_err(unread)?;
+    let StagedState::GroupMember(keys) = read.state;
+    find(
+        keys.new_keypairs
+            .into_iter()
+            .chain(keys.new_leaf_keypair_option),
+        leaf,
+    )
+    .map(Some)
+}
+
+/// A key kept for a leaf that this instance's view no longer has.
+struct Kept {
+    key: LeafKey,
+    /// The first epoch of this instance's view without the leaf: a member
+    /// heard there or later isn't on a branch that has it.
+    until: u64,
+    /// Whether the leaf was this instance's in its own view, not only the
+    /// new one of a commit that was dropped.
+    held: bool,
+}
+
+/// The latest epoch in which one other instance sealed something.
+struct Heard {
+    identity: String,
+    instance_id: u64,
+    epoch: u64,
+}
+
+/// A group's kept keys, oldest first, and who was heard since.
+#[derive(Default)]
+pub(crate) struct KeptKeys {
+    keys: Vec<Kept>,
+    heard: Vec<Heard>,
+}
+
+impl KeptKeys {
+    /// Keeps `key`, whose leaf isn't in this instance's view from epoch
+    /// `until` on. A key kept already stays as it is.
+    ///
+    /// With more than [`MAX_KEPT`], the oldest leaf this instance held stays,
+    /// since it is the last one the group was seen to have, and of the others
+    /// the newest.
+    pub fn keep(&mut self, key: LeafKey, until: u64, held: bool) {
+        if self.keys.iter().any(|k| k.key.hash == key.hash) {
+            return;
+        }
+        self.keys.push(Kept { key, until, held });
+        if self.keys.len() > MAX_KEPT {
+            let seen = self.keys.iter().position(|k| k.held);
+            self.keys.remove(usize::from(seen == Some(0)));
+        }
+    }
+
+    /// Notes that `member` sealed something in `epoch`; whether that is news
+    /// for a key kept here.
+    pub fn hear(&mut self, member: &MemberInfo, epoch: u64) -> bool {
+        if !self.keys.iter().any(|k| k.until <= epoch) {
+            return false;
+        }
+        let known = self
+            .heard
+            .iter_mut()
+            .find(|h| h.identity == member.identity && h.instance_id == member.instance_id);
+        match known {
+            Some(h) if h.epoch >= epoch => return false,
+            Some(h) => h.epoch = epoch,
+            None => self.heard.push(Heard {
+                identity: member.identity.clone(),
+                instance_id: member.instance_id,
+                epoch,
+            }),
+        }
+        true
+    }
+
+    /// Erases each key that the group is seen not to need: `k` other
+    /// identities of `members`, or all of them if there are fewer, were heard
+    /// in an epoch without its leaf. With no other identity the other
+    /// instances of `me` count instead, and alone nobody is waited for.
+    pub fn erase_followed(&mut self, me: &MemberInfo, members: &[MemberInfo], k: usize) {
+        let others: Vec<&MemberInfo> = members
+            .iter()
+            .filter(|m| m.leaf_index != me.leaf_index)
+            .collect();
+        let alone = others.iter().all(|m| m.identity == me.identity);
+        let voice = |m: &MemberInfo| {
+            if alone {
+                Some((m.identity.clone(), m.instance_id))
+            } else {
+                // Its replicas are one voice, this instance's own none.
+                (m.identity != me.identity).then(|| (m.identity.clone(), 0))
+            }
+        };
+        let all: BTreeSet<_> = others.iter().filter_map(|m| voice(m)).collect();
+        let need = k.min(all.len());
+        self.keys.retain(|key| {
+            let followed: BTreeSet<_> = others
+                .iter()
+                .filter(|m| {
+                    self.heard.iter().any(|h| {
+                        h.identity == m.identity
+                            && h.instance_id == m.instance_id
+                            && h.epoch >= key.until
+                    })
+                })
+                .filter_map(|m| voice(m))
+                .collect();
+            followed.len() < need
+        });
+        if self.keys.is_empty() {
+            self.heard.clear();
+        }
+        self.heard.retain(|h| {
+            others
+                .iter()
+                .any(|m| h.identity == m.identity && h.instance_id == m.instance_id)
+        });
+    }
+
+    /// Whether nothing is kept.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// The kept keys, oldest first.
+    pub fn into_keys(self) -> impl Iterator<Item = LeafKey> {
+        self.keys.into_iter().map(|k| k.key)
+    }
+
+    /// The stored form. It holds private keys, so it is written into one
+    /// buffer of the right size, which is zeroized.
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let too_long = |_| Error::Internal("leaf key encoding");
+        let size = 9
+            + self
+                .keys
+                .iter()
+                .map(|k| 32 + 8 + 1 + 4 + k.key.private.len())
+                .sum::<usize>()
+            + self
+                .heard
+                .iter()
+                .map(|h| 8 + 8 + 4 + h.identity.len())
+                .sum::<usize>();
+        let mut out = Zeroizing::new(Vec::with_capacity(size));
+        let part = |out: &mut Vec<u8>, bytes: &[u8]| {
+            out.extend(u32::try_from(bytes.len()).map_err(too_long)?.to_be_bytes());
+            out.extend(bytes);
+            Ok::<_, Error>(())
+        };
+        out.push(FORM);
+        out.extend(
+            u32::try_from(self.keys.len())
+                .map_err(too_long)?
+                .to_be_bytes(),
+        );
+        for k in &self.keys {
+            out.extend(k.key.hash);
+            out.extend(k.until.to_be_bytes());
+            out.push(u8::from(k.held));
+            part(&mut out, &k.key.private)?;
+        }
+        out.extend(
+            u32::try_from(self.heard.len())
+                .map_err(too_long)?
+                .to_be_bytes(),
+        );
+        for h in &self.heard {
+            out.extend(h.instance_id.to_be_bytes());
+            out.extend(h.epoch.to_be_bytes());
+            part(&mut out, h.identity.as_bytes())?;
+        }
+        Ok(out)
+    }
+
+    /// Reads [`KeptKeys::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader(bytes);
+        if r.array::<1>()? != [FORM] {
+            return Err(corrupt());
+        }
+        let mut out = Self::default();
+        for _ in 0..r.u32()? {
+            let hash = r.array()?;
+            let until = r.u64()?;
+            let held = match r.array::<1>()? {
+                [0] => false,
+                [1] => true,
+                _ => return Err(corrupt()),
+            };
+            let private = r.part()?.into();
+            out.keys.push(Kept {
+                key: LeafKey { hash, private },
+                until,
+                held,
+            });
+        }
+        for _ in 0..r.u32()? {
+            let instance_id = r.u64()?;
+            let epoch = r.u64()?;
+            let identity = String::from_utf8(r.part()?.to_vec()).map_err(|_| corrupt())?;
+            out.heard.push(Heard {
+                identity,
+                instance_id,
+                epoch,
+            });
+        }
+        if r.0.is_empty() {
+            Ok(out)
+        } else {
+            Err(corrupt())
+        }
+    }
+}
+
+fn corrupt() -> Error {
+    Error::Storage(CORRUPT.into())
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>().ok_or_else(corrupt)?;
+        self.0 = rest;
+        Ok(*head)
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        self.array().map(u32::from_be_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
+
+    fn part(&mut self) -> Result<&'a [u8]> {
+        let len = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
+        let (head, rest) = self.0.split_at_checked(len).ok_or_else(corrupt)?;
+        self.0 = rest;
+        Ok(head)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+
+    fn key(n: usize) -> LeafKey {
+        let seed = Rng::for_test(&format!("kept-key-{n}"));
+        LeafKey {
+            hash: seed.array().unwrap(),
+            private: seed.array::<32>().unwrap().to_vec().into(),
+        }
+    }
+
+    fn member(leaf_index: u32, identity: &str) -> MemberInfo {
+        MemberInfo {
+            leaf_index,
+            identity: identity.into(),
+            instance_id: u64::from(leaf_index) + 7,
+            mailbox_id: String::new(),
+            signature_key: Vec::new(),
+        }
+    }
+
+    fn hashes(kept: KeptKeys) -> Vec<[u8; 32]> {
+        kept.into_keys().map(|k| k.hash).collect()
+    }
+
+    /// Each key with whether it was held, then `MAX_KEPT` more.
+    fn overflow(first: &[bool]) -> Vec<[u8; 32]> {
+        let mut kept = KeptKeys::default();
+        let held = first
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(true, MAX_KEPT));
+        for (n, held) in held.enumerate() {
+            kept.keep(key(n), 1, held);
+            assert_eq!(kept.keys.len(), (n + 1).min(MAX_KEPT));
+        }
+        hashes(kept)
+    }
+
+    #[test]
+    fn beyond_the_limit_the_oldest_held_key_and_the_newest_stay() {
+        // One more than fit: the second goes.
+        let left = overflow(&[true]);
+        assert_eq!(left[0], key(0).hash);
+        assert_eq!(left[1], key(2).hash);
+        assert_eq!(left[MAX_KEPT - 1], key(MAX_KEPT).hash);
+        // Keys of dropped commits before it go first.
+        let left = overflow(&[false, false, true]);
+        assert_eq!(left[0], key(2).hash);
+        assert_eq!(left[1], key(4).hash);
+        assert_eq!(left[MAX_KEPT - 1], key(MAX_KEPT + 2).hash);
+    }
+
+    #[test]
+    fn a_key_is_kept_once() {
+        let mut kept = KeptKeys::default();
+        kept.keep(key(1), 3, true);
+        kept.keep(key(1), 9, false);
+        assert_eq!((kept.keys.len(), kept.keys[0].until), (1, 3));
+    }
+
+    #[test]
+    fn only_what_a_kept_key_waits_for_is_news() {
+        let b = member(1, "b");
+        let mut kept = KeptKeys::default();
+        assert!(!kept.hear(&b, 9), "nothing is kept");
+        kept.keep(key(1), 3, true);
+        assert!(!kept.hear(&b, 2));
+        assert!(kept.hear(&b, 3));
+        assert!(!kept.hear(&b, 3));
+        assert!(kept.hear(&b, 4));
+        assert!(!kept.hear(&b, 3), "an older epoch changes nothing");
+        assert_eq!(kept.heard.len(), 1);
+        assert_eq!(kept.heard[0].epoch, 4);
+    }
+
+    #[test]
+    fn who_left_is_forgotten() {
+        let members = [
+            member(0, "a"),
+            member(1, "b"),
+            member(2, "c"),
+            member(3, "d"),
+        ];
+        let mut kept = KeptKeys::default();
+        kept.keep(key(1), 3, true);
+        kept.hear(&members[1], 3);
+        kept.erase_followed(&members[0], &members, 2);
+        assert_eq!((kept.keys.len(), kept.heard.len()), (1, 1));
+        // Another instance of who left stays, and wasn't heard.
+        let replica = member(4, "b");
+        let left = [members[0].clone(), members[2].clone(), replica];
+        kept.erase_followed(&members[0], &left, 2);
+        assert_eq!((kept.keys.len(), kept.heard.len()), (1, 0));
+    }
+
+    fn sample() -> KeptKeys {
+        let mut kept = KeptKeys::default();
+        kept.keep(key(1), 3, true);
+        kept.keep(key(2), 4, false);
+        kept.hear(&member(1, "b"), 3);
+        kept.hear(&member(2, "identity-c"), 5);
+        kept
+    }
+
+    #[test]
+    fn the_stored_form_reads_back_and_never_grows() {
+        let raw = sample().to_bytes().unwrap();
+        assert_eq!(raw.len(), raw.capacity());
+        let read = KeptKeys::from_bytes(&raw).unwrap();
+        assert_eq!(*read.to_bytes().unwrap(), *raw);
+        let of = |k: &Kept| (k.key.hash, k.key.private.to_vec(), k.until, k.held);
+        assert_eq!(
+            read.keys.iter().map(of).collect::<Vec<_>>(),
+            sample().keys.iter().map(of).collect::<Vec<_>>()
+        );
+        let of = |h: &Heard| (h.identity.clone(), h.instance_id, h.epoch);
+        assert_eq!(
+            read.heard.iter().map(of).collect::<Vec<_>>(),
+            [("b".into(), 8, 3), ("identity-c".into(), 9, 5)]
+        );
+        assert!(KeptKeys::default().is_empty() && !read.is_empty());
+    }
+
+    #[test]
+    fn the_json_buffer_never_grows() {
+        let value = vec!["twelve bytes"; 100];
+        let json = exact_json(&value).unwrap();
+        assert_eq!(*json, serde_json::to_vec(&value).unwrap());
+        assert_eq!(json.capacity(), json.len());
+    }
+
+    #[test]
+    fn a_damaged_record_is_a_storage_error() {
+        let raw = sample().to_bytes().unwrap();
+        let fails = |bytes: &[u8]| {
+            assert_eq!(KeptKeys::from_bytes(bytes).err(), Some(corrupt()));
+        };
+        for cut in 0..raw.len() {
+            fails(&raw[..cut]);
+        }
+        fails(&[&raw[..], &[0]].concat());
+        let changed = |at: usize, to: u8| {
+            let mut bytes = raw.to_vec();
+            bytes[at] = to;
+            bytes
+        };
+        fails(&changed(0, FORM + 1));
+        // The first key's `held`, after the form, the count, hash and epoch.
+        fails(&changed(1 + 4 + 32 + 8, 2));
+        // The last byte is the end of an identity: no longer UTF-8.
+        fails(&changed(raw.len() - 1, 0xff));
+    }
+
+    #[test]
+    fn debug_shows_no_key() {
+        assert_eq!(format!("{:?}", key(1)), "LeafKey");
+    }
+}

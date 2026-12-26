@@ -1777,6 +1777,48 @@ impl SqliteStore {
         &self.mls.conn
     }
 
+    /// The columns that hold `needle`: its bytes, or as the JSON codec, hex
+    /// or b64url write them. **Tests only.**
+    #[cfg(test)]
+    pub(crate) fn holders_for_testing(&self, needle: &[u8]) -> Vec<String> {
+        let json = serde_json::to_vec(needle).unwrap();
+        let forms = [
+            needle.to_vec(),
+            json[1..json.len() - 1].to_vec(),
+            crate::encoding::hex(needle).into_bytes(),
+            crate::encoding::b64(needle).into_bytes(),
+        ];
+        let conn = self.conn();
+        let mut tables = conn
+            .prepare(
+                "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c \
+                 WHERE m.type = 'table'",
+            )
+            .unwrap();
+        let columns: Vec<(String, String)> = tables
+            .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(rusqlite::Result::unwrap)
+            .collect();
+        let holds = |(table, column): &(String, String)| {
+            let sql = format!("SELECT CAST(\"{column}\" AS BLOB) FROM \"{table}\"");
+            let mut rows = conn.prepare(&sql).unwrap();
+            rows.query_map((), |r| r.get::<_, Option<Vec<u8>>>(0))
+                .unwrap()
+                .filter_map(rusqlite::Result::unwrap)
+                .any(|v| {
+                    forms
+                        .iter()
+                        .any(|f| v.windows(f.len()).any(|part| part == f))
+                })
+        };
+        columns
+            .into_iter()
+            .filter(holds)
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect()
+    }
+
     /// A statement of `core`'s own that failed, noted as OpenMLS's are.
     fn failed(&self, e: rusqlite::Error) -> Error {
         self.mls.faults.note(&e);
