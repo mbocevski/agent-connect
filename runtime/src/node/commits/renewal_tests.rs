@@ -443,7 +443,7 @@ async fn the_details_show_the_age_of_the_key() {
     let mut w = admin().await;
     let details = |w: &World| {
         let details = w.node.transact(None, |t| renewal::details(t, &w.id));
-        Value::from(&details.unwrap())
+        Value::from(&details.unwrap().unwrap())
     };
     let shown = |at: Option<i64>, overdue: bool, paused: Option<&str>| json!({"renewed_at": at, "overdue": overdue, "paused": paused});
     let now = w.node.now_secs();
@@ -521,7 +521,7 @@ async fn a_key_of_a_clock_that_was_ahead_is_overdue_by_the_running_time() {
     let ahead = w.node.now_secs() + 365 * 86_400;
     let overdue = || {
         let shown = w.node.transact(None, |t| renewal::details(t, &w.id));
-        Value::from(&shown.unwrap())["overdue"] == json!(true)
+        Value::from(&shown.unwrap().unwrap())["overdue"] == json!(true)
     };
     change(&w, |r| {
         (r.renewed_at, r.seen_at) = (Some(ahead), ahead);

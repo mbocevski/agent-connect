@@ -249,7 +249,7 @@ pub(in crate::node) fn core_view<T: Transport + 'static, M: Timer + 'static>(
         Json::Array(shown.collect())
     };
     GroupsHost::new(t)
-        .active_or_applying(group_id, |g| {
+        .active_or_applying(group_id, |g, _| {
             Ok(CoreView {
                 pending_leaves: named(g.pending_leaves()?),
                 unsealed_by: match g.policy()?.succession {
@@ -463,6 +463,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         };
         let own_key = crate::node::renewal::details(t, group_id).map_err(|f| corrupt(&f.reason))?;
+        let Some(own_key) = own_key else {
+            // The core dropped the group since `core_view`.
+            return Ok(None);
+        };
         let floor = {
             let mut host = FloorHost::new(t);
             register::view(&mut host, group_id, &policy, active)
@@ -917,6 +921,32 @@ mod tests {
         let shown = Value::from(&view.await.unwrap());
         assert_eq!(shown["status"], "left");
         assert_eq!(shown["pending_leaves"], serde_json::json!([]));
+    }
+
+    /// The core may drop the group after the view has read it once: each later
+    /// read of the same view waits for the row as well, and so does the look
+    /// of the group timer at this instance's key.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_removal_between_two_reads_of_a_view_fails_neither() {
+        let (_dir, node, _timer, group) = removed_in_the_core_only("view/between");
+        let read = |t: &InTx<'_, _, _>| {
+            let floor = register::view(&mut FloorHost::new(t), &group, &Json::Null, true);
+            assert!(floor.is_ok(), "{floor:?}");
+            Ok(())
+        };
+        node.transact(None, read).unwrap();
+        // As the first look at the key stores it.
+        let renewal = serde_json::json!({
+            "leaf": "", "renewed_at": null, "seen_at": 0, "from": 0, "after": 0,
+            "spread": false, "within": 0, "lost": 0, "refused": null, "told": false,
+        });
+        let name = crate::groups::renewal::key(&group);
+        node.tx(|tx| kv::set(tx, &name, &renewal.to_string()))
+            .unwrap();
+        let key = node.transact(None, |t| crate::node::renewal::details(t, &group));
+        assert_eq!(key.unwrap(), None);
+        let next = node.transact(None, |t| crate::node::renewal::check(t, &group));
+        assert_eq!(next.unwrap(), None);
     }
 
     /// A removal whose recording never comes is the core's failure once

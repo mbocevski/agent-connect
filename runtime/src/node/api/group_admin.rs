@@ -383,10 +383,8 @@ pub(super) fn waiting<T: Transport + 'static, M: Timer + 'static>(
     group_id: &str,
     mut answer: Json,
 ) -> Result<Json, Stop> {
-    let queued = match answer.get("status") {
-        Some(Json::String(s)) => matches!(s.as_str(), "committing" | "removing" | "leaving"),
-        _ => false,
-    };
+    let queued = matches!(answer.get("status"), Some(Json::String(s))
+        if matches!(s.as_str(), "committing" | "removing" | "leaving"));
     if queued
         && t.stored(|tx| outbox::open_commit(tx, group_id))
             .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?

@@ -104,13 +104,14 @@ fn refused_commit(tx: &dyn Tx, group_id: &str) -> Result<String, StorageError> {
 }
 
 /// What the core says of the group: [`View::busy`] is only its part of it, and
-/// the refused commit has no name yet.
+/// the refused commit has no name yet. `None` while the group's row is behind the
+/// core ([`GroupsHost::active_or_applying`]).
 fn look<T: Transport + 'static, M: Timer + 'static>(
     host: &GroupsHost<'_, '_, T, M>,
     me: &str,
     group: &GroupRow,
-) -> Result<View, GroupError> {
-    host.with_group(&group.group_id, |g, c| {
+) -> Result<Option<View>, GroupError> {
+    host.active_or_applying(&group.group_id, |g, c| {
         let (leaf, policy) = (g.own_leaf(c)?, g.policy()?);
         let role = policy.role_of(me);
         let refused = g.pending_refused(c)?;
@@ -155,7 +156,9 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
     };
     let host = GroupsHost::new(t);
     let failed = |e: GroupError| host.failure(group_id, e);
-    let mut view = look(&host, &t.node.me(), &group).map_err(failed)?;
+    let Some(mut view) = look(&host, &t.node.me(), &group).map_err(failed)? else {
+        return Ok(None); // left or removed
+    };
     if let Some(refused) = &mut view.refused {
         refused.commit = t.stored(|tx| refused_commit(tx, group_id))?;
     }
@@ -171,7 +174,8 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
 
 /// The instance's own key in the group's details: when it came, whether that is
 /// too long ago, and why it isn't renewed daily. `null` before the first look,
-/// and in a group that isn't active or is out of sync.
+/// and in a group that isn't active or is out of sync. `None` while the group's
+/// row is behind the core.
 ///
 /// # Errors
 ///
@@ -179,13 +183,16 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
 pub(super) fn details<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
-) -> Result<Json, Failure> {
+) -> Result<Option<Json>, Failure> {
     let (Some(group), Some(stored)) = (current(t, group_id)?, t.stored(|tx| load(tx, group_id))?)
     else {
-        return Ok(Json::Null);
+        return Ok(Some(Json::Null));
     };
     let host = GroupsHost::new(t);
     let view = look(&host, &t.node.me(), &group).map_err(|e| host.failure(group_id, e))?;
+    let Some(view) = view else {
+        return Ok(None);
+    };
     let ages = t.stored(|tx| Ages::load(tx, group_id, Some(&stored), t.now_secs()))?;
     // A key that came since the last look is new.
     let same = stored.leaf == view.leaf;
@@ -194,11 +201,11 @@ pub(super) fn details<T: Transport + 'static, M: Timer + 'static>(
     } else {
         Some(group.last_own_commit_at)
     };
-    Ok(json_object! {
+    Ok(Some(json_object! {
         "renewed_at": renewed_at.map_or(Json::Null, |at| Json::Number(at.into())),
         "overdue": same && stored.overdue(&view, &|time, at| ages.of(time, at)),
         "paused": view.paused().map_or(Json::Null, |p| Json::from(p.name())),
-    })
+    }))
 }
 
 /// Queue an update if one is due and nothing is in the way; when to look again.
