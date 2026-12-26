@@ -44,6 +44,31 @@ async def _until(what: Callable[[], bool]) -> None:
             await asyncio.sleep(POLL)
 
 
+def _threads(pid: int) -> str:
+    """Each thread of a process: its name, its state and what it waits in, from
+    ``/proc``. ``D`` is a wait for the disk. Empty where there is no ``/proc``."""
+    found: list[str] = []
+    for task in sorted(Path(f"/proc/{pid}/task").glob("*")):
+        try:
+            # "pid (name) state ...": the name may hold spaces and brackets.
+            stat = (task / "stat").read_text(encoding="utf-8", errors="replace")
+            name, _, rest = stat.partition(" (")[2].rpartition(") ")
+            wchan = (task / "wchan").read_text(encoding="utf-8", errors="replace")
+        except OSError:  # the thread has ended
+            continue
+        found.append(f"{name} {rest[:1]} {wchan if wchan != '0' else '-'}")
+    return "; ".join(found)
+
+
+def test_a_late_start_is_told_with_what_each_thread_waits_in() -> None:
+    told = _threads(os.getpid())
+    if not Path("/proc/self/task").is_dir():
+        assert not told
+        return
+    assert " R " in told  # this thread, running
+    assert not _threads(2**31 - 1)
+
+
 class Held(Protocol):
     """An agent that keeps its answer back until ``release``, and the id of
     each request for a message it got."""
@@ -180,7 +205,11 @@ class Daemon:
                 lambda: reading.done() or any('"api_listening"' in line for line in self.logged)
             )
         except TimeoutError as e:
-            msg = f"not listening after {WAIT} s; logged: {self.logged}"
+            # An empty log doesn't say whether it was still loading or writing.
+            msg = (
+                f"not listening after {WAIT} s; logged: {self.logged}; "
+                f"threads: {_threads(self.proc.pid)}"
+            )
             raise TimeoutError(msg) from e
         assert not reading.done(), self.logged
 
