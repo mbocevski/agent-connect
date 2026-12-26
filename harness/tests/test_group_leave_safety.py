@@ -9,12 +9,15 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import pytest
+
 from agentconnect_harness.cluster import WAIT, Cluster, Node, advance_until, converged, status
 from agentconnect_harness.limits import (
     LEAVE_COMMIT_GRACE_SECS,
     UPDATE_AFTER_SECS,
 )
 from agentconnect_harness.proxy import Frame, RelayProxy
+from agentconnect_harness.rust_node import ApiCallError
 
 Advance = Callable[[float], Awaitable[None]]
 Cut = Callable[[Node], Awaitable[None]]
@@ -99,6 +102,33 @@ async def build(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node],
         await cluster.invite(first, joiner, gid)
         nodes.append(joiner)
     return nodes, gid
+
+
+def texts(node: Node) -> list[str]:
+    return [d.body["text"] for d in node.adapter.deliveries if d.kind == "a2a.message"]
+
+
+async def test_a_leavers_agent_has_nothing_more_to_do_with_the_group(
+    cluster: Cluster, malicious_relay: Proxy
+) -> None:
+    """Nobody commits b's leave, so it stays a member for days: its agent gets
+    no more messages, none is reported as lost, and its sends are refused."""
+    (a, b, c), gid = await build(cluster, 3)
+    for n in (a, c):  # they don't learn of the leave
+        malicious_relay(n).drop_deliveries(proposal)
+    await a.send(gid, {"text": "before"})
+    await b.wait(lambda: texts(b) == ["before"])
+    assert (await b.leave(gid))["status"] == "leaving"
+    await b.idle()
+    before = [e.type for e in b.adapter.unique_events()]
+    await a.send(gid, {"text": "after"})
+    await c.wait(lambda: texts(c)[-1:] == ["after"])
+    await b.idle()
+    assert texts(b) == ["before"]
+    assert [e.type for e in b.adapter.unique_events()] == before
+    with pytest.raises(ApiCallError) as refused:
+        await b.send(gid, {"text": "from the leaver"})
+    assert (refused.value.status, refused.value.code) == (409, "leaving")
 
 
 async def test_an_offline_leaver_handed_ownership_keeps_its_state(

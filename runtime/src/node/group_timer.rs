@@ -100,6 +100,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
         revoke: &mut (dyn Delay + Send),
     ) -> Result<Option<f64>, GroupError> {
+        // The leaves' timeouts go by it.
+        self.count_running();
         let revoke_again = crate::groups::revoke_closed_invites(
             &NodeInvites {
                 node: self,
@@ -353,7 +355,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::node::groups::GroupsHost;
-    use crate::node::test_support::{node, node_on_keys};
+    use crate::node::test_support::{node, node_on, node_on_keys, open_at};
     use crate::platform::{
         KeyStore, KeyStoreError, ManualTimer, MemoryKeyStore, NativeTransport, SqlValue,
     };
@@ -701,7 +703,7 @@ pub(super) mod tests {
         node.stop().await;
     }
 
-    /// This instance leaving, `overdue` seconds past its leave's timeout,
+    /// This instance leaving, past its leave's timeout, which it has been running,
     /// with `owner` the core's owner of the group (another member joined
     /// first, if it isn't this instance).
     fn leaving_overdue<T: Transport + 'static, M: Timer + 'static>(
@@ -723,6 +725,8 @@ pub(super) mod tests {
         let since = node.now_secs() - node.leave_timeout_secs - 1;
         node.stored(|tx| {
             kv::set(tx, &format!("leaving/{group}"), "1")?;
+            let timeout = node.leave_timeout_secs;
+            crate::store::leaves::set_for_test(tx, group, &since.to_string(), timeout);
             kv::set(tx, &format!("leaving_since/{group}"), &since.to_string())
         })
         .unwrap();
@@ -768,6 +772,141 @@ pub(super) mod tests {
             told(&node, "left"),
             [vec![SqlValue::Text(r#"{"confirmed": false}"#.into())]]
         );
+        node.stop().await;
+    }
+
+    /// Only the running time ends a leave, whatever the clock does: ahead, back,
+    /// or ahead already when the leave began. One from before anything was
+    /// counted, overdue by the clock, begins at zero.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leave_ends_by_the_running_time_alone() {
+        const DAY: i64 = 86_400;
+        for (began, jump) in [
+            (0, 400 * DAY),
+            (0, -400 * DAY),
+            (400 * DAY, 0),
+            (-400 * DAY, 0),
+        ] {
+            let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+            crate::receive::Dispatching::caught_up(&node, node.link.connections());
+            leaving_overdue(&node, &group, false);
+            let since = node.now_secs() + began;
+            node.stored(|tx| {
+                kv::delete(tx, "leaves-ran")?;
+                kv::set(tx, &format!("leaving_since/{group}"), &since.to_string())
+            })
+            .unwrap();
+            let mut revoke = node.timer_backoff();
+            let mut step = async || node.group_timer_step(&mut revoke).await.unwrap();
+            #[allow(clippy::cast_precision_loss)]
+            let at = |secs: i64| Some((node.now_secs() + secs) as f64);
+            let timeout = node.leave_timeout_secs;
+            assert_eq!(step().await, at(timeout), "the count begins");
+            let to = i64::try_from(
+                node.timer
+                    .now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            );
+            let to = u64::try_from(to.unwrap() + jump).unwrap();
+            node.timer.set_clock(UNIX_EPOCH + Duration::from_secs(to));
+            assert_eq!(step().await, at(timeout));
+            for _ in 0..timeout / DAY - 1 {
+                node.timer.advance(Duration::from_hours(24));
+                step().await;
+            }
+            node.timer.advance(Duration::from_secs(86_399));
+            assert_eq!(step().await, at(1));
+            assert_eq!(group_status(&node, &group), "active", "{began} {jump}");
+            node.timer.advance(Duration::from_secs(1));
+            step().await;
+            assert_eq!(group_status(&node, &group), "left", "{began} {jump}");
+            node.count_running();
+            assert!(counted(&node).is_empty(), "it goes with the leave");
+            node.stop().await;
+        }
+    }
+
+    fn counted<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+    ) -> Vec<Vec<SqlValue>> {
+        sql(node, |tx| {
+            tx.query("SELECT value FROM kv WHERE key = 'leaves-ran'", &[])
+        })
+    }
+
+    /// What is counted is kept over a restart, and the time in between, in which
+    /// the runtime was off, isn't counted.
+    #[test]
+    fn what_a_leave_ran_is_kept_over_a_restart() {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, group) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+        let since = node.now_secs().to_string();
+        node.stored(|tx| {
+            kv::set(tx, &format!("leaving/{group}"), "1")?;
+            kv::set(tx, &format!("leaving_since/{group}"), &since)
+        })
+        .unwrap();
+        node.count_running();
+        timer.advance(Duration::from_secs(600));
+        node.count_running();
+        drop(node);
+        timer.advance(Duration::from_hours(24 * 30));
+        let node = open_at(dir.path(), clock, Arc::clone(&timer)).unwrap();
+        let ran = || {
+            node.stored(|tx| crate::store::leaves::ran(tx, &group, &since))
+                .unwrap()
+        };
+        node.count_running();
+        assert_eq!(ran(), 600);
+        timer.advance(Duration::from_secs(60));
+        node.count_running();
+        assert_eq!(ran(), 660);
+    }
+
+    /// What is counted begins again with a leave that does, and also if it can't
+    /// be read, which holds up no other count.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_a_leave_ran_is_its_own() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let since = leaving_overdue(&node, &group, false).to_string();
+        let ran = |since: &str| {
+            node.stored(|tx| crate::store::leaves::ran(tx, &group, since))
+                .unwrap()
+        };
+        let timeout = node.leave_timeout_secs;
+        node.count_running();
+        node.timer.advance(Duration::from_secs(600));
+        node.count_running();
+        assert_eq!(ran(&since), timeout + 600);
+        assert_eq!(ran("1"), 0, "of another leave");
+        for spoil in ["'x'", "x'ff'"] {
+            let set = format!("UPDATE kv SET value = {spoil} WHERE key = 'leaves-ran'");
+            node.stored(|tx| tx.execute(&set, &[])).unwrap();
+            node.timer.advance(Duration::from_secs(600));
+            node.count_running();
+            assert_eq!(ran(&since), 0, "{spoil}");
+            node.timer.advance(Duration::from_secs(60));
+            node.count_running();
+            assert_eq!(ran(&since), 60, "{spoil}");
+        }
+        // A beginning that can't be read isn't counted, and holds up no count.
+        let spoilt = "INSERT OR REPLACE INTO kv (key, value) \
+                      VALUES ('leaving/g2', '1'), ('leaving_since/g2', x'ff')";
+        node.stored(|tx| tx.execute(spoilt, &[])).unwrap();
+        node.timer.advance(Duration::from_secs(60));
+        node.count_running();
+        assert_eq!(ran(&since), 120);
+        node.stored(|tx| kv::set(tx, &format!("leaving_since/{group}"), "5"))
+            .unwrap();
+        node.count_running();
+        assert_eq!((ran(&since), ran("5")), (0, 0));
+        node.stored(|tx| kv::set(tx, &format!("leaving/{group}"), ""))
+            .unwrap();
+        node.count_running();
+        assert!(counted(&node).is_empty(), "the leave was taken back");
         node.stop().await;
     }
 

@@ -300,7 +300,7 @@ owner with a single instance can't, unless it prepared for it
 ([groups.md](groups.md#an-owner-with-one-instance)). Otherwise start a new
 group and invite the others again (or have its owner invite you to one), and
 leave the old one with `agentconnect leave`; if no member commits the leave,
-it ends locally after `groups.leave_timeout_secs`.
+it ends locally after the daemon has been running for `groups.leave_timeout_secs`.
 
 A commit that fails alone puts its group out of
 sync (`commit_unapplied`), whether the core merged it (its bookkeeping, such

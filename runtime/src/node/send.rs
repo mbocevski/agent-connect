@@ -553,6 +553,10 @@ impl<T: Transport + 'static, M: Timer + 'static> QueueHost for Sender<'_, '_, T,
         Ok(!self.stored(|tx| trust::ending(tx, group_id))?.is_empty())
     }
 
+    fn agent_is_out(&self, group_id: &str) -> Result<bool, Stop> {
+        self.stored(|tx| store::leaves::agent_is_out(tx, group_id))
+    }
+
     /// An agent's message's hop, the ids it replies to and the task ones
     /// among them (`_agent_refs`): a task update that replies only to the
     /// last trigger (a bystander's, maybe) names none.
@@ -1031,6 +1035,48 @@ mod tests {
                 .map(|s| SqlValue::Text(s.into()))
                 .to_vec()]
         );
+    }
+
+    /// While this instance is leaving the group the agent's messages and floor
+    /// grants are refused; a person's go, and so do the runtime's own. That
+    /// holds while the leave is blocked too.
+    #[tokio::test]
+    async fn an_agents_message_to_a_group_it_is_leaving_is_refused() {
+        let (_dir, node, group) = node();
+        let leave = |blocked: &str| {
+            write(
+                &node,
+                &format!(
+                    "INSERT OR REPLACE INTO kv (key, value) VALUES ('leaving/{group}', '1'), \
+                     ('leave_blocked/{group}', '{blocked}')"
+                ),
+            );
+        };
+        let agents_text = agents(&group, "a2a.message", &text());
+        let queued = || query(&node, "SELECT seq FROM outbox").len();
+        let before = queued();
+        let grant = Message {
+            floor_grant: true,
+            ..agents(&group, "control.floor", &json!({"holder": node.me()}))
+        };
+        for blocked in ["", "blocked", "timeout"] {
+            leave(blocked);
+            for message in [&agents_text, &grant] {
+                match node.queue_message(message).unwrap() {
+                    Queued::Refused(e) => assert_eq!((e.status, e.code.as_str()), (409, "leaving")),
+                    Queued::Done(..) => panic!("sent: {blocked}"),
+                }
+            }
+        }
+        assert_eq!(queued(), before);
+        let persons = Message {
+            origin: "human".into(),
+            ..agents(&group, "a2a.message", &text())
+        };
+        done(node.queue_message(&persons).unwrap());
+        let own = control(&group, "control.leave", &json!({}));
+        done(node.queue_message(&own).unwrap());
+        assert_eq!(queued(), before + 2);
     }
 
     /// The agent's message takes its hop from the last message that

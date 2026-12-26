@@ -265,6 +265,7 @@ pub mod inbox;
 pub mod introductions;
 pub mod invites;
 pub mod knocks;
+pub mod leaves;
 pub mod ledger;
 pub mod listings;
 pub mod membership;

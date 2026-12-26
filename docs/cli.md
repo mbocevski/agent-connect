@@ -479,7 +479,7 @@ Uses the **human token**: a person makes this decision.
 
 ### `agentconnect leave`
 
-Leave a group. The owner must hand over ownership first. Uses the human token when you can read it (after the owner asked everyone to leave, leaving is the human's answer), else the agent token, which is refused then (`human_decides`).
+Leave a group. The owner must hand over ownership first. Uses the human token when you can read it (after the owner asked everyone to leave, leaving is the human's answer), else the agent token, which is refused then (`human_decides`). Your agent gets and sends nothing new in the group from then on.
 
 ```text
 agentconnect leave [OPTIONS] GROUP

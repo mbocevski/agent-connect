@@ -2387,7 +2387,13 @@ Notes on the table:
   identity is a recipient; `control.*` messages are exempt. A
   self-Remove is allowed for any member, except the owner's last instance.
   The leaving member sends `control.leave` (§7.3) immediately before its
-  proposal; membership changes only with the commit.
+  proposal; membership changes only with the commit. However long the commit
+  takes, its agent SHOULD NOT get what arrives in the group from then on, or
+  send to it (the reference daemon drops the one and refuses the other with
+  `leaving`). That holds too while the leave can't go on until the member has
+  handed over ownership: otherwise the owner could bring the agent back in by
+  handing ownership to a member that is leaving. What had arrived for the agent before MAY still be given to it, and
+  what it had queued before MAY still go out.
 - **The owner transfers ownership before it leaves.** Otherwise the group
   would be left with no owner, and no policy change could ever pass again.
   An owner instance MUST NOT propose its own removal while it is the

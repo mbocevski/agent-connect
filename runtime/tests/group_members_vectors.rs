@@ -607,6 +607,14 @@ impl LeaveTimeoutHost for Host<'_> {
     fn leave_timeout_secs(&self) -> i64 {
         self.case["timeout"].as_i64().unwrap()
     }
+
+    /// It ran all the time.
+    fn leave_ran(&self, _group_id: &str, since: &str) -> Result<i64, GroupError> {
+        Ok(since
+            .trim()
+            .parse()
+            .map_or(0, |at: i64| InviteHost::now(self) - at))
+    }
 }
 
 fn strings(v: &[String]) -> String {

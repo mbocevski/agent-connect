@@ -45,6 +45,12 @@ def _left_behind(data_dir: Path, group: bytes) -> dict[str, object]:
         if table == "kv":
             rows = [row for row in rows if not str(row[0]).startswith("key-renewal/")]
         held[table] = sorted(rows, key=repr)
+    # Nor the time counted for a leave that is over: the next count drops it.
+    leaving = f"leaving/{base64.urlsafe_b64encode(group).decode().rstrip('=')}"
+    kv = held["kv"]
+    assert isinstance(kv, list)
+    if (leaving, "1") not in kv:
+        held["kv"] = [row for row in kv if row[0] != "leaves-ran"]
     db.close()
     core = ac.Client(str(data_dir / "mls.sqlite3"), instance, db_key)
     held["core journal"] = core.journal_pending()
@@ -224,9 +230,11 @@ async def _a_leave_to_time_out(cluster: Cluster) -> tuple[RustNode, str]:
     a.proxy.drop_deliveries(lambda env: env.get("kind") == "proposal")
     await c.leave(gid)
     await c.idle()
+    # Counted while it runs, still under the default timeout.
+    await cluster.advance(LEAVE_TIMEOUT)
+    await c.idle()
     await _stopped(c)
     c.tables["groups"] = {**c.tables.get("groups", {}), "leave_timeout_secs": LEAVE_TIMEOUT}
-    await cluster.advance(LEAVE_TIMEOUT)
     return c, gid
 
 

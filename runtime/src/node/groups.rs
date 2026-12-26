@@ -666,14 +666,22 @@ impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_,
     }
 }
 
+/// What a `leave_blocked` event says about the agent
+/// ([`crate::store::leaves::agent_is_out`]).
+const LEAVE_BLOCKED_NOTE: &str =
+    "Your agent gets nothing new of this group and can't send to it, also while the leave waits.";
+
 impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_, '_, T, M> {
     fn emit<'r>(
         &'r self,
         group_id: &'r str,
         kind: &'r str,
         cause: Option<&'r str>,
-        data: Json,
+        mut data: Json,
     ) -> Followup<'r> {
+        if let ("leave_blocked", Json::Object(fields)) = (kind, &mut data) {
+            fields.push(("note".into(), LEAVE_BLOCKED_NOTE.into()));
+        }
         let mut tx = self.t.lend();
         let emitted = self
             .t
@@ -911,6 +919,10 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::groups::LeaveTimeoutHost
 
     fn leave_timeout_secs(&self) -> i64 {
         self.t.node.leave_timeout_secs
+    }
+
+    fn leave_ran(&self, group_id: &str, since: &str) -> Result<i64, GroupError> {
+        self.stored(|tx| crate::store::leaves::ran(tx, group_id, since))
     }
 }
 

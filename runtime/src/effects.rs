@@ -78,6 +78,14 @@ pub trait Effects {
     /// The policy's or the store's failure.
     fn make_delivery(&self, event: &Value, replayed: bool) -> Result<Made, Failure>;
 
+    /// Whether the agent has nothing more to do with the group, which this
+    /// instance is leaving ([`crate::store::leaves::agent_is_out`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn agent_is_out(&self) -> Result<bool, Failure>;
+
     /// Audit the decision.
     ///
     /// # Errors
@@ -254,6 +262,12 @@ async fn application<E: Effects + ?Sized>(
     let identity = text(event, &["sender", "identity"]);
     if let Some(state) = beacon(e, &mut made, event, identity).await? {
         return Ok(state);
+    }
+    // Only what the agent would get: the counts, the floor and the beacons go on
+    // until this instance is out.
+    if made.delivery.is_some() && e.agent_is_out()? {
+        made.delivery = None;
+        made.decision = Decision::drop(crate::store::leaves::LEAVING);
     }
     e.audit(identity, &made.kind, size, &made.decision)?;
     // SPEC §10.3 on the hop alone, before and whatever the policy decided:

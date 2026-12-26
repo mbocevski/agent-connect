@@ -240,7 +240,7 @@ async def test_a_transfer_unblocks_a_leave_waiting_for_it(
 ) -> None:
     """A transfer that dropped the new owner's pending leave left it the
     owner's last instance (``leave_blocked``); handing ownership on lets
-    the leave go on."""
+    the leave go on. Its agent stays out all the time."""
     a = await cluster.node()
     gid = await a.create_group("Unblock", "A leave that waits for a transfer")
     await a.idle()
@@ -253,7 +253,22 @@ async def test_a_transfer_unblocks_a_leave_waiting_for_it(
     await b.idle()
     assert await a.transfer_ownership(gid, b.me) == "committing"
     await b.wait(lambda: info(b, gid)["leaving"]["blocked"])
-    assert [d["reason"] for d in data(b, "leave_blocked")] == ["owner_must_transfer"]
+    (blocked,) = data(b, "leave_blocked")
+    assert blocked["reason"] == "owner_must_transfer"
+    assert "Hand ownership over" in blocked["warning"]
+    assert "Your agent gets nothing new" in blocked["note"]
+    got = len(b.adapter.deliveries)
+    await a.send(gid, {"text": "to the owner"})
+    await c.wait(lambda: any("to the owner" in str(d) for d in c.adapter.deliveries))
+    await b.idle()
+    assert len(b.adapter.deliveries) == got
+    with pytest.raises(ApiCallError) as refused:
+        await b.send(gid, {"text": "from the owner's agent"})
+    assert (refused.value.status, refused.value.code) == (409, "leaving")
+    # What the human does still works.
+    assert await b.change_policy(gid, {"max_members": 10}) == "committing"
+    await converged([a, b, c], gid)
+    assert policy(a, gid)["max_members"] == 10
     for n in (a, c):
         malicious_relay(n).server_filters.clear()
     assert await b.transfer_ownership(gid, a.me) == "committing"

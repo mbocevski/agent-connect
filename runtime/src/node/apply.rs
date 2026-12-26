@@ -342,6 +342,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         ready(super::floor::accept(self.t, self.group_id, event, &inner))
     }
 
+    fn agent_is_out(&self) -> Result<bool, Failure> {
+        self.t
+            .stored(|tx| crate::store::leaves::agent_is_out(tx, self.group_id))
+    }
+
     /// A drop counts against its sender (`SafetyPolicy.violation`): the
     /// `repeated_violations` alert's data when the count reaches the
     /// group's threshold, at most once per window and sender. The count and

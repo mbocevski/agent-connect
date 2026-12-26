@@ -212,6 +212,10 @@ impl QueueHost for Host<'_> {
         }))
     }
 
+    fn agent_is_out(&self, _: &str) -> Result<bool, Stop> {
+        Ok(false)
+    }
+
     fn auto_ending(&self, group_id: &str) -> Result<bool, Stop> {
         self.call(format!("auto_ending:{group_id}"));
         if self.failing {

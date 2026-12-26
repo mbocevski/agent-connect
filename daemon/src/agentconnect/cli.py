@@ -2043,6 +2043,7 @@ def _echo_own_leave(view: dict[str, Any]) -> None:
         if view["leaving"]["blocked"]:
             typer.echo("  This is the owner's last instance: hand ownership over to another")
             typer.echo("  member first (`agentconnect group transfer`), and the leave goes on.")
+            typer.echo("  Your agent gets and sends nothing new in the group meanwhile.")
     if view["mismatch_leave"] is not None:
         typer.echo(f"Mismatch  {_mismatch_leave(view['mismatch_leave'])}")
 
@@ -2148,7 +2149,8 @@ def _report_mismatch(api: ApiClient, gid: str, info: dict[str, Any], as_json: bo
     cls=IdArgsCommand,
     help="Leave a group. The owner must hand over ownership first. Uses the human token "
     "when you can read it (after the owner asked everyone to leave, leaving is the "
-    "human's answer), else the agent token, which is refused then (`human_decides`).",
+    "human's answer), else the agent token, which is refused then (`human_decides`). "
+    "Your agent gets and sends nothing new in the group from then on.",
 )
 def leave(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     with guard(as_json):
