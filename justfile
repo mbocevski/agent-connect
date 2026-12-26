@@ -208,6 +208,27 @@ nightly-mutants *args:
 nightly-mutants-shard shard *args:
     cargo mutants -p agentconnect-core --no-shuffle --shard {{ shard }} {{ args }}
 
+# Uncommitted edits count too; a new file only once git knows it (`git add -N`). One
+# worker, at low priority and on about 8 threads: each more would build every
+# dependency again, and cargo-mutants would take every core.
+# Mutation testing of what this branch changes in core/, for a PR that touches it
+mutants-diff *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    diff="$(mktemp)"
+    trap 'rm -f "$diff"' EXIT
+    base="$(git merge-base origin/main HEAD)"
+    git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ "$base" -- core >"$diff"
+    if [ ! -s "$diff" ]; then
+        echo "mutants-diff: no change in core/ since origin/main"
+        exit 0
+    fi
+    # Kept, so that only the first run builds the dependencies.
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(scripts/target-dir.sh "$PWD")}"
+    export CARGO_TARGET_DIR
+    NEXTEST_TEST_THREADS=8 nice -n 19 scripts/ram-tmp.sh cargo mutants \
+        -p agentconnect-core --no-shuffle --in-diff "$diff" --jobserver-tasks 8 {{ args }}
+
 # The relay's load tests (budgets, stalls, the purge) and the wire sizes its caps rely on (ignored by `just test`)
 nightly-relay-load:
     cargo nextest run --release -p agentconnect-relay --locked --run-ignored only

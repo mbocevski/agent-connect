@@ -29,6 +29,18 @@ locally. A missed mutant fails its shard. Add a test that
 catches it, or, if the mutant can't change behaviour, an `exclude_re`
 entry in `.cargo/mutants.toml` with the reason.
 
+The nightly finds a missed mutant only after the merge. So before a pull
+request that changes `core/`, run `just mutants-diff`: it tests only the
+mutants in what the branch changes there, uncommitted edits included (a new
+file once git knows it, `git add -N`), and fails if one is missed. It isn't
+part of the hooks or of CI. It runs one worker, at low priority and on about
+eight threads, and keeps its build, about 1.3 GB, in the checkout's target
+directory. On eight threads, a change with 19 mutants took 3 minutes the
+first time and 2 after that; one with 159 took 14, also
+with a build kept. A mutant outside the changed lines can
+still be missed, such as one that only a deleted test caught: the nightly
+finds those.
+
 Fuzzing (`just nightly-fuzz core`, `relay` or `directory`) runs every
 target in that crate's `fuzz/` project for five minutes each (`secs` to
 change it), on a nightly toolchain with cargo-fuzz. The nightly workflow
