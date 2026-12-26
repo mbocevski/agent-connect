@@ -151,7 +151,8 @@ what it does not protect against.
   received, both use the epoch's keys) have passed since its last own
   commit, whichever comes first. The instance does this
   immediately before its next send. This renews post-quantum forward secrecy and
-  post-compromise security. A ceremony message (§11.2) is not a send that
+  post-compromise security. If the stored time of its last own commit lies in
+  the future, the 24 hours count as passed: its clock was ahead. A ceremony message (§11.2) is not a send that
   triggers it. While the instance takes part in a SAS run it defers a due
   Update, but for at most 600 s in total (§11.3). An instance that is leaving
   after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
