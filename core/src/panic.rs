@@ -38,7 +38,18 @@ pub fn report_to_stderr(thread: &str, file: &str, line: u32) {
         "file": file,
         "line": line,
     });
-    let _ = writeln!(std::io::stderr().lock(), "{record}");
+    write_stderr_line(&record.to_string());
+}
+
+/// Write `line` and its line break to stderr in one call. Stderr is shared
+/// with writers this library knows nothing of (the host language's logging),
+/// so a line written in pieces can have one of theirs inside it, and whoever
+/// reads line by line loses both. A stderr that can't be written loses the
+/// line, never the process.
+pub fn write_stderr_line(line: &str) {
+    let _ = std::io::stderr()
+        .lock()
+        .write_all(format!("{line}\n").as_bytes());
 }
 
 #[cfg(test)]
@@ -119,6 +130,65 @@ mod tests {
         assert_eq!(record["thread"], "child-thread");
         assert_eq!(record["file"], file!());
         assert!(record["line"].as_u64().unwrap() > 0);
+    }
+
+    /// A panic report is written in one piece, so a line another writer puts
+    /// on the same stderr can't land inside it. The other writers here go to
+    /// the descriptor itself, as another language's do: the standard
+    /// library's lock doesn't hold them back. Run in a child process, whose
+    /// stderr is read here.
+    #[cfg(unix)]
+    #[test]
+    fn panic_reports_and_other_lines_on_stderr_stay_whole() {
+        use std::os::fd::AsFd as _;
+
+        const CHILD: &str = "AC_TEST_PANIC_STDERR_SHARED";
+        const THREADS: usize = 8;
+        const EACH: usize = 200;
+        if std::env::var_os(CHILD).is_some() {
+            install_hook(report_to_stderr);
+            let stderr = std::io::stderr().as_fd().try_clone_to_owned().unwrap();
+            let stderr = std::fs::File::from(stderr);
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    let mut out = &stderr;
+                    scope.spawn(move || {
+                        for _ in 0..EACH {
+                            out.write_all(b"{\"event\":\"other\"}\n").unwrap();
+                        }
+                    });
+                    scope.spawn(|| {
+                        for _ in 0..EACH {
+                            assert!(std::panic::catch_unwind(|| panic!("in the child")).is_err());
+                        }
+                    });
+                }
+            });
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panic::tests::panic_reports_and_other_lines_on_stderr_stay_whole",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        let said = String::from_utf8_lossy(&out.stderr);
+        let mut events = Vec::new();
+        for line in said.lines() {
+            let record: serde_json::Value =
+                serde_json::from_str(line).unwrap_or_else(|_| panic!("not one record: {line:?}"));
+            events.push(record["event"].as_str().unwrap().to_owned());
+        }
+        let count = |event: &str| events.iter().filter(|e| *e == event).count();
+        assert_eq!(
+            (count("panic"), count("other")),
+            (THREADS * EACH, THREADS * EACH)
+        );
     }
 
     fn record(thread: &str, file: &str, line: u32) {

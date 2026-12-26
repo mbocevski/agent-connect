@@ -8,6 +8,7 @@ import logging
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import override
 
 import pytest
 import structlog
@@ -185,3 +186,21 @@ def test_a_flood_while_the_host_holds_the_gil_never_blocks_the_node() -> None:
     dropped = sum(int(str(r["count"])) for r in told)
     assert dropped == 10_000 - len(flooded) > 0
     assert flooded[-1]["note"] == "9999", "the newest are kept"
+
+
+def test_a_line_and_its_break_are_written_in_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two calls would let another writer of stderr put its line in between,
+    and whoever reads line by line would lose both."""
+    written: list[str] = []
+
+    class Stderr(io.StringIO):
+        @override
+        def write(self, text: str) -> int:
+            written.append(text)
+            return len(text)
+
+    monkeypatch.setattr(sys, "stderr", Stderr())
+    log.get("test").info("one_record", n=1)
+    (line,) = written
+    assert line.endswith("\n")
+    assert json.loads(line)["event"] == "one_record"

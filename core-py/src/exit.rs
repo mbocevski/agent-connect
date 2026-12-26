@@ -278,7 +278,9 @@ fn leave(py: Python<'_>) -> PyResult<()> {
 fn say_stuck(py: Python<'_>, kinds: String) {
     let (said, all) = mpsc::channel::<()>();
     let _ = std::thread::Builder::new().spawn(move || {
-        eprintln!("agentconnect: Python exits while a thread is still busy in it: {kinds}");
+        agentconnect_core::panic::write_stderr_line(&format!(
+            "agentconnect: Python exits while a thread is still busy in it: {kinds}"
+        ));
         drop(said);
     });
     py.detach(move || {

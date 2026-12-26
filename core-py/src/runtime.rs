@@ -136,8 +136,8 @@ impl Boundary {
             return true;
         }
         if !self.lost.swap(true, Ordering::SeqCst) {
-            eprintln!(
-                "agentconnect: the runtime's dispatcher thread has stopped; deliveries wait until the runtime is closed"
+            agentconnect_core::panic::write_stderr_line(
+                "agentconnect: the runtime's dispatcher thread has stopped; deliveries wait until the runtime is closed",
             );
         }
         false
@@ -398,7 +398,9 @@ impl Adapter for PyAdapter {
     /// call from a `tokio` worker, rule 1).
     fn on_event(&self, _: Option<&View>, _: &Event) -> Handover {
         debug_assert!(false, "core-py runs no events loop");
-        eprintln!("agentconnect: an event reached a Python adapter, which takes none yet");
+        agentconnect_core::panic::write_stderr_line(
+            "agentconnect: an event reached a Python adapter, which takes none yet",
+        );
         Handover {
             outcome: Box::pin(async { Outcome::Retry }),
             stopped: Box::pin(async {}),

@@ -161,7 +161,10 @@ class _Stderr:
     """Writes each rendered line to the current ``sys.stderr``."""
 
     def msg(self, message: str) -> None:
-        print(message, file=sys.stderr, flush=True)
+        # One call: ``print`` writes the line break on its own, and another
+        # writer of stderr (the panic report, a thread) can get in between.
+        sys.stderr.write(message + "\n")
+        sys.stderr.flush()
 
     debug = info = warning = warn = error = exception = critical = fatal = log = msg
 
