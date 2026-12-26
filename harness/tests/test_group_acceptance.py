@@ -156,6 +156,13 @@ async def test_mention_mode_unaddressed_does_not_trigger_and_a_two_agent_loop_pa
         await until(lambda n=n: bool(controls(n, "control.resume", a)))
     again = await say(a, gid, "after resume", [b.me])
     assert await heard([b, c], again) == [(True, 1), (False, 1)]
+    # A second pause, or anything addressed to c, would be here by the time a
+    # later message of its sender is: "after resume" is a's, these b's and c's.
+    for sender, others, mark in ((b, (a, c), "from b"), (c, (a, b), "from c")):
+        await heard(list(others), await say(sender, gid, mark, ["*"]))
+    for sender in nodes:
+        counts = [len(controls(n, "control.pause", sender)) for n in nodes if n is not sender]
+        assert counts == [1, 1]
     assert not [d for d in c.adapter.deliveries if d.addressed_to_me]
 
 
