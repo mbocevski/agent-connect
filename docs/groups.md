@@ -297,8 +297,10 @@ second invite it accepted earlier can't bring it back after it left. The
 joiner isn't told, and gives up that join when its invite expires. Approving
 the request of an instance that the group still lists is refused with `409
 already_member`, and it stays pending, auto-approve or not. If that instance
-can't use the group, remove it, then approve the request or send a new
-invite. The invite is accepted with `--rejoin` if the instance was in the
+can't use the group, it has to be removed first, by someone who may remove
+members. An instance of the owner can only be removed by another one of the
+owner's ([An owner with one instance](#an-owner-with-one-instance)). Then
+approve the request or send a new invite. The invite is accepted with `--rejoin` if the instance was in the
 group before ([Removing](#removing)), and without it if its Welcome never
 arrived.
 

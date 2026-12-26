@@ -1837,12 +1837,16 @@ async fn invites_that_expire_together_are_all_forgotten() {
     w.node.stop().await;
 }
 
-/// The human approves the request; the code of a refusal.
-fn approve(w: &World, request_id: &str) -> Result<(), String> {
+/// The human approves the request.
+fn approval(w: &World, request_id: &str) -> Result<(), crate::errors::ApiError> {
     let digest = crate::tokens::HumanDigest::for_tests("t");
     let human = digest.admit("t").unwrap();
-    let approved = w.node.approve(&human, request_id, None);
-    approved.map(drop).map_err(|e| e.code)
+    w.node.approve(&human, request_id, None).map(drop)
+}
+
+/// The human approves the request; the code of a refusal.
+fn approve(w: &World, request_id: &str) -> Result<(), String> {
+    approval(w, request_id).map_err(|e| e.code)
 }
 
 /// The requests and their status, in the order of `ids`.
@@ -1883,7 +1887,11 @@ async fn a_listed_instances_request_waits_until_it_is_removed() {
     let id = env["msg_id"].as_str().unwrap();
     assert_eq!(statuses(&w, &[id]), ["pending"], "not approved unasked");
 
-    assert_eq!(approve(&w, id), Err("already_member".into()));
+    let refused = approval(&w, id).unwrap_err();
+    assert_eq!(refused.code, "already_member");
+    // Whoever approves may not be let to remove it (SPEC 9.2).
+    let who = "only another instance of the owner";
+    assert!(refused.message.contains(who), "{}", refused.message);
     let removal = crate::pyjson::loads(br#"{"intent": {"type": "remove"}}"#, 4).unwrap();
     w.node
         .tx(|tx| crate::store::outbox::enqueue(tx, "commit", Some(&w.group), &removal, 0))
