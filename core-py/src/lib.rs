@@ -2423,12 +2423,11 @@ fn supports_protocol(v: u32) -> bool {
     reason = "tests only, and read as the extension loads, before any node runs"
 )]
 fn log_nodes_to_stderr_if_asked() {
-    use std::io::Write;
     if std::env::var_os("AC_TEST_NODE_LOG").is_some_and(|v| v == "1") {
         let collector = agentconnect_runtime::log::Collector::new(
             tracing::Level::INFO,
             |record: agentconnect_runtime::log::Record| {
-                let _ = writeln!(std::io::stderr().lock(), "{}", record.line(""));
+                agentconnect_core::panic::write_stderr_line(&record.line(""));
             },
         );
         // Already set in this process (a second load): the first one stays.

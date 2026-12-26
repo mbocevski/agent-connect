@@ -320,8 +320,8 @@ impl Boundary {
             return true;
         }
         if !self.lost.swap(true, Ordering::SeqCst) {
-            eprintln!(
-                "agentconnect: the node's adapter dispatcher has stopped; deliveries wait until the node stops"
+            agentconnect_core::panic::write_stderr_line(
+                "agentconnect: the node's adapter dispatcher has stopped; deliveries wait until the node stops",
             );
         }
         false
@@ -970,8 +970,8 @@ fn dispatcher(weak: &Weak<Boundary>, rx: &mpsc::Receiver<Job>) {
             });
         }));
         if ran.is_err() {
-            eprintln!(
-                "agentconnect: a batch of the node's adapter dispatcher failed; it is retried"
+            agentconnect_core::panic::write_stderr_line(
+                "agentconnect: a batch of the node's adapter dispatcher failed; it is retried",
             );
         }
     }
