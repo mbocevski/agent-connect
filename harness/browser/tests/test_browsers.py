@@ -42,7 +42,7 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <script type="module">
 import init, * as wasm from "./agentconnect_runtime_wasm.js";
-import { HELP, OPEN_MS, Supervisor } from "./supervisor.js";
+import { HELP, SLOW_MS, Supervisor } from "./supervisor.js";
 window.HELP = HELP;
 await init();
 window.call = async (name, ...args) => {
@@ -114,15 +114,15 @@ window.scanOpfs = async (marker) => {
   return { bytes, found };
 };
 // The member `main`, kept running by the shipped supervisor. `told` is all it
-// said, with its delays cut short so that a test needn't wait for them. Its
-// limit for opening stays.
+// said, with its delays cut short so that a test needn't wait for them. The
+// time after which a start is slow stays.
 window.supervise = (settings) => {
   window.told = [];
   window.member = new Supervisor({
     start: () => new Worker("./member.js", { type: "module" }),
     open: (call) => call("memberOpen", "main", settings, false),
     tell: (state) => window.told.push(state),
-    time: { after: (ms, f) => setTimeout(f, ms === OPEN_MS ? ms : 20) },
+    time: { after: (ms, f) => setTimeout(f, ms === SLOW_MS ? ms : 20) },
   });
 };
 window.supervised = (name, ...args) => window.member.call(name, ...args).then(
@@ -1308,9 +1308,9 @@ async def test_a_second_tab_waits_its_turn_and_starts_on_request(
     main, other, group = await in_a_group(page, listed_relay)
     path = f"/v0/groups/{group}/messages"
     words = await other.worker("endWords")
-    # `worker` is the page's own: the script didn't load.
+    # The page's own: the script didn't load, or the start takes long.
     known = await page.evaluate("() => Object.keys(window.HELP)")
-    assert sorted([*words, "worker"]) == sorted(known)
+    assert sorted([*words, "worker", "slow"]) == sorted(known)
 
     tab = await page.context.new_page()
     await tab.goto(page.url)

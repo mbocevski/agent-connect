@@ -2,14 +2,15 @@
 // (js/worker.js), with made-up workers and a made-up time.
 import assert from "node:assert/strict";
 
-import { CallError, DELAYS_MS, HELP, OPEN_MS, SOUND_MS, Supervisor } from "../js/supervisor.js";
+import { CallError, DELAYS_MS, HELP, SLOW_MS, SOUND_MS, Supervisor } from "../js/supervisor.js";
 import { storageLock } from "../js/storage.js";
 import { serve } from "../js/worker.js";
 
 const settled = () => new Promise((done) => setImmediate(done));
 
 function made({ open = async () => {}, tell = () => {}, refuse = () => false } = {}) {
-  const workers = [], told = [], timers = [];
+  // `slow` are the timers of a start that takes long, `timers` all others.
+  const workers = [], told = [], timers = [], slow = [];
   const time = { at: 0 };
   const supervisor = new Supervisor({
     start() {
@@ -35,8 +36,12 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false } =
     },
     time: {
       now: () => time.at,
-      after: (ms, f) => timers[timers.push({ ms, f }) - 1],
-      cancel: (timer) => timers.splice(timers.indexOf(timer), 1),
+      after: (ms, f) => {
+        const timer = { ms, f, in: ms === SLOW_MS ? slow : timers };
+        timer.in.push(timer);
+        return timer;
+      },
+      cancel: (timer) => timer.in.splice(timer.in.indexOf(timer), 1),
     },
   });
   const next = async () => {
@@ -45,7 +50,7 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false } =
     f();
     await settled();
   };
-  return { supervisor, workers, told, timers, time, next };
+  return { supervisor, workers, told, timers, slow, time, next };
 }
 
 const refused = (call, code) =>
@@ -148,35 +153,37 @@ const refused = (call, code) =>
   assert.deepEqual(told.at(-1), { state: "running" });
 }
 
-// A node that never says whether it opened: the page isn't left waiting. One
-// that opened in time has no limit left, nor has one that was ended.
-{
-  const { workers, told, timers, next } = made({ open: () => new Promise(() => {}) });
-  for (const inMs of DELAYS_MS) {
-    await workers.at(-1).say("ready");
-    assert.deepEqual(timers.map((t) => t.ms), [OPEN_MS]);
-    await next();
-    assert.ok(workers.at(-1).ended);
-    assert.deepEqual(told.at(-1), { state: "restarting", why: "held", inMs });
-    await next();
-  }
-  await workers.at(-1).say("ready");
-  await next();
-  assert.deepEqual(told.at(-1), { state: "gave_up", why: "held", help: HELP.held });
-  assert.deepEqual(timers, []);
-}
-{
-  const { supervisor, workers, timers } = made();
-  await workers[0].say("ready");
-  assert.deepEqual(timers, []);
+// A start that takes long, in loading or in opening: the page hears what helps
+// and nothing is ended, so a slow one still gets there. The person can ask for
+// another. One that opened, failed or was ended has nothing left to say.
+for (const loaded of [false, true]) {
+  let opened;
+  const { supervisor, workers, told, slow } = made({ open: () => new Promise((done) => (opened = done)) });
+  if (loaded) await workers[0].say("ready");
+  assert.equal(slow.length, 1);
+  slow.shift().f();
+  assert.deepEqual(told, [{ state: "starting", why: "slow", help: HELP.slow }]);
+  assert.equal(workers.length, 1);
+  assert.ok(!workers[0].ended);
+  await refused(supervisor.call("a"), "not_running");
+  if (!loaded) await workers[0].say("ready");
+  opened();
+  await settled();
+  assert.deepEqual(told.at(-1), { state: "running" });
   supervisor.restart();
-  assert.deepEqual(timers, []);
+  assert.ok(workers[0].ended);
+  assert.equal(slow.length, 1, "the new one's");
+  supervisor.stop();
+  assert.deepEqual(slow, []);
 }
 {
-  const { supervisor, workers, timers } = made({ open: () => new Promise(() => {}) });
-  await workers[0].say("ready");
-  supervisor.stop();
-  assert.deepEqual(timers, []);
+  const { workers, slow, next } = made();
+  await workers[0].say("ended", "panicked");
+  assert.deepEqual(slow, []);
+  await next();
+  assert.equal(slow.length, 1);
+  await workers[1].say("ready");
+  assert.deepEqual(slow, []);
 }
 
 // The application stops it, or asks for yet another, as it hears of a start:

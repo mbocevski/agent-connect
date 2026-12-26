@@ -379,8 +379,9 @@ contract.
     the person asks, without the page being loaded anew. It deletes nothing.
     The browser ends a worker that hangs too, and frees its lock and files
     only then; the new worker waits for both, so two never have the
-    databases, and neither do two tabs. A wait that gets no answer ends too:
-    the script gives a node 90 s to open, then tells the reason `held`.
+    databases, and neither do two tabs. A start that takes longer than 30 s
+    is told to the page with what helps, but not ended: on a slow device the
+    next one would take as long.
     WebKit may not end a loop that never leaves the module: that worker then
     keeps the databases, and a processor busy, until the whole browser is
     closed. No other opens

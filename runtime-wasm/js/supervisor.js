@@ -7,9 +7,9 @@
 export const DELAYS_MS = [1000, 2000, 5000, 15000, 60000];
 // A worker that ran this long starts the row anew.
 export const SOUND_MS = 10 * 60 * 1000;
-// How long a node may take to open, once its module is loaded. The waits for
-// the lock and the files (storage.rs) end long before.
-export const OPEN_MS = 90 * 1000;
+// A start that takes longer than this is told as slow. It isn't ended: on a
+// slow device the next one would take as long.
+export const SLOW_MS = 30 * 1000;
 
 // "Free some storage" makes people clear the site's data, which is the member.
 const KEEP = "Don't clear this site's data: that deletes your identity and groups on this device for good.";
@@ -26,6 +26,7 @@ export const HELP = {
   version: "The stored data is from another version. Reload the page to get the newest one, then try again.",
   settings: "The application's settings are refused: they have to be corrected.",
   worker: "The member's program didn't load. Check the connection, then reload the page.",
+  slow: "Starting takes longer than usual. Wait a little, or try again. If that doesn't help, close the browser completely and open it again.",
   other: "Try again. If it goes on, reload the page.",
 };
 // Trying again by itself changes nothing about these.
@@ -47,6 +48,7 @@ export class CallError extends Error {
 //   {state: "running"}                        the node is open; after a
 //                                             restart, what is stored counts
 //   {state: "starting"}                       after `restart()`
+//   {state: "starting", why: "slow", help}    it goes on, and may still open
 //   {state: "restarting", why, inMs}
 //   {state: "gave_up", why, help}             until `restart()`
 // `why` and `help` are a word and its sentence of HELP.
@@ -59,7 +61,7 @@ export class Supervisor {
   #failures = 0;
   #since = 0;
   #timer = null;
-  #opening = null;
+  #slow = null;
   #stopped = false;
 
   constructor({ start, open, tell, time = {} }) {
@@ -118,6 +120,10 @@ export class Supervisor {
     this.#since = this.#time.now();
     const worker = this.#start();
     this.#worker = worker;
+    this.#slow = this.#time.after(SLOW_MS, () => {
+      this.#slow = null;
+      this.#tell({ state: "starting", why: "slow", help: HELP.slow });
+    });
     // What comes from a worker that was replaced counts for nothing.
     const failed = (why) => worker === this.#worker && this.#failed(why);
     // Before it is ready its script didn't load; after that the module broke.
@@ -134,11 +140,10 @@ export class Supervisor {
       }
       if (what === "ready") {
         ready = true;
-        this.#opening = this.#time.after(OPEN_MS, () => failed("held"));
         return this.#open((name, ...args) => this.#send(worker, name, args)).then(
           () => {
             if (worker !== this.#worker) return;
-            this.#opened();
+            this.#settled();
             this.#running = true;
             this.#tell({ state: "running" });
           },
@@ -153,10 +158,10 @@ export class Supervisor {
     });
   }
 
-  // The limit for opening no longer counts.
-  #opened() {
-    if (this.#opening !== null) this.#time.cancel(this.#opening);
-    this.#opening = null;
+  // The start is over: nothing more to say about how long it takes.
+  #settled() {
+    if (this.#slow !== null) this.#time.cancel(this.#slow);
+    this.#slow = null;
   }
 
   #send(worker, name, args) {
@@ -176,7 +181,7 @@ export class Supervisor {
   #end() {
     this.#worker?.terminate();
     this.#worker = null;
-    this.#opened();
+    this.#settled();
     this.#running = false;
     const calls = [...this.#calls.values()];
     this.#calls.clear();
