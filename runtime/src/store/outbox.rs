@@ -533,7 +533,8 @@ pub enum Reveal {
     Absent,
     /// It was queued and not sealed: failed, so it is never sent.
     Withdrawn,
-    /// It is sealed, so its nonce is spent. It stays.
+    /// It is sealed, or was and the relay refused it ([`SENT_BEFORE`]), so its
+    /// nonce is spent. It stays.
     Sealed,
 }
 
@@ -546,7 +547,8 @@ pub enum Reveal {
 pub fn withdraw_sas(tx: &mut dyn Tx, run: &str) -> Result<Reveal, StorageError> {
     let rows = tx.query(
         "SELECT seq, json_extract(payload, '$.sas.kind'), \
-         json_extract(payload, '$.env') IS NOT NULL FROM outbox \
+         json_extract(payload, '$.env') IS NOT NULL, \
+         json_extract(payload, '$.sent_before') IS NOT NULL FROM outbox \
          WHERE state = 'queued' AND kind = 'app' \
          AND json_extract(payload, '$.sas.run') = ? \
          AND json_extract(payload, '$.sas.kind') IN (?, ?)",
@@ -554,11 +556,13 @@ pub fn withdraw_sas(tx: &mut dyn Tx, run: &str) -> Result<Reveal, StorageError> 
     )?;
     let mut reveal = Reveal::Absent;
     for r in &rows {
-        let sealed = int(&r[2], "outbox.payload")? != 0;
+        let is_reveal = text(&r[1], "outbox.payload")? == SAS_REVEAL;
+        let sealed =
+            int(&r[2], "outbox.payload")? != 0 || (is_reveal && int(&r[3], "outbox.payload")? != 0);
         if !sealed {
             update(tx, int(&r[0], "outbox.seq")?, None, Some("failed"))?;
         }
-        if text(&r[1], "outbox.payload")? == SAS_REVEAL {
+        if is_reveal {
             reveal = if sealed {
                 Reveal::Sealed
             } else {
@@ -588,8 +592,8 @@ crate::redact::redacting_debug!(Unsealed {
     hidden: [nonce],
 });
 
-/// The queued reveals that aren't sealed. One this store wouldn't write is
-/// left out.
+/// The queued reveals that aren't sealed and never were. One this store
+/// wouldn't write is left out.
 ///
 /// # Errors
 ///
@@ -601,7 +605,8 @@ pub fn unsealed_reveals(tx: &dyn Tx) -> Result<Vec<Unsealed>, StorageError> {
          json_extract(payload, '$.inner.body.nonce'), created_at FROM outbox \
          WHERE state = 'queued' AND kind = 'app' \
          AND json_extract(payload, '$.sas.kind') = ? \
-         AND json_extract(payload, '$.env') IS NULL ORDER BY seq",
+         AND json_extract(payload, '$.env') IS NULL \
+         AND json_extract(payload, '$.sent_before') IS NULL ORDER BY seq",
         &[t(SAS_REVEAL)],
     )?;
     let read = |r: &Vec<SqlValue>| {
