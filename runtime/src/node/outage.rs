@@ -794,6 +794,13 @@ impl Outage {
             let waiting = shut.and_then(|shut| shut.waiting.take());
             if let Some(waiting) = waiting.filter(|_| passed.is_some()) {
                 gone = state.forget(&waiting.key);
+                if waiting.replay {
+                    // It took the place of the one that was passed.
+                    let of_group =
+                        |k: &&Kept| subject(&k.frame).is_some_and(|(of, _)| of == Some(group));
+                    let key = state.kept.iter().find(of_group).map(|k| k.key.clone());
+                    gone = key.and_then(|key| state.forget(&key));
+                }
             }
             state.close(group, connection);
         }

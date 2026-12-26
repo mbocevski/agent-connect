@@ -1929,6 +1929,39 @@ fn a_message_without_room_that_is_passed_is_told_of() {
     assert_eq!(r.told("application_gap"), 1);
 }
 
+/// A Welcome passed a message, and the join it made is finished only by a
+/// replay that failed first and so took the message's place in the line. The
+/// message is lost and told of all the same: the group doesn't wait for it any
+/// more, however long it would still fail.
+#[test]
+fn a_join_finished_by_a_later_replay_forgets_the_message_it_passed() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.stuck = Some("m-1");
+    r.fails = Fails::Writes;
+    r.send(old);
+    r.send(welcome);
+    r.settle_for(200);
+    assert_eq!(r.w.node.journal_pending().unwrap().len(), 1, "it joined");
+    r.fails = Fails::Nothing;
+    r.unreadable = Some((b64(group.group_id()), true));
+    r.connect();
+    r.send(new);
+    r.settle_for(3);
+    assert_eq!(r.recorded(&group), [""; 0], "the join isn't recorded");
+    r.unreadable = None;
+    r.settle(200, "the join is finished");
+    r.has_all(&group, &sent, "after the join");
+    assert_eq!(r.told("application_gap"), 1);
+    assert!(r.is_caught_up());
+}
+
 /// What the random test knows of one group.
 struct Told {
     group: Group,
