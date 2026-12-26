@@ -37,6 +37,9 @@ pub enum Settled {
     Pending,
 }
 
+/// How soon a purge is looked at again that waits for the clock to be believed.
+const HELD_BACK_SECS: i64 = 3600;
+
 impl Settled {
     /// As the Python names it.
     #[must_use]
@@ -181,16 +184,15 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     ///
     /// The store's.
     pub fn purge(&self) -> Result<(), Failure> {
-        let now = self.host.now();
+        let now = self.host.retention_now();
         in_tx(&self.host, |tx, _| Ok(introductions::purge(tx, now)?))?;
         self.purge_knocks()
     }
 
     /// The ledger forgets knocks past `forget_after`, and ended knocks and
-    /// decided requests go after a week (`_purge_knocks`). Always at the
-    /// clock's now: nothing is kept from a pass that ran while the clock
-    /// was ahead, so a clock put right never forgets an entry before its
-    /// time again.
+    /// decided requests go after a week (`_purge_knocks`). At the
+    /// time retention goes by ([`KnockOwnerHost::retention_now`]), so a clock
+    /// that is ahead forgets nothing before its time.
     ///
     /// # Errors
     ///
@@ -201,7 +203,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// On a lock another thread poisoned.
     pub fn purge_knocks(&self) -> Result<(), Failure> {
         let host = &self.host;
-        let now = host.now();
+        let now = host.retention_now();
         // A retention that can't be read is never read as none: nothing the
         // configured one would keep goes.
         let Some(retention_days) = host.audit_retention_days() else {
@@ -234,6 +236,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     pub fn next_due(&self) -> Result<Option<i64>, Failure> {
         let host = &self.host;
         let now = host.now();
+        let purged_by = host.retention_now();
         let mut times = in_tx(host, |tx, _| {
             let mut times: Vec<i64> = knocks::in_states(tx, &["pending", "checking"])?
                 .iter()
@@ -241,7 +244,11 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                 .collect();
             times.extend(owner_domains_due(host, tx)?);
             if let Some(purge) = crate::store::introductions::next_purge(tx)? {
-                times.push(purge + 1);
+                let due = purge + 1;
+                // Past by the clock, but not by the time that the purge goes by:
+                // nothing tells when the two agree again, so it looks at times.
+                let held = due <= now && due > purged_by;
+                times.push(if held { now + HELD_BACK_SECS } else { due });
             }
             times.extend(
                 knocks::in_states(tx, &["approving"])?

@@ -21,10 +21,12 @@
 //!    pass, the knocker's send, the outbox scheduler);
 //! 2. the knocks' Welcome-and-lapse lock;
 //! 3. the REST client's timestamp lock;
-//! 4. a store transaction;
-//! 5. the in-memory state a transaction updates (SAS runs, introductions,
-//!    violations, rate counts, event causes);
-//! 6. the core's client lock.
+//! 4. the lock of a count of the running time;
+//! 5. a store transaction;
+//! 6. the in-memory state a transaction updates (SAS runs, introductions,
+//!    violations, rate counts, event causes) or asks for (the time the
+//!    deletions go by);
+//! 7. the core's client lock.
 //!
 //! A lock is never taken while one later in this list is held. The core's
 //! client lock and the leaf locks (door keys, knock windows, the relay

@@ -105,6 +105,9 @@ async fn the_relay_client_talks_to_the_real_relay() {
         None,
     )
     .unwrap();
+    // Its HTTP server's clock, which is the computer's.
+    let time = rest.time().await.unwrap();
+    assert!(time.abs_diff(i64::try_from(since_epoch.as_secs()).unwrap()) < 600);
     let invite_id = id16(&rng);
     let expires = since_epoch.as_secs() + 3600;
     let meta = json!({

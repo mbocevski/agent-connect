@@ -95,7 +95,10 @@ pub(crate) fn node_over<
     node_set_up(clock, timer, keys, transport, |_| {})
 }
 
-fn node_set_up<T: crate::platform::Transport + 'static, M: crate::platform::Timer + 'static>(
+pub(crate) fn node_set_up<
+    T: crate::platform::Transport + 'static,
+    M: crate::platform::Timer + 'static,
+>(
     clock: Arc<FakeClock>,
     timer: Arc<M>,
     keys: Arc<dyn KeyStore>,

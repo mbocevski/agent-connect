@@ -44,7 +44,8 @@ use crate::platform::{
 use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::retention::{self, Forgetting, Trimmed, Trimming};
-use crate::store::{attempts, events, inbox, invites, kv, policy, running, settled};
+use crate::store::trusted::Trusted;
+use crate::store::{attempts, events, inbox, invites, kv, policy, running, settled, trusted};
 use crate::violations::{self, Purging};
 
 /// How often, at most, a pass notes the mailbox as read
@@ -70,9 +71,24 @@ const DEFAULT_TRANSCRIPT_DAYS: i64 = crate::policy::DEFAULT_TRANSCRIPT_RETENTION
 pub(super) struct HousekeepingState {
     trimmed: Mutex<Trimmed>,
     online_noted: Mutex<i64>,
-    /// How far the running time is counted ([`Node::count_running`]).
-    counted: Mutex<Option<Duration>>,
+    /// Held by a count from its start to its end, and by whatever changes
+    /// `counted` beside it: one at a time.
+    counting: Mutex<()>,
+    /// What [`Node::count_running`] keeps, from its first call. Only held to
+    /// read or to set it, never while the store is waited for: it is asked for
+    /// inside transactions.
+    counted: Mutex<Option<Counted>>,
     event_retention_days: i64,
+}
+
+/// How far the running time is counted.
+#[derive(Clone, Copy)]
+struct Counted {
+    /// The timer's running time then.
+    since: Duration,
+    /// The time retention goes by, then and as it was last stored.
+    trusted: Trusted,
+    saved: Trusted,
 }
 
 /// When a join whose invite was seen closed is next checked, in unix
@@ -95,6 +111,7 @@ impl HousekeepingState {
         Self {
             trimmed: Mutex::new(Trimmed::default()),
             online_noted: Mutex::new(0),
+            counting: Mutex::new(()),
             counted: Mutex::new(None),
             event_retention_days: config.event_retention_days,
         }
@@ -132,6 +149,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             tracing::warn!(error = kind, "abandon_unregistered_failed");
         }
+        // Last: nothing waits for its answer.
+        self.ask_relay_time().await;
     }
 
     /// Check the pending joins at the relay ([`check_joins`]), and set when
@@ -246,36 +265,130 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// its last frame.
     pub(super) async fn online_worker(&self) {
         loop {
+            // Sooner if the relay's clock can confirm ours by then.
+            let confirms = super::lock(&self.housekeeping.counted)
+                .and_then(|c| c.trusted.confirms_in())
+                .and_then(|secs| u64::try_from(secs).ok())
+                .map_or(ONLINE_EVERY, Duration::from_secs);
             self.timer
-                .sleep_until(self.clock.now() + ONLINE_EVERY)
+                .sleep_until(self.clock.now() + confirms.min(ONLINE_EVERY))
                 .await;
-            self.note_heard();
-            // Told first: a count that is saved ends what there is to tell.
+            // Told first: a write that is saved ends what there is to tell.
             self.tell_unusable();
+            self.note_heard();
             self.count_running();
+            self.ask_relay_time().await;
         }
     }
 
     /// Count the time that has really passed since the last call, for what
-    /// runs from a time in the future ([`running::pass`]), and note what does
-    /// now. It writes only while there is something to count. A failure is
+    /// runs from a time in the future ([`running::pass`]), noting what does
+    /// now, and for the time retention goes by ([`trusted`]). It writes only
+    /// while there is something to count, and else once an hour. A failure is
     /// logged, and the time is counted by the next call.
+    ///
+    /// Never inside a store transaction: it opens its own, and another count may
+    /// be waiting for the store.
     pub(super) fn count_running(&self) {
         if let Some(databases) = self.databases() {
             self.count_running_in(databases.store());
         }
     }
 
+    /// While the clock isn't believed, ask the relay for its own. If the two
+    /// have agreed for long enough, the clock is believed and what is due is
+    /// deleted ([`trusted`]). A relay on this computer has the same clock and
+    /// isn't asked.
+    async fn ask_relay_time(&self) {
+        let waits = || super::lock(&self.housekeeping.counted).is_some_and(|c| c.trusted.waits());
+        if !waits() || !self.link_connected() || self.rest.is_local() {
+            return;
+        }
+        let Some(relay) = self.rest.time().await else {
+            return;
+        };
+        // To the time of the answer; what it changes is stored by the next.
+        self.count_running();
+        {
+            let _one = super::lock(&self.housekeeping.counting);
+            if let Some(counted) = super::lock(&self.housekeeping.counted).as_mut() {
+                counted.trusted = counted.trusted.heard(relay);
+            }
+        }
+        if waits() {
+            self.count_running();
+        } else {
+            self.housekeep().await;
+        }
+    }
+
+    /// The time that retention deletes by: the clock's, unless that has just
+    /// gone far ahead ([`trusted`]). Before anything was counted nothing is known
+    /// of the clock: a time by which nothing is old.
+    pub(super) fn retention_now(&self) -> i64 {
+        let now = self.now_secs();
+        let counted = *super::lock(&self.housekeeping.counted);
+        counted.map_or(0, |c| {
+            let ran = self.timer.running().saturating_sub(c.since).as_secs();
+            c.trusted
+                .step(now, i64::try_from(ran).unwrap_or(i64::MAX))
+                .at
+        })
+    }
+
+    /// Whether a count is under way, which may wait for the store.
+    #[cfg(test)]
+    pub(super) fn is_counting(&self) -> bool {
+        self.housekeeping.counting.try_lock().is_err()
+    }
+
+    /// Believe the clock as it is: a test that moves it stands for time that
+    /// has passed.
+    #[cfg(test)]
+    pub(super) fn believe_clock(&self) {
+        let trusted = Trusted::clock(self.now_secs());
+        *super::lock(&self.housekeeping.counted) = Some(Counted {
+            since: self.timer.running(),
+            trusted,
+            saved: trusted,
+        });
+    }
+
     /// [`Self::count_running`] in `store`, for a stop, which has taken it.
     pub(super) fn count_running_in(&self, store: &SqlCipherStorage) {
-        let mut counted = super::lock(&self.housekeeping.counted);
-        let running = self.timer.running();
-        let since = *counted.get_or_insert(running);
+        let _one = super::lock(&self.housekeeping.counting);
+        let (now, running) = (self.now_secs(), self.timer.running());
+        let last = *super::lock(&self.housekeeping.counted);
+        let since = last.map_or(running, |c| c.since);
         // Whole seconds; the rest is left for the next.
         let ran = running.saturating_sub(since).as_secs();
         let secs = i64::try_from(ran).unwrap_or(i64::MAX);
-        match store.transaction(|tx| running::pass(tx, self.now_secs(), secs)) {
-            Ok(()) => *counted = Some(since + Duration::from_secs(ran)),
+        let done = store.transaction(|tx| {
+            running::pass(tx, now, secs)?;
+            let stored = match last {
+                Some(c) => Some((c.trusted, c.saved)),
+                None => trusted::load(&*tx)?.map(|t| (t, t)),
+            };
+            let Some((before, saved)) = stored else {
+                let trusted = Trusted::unknown(now);
+                trusted::save(tx, trusted)?;
+                return Ok((trusted, trusted));
+            };
+            let trusted = before.step(now, secs);
+            if !trusted.differs(saved) {
+                return Ok((trusted, saved));
+            }
+            trusted::save(tx, trusted)?;
+            Ok((trusted, trusted))
+        });
+        match done {
+            Ok((trusted, saved)) => {
+                *super::lock(&self.housekeeping.counted) = Some(Counted {
+                    since: since + Duration::from_secs(ran),
+                    trusted,
+                    saved,
+                });
+            }
             Err(failure) => {
                 tracing::warn!(error = %failure, "count_running_failed");
             }
@@ -608,13 +721,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
         self.0.clear_parked();
     }
 
-    fn forget_old(&self, now: i64) -> Result<(), Failure> {
-        retention::forget(self, now)
+    // These four delete by the time that a jump of the clock doesn't move.
+    fn forget_old(&self, _now: i64) -> Result<(), Failure> {
+        retention::forget(self, self.0.retention_now())
     }
 
     /// The store's expired entries, and the ledger's in memory with them,
     /// under its lock: no request sees one without the other.
-    fn purge_join_ledger(&self, now: i64) -> Result<(), Failure> {
+    fn purge_join_ledger(&self, _now: i64) -> Result<(), Failure> {
+        let now = self.0.retention_now();
         self.tx(|tx| self.0.joins.purge(tx, now))
     }
 
@@ -625,6 +740,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
     /// At most once a minute (`SafetyPolicy.purge`).
     fn purge_safety(&self) -> Result<(), Failure> {
         let now = self.0.now_secs();
+        // Also what "a minute ago" is measured by: a wait that ends is due.
+        let kept_from = self.0.retention_now();
         let days = self.0.kept.audit_retention_days;
         // The counters' lock is never held across a store transaction: a
         // message's transaction takes it inside its own (store, then lock).
@@ -634,7 +751,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
         let counters = self.0.violations();
         let groups = {
             let mut held = counters.lock().unwrap_or_else(PoisonError::into_inner);
-            if !held.purge_due(now) {
+            if !held.purge_due(kept_from) {
                 return Ok(());
             }
             held.groups()
@@ -652,11 +769,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
             .prune(now, &|group| {
                 windows.get(group).copied().unwrap_or(DEFAULT_WINDOW)
             });
-        violations::purge_stored(now, days, self)
+        violations::purge_stored(kept_from, days, self)
     }
 
     /// At most once a minute (`_trim_tables`).
-    fn trim_tables(&self, now: i64) -> Result<(), Failure> {
+    fn trim_tables(&self, _now: i64) -> Result<(), Failure> {
+        let now = self.0.retention_now();
         let days = self.0.housekeeping.event_retention_days;
         let mut trimmed = self
             .0

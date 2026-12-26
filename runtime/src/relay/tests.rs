@@ -2575,3 +2575,90 @@ async fn a_stuck_write_holds_up_neither_a_kick_nor_a_stop() {
     // The connection is let go: its end of the channel closes.
     assert_eq!(second.from_runtime.recv().await, None);
 }
+
+#[test]
+fn http_dates_are_read() {
+    for (date, secs) in [
+        ("Sun, 06 Nov 1994 08:49:37 GMT", Some(784_111_777)),
+        ("Thu, 01 Jan 1970 00:00:00 GMT", Some(0)),
+        ("Tue, 29 Feb 2000 23:59:59 GMT", Some(951_868_799)),
+        ("Wed, 01 Mar 2000 00:00:00 GMT", Some(951_868_800)),
+        ("Sat, 26 Dec 2026 12:00:00 GMT", Some(1_798_286_400)),
+        ("Sun, 06 Nov 1994 08:49:37 UTC", None),
+        ("Sun, 06 Nov 1994 24:49:37 GMT", None),
+        ("Sun, 06 Nov 1994 08:49 GMT", None),
+        ("Sun, +6 Nov 1994 08:49:37 GMT", None),
+        ("Sun, 6 Nov 1994 08:49:37 GMT", None),
+        ("Sun, 06 nov 1994 08:49:37 GMT", None),
+        ("Sunday, 06-Nov-94 08:49:37 GMT", None),
+        ("784111777", None),
+        ("", None),
+    ] {
+        assert_eq!(super::http_date(date), secs, "{date}");
+    }
+}
+
+/// Which addresses say that the relay runs on this computer.
+#[test]
+fn a_relay_on_this_computer_is_told_by_its_address() {
+    let w = world("relay-local");
+    for (base, local) in [
+        ("https://relay.example.org", false),
+        ("https://relay.example.org:8443/x", false),
+        ("https://localhost.example.org", false),
+        ("http://localhost:8080", true),
+        ("https://127.0.0.1", true),
+        ("http://[::1]:8080/", true),
+    ] {
+        let (transport, _incoming) = MemoryTransport::new(|_| json_answer(204, &json!({})));
+        let rest = RelayRest::new(
+            base,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rest.is_local(), local, "{base}");
+    }
+}
+
+/// The relay's time is read from an answer of any status, but only from one
+/// `Date`: of two, neither is taken.
+#[tokio::test]
+async fn the_relays_time_is_its_only_date() {
+    let w = world("relay-time");
+    let date = |s: &str| ("date".to_owned(), s.to_owned());
+    let (one, two) = (
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:38 GMT",
+    );
+    for (headers, time) in [
+        (vec![date(one)], Some(784_111_777)),
+        (vec![date(one), date(two)], None),
+        (vec![("age".to_owned(), "1".to_owned())], None),
+    ] {
+        let (transport, _incoming) = MemoryTransport::new(move |_| {
+            Ok(crate::platform::HttpResponse {
+                status: 400,
+                headers: headers.clone(),
+                body: Vec::new(),
+            })
+        });
+        let rest = RelayRest::new(
+            "https://relay.example.org",
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rest.time().await, time);
+    }
+}

@@ -430,6 +430,14 @@ impl Why {
     }
 }
 
+/// The host of a URL's `host:port`, an IPv6 address without its brackets.
+fn host_of(host_port: &str) -> &str {
+    match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    }
+}
+
 /// Whether `host` is this machine, as the Python runtime's config decides
 /// it for a plain `ws://` relay.
 fn loopback(host: &str) -> bool {
@@ -462,10 +470,7 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
             host_port
         };
     let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{shown}")));
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.split(':').next().unwrap_or_default(),
-    };
+    let host = host_of(host_port);
     if host.is_empty() {
         return bad("no host");
     }
@@ -1392,6 +1397,38 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
     }
 }
 
+/// The unix seconds of an HTTP date in the one form that is sent today (RFC 9110
+/// §5.6.7): `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date(date: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, date) = date.split_once(", ")?;
+    let [day, month, year, time, "GMT"] = date.split(' ').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let number = |s: &str, digits: usize, most: i64| {
+        let plain = s.len() == digits && s.bytes().all(|b| b.is_ascii_digit());
+        let n = plain.then(|| s.parse::<i64>().ok()).flatten()?;
+        (n <= most).then_some(n)
+    };
+    let [h, m, s] = time.split(':').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let secs = number(h, 2, 23)? * 3600 + number(m, 2, 59)? * 60 + number(s, 2, 60)?;
+    let month = i64::try_from(MONTHS.iter().position(|m| *m == month)?).ok()?;
+    let (day, year) = (number(day, 2, 31)?, number(year, 4, 9999)?);
+    // The year begins in March, so that a leap day is its last.
+    let (year, month) = if month < 2 {
+        (year - 1, month + 10)
+    } else {
+        (year, month - 2)
+    };
+    let leaps = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    let days = year * 365 + leaps + (month * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + secs)
+}
+
 /// Stores each REST `ts` before its request goes out.
 type OnTs = dyn Fn(u64) -> Result<(), String> + Send + Sync;
 
@@ -1614,6 +1651,35 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
             });
         }
         Ok(Value::Object(data))
+    }
+
+    /// Whether the relay's address says that it runs on this computer. A proxy
+    /// or a public name can hide it.
+    pub fn is_local(&self) -> bool {
+        let authority = self.base.split_once("://").map_or("", |(_, rest)| rest);
+        loopback(host_of(authority.split('/').next().unwrap_or_default()))
+    }
+
+    /// The relay's clock, in unix seconds: the `Date` of its answer to a request
+    /// that asks for nothing, whatever its status. `None` if there is no answer,
+    /// or none with a time, as in a browser, which doesn't show the header.
+    pub async fn time(&self) -> Option<i64> {
+        let request = HttpRequest {
+            method: "GET".into(),
+            url: format!("{}/v0/ws", self.base),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let answer = tokio::select! {
+            r = self.transport.request(request) => r,
+            () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => return None,
+        };
+        let headers = answer.ok()?.headers;
+        let mut dates = headers.iter().filter(|(name, _)| name == "date");
+        match (dates.next(), dates.next()) {
+            (Some((_, date)), None) => http_date(date),
+            _ => None,
+        }
     }
 
     /// Register an invite (`POST /v0/invites`) with this instance's mailbox
