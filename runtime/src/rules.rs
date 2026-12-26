@@ -902,6 +902,11 @@ fn record_writes(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error
         let expires_at = trust::lifetime(Some(after))
             .map_err(|e| unreadable(&e))?
             .map(|l| now.saturating_add(l));
+        if !change.moves.is_empty() {
+            // Before a new end is set: moving the approval time later would
+            // take the time the clock was ahead off it.
+            store::trust::start_autos_by(h.tx(), now)?;
+        }
         for m in change.moves {
             let (group, identity) = (
                 m["group_id"].as_str().unwrap_or_default(),
