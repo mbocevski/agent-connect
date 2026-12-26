@@ -436,9 +436,11 @@ async def test_the_socket_answers_as_the_api_in_process(config: Config, options:
     async with made(config, options) as rt:
         gid = (await rt.agent.create_group("Ops"))["group_id"]
         client = ApiClient(rt.config)
-        assert await asyncio.to_thread(
-            client.request, "GET", f"/v0/groups/{gid}"
-        ) == await rt.agent.group_info(gid)
+        over = await asyncio.to_thread(client.request, "GET", f"/v0/groups/{gid}")
+        direct = await rt.agent.group_info(gid)
+        # The group timer looks at the key in its own time, maybe between the two.
+        assert "own_key" in over
+        assert {**over, "own_key": None} == {**direct, "own_key": None}
         with pytest.raises(ApiError) as e:
             await rt.agent.leave("nope")
         assert (e.value.status, e.value.code) == (404, "not_found")

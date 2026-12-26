@@ -52,15 +52,19 @@ class OneByOne:
         return out
 
 
-async def commit_often(n: Node, gid: str, advance: Advance, commits: int) -> None:
-    """``n`` sends a message a day, which begins with a key update (SPEC 3.1).
-    To the node that lags behind, one member's commits are as good as many's."""
+async def commit_often(a: Node, n: Node, gid: str, advance: Advance, commits: int) -> None:
+    """``n`` sends a message a day while ``a`` is off, which begins with a key
+    update (SPEC 3.1). To ``a``, one member's commits are as good as many's. It
+    is off because it would renew its own key each day, and lose those epochs
+    before the test begins; back again, it does that only after its change."""
+    await a.stop()
     for _ in range(commits):
         await advance(25 * 3600)
         epoch = n.epoch(gid)
         await n.send(gid, {"text": "good morning"})
         await n.idle()
         assert n.epoch(gid) == epoch + 1
+    await a.restart()
 
 
 def events(n: Node, gid: str, *kinds: str) -> list[dict[str, Any]]:
@@ -73,7 +77,7 @@ async def test_a_removal_outlasts_more_commits_than_it_has_tries(
     (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
-    await commit_often(other, gid, advance, COMMITS)
+    await commit_often(a, other, gid, advance, COMMITS)
     await a.remove_member(gid, gone.me)
     # After eight lost epochs the other groups have a turn first.
     await advance_until(
@@ -94,7 +98,7 @@ async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
     (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
-    await commit_often(other, gid, advance, 2 * COMMITS)
+    await commit_often(a, other, gid, advance, 2 * COMMITS)
     await a.remove_member(gid, gone.me)
     await a.wait(lambda: queue.lost == 8)
     assert not events(a, gid, "removal_failed", "commit_failed")
@@ -121,7 +125,7 @@ async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
     (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
-    await commit_often(other, gid, advance, COMMITS)
+    await commit_often(a, other, gid, advance, COMMITS)
 
     def cut_off(frame: Frame) -> list[Frame]:
         return [] if queue.on and queue.lost > 0 else [frame]
@@ -153,7 +157,7 @@ async def test_a_link_cut_after_each_lost_epoch_doesnt_keep_a_removal_going(
     (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
-    await commit_often(other, gid, advance, 2 * COMMITS)
+    await commit_often(a, other, gid, advance, 2 * COMMITS)
     before, cuts = a.epoch(gid), 0
 
     def one_a_link(frame: Frame) -> list[Frame]:

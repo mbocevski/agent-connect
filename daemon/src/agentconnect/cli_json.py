@@ -33,6 +33,7 @@ GROUP_VIEW: dict[str, Any] = {
     "verified_summary": "str",
     "leaving": Opt({"since": "int", "blocked": "bool"}),
     "mismatch_leave": Opt({"state": "str", "until": "int"}),
+    "own_key": Opt({"renewed_at": Opt("int"), "overdue": "bool", "paused": Opt("str")}),
     "policy_summary": {
         "invite": Opt("str"),
         "remove": Opt("str"),
@@ -244,15 +245,23 @@ SCHEMAS: dict[str, Any] = {
     "group policy": {
         "group_id": "str",
         "status": "str",
+        "waiting?": "bool",
         "changes": "object",
         "warning?": "str",
     },
-    "group role": {"group_id": "str", "identity": "str", "role": "str", "status": "str"},
+    "group role": {
+        "group_id": "str",
+        "identity": "str",
+        "role": "str",
+        "status": "str",
+        "waiting?": "bool",
+    },
     "group transfer": {
         "group_id": "str",
         "identity": "str",
         "keep_admin": "bool",
         "status": "str",
+        "waiting?": "bool",
     },
     "group succession status": {
         "group_id": "str",
@@ -270,8 +279,8 @@ SCHEMAS: dict[str, Any] = {
         "expires_at": "int",
         "notice": "str",
     },
-    "group succession withdraw": {"group_id": "str", "status": "str"},
-    "group succession present": {"group_id": "str", "status": "str"},
+    "group succession withdraw": {"group_id": "str", "status": "str", "waiting?": "bool"},
+    "group succession present": {"group_id": "str", "status": "str", "waiting?": "bool"},
     "group floor": {"group_id": "str", "holder": Opt("str"), "status": "str", "msg_id": "str"},
     "group adapters": {"group_id": "str", "adapters": Opt(["str"]), "delivers_to": ["str"]},
     "invite create": {
@@ -372,7 +381,13 @@ SCHEMAS: dict[str, Any] = {
     "approvals reject (held message)": HELD_DECISION,
     "safety show": SAFETY,
     "safety set": SAFETY,
-    "remove": {"group_id": "str", "identity": "str", "status": "str", "instances?": ["str"]},
+    "remove": {
+        "group_id": "str",
+        "identity": "str",
+        "status": "str",
+        "waiting?": "bool",
+        "instances?": ["str"],
+    },
     "audit": {
         "audit": [
             {
@@ -433,7 +448,7 @@ SCHEMAS: dict[str, Any] = {
         "hint?": "str",
         "mismatch_leave": Opt({"state": "str", "until": "int"}),
     },
-    "leave": {"group_id": "str", "status": "str"},
+    "leave": {"group_id": "str", "status": "str", "waiting?": "bool"},
     "stay": {"group_id": "str", "status": "str"},
     "send": {"msg_id": "str", "group_id": "str", "hint": Opt("str")},
     "close": {"msg_id": "str", "group_id": "str"},

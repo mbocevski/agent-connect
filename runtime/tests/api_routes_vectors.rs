@@ -10,6 +10,9 @@
 //! file: each kind of token, on each socket, with the gate's verdicts.
 #![cfg(feature = "native")]
 
+#[path = "common/replay.rs"]
+mod replay;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -391,6 +394,34 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
             }
         }
     }
+}
+
+/// Replays a file whose answers this suite writes itself (`TESTING.md`), its
+/// cases in the file's order on one node.
+fn check_written(name: &str) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let file = load(name);
+    let (_dir, node, tokens) = runtime.block_on(async { node(&file) });
+    let router = Router::new(node);
+    replay::check(name, &["answer"], |case| {
+        let got = runtime.block_on(answer(&router, case, &head_text(case, &tokens)));
+        serde_json::json!({
+            "answer": {"status": got.status, "body": pyjson::dumps(&got.payload)}
+        })
+    });
+}
+
+#[test]
+fn a_groups_view_is_as_written() {
+    check_written("runtime-api-routes-group-info.json");
+}
+
+#[test]
+fn a_tiers_groups_view_is_as_written() {
+    check_written("runtime-api-routes-group-info-tier.json");
 }
 
 /// The admission cases each bound route must have: a token kind, the socket

@@ -25,6 +25,7 @@ use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
 use crate::send::Message;
+use crate::store::outbox;
 use crate::store::{groups as group_rows, kv};
 use crate::tokens::Human;
 
@@ -101,7 +102,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 if let Some(warning) = warning {
                     out.push(("warning".into(), Json::String(warning)));
                 }
-                Ok(Json::Object(out))
+                waiting(t, group_id, Json::Object(out))
             }
             PolicyCall::RequireVerified => {
                 if !shown(t, caller, group_id)? {
@@ -110,7 +111,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 let changes = json_object! {"require_verified": true};
                 let intent = json_object! {"type": "policy", "changes": changes};
                 let status = groups::change_policy(host, group_id, &intent)?;
-                Ok(json_object! {"status": status})
+                waiting(t, group_id, json_object! {"status": status})
             }
         }
     }
@@ -146,8 +147,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.route(|t| {
             let host = GroupsHost::new(t);
             let answer = groups::set_role(&host, group_id, identity, &role)
-                .map(|status| json_object! {"status": status})
-                .map_err(Stop::from);
+                .map_err(Stop::from)
+                .and_then(|status| waiting(t, group_id, json_object! {"status": status}));
             (answer, host.seam())
         })
     }
@@ -183,8 +184,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.route(|t| {
             let host = GroupsHost::new(t);
             let answer = groups::transfer_to(&host, group_id, &identity, keep_admin)
-                .map(|status| json_object! {"status": status})
-                .map_err(Stop::from);
+                .map_err(Stop::from)
+                .and_then(|status| waiting(t, group_id, json_object! {"status": status}));
             (answer, host.seam())
         })
     }
@@ -223,8 +224,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let host = GroupsHost::new(t);
             let answer =
                 groups::remove(&host, group_id, identity, instances.as_deref(), &me, &mine)
-                    .map(|()| json_object! {"status": "removing"})
-                    .map_err(Stop::from);
+                    .map_err(Stop::from)
+                    .and_then(|()| waiting(t, group_id, json_object! {"status": "removing"}));
             (answer, host.seam())
         })
     }
@@ -370,8 +371,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         t.stored(|tx| kv::set(tx, &format!("close_pending/{group_id}"), ""))
             .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
-        Ok(json_object! {"status": status})
+        waiting(t, group_id, json_object! {"status": status})
     }
+}
+
+/// `answer` to a change that was queued, with `waiting` if an earlier commit of
+/// this instance's may be with the relay: the change is made only once that is
+/// settled. A group left, and a change that changes nothing, wait for nothing.
+pub(super) fn waiting<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    mut answer: Json,
+) -> Result<Json, Stop> {
+    let queued = matches!(answer.get("status"), Some(Json::String(s))
+        if matches!(s.as_str(), "committing" | "removing" | "leaving"));
+    if queued
+        && t.stored(|tx| outbox::open_commit(tx, group_id))
+            .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?
+        && let Json::Object(members) = &mut answer
+    {
+        members.push(("waiting".into(), Json::Bool(true)));
+    }
+    Ok(answer)
 }
 
 /// The send path's failure as the route's: a seam it reached (`not_ported`)

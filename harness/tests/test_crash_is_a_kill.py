@@ -30,8 +30,9 @@ LEAVE_TIMEOUT = 3600  # the lowest groups.leave_timeout_secs
 def _left_behind(data_dir: Path, group: bytes) -> dict[str, object]:
     """What the stopped node's databases hold: every row of its own, and the
     core's journal and view of ``group``. All but whether an event was told
-    yet: a worker of its own does that, at the same time as the step, so
-    neither a crash nor a kill leaves the same every time."""
+    yet, and when a group's key is due to be renewed: workers of their own do
+    that, at the same time as the step, so neither a crash nor a kill leaves the
+    same every time."""
     keys = FileKeystore(data_dir / "keys")
     instance, db_key = keys.get("instance"), keys.get("db_key")
     assert instance is not None
@@ -41,6 +42,8 @@ def _left_behind(data_dir: Path, group: bytes) -> dict[str, object]:
     db.execute("UPDATE events SET notified = 0")
     for (table,) in db.query("SELECT name FROM sqlite_master WHERE type = 'table'"):
         rows = db.query(f'SELECT * FROM "{table}"')  # noqa: S608 - a name the store gave
+        if table == "kv":
+            rows = [row for row in rows if not str(row[0]).startswith("key-renewal/")]
         held[table] = sorted(rows, key=repr)
     db.close()
     core = ac.Client(str(data_dir / "mls.sqlite3"), instance, db_key)

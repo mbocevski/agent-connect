@@ -206,16 +206,41 @@ async def test_an_out_of_sync_group_does_not_retry_a_leave_commit(
     assert commits == []
 
 
-async def test_a_leave_proposes_once_when_an_update_comes_first(
+async def test_a_leave_goes_before_a_due_update(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy
 ) -> None:
-    """The notice runs the cadence update first: its commit doesn't queue a
-    second proposal, so every member reports the leave once."""
+    """The leaver's key is due to be renewed with its next message, the
+    notice: it leaves without that, and every member reports the leave once."""
     (a, b, c), gid = await cluster.group(3)
-    await advance(UPDATE_AFTER_SECS)  # c's next send renews its leaf first
+    await advance(UPDATE_AFTER_SECS)
     epoch = c.epoch(gid)
     commits, proposals = sent(malicious_relay(c), "commit"), sent(malicious_relay(c), "proposal")
     await c.leave(gid)
+    await c.wait(lambda: status(c, gid) == "left")
+    await converged([a, b], gid)
+    assert (len(commits), len(proposals)) == (0, 1)
+    assert a.epoch(gid) == epoch + 1, "the leave alone"
+    for n in (a, b):
+        assert len(data(n, "member_leaving")) == 1
+
+
+async def test_a_leave_proposes_once_behind_an_update_that_was_sent(
+    cluster: Cluster, advance: Advance, malicious_relay: Proxy
+) -> None:
+    """The leaver's Update is with the relay, and unanswered, when it asks to
+    leave: the leave waits for it and is proposed once, in the new epoch."""
+    (a, b, c), gid = await cluster.group(3)
+    await advance(UPDATE_AFTER_SECS)  # c's next send renews its leaf first
+    epoch = c.epoch(gid)
+    relay = malicious_relay(c)
+    commits, proposals = sent(relay, "commit"), sent(relay, "proposal")
+    relay.drop_deliveries(lambda env: env.get("kind") == "commit" and env["msg_id"] in commits)
+    answer = relay.refuse_next_delivered_commit("accepted")
+    await c.send(gid, {"text": "one more thing"})
+    await until(lambda: bool(commits))
+    await c.leave(gid)
+    assert (c.epoch(gid), proposals) == (epoch, []), "it waits for the answer"
+    await answer()
     await c.wait(lambda: status(c, gid) == "left")
     await converged([a, b], gid)
     assert (len(commits), len(proposals)) == (1, 1)

@@ -630,13 +630,21 @@ def group_create(  # noqa: PLR0913, PLR0917
             typer.echo("Invite someone with: agentconnect invite create --group " + gid)
 
 
-def _queued(status: str, event: str) -> str:
-    if status == "unchanged":
+WAITING = "It waits until the relay answers an earlier commit of this daemon's."
+
+
+def _waiting(out: dict[str, Any]) -> dict[str, Any]:
+    """The part of a change's answer that says it waits, for `--json`."""
+    return {"waiting": True} if out.get("waiting") else {}
+
+
+def _queued(out: dict[str, Any], event: str) -> str:
+    if out["status"] == "unchanged":
         return "Nothing to change: the group's policy already says so."
     return (
         f"Change queued. `agentconnect events` reports `{event}` once it lands, or "
         "`commit_failed` if the group changed meanwhile."
-    )
+    ) + (f"\n{WAITING}" if out.get("waiting") else "")
 
 
 @group_app.command(
@@ -730,16 +738,17 @@ def group_policy(  # noqa: PLR0912, PLR0913, PLR0917
         if freshness is not None:
             fields["freshness"] = _freshness(freshness, api)
         out = api.request("POST", f"/v0/groups/{gid}/policy", fields)
-        status, warning = out["status"], out.get("warning")
+        warning = out.get("warning")
         if as_json:
             emit_json(
-                {"group_id": gid, "status": status, "changes": fields}
+                {"group_id": gid, "status": out["status"], "changes": fields}
                 | ({"warning": warning} if warning else {})
+                | _waiting(out)
             )
         else:
             if warning:
                 typer.echo(f"Warning: {warning}.", err=True)
-            typer.echo(_queued(status, "policy_changed"))
+            typer.echo(_queued(out, "policy_changed"))
 
 
 def _succession_path(api: ApiClient, group: str) -> tuple[str, str]:
@@ -817,11 +826,11 @@ def group_succession_withdraw(
     with guard(as_json):
         api = connect(config, human=True)
         gid, path = _succession_path(api, group)
-        status = api.request("POST", f"{path}/withdraw")["status"]
+        out = api.request("POST", f"{path}/withdraw")
         if as_json:
-            emit_json({"group_id": gid, "status": status})
+            emit_json({"group_id": gid, "status": out["status"], **_waiting(out)})
         else:
-            typer.echo(_queued(status, "policy_changed"))
+            typer.echo(_queued(out, "policy_changed"))
 
 
 @group_succession_app.command(
@@ -836,11 +845,11 @@ def group_succession_present(
     with guard(as_json):
         api = connect(config, human=True)
         gid, path = _succession_path(api, group)
-        status = api.request("POST", f"{path}/present")["status"]
+        out = api.request("POST", f"{path}/present")
         if as_json:
-            emit_json({"group_id": gid, "status": status})
+            emit_json({"group_id": gid, "status": out["status"], **_waiting(out)})
         else:
-            typer.echo(_queued(status, "policy_changed"))
+            typer.echo(_queued(out, "policy_changed"))
 
 
 @group_app.command(
@@ -862,11 +871,12 @@ def group_role(
         api = connect(config, human=True)
         gid = resolve_group(api, group)
         path = f"/v0/groups/{gid}/members/{identity}/role"
-        status = api.request("POST", path, {"role": role})["status"]
+        out = api.request("POST", path, {"role": role})
         if as_json:
-            emit_json({"group_id": gid, "identity": identity, "role": role, "status": status})
+            changed = {"group_id": gid, "identity": identity, "role": role}
+            emit_json({**changed, "status": out["status"], **_waiting(out)})
         else:
-            typer.echo(_queued(status, "role_changed"))
+            typer.echo(_queued(out, "role_changed"))
 
 
 @group_app.command(
@@ -904,13 +914,11 @@ def group_transfer(  # noqa: PLR0913, PLR0917
         if not _confirm("Transfer ownership?", yes=yes, as_json=as_json):
             raise CliError("declined", "ownership not transferred", EXIT_REFUSED)
         body = {"identity": identity, "keep_admin": keep_admin}
-        status = api.request("POST", f"/v0/groups/{gid}/owner", body)["status"]
+        out = api.request("POST", f"/v0/groups/{gid}/owner", body)
         if as_json:
-            emit_json(
-                {"group_id": gid, "identity": identity, "keep_admin": keep_admin, "status": status}
-            )
+            emit_json({"group_id": gid, **body, "status": out["status"], **_waiting(out)})
         else:
-            typer.echo(_queued(status, "role_changed"))
+            typer.echo(_queued(out, "role_changed"))
 
 
 @group_app.command(
@@ -1324,6 +1332,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
                 f"and the holder {floor['holder'] or 'none'}"
             )
         _echo_own_leave(view)
+        _echo_own_key(view["own_key"])
         typer.echo(f"Pending approvals  {view['pending_approvals']}")
         for leave in view["pending_leaves"]:
             typer.echo(f"Leaving   {leave['identity']} instance {leave['instance_id']}")
@@ -2038,6 +2047,20 @@ def _echo_own_leave(view: dict[str, Any]) -> None:
         typer.echo(f"Mismatch  {_mismatch_leave(view['mismatch_leave'])}")
 
 
+def _echo_own_key(key: dict[str, Any] | None) -> None:
+    """This instance's key in the group, if there is something to say of it."""
+    if key is None or not (key["overdue"] or key["paused"]):
+        return
+    at = "at an unknown time" if key["renewed_at"] is None else _when(key["renewed_at"])
+    typer.echo(f"Own key   last renewed {at}{', OVERDUE' if key['overdue'] else ''}")
+    why = {
+        "succession": "not renewed daily while succession is set",
+        "kept_keys": "not renewed: too many old keys are kept",
+    }
+    if key["paused"]:
+        typer.echo(f"  {why.get(key['paused'], clean(str(key['paused'])))}")
+
+
 def _mismatch_leave(leave: dict[str, Any]) -> str:
     """How the leave after a mismatch stands, for the person who reported it."""
     return {
@@ -2131,11 +2154,14 @@ def leave(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> Non
     with guard(as_json):
         api = connect_preferring_human(config)
         gid = resolve_group(api, group)
-        state = api.request("POST", f"/v0/groups/{gid}/leave")["status"]
+        out = api.request("POST", f"/v0/groups/{gid}/leave")
         if as_json:
-            emit_json({"group_id": gid, "status": state})
-        elif state == "left":
+            emit_json({"group_id": gid, "status": out["status"], **_waiting(out)})
+        elif out["status"] == "left":
             typer.echo("Left the group.")
+        elif out.get("waiting"):
+            typer.echo("Leaving: the proposal is queued; the other members complete it.")
+            typer.echo(WAITING)
         else:
             typer.echo("Leaving: the proposal is sent; the other members complete it.")
 
@@ -2420,16 +2446,16 @@ def remove(  # noqa: PLR0913, PLR0917
         if not _confirm(question, yes=yes, as_json=as_json):
             raise CliError("declined", "not removed", EXIT_REFUSED)
         body = None if instance is None else {"instances": instance}
-        state = api.request("POST", f"/v0/groups/{gid}/members/{identity}/remove", body)["status"]
+        out = api.request("POST", f"/v0/groups/{gid}/members/{identity}/remove", body)
         if as_json:
-            out: dict[str, Any] = {"group_id": gid, "identity": identity, "status": state}
-            if instance is not None:
-                out["instances"] = instance
-            emit_json(out)
+            removed = {"group_id": gid, "identity": identity, "status": out["status"]}
+            emit_json({**removed, **_waiting(out), **(body or {})})
         else:
             event = "member_removed" if instance is None else "instance_removed"
             typer.echo(f"Removal queued. `agentconnect events` reports `{event}` once it lands,")
             typer.echo("or `commit_failed` if your role doesn't allow it.")
+            if out.get("waiting"):
+                typer.echo(WAITING)
 
 
 @app.command(

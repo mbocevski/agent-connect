@@ -361,6 +361,7 @@ stay the same from one version to the next. The values of `reason` and
 | `outbox_transient` | warning | `kind` | One queued item waits and is tried again |
 | `outbox_failed` | error | `kind` | One queued item failed for good on an error in the runtime |
 | `no_winning_commit` | warning | `group`, `count` | The relay says the group moved on, but the commit that moved it never came |
+| `own_key_overdue` | warning | `group` | This instance's key in the group hasn't been renewed for 72 hours ([groups.md](groups.md#key-updates)) |
 | `listing_refused` | warning | `code` | The directory refused the listing |
 | `listing_retry` | info | `code`, `attempts` | A request to the directory goes again later |
 | `discovery_step_failed` | warning | `error` | Work on the listing and its doors failed; it is tried again |

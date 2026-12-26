@@ -418,6 +418,14 @@ impl<S: Store> Client<S> {
         self.capabilities = crate::mls::capabilities_of_0_2_0();
     }
 
+    /// From now on this instance's leaves list what this version lists, as after
+    /// an upgrade. **Tests only**: only with the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn list_as_now_for_testing(&mut self) {
+        self.capabilities = capabilities();
+    }
+
     /// This instance's leaf with a new key. A leaf keeps what it lists, so one
     /// from before an upgrade gets the current list here.
     fn renewed_leaf(&self) -> LeafNodeParameters {
@@ -1792,6 +1800,22 @@ impl WelcomeWrap<'_> {
     }
 }
 
+/// This instance's leaf, for whoever decides when to renew its key
+/// ([`Group::own_leaf`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnLeaf {
+    /// The SHA-256 of its `encryption_key`.
+    pub key: [u8; 32],
+    /// Whether it lists all that this version lists (SPEC §3.2). One from before
+    /// an upgrade doesn't.
+    pub is_current: bool,
+    /// How many keys of earlier leaves are kept (ADR-014).
+    pub kept_keys: usize,
+    /// Whether the key of this leaf, or of a pending commit, is kept once
+    /// another commit takes its place.
+    pub keeps_keys: bool,
+}
+
 /// An MLS group (one conversation).
 pub struct Group {
     mls: MlsGroup,
@@ -1987,7 +2011,8 @@ macro_rules! with_gce {
 
 /// Builds, stages and checks a commit; `$build` maps the commit builder.
 /// The commit carries every stored proposal (the pending leaves) but the
-/// owner leave [`Group::kept_owner_leaf`] leaves out.
+/// owner leave [`Group::kept_owner_leaf`] leaves out, and it renews this
+/// instance's leaf, which lists what this version lists from then on.
 macro_rules! commit {
     ($self:ident, $client:ident, $wrap:expr, |$b:ident| $build:expr) => {{
         $self.ready()?;
@@ -1999,6 +2024,8 @@ macro_rules! commit {
         let signer = $client.signer();
         let $b = $self.mls.commit_builder();
         let bundle = $build
+            .force_self_update(true)
+            .leaf_node_parameters($client.renewed_leaf())
             .load_psks($client.provider.storage())
             .map_err(mls)?
             .build(
@@ -2023,7 +2050,8 @@ impl Group {
     /// (SPEC §6.2 steps 4–6). With `switch_floor`, a group growing past two
     /// identities also moves from `free` to `mention` in the same commit
     /// (SPEC §9.1), unless its policy has `floor_pinned`. Another instance
-    /// of an identity already in the group never switches it.
+    /// of an identity already in the group never switches it. The commit also
+    /// renews this instance's leaf (SPEC §3.1).
     ///
     /// The request is only borrowed: after a failure (e.g. another commit
     /// pending, or an `epoch_conflict` that discarded this one) the inviter
@@ -2796,6 +2824,25 @@ impl Group {
             &me,
             &peer,
         )
+    }
+
+    /// This instance's leaf.
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn own_leaf<S: Store>(&self, client: &Client<S>) -> Result<OwnLeaf> {
+        let hashes = self.leaf_key_hashes(client)?;
+        let own = self.mls.own_leaf_index();
+        let leaf = self.mls.public_group().leaf(own);
+        let leaf = leaf.ok_or(Error::Internal("own leaf"))?;
+        let listed = leaf.capabilities().extensions();
+        Ok(OwnLeaf {
+            key: hashes[0],
+            is_current: (client.capabilities.extensions().iter()).all(|e| listed.contains(e)),
+            kept_keys: hashes.len() - 1,
+            keeps_keys: client.keeps_leaf_keys,
+        })
     }
 
     /// The SHA-256 of the `encryption_key` of each leaf this instance has the
@@ -3915,11 +3962,7 @@ impl Group {
 
     fn update_inner<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
         let gce = self.commit_gce(client, None)?;
-        commit!(self, client, None, |b| with_gce!(
-            b.force_self_update(true)
-                .leaf_node_parameters(client.renewed_leaf()),
-            gce
-        ))
+        commit!(self, client, None, |b| with_gce!(b, gce))
     }
 
     fn set_policy_inner<S: Store>(

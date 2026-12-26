@@ -492,6 +492,7 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
         "verified_summary": f"{trust['verified_members']} of {others} verified",
         "leaving": info.get("leaving"),
         "mismatch_leave": info.get("mismatch_leave"),
+        "own_key": info.get("own_key"),
         "policy_summary": info["policy_summary"],
         "floor": info["floor"],
         "pending_leaves": info["pending_leaves"],

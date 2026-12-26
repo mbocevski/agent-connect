@@ -200,7 +200,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
 
     /// `f` over the core's state of `group_id`; a group the core doesn't
     /// hold fails, as core-py's lookup raises.
-    fn with_group<R>(
+    pub(super) fn with_group<R>(
         &self,
         group_id: &str,
         f: impl FnOnce(&Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,
@@ -255,7 +255,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
     pub(super) fn active_or_applying<R>(
         &self,
         group_id: &str,
-        f: impl FnOnce(&Group) -> agentconnect_core::Result<R>,
+        f: impl FnOnce(&Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,
     ) -> Result<Option<R>, GroupError> {
         let read = || -> agentconnect_core::Result<Option<R>> {
             let gid = b64_decode(group_id, "group_id")?;
@@ -272,7 +272,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
             // and writes its journal entry under it too.
             let group = client.load_group(&gid)?;
             if let Some(group) = group.as_ref().filter(|g| g.is_active()) {
-                return f(group).map(Some);
+                return f(group, &client).map(Some);
             }
             if client
                 .journal_pending()?

@@ -1006,7 +1006,10 @@ pub(super) mod tests {
     }
 
     /// Start a run with [`peer`], committed.
-    fn start<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>, group: &str) -> Value {
+    pub(in crate::node) fn start<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+    ) -> Value {
         start_with(node, group, &peer())
     }
 

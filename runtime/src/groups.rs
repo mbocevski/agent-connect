@@ -16,6 +16,7 @@ use crate::tokens::Human;
 mod cadence;
 pub mod proposal;
 pub mod rejoin;
+pub mod renewal;
 pub mod roles;
 pub use cadence::{UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold};
 

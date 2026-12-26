@@ -2099,19 +2099,66 @@ fn updates_after_an_upgrade_bring_the_seal() {
     let label = "seal-upgrade";
     let mut m = old_succession_group(label, &clock, &[0, 1, 2, 3, 4]);
     cannot_open(&m, &[0, 1, 2, 3, 4]);
-    // Another commit of an upgraded member doesn't say it can.
-    let policy = GroupPolicy {
-        floor_pinned: true,
-        succession_round: 2,
-        ..m.policy()
-    };
-    m.set_policy(0, &policy);
-    cannot_open(&m, &[0, 1, 2, 3, 4]);
     for i in 0..5 {
         update(&mut m, i);
         cannot_open(&m, &(i + 1..5).collect::<Vec<_>>());
     }
     assert!(!succeed(&mut m, label));
+}
+
+/// Whatever an upgraded member commits, its leaf is current afterwards, as
+/// everyone else sees it: one that changes something every day needs no Update
+/// for it.
+#[test]
+fn any_commit_after_an_upgrade_brings_the_seal() {
+    type Commits = fn(&mut Members) -> (usize, CommitOut);
+    let commits: [(&str, Commits); 7] = [
+        ("policy", |m| {
+            let policy = GroupPolicy {
+                floor_pinned: true,
+                succession_round: 2,
+                ..m.policy()
+            };
+            (0, m.gs[0].set_policy(&m.cs[0], &policy).unwrap())
+        }),
+        ("present", |m| (0, m.gs[0].present(&m.cs[0]).unwrap())),
+        ("withdraw", |m| {
+            (1, m.gs[1].withdraw_votes(&m.cs[1]).unwrap())
+        }),
+        ("remove", |m| {
+            let gone = m.id(4);
+            (0, m.gs[0].remove(&m.cs[0], &gone).unwrap())
+        }),
+        ("instances", |m| {
+            let leaf = m.gs[4].own_leaf_index();
+            (0, m.gs[0].remove_instances(&m.cs[0], &[leaf]).unwrap())
+        }),
+        ("leave", |m| {
+            let leave = m.gs[4].propose_leave(&m.cs[4]).unwrap();
+            for i in 0..4 {
+                m.gs[i].process(&m.cs[i], &leave).unwrap();
+            }
+            (1, m.gs[1].commit_pending_proposals(&m.cs[1]).unwrap())
+        }),
+        ("succession", |m| {
+            let label = "seal-any-succession";
+            let votes = [vote_of(m, label, 1, 3), vote_of(m, label, 2, 3)];
+            (1, m.gs[1].succession_commit(&m.cs[1], &votes).unwrap())
+        }),
+    ];
+    let clock = Arc::new(FakeClock::default());
+    for (name, commit) in commits {
+        let label = format!("seal-any-{name}");
+        let mut m = old_succession_group(&label, &clock, &[0, 1, 2, 3, 4]);
+        cannot_open(&m, &[0, 1, 2, 3, 4]);
+        let (by, out) = commit(&mut m);
+        assert!(!m.gs[by].own_leaf(&m.cs[by]).unwrap().is_current);
+        m.apply(by, &out);
+        assert!(m.gs[by].own_leaf(&m.cs[by]).unwrap().is_current, "{name}");
+        let left: Vec<usize> = (0..5).filter(|i| m.gs[*i].is_active()).collect();
+        let old: Vec<usize> = left.into_iter().filter(|i| *i != by).collect();
+        cannot_open(&m, &old);
+    }
 }
 
 #[test]

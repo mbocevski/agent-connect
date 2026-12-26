@@ -54,7 +54,7 @@ impl Pause {
 pub(in crate::node) struct World {
     dir: tempfile::TempDir,
     pub(in crate::node) node: Memory,
-    peer: Peer,
+    pub(in crate::node) peer: Peer,
     pub(in crate::node) them: Client<MemoryStore>,
     pub(in crate::node) theirs: Group,
     pub(in crate::node) id: String,
@@ -66,6 +66,16 @@ type Sent = Vec<Value>;
 impl World {
     /// The node joined `them`, caught up with the relay.
     pub(in crate::node) async fn new() -> Self {
+        Self::with(false).await
+    }
+
+    /// [`World::new`] in a group whose leaves list what 0.2.0 lists, the node
+    /// upgraded since.
+    pub(in crate::node) async fn upgraded() -> Self {
+        Self::with(true).await
+    }
+
+    async fn with(older: bool) -> Self {
         let (dir, node, _, peer) = connected().await;
         let rng = Rng::for_test("node/mismatch-leave them");
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
@@ -73,22 +83,26 @@ impl World {
             .unwrap()
             .create_instance(&rng, clock.as_ref())
             .unwrap();
-        let them = Client::new(
+        let mut them = Client::new(
             MemoryStore::new(),
             Rng::for_test("node/mismatch-leave their client"),
             instance,
             clock,
         )
         .unwrap();
+        if older {
+            them.list_as_0_2_0_for_testing();
+            let databases = node.databases().unwrap();
+            (databases.client().lock().unwrap()).list_as_0_2_0_for_testing();
+        }
         let mut theirs = them.create_group("Trip", "Plan").unwrap();
         join(&node, &them, &mut theirs, "welcome");
-        node.databases()
-            .unwrap()
-            .client()
-            .lock()
-            .unwrap()
-            .journal_consume(None, "welcome")
-            .unwrap();
+        {
+            let databases = node.databases().unwrap();
+            let mut client = databases.client().lock().unwrap();
+            client.journal_consume(None, "welcome").unwrap();
+            client.list_as_now_for_testing();
+        }
         let id = b64(theirs.group_id());
         let policy = String::from_utf8(theirs.policy().unwrap().to_json().unwrap()).unwrap();
         write(
@@ -220,14 +234,14 @@ impl World {
     }
 
     /// `them` commits `out`; the envelope the relay forwards.
-    fn commit(&mut self, out: &agentconnect_core::group::CommitOut) -> Value {
+    pub(in crate::node) fn commit(&mut self, out: &agentconnect_core::group::CommitOut) -> Value {
         self.theirs
             .confirm_pending_commit(&self.them, &out.msg_id)
             .unwrap();
         self.forwarded("commit", out.epoch, &out.msg_id, &out.commit)
     }
 
-    fn update(&mut self) -> Value {
+    pub(in crate::node) fn update(&mut self) -> Value {
         let out = self.theirs.update(&self.them).unwrap();
         self.commit(&out)
     }

@@ -146,6 +146,10 @@ what it does not protect against.
 - **Wire format policy:** handshake messages and application messages MUST be
   sent as `PrivateMessage`. KeyPackages, Welcomes and GroupInfo use their
   standard formats.
+- **An Add renews the committer's leaf:** a commit that adds a member SHOULD
+  carry an update path, although MLS doesn't ask for one. Without it the
+  committer's leaf keeps its key, and a member that adds others but writes
+  nothing could have an old one for long.
 - **Update cadence:** a member instance SHOULD commit an empty-path Update (a
   commit with a path) once 24 hours or 1000 application messages (sent and
   received, both use the epoch's keys) have passed since its last own
@@ -157,6 +161,34 @@ what it does not protect against.
   Update, but for at most 600 s in total (§11.3). An instance that is leaving
   after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
   triggers none.
+  - An instance of the owner or of an admin SHOULD also renew its leaf when it
+    has nothing to send, 18 to 22 hours after its last own commit that renewed
+    the leaf (an Add with no path doesn't), or after its join. Whoever has an old
+    copy of its keys can use them until then. It draws the time at random once
+    for each such commit and stores it: other members could predict one that is
+    calculated from the group's state.
+    - Any instance, a plain member's too, SHOULD commit one Update in each group
+      where its leaf doesn't list all the capabilities it could (§3.2), as after
+      an upgrade that brought `ac_sealed_votes`, at a random time within 60 minutes, or within 10 minutes for each member
+      instance if that is longer, but at most 22 hours: every member of the
+      group may have one to make. That is its random delay below too. The other
+      rules below hold for it as they are.
+    - It starts none while it is behind its queue, another commit waits or is
+      pending, it takes part in a SAS run, or it is leaving; none as an instance
+      of the owner while `succession` is set (§9.2: each of its commits voids
+      the votes); and none in a group with no other member.
+    - An Update that couldn't start when it was due waits for a random delay of
+      up to 60 minutes more, once: whatever held it up may have done so for the
+      whole group. One that loses its epoch to another commit isn't built again
+      at once but after a new such delay. After three lost in a row it is.
+    - A commit that the relay refused (§8.3) holds it back until it is settled.
+      Where the key of the refused commit's leaf is kept, it does so for at most
+      24 hours, and the Update then takes its place.
+    - After 72 hours with the same key the instance SHOULD say so where its
+      human can look, and not raise an event.
+  - An Update gives way to a change that a human asked for, and to a leave:
+    while one waits, the instance SHOULD start none, and drop one that is
+    built and certainly not sent. One that may have been sent goes on (§8.3).
 
 ### 3.2 Extension codepoints
 
@@ -175,8 +207,10 @@ will move to IANA-assigned values if the protocol is standardised.
 
 **Listed extensions.** Every LeafNode in a KeyPackage or in the path of an Update
 (§3.1) MUST list `ac_sealed_votes` in its `capabilities` if its instance can open
-sealed votes, as every implementation of this version can. The path of another commit MAY keep the list that the
-committer's leaf had. The type isn't in `RequiredCapabilities`, and receivers accept a leaf without it: versions up to
+sealed votes, as every implementation of this version can. The path of any other
+commit SHOULD list it too. Otherwise a member that often changes something in the
+group keeps the list of an older version, since each such commit renews its key
+and puts its next Update off. The type isn't in `RequiredCapabilities`, and receivers accept a leaf without it: versions up to
 0.2.1 don't list it. Once every leaf of a group lists the type, receivers MUST
 reject a commit whose path gives the committer a leaf that no longer does (`unauthorized_commit`). An Add of a leaf without it is still
 accepted. So an entry that every instance lists stays for as long as v0 does.
@@ -1671,7 +1705,8 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     replaces it: merging that one discards the pending commit, and the daemon
     builds its change again if it is still needed.
   - The instance MAY discard it to commit another change in the same epoch,
-    or to leave. It gives up the refused commit with that: if the group did
+    or to leave, once it has read its queue, where the commit's own copy may
+    be. It gives up the refused commit with that: if the group did
     get it, the instance is out of sync. A daemon MUST limit how often it
     does so for changes of its own, since a relay could otherwise have it
     build commits without end. The reference daemon does it three times an

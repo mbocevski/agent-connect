@@ -447,7 +447,7 @@ Response:
 
 ### `GET /v0/groups/{gid}`
 
-One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `succession_unsealed_by` is there while `succession` is on: the instances because of which a succession would show the relay who votes ([groups.md](groups.md#what-the-relay-sees-of-a-succession)). `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once you reported a short-code mismatch: whether the group took the leave ([groups.md](groups.md#after-a-short-code-mismatch)).
+One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `succession_unsealed_by` is there while `succession` is on: the instances because of which a succession would show the relay who votes ([groups.md](groups.md#what-the-relay-sees-of-a-succession)). `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once you reported a short-code mismatch: whether the group took the leave ([groups.md](groups.md#after-a-short-code-mismatch)). `own_key` is this instance's key in the group: when it was last renewed (`null`: before an upgrade, so unknown), whether that was more than 72 hours ago for an instance that renews it daily, and why it doesn't at the moment, `succession` or `kept_keys` ([groups.md](groups.md#key-updates)).
 
 Accepts the api token or the human token, and the restricted token on the restricted socket for the tier's groups.
 
@@ -480,6 +480,11 @@ Response:
   "mismatch_leave": {
     "state": str,
     "until": int
+  } | null,
+  "own_key": {
+    "renewed_at": int | null,
+    "overdue": bool,
+    "paused": str | null
   } | null,
   "policy_summary": {
     "invite": str | null,
@@ -631,7 +636,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/policy`
 
-Change the group policy (a commit, SPEC 9.2): give only the fields that change. Setting `floor` also pins it (`floor_pinned`, SPEC 9.1) unless you give `floor_pinned`; `floor_moderator` takes an identity or `null`. The agent token may only turn `require_verified` on (SPEC 10.4); every other change needs the human token. `status` is `committing` (then `policy_changed` or `commit_failed`) or `unchanged`. A change your role doesn't allow is refused at once with `403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). `freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored group: `400 bad_request` for an anchor that is this group or itself anchored, and a `warning` when the group would be stale here) or `null` to turn it off ([groups.md](groups.md#freshness)). `succession` takes `{quorum}` or `null` to turn it off ([groups.md](groups.md#owner-succession)).
+Change the group policy (a commit, SPEC 9.2): give only the fields that change. Setting `floor` also pins it (`floor_pinned`, SPEC 9.1) unless you give `floor_pinned`; `floor_moderator` takes an identity or `null`. The agent token may only turn `require_verified` on (SPEC 10.4); every other change needs the human token. `status` is `committing` (then `policy_changed` or `commit_failed`) or `unchanged`. A change your role doesn't allow is refused at once with `403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). `freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored group: `400 bad_request` for an anchor that is this group or itself anchored, and a `warning` when the group would be stale here) or `null` to turn it off ([groups.md](groups.md#freshness)). `succession` takes `{quorum}` or `null` to turn it off ([groups.md](groups.md#owner-succession)). `waiting` is set, here and in the answer to every other change, if a commit that this instance sent before has no answer from the relay yet: your change is made after it.
 
 Accepts the api token or the human token.
 
@@ -659,6 +664,7 @@ Response:
 ```text
 {
   "status": str,
+  "waiting"?: bool,
   "warning"?: str
 }
 ```
@@ -681,7 +687,8 @@ Response:
 
 ```text
 {
-  "status": str
+  "status": str,
+  "waiting"?: bool
 }
 ```
 
@@ -704,7 +711,8 @@ Response:
 
 ```text
 {
-  "status": str
+  "status": str,
+  "waiting"?: bool
 }
 ```
 
@@ -772,7 +780,8 @@ Response:
 
 ```text
 {
-  "status": str
+  "status": str,
+  "waiting"?: bool
 }
 ```
 
@@ -786,7 +795,8 @@ Response:
 
 ```text
 {
-  "status": str
+  "status": str,
+  "waiting"?: bool
 }
 ```
 
@@ -854,7 +864,8 @@ Response:
 
 ```text
 {
-  "status": str
+  "status": str,
+  "waiting"?: bool
 }
 ```
 
@@ -1289,7 +1300,8 @@ Response:
 
 ```text
 {
-  "status": str
+  "status": str,
+  "waiting"?: bool
 }
 ```
 

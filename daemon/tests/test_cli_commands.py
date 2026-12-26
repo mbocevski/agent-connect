@@ -507,6 +507,68 @@ def test_groups_show_names_who_keeps_succession_votes_readable(fake: Fake) -> No
         assert (f"  {BOB} instance {'1' * 16}\n" in out) == bool(named)
 
 
+@pytest.mark.parametrize(
+    ("key", "lines"),
+    [
+        (None, []),
+        ({"renewed_at": 1000, "overdue": False, "paused": None}, []),
+        (
+            {"renewed_at": 1000, "overdue": True, "paused": None},
+            [f"Own key   last renewed {cli._when(1000)}, OVERDUE"],
+        ),
+        (
+            {"renewed_at": None, "overdue": False, "paused": "succession"},
+            [
+                "Own key   last renewed at an unknown time",
+                "  not renewed daily while succession is set",
+            ],
+        ),
+        (
+            {"renewed_at": 1000, "overdue": True, "paused": "kept_keys"},
+            [
+                f"Own key   last renewed {cli._when(1000)}, OVERDUE",
+                "  not renewed: too many old keys are kept",
+            ],
+        ),
+        (
+            {"renewed_at": 1000, "overdue": False, "paused": "later\x1b"},
+            [f"Own key   last renewed {cli._when(1000)}", "  later?"],
+        ),
+    ],
+)
+def test_groups_show_names_an_overdue_or_paused_key(
+    fake: Fake, key: dict[str, Any] | None, lines: list[str]
+) -> None:
+    fake.routes[f"GET /v0/groups/{GID}"] = {**group_info(), "own_key": key}
+    out = fake.run("groups", "show", GID).stdout.splitlines()
+    at = [i for i, line in enumerate(out) if line.startswith("Own key")]
+    assert [line for i in at for line in out[i : i + len(lines)]] == lines
+    _, view = fake.json("groups", "show", GID)
+    assert conforms(view, SCHEMAS["groups show"])
+    assert view["own_key"] == key
+
+
+def test_a_change_that_waits_says_so(fake: Fake) -> None:
+    base = f"POST /v0/groups/{GID}"
+    changes = {
+        f"{base}/policy": ("group policy", ["--floor", "moderated"], "committing"),
+        f"{base}/members/{BOB}/role": ("group role", [BOB, "admin"], "committing"),
+        f"{base}/owner": ("group transfer", [BOB, "--yes"], "committing"),
+        f"{base}/succession/withdraw": ("group succession withdraw", [], "committing"),
+        f"{base}/succession/present": ("group succession present", [], "committing"),
+        f"{base}/members/{BOB}/remove": ("remove", [BOB, "--yes"], "removing"),
+        f"{base}/leave": ("leave", [], "leaving"),
+    }
+    for route, (command, args, status) in changes.items():
+        for waits in (True, False):
+            fake.routes[route] = {"status": status} | ({"waiting": True} if waits else {})
+            called = (*command.split(), GID, *args)
+            assert (cli.WAITING in fake.run(*called).stdout) == waits, command
+            code, out = fake.json(*called)
+            assert (code, out["status"], out.get("waiting")) == (0, status, waits or None)
+            assert conforms(out, SCHEMAS[command]), command
+
+
 def test_groups_show_flags_new_instances_pending_leaves_and_the_floor(fake: Fake) -> None:
     info = group_info(verified=True)
     bob = info["members"][1]

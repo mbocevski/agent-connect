@@ -228,6 +228,47 @@ pub fn queued_changes(tx: &dyn Tx) -> Result<Vec<(OutboxRow, i64)>, StorageError
         .collect())
 }
 
+/// Whether a leave of the group waits, or a change that isn't one the runtime
+/// makes by itself. A row that can't be read counts.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn asked_change(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query(
+        "SELECT kind, payload FROM outbox WHERE state = 'queued' AND group_id = ? \
+         AND kind IN ('commit', 'proposal')",
+        &[t(group_id)],
+    )?;
+    Ok(found.iter().any(|r| {
+        let own = payload(&r[1]).is_ok_and(|p| {
+            let kind = p.get("intent").and_then(|i| i.get("type"));
+            matches!(kind, Some(Json::String(k)) if crate::commit::OWN_INTENTS.contains(&k.as_str()))
+        });
+        !own
+    }))
+}
+
+/// Whether a commit of this instance's may be with the relay, whose answer the
+/// group's next change waits for.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn open_commit(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query(
+        "SELECT payload FROM outbox WHERE state = 'queued' AND group_id = ? \
+         AND kind = 'commit'",
+        &[t(group_id)],
+    )?;
+    Ok(found.iter().any(|r| {
+        payload(&r[0]).is_ok_and(|p| {
+            let set = |key| p.get(key).is_some_and(|v| !matches!(v, Json::Null));
+            set("env") && !set(crate::commit::UNSENT) && !set("confirmed")
+        })
+    }))
+}
+
 /// The state of a commit row whose change failed because the relay refused
 /// its commit, which is still pending in the core: the relay may deliver it
 /// all the same. The row isn't sent, and keeps its content.

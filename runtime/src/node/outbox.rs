@@ -488,6 +488,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
         {
             self.sas_send_failed(sas, code);
         }
+        if state == outbox::REFUSED {
+            // How long it holds a key update back counts from here.
+            self.node.wake_groups();
+        }
         Ok(())
     }
 

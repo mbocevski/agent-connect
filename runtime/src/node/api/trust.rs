@@ -456,7 +456,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The service's refusal, or `500 internal`.
     pub fn succession_withdraw(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
-        self.succession_route(|h| succession::withdraw(human, h, group_id).map(status))
+        self.succession_change(group_id, |h| succession::withdraw(human, h, group_id))
     }
 
     /// `POST /v0/groups/{gid}/succession/present`
@@ -466,7 +466,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// The service's refusal, or `500 internal`.
     pub fn succession_present(&self, human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
-        self.succession_route(|h| succession::present(human, h, group_id).map(status))
+        self.succession_change(group_id, |h| succession::present(human, h, group_id))
+    }
+
+    /// [`Node::succession_route`], for a commit.
+    fn succession_change(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&SuccessionNode<'_, '_, '_, T, M>) -> Result<String, succession::SuccessionError>,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = ApiHost::new(t);
+            let answer = f(&SuccessionNode::new(&host)).map_err(Stop::from);
+            let answer = answer.and_then(|s| super::group_admin::waiting(t, group_id, status(s)));
+            (answer, host.seam())
+        })
     }
 
     fn succession_route(
@@ -1026,6 +1040,21 @@ mod tests {
             assert_eq!(queued.len(), 1, "{intent}: {queued:?}");
             assert_eq!(queued[0].0, "commit", "{intent}");
             assert_eq!(queued[0].1["intent"], json!({"type": intent}), "{intent}");
+
+            let sent = crate::pyjson::loads(br#"{"intent": {}, "env": {}}"#, 8).unwrap();
+            node.stored(|tx| {
+                crate::store::outbox::enqueue(tx, "commit", Some(&group), &sent, 0).map(drop)
+            })
+            .unwrap();
+            let answer = if admin {
+                node.succession_withdraw(&human, &group)
+            } else {
+                node.succession_present(&human, &group)
+            };
+            assert_eq!(
+                Value::from(&answer.unwrap()),
+                json!({"status": "committing", "waiting": true})
+            );
         }
     }
 

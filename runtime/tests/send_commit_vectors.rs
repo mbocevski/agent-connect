@@ -172,6 +172,15 @@ impl CommitHost for Host<'_> {
         self.case["now"].as_i64().unwrap()
     }
 
+    fn gives_way(&self, _: &str) -> Result<bool, Stop> {
+        Ok(false)
+    }
+
+    /// No recorded row is one.
+    fn renewal_lost(&self, _: &str) -> Result<bool, Stop> {
+        unreachable!()
+    }
+
     fn new_msg_id(&self) -> String {
         let mut n = self.ids.lock().unwrap();
         *n += 1;

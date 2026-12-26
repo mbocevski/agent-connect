@@ -5,10 +5,13 @@
 
 use std::time::Duration;
 
+use openmls::prelude::{Capabilities, CredentialType, ExtensionType};
+
 use super::*;
 use crate::clock::FakeClock;
 use crate::failpoint::Action;
 use crate::identity::Identity;
+use crate::mls::capabilities_of_0_2_0;
 use crate::policy::Freshness;
 use crate::provider::sealed::Backend as _;
 use crate::provider::{DbKey, SqliteStore};
@@ -72,13 +75,33 @@ impl World {
         w
     }
 
-    fn join(&mut self, joiner: C) {
+    /// Member 0 adds a new instance of a new identity.
+    pub fn add(&mut self, label: &str) -> CommitOut {
+        let clock = Arc::new(FakeClock::default());
+        self.join(client(label, &clock))
+    }
+
+    fn commit_add(&mut self, joiner: &C) -> (Invite, CommitOut) {
         let (c, g) = (&self.cs[0], &mut self.gs[0]);
         let minute = Duration::from_mins(1);
         let inv = Invite::create(c.rng(), c.clock(), "r.example", minute).unwrap();
         let req = joiner.create_join_request(inv.secret(), "j").unwrap();
         let v = c.verify_join_request(&req, &inv, &req.mailbox_id).unwrap();
         let out = g.add_member(c, &v, &inv, true).unwrap();
+        (inv, out)
+    }
+
+    /// [`World::add`] with an Add that member 0 alone sees, of an instance
+    /// that has no view here.
+    pub fn add_unseen(&mut self, label: &str) -> CommitOut {
+        let clock = Arc::new(FakeClock::default());
+        let (_, out) = self.commit_add(&client(label, &clock));
+        self.accept_alone(0, &out);
+        out
+    }
+
+    fn join(&mut self, joiner: C) -> CommitOut {
+        let (inv, out) = self.commit_add(&joiner);
         self.accept(0, &out);
         let meta = InviteMeta::expected(inv.secret().id(), "g", "p");
         let g = joiner
@@ -86,6 +109,7 @@ impl World {
             .unwrap();
         self.cs.push(joiner);
         self.gs.push(g);
+        out
     }
 
     pub fn update(&mut self, by: usize) -> CommitOut {
@@ -272,35 +296,29 @@ fn a_commit_that_loses_twice_keeps_both_keys() {
 }
 
 #[test]
-fn a_refused_add_keeps_no_key() {
+fn a_refused_add_keeps_the_key_it_would_have_brought() {
     let mut w = World::of(&["a", "b", "c"]);
-    let joiner = client("d", &Arc::new(FakeClock::default()));
-    let (c, g) = (&w.cs[0], &mut w.gs[0]);
-    let minute = Duration::from_mins(1);
-    let inv = Invite::create(c.rng(), c.clock(), "r.example", minute).unwrap();
-    let req = joiner.create_join_request(inv.secret(), "j").unwrap();
-    let v = c.verify_join_request(&req, &inv, &req.mailbox_id).unwrap();
-    let out = g.add_member(c, &v, &inv, true).unwrap();
+    let (_, out) = w.commit_add(&client("d", &Arc::new(FakeClock::default())));
     w.discard(0);
     w.deliver(0, &out);
-    assert_eq!(w.kept(0), 0);
-    assert!(w.opens(0, 1), "the leaf is the same in both views");
+    assert_eq!(w.kept(0), 1);
+    assert!(w.opens(0, 1));
 }
 
-/// An Add without a policy change has no update path: the leaf stays, so
-/// there is nothing to keep, and only a commit with a path adds a key.
+/// An Add without a policy change renews the leaf too.
 #[test]
-fn only_a_commit_that_changes_the_leaf_keeps_a_key() {
+fn each_commit_keeps_the_key_of_the_leaf_it_replaces() {
     let mut w = World::of(&["a", "b", "c"]);
     let clock = Arc::new(FakeClock::default());
     let public = w.public(0, 0);
     w.join(client("d", &clock));
-    assert_eq!((w.public(0, 0) == public, w.kept(0)), (true, 0));
+    assert_eq!((w.public(0, 0) == public, w.kept(0)), (false, 1));
+    let public = w.public(0, 0);
     let mut policy = w.gs[0].policy().unwrap();
     policy.admins = vec![w.cs[1].instance().identity().to_owned()];
     let out = w.gs[0].set_policy(&w.cs[0], &policy).unwrap();
     w.accept(0, &out);
-    assert_eq!((w.public(0, 0) == public, w.kept(0)), (false, 1));
+    assert_eq!((w.public(0, 0) == public, w.kept(0)), (false, 2));
 }
 
 #[test]
@@ -440,6 +458,88 @@ fn replicas_dont_make_a_group_wait_for_a_second_identity() {
     assert_eq!(w.kept(0), 0);
 }
 
+/// An Add without a policy change, which MLS would let leave the
+/// committer's key as it is, renews it, for every member.
+#[test]
+fn an_add_renews_the_leaf_of_the_one_who_commits_it() {
+    let mut w = World::of(&["a", "b", "c"]);
+    let before = [w.public(0, 1), w.public(1, 1)];
+    let policy = w.gs[1].policy().unwrap();
+    w.add("d");
+    assert_eq!(w.gs[1].policy().unwrap(), policy);
+    assert_ne!(w.public(0, 1), before[0]);
+    assert_eq!(w.public(1, 1), before[1], "nobody else's");
+    for by in 0..w.gs.len() {
+        assert_eq!(w.public(0, by), w.public(0, 1));
+    }
+}
+
+/// What an instance knows of its own leaf before it renews the key.
+#[test]
+fn an_instance_knows_its_own_leaf() {
+    let mut w = World::of(&["a", "b"]);
+    let own = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap();
+    let before = own(&w);
+    assert!(before.is_current && before.keeps_keys);
+    assert_eq!(before.kept_keys, 0);
+    let out = w.update(1);
+    w.accept(1, &out);
+    let after = own(&w);
+    assert_ne!(after.key, before.key);
+    assert_eq!(after.kept_keys, 1);
+    w.cs[1].keep_leaf_keys_for_testing(false);
+    assert!(!own(&w).keeps_keys);
+}
+
+/// After an upgrade the leaf lists what the older version did, until the
+/// instance's own Update.
+#[test]
+fn a_leaf_from_before_an_upgrade_is_current_after_an_update() {
+    let mut w = World::of(&["a"]);
+    let clock = Arc::new(FakeClock::default());
+    let mut older = client("b", &clock);
+    older.list_as_0_2_0_for_testing();
+    w.join(older);
+    let current = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap().is_current;
+    assert!(current(&w), "for that version");
+    w.cs[1].list_as_now_for_testing();
+    assert!(!current(&w));
+    let out = w.update(1);
+    w.accept(1, &out);
+    assert!(current(&w));
+}
+
+/// One capability more than it needs doesn't stand in for the one it lacks.
+#[test]
+fn a_leaf_that_lists_another_capability_is_not_current() {
+    let mut w = World::of(&["a"]);
+    let mut other = client("b", &Arc::new(FakeClock::default()));
+    let mut listed = capabilities_of_0_2_0().extensions().to_vec();
+    listed.push(ExtensionType::Unknown(0xF0A5));
+    other.capabilities = Capabilities::builder()
+        .ciphersuites(vec![CS])
+        .extensions(listed)
+        .credentials(vec![CredentialType::Basic])
+        .build();
+    w.join(other);
+    w.cs[1].list_as_now_for_testing();
+    assert!(!w.gs[1].own_leaf(&w.cs[1]).unwrap().is_current);
+}
+
+/// The most one can take: nobody else has renewed a leaf, so the path is
+/// encrypted to each of them. A relay takes 256 KiB (SPEC §8.3).
+#[test]
+fn an_add_to_a_full_group_fits() {
+    let mut w = World::of(&["a"]);
+    let added = (1..50).map(|i| w.add_unseen(&format!("m{i}")));
+    let out = added.last().unwrap();
+    assert_eq!(w.gs[0].members().unwrap().len(), 50);
+    let welcome = out.welcome.unwrap();
+    // Encrypted to 48 leaves, 1.1 KB each at least.
+    assert!(out.commit.len() > 50_000);
+    assert!(out.commit.len() < 256 << 10 && welcome.len() < 256 << 10);
+}
+
 #[test]
 fn an_owner_with_only_its_replicas_waits_for_them() {
     let clock = Arc::new(FakeClock::default());
@@ -449,6 +549,7 @@ fn an_owner_with_only_its_replicas_waits_for_them() {
     for label in ["a2", "a3", "a4"] {
         w.join(open(&a, label, mem(), &clock));
     }
+    w.all_heard();
     let out = w.update(0);
     w.accept_alone(0, &out);
     assert_eq!(w.kept(0), 1);

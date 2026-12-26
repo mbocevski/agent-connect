@@ -900,10 +900,10 @@ relay may know the identity behind its mailbox from then.
 **In a group from before the upgrade this isn't so at once.** The votes are sealed
 only once every instance in the group runs a version later than 0.2.1 and has
 renewed its key since. Until then they go out readable, and the relay sees those
-identities. An instance [renews its key](#key-updates) before it sends a message,
-if its own last commit is a day old. One that sends nothing doesn't renew it, and
-neither does one that makes other changes to the group every day, so an instance
-can hold the group back for long. While succession is on,
+identities. An instance that was upgraded [renews its key](#key-updates) by
+itself within hours of running, but the owner's instances don't while succession
+is on. One of those does it with the next change that it makes to the group, or
+before it sends a message if its own last commit is a day old. While succession is on,
 `agentconnect groups show <group>` names the instances that the group still
 waits for (`succession_unsealed_by`).
 
@@ -1314,6 +1314,29 @@ own last commit (SPEC [§3.1](../SPEC.md#31-mls)). The message count is
 drawn per instance and per epoch between 900 and 1000, so the members of a
 busy group, which all count the same messages, don't all commit an update
 at once and conflict.
+
+An instance of the owner or of an admin also renews its key when it has nothing
+to send: 18 to 22 hours after it last did, at a random time. Until a key is
+renewed, a stolen copy of the instance's data can be used with it. If the
+instance was offline at that time, or something else was in the way, the
+renewal follows up to an hour later, so that a whole group that comes back at
+once doesn't commit at once. The owner's instances leave it out while
+`succession` is set, because each of their commits voids the votes
+([Owner succession](#owner-succession)). A renewal that fails is tried again
+and raises no event. If the key hasn't been renewed for 72 hours, the log says
+so (`own_key_overdue`), and `agentconnect groups show` marks the key as overdue.
+It also names a reason that keeps the renewals from being made.
+
+After an upgrade, a daemon that has learned something the group's other members
+need to know of renews its key once in each group. This holds for every member.
+It takes up to an hour in a group of up to 6 instances, and about 10 minutes
+more for each further one (a good 8 hours with 50), so that these renewals don't
+get in the way of what people change meanwhile.
+
+A change that you make, or a leave, goes ahead of such a renewal. Only one that
+may already have been sent isn't dropped: your change then waits for the
+relay's answer to it. The answer to your change says so (`waiting`), and
+`change_waiting` follows if it takes more than 10 minutes.
 
 ## Freshness
 
