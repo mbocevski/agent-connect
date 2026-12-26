@@ -56,6 +56,10 @@ pub(crate) struct PendingRecord {
     /// again, maybe after a restart.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub aad: String,
+    /// Whether the relay's last answer for the commit was a refusal, and not
+    /// only "not now": then messages may go out while it is pending.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// Own commits built in one epoch.
@@ -222,6 +226,7 @@ mod tests {
             msg_id: "m".into(),
             hash: wire_hash(b"x"),
             aad: String::new(),
+            refused: false,
         });
         rec.save(store, gid).unwrap();
         assert_eq!(OwnCommits::load(store, gid, 3).unwrap(), rec);

@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_runtime::commit::{
-    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Discard, NO_WINNER_LIMIT, NotBuilt,
-    REBUILD_WAIT_SECS, Refusal, run_commit,
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Keep, NO_WINNER_LIMIT, NotBuilt,
+    REBUILD_WAIT_SECS, Refusal, Room, run_commit,
 };
 use agentconnect_runtime::log::{Collector, Record, hid_str};
 use agentconnect_runtime::outbox::{MAX_COMMIT_ATTEMPTS, Refused, Scheduler};
@@ -27,7 +27,10 @@ use serde_json::{Value, json};
 
 #[path = "common/ordered.rs"]
 mod ordered;
+#[path = "common/replay.rs"]
+mod replay;
 
+const FILE: &str = "runtime-send-commit.json";
 const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 const MAILBOX: &str = "mbox-self";
 
@@ -317,28 +320,37 @@ impl CommitHost for Host<'_> {
         }
     }
 
+    fn change_landed(&self, _: i64, _: &GroupRow, _: &Json) -> Result<(), Stop> {
+        unreachable!("no recorded row landed late")
+    }
+
+    fn invite_revoked(&self, _: &str) -> Result<bool, Stop> {
+        unreachable!("no recorded row landed late")
+    }
+
+    fn make_room(&self, _: &OutboxRow, _: &GroupRow) -> Result<Room, Stop> {
+        Ok(Room::Free)
+    }
+
     fn discard_pending_commit(&self, group_id: &str) {
         self.call(format!("discard_pending_commit:{group_id}"));
     }
 
-    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard {
-        // Only the commit the relay refused, checked and discarded as the
-        // same bytes.
-        assert_eq!(
-            self.sent.lock().unwrap().as_deref(),
-            Some(commit),
-            "the discard is of the bytes sent"
-        );
-        // A merge landing between the check before and this discard.
+    fn keep_refused(&self, group_id: &str, msg_id: &str, commit: &[u8]) -> Result<Keep, CoreError> {
+        assert_eq!(self.sent.lock().unwrap().as_deref(), Some(commit));
         if self.case["merges_before_discard"]
             .as_bool()
             .unwrap_or(false)
         {
-            self.call(format!("discard_pending_unless_merged:{group_id}:merged"));
-            return Discard::Merged;
+            self.call(format!("keep_refused:{group_id}:{msg_id}:merged"));
+            return Ok(Keep::Merged);
         }
-        self.call(format!("discard_pending_commit:{group_id}"));
-        Discard::Discarded
+        self.call(format!("keep_refused:{group_id}:{msg_id}"));
+        Ok(Keep::Kept)
+    }
+
+    fn answer_open(&self, _: &str, _: &str) -> Result<(), CoreError> {
+        Ok(())
     }
 
     fn own_commit_merged(&self, group_id: &str, commit: &[u8]) -> Result<bool, CoreError> {
@@ -427,6 +439,14 @@ impl CommitHost for Host<'_> {
 
     fn refused(&self, seq: i64, code: &str) -> Refused {
         self.scheduler.lock().unwrap().refused(seq, code)
+    }
+
+    fn never_answered(&self, seq: i64, commit: &str) -> bool {
+        // No time passes in a case.
+        self.scheduler
+            .lock()
+            .unwrap()
+            .never_answered(seq, commit, 0.0)
     }
 
     fn requeue(&self, seq: i64) -> Result<(), Stop> {
@@ -570,6 +590,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
     match result {
         Ok(Ran::Done) => json!({"state": "done"}),
         Ok(Ran::Failed(code)) => json!({"state": "failed", "code": code}),
+        Ok(Ran::Refused(code)) => json!({"state": "refused", "code": code}),
         Err(Stop::RateLimited) => json!({"raised": "RateLimitedError"}),
         Err(Stop::Transient) => json!({"raised": "TransientError"}),
         Err(Stop::ProposalPending) => json!({"raised": "ProposalPendingError"}),
@@ -591,12 +612,12 @@ fn python_ended(v: &Value) -> Value {
 }
 
 fn cases() -> Vec<Value> {
-    let (v, _) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    let (v, _) = ordered::load(testdata(FILE).to_str().unwrap());
     v["cases"].as_array().unwrap().clone()
 }
 
 fn ordered_cases() -> Vec<Json> {
-    let (_, ordered) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    let (_, ordered) = ordered::load(testdata(FILE).to_str().unwrap());
     ordered::items(ordered::at(&ordered, "cases")).to_vec()
 }
 
@@ -605,7 +626,7 @@ fn ordered_cases() -> Vec<Json> {
 /// for the frames before its own confirmation.
 #[test]
 fn the_limits_are_the_pythons() {
-    let (v, _) = ordered::load(testdata("runtime-send-commit.json").to_str().unwrap());
+    let (v, _) = ordered::load(testdata(FILE).to_str().unwrap());
     let limits = &v["limits"];
     assert_eq!(
         limits["CONFIRM_WAIT_SECS"],
@@ -627,12 +648,14 @@ fn the_limits_are_the_pythons() {
 
 #[test]
 fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
-    let cases = cases();
     let ordered_cases = ordered_cases();
-    assert!(cases.len() >= 200);
-    for (i, c) in cases.iter().enumerate() {
+    assert!(ordered_cases.len() >= 200);
+    let mut names = ordered_cases.iter();
+    replay::check(FILE, &["calls", "ended", "refusals"], |c| {
+        let i = &c["name"];
         let case = &c["case"];
-        let ordered = ordered::at(&ordered_cases[i], "case").clone();
+        // The cases come in the file's order.
+        let ordered = ordered::at(names.next().unwrap(), "case").clone();
         let mut scheduler = Scheduler::new(Box::new(|| 0.5));
         for r in case["refusals"].as_array().unwrap() {
             for _ in 0..r[1].as_i64().unwrap() {
@@ -694,8 +717,10 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             .map(|count| json!({"group": hid_str(Some(GROUP)), "count": count}))
             .collect();
         assert_eq!(missed, stored, "case {i}");
-        assert_eq!(Value::Array(calls), c["calls"], "case {i}");
-        assert_eq!(ended(&result), python_ended(&c["ended"]), "case {i}");
+        let ended = ended(&result);
+        // As it is recorded, a done row's unread code included.
+        let same = c.get("ended").filter(|old| python_ended(old) == ended);
+        let ended = same.cloned().unwrap_or(ended);
         let refusals: Vec<Value> = host
             .scheduler
             .lock()
@@ -705,8 +730,8 @@ fn a_commit_is_built_sent_and_confirmed_as_the_python_does() {
             .iter()
             .map(|(s, n)| json!([s, n]))
             .collect();
-        assert_eq!(Value::Array(refusals), c["refusals"], "case {i}");
-    }
+        json!({"calls": calls, "ended": ended, "refusals": refusals})
+    });
 }
 
 #[test]

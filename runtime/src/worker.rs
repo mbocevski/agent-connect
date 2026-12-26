@@ -31,11 +31,14 @@ use crate::platform::StorageError;
 use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::GroupRow;
-use crate::store::outbox::{COMMIT_DROPPED, OutboxRow};
+use crate::store::outbox::{COMMIT_DROPPED, OutboxRow, REFUSED};
 
 /// Marks the row of a removal that takes a joiner out again whose join
 /// failed after its Add: beside the intent, which is the one of any removal.
 pub const UNDOES_JOIN: &str = "undoes_join";
+
+/// Set in a failed message's row, in memory only: nobody was sent it.
+const NEVER_SENT: &str = "never_sent";
 
 /// The scheduling state the worker drives ([`crate::outbox::Scheduler`]
 /// over the store).
@@ -162,6 +165,13 @@ pub trait WorkerHost: Sync {
     /// ([`crate::store::outbox::may_have_landed`]); also if that can't be
     /// told. Asked before the row is finished, which drops its content.
     fn may_have_landed(&self, seq: i64) -> bool;
+
+    /// Whether message row `seq` was never sent
+    /// ([`crate::store::outbox::never_sent`]); not if that can't be told.
+    /// Asked before the row is finished, which drops its content.
+    fn never_sent(&self, _seq: i64) -> bool {
+        false
+    }
 
     /// Emit an event about the group; `cause`, if any, names it (the
     /// Python's `emit(..., cause=...)`, from which its id comes), and is
@@ -366,7 +376,12 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         return Ok(());
     };
     if row.kind == "app" {
-        let data = json_object! {"msg_id": json_of(row.payload.get("msg_id")), "code": code};
+        let mut data = json_object! {"msg_id": json_of(row.payload.get("msg_id")), "code": code};
+        if truthy(row.payload.get(NEVER_SENT))
+            && let Json::Object(members) = &mut data
+        {
+            members.push(("sent".into(), Json::Bool(false)));
+        }
         return host.emit(group_id, "send_failed", None, data).await;
     }
     let intent = row.payload.get("intent");
@@ -408,6 +423,13 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
             // Nobody asked for this removal: the human hears whom it left in
             // the group, and so does the agent.
             members.push(("still_member".into(), identity.clone()));
+        }
+        if truthy(row.payload.get(COMMIT_DROPPED))
+            && let Json::Object(members) = &mut data
+        {
+            // Its commit may have been sent, and only the relay says that it
+            // was refused.
+            members.push(("outcome".into(), Json::from("unknown")));
         }
         host.emit(group_id, "commit_failed", Some(&cause), data)
             .await?;
@@ -459,6 +481,7 @@ pub async fn step<H: WorkerHost + ?Sized>(
     let (state, code) = match run_row(host, &row).await {
         Ok(Ran::Done) => ("done", "failed".to_owned()),
         Ok(Ran::Failed(code)) => ("failed", code),
+        Ok(Ran::Refused(code)) => (REFUSED, code),
         Err(Stop::NotConnected) => return Ok(()),
         Err(Stop::RateLimited) => {
             // The send budget is used up: every lane waits, and then the
@@ -495,13 +518,20 @@ pub async fn step<H: WorkerHost + ?Sized>(
         }
     };
     sched.finished(row.seq, state == "done");
-    if state == "failed"
-        && is_removal(&row)
+    if state != "done"
+        && row.kind == "commit"
         && host.may_have_landed(row.seq)
         && let Json::Object(payload) = &mut row.payload
     {
         // The row was read before its run, and its content goes when it ends.
         payload.push((COMMIT_DROPPED.into(), Json::Bool(true)));
+    }
+    if state == "failed"
+        && row.kind == "app"
+        && host.never_sent(row.seq)
+        && let Json::Object(payload) = &mut row.payload
+    {
+        payload.push((NEVER_SENT.into(), Json::Bool(true)));
     }
     let msg_id = py_str(row.payload.get("msg_id"));
     let group_id = py_str(
@@ -517,7 +547,7 @@ pub async fn step<H: WorkerHost + ?Sized>(
     if let Some(event) = host.finish_row(row.seq, state, unsent)? {
         host.notify(event).await?;
     }
-    if state == "failed" {
+    if state != "done" {
         row_failed(host, &row, &code).await?;
     }
     host.pulse();

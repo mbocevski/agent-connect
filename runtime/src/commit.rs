@@ -22,8 +22,10 @@
 //! `relay_misbehaviour` (`refused_delivered_commit`) unless the answer only
 //! said to try again.
 //!
-//! An epoch conflict discards the commit and builds it again once the
-//! winning commit is processed. If none comes although this member is
+//! An epoch conflict keeps the commit pending, since the relay may have taken
+//! it and forgotten that, and waits: the commit's own copy finishes it, and
+//! once another member's commit has won the epoch it is built again. If
+//! neither comes, the same bytes go again. If no winner comes although this member is
 //! connected and drained, the miss is counted across commits and restarts
 //! (`no-winner/{group}`), and at [`NO_WINNER_LIMIT`] the group is out of
 //! sync: the relay's epoch has passed every commit this member can get.
@@ -39,7 +41,7 @@ use crate::pyjson::Json;
 use crate::send::{BoxFuture, Ran, Stop};
 use crate::store::GroupRow;
 use crate::store::invites::Approval;
-use crate::store::outbox::{COMMIT_DROPPED, OutboxRow};
+use crate::store::outbox::{COMMIT_DROPPED, LANDED_LATE, OutboxRow};
 
 /// How many refusals as out of date in a row, with no winning commit
 /// coming, mark a group out of sync (SPEC §8.3).
@@ -47,6 +49,13 @@ pub const NO_WINNER_LIMIT: u32 = 3;
 
 /// The "not now" a build that may pass counts toward the row's tries as.
 const TRANSIENT_BUILD: &str = "transient";
+
+/// In a row set aside: what the relay refused its commit with.
+const REFUSED_CODE: &str = "refused_code";
+
+/// How often in an epoch the runtime's own commits may take the place of one
+/// the relay refused.
+pub const MAX_REPLACED: u32 = 3;
 
 /// How long a commit refused as out of date waits for the commit that won
 /// its epoch before it is built again (`REBUILD_WAIT_SECS`).
@@ -122,6 +131,28 @@ impl From<agentconnect_core::group::CommitOut> for Built {
 /// ([`NotBuilt::KeyPackageEnds`]).
 const KEY_PACKAGE_EXPIRING: &str = "key_package_expiring";
 
+/// What became of a commit the relay refused, when it was to be kept
+/// ([`CommitHost::keep_refused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// The core had merged it.
+    Merged,
+    /// It stays pending, or another commit took its place already.
+    Kept,
+}
+
+/// Whether a new commit can be built beside one the relay refused
+/// ([`CommitHost::make_room`]).
+pub enum Room {
+    /// Nothing is in its way (any more).
+    Free,
+    /// The refused commit makes this very change: its envelope, and an Add's
+    /// Welcome. It is sent again as it was.
+    Same(Json, Option<Json>),
+    /// Not in this epoch.
+    Full,
+}
+
 /// Why a commit wasn't built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotBuilt {
@@ -155,15 +186,6 @@ pub enum NotBuilt {
     /// removal among them, the row moves to the end of the queue
     /// ([`CommitHost::requeue`]) and waits there, its intent kept.
     Requeue,
-}
-
-/// What [`CommitHost::discard_pending_unless_merged`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Discard {
-    /// The core had merged the commit: nothing was discarded.
-    Merged,
-    /// The pending commit was discarded.
-    Discarded,
 }
 
 /// A failure of the core's.
@@ -294,15 +316,52 @@ pub trait CommitHost: Sync {
     /// [`NotBuilt`]: why it wasn't built.
     fn build(&self, group_id: &str, intent: &Json) -> Result<Built, NotBuilt>;
 
+    /// The change of row `seq`, which was reported as failed, landed after all:
+    /// tell it, naming the `commit_failed` it corrects. Told once, however
+    /// often it is called.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn change_landed(&self, seq: i64, group: &GroupRow, intent: &Json) -> Result<(), Stop>;
+
+    /// Whether the human revoked the invite, or it isn't known any more.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn invite_revoked(&self, invite_id: &str) -> Result<bool, Stop>;
+
+    /// Before `row`'s commit is built: what becomes of one the relay refused
+    /// in this epoch and that is still pending. It is discarded, and its row
+    /// ends, unless it makes the same change or the runtime has replaced one
+    /// [`MAX_REPLACED`] times in the epoch: a relay must not be able to have
+    /// it build commits without end. A change the human made always goes.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`].
+    fn make_room(&self, row: &OutboxRow, group: &GroupRow) -> Result<Room, Stop>;
+
     /// Discard the group's pending commit; its failures are ignored.
     fn discard_pending_commit(&self, group_id: &str);
 
-    /// After the relay refused this instance's commit `commit`: discard
-    /// the group's pending commit unless the core merged these exact
-    /// bytes meanwhile, in one step under the core's lock, so an inbound
-    /// merge can't land between the check and the discard. Its failures to
-    /// discard are ignored, as [`CommitHost::discard_pending_commit`]'s.
-    fn discard_pending_unless_merged(&self, group_id: &str, commit: &[u8]) -> Discard;
+    /// After the relay refused this instance's commit `commit`, sent as
+    /// `msg_id`, as out of date: note in the core that it is refused, unless
+    /// the core merged it meanwhile, in one step under the core's lock.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn keep_refused(&self, group_id: &str, msg_id: &str, commit: &[u8]) -> Result<Keep, CoreError>;
+
+    /// The pending commit `msg_id` is about to be sent, so its answer is open
+    /// (again): the core seals nothing until it is there.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn answer_open(&self, group_id: &str, msg_id: &str) -> Result<(), CoreError>;
 
     /// Whether the epoch the group is in was started by `commit`.
     ///
@@ -359,6 +418,11 @@ pub trait CommitHost: Sync {
 
     /// The relay answered row `seq`'s own send "not now".
     fn refused(&self, seq: i64, code: &str) -> Refused;
+
+    /// The relay answered `commit`, the `msg_id` of row `seq`'s commit, with
+    /// `internal`: whether it has done so for so long that no answer is to be expected
+    /// ([`crate::outbox::Scheduler::never_answered`]).
+    fn never_answered(&self, seq: i64, commit: &str) -> bool;
 
     /// Move row `seq`, not built, to the end of the queue and postpone it
     /// there ([`NotBuilt::Requeue`]), so its lane goes on without it.
@@ -582,6 +646,21 @@ fn fail_intent<H: CommitHost + ?Sized>(host: &H, intent: &Json, code: &str) -> R
     Ok(())
 }
 
+/// An Add landed after its failure was told: its approval is where it was
+/// before [`fail_intent`], so that what withdraws an approval is checked as
+/// for any other Add.
+fn reopen_approval<H: CommitHost + ?Sized>(host: &H, intent: &Json) -> Result<(), Stop> {
+    let request_id = py_str(intent.get("request_id"));
+    if kind(intent) == "add"
+        && host
+            .approval(&request_id)?
+            .is_some_and(|a| a.status == "failed")
+    {
+        host.set_approval_status(&request_id, "approving")?;
+    }
+    Ok(())
+}
+
 /// Whether the core merged this own commit (`_own_commit_landed`): from the
 /// MLS state, never from the envelope's keys.
 ///
@@ -618,6 +697,14 @@ fn own_commit_landed_with<H: CommitHost + ?Sized>(
         Ok(landed) => Ok((landed, Some(ct))),
         Err(CoreError::Transient) => Err(Stop::Transient),
         Err(CoreError::Other(_)) => Ok((false, Some(ct))),
+    }
+}
+
+/// A core failure the row can't go on after.
+fn core_stop(e: CoreError) -> Stop {
+    match e {
+        CoreError::Transient => Stop::Transient,
+        CoreError::Other(why) => Stop::Error(why),
     }
 }
 
@@ -743,45 +830,107 @@ async fn count_missing_winner<H: CommitHost + ?Sized>(
     Ok(())
 }
 
-/// The relay refused the row's commit for good, and its pending commit is
-/// discarded already (SPEC §8.3). `None` after an epoch conflict, once it
-/// may be built again; else how the row ended (`_discard_refused`).
-async fn discard_refused<H: CommitHost + ?Sized>(
+/// Take the commit out of the row: it is dropped, and what the row asks for
+/// may be built again.
+fn drop_commit<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    payload: &mut Json,
+) -> Result<(), Stop> {
+    pop(payload, "env");
+    pop(payload, "welcome");
+    // The relay may have handed it on all the same: nobody is told that the
+    // change failed, whatever becomes of the row.
+    set(payload, COMMIT_DROPPED, Json::Bool(true));
+    host.store_payload(row.seq, payload)
+}
+
+/// The relay refused the row's commit for good, and the core keeps it
+/// pending (SPEC §8.3): how the row ended (`_discard_refused`).
+async fn refused_for_good<H: CommitHost + ?Sized>(
     host: &H,
     row: &OutboxRow,
     group: &GroupRow,
     payload: &mut Json,
     refusal: &Refusal,
-) -> Result<Option<Ran>, Stop> {
+) -> Result<Ran, Stop> {
     let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
-    let built_epoch = epoch_of(payload.get("env").unwrap_or(&Json::Null))?;
-    pop(payload, "env");
-    pop(payload, "welcome");
-    if matches!(kind(&intent), "remove" | "remove_instances") {
-        // The relay may have handed it on all the same: the human isn't told
-        // that the removal failed, whatever becomes of the row.
-        set(payload, COMMIT_DROPPED, Json::Bool(true));
-    }
+    fail_intent(host, &intent, &refusal.code)?;
+    set(
+        payload,
+        REFUSED_CODE,
+        Json::String(refusal.code.to_string()),
+    );
     host.store_payload(row.seq, payload)?;
-    if refusal.code != "epoch_conflict" {
-        fail_intent(host, &intent, &refusal.code)?;
-        host.on_group_refused(&group.group_id, &refusal.code)
-            .await?;
-        return Ok(Some(Ran::Failed(refusal.code.to_string())));
-    }
+    host.on_group_refused(&group.group_id, &refusal.code)
+        .await?;
+    Ok(Ran::Refused(refusal.code.to_string()))
+}
+
+/// The row's commit was sent often enough, each time answered with `code`: it
+/// is no longer sent, and stays pending.
+fn given_up<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    payload: &mut Json,
+    code: &str,
+) -> Result<Ran, Stop> {
+    let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
+    fail_intent(host, &intent, "attempts_exhausted")?;
+    set(payload, REFUSED_CODE, Json::from(code));
+    host.store_payload(row.seq, payload)?;
+    Ok(Ran::Refused("attempts_exhausted".into()))
+}
+
+/// What came of a commit refused as out of date ([`await_settled`]).
+enum Settled {
+    /// The core merged its own copy.
+    Merged,
+    /// The row goes on: with the same commit, unless another one won its
+    /// epoch.
+    Again,
+    /// The row ended.
+    Ended(Ran),
+}
+
+/// The relay refused the row's commit as out of date, and it is still
+/// pending: wait for what settles it.
+async fn await_settled<H: CommitHost + ?Sized>(
+    host: &H,
+    row: &OutboxRow,
+    group: &GroupRow,
+    payload: &mut Json,
+    refusal: &Refusal,
+) -> Result<Settled, Stop> {
+    let env = payload.get("env").cloned().unwrap_or(Json::Null);
+    let built_epoch = epoch_of(&env)?;
     // In the row: every lane waits, usually only until the winning commit
     // (already on its way) is processed.
     host.await_epoch(&group.group_id, built_epoch).await?;
+    if own_commit_landed(host, &env)? {
+        return Ok(Settled::Merged);
+    }
     if refusal.current_epoch.unwrap_or(0) > built_epoch {
         count_missing_winner(host, &group.group_id, built_epoch).await?;
     }
-    match host.outbox_row(row.seq)? {
-        Some(current) if current.state == "queued" => Ok(None),
+    let ended = match host.outbox_row(row.seq)? {
+        Some(current) if current.state == "queued" => None,
         // Failed from outside meanwhile: nothing is rebuilt or sent, and
         // nobody is told twice.
-        Some(current) if current.state == "done" => Ok(Some(Ran::Done)),
-        _ => Ok(Some(Ran::Failed(BENIGN.into()))),
+        Some(current) if current.state == "done" => Some(Ran::Done),
+        _ => Some(Ran::Failed(BENIGN.into())),
+    };
+    let still_open = host.group(&group.group_id)?.is_some_and(|g| {
+        g.status == "active"
+            && !g.out_of_sync
+            && u64::try_from(g.epoch).is_ok_and(|e| e == built_epoch)
+    });
+    if ended.is_some() || !still_open {
+        // Gone with the winner already, or of no more use.
+        host.discard_pending_commit(&group.group_id);
+        drop_commit(host, row, payload)?;
     }
+    Ok(ended.map_or(Settled::Again, Settled::Ended))
 }
 
 /// Build the row's commit and store it, envelope and Welcome, before it is
@@ -879,7 +1028,12 @@ async fn commit_followups<H: CommitHost + ?Sized>(
     let Some(approval) = approval else {
         return Ok(None);
     };
-    if !truthy(payload.get("welcome_sent")) && host.join_withdrawn(&group.group_id, &approval)? {
+    // Between a failure and a late landing the human may have revoked the
+    // invite.
+    let unwanted = truthy(payload.get(LANDED_LATE)) && host.invite_revoked(&approval.invite_id)?;
+    if !truthy(payload.get("welcome_sent"))
+        && (unwanted || host.join_withdrawn(&group.group_id, &approval)?)
+    {
         // Its rule stopped approving after the Add was sent: no Welcome,
         // and the joiner is removed again (ADR-007).
         host.undo_join(row.seq, group, intent, &approval)?;
@@ -978,6 +1132,18 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
             fail_intent(host, &intent, &reason)?;
             return Ok(Ran::Failed("out_of_sync".into()));
         }
+        if !has(&payload, "env") {
+            match host.make_room(row, group)? {
+                Room::Free => {}
+                Room::Full => return Ok(Ran::Failed(BENIGN.into())),
+                Room::Same(env, welcome) => {
+                    set(&mut payload, "env", env);
+                    if let Some(welcome) = welcome {
+                        set(&mut payload, "welcome", welcome);
+                    }
+                }
+            }
+        }
         if !has(&payload, "env")
             && let Some(code) = build_commit(host, row, group, &mut payload)?
         {
@@ -997,6 +1163,8 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                     ("t".into(), Json::String("send".into())),
                     ("env".into(), env.clone()),
                 ]);
+                host.answer_open(&group.group_id, &py_str(env.get("msg_id")))
+                    .map_err(core_stop)?;
                 let answer = host.request(frame, &py_str(env.get("msg_id"))).await?;
                 if host.left_by_mismatch(&group.group_id)? {
                     // Whatever the answer is: the leave settles the commit
@@ -1008,26 +1176,48 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                     if retryable(&refusal.code) && !merged {
                         // SPEC 8.3: the same bytes under the same msg_id,
                         // after a backoff.
-                        match host.refused(row.seq, &refusal.code) {
-                            Refused::Pause => return Err(Stop::RateLimited),
-                            Refused::Postpone => return Err(Stop::Transient),
-                            Refused::Fail => break,
+                        if host.refused(row.seq, &refusal.code) == Refused::Pause {
+                            return Err(Stop::RateLimited);
+                        }
+                        let msg_id = py_str(env.get("msg_id"));
+                        if &*refusal.code != "internal" || !host.never_answered(row.seq, &msg_id) {
+                            return Err(Stop::Transient);
+                        }
+                        // What the relay did with it isn't known. It ends as
+                        // a refused one does, so that it can't hold the
+                        // group's messages and changes up for ever.
+                        if let Some(ct) = ct.as_deref() {
+                            merged = host
+                                .keep_refused(&group.group_id, &msg_id, ct)
+                                .map_err(core_stop)?
+                                == Keep::Merged;
+                        }
+                        if !merged {
+                            return given_up(host, row, &mut payload, &refusal.code);
                         }
                     }
                     // Not merged means its bytes were read to tell: the same
-                    // bytes are discarded.
+                    // bytes are kept or discarded. Checked in one step with
+                    // it: a merge landing between the two must not look like
+                    // a refusal.
                     if let (false, Some(ct)) = (merged, ct.as_deref()) {
-                        // Checked and discarded in one step: a merge landing
-                        // between the two must not look like a refusal.
-                        match host.discard_pending_unless_merged(&group.group_id, ct) {
-                            Discard::Merged => merged = true,
-                            Discard::Discarded => {
-                                match discard_refused(host, row, group, &mut payload, &refusal)
-                                    .await?
-                                {
-                                    None => continue, // built again
-                                    Some(ended) => return Ok(ended),
-                                }
+                        // A row whose envelope can't be read is an error, not
+                        // a refusal.
+                        epoch_of(&env)?;
+                        let msg_id = py_str(env.get("msg_id"));
+                        merged = host
+                            .keep_refused(&group.group_id, &msg_id, ct)
+                            .map_err(core_stop)?
+                            == Keep::Merged;
+                        if !merged && refusal.code != "epoch_conflict" {
+                            return refused_for_good(host, row, group, &mut payload, &refusal)
+                                .await;
+                        }
+                        if !merged {
+                            match await_settled(host, row, group, &mut payload, &refusal).await? {
+                                Settled::Merged => merged = true,
+                                Settled::Again => continue,
+                                Settled::Ended(ran) => return Ok(ran),
                             }
                         }
                     }
@@ -1042,6 +1232,12 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                 own_commit_never_merged(host, &group.group_id, &env).await?;
                 continue; // out of sync now: the row fails
             }
+            if truthy(payload.get(LANDED_LATE)) {
+                let code = py_str(payload.get(REFUSED_CODE));
+                report_refused_delivery(host, &env, &code).await?;
+                host.change_landed(row.seq, group, &intent)?;
+                reopen_approval(host, &intent)?;
+            }
             set(&mut payload, "confirmed", Json::Bool(true));
             host.store_payload(row.seq, &payload)?;
         }
@@ -1053,8 +1249,8 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
         return Ok(Ran::Done);
     }
     if has(&payload, "env") && !truthy(payload.get("confirmed")) {
-        // Still unconfirmed after every attempt: give it up.
-        host.discard_pending_commit(&group.group_id);
+        // Refused as out of date each time, and nothing came that settles it.
+        return given_up(host, row, &mut payload, "epoch_conflict");
     }
     fail_intent(host, &intent, "attempts_exhausted")?;
     Ok(Ran::Failed("attempts_exhausted".into()))
@@ -1080,6 +1276,15 @@ mod tests {
             assert_eq!(intent_kind(&odd), "other", "{odd:?}");
         }
         assert_eq!(intent_kind(&Json::Null), "other");
+    }
+
+    /// A core failure that may pass leaves the row for its next run; another
+    /// one ends it.
+    #[test]
+    fn a_row_goes_on_after_a_core_failure_only_if_it_may_pass() {
+        assert_eq!(core_stop(CoreError::Transient), Stop::Transient);
+        let other = CoreError::Other("forked".into());
+        assert_eq!(core_stop(other), Stop::Error("forked".into()));
     }
 
     /// The core's commit reads as the binding's `commit_out` dict does:

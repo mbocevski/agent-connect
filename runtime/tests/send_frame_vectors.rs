@@ -183,6 +183,7 @@ fn ended(result: &Result<Ran, Stop>) -> Value {
         // No fail code: the outbox loop's default.
         Ok(Ran::Failed(code)) if code == "failed" => json!({"state": "failed", "code": null}),
         Ok(Ran::Failed(code)) => json!({"state": "failed", "code": code}),
+        Ok(Ran::Refused(code)) => json!({"state": "refused", "code": code}),
         Err(Stop::RateLimited) => json!({"raised": "RateLimitedError"}),
         Err(Stop::Transient) => json!({"raised": "TransientError"}),
         Err(Stop::ProposalPending) => json!({"raised": "ProposalPendingError"}),

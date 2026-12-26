@@ -139,7 +139,7 @@ async def test_a_removal_with_an_unknown_outcome_names_whom_it_was_for_to_the_hu
     # `removal_failed` is written after `commit_failed`: wait for the second.
     await advance_until(advance, 30, lambda: bool(a.human_events(gid, "removal_failed")))
     (failed,) = [e for e in a.event_rows(gid) if e["type"] == "commit_failed"]
-    assert failed["data"] == {"intent": "remove", "code": "out_of_sync"}
+    assert failed["data"] == {"intent": "remove", "code": "out_of_sync", "outcome": "unknown"}
     (told,) = a.human_events(gid, "removal_failed")
     assert told == {
         "identity": c.me,
@@ -208,7 +208,7 @@ async def test_the_human_hears_later_that_a_refused_removal_landed(
 
 
 @pytest.mark.parametrize("named", [False, True], ids=["identity", "instance"])
-@pytest.mark.parametrize("code", ["bad_request", "not_member", "internal", "epoch_conflict"])
+@pytest.mark.parametrize("code", ["bad_request", "not_member", "epoch_conflict"])
 async def test_a_removal_the_relay_only_says_failed_has_an_unknown_outcome(
     cluster: Cluster, group: GroupFixture, advance: Advance, code: str, named: bool
 ) -> None:
@@ -225,7 +225,7 @@ async def test_a_removal_the_relay_only_says_failed_has_an_unknown_outcome(
     assert told.get("instances") == ([c.instance_id] if named else None)
 
 
-@pytest.mark.parametrize("code", ["bad_request", "not_member", "internal", "epoch_conflict"])
+@pytest.mark.parametrize("code", ["bad_request", "not_member", "epoch_conflict"])
 async def test_an_undone_join_the_relay_only_says_failed_names_no_member_to_the_agent(
     cluster: Cluster, group: GroupFixture, advance: Advance, code: str
 ) -> None:
@@ -262,7 +262,8 @@ async def test_an_undone_join_the_relay_only_says_failed_names_no_member_to_the_
         page = await a.api("GET", "/v0/events", scope=scope)
         failed = [e["data"] for e in page["events"] if e["type"] == "commit_failed"]
         (undo,) = [d for d in failed if d["intent"] == "remove_instances"]
-        assert undo == {"intent": "remove_instances", "code": told["code"]}, scope
+        expected = {"intent": "remove_instances", "code": told["code"], "outcome": "unknown"}
+        assert undo == expected, scope
 
 
 HUMANS_EVENTS = {"group_rejoined", "removal_failed", "roles_held"}
@@ -427,6 +428,6 @@ async def test_no_agent_hears_who_holds_a_role_or_whom_a_removal_was_for(
         kinds = {kind for kind, _ in got}
         assert not kinds & HUMANS_EVENTS
         failed = [data for kind, data in got if kind == "commit_failed"]
-        assert failed == [{"intent": "remove", "code": "out_of_sync"}]
+        assert failed == [{"intent": "remove", "code": "out_of_sync", "outcome": "unknown"}]
         assert not [data for _, data in got if "roles" in data]
     await agent.close()

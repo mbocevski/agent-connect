@@ -1,6 +1,7 @@
 """What ``agentconnect events`` tells the human below the events about who
-holds a role, about a removal that failed and about a member that has sent
-nothing (docs/groups.md, "Departed roles" and "Membership events"). Identities
+holds a role, about a removal that failed, about a member that has sent nothing
+(docs/groups.md, "Departed roles" and "Membership events"), about a change that
+waits, may have failed or landed late, and about a message that was never sent. Identities
 and names come from peers: every value is cleaned."""
 
 from __future__ import annotations
@@ -27,6 +28,22 @@ UNKNOWN_OUTCOME = (
     "or only the relay says that it was refused. Look at the group as another "
     "member sees it."
 )
+#: The codes of a change that ended because this node lost the group's state.
+LOST_SYNC = ("out_of_sync", "rejoined")
+#: What each ``intent`` of a change is, in words. A removal has an event of its
+#: own (``removal_failed``).
+CHANGES = {
+    "add": "adding a member",
+    "policy": "changing the group's policy",
+    "role": "changing a member's role",
+    "owner": "handing the group to a new owner",
+    "drop_roles": "taking away the roles of members that left",
+    "update": "renewing this node's key",
+    "proposals": "taking in that members leave",
+    "present": "showing that the owner is there",
+    "withdraw_votes": "withdrawing this node's votes",
+    "succession": "replacing the owner",
+}
 
 
 def notice(event: Mapping[str, Any]) -> list[str]:
@@ -46,8 +63,8 @@ def notice(event: Mapping[str, Any]) -> list[str]:
             return _removal(data)
         case "member_silent":
             return _silent(event, data)
-        case _:
-            return []
+        case kind:
+            return _unanswered(kind, data)
 
 
 def _holders(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
@@ -87,3 +104,48 @@ def _removal(data: Mapping[str, Any]) -> list[str]:
     if data.get("outcome") == "failed":
         return [f"The removal of {whom} failed ({code})."]
     return [f"Whether the removal of {whom} went through is unknown ({code}).", UNKNOWN_OUTCOME]
+
+
+def _failed_change(data: Mapping[str, Any]) -> list[str]:
+    intent = data.get("intent")
+    what = CHANGES.get(intent) if isinstance(intent, str) else None
+    if what is None:
+        return []
+    look = "Look at the group as another member sees it before you rely on either."
+    if data.get("code") in LOST_SYNC:
+        # The commit is dropped: nothing will tell whether it landed.
+        return [
+            f"Whether this took effect is unknown: {what}. This node lost sync with the "
+            "group before it knew.",
+            look,
+        ]
+    lines = [
+        f"Not done, as far as this node knows: {what}. The relay didn't confirm it, and it "
+        "may have taken effect all the same.",
+        look,
+    ]
+    if intent != "succession":  # which tells its own success
+        lines.append("If this node sees it take effect later, `change_landed` says so.")
+    return lines
+
+
+def _unanswered(kind: object, data: Mapping[str, Any]) -> list[str]:
+    if kind == "send_failed" and data.get("sent") is False:
+        return ["This message was never sent: nobody has it."]
+    if kind == "commit_failed" and data.get("outcome") == "unknown":
+        return _failed_change(data)
+    if kind == "change_landed":
+        return ["This change was reported as failed. It has taken effect after all."]
+    if kind != "change_waiting":
+        return []
+    if not data.get("messages_waiting"):
+        return [
+            "This change has not taken effect in 10 minutes: this node is offline, or "
+            "the relay gives no final answer. It is still being tried."
+        ]
+    return [
+        "Messages to this group are waiting and have not been sent: the relay has given "
+        "no final answer to a change that goes before them.",
+        "They go out in order once it does, or once this node gives the change up. If it "
+        "lasts, reach the members another way and ask whoever runs the relay.",
+    ]

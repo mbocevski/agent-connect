@@ -145,6 +145,7 @@ pub(crate) mod test_support;
 mod tier;
 mod tx;
 mod unstarted;
+mod waiting;
 
 use crate::runner::{SUPERVISOR_BASE, SUPERVISOR_CAP};
 
@@ -1047,6 +1048,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.spawn_worker(spawn, "group_timer", move || {
             let node = Arc::clone(&node);
             Box::pin(async move { node.group_timer().await })
+        });
+        // The changes that neither landed nor failed for a long time.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "change_watch", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.change_watch().await })
         });
         // The leaves after a mismatch, tried until a member commits them.
         let node = Arc::clone(self);

@@ -57,6 +57,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         data: Vec<(String, Json)>,
     ) -> Result<(), Failure> {
         t.stored(|tx| set_out_of_sync(tx, group_id, reason))?;
+        t.stored(|tx| crate::store::outbox::end_refused(tx, group_id, None))?;
         // Messages that waited for a commit fail now.
         t.wake_outbox();
         let mut fields = vec![("reason".to_owned(), Json::String(reason.to_owned()))];

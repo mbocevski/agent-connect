@@ -162,6 +162,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         lock(&self.outbox.sched).refused(seq, code)
     }
 
+    /// The relay answered `commit`, row `seq`'s, with `internal`: whether it
+    /// has done so for too long.
+    pub(super) fn outbox_never_answered(&self, seq: i64, commit: &str) -> bool {
+        let now = self.now_f64();
+        lock(&self.outbox.sched).never_answered(seq, commit, now)
+    }
+
     /// Row `from` moved to the end of the queue as `to`: `to` waits out
     /// the backoff `from` had.
     pub(super) fn outbox_requeued(&self, from: i64, to: i64) {
@@ -499,6 +506,11 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         state: &str,
         unsent: Option<(&str, &str)>,
     ) -> Result<Option<Json>, Stop> {
+        if state == outbox::REFUSED {
+            self.node
+                .outbox_stored(|tx| outbox::set_refused(tx, seq, None))?;
+            return Ok(None);
+        }
         let Some((group_id, msg_id)) = unsent else {
             self.node
                 .outbox_stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
@@ -579,6 +591,12 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
                 .iter()
                 .any(|m| instances.contains(&Json::String(m.instance_id_hex()))),
         )
+    }
+
+    fn never_sent(&self, seq: i64) -> bool {
+        self.node
+            .outbox_stored(|tx| outbox::never_sent(tx, seq))
+            .unwrap_or(false)
     }
 
     fn may_have_landed(&self, seq: i64) -> bool {
@@ -883,8 +901,10 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         payload: Option<&Json>,
         state: Option<&str>,
     ) -> Result<(), Stop> {
-        self.node
-            .outbox_stored(|tx| outbox::update(tx, seq, payload, state))
+        self.node.outbox_stored(|tx| match state {
+            Some(outbox::REFUSED) => outbox::set_refused(tx, seq, payload),
+            _ => outbox::update(tx, seq, payload, state),
+        })
     }
 
     fn outbox_row(&self, seq: i64) -> Result<Option<OutboxRow>, Stop> {
@@ -897,7 +917,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
     }
 
     /// The cadence Update's commit, run by the node's commit host in its
-    /// own row: `done` or `failed`.
+    /// own row: `done`, `failed` or [`outbox::REFUSED`].
     fn run_commit<'a>(
         &'a self,
         row: &'a OutboxRow,
@@ -910,6 +930,7 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
             Ok(match Committer::new(self.node).run(row, group).await? {
                 Ran::Done => "done".to_owned(),
                 Ran::Failed(_) => "failed".to_owned(),
+                Ran::Refused(_) => outbox::REFUSED.to_owned(),
             })
         })
     }
@@ -2132,7 +2153,11 @@ pub(super) mod tests {
             };
             assert_eq!(
                 text(&failed[1]),
-                format!(r#"{{"intent": "remove", "code": "{code}"}}"#)
+                if sql == DROPPED {
+                    format!(r#"{{"intent": "remove", "code": "{code}", "outcome": "unknown"}}"#)
+                } else {
+                    format!(r#"{{"intent": "remove", "code": "{code}"}}"#)
+                }
             );
             let id = text(&failed[0]);
             assert_eq!(
@@ -2193,7 +2218,8 @@ pub(super) mod tests {
         // The relay said that it refused a commit made before.
         undo(Some(refused), true);
         step(&node).await;
-        let unnamed = r#"{"intent": "remove_instances", "code": "not_built"}"#;
+        let unnamed =
+            r#"{"intent": "remove_instances", "code": "not_built", "outcome": "unknown"}"#;
         assert_eq!(events()[1..], [text(unnamed)]);
         // The store's view ended, the core's didn't.
         write(&node, "UPDATE groups SET status = 'left'");
@@ -2287,7 +2313,7 @@ pub(super) mod tests {
                 "SELECT data FROM events WHERE type = 'commit_failed'"
             ),
             [[SqlValue::Text(format!(
-                r#"{{"intent": "remove_instances", "code": "{code}"}}"#
+                r#"{{"intent": "remove_instances", "code": "{code}", "outcome": "unknown"}}"#
             ))]]
         );
     }
@@ -4054,7 +4080,7 @@ pub(super) mod tests {
                             let id = &frame["env"]["msg_id"];
                             if frame["env"]["kind"] == "commit" {
                                 refused += 1;
-                                say(&peer, &json!({"t": "error", "msg_id": id, "code": "internal", "detail": ""}));
+                                say(&peer, &json!({"t": "error", "msg_id": id, "code": "bad_request", "detail": ""}));
                             } else {
                                 say(&peer, &json!({"t": "accepted", "msg_id": id}));
                             }
@@ -4063,8 +4089,8 @@ pub(super) mod tests {
                 }
             }
         }
-        assert!(refused > 1, "{refused}");
-        assert_eq!(rows(&node), ["app:done", "commit:failed"]);
+        assert_eq!(refused, 1);
+        assert_eq!(rows(&node), ["app:done", "commit:refused"]);
         let told = query(&node, "SELECT data FROM events WHERE type LIKE '%failed'");
         assert!(told.is_empty(), "{told:?}");
     }
@@ -4127,8 +4153,18 @@ pub(super) mod tests {
     async fn a_refused_envelope_is_never_sent_again() {
         let (_dir, node, group, mut peer) = connected_to_peer().await;
         let msg_id = queue(&node, &group);
+        let never_sent = || {
+            let sql = "SELECT seq FROM outbox WHERE kind = 'app' ORDER BY seq DESC LIMIT 1";
+            let found = node.stored(|tx| tx.query(sql, &[])).unwrap();
+            let SqlValue::Integer(seq) = found[0][0] else {
+                panic!("{found:?}")
+            };
+            node.stored(|tx| outbox::never_sent(tx, seq)).unwrap()
+        };
+        assert!(never_sent());
         let relay = async {
             next(&mut peer).await;
+            assert!(!never_sent());
             next_epoch(&node, &group);
             write(
                 &node,
@@ -4147,6 +4183,7 @@ pub(super) mod tests {
             [SqlValue::Text("queued".into()), SqlValue::Integer(0)],
             "no envelope kept"
         );
+        assert!(!never_sent(), "the relay may have handed it on");
     }
 
     /// The next epoch came before the relay's answer: the message doesn't

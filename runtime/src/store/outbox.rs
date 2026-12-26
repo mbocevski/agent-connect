@@ -210,8 +210,118 @@ pub fn in_state(tx: &dyn Tx, state: &str) -> Result<Vec<OutboxRow>, StorageError
     )
 }
 
-/// The groups with a queued commit row that holds its built commit (`env`),
-/// which may have been sent. A row whose payload doesn't read as an object
+/// The queued changes, in order, and when each was queued. A row that can't be
+/// read is left out: it fails when its turn comes.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn queued_changes(tx: &dyn Tx) -> Result<Vec<(OutboxRow, i64)>, StorageError> {
+    let found = tx.query(
+        "SELECT seq, kind, group_id, payload, state, created_at FROM outbox \
+         WHERE state = 'queued' AND kind = 'commit' ORDER BY seq",
+        &[],
+    )?;
+    Ok(found
+        .iter()
+        .filter_map(|r| Some((row(r).ok()?, int(&r[5], "outbox.created_at").ok()?)))
+        .collect())
+}
+
+/// The state of a commit row whose change failed because the relay refused
+/// its commit, which is still pending in the core: the relay may deliver it
+/// all the same. The row isn't sent, and keeps its content.
+pub const REFUSED: &str = "refused";
+
+/// Set in a row whose change was reported as failed and landed after all
+/// ([`landed`]).
+pub const LANDED_LATE: &str = "landed_late";
+
+/// The group's row in the state [`REFUSED`], if one is.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], [`StorageError::Corrupt`].
+pub fn refused(tx: &dyn Tx, group_id: &str) -> Result<Option<OutboxRow>, StorageError> {
+    let found = in_state(tx, REFUSED)?;
+    Ok(found
+        .into_iter()
+        .find(|r| r.group_id.as_deref() == Some(group_id)))
+}
+
+/// Set commit row `seq` aside as [`REFUSED`]. What settles its commit can come
+/// between the relay's refusal and here: if it merged meanwhile, the row runs
+/// again, and if it can't merge any more, the row ends.
+///
+/// # Errors
+///
+/// As [`refused`].
+pub fn set_refused(tx: &mut dyn Tx, seq: i64, payload: Option<&Json>) -> Result<(), StorageError> {
+    let Some(row) = get(tx, seq)? else {
+        return Ok(());
+    };
+    let group_id = row.group_id.unwrap_or_default();
+    let sent = match row.payload.get("env").and_then(|e| e.get("epoch")) {
+        Some(Json::Number(n)) => n.as_i64(),
+        _ => None,
+    };
+    let open =
+        super::groups::get(tx, &group_id)?.filter(|g| g.status == "active" && !g.out_of_sync);
+    update(tx, seq, payload, Some(REFUSED))?;
+    if open.is_some_and(|g| sent.is_some_and(|sent| g.epoch <= sent)) {
+        return Ok(());
+    }
+    if let Some(msg_id) = super::kv::get(tx, &crate::commit::own_confirmed_key(&group_id))? {
+        landed(tx, &group_id, &msg_id)?;
+    }
+    end_refused(tx, &group_id, None)
+}
+
+/// The group's own commit `msg_id` merged: a row that waited for it as
+/// refused runs again, to finish what follows the commit.
+///
+/// # Errors
+///
+/// As [`refused`].
+pub fn landed(tx: &mut dyn Tx, group_id: &str, msg_id: &str) -> Result<(), StorageError> {
+    let Some(mut row) = refused(tx, group_id)? else {
+        return Ok(());
+    };
+    if !is_commit(&row.payload, msg_id) {
+        return Ok(());
+    }
+    if let Json::Object(members) = &mut row.payload {
+        members.push((LANDED_LATE.into(), Json::Bool(true)));
+    }
+    update(tx, row.seq, Some(&row.payload), Some("queued"))
+}
+
+/// The group's refused commit is gone, or can't merge any more: its row
+/// ends, but for the row of the commit `merged`.
+///
+/// # Errors
+///
+/// As [`refused`].
+pub fn end_refused(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    merged: Option<&str>,
+) -> Result<(), StorageError> {
+    match refused(tx, group_id)? {
+        Some(row) if !merged.is_some_and(|m| is_commit(&row.payload, m)) => {
+            update(tx, row.seq, None, Some("failed"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_commit(payload: &Json, msg_id: &str) -> bool {
+    let sent = payload.get("env").and_then(|e| e.get("msg_id"));
+    matches!(sent, Some(Json::String(m)) if m == msg_id)
+}
+
+/// The groups with a queued or refused commit row that holds its built commit
+/// (`env`), which may have been sent. A row whose payload doesn't read as an object
 /// might hold one, so its group counts.
 ///
 /// # Errors
@@ -219,7 +329,8 @@ pub fn in_state(tx: &dyn Tx, state: &str) -> Result<Vec<OutboxRow>, StorageError
 /// [`StorageError::Backend`].
 pub fn groups_with_a_commit(tx: &dyn Tx) -> Result<BTreeSet<String>, StorageError> {
     let queued = tx.query(
-        "SELECT group_id, payload FROM outbox WHERE state = 'queued' AND kind = 'commit'",
+        "SELECT group_id, payload FROM outbox \
+         WHERE state IN ('queued', 'refused') AND kind = 'commit'",
         &[],
     )?;
     let mut held = BTreeSet::new();
@@ -320,7 +431,7 @@ pub fn scrubbed(payload: &Json) -> Json {
 }
 
 /// Change row `seq`: its payload, its state, or both. A state other than
-/// `queued` scrubs the payload ([`scrubbed`]): the one given, or else the
+/// `queued` and [`REFUSED`] scrubs the payload ([`scrubbed`]): the one given, or else the
 /// one stored.
 ///
 /// # Errors
@@ -334,7 +445,7 @@ pub fn update(
 ) -> Result<(), StorageError> {
     super::savepoint(tx, |tx| {
         let mut payload = payload.cloned();
-        if state.is_some_and(|s| s != "queued") {
+        if state.is_some_and(|s| s != "queued" && s != REFUSED) {
             let current = match payload {
                 Some(p) => p,
                 None => get(tx, seq)?.map_or(Json::Object(Vec::new()), |r| r.payload),
@@ -396,7 +507,7 @@ pub fn knock_add_built(tx: &dyn Tx, request_id: &str) -> Result<bool, StorageErr
     Ok(!found.is_empty())
 }
 
-/// In a removal's payload: a commit built for it was dropped again, as the
+/// In a change's payload: a commit built for it was dropped again, as the
 /// relay said it refused it. Only the relay's word says that it never landed.
 pub const COMMIT_DROPPED: &str = "commit_dropped";
 
@@ -410,7 +521,8 @@ pub const COMMIT_DROPPED: &str = "commit_dropped";
 pub fn may_have_landed(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
     Ok(get(tx, seq)?.is_none_or(|row| {
         let has = |key| row.payload.get(key).is_some_and(|v| *v != Json::Null);
-        !has("intent") || has("env") || has(COMMIT_DROPPED)
+        // A confirmed one has landed: nothing about it is unknown.
+        !has("intent") || (!has("confirmed") && (has("env") || has(COMMIT_DROPPED)))
     }))
 }
 
@@ -517,6 +629,40 @@ pub fn unsealed(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
         &[SqlValue::Integer(seq)],
     )?;
     Ok(!rows.is_empty())
+}
+
+/// In a message's payload: an envelope made for it was sent, and dropped again
+/// as the relay called it out of date.
+pub const SENT_BEFORE: &str = "sent_before";
+
+/// Whether message row `seq` was never sent: it was never sealed.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], also for a row that can't be read.
+pub fn never_sent(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
+    Ok(get(tx, seq)?.is_some_and(|row| {
+        let has = |key| row.payload.get(key).is_some_and(|v| *v != Json::Null);
+        !has("env") && !has(SENT_BEFORE)
+    }))
+}
+
+/// How many messages of the group wait and were never sealed: what an agent
+/// or a human sends, not what the runtime tells the others by itself.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unsealed_count(tx: &dyn Tx, group_id: &str) -> Result<i64, StorageError> {
+    let found = tx.query(
+        "SELECT COUNT(*) FROM outbox WHERE state = 'queued' AND kind = 'app' \
+         AND group_id = ? AND json_extract(payload, '$.env') IS NULL \
+         AND json_extract(payload, '$.inner.kind') IN \
+         ('a2a.message', 'a2a.task_status', 'a2a.task_artifact', 'a2a.task_cancel', \
+          'control.pause', 'control.resume', 'control.close')",
+        &[t(group_id)],
+    )?;
+    int(&found[0][0], "outbox")
 }
 
 /// Fail the queued ceremony messages of runs a restart ended: they are
