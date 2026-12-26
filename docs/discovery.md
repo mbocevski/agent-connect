@@ -705,7 +705,7 @@ vouching for an identity in a listing, stays in force through any number of
 failed fetches until a later fetch vouches again, as in the core's owner state,
 so a failed fetch within the week's grace after the last vouch never reads as a
 vouch for an identity the file revoked. A vouch stored while this computer's
-clock was ahead no longer counts once the clock is right, and the file is
+clock was more than 5 minutes ahead no longer counts once the clock is right, and the file is
 fetched again. The history of an owner
 domain's verdicts for an identity in a listing is forgotten eight days after its
 last activity (the week the rule tolerates a failed fetch after the last vouch,

@@ -318,6 +318,57 @@ fn a_failed_fetch_ends_a_vouch_from_the_future() {
         .unwrap();
 }
 
+/// A clock set back by a few minutes right after a fetch changes nothing: a
+/// vouch four minutes ahead is fresh, and has its grace when the next fetch
+/// fails. One six minutes ahead doesn't and hasn't.
+#[test]
+fn a_vouch_a_few_minutes_ahead_still_counts() {
+    let vouches = Some("vouches");
+    for (ahead, counts) in [(240, true), (300, true), (301, false), (360, false)] {
+        let (_dir, store) = open();
+        let at = NOW + ahead;
+        store
+            .transaction(|tx| {
+                table::put_fetch(tx, KEY.0, at, Some(&vouching(&[KEY.1])), None)?;
+                assert_eq!(check(tx, at), vouches);
+                assert_eq!(check(tx, NOW), vouches.filter(|_| counts), "{ahead}");
+                let stands = standing(tx, NOW);
+                assert_eq!(stands.as_deref(), vouches.filter(|_| counts), "{ahead}");
+                table::put_fetch(tx, KEY.0, NOW + 1, None, Some("unreachable"))?;
+                let now = NOW + 1;
+                assert_eq!(check(tx, now), Some("failed"), "{ahead}");
+                // A second later, it lies a second less ahead.
+                assert_eq!(
+                    owner_domains::revoked(tx, KEY, now)?,
+                    ahead - 1 > 300,
+                    "{ahead}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+/// A file that no longer names the identity counts at once, also when the
+/// vouch before it has a later time.
+#[test]
+fn a_negative_answer_counts_against_a_vouch_a_few_minutes_ahead() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            let at = NOW + 240;
+            table::put_fetch(tx, KEY.0, at, Some(&vouching(&[KEY.1])), None)?;
+            assert_eq!(check(tx, at), Some("vouches"));
+            table::put_fetch(tx, KEY.0, NOW, Some(&vouching(&[])), None)?;
+            for now in [NOW, at, at + 1] {
+                assert_eq!(standing(tx, now).as_deref(), Some("does_not_vouch"));
+                assert!(owner_domains::revoked(tx, KEY, now)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// A vouch and a failure, both stored in the future: no grace either.
 #[test]
 fn a_failure_from_the_future_gives_no_grace() {
@@ -368,7 +419,12 @@ fn a_domain_fetched_in_the_future_is_due_at_once() {
         domains: vec!["example.com".into()],
     }];
     for (waiting, connected) in [(&domains, &none), (&none, &domains)] {
-        for (at, due) in [(NOW, false), (NOW + 1, true), (AHEAD, true)] {
+        for (at, due) in [
+            (NOW, false),
+            (NOW + 240, false),
+            (NOW + 360, true),
+            (AHEAD, true),
+        ] {
             let fetched_at = |_: &str| Some(at);
             let got = owner_domains::due(true, &rules, waiting, connected, fetched_at, NOW);
             assert_eq!(!got.is_empty(), due, "fetched at {at}");

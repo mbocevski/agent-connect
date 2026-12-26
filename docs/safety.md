@@ -1031,7 +1031,7 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   vouched for 7 days; then `on_revoke` applies too. It never undoes a
   revocation, or a file that stopped vouching: that stays decisive, through any
   number of failed fetches, until a fetch vouches again. If this computer's
-  clock was ahead at a fetch and is then put right, the domain is read again at
+  clock was more than 5 minutes ahead at a fetch and is then put right, the domain is read again at
   once, and that fetch's vouch no longer counts: a knock waits for the new
   fetch, and if that one fails, `on_revoke` applies without the 7 days.
   `remove` ends the
@@ -1109,7 +1109,8 @@ open at once, and a connection lifetime. The hour and day windows roll over the
 stored approvals, so a restart doesn't reset them, and an approval stored after
 the current time counts as now, so a clock put back can't reopen a window. A
 connection's lifetime follows the same rule: one made while the clock was ahead
-lasts its lifetime from when the clock was put right. Every
+lasts its lifetime from when the daemon sees the clock put right, so in all it
+can last longer by the time the clock was wrong. Every
 approval counts, whether or not its connection was made. A rule removed and made
 again under its name starts its own hour and day afresh, while the 80 a day
 across rules still counts the approvals it made before.

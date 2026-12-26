@@ -21,7 +21,8 @@
 //! A fetch or a vouch stored in the future, while the clock was ahead, never
 //! counts for an identity: the domain is due at once, and the vouch is
 //! forgotten by the next fetch, whatever that says. What such a fetch held
-//! against an identity stays.
+//! against an identity stays. A few minutes ahead ([`CLOCK_STEP_SECS`]) isn't
+//! the future: time synchronisation sets a clock back by that much.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -53,6 +54,8 @@ pub const HISTORY_RETENTION_SECS: i64 = FAILURE_GRACE_SECS + 86_400;
 pub const MAX_FETCHES: usize = 4;
 /// A domain's failed check is told to the human at most this often.
 pub const FAILURE_NOTICE_SECS: i64 = 86_400;
+/// How far ahead of the clock a fetch or a vouch may lie and still count.
+pub const CLOCK_STEP_SECS: i64 = 300;
 
 /// The verdicts that count against an identity.
 pub const NEGATIVES: [&str; 2] = ["does_not_vouch", "revoked"];
@@ -100,6 +103,12 @@ pub fn history(tx: &dyn Tx, key: Key<'_>) -> Result<OwnerDomainHistory, StorageE
     Ok(table::history(tx, key)?.unwrap_or_default())
 }
 
+/// Whether `at` lies in the future at `now`, by more than the
+/// [`CLOCK_STEP_SECS`] a clock may be set back by.
+fn ahead(at: i64, now: i64) -> bool {
+    at > now.saturating_add(CLOCK_STEP_SECS)
+}
+
 /// `history` without what was stored in the future, while the clock was
 /// ahead, for a fetch at `fetched_at` to be folded in at `now`: a vouch from
 /// then is forgotten, or a failed fetch would keep it alive, and the rest
@@ -110,7 +119,7 @@ fn without_future(
     now: i64,
 ) -> OwnerDomainHistory {
     let past = |at: i64| if at > now { fetched_at } else { at };
-    history.last_vouched_at = history.last_vouched_at.filter(|v| *v <= now);
+    history.last_vouched_at = history.last_vouched_at.filter(|v| !ahead(*v, now));
     history.last_negative_at = history.last_negative_at.map(past);
     history.latest_at = history.latest_at.map(past);
     history
@@ -200,7 +209,7 @@ pub fn check(
     now: i64,
 ) -> Result<Option<&'static str>, StorageError> {
     match table::fetch(tx, domain)? {
-        Some(fetch) if fetch.fetched_at <= now && now - fetch.fetched_at < CHECK_TTL_SECS => {
+        Some(fetch) if !ahead(fetch.fetched_at, now) && now - fetch.fetched_at < CHECK_TTL_SECS => {
             judge(tx, &fetch, identity, directory, name, now).map(Some)
         }
         _ => Ok(None),
@@ -229,7 +238,7 @@ pub fn standing(
         return Ok(None);
     };
     let result = judge(tx, &fetch, identity, directory, name, now)?;
-    if result != "failed" && fetch.fetched_at <= now {
+    if result != "failed" && !ahead(fetch.fetched_at, now) {
         return Ok(Some(result.to_owned()));
     }
     let key = (domain, identity, directory, name);
@@ -237,7 +246,7 @@ pub fn standing(
     if let Some(negative) = negative(&seen) {
         return Ok(Some(negative));
     }
-    if fetch.fetched_at > now {
+    if ahead(fetch.fetched_at, now) {
         return Ok(None);
     }
     let lapsed = seen.last_vouched_at.is_none() || revoked(tx, key, now)?;
@@ -290,7 +299,7 @@ pub fn revoked(tx: &dyn Tx, key: Key<'_>, now: i64) -> Result<bool, StorageError
     }
     let lapsed = seen
         .last_vouched_at
-        .is_none_or(|vouched| vouched > now || now - vouched >= FAILURE_GRACE_SECS);
+        .is_none_or(|vouched| ahead(vouched, now) || now - vouched >= FAILURE_GRACE_SECS);
     Ok(seen.latest.as_deref() == Some("failed") && lapsed)
 }
 
@@ -368,7 +377,7 @@ pub fn connected_domains(rules: &[Rule], autos: &[OpenAuto]) -> BTreeSet<String>
 /// (`_due_at`), also when that fetch is from the future.
 fn due_at(fetched_at: &impl Fn(&str) -> Option<i64>, domain: &str, every: i64, now: i64) -> i64 {
     fetched_at(domain)
-        .filter(|at| *at <= now)
+        .filter(|at| !ahead(*at, now))
         .map_or(0, |at| at + every)
 }
 
