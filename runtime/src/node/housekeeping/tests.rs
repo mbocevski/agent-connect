@@ -1958,8 +1958,9 @@ async fn the_second_question_comes_when_it_counts() {
     node.stop().await;
 }
 
-/// The relay is asked last in the hourly round, as what its answer stores ends
-/// what there is to tell of a database that works again.
+/// Whatever the hourly round writes ends what there is to tell of a database
+/// that works again, so telling comes first: before the note of when the relay
+/// was heard, the count, and what the relay's answer stores.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unusable_database_is_told_before_the_relay_is_asked() {
     let clock = Arc::new(FakeClock::new(START));
@@ -1974,6 +1975,8 @@ async fn an_unusable_database_is_told_before_the_relay_is_asked() {
     let transport = Arc::new(transport.with_pings());
     let (_dir, node, _group) = elsewhere(clock, Arc::clone(&timer), Arc::clone(&transport));
     let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+    crate::receive::Dispatching::caught_up(&node, node.link.connections());
+    assert!(node.link_drained(), "the hourly note writes too");
     {
         let mut worker = std::pin::pin!(node.online_worker());
         assert!(runs(worker.as_mut()));

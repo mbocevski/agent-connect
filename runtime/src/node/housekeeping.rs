@@ -267,9 +267,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.timer
                 .sleep_until(self.clock.now() + confirms.min(ONLINE_EVERY))
                 .await;
-            self.note_heard();
-            // Told first: a count that is saved ends what there is to tell.
+            // Told first: a write that is saved ends what there is to tell.
             self.tell_unusable();
+            self.note_heard();
             self.count_running();
             self.ask_relay_time().await;
         }
