@@ -243,6 +243,129 @@ pub async fn transport_request(
     )
 }
 
+// -- the node ---------------------------------------------------------------
+
+/// A VFS without files, as a new member's is.
+struct Empty;
+
+impl agentconnect_core::VfsFiles for Empty {
+    fn has_content(&self, _: &str) -> agentconnect_core::Result<bool> {
+        Ok(false)
+    }
+
+    fn copy(&self, _: &str, _: &str) -> agentconnect_core::Result<()> {
+        Ok(())
+    }
+
+    fn remove(&self, _: &str) -> agentconnect_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// A node opened on Node's memory VFS as member `name`, with `extra` in its
+/// config besides the relay's URL; not started.
+async fn open_node(
+    name: &str,
+    extra: &str,
+    agent: &agentconnect_runtime::tokens::Presented,
+) -> Result<agentconnect_runtime::node::Node<BrowserTransport, BrowserTimer>, JsError> {
+    use agentconnect_runtime::config::Config;
+    use agentconnect_runtime::node::{Node, Options};
+    use agentconnect_runtime::vfs_data_dir::{Found, VfsDataDir, begin_first_start};
+
+    let keys = Arc::new(BrowserKeyStore::open_in(name, true).await.map_err(js)?);
+    begin_first_start(keys.as_ref()).map_err(js)?;
+    let databases = VfsDataDir::open(
+        crate::storage::MEMORY_VFS,
+        &Empty,
+        &|file| format!("{name}-{file}"),
+        keys.as_ref(),
+        Found::Nothing,
+    )
+    .map_err(js)?;
+    let mut tables: Map<String, Value> = serde_json::from_str(extra).map_err(js)?;
+    tables.insert("relay".into(), json!({"url": "wss://relay.example.org"}));
+    let home = [("HOME".to_owned(), "/".to_owned())].into();
+    let config = Config::from_tables(&tables, false, "/config.toml".as_ref(), &home).map_err(js)?;
+    Node::open_on(
+        &config,
+        keys,
+        Arc::new(DateClock),
+        Arc::new(BrowserTimer),
+        Arc::new(BrowserTransport),
+        Options::default(),
+        databases,
+        agent,
+    )
+    .map_err(js)
+}
+
+/// Whether a node opens with `extra` in its config, or why not.
+#[wasm_bindgen(js_name = nodeOpens)]
+pub async fn node_opens(name: String, extra: String) -> Result<String, JsError> {
+    let agent = agentconnect_runtime::tokens::Presented::new(id16(&Rng::os().map_err(js)?)?);
+    Ok(match open_node(&name, &extra, &agent).await {
+        Ok(_) => "opened".into(),
+        Err(e) => String::from(js_sys::Error::from(JsValue::from(e)).message()),
+    })
+}
+
+/// What a browser node's router says to each route of the table, asked with
+/// the agent's token, with another one and with none, each from a
+/// connection that would take the human's token:
+/// `[{route, human, agent, other, none}]`, `null` for let in, else the
+/// refusal's code.
+#[wasm_bindgen(js_name = nodeAdmission)]
+pub async fn node_admission(name: String) -> Result<String, JsError> {
+    use agentconnect_runtime::api_server::head::Head;
+    use agentconnect_runtime::api_server::router::Router;
+    use agentconnect_runtime::api_server::{Conn, Routes as _, routes};
+    use agentconnect_runtime::pyjson::Json;
+    use agentconnect_runtime::tokens::Presented;
+
+    let rng = Rng::os().map_err(js)?;
+    let (agent, other) = (id16(&rng)?, id16(&rng)?);
+    let node = open_node(&name, "{}", &Presented::new(agent.clone())).await?;
+    let router = Router::new(Arc::new(node));
+    let conn = Conn {
+        restricted: false,
+        peer: None,
+        human_allowed: true,
+        restricted_allowed: true,
+    };
+    let ask = |entry: &routes::Entry, token: Option<&str>| {
+        let head = Head {
+            method: entry.method.clone(),
+            target: entry.path.replace(['{', '}'], ""),
+            headers: token
+                .map(|t| ("authorization".to_owned(), format!("Bearer {t}")))
+                .into_iter()
+                .collect(),
+            length: 0,
+        };
+        router
+            .route(&head, &conn)
+            .err()
+            .map(|refused| match refused.payload.get("code") {
+                Some(Json::String(code)) => code.clone(),
+                _ => "no code".to_owned(),
+            })
+    };
+    let seen: Vec<Value> = routes::table()
+        .iter()
+        .map(|entry| {
+            json!({
+                "route": format!("{} {}", entry.method, entry.path),
+                "human": entry.human,
+                "agent": ask(entry, Some(&agent)),
+                "other": ask(entry, Some(&other)),
+                "none": ask(entry, None),
+            })
+        })
+        .collect();
+    Ok(Value::from(seen).to_string())
+}
+
 // -- the browser keystore (phase 4b) ----------------------------------------
 
 /// Make a member's keys in keystore `name`, flush, close and open it again:

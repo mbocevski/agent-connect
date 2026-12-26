@@ -43,3 +43,4 @@ wasm-bindgen --target nodejs --out-dir "$testing" "$out/$target/debug/agentconne
 node runtime-wasm/tests/transport.mjs "$testing" "$out/debug/agentconnect-relay"
 node runtime-wasm/tests/keystore.mjs "$testing"
 node runtime-wasm/tests/storage.mjs "$testing"
+node runtime-wasm/tests/node.mjs "$testing"

@@ -339,6 +339,15 @@ contract.
     made in its place; storage evicted all at once looks like a new member,
     which nothing inside the origin can tell apart. The crash test and one
     owner per database follow.
+    The node compiles for the browser too. What belongs to a native host is
+    left out of that build: the local API's server (its routes stay), the
+    data directory's lock, the token files, the separate-OS-user mode and
+    the pinned Agent Card keys. A config that turns on one of the last two
+    is refused, never ignored. **Nobody is the human there yet:** the build
+    admits the agent's token only, so every route reserved for the human
+    (short codes, approvals, removals) refuses, until this ADR says how a
+    page proves that it acts for the human. The module exports nothing that
+    opens a node.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.

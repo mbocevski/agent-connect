@@ -38,7 +38,7 @@ pub(crate) mod add;
 mod approve;
 mod pass;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub(crate) use approve::knock_lapsed;
 
 pub use add::{BuildError, after_add, build_add, refused_after_add};

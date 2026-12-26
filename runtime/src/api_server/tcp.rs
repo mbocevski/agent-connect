@@ -30,8 +30,9 @@ use tokio_rustls::TlsAcceptor;
 
 use super::gate::Gate;
 use super::head::Head;
+use super::server::{Shared, admit, answer_on, unpend};
 use super::tls::{self, ServerCert};
-use super::{Answer, Conn, HEADER_TIMEOUT_MS, Routes, Server, Shared, admit, answer_on, unpend};
+use super::{Answer, Conn, HEADER_TIMEOUT_MS, Routes, Server};
 use crate::platform::Timer;
 
 /// The address the listener binds, and the one a `Host` may name besides

@@ -141,14 +141,24 @@ pub(super) fn triggered<T: Transport + 'static, M: Timer + 'static>(
 /// A received card's problem under `keys`, from the message's text: its
 /// `body` read in order ([`crate::pyjson`]), parsed as the A2A types parse
 /// it, and its signatures checked.
-fn card_problem(keys: &crate::card_keys::CardKeys, plaintext: &[u8]) -> &'static str {
+///
+/// A build without the native parts pins no keys (its open refuses a
+/// config that names some), so it checks no signature, as a native node
+/// without keys does.
+fn card_problem(
+    #[cfg(feature = "native")] keys: &crate::card_keys::CardKeys,
+    plaintext: &[u8],
+) -> &'static str {
     let inner = crate::pyjson::loads(plaintext, crate::limits::MAX_PAYLOAD_DEPTH).ok();
     let card = inner
         .as_ref()
         .and_then(|inner| inner.get("body"))
         .and_then(crate::agent_card::parse_card);
     match card {
+        #[cfg(feature = "native")]
         Some(card) => crate::card_keys::problem(keys, &card),
+        #[cfg(not(feature = "native"))]
+        Some(_) => "",
         None => "malformed",
     }
 }
@@ -643,7 +653,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         if inner.get("kind").and_then(Value::as_str) != Some("a2a.agent_card") {
             return String::new();
         }
-        card_problem(self.t.node.card_keys(), plaintext).into()
+        card_problem(
+            #[cfg(feature = "native")]
+            self.t.node.card_keys(),
+            plaintext,
+        )
+        .into()
     }
 
     /// A grant its epoch's facts don't allow (`FloorService.judge`); a
