@@ -812,3 +812,19 @@ fn a_refused_join_is_left_in_a_group_with_an_expired_leaf() {
     assert!(!w.lists_b()[0]);
     w.untouched();
 }
+
+#[test]
+fn a_refused_welcome_must_be_refused_the_same_way_again() {
+    let why = Refusal::Inviter;
+    let again = |e: Error| refused_again::<()>(Err(e), why);
+    assert_eq!(again(why.error()), Ok(why.error()));
+    let store = || Error::Storage("full".into());
+    assert_eq!(again(store()), Err(store()));
+    assert_eq!(again(Error::Rng), Err(Error::Rng));
+    // Nothing else can happen to the same state, so none of it is passed on:
+    // neither another refusal nor another error, nor a join.
+    let cant = Err(Error::Internal("a Welcome was refused, then not"));
+    assert_eq!(again(Error::GroupIdInUse), cant);
+    assert_eq!(again(Error::Duplicate), cant);
+    assert_eq!(refused_again(Ok(()), why), cant);
+}

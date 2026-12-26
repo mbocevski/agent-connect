@@ -1000,11 +1000,7 @@ impl<S: Store> Client<S> {
         let leave = self.leave_refused(&refused, wrapped)?;
         self.fail("refused_join.opened")?;
         let tx = Tx::begin(self.store())?;
-        let e = match self.join_once(&joining, wrapped, journal_as) {
-            Err(e) if Refusal::of(&e) == Some(why) => e,
-            Err(e) if !keeps_state(&e) => return Err(e),
-            _ => return Err(Error::Internal("a Welcome was refused, then not")),
-        };
+        let e = refused_again(self.join_once(&joining, wrapped, journal_as), why)?;
         if let Some(leave) = leave {
             let msg_id = b64(&self.rng().array::<16>()?);
             journal::record(
@@ -1512,6 +1508,17 @@ pub const MIN_KEY_PACKAGE_SECS_LEFT: u64 = 14 * 24 * 3600;
 
 /// The reason in [`Error::InvalidKeyPackage`] for one that ends sooner.
 pub const KEY_PACKAGE_ENDS_TOO_SOON: &str = "lifetime too short";
+
+/// The error of the second join of a refused Welcome, on the state the first
+/// one was rolled back to: the same refusal again. A failure of the store or
+/// the RNG is passed on, and anything else can't happen.
+fn refused_again<T>(again: Result<T>, why: Refusal) -> Result<Error> {
+    match again {
+        Err(e) if Refusal::of(&e) == Some(why) => Ok(e),
+        Err(e) if !keeps_state(&e) => Err(e),
+        _ => Err(Error::Internal("a Welcome was refused, then not")),
+    }
+}
 
 /// What a Welcome is joined under and checked against.
 enum Joining<'a> {
