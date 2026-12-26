@@ -1250,6 +1250,34 @@ pub(super) mod tests {
         assert_eq!(row(&node, &msg_id)[0], SqlValue::Text("done".into()));
     }
 
+    /// The clock was a year ahead at the last own commit. The key is renewed
+    /// before the first message, and only then.
+    #[tokio::test]
+    async fn a_commit_dated_in_the_future_doesnt_put_the_cadence_update_off() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let ahead = node.now_secs() + 365 * 86_400;
+        write(
+            &node,
+            &format!("UPDATE groups SET last_own_commit_at = {ahead}"),
+        );
+        for kinds in [&["commit", "application"][..], &["application"]] {
+            queue(&node, &group);
+            let relay = async {
+                for kind in kinds {
+                    let sent = next(&mut peer).await;
+                    assert_eq!(sent["env"]["kind"], *kind);
+                    say(
+                        &peer,
+                        &json!({"t": "accepted", "msg_id": sent["env"]["msg_id"]}),
+                    );
+                }
+            };
+            tokio::join!(step(&node), relay);
+            let at = query(&node, "SELECT last_own_commit_at FROM groups");
+            assert_eq!(at, [vec![SqlValue::Integer(node.now_secs())]]);
+        }
+    }
+
     /// A SAS run under way defers the cadence Update (SPEC 11.3, `Sas.defer`):
     /// a message queued while the Update is due goes without it, in the
     /// epoch the run began in, and no commit is sent.

@@ -40,11 +40,42 @@ pub fn update_threshold(group_id: &str, epoch: i64, instance_id: &str) -> i64 {
         + i64::try_from(spread).unwrap_or(0)
 }
 
+/// Whether `secs` have passed at `now` since a time that was stored from this
+/// computer's clock. One that lies in the future doesn't count: the clock was
+/// ahead then, and what is due would wait until it has caught up. Only for what
+/// may come too early, never for a limit that protects something.
+#[must_use]
+pub fn has_passed(since: i64, secs: i64, now: i64) -> bool {
+    since > now || now - since >= secs
+}
+
 /// Whether this instance renews its leaf before its next send
 /// (`GroupService.update_due`, SPEC 3.1): a day, or its drawn number of
 /// messages, after its last own commit.
 #[must_use]
 pub fn update_due(group: &crate::store::GroupRow, instance_id: &str, now: i64) -> bool {
-    now - group.last_own_commit_at >= UPDATE_AFTER_SECS
+    has_passed(group.last_own_commit_at, UPDATE_AFTER_SECS, now)
         || group.msgs_since_commit >= update_threshold(&group.group_id, group.epoch, instance_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn a_time_counts_from_its_limit_on_and_when_it_lies_in_the_future() {
+        for (since, passed) in [
+            (NOW - 101, true),
+            (NOW - 100, true),
+            (NOW - 99, false),
+            (NOW, false),
+            (NOW + 1, true),
+            (NOW + 365 * 86_400, true),
+            (i64::MAX, true),
+        ] {
+            assert_eq!(has_passed(since, 100, NOW), passed, "{since}");
+        }
+    }
 }
