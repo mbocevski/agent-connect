@@ -2097,7 +2097,7 @@ Response:
 
 ### `GET /v0/knocks`
 
-This daemon's own knocks, oldest first: `queued`, `sent`, `joined` (with `group_id`), `lapsed` or `failed`, each with what it knocked on: the listing's name, fingerprint and owner state, and its card's name and description (the listing owner's text, so `untrusted`). A knock the agent started is readable by its human here (SPEC 6.6.2).
+This daemon's own knocks, oldest first: `queued`, `sent`, `joined` (with `group_id`), `lapsed` or `failed`, each with what it knocked on: the listing's name, fingerprint and owner state, and its card's name and description (the listing owner's text, so `untrusted`). An `owner_state` of `unchecked_since_update` was recorded by an earlier version, and the domain hasn't answered a check since ([discovery.md](discovery.md#owner-states-from-an-earlier-version)); a member's `listed_as` in the group view has it too. A knock the agent started is readable by its human here (SPEC 6.6.2).
 
 Accepts the api token or the human token.
 

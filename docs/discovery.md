@@ -424,6 +424,18 @@ code with its owner. Your runtime then sends the group a `control.capabilities`
 message, as after any join, so the relay counts the group's traffic to
 you as member traffic.
 
+### Owner states from an earlier version
+
+A knock keeps the owner state its listing had when it was sent, and the peer you
+met through it keeps a copy in `listed_as`. Earlier versions could record
+`verified` or `stale` there for a domain that never vouched for the listing. The
+first start after the update sets both to `unchecked_since_update`: the domain
+hasn't been checked since, so take the owner as not verified. The runtime
+doesn't check by itself. The next check of the same listing, with the same
+domain and key, replaces it once the domain answers: start `agentconnect knock`
+on the listing again and agree to the check, and you can still say no to the
+knock itself. States that didn't claim a vouch stay as they are.
+
 ## Approving knocks
 
 Knocks on your listing's doors (the current one, and an older one until it

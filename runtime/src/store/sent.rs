@@ -8,6 +8,13 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{bad, int, opt_int, opt_text, t, text};
 use crate::platform::{SqlValue, StorageError, Tx};
 
+/// The owner state of a knock or a listed peer stored before an owner check
+/// counted only for the domain and key it was made for: it said that the domain
+/// had vouched, which may not have been this one or for this key. It stays until
+/// the domain answers a check of the same claim ([`checked_again`]). This
+/// runtime's own state, none of SPEC 13.2.4's: a directory can't report it.
+pub const UNCHECKED_SINCE_UPDATE: &str = "unchecked_since_update";
+
 /// The table's columns, in the Python's order (`KNOCK_COLUMNS`).
 pub const COLUMNS: [&str; 19] = [
     "knock_id",
@@ -315,6 +322,39 @@ pub struct ListedPeer {
     pub listing_sha256: String,
     /// When.
     pub recorded_at: i64,
+}
+
+/// The owner domain answered a check of the listing `name` of `directory`,
+/// which `identity` signs: the knocks and listed peers of the same claim that
+/// were [`UNCHECKED_SINCE_UPDATE`] have `state` now.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn checked_again(
+    tx: &mut dyn Tx,
+    (directory, name): (&str, &str),
+    identity: &str,
+    domain: &str,
+    state: &str,
+) -> Result<(), StorageError> {
+    for table in ["knocks", "listed_peers"] {
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET owner_state = ? WHERE owner_state = ? AND directory = ? \
+                 AND name = ? AND identity = ? AND owner_domain = ?"
+            ),
+            &[
+                t(state),
+                t(UNCHECKED_SINCE_UPDATE),
+                t(directory),
+                t(name),
+                t(identity),
+                t(domain),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// Record (or replace) a listed peer (`add_listed_peer`).

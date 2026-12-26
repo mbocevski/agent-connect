@@ -7,7 +7,7 @@
 //! is only the `Storage` seam (in memory), as the browser's is.
 //!
 //! The recording is of version 4 and stays so. What later versions added
-//! ([`ADDED`], [`OWNER_CHECKS_MARKER`]) is checked here and left out before a file is compared.
+//! ([`ADDED`], [`OWNER_CHECKS_MARKER`], [`OWNER_STATES_MARKER`]) is checked here and left out before a file is compared.
 
 use std::path::Path;
 
@@ -17,7 +17,9 @@ use agentconnect_runtime::platform::{
     MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
 use agentconnect_runtime::store::sas;
-use agentconnect_runtime::store::schema::{self, OWNER_CHECKS_MARKER, SCHEMA, SCHEMA_VERSION};
+use agentconnect_runtime::store::schema::{
+    self, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER, SCHEMA, SCHEMA_VERSION,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -69,7 +71,7 @@ fn state<S: Storage>(db: &S, fresh: &[Value]) -> Value {
         if row[0] == "table" && !name.starts_with("sqlite_") {
             let mut found = query(db, &format!("SELECT * FROM {name} ORDER BY rowid"));
             if name == "kv" {
-                found.retain(|r| r[0] != OWNER_CHECKS_MARKER.0);
+                found.retain(|r| r[0] != OWNER_CHECKS_MARKER.0 && r[0] != OWNER_STATES_MARKER.0);
             }
             if !found.is_empty() {
                 rows.insert(name.to_owned(), json!(found));
@@ -446,4 +448,77 @@ fn an_older_files_vouches_are_dropped_once() {
             json!(9)
         ]
     );
+}
+
+/// An owner state that a knock or a listed peer kept from before a check
+/// counted only for its own domain and key isn't shown as a vouch: marked once,
+/// also in a file whose checks were dropped already. The other states stay, and
+/// so does what is stored later.
+#[test]
+fn an_older_files_stored_vouches_are_marked_once() {
+    let states = |db: &MemoryStorage, table: &str| {
+        query(
+            db,
+            &format!("SELECT owner_state FROM {table} ORDER BY name"),
+        )
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+    };
+    let keep = |db: &MemoryStorage, name: &str, state: &str| {
+        db.transaction(|tx| {
+            let (name, state) = (SqlValue::Text(name.into()), SqlValue::Text(state.into()));
+            tx.execute(
+                "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+                 listing_sha256, owner_domain, owner_state, display_name, msg_id, ts, \
+                 gives_up_at, created_at, status) \
+                 VALUES (?1, 'd', ?1, 'i', 'o', X'', 'h', 'example.net', ?2, 'n', 'm', 1, 2, 1, \
+                 'joined')",
+                &[name.clone(), state.clone()],
+            )?;
+            tx.execute(
+                "INSERT INTO listed_peers VALUES (?1, 'i', 'd', ?1, 'example.net', ?2, 'h', 1)",
+                &[name, state],
+            )
+        })
+        .unwrap();
+    };
+    for markers in [
+        &[OWNER_STATES_MARKER.0][..],
+        &[OWNER_STATES_MARKER.0, OWNER_CHECKS_MARKER.0],
+    ] {
+        let db = MemoryStorage::new();
+        schema::prepare(&db).unwrap();
+        for marker in markers {
+            db.transaction(|tx| {
+                let marker = SqlValue::Text((*marker).into());
+                tx.execute("DELETE FROM kv WHERE key = ?", &[marker])
+            })
+            .unwrap();
+        }
+        let before = [
+            "verified",
+            "stale",
+            "unclaimed",
+            "failed",
+            "revoked",
+            "checking",
+            "unchecked",
+        ];
+        for (n, state) in before.iter().enumerate() {
+            keep(&db, &n.to_string(), state);
+        }
+        schema::prepare(&db).unwrap();
+        let mut want = before.map(str::to_owned).to_vec();
+        want[..2].fill("unchecked_since_update".into());
+        for table in ["knocks", "listed_peers"] {
+            assert_eq!(states(&db, table), want, "{table}");
+        }
+        keep(&db, "later", "verified");
+        want.push("verified".into());
+        schema::prepare(&db).unwrap();
+        for table in ["knocks", "listed_peers"] {
+            assert_eq!(states(&db, table), want, "{table}, opened again");
+        }
+    }
 }

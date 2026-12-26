@@ -20,7 +20,7 @@ use agentconnect_runtime::knocks::{
     self, KnockerHost, LookupError, Lookups, check_claim, knock_request_id, relay_code,
 };
 use agentconnect_runtime::ownerfile::OwnerFetch;
-use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage};
+use agentconnect_runtime::platform::{KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue};
 use agentconnect_runtime::store::Store;
 use agentconnect_runtime::store::knocks as table;
 use serde_json::{Map, Value, json};
@@ -557,4 +557,91 @@ async fn a_listing_changed_since_it_was_shown_gets_no_domain_contacted() {
     let calls = lookups.host().calls.lock().unwrap().clone();
     let asked: Vec<&Value> = calls.iter().filter(|c| c[0] == "fetch_owner").collect();
     assert_eq!(asked, [&json!(["fetch_owner", shown["owner"]["domain"]])]);
+}
+
+/// What a knock and a peer kept from before the update is replaced once the
+/// domain answers a check of the same claim, whatever it says. A fetch that
+/// fails, a look without a check, and a check of another domain or key leave
+/// it, and a state that was stored later isn't touched.
+#[tokio::test]
+async fn a_check_of_the_same_claim_replaces_what_was_kept_from_before_the_update() {
+    const OLD: &str = "unchecked_since_update";
+    let reference = "directory.example.org/a/planner";
+    let rng = Rng::for_test("stored-owner-states");
+    let (first, other) = (
+        Identity::generate(&rng).unwrap(),
+        Identity::generate(&rng).unwrap(),
+    );
+    let key = DirectoryKey::generate(&rng).unwrap();
+    let vouches = json!({"v": 0, "identities": [{"identity": first.id()}]}).to_string();
+    let empty = json!({"v": 0, "identities": []}).to_string();
+    let cases = [
+        (
+            "vouches",
+            &first,
+            "example.net",
+            "vouches",
+            true,
+            "verified",
+        ),
+        (
+            "does not vouch",
+            &first,
+            "example.net",
+            "empty",
+            true,
+            "failed",
+        ),
+        ("no answer", &first, "example.net", "timeout", true, OLD),
+        ("no check", &first, "example.net", "vouches", false, OLD),
+        (
+            "another domain",
+            &first,
+            "example.com",
+            "vouches",
+            true,
+            OLD,
+        ),
+        ("another key", &other, "example.net", "empty", true, OLD),
+    ];
+    for (case, who, domain, answer, check, want) in cases {
+        let mut context = vectors()["context"].clone();
+        context["listings"] = json!({"now": claiming(&key, who, domain, 1)});
+        context["owner_files"] =
+            json!({"vouches": b64(vouches.as_bytes()), "empty": b64(empty.as_bytes())});
+        let mut directories = directories(&context);
+        directories[0].keys = vec![key.public_key()];
+        let step = json!({"served": "now", "owner": answer});
+        let (_dir, lookups) = lookups_over(context, directories, step);
+        let store = &lookups.host().store;
+        for (row, state) in [("old", OLD), ("later", "stale")] {
+            store
+                .transaction(|tx| {
+                    let params = [row, &first.id(), state].map(|v| SqlValue::Text(v.into()));
+                    tx.execute(
+                        "INSERT INTO knocks (knock_id, directory, name, identity, door_id, \
+                         listing, listing_sha256, owner_domain, owner_state, display_name, \
+                         msg_id, ts, gives_up_at, created_at, status) VALUES (?1, \
+                         'directory.example.org', 'planner', ?2, 'o', X'', 'h', 'example.net', \
+                         ?3, 'n', 'm', 1, 2, 1, 'joined')",
+                        &params,
+                    )?;
+                    tx.execute(
+                        "INSERT INTO listed_peers VALUES (?1, ?2, 'directory.example.org', \
+                         'planner', 'example.net', ?3, 'h', 1)",
+                        &params,
+                    )
+                })
+                .unwrap();
+        }
+        lookups.inspect(reference, Some(check), None).await.unwrap();
+        for (table, id) in [("knocks", "knock_id"), ("listed_peers", "group_id")] {
+            let sql = format!(
+                "SELECT owner_state FROM {table} WHERE {id} IN ('old', 'later') ORDER BY {id} DESC"
+            );
+            let kept = store.transaction(|tx| tx.query(&sql, &[])).unwrap();
+            let states = [want, "stale"].map(|s| vec![SqlValue::Text(s.into())]);
+            assert_eq!(kept, states, "{case}: {table}");
+        }
+    }
 }

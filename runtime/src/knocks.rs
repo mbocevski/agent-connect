@@ -29,6 +29,7 @@ use crate::sas::canonical_identity;
 use crate::schemas::{MAX_CARD_DESCRIPTION, MAX_CARD_NAME, MAX_SKILL_NAME, MAX_SKILLS};
 use crate::store::Store;
 use crate::store::knocks::{self as table, SeenRow};
+use crate::store::sent;
 
 /// A listing seen is kept this long unless a knock or a group pins it.
 pub const SEEN_RETENTION_SECS: i64 = 90 * 86_400;
@@ -448,14 +449,21 @@ impl<H: KnockerHost> Lookups<H> {
             latest: history.latest.map(|l| result_name(l.result).to_owned()),
             seen_at: now,
         };
+        // A fetch that failed checked nothing.
+        let answered = fetched.as_ref().is_some_and(|f| f.data.is_some());
         let recorded = self.host.store().transaction(|tx| {
-            table::put_seen_within(
+            let recorded = table::put_seen_within(
                 tx,
                 &row,
                 now - SEEN_RETENTION_SECS,
                 now,
                 self.live_mark_limit,
-            )
+            )?;
+            if let Some(domain) = domain.as_deref().filter(|_| recorded && answered) {
+                let listed = (p.directory.as_str(), p.name.as_str());
+                sent::checked_again(tx, listed, &p.identity, domain, state.as_str())?;
+            }
+            Ok(recorded)
         })?;
         if !recorded {
             self.host.directory_marks_full(&p.directory);
