@@ -2139,6 +2139,7 @@ impl sealed::Backend for SqliteStore {
         // After a step was undone the cache may give a wrong page 1 until the
         // transaction ends ([`drop_cached_pages`]): a sound file would look
         // damaged.
+        #[cfg(unix)]
         let look_first = changed && !self.rolled_back.get();
         if self.depth.get() == 1 {
             #[cfg(unix)]

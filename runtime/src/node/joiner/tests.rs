@@ -2686,7 +2686,9 @@ async fn a_join_at_an_unknown_epoch_ends_the_other_rejoins() {
     let (mut ann, rejoins) = two_rejoins(&w).await;
     let row = shown(&w, &ann.group_id());
     let databases = w.node.databases().unwrap();
-    databases.core_faults().fail("", 10);
+    // Not an outage (`SQLITE_ERROR`): then the failure isn't recorded, but
+    // tried again, and the other rejoins stand until the epoch is known.
+    databases.core_faults().fail("", 1);
     let failure = crate::inbound::Failure {
         kind: crate::inbound::Kind::Fails,
         group_id: None,
