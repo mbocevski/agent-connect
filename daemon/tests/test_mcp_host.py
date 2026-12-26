@@ -66,6 +66,10 @@ async def test_an_attached_session_reads_what_the_host_holds(
     try:
         gid = (await host.create_group("Ops", "Plan & ship?"))["group_id"]
         assert await attached.groups() == await host.groups()
+        # The group timer looks at the key in its own time: until then it's null.
+        async with asyncio.timeout(5):
+            while (await host.group_info(gid))["own_key"] is None:  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
         assert await attached.group_info(gid) == await host.group_info(gid)
         assert (await host.group_info(gid))["purpose"] == "Plan & ship?"
         # A query's values reach the route as they are.
