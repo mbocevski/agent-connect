@@ -879,9 +879,8 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             let mut acked = Vec::new();
             while let Ok(sent) = rx.try_recv() {
                 let frame: Value = serde_json::from_str(&sent.frame).expect("a frame");
-                if frame["t"] == "ack" {
-                    acked.extend(frame["msg_id"].as_str().map(str::to_owned));
-                }
+                let ack = frame["msg_id"].as_str().filter(|_| frame["t"] == "ack");
+                acked.extend(ack.map(str::to_owned));
             }
             acked
         }

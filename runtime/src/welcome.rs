@@ -183,14 +183,6 @@ pub fn matching<H: JoinSecrets + ?Sized>(
 /// sets it: one the relay sent is dropped.
 pub(crate) const LOST_BEFORE: &str = "_lost_before";
 
-/// What tells of a message that the join of the journal entry with `context`
-/// loses.
-#[cfg(feature = "native")]
-pub(crate) fn lost_before(context: &[u8]) -> Option<Value> {
-    let context = crate::limits::loads(context, crate::limits::MAX_PAYLOAD_DEPTH).ok()?;
-    context.get("env")?.get(LOST_BEFORE).cloned()
-}
-
 /// The groups frames are parked for at once (`MAX_PARKED_GROUPS`).
 pub const MAX_PARKED_GROUPS: usize = 8;
 

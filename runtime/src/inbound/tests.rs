@@ -156,6 +156,18 @@ impl Frames for FakeFrames {
         Box::pin(async {})
     }
 
+    fn set_aside(&self, _: &Frame, _: &Failure) -> bool {
+        false
+    }
+
+    fn next_try(&self) -> Option<SystemTime> {
+        None
+    }
+
+    fn due(&self) -> Option<Frame> {
+        None
+    }
+
     fn housekeeping(&self) -> BoxFuture<'_, ()> {
         self.record(Call::Housekeeping);
         Box::pin(async {})

@@ -279,19 +279,13 @@ pub trait Frames {
     /// The frame waits for a database that can't work, and is seen to for
     /// now: kept for a later try, or left for the relay to deliver again, so
     /// that the frames after it go on. `false`: it is tried again in place.
-    fn set_aside(&self, _: &Self::Frame, _: &Failure) -> bool {
-        false
-    }
+    fn set_aside(&self, frame: &Self::Frame, failure: &Failure) -> bool;
 
     /// When the next frame set aside is to be tried, if one is kept.
-    fn next_try(&self) -> Option<SystemTime> {
-        None
-    }
+    fn next_try(&self) -> Option<SystemTime>;
 
     /// The frame set aside whose try is due now, if one is.
-    fn due(&self) -> Option<Self::Frame> {
-        None
-    }
+    fn due(&self) -> Option<Self::Frame>;
 
     /// Before each frame (`_housekeeping`); it fails no frame.
     fn housekeeping(&self) -> BoxFuture<'_, ()>;

@@ -628,6 +628,7 @@ fn only_so_many_groups_wait() {
     }
     assert_eq!(outage.keep((Some("late"), "k"), &frame, 1, now, 1), None);
     assert_eq!(outage.state().groups.len(), MAX_GROUPS);
+    assert!(outage.shuts("late", 1) && !outage.shuts("late", 2));
     assert_eq!(outage.state().kept.len(), MAX_KEPT);
     assert!(outage.refuses("g-0", "other", Some(1), 1));
     assert!(!outage.refuses("g-0", "k-0", Some(1), 1), "the waiting one");
@@ -688,4 +689,137 @@ fn a_group_refused_on_an_earlier_connection_is_open_when_settled() {
     assert!(outage.refuses("g", "later", Some(1), 1));
     assert!(!outage.settled(Some("g"), "k", 2), "comes anyway");
     assert!(outage.state().groups.is_empty());
+}
+
+/// A message of `group`, as the relay sends it.
+fn message_of(group: &str, msg_id: &str) -> (String, Value) {
+    let frame = json!({"t": "deliver", "env": {"kind": "application", "group_id": group,
+        "msg_id": named_id(msg_id), "sender": "ann", "epoch": 1}});
+    (subject(&frame).unwrap().1, frame)
+}
+
+/// A message without room for a copy that the relay never delivers again:
+/// once the next drain is over its group waits no longer.
+#[test]
+fn a_message_that_never_comes_again_holds_up_nothing() {
+    let (outage, now) = (Outage::default(), SystemTime::UNIX_EPOCH);
+    for n in 0..MAX_KEPT {
+        let kept = outage.keep((None, &format!("k-{n}")), &json!({}), 1, now, 1);
+        assert!(kept.is_some());
+    }
+    let (key, frame) = message_of("g", "m-1");
+    outage.begin(Some(&key), Some(1), None);
+    assert_eq!(outage.keep((Some("g"), &key), &frame, 1, now, 1), None);
+    assert!(!outage.drained(1), "it failed on this one");
+    assert!(outage.shuts("g", 2), "it may come again");
+    assert!(outage.drained(2), "it didn't");
+    assert!(!outage.shuts("g", 2));
+    assert!(!outage.refuses("g", "later", Some(2), 2));
+}
+
+/// Past the bound on groups, what found no room to be held for a join is
+/// remembered for all the others together, for its connection only.
+#[test]
+fn what_found_no_room_is_remembered_past_the_bound() {
+    let outage = Outage::default();
+    outage.begin(None, Some(1), None);
+    for n in 0..MAX_GROUPS {
+        outage.not_held(&format!("g-{n}"), 1);
+    }
+    assert!(!outage.holds_no_more("another"));
+    outage.not_held("one more", 1);
+    assert_eq!(outage.state().unheld.len(), MAX_GROUPS);
+    assert!(outage.holds_no_more("one more"));
+    assert!(outage.holds_no_more("another"), "it may be the one");
+    assert_eq!(outage.joined("one more", 1), (true, None), "comes again");
+    outage.begin(None, Some(2), None);
+    assert!(!outage.holds_no_more("another"));
+}
+
+/// A kept message whose group refused something on its connection isn't tried:
+/// both come again, in order, on the next one.
+#[test]
+fn a_kept_message_waits_for_what_its_group_refused() {
+    let (outage, now) = (Outage::default(), SystemTime::UNIX_EPOCH);
+    let (first, second) = (message_of("g", "m-1"), message_of("g", "m-2"));
+    for (key, frame) in [&first, &second] {
+        outage.begin(Some(key), Some(1), None);
+        outage.keep((Some("g"), key), frame, 1, now, 1);
+    }
+    outage.refuse("g", 1);
+    assert!(outage.settled(Some("g"), &second.0, 1), "to come again");
+    let later = now + Duration::from_mins(1);
+    assert_eq!(outage.due(later, 1), None);
+    outage.begin(Some(&first.0), Some(2), None);
+    let later = later + Duration::from_mins(1);
+    let due = outage.due(later, 2).unwrap();
+    assert_eq!(subject(&due).unwrap().1, first.0);
+}
+
+/// A Welcome that passes a notice of lost messages, which fails for good, is
+/// tried right after it, and tells of the same loss.
+#[test]
+fn a_notice_of_a_loss_that_is_passed_is_told_all_the_same() {
+    let (outage, mut now) = (Outage::default(), SystemTime::UNIX_EPOCH);
+    let (_, message) = message_of("g", "m-1");
+    let notice = marker(&message["env"], "application");
+    let key = subject(&notice).unwrap().1;
+    let line = Line {
+        group: "g".into(),
+        known: true,
+    };
+    outage.begin(Some(&key), Some(1), None);
+    outage.keep((Some("g"), &key), &notice, 1, now, 1);
+    outage.begin(Some("w"), Some(1), Some(line.clone()));
+    assert!(outage.welcome_waits(("g", "w"), 1, |_| false));
+    outage.keep((None, "w"), &json!({"w": 1}), 1, now, 0);
+    for _ in 1..MAX_TRANSIENT_RETRIES {
+        now += LONGEST_PAUSE;
+        // The Welcome's turn doesn't come before.
+        assert_eq!(outage.due(now, 1), Some(notice.clone()));
+        outage.begin(Some(&key), None, None);
+        outage.keep((Some("g"), &key), &notice, 1, now, 1);
+    }
+    assert_eq!(outage.next_try(1), Some(SystemTime::UNIX_EPOCH), "at once");
+    assert_eq!(outage.due(now, 1), Some(json!({"w": 1})));
+    outage.begin(Some("w"), None, Some(line));
+    assert!(!outage.welcome_waits(("g", "w"), 1, |_| false));
+    assert_eq!(outage.state().passed["g"], Some(notice));
+}
+
+/// What a group refuses while it is closed is noted, to be told of should a
+/// join lose it; not what is held here for that join.
+#[test]
+fn what_is_held_for_a_join_isnt_noted_as_refused() {
+    let w = world();
+    let (_, mut frame) = message_of("g", "m-1");
+    frame[CONNECTION_KEY] = json!(w.node.link.connections());
+    w.node.outage.refuse("g", w.node.link.connections());
+    w.node.park("g", &frame["env"]);
+    let noted = || w.node.outage.state().groups["g"].refused.is_some();
+    assert!(w.node.waits_behind(&frame).is_err());
+    assert!(!noted());
+    frame["env"]["msg_id"] = json!(named_id("m-2"));
+    assert!(w.node.waits_behind(&frame).is_err());
+    assert!(noted());
+}
+
+/// Frames that are no messages: the replay of the journal is never kept but
+/// tried in place, a notice of a loss is never safe from a join, and a Welcome
+/// that isn't one belongs to no pending join.
+#[test]
+fn what_is_no_message_is_told_apart() {
+    let w = world();
+    let failure = Failure {
+        kind: Kind::WaitsUnbounded,
+        group_id: None,
+        reason: STORE_FAILS.into(),
+    };
+    let replay = json!({"t": crate::inbound::REPLAY_JOURNAL});
+    assert!(!w.node.keep_for_later(&replay, &failure));
+    assert!(w.node.outage.state().kept.is_empty());
+    let (_, message) = message_of("g", "m-1");
+    assert!(!w.node.is_safe(&marker(&message["env"], "application")));
+    let welcome = json!({"ct": "*"});
+    assert_eq!(w.node.welcome_rejoins(&welcome).unwrap(), None);
 }

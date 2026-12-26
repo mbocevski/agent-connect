@@ -749,10 +749,10 @@ impl Outage {
     /// The message in hand found no room to be held for `group`'s join.
     fn not_held(&self, group: &str, now: u64) {
         let mut state = self.state();
-        let connection = Some(state.in_hand.marked.unwrap_or(now));
+        let connection = state.in_hand.marked.unwrap_or(now);
         if state.unheld.len() >= MAX_GROUPS && !state.unheld.contains_key(group) {
-            state.others_unheld = state.others_unheld.max(connection);
-        } else if let Some(connection) = connection {
+            state.others_unheld = state.others_unheld.max(Some(connection));
+        } else {
             state.unheld.insert(group.to_owned(), connection);
         }
     }
@@ -966,6 +966,13 @@ fn lost(frame: &Value) -> Option<Value> {
     }
     let env = frame.get("env")?;
     (text(env, "kind") == Some("application")).then(|| marker(env, "application"))
+}
+
+/// What tells of a message that the join of the journal entry with `context`
+/// loses.
+fn lost_before(context: &[u8]) -> Option<Value> {
+    let context = crate::limits::loads(context, crate::limits::MAX_PAYLOAD_DEPTH).ok()?;
+    context.get("env")?.get(welcome::LOST_BEFORE).cloned()
 }
 
 /// A `queue_overflow` for the message in the envelope `env`.
@@ -1235,7 +1242,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let key = envelope::journal_key(&envelope::inbox_sender(env), &envelope::msg_id(env));
         let pending = self.journal_pending().map_err(storage)?;
         if let Some(entry) = pending.iter().find(|e| e.welcome && e.key == key) {
-            return Ok(welcome::lost_before(&entry.context));
+            return Ok(lost_before(&entry.context));
         }
         let state = self.outage.state();
         let line = state.in_hand.line.as_ref();
