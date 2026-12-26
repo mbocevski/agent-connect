@@ -1007,9 +1007,11 @@ that has gone ahead by more than a day beyond the time the daemon has been
 running. Retention then goes by the time from before, plus what the daemon runs,
 and believes the clock again once it has run for a day in all. That holds for
 the transcript, the audit log, events, the knocks and what the rules' caps count.
-A computer that was off for a few days looks the same: old entries then stay
-for up to a day of running longer. The limits by number and size apply all the
-time.
+A computer that was off or asleep for more than a day looks the same: old
+entries then stay until the daemon has run for a day in all, and each further
+such break begins that day again. On a computer that never runs for a day in
+all between two such breaks, retention by age falls behind. The limits by number
+and size apply all the time.
 
 A clock that stays wrong for longer is believed in the end. Entries stored while
 the clock was behind go by the time they were stored with, so they are deleted
