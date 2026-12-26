@@ -379,7 +379,12 @@ contract.
     the person asks, without the page being loaded anew. It deletes nothing.
     The browser ends a worker that hangs too, and frees its lock and files
     only then; the new worker waits for both, so two never have the
-    databases, and neither do two tabs.
+    databases, and neither do two tabs. WebKit can't end a loop that never
+    leaves the module: that worker keeps the databases, and a processor
+    busy, until the whole browser is closed. No other opens
+    them meanwhile, and the help for `held` names the way out. This was seen
+    in Playwright's WebKit 27.2. Safari itself wasn't tried; WebKit's bug
+    328618 reports the same of Safari 27.0.1.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.

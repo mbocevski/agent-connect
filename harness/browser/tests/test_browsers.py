@@ -19,14 +19,14 @@ import random
 import re
 import shutil
 import threading
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import pytest
-from playwright.async_api import Error, Page, async_playwright
+from playwright.async_api import BrowserContext, Error, Page, async_playwright
 
 from agentconnect_harness.directory import run_directory
 from agentconnect_harness.limits import SCHEMA_VERSION
@@ -330,8 +330,17 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 ENGINES = ("chromium", "firefox", "webkit")
 
 
+class Browser(NamedTuple):
+    engine: str
+    page: Page
+    # Ends the browser and starts it with the same profile; gives the new page.
+    again: Callable[[], Awaitable[Page]]
+
+
 @pytest.fixture(params=[pytest.param(e, marks=pytest.mark.xdist_group(e)) for e in ENGINES])
-async def page(request: pytest.FixtureRequest, site: str, tmp_path: Path) -> AsyncIterator[Page]:
+async def browser(
+    request: pytest.FixtureRequest, site: str, tmp_path: Path
+) -> AsyncIterator[Browser]:
     """The page in each engine, in a fresh profile on disk: WebKit gives OPFS
     to a persistent context only. `AC_BROWSERS` (comma-separated) narrows the
     set, for a machine with only some of them installed. What the page and
@@ -349,10 +358,12 @@ async def page(request: pytest.FixtureRequest, site: str, tmp_path: Path) -> Asy
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path / 'no-bus'}",
     }
     async with async_playwright() as p:
-        context = await getattr(p, engine).launch_persistent_context(
-            str(tmp_path / "profile"), env=env
-        )
-        try:
+
+        async def start() -> Page:
+            context = await getattr(p, engine).launch_persistent_context(
+                str(tmp_path / "profile"), env=env
+            )
+            contexts.append(context)
             page = context.pages[0] if context.pages else await context.new_page()
             page.on("console", lambda m: print(f"[{engine} console] {m.text}"))
             page.on("pageerror", lambda e: print(f"[{engine} page error] {e}"))
@@ -362,9 +373,23 @@ async def page(request: pytest.FixtureRequest, site: str, tmp_path: Path) -> Asy
             )
             await page.goto(site)
             await page.wait_for_function("window.ready === true")
-            yield page
+            return page
+
+        async def again() -> Page:
+            await contexts.pop().close()
+            return await start()
+
+        contexts: list[BrowserContext] = []
+        try:
+            yield Browser(engine, await start(), again)
         finally:
-            await context.close()
+            for context in contexts:
+                await context.close()
+
+
+@pytest.fixture
+def page(browser: Browser) -> Page:
+    return browser.page
 
 
 async def reload(page: Page) -> None:
@@ -1160,22 +1185,49 @@ async def test_a_damaged_page_loses_no_message_and_gives_no_wrong_one(
 
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize("told", [True, False], ids=["told", "silent"])
+@pytest.mark.parametrize("calls", [True, False], ids=["calls-out", "module-only"])
 async def test_a_worker_that_hangs_is_gone_before_the_next_one_opens(
-    page: Page, listed_relay: RelayProcess, told: bool
+    browser: Browser, listed_relay: RelayProcess, told: bool, calls: bool
 ) -> None:
     """The old worker is in an endless loop with the databases open. Whether it
     said that it ended or the person asks for another one, the browser ends it,
     and the next one gets the files, with everything in them, at its first
-    start: it isn't told that someone else has them."""
+    start: it isn't told that someone else has them.
+
+    WebKit can't end a loop that never leaves the module. There the next ones
+    never open beside it, the help names what works, and once the browser was
+    restarted the member goes on with everything it had. If this fails because
+    WebKit ends such a worker now, the limit can go from the help (`held`),
+    from ADR-011 and from here."""
+    page = browser.page
     main, other, group = await in_a_group(page, listed_relay)
     path = f"/v0/groups/{group}/messages"
-    await page.evaluate("(told) => { window.hung = window.supervised('memberHang', told); }", told)
+    await page.evaluate(
+        "(how) => { window.hung = window.supervised('memberHang', ...how); }", [told, calls]
+    )
     if not told:
         await page.wait_for_timeout(500)
         await page.evaluate("() => window.member.restart()")
     assert await page.evaluate("() => window.hung") == [False, "interrupted"]
-    await main.running()
-    assert await main.ends() == (["panicked"] if told else [])
+    if browser.engine == "webkit" and not calls:
+        held = "() => window.told.filter((t) => t.why === 'held').length >= 2"
+        await page.wait_for_function(held, timeout=60_000)
+        states = await page.evaluate("() => window.told.map((t) => t.state)")
+        assert states.count("running") == 1, "never two at once"
+        ends = (["panicked"] if told else []) + ["held", "held"]
+        assert (await main.ends())[: len(ends)] == ends
+        assert "close the browser completely" in await page.evaluate("() => window.HELP.held")
+        page = await browser.again()
+        main, other = Supervised(page, listed_relay), Member(page, listed_relay, "new")
+        await main.open()
+        # The other member was only in the memory of the browser that ended.
+        await other.open()
+        url = (await main.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+        await other.done("POST", "/v0/invites/accept", {"url": url})
+        await joined(main, group, other)
+    else:
+        await main.running()
+        assert await main.ends() == (["panicked"] if told else [])
     await main.done("POST", path, {"text": "text 1"})
     assert await texts(other, 1) == ["text 1"]
 
@@ -1208,7 +1260,7 @@ async def test_a_second_tab_waits_its_turn_and_starts_on_request(
     assert await texts(other, 1) == ["text 1"]
 
     # Both want them now.
-    await page.evaluate("() => { window.hung = window.supervised('memberHang', true); }")
+    await page.evaluate("() => { window.hung = window.supervised('memberHang', true, true); }")
     assert await page.evaluate("() => window.hung") == [False, "interrupted"]
     # What it said before doesn't count.
     await tab.evaluate("() => { window.told.length = 0; window.member.restart(); }")
