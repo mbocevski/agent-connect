@@ -382,6 +382,10 @@ pub(super) fn refresh_view_in<T: Transport + 'static, M: Timer + 'static>(
 /// core's state is gone (SPEC 9.1), so every group made or joined here
 /// needs it from the start.
 ///
+/// It also wakes the group timer to look at the group, once the transaction
+/// commits. On a node that stays connected and hears nothing, nothing else
+/// would, and this instance's key is renewed by the timer.
+///
 /// # Errors
 ///
 /// The floor's or the store's failure.
@@ -397,6 +401,7 @@ pub(super) fn keep_floor_and_creator<T: Transport + 'static, M: Timer + 'static>
     {
         t.stored(|tx| kv::set(tx, &key, &meta.created_by))?;
     }
+    t.node.wake_groups();
     Ok(())
 }
 
@@ -1986,6 +1991,41 @@ mod tests {
         assert_eq!(refreshed.1, core.1, "epoch and policy");
         assert_eq!(refreshed.2, [vec![SqlValue::Integer(1)]], "a floor row");
         assert_eq!(refreshed.3, [vec![SqlValue::Text(creator)]], "the creator");
+    }
+
+    /// Whichever way a group came, reading it into the store wakes the group
+    /// timer, which gives this instance's key its first look: once that
+    /// transaction commits, and not if it is rolled back. A knock reads it in a
+    /// transaction it was lent.
+    #[tokio::test]
+    async fn reading_a_group_into_the_store_wakes_the_group_timer() {
+        let (_dir, node, group) = node();
+        let woken = || {
+            std::pin::pin!(node.group_wake.notified())
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        };
+        woken(); // what the group's own making left
+        for lent in [false, true] {
+            for commits in [false, true] {
+                let read = node.transact(None, |t| {
+                    if lent {
+                        super::super::tx::refresh_in(&node, &mut **t.lend(), &group).unwrap();
+                    } else {
+                        super::refresh_view_in(t, &group)?;
+                    }
+                    assert!(!woken(), "not before the commit");
+                    if commits {
+                        Ok(())
+                    } else {
+                        Err(super::super::inbound::stopped())
+                    }
+                });
+                assert_eq!(read.is_ok(), commits);
+                assert_eq!(woken(), commits, "lent: {lent}");
+            }
+        }
     }
 }
 
