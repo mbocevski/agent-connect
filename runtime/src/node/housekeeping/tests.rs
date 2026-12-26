@@ -1567,3 +1567,61 @@ async fn a_join_doesnt_end_without_being_told() {
         }
     }
 }
+
+/// What is counted of the running time, on `databases`.
+fn counted(databases: &crate::node::Databases) -> i64 {
+    let rows = databases
+        .store()
+        .transaction(|tx| {
+            tx.query(
+                "SELECT json_extract(value, '$.ran') FROM kv WHERE key = 'future-times'",
+                &[],
+            )
+        })
+        .unwrap();
+    match rows.first().map(|r| &r[0]) {
+        Some(SqlValue::Integer(ran)) => *ran,
+        _ => panic!("nothing noted: {rows:?}"),
+    }
+}
+
+/// A connection from the future on `node`, so that there is something to count.
+fn from_the_future<M: crate::platform::Timer + 'static>(
+    node: &crate::node::Node<MemoryTransport, M>,
+) {
+    let at = SqlValue::Integer(node.now_secs() + 86_400);
+    node.tx(|tx| {
+        tx.execute(
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at) VALUES ('g', 'i', 'r', 'pinned', 'join', 'q', 'h', ?)",
+            &[at],
+        )
+    })
+    .unwrap();
+}
+
+/// The running time is counted every hour on a node that gets nothing, before
+/// each housekeeping pass, and at a stop; the part of a second that is left
+/// over isn't lost.
+#[tokio::test(flavor = "current_thread")]
+async fn the_running_time_is_counted_all_along() {
+    let (_dir, node, timer, mut relay) = online(true).await;
+    from_the_future(&node);
+    let databases = node.databases().unwrap();
+    let mut worker = std::pin::pin!(node.online_worker());
+    assert!(runs(worker.as_mut()));
+    for hour in 1..=2 {
+        idle(&timer, &mut relay, 3600).await;
+        assert!(runs(worker.as_mut()));
+        // The first call only begins to count.
+        assert_eq!(counted(&databases), (hour - 1) * 3600, "hour {hour}");
+    }
+    for _ in 0..3 {
+        timer.advance(Duration::from_millis(1500));
+        node.housekeep().await;
+    }
+    assert_eq!(counted(&databases), 3604);
+    timer.advance(Duration::from_secs(10));
+    node.stop().await;
+    assert_eq!(counted(&databases), 3614);
+}

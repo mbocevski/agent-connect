@@ -1245,6 +1245,17 @@ async fn a_connection_from_the_future_that_is_pinned_has_the_pinned_lifetime() {
             ),
         ],
     );
+    // Most of the old lifetime is counted by now.
+    let store = node.databases().unwrap();
+    store
+        .store()
+        .transaction(|tx| {
+            [0, 0, DAY - 1]
+                .iter()
+                .try_for_each(|ran| running::pass(tx, START, *ran))
+        })
+        .unwrap();
+    drop(store);
     let (presented, access, peer) = human!(node, token);
     let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
         panic!("the human");

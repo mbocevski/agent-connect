@@ -14,7 +14,7 @@ use agentconnect_runtime::platform::{
     Executed, KeyStore, MemoryKeyStore, Rows, SqlCipherStorage, SqlValue, Storage as _,
     StorageError, Tx,
 };
-use agentconnect_runtime::store::invites;
+use agentconnect_runtime::store::{invites, running};
 use agentconnect_runtime::tokens::HumanDigest;
 use agentconnect_runtime::trust::Introduced;
 use serde_json::json;
@@ -297,6 +297,43 @@ fn a_withdrawal_whose_add_cant_be_failed_keeps_nothing() {
         .transaction(|tx| tx.query("SELECT ended_at FROM auto_connections", &[]))
         .unwrap();
     assert_eq!(ended, [[SqlValue::Null]]);
+}
+
+/// A connection approved while the clock was ahead, whose lifetime has been
+/// counted before its Add: it is over, whatever its stored end says.
+#[test]
+fn a_lifetime_that_is_counted_ends_before_the_add() {
+    let who = identity("a");
+    let (_dir, store) = store_with_request(&who);
+    let ahead = START + 400 * 86_400;
+    let h = Host { room: Ok(None) };
+    let approval = store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                 request_id, rule_hash, approved_at, expires_at) \
+                 VALUES ('g', ?, 'gone', 'pinned', 'join', 'r1', 'h', ?, ?)",
+                &[
+                    txt(&who),
+                    SqlValue::Integer(ahead),
+                    SqlValue::Integer(ahead + 3600),
+                ],
+            )?;
+            running::pass(tx, START, 0)?;
+            running::pass(tx, START, 0)?;
+            running::pass(tx, START, 3600)?;
+            invites::approval(&*tx, "r1")
+        })
+        .unwrap()
+        .unwrap();
+    let got = store
+        .transaction(|tx| {
+            Ok(approvals::testing::rule_still_approves(
+                &h, tx, "g", &approval,
+            ))
+        })
+        .unwrap();
+    assert!(matches!(got, Err(GroupError::Refused(e)) if e.code == "lifetime"));
 }
 
 /// The outbox's intents read as `(payload.get("intent") or {}).get("type")`:

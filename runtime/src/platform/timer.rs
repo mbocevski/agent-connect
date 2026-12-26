@@ -278,6 +278,26 @@ mod tests {
         assert_eq!(timer.waiting(), 0);
     }
 
+    /// Its running time goes on by the system's monotonic clock.
+    #[test]
+    fn the_native_timer_runs_on() {
+        let (first, start) = (TokioTimer.running(), std::time::Instant::now());
+        while TokioTimer.running() == first {
+            assert!(start.elapsed() < Duration::from_secs(10), "it stands still");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A clock that is set wakes no one and has run for no time.
+    #[test]
+    fn a_manual_clock_that_is_set_has_not_run() {
+        let clock = Arc::new(FakeClock::new(Duration::from_secs(1_000)));
+        let timer = Arc::new(ManualTimer::new(clock.clone()));
+        timer.advance(Duration::from_secs(3));
+        timer.set_clock(clock.now() + Duration::from_secs(500));
+        assert_eq!(timer.running(), Duration::from_secs(3));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_native_timer_sleeps_for_what_is_left() {
         let before = tokio::time::Instant::now();
