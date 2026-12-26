@@ -420,6 +420,33 @@ fn ready<'a, R: Send + 'a>(value: R) -> BoxFuture<'a, R> {
     Box::pin(async move { value })
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
+    /// Whether one that the removal `intent` names, an identity or some of its
+    /// instances, is in the group; `None` if that can't be told.
+    fn named_member(&self, group_id: &str, intent: &Json) -> Option<bool> {
+        let stored = self
+            .node
+            .outbox_stored(|tx| store::groups::get(tx, group_id))
+            .ok()??;
+        if stored.out_of_sync {
+            // The view it went out of sync with is an old one: the removal
+            // may have landed all the same.
+            return None;
+        }
+        let members = App::new(self.node)
+            .core(group_id, |_, g| {
+                g.is_active().then(|| g.members()).transpose()
+            })
+            .ok()??;
+        let identity = intent.get("identity");
+        Some(members.iter().any(|m| match intent.get("instances") {
+            Some(Json::Array(named)) => named.contains(&Json::String(m.instance_id_hex())),
+            Some(_) => false,
+            None => identity == Some(&Json::String(m.identity.clone())),
+        }))
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M> {
     fn wait_connected(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.node.link.wait_connected())
@@ -569,28 +596,14 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
     /// As the core has the group now. A group this instance is no longer in
     /// shows only who was there when it went.
     fn still_there(&self, group_id: &str, intent: &Json) -> Option<bool> {
-        let Some(Json::Array(instances)) = intent.get("instances") else {
+        let Some(Json::Array(_)) = intent.get("instances") else {
             return None;
         };
-        let stored = self
-            .node
-            .outbox_stored(|tx| store::groups::get(tx, group_id))
-            .ok()??;
-        if stored.out_of_sync {
-            // The view it went out of sync with is an old one: the removal
-            // may have landed all the same.
-            return None;
-        }
-        let members = App::new(self.node)
-            .core(group_id, |_, g| {
-                g.is_active().then(|| g.members()).transpose()
-            })
-            .ok()??;
-        Some(
-            members
-                .iter()
-                .any(|m| instances.contains(&Json::String(m.instance_id_hex()))),
-        )
+        self.named_member(group_id, intent)
+    }
+
+    fn still_member(&self, group_id: &str, intent: &Json) -> bool {
+        self.named_member(group_id, intent) == Some(true)
     }
 
     fn never_sent(&self, seq: i64) -> bool {
@@ -2273,6 +2286,8 @@ pub(super) mod tests {
                 json!({
                     "intent": {"type": "remove_instances", "identity": jo, "instances": [instance]},
                     crate::worker::UNDOES_JOIN: true,
+                    // Long ago: each lost epoch is a try by now.
+                    "outrun_since": 0,
                 })
             ),
         );

@@ -72,6 +72,8 @@ async def test_a_refused_removal_that_landed_is_corrected(group: GroupFixture) -
     (failed,) = events(a, gid, "commit_failed")
     assert failed["data"]["outcome"] == "unknown"
     assert c.me in members(a, gid)
+    (told,) = events(a, gid, "removal_failed")
+    assert (told["data"]["outcome"], told["data"]["still_member"]) == ("unknown", True)
 
     # Its messages go on, in the epoch it knows.
     await a.send(gid, {"text": "still here"})

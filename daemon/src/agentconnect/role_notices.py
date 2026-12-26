@@ -101,9 +101,16 @@ def _removal(data: Mapping[str, Any]) -> list[str]:
     if named:
         whom = f"{len(named)} instance(s) of {whom}"
     code = clean(data.get("code"))
+    still = []
+    if data.get("still_member") is True:
+        still = [f"As this node sees the group, {whom} is STILL A MEMBER."]
     if data.get("outcome") == "failed":
-        return [f"The removal of {whom} failed ({code})."]
-    return [f"Whether the removal of {whom} went through is unknown ({code}).", UNKNOWN_OUTCOME]
+        return [f"The removal of {whom} failed ({code}).", *still]
+    return [
+        f"Whether the removal of {whom} went through is unknown ({code}).",
+        *still,
+        UNKNOWN_OUTCOME,
+    ]
 
 
 def _failed_change(data: Mapping[str, Any]) -> list[str]:

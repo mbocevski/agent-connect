@@ -156,6 +156,12 @@ pub trait WorkerHost: Sync {
         None
     }
 
+    /// Whether whom the removal `intent` names is in the group now, as this
+    /// instance sees it; not if it is out of sync.
+    fn still_member(&self, _group_id: &str, _intent: &Json) -> bool {
+        false
+    }
+
     /// Whether this instance is in the group and in sync with it, so that it
     /// knows what became of a commit it queued; not if that can't be told.
     fn in_sync(&self, group_id: &str) -> bool;
@@ -267,6 +273,12 @@ pub trait RowFailedHost {
         None
     }
 
+    /// Whether whom the removal `intent` names is in the group now, as this
+    /// instance sees it; not if it is out of sync.
+    fn still_member(&self, _group_id: &str, _intent: &Json) -> bool {
+        false
+    }
+
     /// Whether this instance is in the group and in sync with it, so that it
     /// knows what became of a commit it queued; not if that can't be told.
     fn in_sync(&self, group_id: &str) -> bool;
@@ -298,6 +310,10 @@ impl<H: WorkerHost + ?Sized> RowFailedHost for H {
 
     fn still_there(&self, group_id: &str, intent: &Json) -> Option<bool> {
         WorkerHost::still_there(self, group_id, intent)
+    }
+
+    fn still_member(&self, group_id: &str, intent: &Json) -> bool {
+        WorkerHost::still_member(self, group_id, intent)
     }
 
     fn in_sync(&self, group_id: &str) -> bool {
@@ -434,7 +450,12 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
         host.emit(group_id, "commit_failed", Some(&cause), data)
             .await?;
         if removal && let Some(i) = intent {
-            let data = removal_failed_data(group_id, i, code, known, &cause);
+            let mut data = removal_failed_data(group_id, i, code, known, &cause);
+            if host.still_member(group_id, i)
+                && let Json::Object(members) = &mut data
+            {
+                members.push(("still_member".into(), Json::Bool(true)));
+            }
             host.emit(group_id, "removal_failed", Some(&cause), data)
                 .await?;
         }

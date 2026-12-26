@@ -50,7 +50,7 @@ use super::Node;
 use super::outbox::stop_of;
 use super::tx::InTx;
 use crate::commit::{
-    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Keep, MAX_REPLACED, NotBuilt,
+    Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Keep, MAX_REPLACED, NotBuilt, OWN_INTENTS,
     REBUILD_WAIT_SECS, Refusal, Room,
 };
 use crate::groups::GroupError;
@@ -66,10 +66,6 @@ use crate::worker::UNDOES_JOIN;
 
 /// The intents a policy change commits (`POLICY_INTENTS`).
 const POLICY_INTENTS: [&str; 4] = ["policy", "owner", "role", "drop_roles"];
-
-/// The changes the runtime makes by itself: they may not take the place of a
-/// refused commit without end ([`CommitHost::make_room`]).
-pub(super) const OWN_INTENTS: [&str; 4] = ["update", "proposals", "present", "drop_roles"];
 
 /// Why a call into the core didn't answer.
 enum Call {
@@ -559,6 +555,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         let kind = intent.and_then(|i| text(i, "type")).unwrap_or_default();
         // The removal of a joiner whose join was undone isn't one of them:
         // there is only one for each Add that landed.
+        // The runtime's own may not take its place without end.
         if OWN_INTENTS.contains(&kind) {
             let key = format!("refused-replaced/{group_id}");
             let epoch = self.group(group_id)?.map_or(group.epoch, |g| g.epoch);

@@ -766,7 +766,6 @@ fn the_vectors_reach_every_path() {
     for want in [
         json!({"state": "done", "code": null}),
         json!({"state": "done", "code": "benign"}),
-        json!({"state": "failed", "code": "attempts_exhausted"}),
         json!({"state": "failed", "code": "out_of_sync"}),
         json!({"state": "failed", "code": "benign"}),
         json!({"state": "failed", "code": "not_permitted"}),
@@ -866,6 +865,111 @@ fn a_row_that_isnt_one_the_engine_queues_stops_with_an_error() {
         let (result, _) = run_plain(&plain_case(&payload, &answers));
         assert!(matches!(result, Err(Stop::Error(_))), "{why}: {result:?}");
     }
+}
+
+/// How many frames `host` was asked to send.
+fn requests(host: &Host<'_>) -> usize {
+    let calls = host.calls.lock().unwrap();
+    calls.iter().filter(|c| c.starts_with("request:")).count()
+}
+
+/// A person's change whose every commit loses its epoch to another member's,
+/// at `now`, with what the relay `answers`; every read of the group is an
+/// epoch later.
+fn outrun_case(payload: &str, answers: &[&str], now: i64) -> Value {
+    let mut case = plain_case(payload, answers);
+    case["groups"] = (0..32)
+        .map(|n| json!({"status": "active", "out_of_sync": false, "reason": null, "epoch": 3 + n}))
+        .collect();
+    case["now"] = json!(now);
+    case
+}
+
+/// The row's payload as `host` stored it last.
+fn stored(host: &Host<'_>) -> String {
+    let calls = host.calls.lock().unwrap();
+    let last = calls.iter().rfind(|c| c.starts_with("update_outbox:1:"));
+    let last = last.unwrap().strip_prefix("update_outbox:1:").unwrap();
+    last.strip_suffix(":None").unwrap().to_owned()
+}
+
+/// Eight others win their epochs from a person's change, one after the other:
+/// it goes on, and gives the other groups' rows a turn. The runtime's own
+/// changes end there, as does a change that has lost epochs for ten minutes.
+/// Each run here is a new host, as after a restart.
+#[test]
+fn a_persons_change_outlasts_more_commits_than_it_has_tries() {
+    let exhausted = Ok(Ran::Failed("attempts_exhausted".into()));
+    let lost = ["epoch_conflict"; 8];
+    for (kind, person) in [
+        ("remove", true),
+        ("remove_instances", true),
+        ("role", true),
+        ("policy", true),
+        ("owner", true),
+        ("knock_add", true),
+        ("add", true),
+        ("update", false),
+        ("proposals", false),
+        ("present", false),
+        ("drop_roles", false),
+    ] {
+        let mut payload = format!(r#"{{"intent": {{"type": "{kind}", "request_id": "r1"}}}}"#);
+        for (now, goes_on) in [(1000, person), (1599, person), (1600, false)] {
+            let case = outrun_case(&payload, &lost, now);
+            let host = plain_host(&case);
+            let want = if goes_on {
+                Err(Stop::Transient)
+            } else {
+                exhausted.clone()
+            };
+            assert_eq!(run_on(&host, &case), want, "{kind} {now}");
+            assert_eq!(requests(&host), 8, "{kind} {now}");
+            payload = stored(&host);
+        }
+    }
+}
+
+/// After the ten minutes the tries add up over the runs: a member that starts
+/// again and again doesn't get new ones. Nor does a clock that was set back
+/// give it more time.
+#[test]
+fn the_tries_of_a_change_that_lost_epochs_outlive_a_restart() {
+    for back in [false, true] {
+        let mut payload =
+            r#"{"intent": {"type": "remove", "identity": "x"}, "outrun_since": 1000}"#.to_owned();
+        for run in 0..3 {
+            let now = if back { 999 } else { 1600 };
+            let answers = [
+                "epoch_conflict",
+                "epoch_conflict",
+                "epoch_conflict",
+                "internal",
+            ];
+            let case = outrun_case(&payload, &answers, now);
+            let host = plain_host(&case);
+            let ran = run_on(&host, &case);
+            if run < 2 {
+                assert_eq!((ran, requests(&host)), (Err(Stop::Transient), 4));
+            } else {
+                let exhausted = Ok(Ran::Failed("attempts_exhausted".into()));
+                assert_eq!((ran, requests(&host)), (exhausted, 2));
+            }
+            payload = stored(&host);
+        }
+    }
+}
+
+/// The relay's word that the epoch ended isn't enough: with no commit that
+/// this member merged, each refusal is a try.
+#[test]
+fn an_epoch_conflict_that_no_commit_follows_is_a_try() {
+    let payload = r#"{"intent": {"type": "remove", "identity": "x"}}"#;
+    let case = plain_case(payload, &["epoch_conflict"; 8]);
+    let host = plain_host(&case);
+    let given_up = Ok(Ran::Refused("attempts_exhausted".into()));
+    assert_eq!(run_on(&host, &case), given_up);
+    assert_eq!(requests(&host), 8);
 }
 
 /// A group out of sync: a queued commit that has merged already is finished,
