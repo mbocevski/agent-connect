@@ -2005,7 +2005,8 @@ impl Group {
     /// (SPEC §6.2 steps 4–6). With `switch_floor`, a group growing past two
     /// identities also moves from `free` to `mention` in the same commit
     /// (SPEC §9.1), unless its policy has `floor_pinned`. Another instance
-    /// of an identity already in the group never switches it.
+    /// of an identity already in the group never switches it. The commit also
+    /// renews this instance's leaf (SPEC §3.1).
     ///
     /// The request is only borrowed: after a failure (e.g. another commit
     /// pending, or an `epoch_conflict` that discarded this one) the inviter
@@ -3527,7 +3528,12 @@ impl Group {
         let key_package = request.key_package.clone();
         guard(|| {
             commit!(self, client, Some(WelcomeWrap::Invite(invite)), |b| {
-                with_gce!(b.propose_adds([key_package]), gce)
+                with_gce!(
+                    b.propose_adds([key_package])
+                        .force_self_update(true)
+                        .leaf_node_parameters(client.renewed_leaf()),
+                    gce
+                )
             })
         })
     }
@@ -3579,7 +3585,10 @@ impl Group {
                 self,
                 client,
                 Some(WelcomeWrap::Knock(knock.secret())),
-                |b| b.propose_adds([key_package])
+                |b| b
+                    .propose_adds([key_package])
+                    .force_self_update(true)
+                    .leaf_node_parameters(client.renewed_leaf())
             )
         })
     }

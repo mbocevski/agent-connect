@@ -146,6 +146,10 @@ what it does not protect against.
 - **Wire format policy:** handshake messages and application messages MUST be
   sent as `PrivateMessage`. KeyPackages, Welcomes and GroupInfo use their
   standard formats.
+- **An Add renews the committer's leaf:** a commit that adds a member SHOULD
+  carry an update path, although MLS doesn't ask for one. Without it the
+  committer's leaf keeps its key, and a member that adds others but writes
+  nothing could have an old one for long.
 - **Update cadence:** a member instance SHOULD commit an empty-path Update (a
   commit with a path) once 24 hours or 1000 application messages (sent and
   received, both use the epoch's keys) have passed since its last own
