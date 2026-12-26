@@ -1203,7 +1203,7 @@ mod tests {
     use crate::receive;
 
     /// Queue a commit row for `intent`; its seq.
-    fn queue_commit(node: &Memory, group: &str, intent: &str) -> i64 {
+    pub(super) fn queue_commit(node: &Memory, group: &str, intent: &str) -> i64 {
         let payload = pyjson::loads(format!(r#"{{"intent": {intent}}}"#).as_bytes(), 16).unwrap();
         node.databases()
             .unwrap()
@@ -2906,7 +2906,11 @@ mod tests {
     }
 
     /// This instance's own vote for itself, stored as one it received.
-    fn store_own_vote(node: &Memory, policy: &agentconnect_core::GroupPolicy, gid: &[u8]) {
+    pub(super) fn store_own_vote(
+        node: &Memory,
+        policy: &agentconnect_core::GroupPolicy,
+        gid: &[u8],
+    ) {
         let gid16: [u8; 16] = gid.try_into().unwrap();
         let now = u64::try_from(node.now_secs()).unwrap();
         let vote =
@@ -2973,7 +2977,7 @@ mod tests {
 
     /// The type of the extension in a commit's `authenticated_data`, which the
     /// relay can read.
-    fn aad_type(frame: &Value) -> [u8; 2] {
+    pub(super) fn aad_type(frame: &Value) -> [u8; 2] {
         let ct = frame["env"]["ct"].as_str().unwrap();
         let ct = b64_decode(ct, "ct").unwrap();
         let known = [[0xF0, 0xA4], [0xF0, 0xA6]];

@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::tests::{accepted, refused, row_and_group};
+use super::tests::{aad_type, accepted, queue_commit, refused, row_and_group, store_own_vote};
 use super::*;
 use crate::commit::BENIGN;
 use crate::groups::renewal::{OVERDUE_SECS, RENEW_AFTER_SECS, Renewal, SPREAD_SECS, key};
@@ -183,6 +183,44 @@ async fn an_upgraded_members_leaf_is_renewed_once() {
         (None, None),
         "a plain member's: once"
     );
+}
+
+/// A group from before an upgrade, whose owner has renewed its key since. The
+/// node, an admin, never sends anything: its own renewal alone makes the votes
+/// of a succession sealed.
+#[tokio::test]
+async fn a_group_with_a_silent_admin_seals_its_votes_after_the_renewal() {
+    for renewed in [false, true] {
+        let mut w = World::upgraded().await;
+        w.them.list_as_now_for_testing();
+        let theirs = w.update();
+        arrives(&mut w, &theirs).await;
+        let mut policy = w.theirs.policy().unwrap();
+        policy.admins = vec![w.node.me()];
+        policy.succession = Some(agentconnect_core::policy::Succession { quorum: 1 });
+        let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+        let commit = w.commit(&out);
+        arrives(&mut w, &commit).await;
+        check(&w);
+        if renewed {
+            due(&w);
+            check(&w);
+            let seq = started(&w).expect("it is due");
+            let (ran, sent) = run(&mut w, seq, 0).await;
+            assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+            ended(&w, seq);
+        }
+        let policy = w.theirs.policy().unwrap();
+        store_own_vote(&w.node, &policy, w.theirs.group_id());
+        let intent = json!({
+            "type": "succession", "old_owner": policy.owner, "new_owner": w.node.me(),
+        });
+        let seq = queue_commit(&w.node, &w.id, &intent.to_string());
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        let sealed = aad_type(&sent[0]) == [0xF0, 0xA6];
+        assert_eq!(sealed, renewed);
+    }
 }
 
 /// What an update waits for, or isn't made for at all.

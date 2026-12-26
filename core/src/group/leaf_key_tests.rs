@@ -5,10 +5,13 @@
 
 use std::time::Duration;
 
+use openmls::prelude::{Capabilities, CredentialType, ExtensionType};
+
 use super::*;
 use crate::clock::FakeClock;
 use crate::failpoint::Action;
 use crate::identity::Identity;
+use crate::mls::capabilities_of_0_2_0;
 use crate::policy::Freshness;
 use crate::provider::sealed::Backend as _;
 use crate::provider::{DbKey, SqliteStore};
@@ -504,6 +507,23 @@ fn a_leaf_from_before_an_upgrade_is_current_after_an_update() {
     let out = w.update(1);
     w.accept(1, &out);
     assert!(current(&w));
+}
+
+/// One capability more than it needs doesn't stand in for the one it lacks.
+#[test]
+fn a_leaf_that_lists_another_capability_is_not_current() {
+    let mut w = World::of(&["a"]);
+    let mut other = client("b", &Arc::new(FakeClock::default()));
+    let mut listed = capabilities_of_0_2_0().extensions().to_vec();
+    listed.push(ExtensionType::Unknown(0xF0A5));
+    other.capabilities = Capabilities::builder()
+        .ciphersuites(vec![CS])
+        .extensions(listed)
+        .credentials(vec![CredentialType::Basic])
+        .build();
+    w.join(other);
+    w.cs[1].list_as_now_for_testing();
+    assert!(!w.gs[1].own_leaf(&w.cs[1]).unwrap().is_current);
 }
 
 /// The most one can take: nobody else has renewed a leaf, so the path is
