@@ -8,6 +8,10 @@ use rusqlite::{Connection, ErrorCode};
 
 use crate::provider::{StoreFaults, drop_cached_pages};
 
+/// The name of [`check`], for [`StoreFaults::fail`].
+#[doc(hidden)]
+pub const READ_CHECK: &str = "core.read_check";
+
 /// Whether what was read on `conn` can be relied on. A page that can't be
 /// decrypted comes as zeros. `SQLite` notices that for a page of a table or an
 /// index, but not for one that continues a long value: the value is wrong in
@@ -33,8 +37,13 @@ use crate::provider::{StoreFaults, drop_cached_pages};
 ///
 /// The connection has broken: nothing read on it since the last check counts.
 pub fn check(conn: &Connection, faults: &StoreFaults) -> rusqlite::Result<()> {
-    let read = drop_cached_pages(conn)
-        .and_then(|()| conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())));
+    let read = faults.injected(READ_CHECK).map_or_else(
+        || {
+            drop_cached_pages(conn)?;
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        },
+        Err,
+    );
     match read {
         Err(e)
             if matches!(
