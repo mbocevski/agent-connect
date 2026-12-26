@@ -26,6 +26,7 @@ class OneByOne:
     commit of its own was refused: every one of them wins an epoch from it."""
 
     def __init__(self, node: Node) -> None:
+        self.node = node
         self.on = True
         self.lost = 0
         self.frames: list[Frame] = []
@@ -43,7 +44,9 @@ class OneByOne:
         out = [frame]
         while self.frames:
             out.append(self.frames.pop(0))
-            if out[-1]["env"]["kind"] == "commit":
+            env = out[-1]["env"]
+            # The relay sends one again that the node has, if its ack was cut off.
+            if env["kind"] == "commit" and env["epoch"] >= self.node.epoch(env["group_id"]):
                 break
         self.on = bool(self.frames)
         return out
@@ -109,11 +112,12 @@ async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
     assert status(gone, gid) == "active"
 
 
+@pytest.mark.parametrize("minutes", [9, 15])
 async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
-    group: GroupFixture, advance: Advance
+    group: GroupFixture, advance: Advance, minutes: int
 ) -> None:
-    """The removal loses an epoch, and then its relay is gone for longer than
-    ten minutes: those don't use up the time it has."""
+    """The removal loses an epoch, and then the node is off for most of the ten
+    minutes or longer: that doesn't use up the time it has."""
     (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
@@ -128,7 +132,7 @@ async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
     await a.stop()
     a.proxy.client_filters.remove(cut_off)
     queue.frames.clear()  # the relay sends them again
-    await advance(900)
+    await advance(minutes * 60)
     await a.restart()
     await advance_until(
         advance,
@@ -137,3 +141,37 @@ async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
     )
     assert not events(a, gid, "removal_failed", "commit_failed")
     assert status(gone, gid) == "removed"
+
+
+async def test_a_link_cut_after_each_lost_epoch_doesnt_keep_a_removal_going(
+    group: GroupFixture,
+    advance: Advance,
+    partition: Callable[[Node], Awaitable[None]],
+    heal: Callable[[Node], Awaitable[None]],
+) -> None:
+    """Each cut is long enough for new minutes, which begin three times only."""
+    (a, gone, other), gid = await group(3)
+    await a.idle()
+    queue = OneByOne(a)
+    await commit_often(other, gid, advance, 2 * COMMITS)
+    before, cuts = a.epoch(gid), 0
+
+    def one_a_link(frame: Frame) -> list[Frame]:
+        is_commit = (frame.get("env") or {}).get("kind") == "commit"
+        return [] if is_commit and queue.lost > cuts else [frame]
+
+    a.proxy.client_filters.append(one_a_link)
+    await a.remove_member(gid, gone.me)
+    while not events(a, gid, "removal_failed"):
+        lost = cuts + 1
+        await advance_until(advance, 1, lambda lost=lost: a.epoch(gid) == before + lost)
+        assert queue.lost == lost
+        await partition(a)
+        queue.frames.clear()  # the relay sends them again
+        await advance(300)
+        cuts += 1
+        await heal(a)
+        assert cuts < COMMITS * 2, "it goes on"
+    (told,) = events(a, gid, "removal_failed")
+    assert told["data"]["still_member"] is True
+    assert status(gone, gid) == "active"

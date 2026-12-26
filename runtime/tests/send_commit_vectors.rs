@@ -914,8 +914,9 @@ fn a_persons_change_outlasts_more_commits_than_it_has_tries() {
         ("present", false),
         ("drop_roles", false),
     ] {
-        let mut payload = format!(r#"{{"intent": {{"type": "{kind}", "request_id": "r1"}}}}"#);
-        for (now, goes_on) in [(1000, person), (1599, person), (1600, false)] {
+        let mut payload =
+            format!(r#"{{"intent": {{"type": "{kind}", "request_id": "r1"}}, "outrun_times": 2}}"#);
+        for (now, goes_on) in [(1000, person), (1059, person), (1659, false)] {
             let case = outrun_case(&payload, &lost, now);
             let host = plain_host(&case);
             let want = if goes_on {
@@ -939,13 +940,13 @@ fn the_ten_minutes_of_a_change_begin_again_after_an_outage() {
     let tries = |payload: &str| loads(payload).get("outrun_tries").map(pyjson::dumps);
     for (now, counted) in [
         (1000, None),
-        (1599, None),
-        // Lost ten minutes after the last one, not after the first.
-        (2199, None),
-        (2798, None),
-        (3398, None),
-        (3997, None),
-        (4597, Some("1")),
+        (1059, None),
+        // A minute without one: they begin again.
+        (1119, None),
+        (2000, None),
+        (2059, None),
+        (2599, None),
+        (2600, Some("1")),
         (9000, Some("2")),
     ] {
         let case = outrun_case(&payload, &one, now);

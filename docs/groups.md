@@ -113,8 +113,10 @@ and so it does with every change that you make. During the first 10 minutes,
 an epoch lost to a commit that your daemon has checked and merged isn't counted.
 After that, or if the relay refuses the commit and no other one comes, the change
 fails after 8 tries, with `commit_failed`. A restart doesn't begin the 10 minutes
-again. An outage does: if no epoch was lost for 10 minutes, the next one begins them
-again, three times in all.
+again. An outage does: if no epoch was lost for a minute, the next one begins them
+again, three times in all. So lost epochs can hold a change up for 30 minutes
+and 8 tries. The time in which the daemon is offline or the relay doesn't take the
+commit comes on top.
 
 A relay can withhold the owner's commit altogether, and then neither the
 identity nor its role goes. It can also pass the commit on and tell your

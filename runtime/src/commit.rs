@@ -66,6 +66,9 @@ const OUTRUN_SINCE: &str = "outrun_since";
 const OUTRUN_LAST: &str = "outrun_last";
 /// In a person's change: how often [`OUTRUN_SECS`] have begun.
 const OUTRUN_TIMES: &str = "outrun_times";
+/// After how long without a lost epoch they begin again: an outage doesn't use
+/// them up.
+const OUTRUN_PAUSE_SECS: i64 = 60;
 /// How often they may begin. With no limit, a relay and a member could keep a
 /// change going without an end, one epoch at a time.
 const MAX_OUTRUN_TIMES: i64 = 3;
@@ -921,8 +924,8 @@ enum Settled {
 /// Another member's commit, which the core checked and merged, won the epoch
 /// of the row's commit. Whether that isn't one of the row's tries: for
 /// [`OUTRUN_SECS`] after the first one, for a change that a person makes. They
-/// begin again if none was lost for as long, as in an outage, but only
-/// [`MAX_OUTRUN_TIMES`] in all. The payload holds the count, so that a restart
+/// begin again if none was lost for [`OUTRUN_PAUSE_SECS`], as in an outage, but
+/// only [`MAX_OUTRUN_TIMES`] in all. The payload holds the count, so that a restart
 /// doesn't begin it again.
 fn outrun(payload: &mut Json, now: i64) -> bool {
     let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
@@ -932,7 +935,8 @@ fn outrun(payload: &mut Json, now: i64) -> bool {
     let held = |key| payload.get(key).and_then(number);
     let (mut since, last) = (held(OUTRUN_SINCE), held(OUTRUN_LAST));
     let times = held(OUTRUN_TIMES).unwrap_or(0);
-    if last.is_some_and(|last| now.saturating_sub(last) >= OUTRUN_SECS) && times < MAX_OUTRUN_TIMES
+    if last.is_some_and(|last| now.saturating_sub(last) >= OUTRUN_PAUSE_SECS)
+        && times < MAX_OUTRUN_TIMES
     {
         since = None;
     }
