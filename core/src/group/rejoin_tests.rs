@@ -541,3 +541,25 @@ fn a_message_of_the_group_that_isnt_recorded_yet_is_no_join() {
     let joined = w.join(&older, "older", Some(&w.rejoin())).unwrap();
     assert!(joined.value.epoch() < w.ga.epoch());
 }
+
+/// A rejoin starts over: no key of the state it replaced is left, whether or
+/// not the keys are still kept. If they are, the first epoch is the one it
+/// joined in.
+#[test]
+fn a_rejoin_leaves_no_resync_key_of_the_state_it_replaced() {
+    for keeps in [true, false] {
+        let mut w = out_of_sync();
+        let first = |w: &World| keys::first(w.b.store(), &w.gid).unwrap();
+        let epochs = |w: &World| Vec::from_iter(keys::epochs(w.b.store(), &w.gid).unwrap());
+        let old = ResyncKey::new(&w.b.rng().array().unwrap());
+        keys::enter(w.b.store(), &w.gid, w.stale, &old).unwrap();
+        assert_eq!((first(&w), epochs(&w)), (Some(w.stale), vec![w.stale]));
+        w.b.keep_epoch_keys_for_testing(keeps);
+        let back = invite(&w.a, &mut w.ga, &w.b, "g");
+        let joined = w.join(&back, "k", Some(&w.rejoin())).unwrap().value;
+        let now = joined.epoch();
+        assert!(now > w.stale);
+        let kept = keeps.then_some(now);
+        assert_eq!((first(&w), epochs(&w)), (kept, Vec::from_iter(kept)));
+    }
+}

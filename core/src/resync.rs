@@ -10,6 +10,7 @@
 //! the request has expired is for the member that answers: neither is checked
 //! here.
 
+pub(crate) mod keys;
 pub mod seal;
 
 use std::fmt;

@@ -191,6 +191,8 @@ pub(crate) mod sealed {
         fn get_record(&self, key: &[u8]) -> crate::Result<Option<Vec<u8>>>;
         /// Writes (`Some`) or deletes (`None`) one of `core`'s records.
         fn put_record(&self, key: &[u8], value: Option<&[u8]>) -> crate::Result<()>;
+        /// The keys from `first` to `last`, both included, of `core`'s records.
+        fn record_keys(&self, first: &[u8], last: &[u8]) -> crate::Result<Vec<Vec<u8>>>;
         /// Opens a (nested) transaction over everything in the store.
         fn begin(&self) -> crate::Result<()>;
         /// Commits the innermost open transaction.
@@ -645,6 +647,12 @@ impl sealed::Backend for MemoryStore {
             None => records.remove(key),
         };
         Ok(())
+    }
+
+    fn record_keys(&self, first: &[u8], last: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let records = locked(&self.records)?;
+        let within = |k: &&Vec<u8>| (first..=last).contains(&k.as_slice());
+        Ok(records.keys().filter(within).cloned().collect())
     }
 
     fn begin(&self) -> Result<()> {
@@ -2468,6 +2476,13 @@ impl sealed::Backend for SqliteStore {
             None => conn.execute("DELETE FROM agentconnect_records WHERE key = ?1", (key,)),
         })
         .map(drop)
+    }
+
+    fn record_keys(&self, first: &[u8], last: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.conn()
+            .prepare_cached("SELECT key FROM agentconnect_records WHERE key BETWEEN ?1 AND ?2")
+            .and_then(|mut stmt| stmt.query_map((first, last), |r| r.get(0))?.collect())
+            .map_err(|e| self.failed(e))
     }
 }
 

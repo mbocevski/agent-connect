@@ -2909,6 +2909,13 @@ divides `epoch`, and that of epoch 0 for as long as it is in the group. It
 deletes the others, and all of them when it leaves, is removed or deletes the
 group. No request is sealed or opened with any other key.
 
+An instance stores the key of an epoch in the same step in which it enters the
+epoch, whatever the other leaves list. A group that it was in before it began to
+keep keys starts with the epoch it is in. If it joins the group again by an
+invite it starts over: the keys from before go, and its first epoch is the one
+it joined in. The reference implementation can do this, but has it switched off
+until an instance can come back with these keys.
+
 The `ct` of a request's envelope, with all integers big-endian:
 
 ```text

@@ -48,6 +48,8 @@ use crate::policy::{
 };
 use crate::provider::{Provider, Store, StoreFaults};
 use crate::records::{self, OwnCommits, PendingRecord, PreviousMembers, wire_hash};
+use crate::resync::keys;
+use crate::resync::seal::{ResyncKey, epochs_to_name};
 use crate::rng::Rng;
 use crate::sas::{self, Participant, Sas, SasNonce};
 use crate::sealed::EpochKey;
@@ -58,6 +60,9 @@ use crate::succession::{SuccessionVote, SuccessionVotes, VOTES_LABEL, open_votes
 pub(crate) const OWN_LEAVE_PENDING: &str = "this instance's own leave is pending";
 /// A JoinRequest from a mailbox other than the one it names (SPEC §6.2 step 3).
 pub(crate) const SENDER_MISMATCH: &str = "sender is not the request's mailbox_id";
+
+/// The MLS exporter label of an epoch's re-sync key (SPEC §9.6).
+const RESYNC_LABEL: &str = "agentconnect/v0/resync";
 
 /// How many other identities have to be heard before an old leaf key goes,
 /// if the policy sets no number (`freshness.identities`).
@@ -73,6 +78,10 @@ pub struct Client<S: Store> {
     /// Whether old leaf keys are kept. Off, since nothing can use them before
     /// leaves list the capability to re-sync (ADR-014).
     keeps_leaf_keys: bool,
+    /// Whether the re-sync key of each epoch is kept. Off until an instance can
+    /// come back with them (ADR-014). It doesn't depend on what other leaves
+    /// list, unlike the one above.
+    keeps_epoch_keys: bool,
     /// What this instance's leaves list.
     capabilities: Capabilities,
 }
@@ -406,6 +415,7 @@ impl<S: Store> Client<S> {
             clock,
             failpoints: Failpoints::default(),
             keeps_leaf_keys: false,
+            keeps_epoch_keys: false,
             capabilities: capabilities(),
         })
     }
@@ -438,6 +448,12 @@ impl<S: Store> Client<S> {
     #[cfg(test)]
     pub(crate) fn keep_leaf_keys_for_testing(&mut self, on: bool) {
         self.keeps_leaf_keys = on;
+    }
+
+    /// Switches the keeping of each epoch's re-sync key. **Tests only.**
+    #[cfg(test)]
+    pub(crate) fn keep_epoch_keys_for_testing(&mut self, on: bool) {
+        self.keeps_epoch_keys = on;
     }
 
     /// This client's failpoints. **Tests only** (see [`crate::failpoint`]).
@@ -657,8 +673,10 @@ impl<S: Store> Client<S> {
             .with_group_context_extensions(extensions)
             .build(&self.provider, &self.signer(), self.credential())
             .map_err(mls)?;
+        let group = Group::of(mls);
+        group.enter_epoch(self)?;
         tx.commit()?;
-        Ok(Group::of(mls))
+        Ok(group)
     }
 
     /// Loads a group from storage.
@@ -1525,6 +1543,7 @@ impl<S: Store> Client<S> {
                 return Err(e);
             }
             records::save_welcome_sender(self.provider.records(), gid.as_slice(), &inviter)?;
+            group.enter_epoch(self)?;
             Ok(group)
         })
     }
@@ -3916,7 +3935,7 @@ impl Group {
                 .collect(),
         };
         let epoch = self.epoch();
-        let previous = self.snapshot()?;
+        let previous = self.before_merge(client)?;
         let signer = client.signer();
         let b = self
             .mls
@@ -4146,8 +4165,13 @@ impl Group {
         }
     }
 
-    /// The current epoch's members, taken just before a merge.
-    fn snapshot(&self) -> Result<PreviousMembers> {
+    /// What has to be taken before a merge ends the epoch: the epoch's
+    /// members. Its re-sync key is kept here if it isn't yet: a group stored
+    /// without these keys begins with the epoch it is in.
+    fn before_merge<S: Store>(&self, client: &Client<S>) -> Result<PreviousMembers> {
+        if !keys::holds(client.provider.records(), self.group_id(), self.epoch())? {
+            self.enter_epoch(client)?;
+        }
         Ok(PreviousMembers {
             epoch: self.epoch(),
             members: self.members()?,
@@ -4163,7 +4187,59 @@ impl Group {
         inspection: &Inspection,
     ) -> Result<()> {
         previous.save(client.provider.records(), self.group_id())?;
-        records::mark_key_packages_used(client.provider.records(), &inspection.added_refs)
+        records::mark_key_packages_used(client.provider.records(), &inspection.added_refs)?;
+        self.enter_epoch(client)
+    }
+
+    /// The re-sync key of the current epoch, from the group itself.
+    fn derive_resync_key<S: Store>(&self, client: &Client<S>) -> Result<ResyncKey> {
+        self.epoch_key(client, RESYNC_LABEL).map(ResyncKey::of)
+    }
+
+    /// Keeps the current epoch's re-sync key, if they are kept. Deletes all of
+    /// them once this instance is no longer a member, kept or not.
+    fn enter_epoch<S: Store>(&self, client: &Client<S>) -> Result<()> {
+        let store = client.provider.records();
+        if !self.mls.is_active() {
+            return keys::delete(store, self.group_id());
+        }
+        if !client.keeps_epoch_keys {
+            return Ok(());
+        }
+        let key = self.derive_resync_key(client)?;
+        keys::enter(store, self.group_id(), self.epoch(), &key)
+    }
+
+    /// The re-sync key of `epoch` (SPEC §9.6): that of the current epoch is
+    /// derived from the group, an earlier one is there if it is kept.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`], or an MLS error once this instance is no member.
+    pub fn resync_key<S: Store>(
+        &self,
+        client: &Client<S>,
+        epoch: u64,
+    ) -> Result<Option<ResyncKey>> {
+        if epoch == self.epoch() {
+            return self.derive_resync_key(client).map(Some);
+        }
+        keys::get(client.provider.records(), self.group_id(), epoch)
+    }
+
+    /// The epochs to seal a request to come back for, newest first
+    /// ([`epochs_to_name`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`].
+    pub fn resync_epochs<S: Store>(&self, client: &Client<S>) -> Result<Vec<u64>> {
+        let (store, epoch) = (client.provider.records(), self.epoch());
+        let first = keys::first(store, self.group_id())?.unwrap_or(epoch);
+        let held = keys::epochs(store, self.group_id())?;
+        Ok(epochs_to_name(first, epoch, |e| {
+            e == epoch || held.contains(&e)
+        }))
     }
 
     /// The sender of an application message, resolved in the epoch the
@@ -4195,7 +4271,7 @@ impl Group {
         };
         let inspection = self.inspect_commit(client, staged, self.mls.own_leaf_index(), &aad)?;
         let sent = pending.map(|p| p.hash);
-        let previous = self.snapshot()?;
+        let previous = self.before_merge(client)?;
         let renews = client.keeps_leaf_keys && staged.update_path_leaf_node().is_some();
         let replaced = renews
             .then(|| leaf_keys::current(&client.provider, &self.mls))
@@ -4393,7 +4469,7 @@ impl Group {
                 let had_pending = self.has_pending_commit();
                 let inspection = self.inspect_commit(client, &staged, committer, &aad)?;
                 let self_removed = staged.self_removed();
-                let previous = self.snapshot()?;
+                let previous = self.before_merge(client)?;
                 let kept = self.leaf_keys_after(client, &inspection.committer, msg_epoch)?;
                 self.mls
                     .merge_staged_commit(&client.provider, *staged)
@@ -4484,6 +4560,8 @@ mod refused_join_tests;
 mod rejoin_tests;
 #[cfg(all(test, feature = "sqlite", unix))]
 mod reopen_tests;
+#[cfg(test)]
+mod resync_key_tests;
 #[cfg(test)]
 mod sas_grind_tests;
 #[cfg(all(test, feature = "sqlite"))]

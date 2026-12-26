@@ -38,6 +38,7 @@ fn open(id: &Identity, label: &str, store: SqliteStore, clock: &Arc<FakeClock>) 
     let rng = Rng::for_test(&format!("leaf-key-{label}-client"));
     let mut c = Client::new(store, rng, instance, clock.clone()).unwrap();
     c.keep_leaf_keys_for_testing(true);
+    c.keep_epoch_keys_for_testing(true);
     c
 }
 

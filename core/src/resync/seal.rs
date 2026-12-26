@@ -33,7 +33,7 @@ pub const MAX_EPOCHS: usize = 48;
 pub const SIZES: [usize; 2] = [8 * 1024, 24 * 1024];
 /// How many epochs a key is kept, times the largest power of two that
 /// divides its epoch.
-const KEPT_EPOCHS: u64 = 4096;
+pub(super) const KEPT_EPOCHS: u64 = 4096;
 
 /// The key of one epoch, `MLS-Exporter("agentconnect/v0/resync", group_id,
 /// 32)`. It opens re-sync requests, and no message.
@@ -45,6 +45,14 @@ impl ResyncKey {
     #[must_use]
     pub fn new(bytes: &[u8; 32]) -> Self {
         Self(EpochKey::new(bytes))
+    }
+
+    pub(crate) fn of(key: EpochKey) -> Self {
+        Self(key)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
     }
 }
 
