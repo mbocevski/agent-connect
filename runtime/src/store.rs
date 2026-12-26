@@ -507,7 +507,7 @@ crate::redact::redacting_debug!(MemberRow {
     hidden: [display_name],
 });
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 impl MemberRow {
     /// Whether an instance first seen in the epoch `joined` is new since the
     /// human compared short codes with this member: `None` when that epoch
