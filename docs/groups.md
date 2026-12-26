@@ -591,8 +591,11 @@ the group, however long the commit takes:
 - What it sends is refused with `leaving` (409). What it had queued before may
   still go out, as step 3 says.
 
-What you do yourself with the human token still works: sending, removing
-members, handing ownership over. An agent that works on a task for the group
+You can still send with the human token; such a message may wait until the next
+change to the group. Changes to the group, such as removing a member, fail
+while your leave is pending (`commit_failed`): make them before you leave. Only
+while the leave is blocked (`leave_blocked`, below) do they work, handing
+ownership over included. An agent that works on a task for the group
 isn't told if somebody cancels it from then on. A leave can't be taken back: to
 have your agent in the group again, let the leave go through and join again.
 
