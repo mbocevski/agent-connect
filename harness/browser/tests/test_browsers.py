@@ -20,6 +20,7 @@ import re
 import shutil
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import suppress
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,7 +42,7 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <script type="module">
 import init, * as wasm from "./agentconnect_runtime_wasm.js";
-import { HELP, Supervisor } from "./supervisor.js";
+import { HELP, OPEN_MS, Supervisor } from "./supervisor.js";
 window.HELP = HELP;
 await init();
 window.call = async (name, ...args) => {
@@ -113,14 +114,15 @@ window.scanOpfs = async (marker) => {
   return { bytes, found };
 };
 // The member `main`, kept running by the shipped supervisor. `told` is all it
-// said, with its delays cut short so that a test needn't wait for them.
+// said, with its delays cut short so that a test needn't wait for them. Its
+// limit for opening stays.
 window.supervise = (settings) => {
   window.told = [];
   window.member = new Supervisor({
     start: () => new Worker("./member.js", { type: "module" }),
     open: (call) => call("memberOpen", "main", settings, false),
     tell: (state) => window.told.push(state),
-    time: { after: (ms, f) => setTimeout(f, 20) },
+    time: { after: (ms, f) => setTimeout(f, ms === OPEN_MS ? ms : 20) },
   });
 };
 window.supervised = (name, ...args) => window.member.call(name, ...args).then(
@@ -1183,6 +1185,42 @@ async def test_a_damaged_page_loses_no_message_and_gives_no_wrong_one(
     assert ended > 0, "no page was needed"
 
 
+def webkit_workers() -> set[int]:
+    """The threads of WebKit's workers in the browser this process started."""
+    parents: dict[int, int] = {}
+    for proc in Path("/proc").glob("[0-9]*"):
+        with suppress(OSError):
+            parents[int(proc.name)] = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
+    threads = set()
+    for pid in parents:
+        up = pid
+        while up in parents and up != os.getpid():
+            up = parents[up]
+        if up != os.getpid():
+            continue
+        for task in Path(f"/proc/{pid}/task").glob("*"):
+            with suppress(OSError):
+                if (task / "comm").read_text().strip() == "WebCore: Worker":
+                    threads.add(int(task.name))
+    return threads
+
+
+async def lock_holders(page: Page) -> list[str]:
+    """Who has the lock on the member's databases."""
+    return await page.evaluate("""async () => (await navigator.locks.query()).held
+      .filter((l) => l.name === "agentconnect-storage").map((l) => l.clientId)""")
+
+
+async def wait_gone(thread_of: set[int], left: int) -> set[int]:
+    """Those of `thread_of` still there, once at most `left` are, or after 5 s:
+    an endless loop is there for good."""
+    for _ in range(50):
+        if len(thread_of & webkit_workers()) <= left:
+            break
+        await asyncio.sleep(0.1)
+    return thread_of & webkit_workers()
+
+
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize("told", [True, False], ids=["told", "silent"])
 @pytest.mark.parametrize("calls", [True, False], ids=["calls-out", "module-only"])
@@ -1194,26 +1232,47 @@ async def test_a_worker_that_hangs_is_gone_before_the_next_one_opens(
     and the next one gets the files, with everything in them, at its first
     start: it isn't told that someone else has them.
 
-    WebKit can't end a loop that never leaves the module. There the next ones
+    WebKit may not end a loop that never leaves the module. There the next ones
     never open beside it, the help names what works, and once the browser was
-    restarted the member goes on with everything it had. If this fails because
+    restarted the member goes on with everything it had. A worker that says it
+    ended is sometimes ended before its loop begins: then the next one opens,
+    and the old one's thread has to be gone. If the silent one fails because
     WebKit ends such a worker now, the limit can go from the help (`held`),
     from ADR-011 and from here."""
     page = browser.page
     main, other, group = await in_a_group(page, listed_relay)
     path = f"/v0/groups/{group}/messages"
-    await page.evaluate(
-        "(how) => { window.hung = window.supervised('memberHang', ...how); }", [told, calls]
-    )
+    holder, threads = await lock_holders(page), webkit_workers()
+    assert len(holder) == 1
+    async with page.expect_console_message(lambda m: "hangs from here on" in m.text):
+        await page.evaluate(
+            "(how) => { window.hung = window.supervised('memberHang', ...how); }", [told, calls]
+        )
     if not told:
+        # In its loop by now: it says nothing more.
         await page.wait_for_timeout(500)
         await page.evaluate("() => window.member.restart()")
     assert await page.evaluate("() => window.hung") == [False, "interrupted"]
-    if browser.engine == "webkit" and not calls:
-        held = "() => window.told.filter((t) => t.why === 'held').length >= 2"
-        await page.wait_for_function(held, timeout=60_000)
+    stuck = browser.engine == "webkit" and not calls
+    if stuck:
+        assert len(threads) == 2, "the member's worker and the other's"
+        settled = """() => {
+          const count = (is) => window.told.filter(is).length;
+          return count((t) => t.why === "held") >= 2 || count((t) => t.state === "running") >= 2;
+        }"""
+        try:
+            await page.wait_for_function(settled, timeout=60_000)
+        finally:
+            # Which case it is, should this fail: two at once, one that was
+            # ended after all, or one that got no answer.
+            print("told", await page.evaluate("() => window.told"))
+            print("lock", holder, "then", await lock_holders(page))
+            print("threads", threads, "then", webkit_workers())
         states = await page.evaluate("() => window.told.map((t) => t.state)")
-        assert states.count("running") == 1, "never two at once"
+        stuck = states.count("running") == 1
+    if stuck:
+        assert await lock_holders(page) == holder, "still the old one's"
+        assert threads <= webkit_workers()
         ends = (["panicked"] if told else []) + ["held", "held"]
         assert (await main.ends())[: len(ends)] == ends
         assert "close the browser completely" in await page.evaluate("() => window.HELP.held")
@@ -1226,8 +1285,14 @@ async def test_a_worker_that_hangs_is_gone_before_the_next_one_opens(
         await other.done("POST", "/v0/invites/accept", {"url": url})
         await joined(main, group, other)
     else:
+        assert told or calls or browser.engine != "webkit", "it was in its loop"
         await main.running()
         assert await main.ends() == (["panicked"] if told else [])
+        now = await lock_holders(page)
+        assert len(now) == 1
+        assert now != holder, "the new one's"
+        if browser.engine == "webkit":
+            assert len(await wait_gone(threads, 1)) == 1, "two at once"
     await main.done("POST", path, {"text": "text 1"})
     assert await texts(other, 1) == ["text 1"]
 

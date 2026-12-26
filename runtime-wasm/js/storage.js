@@ -6,27 +6,34 @@
 // The lock `name`, waiting up to `waitMs` for it: a function that lets it
 // go, or null if someone else still holds it then. A worker the page ended
 // while it was busy can keep its locks a moment longer (Chromium), so a new
-// owner waits briefly rather than taking a live owner for one.
+// owner waits briefly rather than taking a live owner for one. The wait ends
+// here even if the browser never answers the request.
 export async function storageLock(name, waitMs) {
   let release;
   const held = new Promise((resolve) => {
     release = resolve;
   });
+  const tooLate = new AbortController();
+  let timer;
   try {
-    await new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        // One that is granted all the same is let go at once.
+        release();
+        resolve(null);
+        tooLate.abort();
+      }, waitMs);
       navigator.locks
-        .request(name, { signal: AbortSignal.timeout(waitMs) }, () => {
-          resolve();
+        .request(name, { signal: tooLate.signal }, () => {
+          resolve(release);
           // Held while this promise is pending.
           return held;
         })
         .catch(reject);
     });
-  } catch (e) {
-    if (e?.name === "TimeoutError" || e?.name === "AbortError") return null;
-    throw e;
+  } finally {
+    clearTimeout(timer);
   }
-  return release;
 }
 
 // Whether the origin's storage is persistent (not evicted under pressure).
