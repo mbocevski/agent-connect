@@ -1,6 +1,8 @@
 //! The key updates that the node makes by itself, with a second real member
 //! whose commits take epochs from them.
 
+use serde_json::json;
+
 use super::tests::{accepted, refused, row_and_group};
 use super::*;
 use crate::commit::BENIGN;
@@ -332,4 +334,39 @@ async fn an_overdue_key_is_logged_once() {
     check(&w);
     check(&w);
     assert_eq!(logged(), 1);
+}
+
+/// The group's details show the key's age, and why it isn't renewed.
+#[tokio::test]
+async fn the_details_show_the_age_of_the_key() {
+    let mut w = admin().await;
+    let details = |w: &World| {
+        let details = w.node.transact(None, |t| renewal::details(t, &w.id));
+        Value::from(&details.unwrap())
+    };
+    let shown = |at: Option<i64>, overdue: bool, paused: Option<&str>| json!({"renewed_at": at, "overdue": overdue, "paused": paused});
+    let now = w.node.now_secs();
+    assert_eq!(details(&w), shown(Some(now), false, None));
+    change(&w, |r| r.renewed_at = None);
+    assert_eq!(details(&w), shown(None, false, None));
+    let old = now - OVERDUE_SECS;
+    change(&w, |r| r.renewed_at = Some(old));
+    assert_eq!(details(&w), shown(Some(old), true, None));
+    // Renewed, and not looked at since.
+    change(&w, |r| r.leaf = "another".into());
+    assert_eq!(details(&w), shown(Some(now), false, None));
+
+    // The owner with `succession` set, whose key is overdue all the same.
+    let mut policy = w.theirs.policy().unwrap();
+    policy.admins = vec![std::mem::replace(&mut policy.owner, w.node.me())];
+    policy.succession = Some(agentconnect_core::policy::Succession { quorum: 1 });
+    let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    check(&w);
+    change(&w, |r| r.renewed_at = Some(old));
+    assert_eq!(details(&w), shown(Some(old), true, Some("succession")));
+
+    write(&w.node, "UPDATE groups SET status = 'left'");
+    assert_eq!(details(&w), Value::Null);
 }

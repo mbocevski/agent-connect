@@ -15,7 +15,7 @@ use crate::inbound::Failure;
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
-use crate::store::{groups, kv, outbox};
+use crate::store::{GroupRow, groups, kv, outbox};
 
 /// What is stored for the group.
 ///
@@ -64,6 +64,43 @@ fn refused_commit(tx: &dyn Tx, group_id: &str) -> Result<String, StorageError> {
     })
 }
 
+/// What the core says of the group: [`View::busy`] is only its part of it, and
+/// the refused commit has no name yet.
+fn look<T: Transport + 'static, M: Timer + 'static>(
+    host: &GroupsHost<'_, '_, T, M>,
+    me: &str,
+    group: &GroupRow,
+) -> Result<View, GroupError> {
+    host.with_group(&group.group_id, |g, c| {
+        let (leaf, policy) = (g.own_leaf(c)?, g.policy()?);
+        let role = policy.role_of(me);
+        let refused = g.pending_refused(c)?;
+        Ok(View {
+            leaf: agentconnect_core::encoding::hex(&leaf.key),
+            lists_resync: leaf.lists_resync,
+            in_charge: role != Role::Member,
+            presence: role == Role::Owner && policy.succession.is_some(),
+            alone: g.members()?.len() == 1,
+            last_own_commit_at: group.last_own_commit_at,
+            busy: g.has_pending_proposals() || (g.has_pending_commit() && !refused),
+            kept_keys: leaf.kept_keys,
+            refused: refused.then(|| Refused {
+                commit: String::new(),
+                key_kept: leaf.keeps_keys,
+            }),
+        })
+    })
+}
+
+/// The group, unless it isn't active any more or is out of sync.
+fn current<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<Option<GroupRow>, Failure> {
+    let group = t.stored(|tx| groups::get(tx, group_id))?;
+    Ok(group.filter(|g| g.status == "active" && !g.out_of_sync))
+}
+
 /// How the group is now, as the rules want to know it. The short-code runs are
 /// asked last and only when an update is due: a run puts one off for a limited
 /// time, which starts with the first question.
@@ -72,38 +109,13 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
     group_id: &str,
     stored: Option<&Renewal>,
 ) -> Result<Option<View>, Failure> {
-    let Some(group) = t.stored(|tx| groups::get(tx, group_id))? else {
+    // Asked again: the timer listed it before.
+    let Some(group) = current(t, group_id)? else {
         return Ok(None);
     };
-    if group.status != "active" || group.out_of_sync {
-        // Since the timer listed it.
-        return Ok(None);
-    }
     let host = GroupsHost::new(t);
     let failed = |e: GroupError| host.failure(group_id, e);
-    let me = t.node.me();
-    let now = t.now_secs();
-    let mut view = host
-        .with_group(group_id, |g, c| {
-            let (leaf, policy) = (g.own_leaf(c)?, g.policy()?);
-            let role = policy.role_of(&me);
-            let refused = g.pending_refused(c)?;
-            Ok(View {
-                leaf: agentconnect_core::encoding::hex(&leaf.key),
-                lists_resync: leaf.lists_resync,
-                in_charge: role != Role::Member,
-                presence: role == Role::Owner && policy.succession.is_some(),
-                alone: g.members()?.len() == 1,
-                last_own_commit_at: group.last_own_commit_at,
-                busy: g.has_pending_proposals() || (g.has_pending_commit() && !refused),
-                kept_keys: leaf.kept_keys,
-                refused: refused.then(|| Refused {
-                    commit: String::new(),
-                    key_kept: leaf.keeps_keys,
-                }),
-            })
-        })
-        .map_err(failed)?;
+    let mut view = look(&host, &t.node.me(), &group).map_err(failed)?;
     if let Some(refused) = &mut view.refused {
         refused.commit = t.stored(|tx| refused_commit(tx, group_id))?;
     }
@@ -111,9 +123,40 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
         || !t.node.link_drained()
         || leaving(&host, group_id).map_err(failed)?
         || t.stored(|tx| queued(tx, group_id))?;
-    let due = stored.is_some_and(|r| r.leaf == view.leaf && r.due <= now);
+    let due = stored.is_some_and(|r| r.leaf == view.leaf && r.due <= t.now_secs());
     view.busy = view.busy || (due && t.node.sas_defer(t, group_id)?);
     Ok(Some(view))
+}
+
+/// The instance's own key in the group's details: when it came, whether that is
+/// too long ago, and why it isn't renewed daily. `null` before the first look,
+/// and in a group that isn't active or is out of sync.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(super) fn details<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<Json, Failure> {
+    let (Some(group), Some(stored)) = (current(t, group_id)?, t.stored(|tx| load(tx, group_id))?)
+    else {
+        return Ok(Json::Null);
+    };
+    let host = GroupsHost::new(t);
+    let view = look(&host, &t.node.me(), &group).map_err(|e| host.failure(group_id, e))?;
+    // A key that came since the last look is new.
+    let same = stored.leaf == view.leaf;
+    let renewed_at = if same {
+        stored.renewed_at
+    } else {
+        Some(group.last_own_commit_at)
+    };
+    Ok(json_object! {
+        "renewed_at": renewed_at.map_or(Json::Null, |at| Json::Number(at.into())),
+        "overdue": same && stored.overdue(&view, t.now_secs()),
+        "paused": view.paused().map_or(Json::Null, |p| Json::from(p.name())),
+    })
 }
 
 /// Queue an update if one is due and nothing is in the way; when to look again.

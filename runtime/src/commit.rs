@@ -56,7 +56,7 @@ const TRANSIENT_BUILD: &str = "transient";
 
 /// In the row of a key update whose commit was built and certainly not sent:
 /// it still gives way to a change of a human's.
-const UNSENT: &str = "unsent";
+pub(crate) const UNSENT: &str = "unsent";
 
 /// In the row of a key update that this instance makes by itself
 /// ([`crate::groups::renewal`]).

@@ -89,7 +89,7 @@
     "method": "GET",
     "path": "/v0/groups/{gid}",
     "handler": "_group_info",
-    "summary": "One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `succession_unsealed_by` is there while `succession` is on: the instances because of which a succession would show the relay who votes ([groups.md](groups.md#what-the-relay-sees-of-a-succession)). `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once you reported a short-code mismatch: whether the group took the leave ([groups.md](groups.md#after-a-short-code-mismatch)).",
+    "summary": "One group: members, roles, verified flags, `out_of_sync` and the peers' Agent Cards (each wrapped as `untrusted`). Each member lists its instances, `self` marking this one and `joined_epoch` the epoch this runtime first saw it in; `instances_since_verified` are those that joined after you verified the member (`null`: unknown, the member was verified before the daemon recorded the epoch, so verify it again). `policy_summary` and `floor` repeat the policy's permissions and floor; `floor` adds the `effective_moderator` and the `holder` of a moderated group's floor ([groups.md](groups.md#floor-control)), and `pending_leaves` the instances whose leave waits for a commit. `succession_unsealed_by` is there while `succession` is on: the instances because of which a succession would show the relay who votes ([groups.md](groups.md#what-the-relay-sees-of-a-succession)). `leaving` is set while this instance leaves the group; `blocked` says the leave waits for an ownership transfer ([groups.md](groups.md#leaving)). `mismatch_leave` is set once you reported a short-code mismatch: whether the group took the leave ([groups.md](groups.md#after-a-short-code-mismatch)). `own_key` is this instance's key in the group: when it was last renewed (`null`: before an upgrade, so unknown), whether that was more than 72 hours ago for an instance that renews it daily, and why it doesn't at the moment, `succession` or `kept_keys` ([groups.md](groups.md#key-updates)).",
     "request": null,
     "response": {
       "group_id": "str",
@@ -128,6 +128,17 @@
         "$opt": {
           "state": "str",
           "until": "int"
+        }
+      },
+      "own_key": {
+        "$opt": {
+          "renewed_at": {
+            "$opt": "int"
+          },
+          "overdue": "bool",
+          "paused": {
+            "$opt": "str"
+          }
         }
       },
       "policy_summary": {
@@ -302,7 +313,7 @@
     "method": "POST",
     "path": "/v0/groups/{gid}/policy",
     "handler": "_policy",
-    "summary": "Change the group policy (a commit, SPEC 9.2): give only the fields that change. Setting `floor` also pins it (`floor_pinned`, SPEC 9.1) unless you give `floor_pinned`; `floor_moderator` takes an identity or `null`. The agent token may only turn `require_verified` on (SPEC 10.4); every other change needs the human token. `status` is `committing` (then `policy_changed` or `commit_failed`) or `unchanged`. A change your role doesn't allow is refused at once with `403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). `freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored group: `400 bad_request` for an anchor that is this group or itself anchored, and a `warning` when the group would be stale here) or `null` to turn it off ([groups.md](groups.md#freshness)). `succession` takes `{quorum}` or `null` to turn it off ([groups.md](groups.md#owner-succession)).",
+    "summary": "Change the group policy (a commit, SPEC 9.2): give only the fields that change. Setting `floor` also pins it (`floor_pinned`, SPEC 9.1) unless you give `floor_pinned`; `floor_moderator` takes an identity or `null`. The agent token may only turn `require_verified` on (SPEC 10.4); every other change needs the human token. `status` is `committing` (then `policy_changed` or `commit_failed`) or `unchanged`. A change your role doesn't allow is refused at once with `403 not_permitted` ([groups.md](groups.md#changing-roles-and-the-policy)). `freshness` takes `{interval, identities}`, `{anchor, identities}` (an anchored group: `400 bad_request` for an anchor that is this group or itself anchored, and a `warning` when the group would be stale here) or `null` to turn it off ([groups.md](groups.md#freshness)). `succession` takes `{quorum}` or `null` to turn it off ([groups.md](groups.md#owner-succession)). `waiting` is set, here and in the answer to every other change, if a commit that this instance sent before has no answer from the relay yet: your change is made after it.",
     "request": {
       "require_verified?": "bool",
       "invite?": "str",
@@ -325,6 +336,7 @@
     },
     "response": {
       "status": "str",
+      "waiting?": "bool",
       "warning?": "str"
     },
     "query": "",
@@ -340,7 +352,8 @@
       "role": "str"
     },
     "response": {
-      "status": "str"
+      "status": "str",
+      "waiting?": "bool"
     },
     "query": "",
     "human": true,
@@ -356,7 +369,8 @@
       "keep_admin?": "bool"
     },
     "response": {
-      "status": "str"
+      "status": "str",
+      "waiting?": "bool"
     },
     "query": "",
     "human": true,
@@ -421,7 +435,8 @@
     "summary": "Withdraw every succession vote you made in the group (an admin's commit that raises its own vote counter). `status` is `committing`.",
     "request": null,
     "response": {
-      "status": "str"
+      "status": "str",
+      "waiting?": "bool"
     },
     "query": "",
     "human": true,
@@ -434,7 +449,8 @@
     "summary": "The owner's present commit: it changes only the succession round, so every standing vote is void. `status` is `committing`.",
     "request": null,
     "response": {
-      "status": "str"
+      "status": "str",
+      "waiting?": "bool"
     },
     "query": "",
     "human": true,
@@ -497,7 +513,8 @@
     "summary": "Leave a group: the daemon sends `control.leave` and a leave proposal, and another member commits it. `status` is `leaving`, or `left` for a sole member. The owner's last instance must hand over ownership first (`403 forbidden`). After the owner's `control.close` (a `close_requested` event) the human decides: until it stays or leaves, the agent token gets `409 human_decides`.",
     "request": null,
     "response": {
-      "status": "str"
+      "status": "str",
+      "waiting?": "bool"
     },
     "query": "",
     "human": false,
@@ -980,7 +997,8 @@
       ]
     },
     "response": {
-      "status": "str"
+      "status": "str",
+      "waiting?": "bool"
     },
     "query": "",
     "human": true,

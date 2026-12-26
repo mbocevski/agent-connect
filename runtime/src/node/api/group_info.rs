@@ -462,6 +462,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 unsealed_by: None,
             }
         };
+        let own_key = crate::node::renewal::details(t, group_id).map_err(|f| corrupt(&f.reason))?;
         let floor = {
             let mut host = FloorHost::new(t);
             register::view(&mut host, group_id, &policy, active)
@@ -494,6 +495,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("trust_state".into(), trust),
             ("leaving".into(), leaving),
             ("mismatch_leave".into(), mismatch_leave),
+            ("own_key".into(), own_key),
             ("policy_summary".into(), summary),
             ("floor".into(), floor),
             ("pending_leaves".into(), core.pending_leaves),

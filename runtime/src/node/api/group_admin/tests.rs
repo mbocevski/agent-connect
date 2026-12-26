@@ -524,6 +524,12 @@ async fn a_member_starts_its_leave_once_and_the_owner_hands_over_first() {
         "leaving"
     );
     assert_eq!(outbox_kinds(&node), kinds, "nothing new");
+
+    let sent = crate::pyjson::loads(br#"{"intent": {"type": "update"}, "env": {}}"#, 8).unwrap();
+    node.stored(|tx| outbox::enqueue(tx, "commit", Some(&group), &sent, 0).map(drop))
+        .unwrap();
+    let waits = json!({"status": "leaving", "waiting": true});
+    assert_eq!(Value::from(&node.leave(&human, &group).unwrap()), waits);
 }
 
 /// A send path's seam is the route's (`501 not_ported`); any other failure
@@ -685,5 +691,70 @@ async fn a_leave_whose_flags_cant_be_written_is_internal_and_undone() {
         let refused = node.leave(&human, &group).unwrap_err();
         assert_eq!(refused.status, 500, "{refused_key}");
         assert_eq!(outbox_kinds(&node), kinds, "{refused_key}: nothing queued");
+    }
+}
+
+/// A change that has to wait for the relay's answer to an earlier commit says
+/// so. One that is queued behind a commit that wasn't sent, or that changes
+/// nothing, doesn't.
+#[tokio::test]
+async fn a_change_behind_an_unanswered_commit_says_that_it_waits() {
+    let sent = r#"{"intent": {"type": "update"}, "env": {}}"#;
+    let cases = [
+        (sent, true),
+        (r#"{"intent": {"type": "update"}}"#, false),
+        (
+            r#"{"intent": {"type": "update"}, "env": {}, "unsent": true}"#,
+            false,
+        ),
+        (
+            r#"{"intent": {"type": "add"}, "env": {}, "confirmed": true}"#,
+            false,
+        ),
+    ];
+    let proof = HumanDigest::for_tests(TOKEN);
+    let admitted = || proof.admit(TOKEN).unwrap();
+    for (row, waits) in cases {
+        let (_dir, node, group) = node();
+        let peer = core_peer(&node, &group);
+        let queue = |state: &str| {
+            let row = crate::pyjson::loads(row.as_bytes(), 8).unwrap();
+            node.stored(|tx| {
+                let seq = outbox::enqueue(tx, "commit", Some(&group), &row, 0)?;
+                outbox::update(tx, seq, None, Some(state))
+            })
+            .unwrap();
+        };
+        let expected = |status: &str| {
+            let mut answer = json!({"status": status});
+            if waits {
+                answer["waiting"] = json!(true);
+            }
+            answer
+        };
+        queue(outbox::REFUSED);
+        let policy = |on: bool| {
+            let change = body(&json!({"floor_pinned": on}));
+            let human = Caller::Human(admitted());
+            Value::from(&node.change_policy(&human, &group, &change).unwrap())
+        };
+        assert_eq!(policy(true), json!({"status": "committing"}), "refused");
+        queue("queued");
+        assert_eq!(policy(true), expected("committing"), "{row}");
+        assert_eq!(policy(false), json!({"status": "unchanged"}));
+        let role = body(&json!({"role": "admin"}));
+        let role = node.set_role(&admitted(), &group, &peer, &role).unwrap();
+        assert_eq!(Value::from(&role), expected("committing"), "{row}");
+        let owner = body(&json!({"identity": peer}));
+        let owner = node
+            .transfer_ownership(&admitted(), &group, &owner)
+            .unwrap();
+        assert_eq!(Value::from(&owner), expected("committing"), "{row}");
+        let removed = node.remove_member(&admitted(), &group, &peer, &body(&json!({})));
+        assert_eq!(
+            Value::from(&removed.unwrap()),
+            expected("removing"),
+            "{row}"
+        );
     }
 }

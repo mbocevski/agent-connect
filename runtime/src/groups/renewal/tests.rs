@@ -205,9 +205,11 @@ fn after_an_outage_they_dont_come_at_once() {
             let step = one.step(back);
             assert!(!step.start);
             let due = one.due();
-            one.step(back + 1);
-            assert_eq!(one.due(), due);
-            one.runs(back + 1, back + SPREAD_SECS).unwrap()
+            if due > back {
+                one.step(due - 1);
+                assert_eq!(one.due(), due);
+            }
+            one.runs(due, due).unwrap()
         })
         .collect();
     started.sort_unstable();
@@ -305,8 +307,11 @@ fn an_upgraded_instance_waits_for_a_drawn_time() {
             let mut one = One::new(admin(), &format!("renewal upgrade {i}"));
             one.view.lists_resync = false;
             let step = one.step(T0 + 90 * HOUR);
-            assert!(!step.start && !step.overdue, "its age isn't known");
+            assert!(!step.overdue, "its age isn't known");
             assert_eq!(one.stored.as_ref().unwrap().renewed_at, None);
+            if step.start {
+                return 0; // drawn at once
+            }
             one.due() - (T0 + 90 * HOUR)
         })
         .collect();

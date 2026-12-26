@@ -1324,7 +1324,8 @@ once doesn't commit at once. The owner's instances leave it out while
 `succession` is set, because each of their commits voids the votes
 ([Owner succession](#owner-succession)). A renewal that fails is tried again
 and raises no event. If the key hasn't been renewed for 72 hours, the log says
-so (`own_key_overdue`).
+so (`own_key_overdue`), and `agentconnect groups show` marks the key as overdue.
+It also names a reason that keeps the renewals from being made.
 
 After an upgrade, a daemon that has learned something the group's other members
 need to know of renews its key once in each group, within an hour. This holds
@@ -1332,7 +1333,8 @@ for every member.
 
 A change that you make, or a leave, goes ahead of such a renewal. Only one that
 may already have been sent isn't dropped: your change then waits for the
-relay's answer to it.
+relay's answer to it. The answer to your change says so (`waiting`), and
+`change_waiting` follows if it takes more than 10 minutes.
 
 ## Freshness
 

@@ -132,6 +132,11 @@ impl View {
         !self.alone && !self.presence && (self.in_charge || !self.lists_resync)
     }
 
+    /// Whether the age of its leaf matters.
+    fn watched(&self) -> bool {
+        self.renews() || self.paused().is_some()
+    }
+
     /// Why it doesn't, if there is a reason to name.
     #[must_use]
     pub fn paused(&self) -> Option<Paused> {
@@ -213,10 +218,11 @@ impl Renewal {
         self.spread = true;
     }
 
-    /// Whether the leaf has been the same for too long.
+    /// Whether the leaf of an instance that is to renew it, or would if it
+    /// weren't paused, has been the same for too long.
     #[must_use]
-    pub fn overdue(&self, now: i64) -> bool {
-        now - self.renewed_at.unwrap_or(self.seen_at) >= OVERDUE_SECS
+    pub fn overdue(&self, view: &View, now: i64) -> bool {
+        view.watched() && now - self.renewed_at.unwrap_or(self.seen_at) >= OVERDUE_SECS
     }
 
     /// Notes the refused commit that is pending now; until when it holds an
@@ -251,7 +257,7 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, draw: Draw<'_>) -> S
     };
     // Whatever else is in the way: its time runs from the refusal.
     let hold = r.hold(view.refused.as_ref(), now);
-    if !view.renews() {
+    if !view.watched() {
         return Step {
             renewal: r,
             start: false,
@@ -259,13 +265,16 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, draw: Draw<'_>) -> S
             overdue: false,
         };
     }
-    let is_overdue = r.overdue(now);
+    let is_overdue = r.overdue(view, now);
     let overdue = is_overdue && !r.told;
     r.told = is_overdue;
     let tell = (!r.told).then(|| r.renewed_at.unwrap_or(r.seen_at) + OVERDUE_SECS);
     let (start, next) = if now < r.due {
         (false, Some(r.due))
-    } else if view.kept_keys >= KEPT_KEYS || matches!(hold, Hold::Settled) {
+    } else if view.paused().is_some()
+        || view.kept_keys >= KEPT_KEYS
+        || matches!(hold, Hold::Settled)
+    {
         (false, None)
     } else if let Hold::Until(until) = hold {
         (false, Some(until))
