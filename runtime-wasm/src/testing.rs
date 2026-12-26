@@ -281,23 +281,18 @@ pub struct TestMember {
 #[wasm_bindgen]
 impl TestMember {
     /// Open member `name` with `settings`, asking for the human's handle or
-    /// not, with a test's human or without, and with a keystore that takes
-    /// invites' and joins' secrets (`joins`) or the shipped one's rule.
+    /// not, and with a test's human or without.
     pub async fn open(
         name: String,
         settings: String,
         human: bool,
         test_human: bool,
-        joins: bool,
     ) -> Result<TestMember, JsError> {
         use agentconnect_runtime::api_server::router::Router;
         use agentconnect_runtime::node::Options;
         use agentconnect_runtime::tokens::Presented;
 
         let keys = Arc::new(BrowserKeyStore::open_in(&name, true).await.map_err(js)?);
-        if joins {
-            keys.allow_joins();
-        }
         let host = BrowserHost::new(keys);
         let settings: Map<String, Value> = serde_json::from_str(&settings).map_err(js)?;
         let token = test_human
@@ -554,6 +549,44 @@ pub async fn keystore_flush_race(name: String, in_memory: bool) -> Result<String
         "kept_newer": kept_newer,
     })
     .to_string())
+}
+
+/// A keystore closed while a flush of its own is writing: the flush fails,
+/// and every secret that was durable is still there. `{failed, kept}`.
+#[wasm_bindgen(js_name = keystoreCloseDuringFlush)]
+pub async fn keystore_close_during_flush(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let names = ["db_key_first", "db_key_second", "identity", "invite/a"];
+    let keys = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let mut secret = [0u8; 32];
+    for _ in 0..2 {
+        // Made durable, then all changed again.
+        keys.flush().await.map_err(js)?;
+        getrandom::fill(&mut secret).map_err(js)?;
+        for n in names {
+            keys.put(n, &secret).map_err(js)?;
+        }
+    }
+    let durable = keys.durable();
+    // It runs until it waits on WebCrypto for the first secret.
+    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&JsValue::NULL))
+        .await
+        .map_err(|_| JsError::new("a resolved promise"))?;
+    keys.close();
+    let failed = durable.await.is_err();
+    let again = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let mut kept = Vec::new();
+    for n in names {
+        if again.get(n).map_err(js)?.is_some() {
+            kept.push(n);
+        }
+    }
+    Ok(json!({"failed": failed, "kept": kept}).to_string())
 }
 
 /// The host refuses to connect while the keystore has unflushed writes, and

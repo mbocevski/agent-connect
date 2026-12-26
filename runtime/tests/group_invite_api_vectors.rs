@@ -356,6 +356,11 @@ impl InviteApiHost for Host<'_> {
         }))
     }
 
+    fn secrets_durable(&self) -> BoxFuture<'_, Result<(), GroupError>> {
+        // As a native keystore's: durable once kept.
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn put_secret(&self, name: &str, secret: &[u8]) -> Result<(), GroupError> {
         self.step()?;
         self.call(format!("put_secret:{name}:{}", secret.len()));

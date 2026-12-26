@@ -6,7 +6,9 @@
 //! keystore unwraps every secret when it opens ([`BrowserKeyStore::open`]),
 //! keeps them in this module's memory in [`Zeroizing`] buffers, answers from
 //! there, and writes behind: a change is durable once
-//! [`BrowserKeyStore::flush`] has returned. Until then the keystore has
+//! [`BrowserKeyStore::flush`] has returned, or [`KeyStore::durable`], which
+//! a running node waits for before it tells anyone of an invite or a join.
+//! A secret that is deleted leaves IndexedDB soon after. Until a flush the keystore has
 //! unflushed writes, and the browser host ([`crate::host::BrowserHost`])
 //! refuses to connect or open storage: a database key that never reached
 //! IndexedDB would make the database unreadable.
@@ -29,10 +31,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentconnect_runtime::platform::{KeyStore, KeyStoreError};
+use agentconnect_runtime::send::BoxFuture;
 use js_sys::{Array, Function, Reflect, Uint8Array};
+use tokio::sync::oneshot;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
@@ -86,12 +90,20 @@ async fn call(target: &JsValue, method: &str, args: &[JsValue]) -> Result<JsValu
 }
 
 /// The entries a browser member keeps: its agent identity, its instance and
-/// the database keys. Never a human's `IK` (ADR-011 §7), and no invite's or
-/// join's secret either: the node would use one before it is durable, and a
-/// tab that ends in between would lose it. So a browser member neither
-/// invites nor joins yet.
+/// the database keys, and the secrets of its invites and joins. Never a
+/// human's `IK` (ADR-011 §7).
 fn kept(name: &str) -> bool {
-    matches!(name, "identity" | "instance") || name.starts_with("db_key")
+    matches!(name, "identity" | "instance")
+        || ["db_key", "invite/", "join/"]
+            .iter()
+            .any(|kind| name.starts_with(kind))
+}
+
+fn check(name: &str) -> Result<(), KeyStoreError> {
+    if kept(name) {
+        return Ok(());
+    }
+    Err(backend(format!("a browser member keeps no {name:?}")))
 }
 
 /// SPEC §12, the browser member: the module trusts `crypto.getRandomValues`
@@ -134,35 +146,100 @@ struct State {
     /// that raced a later change leaves the name dirty.
     dirty: BTreeMap<String, u64>,
     closed: bool,
-    /// A test's: it takes invites' and joins' secrets too.
-    #[cfg(feature = "testing")]
-    joins: bool,
-}
-
-impl State {
-    fn keeps(&self, name: &str) -> Result<(), KeyStoreError> {
-        #[cfg(feature = "testing")]
-        if self.joins && (name.starts_with("invite/") || name.starts_with("join/")) {
-            return Ok(());
-        }
-        if kept(name) {
-            Ok(())
-        } else {
-            Err(backend(format!("a browser member keeps no {name:?}")))
-        }
-    }
 }
 
 /// The browser's [`KeyStore`]; see the module docs.
 pub struct BrowserKeyStore {
+    shared: Shared,
+}
+
+/// What a flush needs, also one that runs on its own.
+#[derive(Clone)]
+struct Shared {
     id: u64,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    /// Held by the flush that is writing: of two at once, the one with the
+    /// older value could otherwise write last.
+    writing: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open_state(&self) -> Result<MutexGuard<'_, State>, KeyStoreError> {
+        let state = self.lock();
+        if state.closed {
+            return Err(backend("the keystore is closed"));
+        }
+        Ok(state)
+    }
+
+    fn change(state: &mut State, name: &str) {
+        *state.dirty.entry(name.to_owned()).or_default() += 1;
+    }
+
+    /// See [`BrowserKeyStore::flush`].
+    async fn flush(&self) -> Result<(), KeyStoreError> {
+        let _writing = self.writing.lock().await;
+        let (records, key) = OPEN
+            .with(|o| {
+                o.borrow()
+                    .get(&self.id)
+                    .map(|h| (h.records.clone(), h.key.clone()))
+            })
+            .ok_or_else(|| backend("the keystore is closed"))?;
+        let dirty: Vec<(String, u64)> = self
+            .open_state()?
+            .dirty
+            .iter()
+            .map(|(n, v)| (n.clone(), *v))
+            .collect();
+        for (name, version) in dirty {
+            // Closed meanwhile, it holds nothing: that deletes no record.
+            let value = self.open_state()?.secrets.get(&name).cloned();
+            if let Some(value) = value {
+                // A copy for WebCrypto, which overwrites it once used.
+                let plain = Uint8Array::from(value.as_slice());
+                let wrapped: Array = ks_wrap(&key, &name, &plain)
+                    .await
+                    .map_err(|e| js_failure(&e))?
+                    .dyn_into()
+                    .map_err(|e| js_failure(&e))?;
+                call(
+                    &records,
+                    "putRecord",
+                    &[name.clone().into(), wrapped.get(0), wrapped.get(1)],
+                )
+                .await?;
+            } else {
+                call(&records, "deleteRecord", &[name.clone().into()]).await?;
+            }
+            let mut state = self.lock();
+            if state.dirty.get(&name) == Some(&version) {
+                state.dirty.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush on its own, whoever waits for it: the seam's futures are
+    /// `Send`, and a browser's objects aren't.
+    fn flush_soon(&self) -> oneshot::Receiver<Result<(), KeyStoreError>> {
+        let (tx, rx) = oneshot::channel();
+        let shared = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = tx.send(shared.flush().await);
+        });
+        rx
+    }
 }
 
 impl std::fmt::Debug for BrowserKeyStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Names only, never a secret.
-        let names: Vec<String> = self.lock().secrets.keys().cloned().collect();
+        let names: Vec<String> = self.shared.lock().secrets.keys().cloned().collect();
         f.debug_struct("BrowserKeyStore")
             .field("names", &names)
             .finish()
@@ -237,34 +314,21 @@ impl BrowserKeyStore {
         });
         OPEN.with(|o| o.borrow_mut().insert(id, Handles { records, key }));
         Ok(Self {
-            id,
-            state: Mutex::new(State {
-                secrets,
-                ..State::default()
-            }),
+            shared: Shared {
+                id,
+                state: Arc::new(Mutex::new(State {
+                    secrets,
+                    ..State::default()
+                })),
+                writing: Arc::default(),
+            },
         })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn open_state(&self) -> Result<MutexGuard<'_, State>, KeyStoreError> {
-        let state = self.lock();
-        if state.closed {
-            return Err(backend("the keystore is closed"));
-        }
-        Ok(state)
-    }
-
-    fn change(state: &mut State, name: &str) {
-        *state.dirty.entry(name.to_owned()).or_default() += 1;
     }
 
     /// Whether a change hasn't reached IndexedDB yet.
     #[must_use]
     pub fn has_unflushed_writes(&self) -> bool {
-        !self.lock().dirty.is_empty()
+        !self.shared.lock().dirty.is_empty()
     }
 
     /// Make every change durable: each changed secret is wrapped again and
@@ -276,67 +340,24 @@ impl BrowserKeyStore {
     /// [`KeyStoreError::Backend`] if a write failed; what wasn't written
     /// stays unflushed.
     pub async fn flush(&self) -> Result<(), KeyStoreError> {
-        let (records, key) = OPEN
-            .with(|o| {
-                o.borrow()
-                    .get(&self.id)
-                    .map(|h| (h.records.clone(), h.key.clone()))
-            })
-            .ok_or_else(|| backend("the keystore is closed"))?;
-        let dirty: Vec<(String, u64)> = self
-            .open_state()?
-            .dirty
-            .iter()
-            .map(|(n, v)| (n.clone(), *v))
-            .collect();
-        for (name, version) in dirty {
-            let value = self.lock().secrets.get(&name).cloned();
-            if let Some(value) = value {
-                // A copy for WebCrypto, which overwrites it once used.
-                let plain = Uint8Array::from(value.as_slice());
-                let wrapped: Array = ks_wrap(&key, &name, &plain)
-                    .await
-                    .map_err(|e| js_failure(&e))?
-                    .dyn_into()
-                    .map_err(|e| js_failure(&e))?;
-                call(
-                    &records,
-                    "putRecord",
-                    &[name.clone().into(), wrapped.get(0), wrapped.get(1)],
-                )
-                .await?;
-            } else {
-                call(&records, "deleteRecord", &[name.clone().into()]).await?;
-            }
-            let mut state = self.lock();
-            if state.dirty.get(&name) == Some(&version) {
-                state.dirty.remove(&name);
-            }
-        }
-        Ok(())
+        self.shared.flush().await
     }
 
     /// Zeroize every secret and forget the browser objects; nothing works
     /// after this. Flush first: unflushed changes are dropped.
     pub fn close(&self) {
-        let mut state = self.lock();
+        let mut state = self.shared.lock();
         state.secrets.clear();
         state.dirty.clear();
         state.closed = true;
-        OPEN.with(|o| o.borrow_mut().remove(&self.id));
-    }
-
-    /// Take invites' and joins' secrets from now on, durable or not.
-    #[cfg(feature = "testing")]
-    pub(crate) fn allow_joins(&self) {
-        self.lock().joins = true;
+        OPEN.with(|o| o.borrow_mut().remove(&self.shared.id));
     }
 
     #[cfg(feature = "testing")]
     pub(crate) fn handles(&self) -> Option<(JsValue, JsValue)> {
         OPEN.with(|o| {
             o.borrow()
-                .get(&self.id)
+                .get(&self.shared.id)
                 .map(|h| (h.records.clone(), h.key.clone()))
         })
     }
@@ -358,38 +379,50 @@ impl Drop for BrowserKeyStore {
 
 impl KeyStore for BrowserKeyStore {
     fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
-        Ok(self.open_state()?.secrets.get(name).cloned())
+        Ok(self.shared.open_state()?.secrets.get(name).cloned())
     }
 
     fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
-        let mut state = self.open_state()?;
-        state.keeps(name)?;
+        check(name)?;
+        let mut state = self.shared.open_state()?;
         state
             .secrets
             .insert(name.to_owned(), Zeroizing::new(secret.to_vec()));
-        Self::change(&mut state, name);
+        Shared::change(&mut state, name);
         Ok(())
     }
 
     fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
-        let mut state = self.open_state()?;
-        state.keeps(name)?;
+        check(name)?;
+        let mut state = self.shared.open_state()?;
         if state.secrets.contains_key(name) {
             return Ok(false);
         }
         state
             .secrets
             .insert(name.to_owned(), Zeroizing::new(secret.to_vec()));
-        Self::change(&mut state, name);
+        Shared::change(&mut state, name);
         Ok(true)
     }
 
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
-        let mut state = self.open_state()?;
+        let mut state = self.shared.open_state()?;
         let had = state.secrets.remove(name).is_some();
         if had {
-            Self::change(&mut state, name);
+            Shared::change(&mut state, name);
+            // A failure leaves it to the next flush.
+            drop(self.shared.flush_soon());
         }
         Ok(had)
+    }
+
+    fn durable(&self) -> BoxFuture<'_, Result<(), KeyStoreError>> {
+        // Started now: what was changed before this call is in it.
+        let flushed = self.shared.flush_soon();
+        Box::pin(async {
+            flushed
+                .await
+                .unwrap_or_else(|_| Err(backend("a flush was cut off")))
+        })
     }
 }

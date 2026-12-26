@@ -146,6 +146,13 @@ pub trait InviteApiHost: InviteRevokeHost {
     /// The keystore's.
     fn put_secret(&self, name: &str, secret: &[u8]) -> Result<(), GroupError>;
 
+    /// Wait until the secrets kept so far are durable (`KeyStore::durable`).
+    ///
+    /// # Errors
+    ///
+    /// The keystore's: one may not be, so nothing may be sent that needs it.
+    fn secrets_durable(&self) -> BoxFuture<'_, Result<(), GroupError>>;
+
     /// Mark an invite as being registered in this run, or no longer
     /// (`_registering`).
     fn set_registering(&self, invite_id: &str, registering: bool);
@@ -673,6 +680,9 @@ async fn create<H: InviteApiHost + ?Sized>(
         or_introduced: new.or_introduced,
     })?;
     host.put_secret(&format!("invite/{invite_id}"), invite.secret().secret())?;
+    // The relay and the caller hear of an invite only once its secret can't
+    // be lost with the process.
+    host.secrets_durable().await?;
     let ended = register_invite(host, &meta, &invite_id, &new.group_id).await;
     registering.opened = ended.is_ok();
     drop(registering);
@@ -1079,6 +1089,10 @@ async fn accept<H: InviteApiHost + ?Sized>(
             &crate::pyjson::dumps(target),
         )?;
     }
+    // Nobody hears of the join before its secret can't be lost with the
+    // process. One that ends here leaves a join that never asked: it lapses
+    // with its invite, or is replaced when the invite is accepted again.
+    host.secrets_durable().await?;
     let msg_id = host.new_msg_id();
     let text = |s: &str| Json::String(s.to_owned());
     let env = Json::Object(vec![

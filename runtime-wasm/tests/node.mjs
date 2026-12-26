@@ -53,8 +53,8 @@ async function done(call) {
 }
 
 /** A member: `agent` and `human` call as the two handles do, `tester` as a test's human. */
-async function member(name, settings, { human = false, tester = false, joins = true } = {}) {
-  const made = await instance().TestMember.open(name, JSON.stringify(settings), human, tester, joins);
+async function member(name, settings, { human = false, tester = false } = {}) {
+  const made = await instance().TestMember.open(name, JSON.stringify(settings), human, tester);
   const through = (call) => async (method, path, body) => {
     const { status, body: said } = JSON.parse(await call(method, path, body ? JSON.stringify(body) : ""));
     return { ...said, http: status };
@@ -202,12 +202,6 @@ try {
   }
   const { group_id: group } = await done(alice.tester("POST", "/v0/groups", { name: "Ops" }));
   const { url } = await done(alice.tester("POST", `/v0/groups/${group}/invites`, {}));
-  // The shipped keystore takes no join's secret, as it couldn't make it
-  // durable first: the invite isn't accepted, and nobody asks to join.
-  const carol = await member("carol", relayed, { joins: false });
-  await until("connected", async () => (await carol.agent("GET", "/v0/status")).relay.connected);
-  assert.ok((await carol.agent("POST", "/v0/invites/accept", { url })).http >= 400);
-  await carol.made.stop();
   await done(bob.agent("POST", "/v0/invites/accept", { url }));
   const request = await until("the join request", async () => {
     const waiting = await alice.tester("GET", "/v0/approvals");

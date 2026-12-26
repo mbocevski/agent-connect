@@ -62,6 +62,12 @@ assert.match(refusals.human, /keeps no "human_identity"/);
 assert.equal(refusals.exportable, false);
 assert.match(refusals.after_close, /closed/);
 
+// A keystore closed while it writes loses nothing that was durable.
+assert.deepEqual(JSON.parse(await wasm.keystoreCloseDuringFlush(fresh(), true)), {
+  failed: true,
+  kept: ["db_key_first", "db_key_second", "identity", "invite/a"],
+});
+
 // A name changed while a flush writes it stays unflushed, and the next
 // flush writes the newer value.
 assert.deepEqual(JSON.parse(await wasm.keystoreFlushRace(fresh(), true)), {
