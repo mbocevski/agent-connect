@@ -13,7 +13,7 @@ use crate::delivery::{Adapter, Outcome};
 use crate::emit::Event;
 use crate::node::Node;
 use crate::node::delivery_queue::NodeStore;
-use crate::node::test_support::node_on;
+use crate::node::test_support::{node_on, without_instance_mark};
 use crate::platform::{
     FakeClock, ManualTimer, NativeTransport, SqlValue, Storage as _, StorageError, Tx,
 };
@@ -270,9 +270,9 @@ async fn the_hubs_keep_their_feeds_as_the_python_hub_does() {
             "purge" => json!(hub_of(step).purge().unwrap()),
             other => panic!("{label}: {other}"),
         };
-        assert_eq!(got, step["result"], "{label}");
+        assert_eq!(without_instance_mark(got), step["result"], "{label}");
         assert_eq!(
-            snapshot(&node, &hubs, &subs),
+            without_instance_mark(snapshot(&node, &hubs, &subs)),
             step["after"],
             "{label}: after"
         );

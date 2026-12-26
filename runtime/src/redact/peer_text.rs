@@ -125,6 +125,7 @@ fn what_a_member_calls_itself_is_hidden() {
     };
     hides(&format!("{row:?}"));
     let member = crate::deliver::Member {
+        new_since_verified: None,
         verified: true,
         display_name: Some(text()),
     };

@@ -507,6 +507,40 @@ crate::redact::redacting_debug!(MemberRow {
     hidden: [display_name],
 });
 
+#[cfg(feature = "native")]
+impl MemberRow {
+    /// Whether an instance first seen in the epoch `joined` is new since the
+    /// human compared short codes with this member: `None` when that epoch
+    /// wasn't recorded. Always `false` for a member that isn't verified: there
+    /// is nothing for the instance to be newer than.
+    pub(crate) fn new_since_verified(&self, joined: i64) -> Option<bool> {
+        if !self.verified {
+            return Some(false);
+        }
+        self.verified_epoch.map(|epoch| joined > epoch)
+    }
+
+    /// [`MemberRow::new_since_verified`] for the instance with this id. For a
+    /// verified member, one it doesn't have (any more), or whose first epoch
+    /// can't be read, is unknown (`None`), never known.
+    pub(crate) fn instance_new(&self, instance_id: &str) -> Option<bool> {
+        if !self.verified {
+            return Some(false);
+        }
+        let joined = self
+            .instances
+            .iter()
+            .filter(|i| i.get("instance_id").and_then(Value::as_str) == Some(instance_id))
+            .map(|i| {
+                i.get("joined_epoch")
+                    .map_or(Some(0), crate::groups::py_int_value)
+            });
+        // Two leaves never share an id; if they did, the newer one counts.
+        let latest = joined.collect::<Option<Vec<i64>>>()?.into_iter().max()?;
+        self.new_since_verified(latest)
+    }
+}
+
 /// The `members` table.
 pub mod members {
     use super::{MemberRow, StorageError, Tx, bad, flag, json, opt_int, opt_text, t, text};

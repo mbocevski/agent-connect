@@ -79,6 +79,15 @@ class GroupView:
     floor_holder: str | None = None
 
 
+def new_since_verified(sender: dict[str, Any]) -> bool | None:
+    """A payload's ``sender.new_since_verified``. ``None``, for not known, when
+    a runtime from before the field sent the message."""
+    if sender.get("verified") is not True:
+        return False
+    new = sender.get("new_since_verified")
+    return new if isinstance(new, bool) else None
+
+
 @dataclass(frozen=True)
 class Sender:
     """The authenticated sending instance."""
@@ -92,6 +101,10 @@ class Sender:
     trust: str = "unverified"
     #: For ``auto``: the anchor the rule rested on. Never the rule's name.
     anchor: str | None = None
+    #: Whether this instance joined after the human verified the identity: the
+    #: human has not confirmed it. ``None`` when that isn't known, ``False``
+    #: for an identity that isn't verified.
+    new_since_verified: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +147,7 @@ class Delivery:
                 bool(s["verified"]),
                 str(s.get("trust", "verified" if s["verified"] else "unverified")),
                 None if s.get("anchor") is None else str(s["anchor"]),
+                new_since_verified(s),
             ),
             to=[str(x) for x in d["to"]],
             addressed_to_me=bool(d["addressed_to_me"]),

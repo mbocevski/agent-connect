@@ -152,6 +152,9 @@ pub trait Making {
     ) -> Result<(), Failure>;
     /// Whether this instance's human verified the sender.
     fn verified(&self, identity: &str) -> bool;
+    /// Whether the sending instance joined after the human verified the
+    /// sender (`None`: unknown). `false` for a sender that isn't verified.
+    fn new_since_verified(&self, identity: &str, instance: &str) -> Option<bool>;
     /// The sender's display name.
     fn display_name(&self, identity: &str) -> Option<String>;
     /// The sender's trust state and the anchor that connected it.
@@ -389,6 +392,11 @@ pub fn make<M: Making + ?Sized>(
                 ("verified".into(), Json::Bool(verified)),
                 ("trust".into(), s(&trust)),
                 ("anchor".into(), opt(anchor)),
+                (
+                    "new_since_verified".into(),
+                    m.new_since_verified(identity, instance)
+                        .map_or(Json::Null, Json::Bool),
+                ),
             ]),
         ),
         ("to".into(), Json::Array(to)),

@@ -168,15 +168,12 @@ fn listed_peer(tx: &dyn Tx, group_id: &str) -> Result<Option<ListedPeer>, Stop> 
 /// (`_since_verified`): none for a member not verified, and `null` for one
 /// verified by a daemon that didn't record the epoch.
 fn since_verified(member: &crate::store::MemberRow, instances: &[Json]) -> Result<Json, Stop> {
-    if !member.verified {
-        return Ok(Json::Array(Vec::new()));
-    }
-    let Some(epoch) = member.verified_epoch else {
+    if member.verified && member.verified_epoch.is_none() {
         return Ok(Json::Null);
-    };
+    }
     let mut newer = Vec::new();
     for i in instances {
-        if joined_epoch(i)? > epoch {
+        if member.new_since_verified(joined_epoch(i)?) == Some(true) {
             newer.push(match i.get("instance_id") {
                 Some(Json::String(s)) => s.clone(),
                 Some(other) => pyjson::dumps(other),

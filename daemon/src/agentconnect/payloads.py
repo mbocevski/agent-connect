@@ -5,7 +5,8 @@ One shape for both transports, so the SDK parses one thing. A message::
     {"event": "message" | "task_status" | "task_artifact" | "task_cancel" |
               "agent_card" | "control.<name>",
      "msg_id": ..., "group": {id, name, purpose, epoch, floor, floor_holder},
-     "sender": {identity, instance_id, display_name, verified},
+     "sender": {identity, instance_id, display_name, verified, trust, anchor,
+                new_since_verified},
      "to": [...], "addressed_to_me": bool, "scope": <group purpose>,
      "untrusted": true, "trust_state": {...},
      "origin": "agent" | "human", "hop": n, "reply_to": [...],
@@ -89,6 +90,7 @@ def message_payload(group: GroupView, delivery: Delivery) -> dict[str, Any]:
             "verified": sender.verified,
             "trust": sender.trust,
             "anchor": sender.anchor,
+            "new_since_verified": sender.new_since_verified,
         },
         "to": list(delivery.to),
         "addressed_to_me": delivery.addressed_to_me,

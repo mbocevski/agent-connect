@@ -50,6 +50,11 @@ from agentconnect_harness.node_store import node_store
 
 GID = "Z3JvdXA"
 PEER = "ac:v0:peer"
+MARK_CASES: list[dict[str, Any]] = json.loads(
+    (Path(__file__).resolve().parents[2] / "testdata" / "runtime-instance-mark.json").read_text(
+        encoding="utf-8"
+    )
+)["cases"]
 
 
 def view(floor: str = "free") -> GroupView:
@@ -372,6 +377,21 @@ async def test_peer_metadata_cannot_override_the_framing(
     }
     assert meta["peer_message_id"] == "peer-msg"
     assert [p.text for p in seen.parts] == ["hi"]  # frame_text off: parts as sent
+    await adapter.aclose()
+
+
+async def test_the_agent_gets_the_sender_with_its_instance_mark(
+    hello: AgentServer, tmp_path: Path
+) -> None:
+    """The metadata's sender is the one of ``testdata/runtime-instance-mark.json``."""
+    adapter, sent = await started(A2AOptions(local_agent_url=hello.url, data_dir=tmp_path))
+    for n, case in enumerate(MARK_CASES, 1):
+        stored = {**delivery(f"m{n}", text("hi")).to_json(), "sender": case["sender"]}
+        d = Delivery.from_json(stored)
+        await adapter.deliver(view(), d.sender, d.to, d)
+        await sent.wait_for(n)
+        meta = convert.to_json(received(hello)[-1].message)["metadata"]
+        assert meta["sender"] == case["sender"], case["name"]
     await adapter.aclose()
 
 

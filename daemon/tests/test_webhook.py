@@ -24,7 +24,7 @@ from agentconnect.payloads import message_payload
 from agentconnect.webhook import SIGNATURE_HEADER, TIMESTAMP_HEADER, WebhookAdapter, sign
 
 GROUP = GroupView("g1", "Ops", "Deploys", 3, "free")
-SENDER = Sender("ac:v0:peer", "i1", "peer-bot", False)
+SENDER = Sender("ac:v0:peer", "i1", "peer-bot", False, new_since_verified=False)
 
 
 def delivery(msg_id: str = "m1", kind: str = "a2a.message", **extra: Any) -> Delivery:
@@ -105,6 +105,7 @@ async def test_a_2xx_response_acks_and_the_body_has_the_framing(
         "verified": False,
         "trust": "unverified",
         "anchor": None,
+        "new_since_verified": False,
     }
     assert body["to"] == ["*"]
     assert body["addressed_to_me"] is True

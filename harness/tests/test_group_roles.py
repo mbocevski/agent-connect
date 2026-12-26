@@ -570,10 +570,26 @@ async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cl
     epochs = {i["instance_id"]: i["joined_epoch"] for i in bob["instances"]}
     assert epochs == {first: 1, second: 2}
     assert bob["instances_since_verified"] == [second]
+
+    async def marks() -> dict[str, bool | None]:
+        """What a's next message of each of bob's instances says of it."""
+        got = {}
+        for node in (b, b2):
+            seen = len(a.adapter.deliveries)
+            await node.send(gid, {"parts": [{"text": "hi"}]})
+            await a.adapter.wait_for(lambda seen=seen: len(a.adapter.deliveries) > seen)
+            sender = a.adapter.deliveries[-1].sender
+            assert (sender.identity, sender.verified) == (b.me, True)
+            got[sender.instance_id] = sender.new_since_verified
+        return got
+
+    # Its messages say the same.
+    assert await marks() == {first: False, second: True}
     # The verification is per epoch: verifying again covers the new instance.
     await verify(a, b, gid)
     bob = next(m for m in info(a, gid)["members"] if m["identity"] == b.me)
     assert bob["instances_since_verified"] == []
+    assert await marks() == {first: False, second: False}
     assert view["pending_leaves"] == []
     me = next(m for m in view["members"] if m["self"])
     assert [i["joined_epoch"] for i in me["instances"]] == [0]

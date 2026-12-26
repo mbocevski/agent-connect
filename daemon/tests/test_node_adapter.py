@@ -40,7 +40,9 @@ def _delivery(msg_id: str = "m1") -> Delivery:
         msg_id=msg_id,
         kind="a2a.message",
         body={"text": "hi"},
-        sender=Sender("ac:v0:peer", "00000000000000aa", "Peer", verified=False),
+        sender=Sender(
+            "ac:v0:peer", "00000000000000aa", "Peer", verified=False, new_since_verified=False
+        ),
         to=["*"],
         addressed_to_me=True,
         scope="Plan the offsite",

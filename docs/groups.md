@@ -339,6 +339,22 @@ member verified by a daemon from before this was recorded,
 `instances_since_verified` is `null` (unknown) and `groups show` says
 "unknown: verify again".
 
+Each message says the same of the instance that sent it, in
+`sender.new_since_verified`: in the local API, the MCP server's
+`agentconnect_wait`, webhooks and the event stream, the A2A adapter's metadata
+and the SDK (`msg.sender`).
+
+| `new_since_verified` | Meaning |
+|---|---|
+| `true` | This instance joined after you last verified its identity, so you have not confirmed it. Whoever holds the identity's key can add one. |
+| `false` | It was in the group when you verified the identity. Also `false` for an identity that isn't verified, where it says nothing: read `sender.verified` first. |
+| `null` | Not known: you verified the identity with a daemon from before this was recorded, the instance has left the group since, or the message comes from such an older daemon. |
+
+It is read when the message is handed to the agent, so comparing the codes
+again clears it for messages still waiting too. It changes nothing else:
+`verified`, `trust`, `trust_state`, `require_verified` and introductions go by
+the identity, as before.
+
 ## Comparing short codes
 
 The short code comes from a SAS run between two daemons (SPEC

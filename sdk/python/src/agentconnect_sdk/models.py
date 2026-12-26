@@ -76,6 +76,10 @@ class Sender:
     trust: str = "unverified"
     #: For ``auto``: what the rule rested on, such as ``pinned``.
     anchor: str | None = None
+    #: Whether this instance joined after your human verified the identity:
+    #: your human has not confirmed it. ``None`` when that isn't known,
+    #: ``False`` for an identity that isn't verified.
+    new_since_verified: bool | None = None
 
     @property
     def label(self) -> str:
@@ -266,6 +270,14 @@ def _trust(sender: dict[str, Any]) -> str:
     return "verified" if sender.get("verified") is True else "unverified"
 
 
+def _new_since_verified(sender: dict[str, Any]) -> bool | None:
+    """``None``, for not known, also from a daemon before the field."""
+    if sender.get("verified") is not True:
+        return False
+    new = sender.get("new_since_verified")
+    return new if isinstance(new, bool) else None
+
+
 def parse_payload(payload: Any) -> Message | Event:
     """Parse a webhook body or an SSE ``data:`` line.
 
@@ -287,6 +299,7 @@ def parse_payload(payload: Any) -> Message | Event:
                 s.get("verified") is True,
                 _trust(s),
                 s["anchor"] if isinstance(s.get("anchor"), str) else None,
+                _new_since_verified(s),
             ),
             to=_strings(d.get("to"), "to"),
             addressed_to_me=d.get("addressed_to_me") is True,
