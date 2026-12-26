@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agentconnect.limits import SENDER_PER_MINUTE
-from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.cluster import Cluster, Node, inbox_pending
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
@@ -37,12 +37,13 @@ def update(  # noqa: PLR0913, PLR0917
 
 
 async def handled(receiver: Node, sender: Node, msg_id: str) -> str | None:
+    """The state ``msg_id`` ends in at ``receiver``, once nothing waits there:
+    a message dropped as it arrives is decided before the ones accepted ahead
+    of it are done."""
     await sender.idle()
     mailbox = sender.mailbox
-    # Decided, and with its adapter done.
-    await receiver.wait(
-        lambda: receiver.inbox_state(mailbox, msg_id) not in {None, "received", "pending"}
-    )
+    await receiver.wait(lambda: receiver.inbox_state(mailbox, msg_id) is not None)
+    await receiver.wait(lambda: inbox_pending(receiver) == 0)
     return receiver.inbox_state(mailbox, msg_id)
 
 
