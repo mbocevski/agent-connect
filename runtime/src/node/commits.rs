@@ -1577,6 +1577,11 @@ mod tests {
     /// again, and its Welcome still to go. The row, and the joiner's invite
     /// expires at `expires_at`.
     fn added_joiner(node: &Memory, group: &str, expires_at: i64) -> i64 {
+        added_through(node, group, expires_at, false)
+    }
+
+    /// [`added_joiner`], its invite the human's replica one if `replica`.
+    fn added_through(node: &Memory, group: &str, expires_at: i64, replica: bool) -> i64 {
         let now = node.now_secs();
         let payload = pyjson::loads(
             br#"{"intent": {"type": "add", "request_id": "r1"}, "env": {"msg_id": "c1"},
@@ -1596,7 +1601,7 @@ mod tests {
                         expires_at,
                         max_uses: 1,
                         status: "open",
-                        replica: false,
+                        replica,
                         instance: None,
                         pinned_only: false,
                         no_fallback: false,
@@ -1623,6 +1628,44 @@ mod tests {
                 outbox::enqueue(tx, "commit", Some(group), &payload, now)
             })
             .unwrap()
+    }
+
+    /// Once a joiner through the human's replica invite is in a tier group,
+    /// the invite's use is queued as a frame that names no group: the human's
+    /// status counts it, the agent's doesn't.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_replica_invites_use_in_a_tier_group_isnt_the_agents_to_count() {
+        use crate::node::api::Caller;
+
+        let (_dir, node, group, mut peer) = connected().await;
+        for (tier, seen) in [(1, 0), (0, 1)] {
+            write(&node, &format!("UPDATE groups SET tier = {tier}"));
+            let seq = added_through(&node, &group, node.now_secs() + 3600, true);
+            let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+            assert_eq!(ran, Ok(Ran::Done));
+            assert_eq!(sent.len(), 1, "its Welcome: {sent:?}");
+            // What the outbox does with a row that is done.
+            write(&node, &format!("DELETE FROM outbox WHERE seq = {seq}"));
+            let queued = query(
+                &node,
+                "SELECT group_id, json_extract(payload, '$.frame.t'), \
+                 json_extract(payload, '$.frame.invite_id') FROM outbox WHERE state = 'queued'",
+            );
+            let text = |s: &str| SqlValue::Text(s.into());
+            assert_eq!(
+                queued,
+                [vec![SqlValue::Null, text("invite.consume"), text("i1")]]
+            );
+            let proof = crate::tokens::HumanDigest::for_tests("human token");
+            let human = proof.admit("human token").unwrap();
+            for (caller, want) in [(Caller::Agent, seen), (Caller::Human(human), 1)] {
+                let status = Value::from(&node.status(&caller).unwrap());
+                assert_eq!(status["outbox_queued"], want, "tier {tier}");
+            }
+            for table in ["outbox", "approvals", "invites"] {
+                write(&node, &format!("DELETE FROM {table}"));
+            }
+        }
     }
 
     /// A Welcome the relay refuses for now goes again as it was, under the

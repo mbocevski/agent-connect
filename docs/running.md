@@ -155,6 +155,9 @@ verified members and its waiting messages:
 1. If you move away from the MCP server, let a session read all waiting messages
    first: `agentconnect_wait` with `addressed_only` set to `false`, until it
    returns none. The daemon and the SDK don't deliver what is left in that queue.
+   If something is, the human hears of it once, when the new runtime starts
+   (`queue_unserved`), and `agentconnect status` shows how many wait and how
+   to read them.
    It stays there for a later MCP session.
 
 2. If you have pinned a group to adapters of the daemon, undo that with
