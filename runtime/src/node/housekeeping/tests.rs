@@ -1958,6 +1958,41 @@ async fn the_second_question_comes_when_it_counts() {
     node.stop().await;
 }
 
+/// The relay is asked last in the hourly round, as what its answer stores ends
+/// what there is to tell of a database that works again.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unusable_database_is_told_before_the_relay_is_asked() {
+    let clock = Arc::new(FakeClock::new(START));
+    let (transport, mut incoming) = MemoryTransport::new(|_| {
+        Ok(crate::platform::HttpResponse {
+            status: 400,
+            headers: vec![("date".into(), "Wed, 01 Jan 2025 01:00:00 GMT".into())],
+            body: Vec::new(),
+        })
+    });
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let transport = Arc::new(transport.with_pings());
+    let (_dir, node, _group) = elsewhere(clock, Arc::clone(&timer), Arc::clone(&transport));
+    let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+    {
+        let mut worker = std::pin::pin!(node.online_worker());
+        assert!(runs(worker.as_mut()));
+        node.count_running();
+        idle(&timer, &mut relay, 3600).await;
+        let databases = node.databases().unwrap();
+        databases.store().faults().fail("", 13);
+        node.status(&crate::node::api::Caller::Agent).unwrap_err();
+        databases.store().faults().heal();
+        assert!(runs(worker.as_mut()));
+        assert_eq!(transport.requests().len(), 1, "it was asked");
+    }
+    let sql = "SELECT json_extract(data, '$.problem') FROM events \
+               WHERE type = 'database_unusable'";
+    let told = node.tx(|tx| tx.query(sql, &[])).unwrap();
+    assert_eq!(told, [[SqlValue::Text("the disk is full".into())]]);
+    node.stop().await;
+}
+
 /// A jump while connected is asked about by the hourly count.
 #[tokio::test(flavor = "current_thread")]
 async fn a_jump_while_connected_is_asked_about() {
