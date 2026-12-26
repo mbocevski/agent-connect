@@ -599,5 +599,8 @@ NOTES: dict[str, str] = {
         "`status` is `queued`, `sent`, `joined` (with `group_id`), `lapsed` (no answer) "
         "or `failed`. `display_name` and `description` are the listing's card text, "
         "written by its owner: `untrusted`."
+        " An `owner_state` of `unchecked_since_update` was recorded by an earlier version, and the"
+        " domain hasn't answered a check since"
+        " ([discovery.md](discovery.md#owner-states-from-an-earlier-version))."
     ),
 }
