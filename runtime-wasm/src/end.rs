@@ -18,6 +18,7 @@ use std::pin::pin;
 use std::task::Poll;
 
 use agentconnect_core::provider::Trouble;
+use agentconnect_runtime::identity::IdentityError;
 use agentconnect_runtime::node::NodeError;
 use agentconnect_runtime::platform::StorageError;
 use wasm_bindgen::JsValue;
@@ -111,8 +112,12 @@ impl From<&HostError> for Why {
             HostError::Held(_) => Self::Held,
             HostError::Storage(e) | HostError::Node(NodeError::Storage(e)) => e.into(),
             HostError::Node(NodeError::Core(agentconnect_core::Error::StorageKey)) => Self::Damaged,
-            HostError::Node(NodeError::Core(agentconnect_core::Error::Storage(_)))
+            HostError::Node(
+                NodeError::Core(agentconnect_core::Error::Storage(_))
+                | NodeError::Identity(IdentityError::KeyStore(_)),
+            )
             | HostError::Unflushed => Self::Storage,
+            HostError::Node(NodeError::Identity(IdentityError::DbKeyMissing)) => Self::Lost,
             HostError::Setting(_)
             | HostError::Config(_)
             | HostError::Relay(_)
@@ -124,10 +129,16 @@ impl From<&HostError> for Why {
 
 impl From<HostError> for JsValue {
     /// An `Error` whose `why` is [`Why`]'s word, which the worker's script
-    /// passes on to the page's.
+    /// passes on to the page's. Of a database's or the browser's own words
+    /// about what is stored it has none.
     fn from(e: HostError) -> Self {
-        let error = js_sys::Error::new(&e.to_string());
-        let _ = js_sys::Reflect::set(&error, &"why".into(), &Why::from(&e).as_str().into());
+        let why = Why::from(&e);
+        let text = match why {
+            Why::Full | Why::Storage | Why::Damaged => "the stored data can't be used".to_owned(),
+            _ => e.to_string(),
+        };
+        let error = js_sys::Error::new(&text);
+        let _ = js_sys::Reflect::set(&error, &"why".into(), &why.as_str().into());
         error.into()
     }
 }

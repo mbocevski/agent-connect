@@ -1493,7 +1493,10 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
             break;
         }
         let after = dir.daemon.transaction(|_| Ok(()));
-        if after.is_err() != said.is_none() {
+        // The connection can break in a step that is known to be undone:
+        // then the store ends as well.
+        let ended = mode == "stuck" && matches!(after, Err(StorageError::Stopped));
+        if after.is_err() != said.is_none() && !ended {
             return Err(js(format!("call {nth}: the next step said {after:?}")));
         }
         drop(dir);
