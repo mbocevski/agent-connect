@@ -107,6 +107,31 @@ fn a_knock_needs_a_key_package_that_lasts() {
     assert_eq!(ga.epoch(), 0);
 }
 
+/// The limit in days (SPEC §6.2): the other tests move the clock by the
+/// constant, so they hold whatever it says.
+#[test]
+fn a_key_package_must_last_fourteen_days_more() {
+    const DAY: u64 = 86_400;
+    let clock = Arc::new(FakeClock::default());
+    let (a, b) = (client("a", &clock), client("b", &clock));
+    let probe = b.create_join_request(invite(&a).secret(), "b").unwrap();
+    let end = ends(&a, &probe.key_package);
+    for (days, lasts) in [(13, false), (14, true)] {
+        at(&clock, end, days * DAY);
+        let invite = invite(&a);
+        let mut req = b.create_join_request(invite.secret(), "b").unwrap();
+        req.key_package.clone_from(&probe.key_package);
+        req.mac = crate::join::join_request_mac(&invite.secret().join_key(), &req.mac_input());
+        req.sig = Some(b.instance.sign(&req.signing_input()));
+        let verified = a.verify_join_request(&req, &invite, &req.mailbox_id);
+        assert_eq!(
+            verified.err(),
+            (!lasts).then_some(SHORT),
+            "{days} days left"
+        );
+    }
+}
+
 /// A KeyPackage of `c`'s, with its certificate unless `bare`, whose lifetime
 /// was over long ago by the system's time, which OpenMLS goes by.
 fn expired(c: &C, bare: bool) -> KeyPackage {

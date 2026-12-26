@@ -507,3 +507,37 @@ fn a_rejoin_is_newer_than_the_join_recorded_since_it_was_asked_for() {
     let joined = w.join(&newer, "newer", Some(&rejoin)).unwrap();
     assert_eq!(joined.value.epoch(), w.ga.epoch());
 }
+
+/// B rejoins G by the newer of two Welcomes and records that; the older one,
+/// whose epoch is behind what B holds.
+fn rejoined_and_recorded(w: &mut World) -> (Welcomed, Group) {
+    let (older, newer, _) = two_rejoins(w);
+    let joined = w.join(&newer, "newer", Some(&w.rejoin())).unwrap();
+    assert!(w.b.journal_consume(None, "newer").unwrap());
+    (older, joined.value)
+}
+
+#[test]
+fn a_join_of_another_group_that_isnt_recorded_yet_holds_up_no_rejoin() {
+    let mut w = out_of_sync();
+    let (older, _) = rejoined_and_recorded(&mut w);
+    let mut h = w.a.create_group("h", "p").unwrap();
+    let other = invite(&w.a, &mut h, &w.b, "h");
+    w.join(&other, "other", None).unwrap();
+    assert_eq!(w.b.journal_pending().unwrap().len(), 1);
+    let joined = w.join(&older, "older", Some(&w.rejoin())).unwrap();
+    assert!(joined.value.epoch() < w.ga.epoch());
+}
+
+#[test]
+fn a_message_of_the_group_that_isnt_recorded_yet_is_no_join() {
+    let mut w = out_of_sync();
+    let (older, mut gb) = rejoined_and_recorded(&mut w);
+    let sealed = w.ga.seal(&w.a, &inner(&w.a)).unwrap();
+    let from = w.a.instance().mailbox_id();
+    gb.process_journaled(&w.b, "message", &from, b"", &sealed)
+        .unwrap();
+    assert_eq!(w.b.journal_pending().unwrap().len(), 1);
+    let joined = w.join(&older, "older", Some(&w.rejoin())).unwrap();
+    assert!(joined.value.epoch() < w.ga.epoch());
+}
