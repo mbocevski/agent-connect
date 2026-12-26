@@ -161,6 +161,25 @@ what it does not protect against.
   Update, but for at most 600 s in total (§11.3). An instance that is leaving
   after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
   triggers none.
+  - An instance of the owner or of an admin SHOULD also renew its leaf when it
+    has nothing to send, 18 to 22 hours after its last own commit that renewed
+    the leaf (an Add with no path doesn't), or after its join. Whoever has an old
+    copy of its keys can use them until then. It draws the time at random once
+    for each such commit and stores it: other members could predict one that is
+    calculated from the group's state.
+    - It starts none while it is behind its queue, another commit waits or is
+      pending, it takes part in a SAS run, or it is leaving; none as an instance
+      of the owner while `succession` is set (§9.2: each of its commits voids
+      the votes); and none in a group with no other member.
+    - An Update that couldn't start when it was due waits for a random delay of
+      up to 60 minutes more, once: whatever held it up may have done so for the
+      whole group. One that loses its epoch to another commit isn't built again
+      at once but after a new such delay. After three lost in a row it is.
+    - A commit that the relay refused (§8.3) holds it back until it is settled.
+      Where the key of the refused commit's leaf is kept, it does so for at most
+      24 hours, and the Update then takes its place.
+    - After 72 hours with the same key the instance SHOULD say so where its
+      human can look, and not raise an event.
   - An Update gives way to a change that a human asked for, and to a leave:
     while one waits, the instance SHOULD start none, and drop one that is
     built and certainly not sent. One that may have been sent goes on (§8.3).

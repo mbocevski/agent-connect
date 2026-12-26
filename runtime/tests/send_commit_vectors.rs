@@ -176,6 +176,11 @@ impl CommitHost for Host<'_> {
         Ok(false)
     }
 
+    /// No recorded row is one.
+    fn renewal_lost(&self, _: &str) -> Result<bool, Stop> {
+        unreachable!()
+    }
+
     fn new_msg_id(&self) -> String {
         let mut n = self.ids.lock().unwrap();
         *n += 1;

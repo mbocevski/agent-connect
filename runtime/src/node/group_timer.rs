@@ -3,8 +3,9 @@
 //! ([`crate::groups::revoke_closed_invites`]), then the per-group checks:
 //! the pending leaves' ([`crate::groups::check_leaves`]), this instance's
 //! own leave's timeout ([`crate::groups::leave_timeout`]), the
-//! succession's ([`crate::succession::check`]) and the added instances that
-//! sent nothing ([`crate::silent`]).
+//! succession's ([`crate::succession::check`]), the added instances that
+//! sent nothing ([`crate::silent`]) and this instance's own key
+//! ([`super::renewal`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
@@ -140,7 +141,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     })?;
                     let succession = self.transact(None, |t| super::succession::check(t, gid))?;
                     let silent = self.transact(None, |t| name_silent(t, gid))?;
-                    Ok([leaves, timeout, succession, silent])
+                    let renewal = self.transact(None, |t| super::renewal::check(t, gid))?;
+                    Ok([leaves, timeout, succession, silent, renewal])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
@@ -1041,11 +1043,12 @@ pub(super) mod tests {
         // Past the delay: the commit is queued, whatever the other group.
         clock.set(UNIX_EPOCH + Duration::from_secs_f64(due + 1.0));
         let wakes = node.outbox_wakes();
-        // Due again when the vote lapses.
-        assert_eq!(
-            node.group_timer_step(&mut revoke).await,
-            Ok(Some(vote.expires_at as f64))
-        );
+        // Due again when this instance's key is, before the vote lapses.
+        let again = node.group_timer_step(&mut revoke).await;
+        let renewal = node.stored(|tx| super::super::renewal::load(tx, &group));
+        let renewal = renewal.unwrap().unwrap().due;
+        assert!(renewal < int(vote.expires_at));
+        assert_eq!(again, Ok(Some(renewal as f64)));
         assert_eq!(
             commits(&node),
             [vec![

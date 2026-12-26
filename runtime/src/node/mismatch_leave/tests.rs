@@ -54,7 +54,7 @@ impl Pause {
 pub(in crate::node) struct World {
     dir: tempfile::TempDir,
     pub(in crate::node) node: Memory,
-    peer: Peer,
+    pub(in crate::node) peer: Peer,
     pub(in crate::node) them: Client<MemoryStore>,
     pub(in crate::node) theirs: Group,
     pub(in crate::node) id: String,
@@ -220,14 +220,14 @@ impl World {
     }
 
     /// `them` commits `out`; the envelope the relay forwards.
-    fn commit(&mut self, out: &agentconnect_core::group::CommitOut) -> Value {
+    pub(in crate::node) fn commit(&mut self, out: &agentconnect_core::group::CommitOut) -> Value {
         self.theirs
             .confirm_pending_commit(&self.them, &out.msg_id)
             .unwrap();
         self.forwarded("commit", out.epoch, &out.msg_id, &out.commit)
     }
 
-    fn update(&mut self) -> Value {
+    pub(in crate::node) fn update(&mut self) -> Value {
         let out = self.theirs.update(&self.them).unwrap();
         self.commit(&out)
     }

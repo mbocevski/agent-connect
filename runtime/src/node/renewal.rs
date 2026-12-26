@@ -1,0 +1,173 @@
+//! The key updates that this instance makes by itself, on the node: the group
+//! timer looks at each group with [`check`], which asks
+//! [`crate::groups::renewal`] and queues the update as a commit row marked
+//! [`RENEWAL`].
+
+use agentconnect_core::Rng;
+use agentconnect_core::policy::Role;
+
+use super::groups::GroupsHost;
+use super::tx::InTx;
+use crate::commit::RENEWAL;
+use crate::groups::renewal::{Refused, Renewal, View, key, step};
+use crate::groups::{GroupError, PolicyHost as _, leaving};
+use crate::inbound::Failure;
+use crate::json_object;
+use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::pyjson::Json;
+use crate::store::{groups, kv, outbox};
+
+/// What is stored for the group.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn load(tx: &dyn Tx, group_id: &str) -> Result<Option<Renewal>, StorageError> {
+    let name = key(group_id);
+    let Some(text) = kv::get(tx, &name)? else {
+        return Ok(None);
+    };
+    let read = serde_json::from_str(&text);
+    read.map(Some)
+        .map_err(|_| StorageError::Corrupt(format!("kv.{name}")))
+}
+
+fn save(tx: &mut dyn Tx, group_id: &str, renewal: &Renewal) -> Result<(), StorageError> {
+    let text =
+        serde_json::to_string(renewal).map_err(|_| StorageError::Backend("key-renewal".into()))?;
+    kv::set(tx, &key(group_id), &text)
+}
+
+/// A number of `low..=high` from `rng`; `high`, the later choice, if the source
+/// fails.
+fn draw(rng: &Rng, low: i64, high: i64) -> i64 {
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // at most hours
+    let add = (super::outbox::unit(rng) * (high - low + 1) as f64) as i64;
+    (low + add).min(high)
+}
+
+/// Whether a commit or a leave of the group is queued.
+fn queued(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let rows = outbox::in_state(tx, "queued")?;
+    Ok(rows.iter().any(|r| {
+        r.group_id.as_deref() == Some(group_id) && matches!(r.kind.as_str(), "commit" | "proposal")
+    }))
+}
+
+/// The refused commit that is still pending, by its message id.
+fn refused_commit(tx: &dyn Tx, group_id: &str) -> Result<String, StorageError> {
+    let row = outbox::refused(tx, group_id)?;
+    let id = row.and_then(|r| r.payload.get("env")?.get("msg_id").cloned());
+    Ok(match id {
+        Some(Json::String(id)) => id,
+        _ => String::new(),
+    })
+}
+
+/// How the group is now, as the rules want to know it. The short-code runs are
+/// asked last and only when an update is due: a run puts one off for a limited
+/// time, which starts with the first question.
+fn view<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    stored: Option<&Renewal>,
+) -> Result<Option<View>, Failure> {
+    let Some(group) = t.stored(|tx| groups::get(tx, group_id))? else {
+        return Ok(None);
+    };
+    if group.status != "active" || group.out_of_sync {
+        // Since the timer listed it.
+        return Ok(None);
+    }
+    let host = GroupsHost::new(t);
+    let failed = |e: GroupError| host.failure(group_id, e);
+    let me = t.node.me();
+    let now = t.now_secs();
+    let mut view = host
+        .with_group(group_id, |g, c| {
+            let (leaf, policy) = (g.own_leaf(c)?, g.policy()?);
+            let role = policy.role_of(&me);
+            let refused = g.pending_refused(c)?;
+            Ok(View {
+                leaf: agentconnect_core::encoding::hex(&leaf.key),
+                lists_resync: leaf.lists_resync,
+                in_charge: role != Role::Member,
+                presence: role == Role::Owner && policy.succession.is_some(),
+                alone: g.members()?.len() == 1,
+                last_own_commit_at: group.last_own_commit_at,
+                busy: g.has_pending_proposals() || (g.has_pending_commit() && !refused),
+                kept_keys: leaf.kept_keys,
+                refused: refused.then(|| Refused {
+                    commit: String::new(),
+                    key_kept: leaf.keeps_keys,
+                }),
+            })
+        })
+        .map_err(failed)?;
+    if let Some(refused) = &mut view.refused {
+        refused.commit = t.stored(|tx| refused_commit(tx, group_id))?;
+    }
+    view.busy = view.busy
+        || !t.node.link_drained()
+        || leaving(&host, group_id).map_err(failed)?
+        || t.stored(|tx| queued(tx, group_id))?;
+    let due = stored.is_some_and(|r| r.leaf == view.leaf && r.due <= now);
+    view.busy = view.busy || (due && t.node.sas_defer(t, group_id)?);
+    Ok(Some(view))
+}
+
+/// Queue an update if one is due and nothing is in the way; when to look again.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<Option<i64>, Failure> {
+    let stored = t.stored(|tx| load(tx, group_id))?;
+    let Some(view) = view(t, group_id, stored.as_ref())? else {
+        return Ok(None);
+    };
+    let rng = &t.node.backoff_rng;
+    let step = step(stored.clone(), &view, t.now_secs(), &mut |low, high| {
+        draw(rng, low, high)
+    });
+    if stored.as_ref() != Some(&step.renewal) {
+        t.stored(|tx| save(tx, group_id, &step.renewal))?;
+    }
+    if step.overdue {
+        let group = crate::log::hid_str(Some(group_id));
+        tracing::warn!(group = %group, "own_key_overdue");
+    }
+    if step.start {
+        let row = Json::Object(vec![
+            ("intent".into(), json_object! {"type": "update"}),
+            (RENEWAL.into(), Json::Bool(true)),
+        ]);
+        let host = GroupsHost::new(t);
+        host.enqueue_commit(group_id, &row)
+            .map_err(|e| host.failure(group_id, e))?;
+    }
+    Ok(step.next)
+}
+
+/// An update of [`check`]'s lost its epoch to another commit. Whether it is
+/// built again at once; if not, the next waits for a time of its own.
+///
+/// # Errors
+///
+/// The store's.
+pub(super) fn lost(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    now: i64,
+    rng: &Rng,
+) -> Result<bool, StorageError> {
+    let Some(mut renewal) = load(tx, group_id)? else {
+        return Ok(false);
+    };
+    let at_once = renewal.lose(now, &mut |low, high| draw(rng, low, high));
+    save(tx, group_id, &renewal)?;
+    Ok(at_once)
+}

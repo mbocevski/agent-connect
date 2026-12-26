@@ -1774,6 +1774,22 @@ impl WelcomeWrap<'_> {
     }
 }
 
+/// This instance's leaf, for whoever decides when to renew its key
+/// ([`Group::own_leaf`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnLeaf {
+    /// The SHA-256 of its `encryption_key`.
+    pub key: [u8; 32],
+    /// Whether it lists all that this version lists (SPEC §3.2). One from before
+    /// an upgrade doesn't.
+    pub lists_resync: bool,
+    /// How many keys of earlier leaves are kept (ADR-014).
+    pub kept_keys: usize,
+    /// Whether the key of this leaf, or of a pending commit, is kept once
+    /// another commit takes its place.
+    pub keeps_keys: bool,
+}
+
 /// An MLS group (one conversation).
 pub struct Group {
     mls: MlsGroup,
@@ -2779,6 +2795,25 @@ impl Group {
             &me,
             &peer,
         )
+    }
+
+    /// This instance's leaf.
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn own_leaf<S: Store>(&self, client: &Client<S>) -> Result<OwnLeaf> {
+        let hashes = self.leaf_key_hashes(client)?;
+        let own = self.mls.own_leaf_index();
+        let leaf = self.mls.public_group().leaf(own);
+        let leaf = leaf.ok_or(Error::Internal("own leaf"))?;
+        let listed = leaf.capabilities().extensions();
+        Ok(OwnLeaf {
+            key: hashes[0],
+            lists_resync: (client.capabilities.extensions().iter()).all(|e| listed.contains(e)),
+            kept_keys: hashes.len() - 1,
+            keeps_keys: client.keeps_leaf_keys,
+        })
     }
 
     /// The SHA-256 of the `encryption_key` of each leaf this instance has the

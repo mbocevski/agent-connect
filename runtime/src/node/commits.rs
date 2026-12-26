@@ -533,6 +533,13 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.stored(|tx| outbox::asked_change(tx, group_id))
     }
 
+    fn renewal_lost(&self, group_id: &str) -> Result<bool, Stop> {
+        let (now, rng) = (self.node.now_secs(), &self.node.backoff_rng);
+        let at_once = self.stored(|tx| super::renewal::lost(tx, group_id, now, rng))?;
+        self.node.wake_groups();
+        Ok(at_once)
+    }
+
     fn make_room(&self, row: &OutboxRow, group: &GroupRow) -> Result<Room, Stop> {
         let group_id = &group.group_id;
         let Some(old) = self.stored(|tx| outbox::refused(tx, group_id))? else {
@@ -1170,6 +1177,8 @@ mod order_tests;
 mod policy_tests;
 #[cfg(test)]
 mod removal_tests;
+#[cfg(test)]
+mod renewal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1216,7 +1225,7 @@ mod tests {
             .unwrap()
     }
 
-    fn row_and_group(node: &Memory, seq: i64, group: &str) -> (OutboxRow, GroupRow) {
+    pub(super) fn row_and_group(node: &Memory, seq: i64, group: &str) -> (OutboxRow, GroupRow) {
         let databases = node.databases().unwrap();
         databases
             .store()
@@ -1258,11 +1267,11 @@ mod tests {
         }
     }
 
-    fn accepted(frame: &Value) -> Value {
+    pub(super) fn accepted(frame: &Value) -> Value {
         json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]})
     }
 
-    fn refused(code: &'static str) -> impl Fn(&Value) -> Value {
+    pub(super) fn refused(code: &'static str) -> impl Fn(&Value) -> Value {
         move |frame| {
             json!({
                 "t": "error", "msg_id": frame["env"]["msg_id"], "code": code, "detail": "",

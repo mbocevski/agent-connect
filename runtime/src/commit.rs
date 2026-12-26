@@ -58,6 +58,10 @@ const TRANSIENT_BUILD: &str = "transient";
 /// it still gives way to a change of a human's.
 const UNSENT: &str = "unsent";
 
+/// In the row of a key update that this instance makes by itself
+/// ([`crate::groups::renewal`]).
+pub const RENEWAL: &str = "renewal";
+
 /// In a row set aside: what the relay refused its commit with.
 const REFUSED_CODE: &str = "refused_code";
 /// How long epochs lost to other members' commits don't count: as for a message
@@ -371,6 +375,15 @@ pub trait CommitHost: Sync {
     ///
     /// The store's.
     fn gives_way(&self, group_id: &str) -> Result<bool, Stop>;
+
+    /// The key update of a row marked [`RENEWAL`] lost its epoch to another
+    /// commit: whether it is built again at once. If not, the row ends, and
+    /// another is queued in its own time.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn renewal_lost(&self, group_id: &str) -> Result<bool, Stop>;
 
     /// Before `row`'s commit is built: what becomes of one the relay refused
     /// in this epoch and that is still pending. It is discarded, and its row
@@ -1332,7 +1345,17 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                                 .await;
                         }
                         if !merged {
-                            match await_settled(host, row, group, &mut payload, &refusal).await? {
+                            let settled =
+                                await_settled(host, row, group, &mut payload, &refusal).await?;
+                            // Its commit is gone: another won.
+                            if matches!(settled, Settled::Again | Settled::Overtaken)
+                                && !has(&payload, "env")
+                                && truthy(payload.get(RENEWAL))
+                                && !host.renewal_lost(&group.group_id)?
+                            {
+                                return Ok(Ran::Failed(BENIGN.into()));
+                            }
+                            match settled {
                                 Settled::Merged => merged = true,
                                 Settled::Again => continue,
                                 Settled::Overtaken => {

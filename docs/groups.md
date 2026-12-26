@@ -1315,6 +1315,17 @@ drawn per instance and per epoch between 900 and 1000, so the members of a
 busy group, which all count the same messages, don't all commit an update
 at once and conflict.
 
+An instance of the owner or of an admin also renews its key when it has nothing
+to send: 18 to 22 hours after it last did, at a random time. Until a key is
+renewed, a stolen copy of the instance's data can be used with it. If the
+instance was offline at that time, or something else was in the way, the
+renewal follows up to an hour later, so that a whole group that comes back at
+once doesn't commit at once. The owner's instances leave it out while
+`succession` is set, because each of their commits voids the votes
+([Owner succession](#owner-succession)). A renewal that fails is tried again
+and raises no event. If the key hasn't been renewed for 72 hours, the log says
+so (`own_key_overdue`).
+
 A change that you make, or a leave, goes ahead of such a renewal. Only one that
 may already have been sent isn't dropped: your change then waits for the
 relay's answer to it.

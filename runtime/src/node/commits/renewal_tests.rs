@@ -1,0 +1,335 @@
+//! The key updates that the node makes by itself, with a second real member
+//! whose commits take epochs from them.
+
+use super::tests::{accepted, refused, row_and_group};
+use super::*;
+use crate::commit::BENIGN;
+use crate::groups::renewal::{OVERDUE_SECS, RENEW_AFTER_SECS, Renewal, SPREAD_SECS, key};
+use crate::node::mismatch_leave::tests::World;
+use crate::node::outbox::tests::{next, query, say, step, write};
+use crate::node::renewal;
+use crate::platform::SqlValue;
+use crate::receive::Dispatching as _;
+use crate::store::kv;
+
+/// The node in the other member's group, as an admin, with its key's time
+/// stored.
+async fn admin() -> World {
+    let mut w = World::new().await;
+    let now = w.node.now_secs();
+    write(
+        &w.node,
+        &format!("UPDATE groups SET last_own_commit_at = {now}"),
+    );
+    write(&w.node, "DELETE FROM outbox");
+    let me = w.node.me();
+    let mut policy = w.theirs.policy().unwrap();
+    policy.admins = vec![me];
+    let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    check(&w);
+    w
+}
+
+/// `commit` is handled as the inbound worker handles it.
+async fn arrives(w: &mut World, commit: &Value) {
+    w.node.handle_env(commit).await.unwrap();
+    w.node.frame_done();
+    assert_eq!(next(&mut w.peer).await["t"], "ack");
+}
+
+/// One look of the group timer.
+fn check(w: &World) -> Option<i64> {
+    w.node.transact(None, |t| renewal::check(t, &w.id)).unwrap()
+}
+
+fn stored(w: &World) -> Renewal {
+    let read = w.node.outbox_stored(|tx| renewal::load(tx, &w.id));
+    read.unwrap().unwrap()
+}
+
+/// What is stored, changed by `change`.
+fn change(w: &World, change: impl FnOnce(&mut Renewal)) {
+    let mut renewal = stored(w);
+    change(&mut renewal);
+    let text = serde_json::to_string(&renewal).unwrap();
+    w.node
+        .outbox_stored(|tx| kv::set(tx, &key(&w.id), &text))
+        .unwrap();
+}
+
+/// The update is due now.
+fn due(w: &World) {
+    let now = w.node.now_secs();
+    change(w, |r| r.due = now);
+}
+
+/// The update that is queued, if one is.
+fn started(w: &World) -> Option<i64> {
+    let rows = query(
+        &w.node,
+        "SELECT seq FROM outbox WHERE state = 'queued' \
+         AND json_extract(payload, '$.intent.type') = 'update'",
+    );
+    assert!(rows.len() <= 1, "{rows:?}");
+    rows.first().map(|r| match r[0] {
+        SqlValue::Integer(seq) => seq,
+        ref other => panic!("{other:?}"),
+    })
+}
+
+fn ended(w: &World, seq: i64) {
+    let sql = format!("UPDATE outbox SET state = 'done' WHERE seq = {seq}");
+    write(&w.node, &sql);
+}
+
+/// Run row `seq` while the first `lost` commits it sends lose their epoch to the
+/// other member's; how it ended, and what it sent.
+async fn run(w: &mut World, seq: i64, lost: usize) -> (Result<Ran, Stop>, Vec<Value>) {
+    let mut winners: Vec<_> = (0..lost).map(|_| w.update()).collect();
+    winners.reverse();
+    let (row, group) = row_and_group(&w.node, seq, &w.id);
+    let committer = Committer::new(&w.node);
+    let running = committer.run(&row, &group);
+    tokio::pin!(running);
+    let mut sent = Vec::new();
+    loop {
+        tokio::select! {
+            ran = &mut running => return (ran, sent),
+            frame = next(&mut w.peer) => {
+                if frame["t"] != "send" {
+                    continue; // the winner's ack
+                }
+                if let Some(winner) = winners.pop() {
+                    // A relay delivers the winner before it refuses.
+                    w.node.handle_env(&winner).await.unwrap();
+                    w.node.frame_done();
+                    say(&w.peer, &refused("epoch_conflict")(&frame));
+                } else {
+                    say(&w.peer, &accepted(&frame));
+                }
+                sent.push(frame);
+            }
+        }
+    }
+}
+
+/// The time is drawn once and kept, also over other members' commits. When it
+/// comes one update goes out, the others can merge it, and the next is due 18
+/// to 22 hours later.
+#[tokio::test]
+async fn a_due_update_goes_out_and_renews_the_key() {
+    let mut w = admin().await;
+    let first = stored(&w);
+    let now = w.node.now_secs();
+    let range = now + RENEW_AFTER_SECS.0..=now + RENEW_AFTER_SECS.1;
+    assert!(range.contains(&first.due), "{first:?}");
+    assert_eq!(check(&w), Some(first.due));
+    let theirs = w.update();
+    arrives(&mut w, &theirs).await;
+    check(&w);
+    assert_eq!(stored(&w), first, "another member's commit changes nothing");
+    assert_eq!(started(&w), None);
+
+    due(&w);
+    check(&w);
+    let seq = started(&w).expect("it is due");
+    check(&w);
+    assert_eq!(started(&w), Some(seq), "one at a time");
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+    let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+    w.theirs.process(&w.them, &commit).unwrap();
+    ended(&w, seq);
+    check(&w);
+    let renewed = stored(&w);
+    assert_ne!(renewed.leaf, first.leaf);
+    assert_eq!(renewed.renewed_at, Some(w.node.now_secs()));
+    assert!(range.contains(&renewed.due), "{renewed:?}");
+    assert_eq!(started(&w), None);
+}
+
+/// What an update waits for, or isn't made for at all.
+#[tokio::test]
+async fn no_update_starts_while_something_is_in_the_way() {
+    type Case = (&'static str, fn(&World));
+    let cases: [Case; 5] = [
+        ("a removal that waits", |w| {
+            let (id, them) = (&w.id, w.them.instance().identity());
+            let row = format!(r#"{{"intent": {{"type": "remove", "identity": "{them}"}}}}"#);
+            queue(w, id, "commit", &row);
+        }),
+        ("a leave that waits", |w| queue(w, &w.id, "proposal", "{}")),
+        ("the relay's queue", |w| w.node.caught_up(0)),
+        ("a short-code run", |w| {
+            crate::node::sas::tests::with_peer(&w.node, &w.id);
+            crate::node::sas::tests::start(&w.node, &w.id);
+        }),
+        ("a leave that was sent", |w| {
+            let leaving = format!("leaving/{}", w.id);
+            w.node
+                .outbox_stored(|tx| kv::set(tx, &leaving, "1"))
+                .unwrap();
+        }),
+    ];
+    for (name, happens) in cases {
+        let w = admin().await;
+        due(&w);
+        happens(&w);
+        let again = check(&w);
+        assert_eq!(started(&w), None, "{name}");
+        assert_eq!(again, Some(w.node.now_secs() + 60), "{name}: looks again");
+    }
+    for gone in ["status = 'left'", "out_of_sync = 1"] {
+        let w = admin().await;
+        due(&w);
+        write(&w.node, &format!("UPDATE groups SET {gone}"));
+        assert_eq!((check(&w), started(&w)), (None, None), "{gone}");
+    }
+}
+
+/// A plain member's instance has nothing to renew by itself, the owner's
+/// commits would void the votes while `succession` is set, and without another
+/// member there is nobody to renew it for.
+#[tokio::test]
+async fn whose_instance_makes_no_update() {
+    type Change = fn(&mut agentconnect_core::GroupPolicy, String);
+    let cases: [(&str, Change, bool); 3] = [
+        ("a plain member's", |p, _| p.admins = vec![], false),
+        (
+            "the owner's",
+            |p, me| p.admins = vec![std::mem::replace(&mut p.owner, me)],
+            true,
+        ),
+        (
+            "the owner's with succession",
+            |p, me| {
+                p.admins = vec![std::mem::replace(&mut p.owner, me)];
+                p.succession = Some(agentconnect_core::policy::Succession { quorum: 1 });
+            },
+            false,
+        ),
+    ];
+    for (name, change, starts) in cases {
+        let mut w = admin().await;
+        let mut policy = w.theirs.policy().unwrap();
+        change(&mut policy, w.node.me());
+        let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+        let commit = w.commit(&out);
+        arrives(&mut w, &commit).await;
+        due(&w);
+        check(&w);
+        assert_eq!(started(&w).is_some(), starts, "{name}");
+    }
+    let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+    let next = node.transact(None, |t| renewal::check(t, &group)).unwrap();
+    assert_eq!(next, None, "alone");
+}
+
+fn queue(w: &World, group: &str, kind: &str, payload: &str) {
+    let payload = pyjson::loads(payload.as_bytes(), 16).unwrap();
+    w.node
+        .outbox_stored(|tx| outbox::enqueue(tx, kind, Some(group), &payload, 0))
+        .unwrap();
+}
+
+/// An update that loses its epoch isn't built again at once: the next waits for
+/// a time of its own. The third in a row is.
+#[tokio::test]
+async fn an_update_that_loses_its_epoch_waits_for_another_time() {
+    let mut w = admin().await;
+    for lost in 1..=2 {
+        due(&w);
+        check(&w);
+        let seq = started(&w).unwrap();
+        let (ran, sent) = run(&mut w, seq, 1).await;
+        assert_eq!(ran, Ok(Ran::Failed(BENIGN.into())), "nobody is told");
+        assert_eq!(sent.len(), 1);
+        ended(&w, seq);
+        let now = w.node.now_secs();
+        let renewal = stored(&w);
+        assert_eq!(renewal.lost, lost);
+        assert!((now..=now + SPREAD_SECS).contains(&renewal.due));
+    }
+    due(&w);
+    check(&w);
+    let seq = started(&w).unwrap();
+    let (ran, sent) = run(&mut w, seq, 2).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 3), "built again");
+    ended(&w, seq);
+    check(&w);
+    assert_eq!(stored(&w).lost, 0);
+}
+
+/// Other updates, such as the one before a message, are built again as before.
+#[tokio::test]
+async fn an_update_before_a_message_is_built_again_at_once() {
+    let mut w = admin().await;
+    let before = stored(&w);
+    queue(&w, &w.id, "commit", r#"{"intent": {"type": "update"}}"#);
+    let seq = started(&w).unwrap();
+    let (ran, sent) = run(&mut w, seq, 1).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 2));
+    assert_eq!(stored(&w), before);
+}
+
+/// The relay refuses an update: nobody is told, nor when it lands after all.
+/// While it is pending without its key being kept no other starts.
+#[tokio::test]
+async fn a_refused_update_is_told_to_nobody() {
+    let mut w = admin().await;
+    due(&w);
+    check(&w);
+    let relay = async {
+        let frame = next(&mut w.peer).await;
+        say(&w.peer, &refused("bad_request")(&frame));
+        frame["env"].clone()
+    };
+    let ((), env) = tokio::join!(step(&w.node), relay);
+    assert_eq!(started(&w), None);
+    let state = query(&w.node, "SELECT state FROM outbox");
+    assert_eq!(state, [[SqlValue::Text(outbox::REFUSED.into())]]);
+    due(&w);
+    assert_eq!((check(&w), started(&w)), (Some(tells(&w)), None));
+    let told = "SELECT type FROM events WHERE type IN ('commit_failed', 'change_landed')";
+    assert_eq!(query(&w.node, told), Vec::<Vec<SqlValue>>::new());
+
+    arrives(&mut w, &env).await;
+    step(&w.node).await;
+    let state = query(&w.node, "SELECT state FROM outbox");
+    assert_eq!(state, [[SqlValue::Text("done".into())]]);
+    assert_eq!(query(&w.node, told), Vec::<Vec<SqlValue>>::new());
+    let before = stored(&w).leaf;
+    check(&w);
+    assert_ne!(stored(&w).leaf, before, "it counts as a renewal");
+}
+
+/// When the log says that the key is overdue.
+fn tells(w: &World) -> i64 {
+    stored(w).renewed_at.unwrap() + OVERDUE_SECS
+}
+
+/// A key that is 72 hours old is named in the log, once.
+#[tokio::test]
+async fn an_overdue_key_is_logged_once() {
+    let records = crate::node::test_support::log_records();
+    let w = admin().await;
+    let group = crate::log::hid_str(Some(&w.id));
+    let logged = || {
+        let records = records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ours = records.iter().filter(|r| r.event == "own_key_overdue");
+        ours.filter(|r| r.fields.iter().any(|(_, v)| v.as_str() == Some(&group)))
+            .count()
+    };
+    let now = w.node.now_secs();
+    change(&w, |r| r.renewed_at = Some(now - OVERDUE_SECS + 1));
+    check(&w);
+    assert_eq!(logged(), 0);
+    change(&w, |r| r.renewed_at = Some(now - OVERDUE_SECS));
+    check(&w);
+    check(&w);
+    assert_eq!(logged(), 1);
+}

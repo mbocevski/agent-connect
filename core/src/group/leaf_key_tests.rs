@@ -471,6 +471,41 @@ fn an_add_renews_the_leaf_of_the_one_who_commits_it() {
     }
 }
 
+/// What an instance knows of its own leaf before it renews the key.
+#[test]
+fn an_instance_knows_its_own_leaf() {
+    let mut w = World::of(&["a", "b"]);
+    let own = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap();
+    let before = own(&w);
+    assert!(before.lists_resync && before.keeps_keys);
+    assert_eq!(before.kept_keys, 0);
+    let out = w.update(1);
+    w.accept(1, &out);
+    let after = own(&w);
+    assert_ne!(after.key, before.key);
+    assert_eq!(after.kept_keys, 1);
+    w.cs[1].keep_leaf_keys_for_testing(false);
+    assert!(!own(&w).keeps_keys);
+}
+
+/// After an upgrade the leaf lists what the older version did, until the
+/// instance's own Update.
+#[test]
+fn a_leaf_from_before_an_upgrade_is_current_after_an_update() {
+    let mut w = World::of(&["a"]);
+    let clock = Arc::new(FakeClock::default());
+    let mut older = client("b", &clock);
+    older.list_as_0_2_0_for_testing();
+    w.join(older);
+    let current = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap().lists_resync;
+    assert!(current(&w), "for that version");
+    w.cs[1].capabilities = capabilities();
+    assert!(!current(&w));
+    let out = w.update(1);
+    w.accept(1, &out);
+    assert!(current(&w));
+}
+
 /// The most one can take: nobody else has renewed a leaf, so the path is
 /// encrypted to each of them. A relay takes 256 KiB (SPEC §8.3).
 #[test]
