@@ -140,8 +140,8 @@ async def _held(name: str) -> AsyncGenerator[Held]:
 class Daemon:
     """The daemon's process, and its human's calls. Its files are in ``at``,
     pytest's, which ``just test`` keeps in memory: a first start writes about
-    200 times through to the disk, which takes many seconds on a busy one. Then
-    its ``socket`` has to be elsewhere, on a short path."""
+    200 times through to the disk, which takes many seconds on a busy one. Its
+    ``socket`` is elsewhere, on a short path."""
 
     def __init__(
         self,
@@ -150,14 +150,14 @@ class Daemon:
         adapter: str,
         more: str = "",
         *,
-        socket: Path | None = None,
+        socket: Path,
     ) -> None:
         at.mkdir()
         self.config = at / "config.toml"
         self.config.write_text(
             f'[relay]\nurl = "{relay.ws_url}"\nhost = "{relay.host}"\n'
             f'[daemon]\ndata_dir = "{at / "data"}"\nkeystore = "file"\nadapters = ["{adapter}"]\n'
-            f'[policy]\nauto_approve = true\n[api]\nsocket = "{socket or at / "api.sock"}"\n{more}',
+            f'[policy]\nauto_approve = true\n[api]\nsocket = "{socket}"\n{more}',
             encoding="utf-8",
         )
         self.proc: asyncio.subprocess.Process | None = None
@@ -341,12 +341,25 @@ async def _say(who: Daemon, gid: str, text: str) -> None:
     await who.call("POST", f"/v0/groups/{gid}/messages", {"body": {"parts": [{"text": text}]}})
 
 
+async def _soon(what: Callable[[], bool]) -> bool:
+    """Whether it is so within two seconds."""
+    for _ in range(int(2 / POLL)):
+        if what():
+            return True
+        await asyncio.sleep(POLL)
+    return False
+
+
 async def _damage_one_group(
-    me: Daemon, theirs: Heard, pages: range, groups: tuple[str, str]
+    me: Daemon, peer: Daemon, heard: tuple[Heard, Heard], pages: range, groups: tuple[str, str]
 ) -> tuple[int, bytes]:
-    """Damages, on the disk, a page of the core's database that only the
-    second of ``groups`` needs, and leaves ``me`` running on it: which page,
-    and its bytes. ``me`` isn't running before."""
+    """Damages, on the disk, a page of the core's database that the second of
+    ``groups`` can't send without, and leaves ``me`` running on it: which page,
+    and its bytes. The first group sends and receives without it: a write can
+    need a page close to its own, as SQLite moves rows between them.
+    ``heard`` is what the agents of ``me`` and ``peer`` were told. ``me`` isn't
+    running before."""
+    mine, theirs = heard
     mls = me.config.parent / "data" / "mls.sqlite3"
     good, bad = groups
     for page in pages:
@@ -358,27 +371,33 @@ async def _damage_one_group(
             named = (await me.call("GET", "/v0/status")).get("databases_unusable")
             if named and theirs.times(f"good-{page}."):
                 assert theirs.times(f"bad-{page}.") == 0
-                return page, lost
+                await _say(peer, good, f"back-{page}.")
+                if await _soon(lambda text=f"back-{page}.": mine.times(text) > 0):
+                    assert theirs.times(f"bad-{page}.") == 0
+                    return page, lost
+                break
             await asyncio.sleep(POLL)
         await me.kill()
         now = _write(mls, page * PAGE + 100, lost)
         if now != LOST:  # the daemon has written the page anew
             _write(mls, page * PAGE + 100, now)
-    raise AssertionError("no page is one group's alone")
+    raise AssertionError("no page stops only the second group")
 
 
 @pytest.mark.timeout(120)
 async def test_a_damaged_page_stops_one_group_until_it_is_mended(
-    relay: RelayProcess, short_dir: Path
+    relay: RelayProcess, tmp_path: Path, short_dir: Path
 ) -> None:
     """One group's page is damaged on the disk: the other group goes on, both
     ways, and the status says which file it is. What was sent in the damaged
     group waits, and is there once, without a restart, when the page is
     mended."""
     mine, theirs = Heard(), Heard()
-    me = Daemon(short_dir / "me", relay, "webhook", mine.config)
-    peer = Daemon(short_dir / "peer", relay, "webhook", theirs.config)
-    mls = short_dir / "me" / "data" / "mls.sqlite3"
+    me = Daemon(tmp_path / "me", relay, "webhook", mine.config, socket=short_dir / "me.sock")
+    peer = Daemon(
+        tmp_path / "peer", relay, "webhook", theirs.config, socket=short_dir / "peer.sock"
+    )
+    mls = tmp_path / "me" / "data" / "mls.sqlite3"
     try:
         await asyncio.gather(me.start(), peer.start())
         good = await _join(me, peer, "Good")
@@ -388,7 +407,7 @@ async def test_a_damaged_page_stops_one_group_until_it_is_mended(
         bad = await _join(me, peer, "Bad")
         await me.signalled_once()
         pages = range(before, mls.stat().st_size // PAGE)
-        page, lost = await _damage_one_group(me, theirs, pages, (good, bad))
+        page, lost = await _damage_one_group(me, peer, (mine, theirs), pages, (good, bad))
 
         await _say(peer, bad, "to-bad.")
         await _say(peer, good, "to-good.")
@@ -428,13 +447,13 @@ def _lose(data: Path) -> Callable[[], None]:
 
 
 async def test_the_status_says_which_database_cant_be_read(
-    relay: RelayProcess, short_dir: Path
+    relay: RelayProcess, tmp_path: Path, short_dir: Path
 ) -> None:
     """The daemon can't read its own database: `agentconnect status` answers
     with the file, where it is and what to do, and works again once the file
     is as it was."""
-    me = Daemon(short_dir / "me", relay, "sse")
-    data = short_dir / "me" / "data"
+    me = Daemon(tmp_path / "me", relay, "sse", socket=short_dir / "me.sock")
+    data = tmp_path / "me" / "data"
 
     async def status() -> tuple[int, str]:
         shown = await asyncio.to_thread(run_cli, ["status", "--config", str(me.config)])
@@ -467,22 +486,22 @@ async def test_the_status_says_which_database_cant_be_read(
 
 
 async def test_an_embedded_agent_hears_which_database_cant_be_read(
-    relay: RelayProcess, short_dir: Path
+    relay: RelayProcess, tmp_path: Path
 ) -> None:
     """The same in the agent's own process: an error with a code of its own
     and the sentence, which its host can show."""
-    config = short_dir / "c.toml"
+    config = tmp_path / "c.toml"
     config.write_text(
         f'[relay]\nurl = "{relay.ws_url}"\nhost = "{relay.host}"\n[daemon]\nkeystore = "file"\n',
         encoding="utf-8",
     )
-    agent = AgentConnect.embedded(data_dir=short_dir / "data", config=config, display_name="me")
+    agent = AgentConnect.embedded(data_dir=tmp_path / "data", config=config, display_name="me")
     await agent.start()
     await agent.aclose()
-    agent = AgentConnect.embedded(data_dir=short_dir / "data", config=config, display_name="me")
+    agent = AgentConnect.embedded(data_dir=tmp_path / "data", config=config, display_name="me")
     await agent.start()
     try:
-        mend = _lose(short_dir / "data")
+        mend = _lose(tmp_path / "data")
 
         async def until_it_fails() -> None:
             async with asyncio.timeout(WAIT):  # what was read last may be in memory

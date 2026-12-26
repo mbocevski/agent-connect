@@ -147,8 +147,9 @@ database works. It never fails alone for that, and it doesn't put its group
 out of sync. Later messages of the same group wait at the relay until it is
 handled, so they stay in order; the daemon then reconnects to get them. Other
 groups go on meanwhile, in both directions, as long as the database works for
-them: a damaged page stops the groups whose data is on it, and every group if
-it holds what all of them need. A step the daemon had begun and not finished
+them: a damaged page stops the groups whose data is on it, sometimes a group
+whose data is stored close to it, and every group if it holds what all of them
+need. Each goes on once the page is mended. A step the daemon had begun and not finished
 is completed first on a start or a reconnect; while the database fails for
 that, only the step's own group waits. The daemon sets aside up to 64
 messages, 16 MiB in all, in memory only. It leaves any more, and all of them
