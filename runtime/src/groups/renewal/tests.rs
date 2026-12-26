@@ -28,7 +28,7 @@ fn admin() -> View {
         lists_resync: true,
         in_charge: true,
         presence: false,
-        alone: false,
+        members: 50,
         last_own_commit_at: T0,
         busy: false,
         kept_keys: 0,
@@ -139,7 +139,7 @@ fn who_renews_its_key_by_itself() {
     let cases: [Case; 8] = [
         ("admin", |_| {}, true, None),
         ("plain member", |v| v.in_charge = false, false, None),
-        ("alone", |v| v.alone = true, false, None),
+        ("alone", |v| v.members = 1, false, None),
         (
             "owner with succession",
             |v| v.presence = true,
@@ -299,13 +299,28 @@ fn a_refused_commit_holds_it_back() {
 }
 
 /// Instances with a leaf from before an upgrade: a whole group may have been
-/// upgraded at once.
+/// upgraded at once. Its size says how far they are spread.
 #[test]
 fn an_upgraded_instance_waits_for_a_drawn_time() {
+    for (members, within) in [
+        (2, HOUR),
+        (6, HOUR),
+        (7, 70 * 60),
+        (50, 500 * 60),
+        (132, 22 * HOUR),
+        (133, 22 * HOUR),
+        (usize::MAX, 22 * HOUR),
+    ] {
+        spread_after_an_upgrade(members, within);
+    }
+}
+
+fn spread_after_an_upgrade(members: usize, within: i64) {
     let mut dues: Vec<i64> = (0..49)
         .map(|i| {
             let mut one = One::new(admin(), &format!("renewal upgrade {i}"));
             one.view.lists_resync = false;
+            one.view.members = members;
             let step = one.step(T0 + 90 * HOUR);
             assert!(!step.overdue, "its age isn't known");
             assert_eq!(one.stored.as_ref().unwrap().renewed_at, None);
@@ -316,8 +331,35 @@ fn an_upgraded_instance_waits_for_a_drawn_time() {
         })
         .collect();
     dues.sort_unstable();
-    assert!(dues[0] >= 0 && dues[48] <= SPREAD_SECS);
-    assert!(dues[48] - dues[0] > SPREAD_SECS / 2);
+    assert!(dues[0] >= 0 && dues[48] <= within);
+    assert!(dues[48] - dues[0] > within / 2);
+}
+
+/// One that lost its epoch, or was started, waits as long again as the others
+/// of an upgraded group may take. The time drawn stays at each look.
+#[test]
+fn an_upgraded_instance_that_lost_waits_as_long_again() {
+    let within = 500 * 60;
+    let mut longest = (0, 0);
+    for i in 0..49 {
+        let mut one = One::new(admin(), &format!("renewal upgrade lost {i}"));
+        one.view.lists_resync = false;
+        // The group has grown since the first look: its size now counts.
+        one.view.members = 2;
+        one.step(T0);
+        one.view.members = 50;
+        let now = one.runs(T0, T0 + within + 60).unwrap();
+        longest.0 = longest.0.max(one.due() - now);
+        one.lose(now);
+        longest.1 = longest.1.max(one.due() - now);
+        assert!((now..=now + within).contains(&one.due()));
+        let due = one.due();
+        if due > now {
+            one.step(now + 1);
+            assert_eq!(one.due(), due);
+        }
+    }
+    assert!(longest.0 > within / 2 && longest.1 > within / 2);
 }
 
 /// After 72 hours without a renewal the log says so, once for each key.
@@ -345,8 +387,8 @@ fn a_key_that_is_never_renewed_is_told_once() {
 }
 
 /// The clock was a year ahead when the key came, or when a commit was refused.
-/// Once it is right, the next Update is an hour away at most, and an old key
-/// is told.
+/// Once it is right, the next Update is one random delay away at most, and an
+/// old key is told.
 #[test]
 fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
     let ahead = T0 + 365 * 24 * HOUR;
@@ -360,7 +402,8 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
         one.step(ahead);
         let step = one.step(T0);
         assert!(!step.start);
-        assert!((T0..=T0 + SPREAD_SECS).contains(&one.due()));
+        let within = if lists_resync { SPREAD_SECS } else { 500 * 60 };
+        assert!((T0..=T0 + within).contains(&one.due()));
         let due = one.due();
         one.step(T0 + 1);
         assert_eq!(one.due(), due, "drawn once");

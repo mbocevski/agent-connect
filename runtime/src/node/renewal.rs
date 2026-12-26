@@ -80,7 +80,7 @@ fn look<T: Transport + 'static, M: Timer + 'static>(
             lists_resync: leaf.lists_resync,
             in_charge: role != Role::Member,
             presence: role == Role::Owner && policy.succession.is_some(),
-            alone: g.members()?.len() == 1,
+            members: g.members()?.len(),
             last_own_commit_at: group.last_own_commit_at,
             busy: g.has_pending_proposals() || (g.has_pending_commit() && !refused),
             kept_keys: leaf.kept_keys,

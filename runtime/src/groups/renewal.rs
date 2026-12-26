@@ -18,6 +18,11 @@ pub const RENEW_AFTER_SECS: (i64, i64) = (18 * HOUR, 22 * HOUR);
 /// to this long: many instances may be in the same position.
 pub const SPREAD_SECS: i64 = HOUR;
 
+/// In a group that was upgraded each member has an Update to make: there is
+/// this much time for each of them, so that they don't take the epochs from the
+/// changes that people make.
+pub const UPGRADE_SECS_EACH: i64 = 600;
+
 /// An Update that starts later than this after its due time couldn't start
 /// then.
 const LATE_SECS: i64 = 60;
@@ -59,9 +64,11 @@ pub struct Renewal {
     /// When the next Update is due.
     pub due: i64,
     /// Whether [`Renewal::due`] has been moved by a delay of up to
-    /// [`SPREAD_SECS`]. It isn't moved again for being late, or an instance
+    /// [`Renewal::within`]. It isn't moved again for being late, or an instance
     /// whose connection keeps dropping would never get to it.
     pub spread: bool,
+    /// How long such a delay can be at most now, by how many may be waiting.
+    pub within: i64,
     /// How many Updates in a row lost their epoch.
     pub lost: u32,
     /// The refused commit that holds the Update back, and since when.
@@ -92,8 +99,8 @@ pub struct View {
     /// Whether it is the owner's and `succession` is set: each of its commits
     /// voids the votes.
     pub presence: bool,
-    /// Whether there is no other member.
-    pub alone: bool,
+    /// How many instances are in the group, with this one.
+    pub members: usize,
     /// When this instance last merged a commit of its own.
     pub last_own_commit_at: i64,
     /// Whether another change, a leave, a short-code run, or the relay's queue
@@ -129,7 +136,24 @@ impl Paused {
 impl View {
     /// Whether this instance is to renew its key by itself.
     fn renews(&self) -> bool {
-        !self.alone && !self.presence && (self.in_charge || !self.lists_resync)
+        !self.alone() && !self.presence && (self.in_charge || !self.lists_resync)
+    }
+
+    /// Whether there is no other member.
+    const fn alone(&self) -> bool {
+        self.members < 2
+    }
+
+    /// The range of a delay that keeps the instances from renewing at once: how
+    /// many may be waiting depends on why.
+    fn within(&self) -> i64 {
+        if self.lists_resync {
+            return SPREAD_SECS;
+        }
+        let each =
+            i64::try_from(self.members).map_or(i64::MAX, |n| n.saturating_mul(UPGRADE_SECS_EACH));
+        // No longer than a daily one can take.
+        each.clamp(SPREAD_SECS, RENEW_AFTER_SECS.1)
     }
 
     /// Whether the age of its leaf matters.
@@ -140,7 +164,7 @@ impl View {
     /// Why it doesn't, if there is a reason to name.
     #[must_use]
     pub fn paused(&self) -> Option<Paused> {
-        if self.alone || !self.in_charge {
+        if self.alone() || !self.in_charge {
             None
         } else if self.presence {
             Some(Paused::Succession)
@@ -191,7 +215,7 @@ impl Renewal {
         let (due, spread) = match renewed_at {
             Some(at) => (at + draw(RENEW_AFTER_SECS.0, RENEW_AFTER_SECS.1), false),
             // A whole group may have been upgraded at once.
-            None => (now + draw(0, SPREAD_SECS), true),
+            None => (now + draw(0, view.within()), true),
         };
         Self {
             leaf: view.leaf.clone(),
@@ -199,6 +223,7 @@ impl Renewal {
             seen_at: now,
             due,
             spread,
+            within: view.within(),
             lost: 0,
             refused: None,
             told: false,
@@ -214,7 +239,7 @@ impl Renewal {
     }
 
     fn delay(&mut self, now: i64, draw: Draw<'_>) {
-        self.due = now + draw(0, SPREAD_SECS);
+        self.due = now + draw(0, self.within);
         self.spread = true;
     }
 
@@ -265,6 +290,7 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, draw: Draw<'_>) -> S
         Some(r) if r.leaf == view.leaf => r,
         before => Renewal::new(before.as_ref(), view, now, draw),
     };
+    r.within = view.within();
     if r.due - now > RENEW_AFTER_SECS.1 {
         r.clock_was_ahead(now, draw);
     }

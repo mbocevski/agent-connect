@@ -1328,8 +1328,10 @@ so (`own_key_overdue`), and `agentconnect groups show` marks the key as overdue.
 It also names a reason that keeps the renewals from being made.
 
 After an upgrade, a daemon that has learned something the group's other members
-need to know of renews its key once in each group, within an hour. This holds
-for every member.
+need to know of renews its key once in each group. This holds for every member.
+It takes up to an hour in a group of up to 6 instances, and about 10 minutes
+more for each further one (a good 8 hours with 50), so that these renewals don't
+get in the way of what people change meanwhile.
 
 A change that you make, or a leave, goes ahead of such a renewal. Only one that
 may already have been sent isn't dropped: your change then waits for the
