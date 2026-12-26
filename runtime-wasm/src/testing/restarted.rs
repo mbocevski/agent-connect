@@ -136,13 +136,17 @@ pub fn member_files_fail(nth: u32, mode: &str) {
 }
 
 /// Never return, as code that hangs: the module first ends if `ended`, so the
-/// page knows, or says nothing.
+/// page knows, or says nothing. The loop calls JavaScript if `calls`, and
+/// otherwise never leaves the module: WebKit can't end that one.
 #[wasm_bindgen(js_name = memberHang)]
-pub fn member_hang(ended: bool) {
+pub fn member_hang(ended: bool, calls: bool) {
     if ended {
         crate::end::end(crate::end::Why::Panicked);
     }
     loop {
+        if calls {
+            js_sys::Date::now();
+        }
         std::hint::spin_loop();
     }
 }

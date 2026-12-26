@@ -18,7 +18,7 @@ export const HELP = {
   full: `This device or browser has no room left. Delete files or apps you don't need, then try again. ${KEEP}`,
   storage: `The stored data can't be used now. The device may be full, or the data may be damaged. Free space elsewhere on the device, restart the browser and try again. ${KEEP}`,
   damaged: `Stored data is damaged. Restart the browser and try again. If it stays like this, this member can't go on: ask to be invited again as a new one. ${KEEP}`,
-  held: "Another tab or window runs this member. Go on there, or close it and try again.",
+  held: "Another tab or window runs this member. Go on there, or close it and try again. If that doesn't help, close the browser completely and open it again.",
   lost: `Part of this member's stored data is gone, so it can't go on: ask to be invited again as a new one. ${KEEP}`,
   version: "The stored data is from another version. Reload the page to get the newest one, then try again.",
   settings: "The application's settings are refused: they have to be corrected.",
@@ -158,7 +158,9 @@ export class Supervisor {
 
   // The browser ends a worker even in the middle of a loop, and only then
   // lets go of its lock and its files, maybe a moment later. The next worker
-  // waits for them (storage.js, storage.rs), so two never have them.
+  // waits for them (storage.js, storage.rs), so two never have them. WebKit
+  // can't end a loop that never leaves the module: that worker keeps them,
+  // and the next ones say `held`, until the browser is closed.
   #end() {
     this.#worker?.terminate();
     this.#worker = null;
