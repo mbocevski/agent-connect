@@ -1209,5 +1209,6 @@ so a copy has the same device key as the real device. If nothing is wrong,
 comparing codes is enough. After a suspicion, the person removes the instance,
 sets the device up anew (`identity import` gives it a new device key), and lets
 that key in with a pinned replica invite. That doesn't take `IK` away from a
-thief, who can still ask to join as that identity. Such a request waits for a
-person.
+thief, who can still ask to join as that identity. Such a request waits for a person only
+at that identity's own instances; another member's may let it in by itself. That
+Add doesn't vouch.

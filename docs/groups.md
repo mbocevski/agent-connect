@@ -549,8 +549,10 @@ two steps, both for the human:
    same key. If you suspect that, don't let the key in again. Remove the
    instance, set the host up anew with `identity import`, and pin a new replica
    invite to the key that it prints. That doesn't take your identity key away
-   from whoever has the copy. They can still ask to join as you, and such a
-   request waits for you.
+   from whoever has the copy. They can still ask to join as you. A request to
+   you waits for you, but one to another member is decided there, by
+   `auto_approve` too if it's on. So watch for `instance_joined` with your
+   identity. If the key itself is out, only a new identity helps.
 
 The members see `instance_joined` for the new instance. Every host that
 holds the key can add instances that every member accepts, so check each
