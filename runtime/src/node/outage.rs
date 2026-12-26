@@ -1708,9 +1708,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // One that can't be looked up may be lost, so it is told of.
         let lost = !matches!(recorded, Ok(Some(_)));
         if lost && !told && text(env, "kind") == Some("application") {
+            // The rejoin's own: a message told of after an earlier one may come
+            // again, and its event would be no new one.
+            let cause = format!("{REJOINED}/{group}/{joined}");
             self.transact(None, |t| {
                 let data = crate::receive::gap(env);
-                t.emit(Some(group), "application_gap", None, &data)?;
+                t.emit(Some(group), "application_gap", Some(&cause), &data)?;
                 t.stored(|tx| rejoin_loss_told(tx, group))
             })?;
             self.outage.rejoins_changed();

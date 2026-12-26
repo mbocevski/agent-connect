@@ -1717,6 +1717,31 @@ fn a_failed_message_from_before_a_rejoin_is_told_of_as_lost() {
     assert!(r.is_caught_up(), "{what}");
 }
 
+/// The human is told once after each rejoin, also if the relay first delivers a
+/// message again that was told of after an earlier one.
+#[test]
+fn a_loss_is_told_of_after_each_rejoin() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    let mut old = Vec::new();
+    for n in 1..=2 {
+        let what = format!("rejoin {n}");
+        r.falls_out_of_sync(&group);
+        old.push(r.w.message_in(&mut group, &format!("m-{n}")));
+        drop(r.removal(&mut group, &format!("c-{n}")));
+        let welcome = r.joins(&mut group, &format!("w-{n}"), true);
+        r.send(welcome);
+        r.settle(200, &what);
+        r.damaged.insert(b64(group.group_id()));
+        for message in old.clone() {
+            r.send(message);
+        }
+        r.settle(2_000, &what);
+        r.damaged.clear();
+        assert_eq!(r.told("application_gap"), n, "{what}");
+    }
+}
+
 /// A message that the core opened can't be recorded for good, and the human
 /// rejoins the group: the Welcome passes it after enough tries. Nothing is lost
 /// by that, so nothing is told; what the group sends after it waits, and all is
