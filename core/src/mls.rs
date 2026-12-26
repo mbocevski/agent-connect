@@ -117,7 +117,12 @@ fn capabilities_with(extensions: Vec<ExtensionType>) -> Capabilities {
 
 /// Whether the leaf's capabilities list the extension type `ext`.
 pub(crate) fn lists(leaf: &LeafNode, ext: u16) -> bool {
-    leaf.capabilities()
+    names(leaf.capabilities(), ext)
+}
+
+/// Whether `capabilities` list the extension type `ext`.
+pub(crate) fn names(capabilities: &Capabilities, ext: u16) -> bool {
+    capabilities
         .extensions()
         .contains(&ExtensionType::Unknown(ext))
 }

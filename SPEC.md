@@ -227,6 +227,7 @@ will move to IANA-assigned values if the protocol is standardised.
 | `ac_succession_votes` | `0xF0A4` | A succession commit's `authenticated_data`, as one MLS `Extension` | JCS JSON, §9.2 |
 | `ac_sealed_votes` | `0xF0A6` | The same, in its place | Sealed JCS JSON, §9.2 |
 | `ac_resync` | `0xF0A5` | A re-sync commit's `authenticated_data`, as one MLS `Extension` | A sealed request, §9.6 |
+| `ac_browser` | `0xF0A7` | A LeafNode's `capabilities.extensions`, never as an extension | None |
 
 An instance lists `ac_resync` in its leaves' `capabilities` if it can check a
 re-sync commit. No version does yet.
@@ -240,6 +241,26 @@ and puts its next Update off. The type isn't in `RequiredCapabilities`, and rece
 0.2.1 don't list it. Once every leaf of a group lists the type, receivers MUST
 reject a commit whose path gives the committer a leaf that no longer does (`unauthorized_commit`). An Add of a leaf without it is still
 accepted. So an entry that every instance lists stays for as long as v0 does.
+
+**`ac_browser`** in a leaf's capabilities says that its instance runs in a
+browser. It says what the instance is, not what it can do:
+
+- An instance that runs in a browser MUST list it in every leaf it makes, its
+  KeyPackages' included. Any other instance MUST NOT.
+- It is the instance's own claim, and nothing proves it: a compromised one can
+  leave it out. It is for honest software, not a protection.
+- It MUST NOT decide whether a commit, a KeyPackage or a leaf is valid: members
+  that judged one by it would part from those that don't know it. A leaf may
+  start or stop listing it with any Update.
+- An implementation MUST NOT propose an ownership transfer to an identity, or
+  vote or commit its succession (§9.2), while every leaf of that identity in the
+  group lists it: a browser can't do what an owner has to. An identity with one
+  leaf that doesn't is treated as any other.
+- The members see it, and so does whoever reads the KeyPackage: the relay reads
+  the one in a readable JoinRequest (§6.1), and so learns that the joiner is
+  in a browser. It can't read the one in a sealed JoinRequest.
+
+An entry in a leaf's capabilities that a receiver doesn't know MUST be ignored.
 
 The first four values are JSON objects in canonical JCS form (RFC 8785: no
 insignificant whitespace, keys sorted, no duplicate keys). Receivers MUST

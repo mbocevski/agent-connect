@@ -953,6 +953,22 @@ Then accept that invite on the first instance with `--rejoin <group>`.
 
 If none of them was set up, start a new group and invite the others again.
 
+### An owner in a browser
+
+A member that is only in browsers can't be the owner: nobody can change the
+policy or hand the group on there. So your daemon doesn't make one the owner.
+`group transfer` and `group succession vote` answer `409 owner_in_browser`,
+and votes for such a member that come from others lead to no commit. Instead,
+add an instance of that member that isn't in a browser, or choose another
+member. With one instance elsewhere, the member can own the group.
+
+Whether an instance runs in a browser is its own claim, which the others can't
+check.
+
+A browser member can still end up as the owner: an older AgentConnect doesn't
+ask, and the member's last instance elsewhere may leave. Its application then
+gets the event `owner_in_browser`, whose `warning` says what helps.
+
 ## Owner succession
 
 A group can let its admins replace an owner whose identity is lost, such as
@@ -1072,6 +1088,7 @@ identity of the member that made the commit.
 | `removed` | `by` | This instance was removed. |
 | `rejoined` | | This instance rejoined the group ([Removing](#removing)): what it knew of the group (members, roles, verification, its conversation) may not hold any more. |
 | `leave_blocked` | `reason`, `timed_out`, `warning`, `note` | This instance's leave waits for an ownership transfer, or it is an instance of the owner whose leave timed out ([A leave nobody commits](#a-leave-nobody-commits)). |
+| `owner_in_browser` | `epoch`, `succession`, `warning` | This instance runs in a browser, its identity owns the group, and it has no instance elsewhere in it, so nobody can act as the owner ([An owner in a browser](#an-owner-in-a-browser)). `succession` says whether the policy lets the admins vote for another one. |
 | `change_landed` | `intent`, `commit_failed_event_id` | A change that was reported as failed landed after all: the relay had said that it refused the commit, and then delivered it. `commit_failed_event_id` is the `event_id` of the `commit_failed` it corrects, which may have been deleted by age since (`daemon.event_retention_days`). |
 | `commit_failed` | `intent`, `code`, `outcome` | A commit this instance queued didn't land, as far as it knows. `intent` is `policy`, `role`, `owner` or `drop_roles` for the changes above, `remove` or `remove_instances` for a removal, `succession`, `withdraw_votes` or `present` for [owner succession](#owner-succession) (a succession is tried again, and only its first failure is told). `code` is `not_permitted` when the core refused it as it was built, and `key_package_expiring` for a join whose KeyPackage ends too soon ([Multi-use invites and approvals](#multi-use-invites-and-approvals)). The code alone doesn't prove that the commit didn't land, so look at the group as another member sees it: with `out_of_sync` or `rejoined` this instance lost the group's state before it knew the outcome, and with a code of the relay's (`bad_request`, say) or `attempts_exhausted` only the relay says that it refused the commit, and `not_permitted` can follow an earlier try that it said it refused. `outcome` is `unknown` when a commit was built for the change and may have been sent, and is left out otherwise. Such a commit didn't take effect as far as this instance knows, but it has only the relay's word for that, and can't check for certain whether other members got it. If it takes effect here after all, you get `change_landed`. If this instance has gone on with another member's commit instead, it no longer can: should others have got yours, the group has split, and [comparing short codes](#comparing-short-codes) shows it. `still_member` is there only when the daemon couldn't undo a failed join and knows that the joiner is still in the group, because it never made a commit for the removal and is in sync: the joiner's identity, for someone who may remove it. Without it, `removal_failed` still names the joiner to you. The agent gets it too, as it does the list of the members. |
 

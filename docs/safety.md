@@ -107,7 +107,8 @@ nor invite secrets. It does see this:
   name and identity are sealed with a key from the link, so an operator who gets
   the link can read them, also later from a copy.
 - **For a join by link that involves 0.2.1 or older,** on either side: also the
-  joiner's display name and identity key, and roughly which version it runs. This
+  joiner's display name and identity key, roughly which version it runs, and
+  whether it runs in a browser. This
   includes a rejoin and another instance of an identity that joins. From then on
   the relay can tell which identity uses that mailbox, in all its groups.
 - **When admins [replace a group's owner](groups.md#owner-succession),** which
