@@ -45,7 +45,9 @@ use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::retention::{self, Forgetting, Trimmed, Trimming};
 use crate::store::trusted::Trusted;
-use crate::store::{attempts, events, inbox, invites, kv, policy, running, settled, trusted};
+use crate::store::{
+    attempts, events, inbox, invites, kv, leaves, policy, running, settled, trusted,
+};
 use crate::violations::{self, Purging};
 
 /// How often, at most, a pass notes the mailbox as read
@@ -283,7 +285,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// Count the time that has really passed since the last call, for what
     /// runs from a time in the future ([`running::pass`]), noting what does
-    /// now, and for the time retention goes by ([`trusted`]). It writes only
+    /// now, for the leaves under way ([`leaves::pass`]), and for the time
+    /// retention goes by ([`trusted`]). It writes only
     /// while there is something to count, and else once an hour. A failure is
     /// logged, and the time is counted by the next call.
     ///
@@ -365,6 +368,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let secs = i64::try_from(ran).unwrap_or(i64::MAX);
         let done = store.transaction(|tx| {
             running::pass(tx, now, secs)?;
+            leaves::pass(tx, secs)?;
             let stored = match last {
                 Some(c) => Some((c.trusted, c.saved)),
                 None => trusted::load(&*tx)?.map(|t| (t, t)),

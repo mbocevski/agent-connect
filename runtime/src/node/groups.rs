@@ -912,6 +912,10 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::groups::LeaveTimeoutHost
     fn leave_timeout_secs(&self) -> i64 {
         self.t.node.leave_timeout_secs
     }
+
+    fn leave_ran(&self, group_id: &str, since: &str) -> Result<i64, GroupError> {
+        self.stored(|tx| crate::store::leaves::ran(tx, group_id, since))
+    }
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '_, T, M> {

@@ -680,7 +680,9 @@ instance is leaving is refused with `403 not_permitted`.
 
 If no commit carries the leave within `groups.leave_timeout_secs` (7 days by
 default, the relay's message lifetime), the leaver deletes its state and
-reports `left` with `confirmed: false`. The other members still list its
+reports `left` with `confirmed: false`. Only the time in which the daemon has been
+running counts, so a clock that jumps ahead ends no leave early. On a computer
+that is on for 8 hours a day, the 7 days take three weeks. The other members still list its
 leaf until one of them removes it.
 
 However a group ends, if its state can't be deleted at once (a full disk, for

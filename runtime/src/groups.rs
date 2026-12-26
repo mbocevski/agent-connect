@@ -2519,10 +2519,18 @@ pub trait LeaveTimeoutHost: FollowupHost {
     /// How long a leave waits for a commit before it ends here
     /// (`groups.leave_timeout_secs`).
     fn leave_timeout_secs(&self) -> i64;
+    /// How long the runtime has been running since the leave that began at
+    /// `since`, as it is stored ([`crate::store::leaves`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn leave_ran(&self, group_id: &str, since: &str) -> Result<i64, GroupError>;
 }
 
-/// A leave no commit completes ends here once its timeout is over
-/// (`_leave_timeout`, D10). Never for an instance of the owner, as the
+/// A leave no commit completes ends here once the runtime has been running for
+/// its timeout (`_leave_timeout`, D10): the clock may have jumped, and what is
+/// deleted doesn't come back. Never for an instance of the owner, as the
 /// core holds the policy: a sibling's leave, or the commit that made it the
 /// owner's only instance, may not have reached it, so it keeps its state
 /// and tells the human (`leave_blocked`, timed out). Anyone else ends the
@@ -2542,17 +2550,21 @@ pub async fn leave_timeout<H: LeaveTimeoutHost + ?Sized>(
         return Ok(None);
     }
     let now = InviteHost::now(host);
-    let since = match host
+    let (since, ran) = match host
         .kv(&format!("leaving_since/{group_id}"))?
         .filter(|t| !t.is_empty())
     {
-        None => now,
-        Some(text) => crate::trust::python_int(&serde_json::Value::String(text))
-            .ok_or_else(|| GroupError::Corrupt("leaving_since".into()))?,
+        None => (now, 0),
+        Some(text) => {
+            let ran = host.leave_ran(group_id, &text)?;
+            let since = crate::trust::python_int(&serde_json::Value::String(text))
+                .ok_or_else(|| GroupError::Corrupt("leaving_since".into()))?;
+            (since, ran)
+        }
     };
-    let due = since.saturating_add(host.leave_timeout_secs());
-    if now < due {
-        return Ok(Some(due));
+    let left = host.leave_timeout_secs().saturating_sub(ran);
+    if left > 0 {
+        return Ok(Some(now.saturating_add(left)));
     }
     let current = host.caught_up();
     if is(host.policy(group_id)?.get("owner"), host.me()) {
