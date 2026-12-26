@@ -313,7 +313,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The time that retention deletes by: the clock's, unless that has just
     /// gone far ahead ([`trusted`]). Before anything was counted nothing is known
     /// of the clock: a time by which nothing is old.
+    ///
+    /// Not inside a store transaction: [`Self::count_running`] opens one under
+    /// the lock that this takes, so each would wait for the other.
     pub(super) fn retention_now(&self) -> i64 {
+        debug_assert!(
+            !crate::platform::in_transaction(),
+            "retention_now in a transaction"
+        );
         let now = self.now_secs();
         let counted = *super::lock(&self.housekeeping.counted);
         counted.map_or(0, |c| {

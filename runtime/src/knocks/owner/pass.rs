@@ -236,6 +236,8 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     pub fn next_due(&self) -> Result<Option<i64>, Failure> {
         let host = &self.host;
         let now = host.now();
+        // Not in the transaction: `KnockOwnerHost::retention_now`.
+        let purged_by = host.retention_now();
         let mut times = in_tx(host, |tx, _| {
             let mut times: Vec<i64> = knocks::in_states(tx, &["pending", "checking"])?
                 .iter()
@@ -246,7 +248,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                 let due = purge + 1;
                 // Past by the clock, but not by the time that the purge goes by:
                 // nothing tells when the two agree again, so it looks at times.
-                let held = due <= now && due > host.retention_now();
+                let held = due <= now && due > purged_by;
                 times.push(if held { now + HELD_BACK_SECS } else { due });
             }
             times.extend(
