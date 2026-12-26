@@ -691,7 +691,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! The knocker's host over a node with a pinned transport: what each of
     //! its parts reaches, and a knock frame on the node.
 
@@ -1288,7 +1288,10 @@ mod tests {
 
     /// `owner`'s listing "planner", signed, its token from a directory key
     /// of the test's own: what a sent knock keeps of what it knocked on.
-    fn owner_listing(owner: &agentconnect_core::identity::Identity, now: u64) -> Vec<u8> {
+    pub(in crate::node) fn owner_listing(
+        owner: &agentconnect_core::identity::Identity,
+        now: u64,
+    ) -> Vec<u8> {
         use agentconnect_core::listing::{DirectoryKey, E2eParams, ListingCard, TokenGrant};
 
         let rng = Rng::for_test("node-knock-listing");
