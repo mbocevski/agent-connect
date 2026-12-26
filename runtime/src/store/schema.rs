@@ -40,6 +40,11 @@ pub const GROUP_ADAPTERS_KEY: &str = "schema/group_adapters";
 /// The one-time drop of the vouches in `listings_seen`: its kv marker.
 pub const OWNER_CHECKS_MARKER: (&str, &str) = ("schema/owner_checks", "per_claim");
 
+/// The one-time mark of the owner states stored with knocks and listed peers:
+/// its kv marker. One of its own, as a file may have [`OWNER_CHECKS_MARKER`]
+/// already.
+pub const OWNER_STATES_MARKER: (&str, &str) = ("schema/stored_owner_states", "per_claim");
+
 /// The indexes made after the migrations: their columns may have just been
 /// added.
 const INDEXES: [&str; 14] = [
@@ -161,6 +166,7 @@ pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
     }
     reset_verified_once(db)?;
     drop_vouches_once(db)?;
+    mark_owner_states_once(db)?;
     let event_columns = columns(db, "adapter_events")?;
     if !event_columns.iter().any(|c| c == "group_id") {
         run(db, "ALTER TABLE adapter_events ADD COLUMN group_id TEXT")?;
@@ -357,6 +363,26 @@ fn drop_vouches_once<S: Storage>(db: &S) -> Result<(), StorageError> {
             &[],
         )?;
         kv_set(tx, OWNER_CHECKS_MARKER.0, OWNER_CHECKS_MARKER.1)
+    })
+}
+
+/// The same for the copies of an owner state that a knock and a peer met
+/// through one keep: none that claims a vouch counts until the domain is
+/// checked again, once. The others stay.
+fn mark_owner_states_once<S: Storage>(db: &S) -> Result<(), StorageError> {
+    if kv_get(db, OWNER_STATES_MARKER.0)?.as_deref() == Some(OWNER_STATES_MARKER.1) {
+        return Ok(());
+    }
+    db.transaction(|tx| {
+        for table in ["knocks", "listed_peers"] {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET owner_state = ? WHERE owner_state IN ('verified', 'stale')"
+                ),
+                &[SqlValue::Text(super::sent::UNCHECKED_SINCE_UPDATE.into())],
+            )?;
+        }
+        kv_set(tx, OWNER_STATES_MARKER.0, OWNER_STATES_MARKER.1)
     })
 }
 

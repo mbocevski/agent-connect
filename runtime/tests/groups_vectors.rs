@@ -15,7 +15,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::membership::{self, NewGroup};
-use agentconnect_runtime::store::schema::OWNER_CHECKS_MARKER;
+use agentconnect_runtime::store::schema::{OWNER_CHECKS_MARKER, OWNER_STATES_MARKER};
 use agentconnect_runtime::store::{GroupRow, MemberRow, Store, groups, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -119,7 +119,7 @@ fn tables(tx: &dyn Tx) -> Value {
             .iter()
             // Written when the recorded file is opened, since the recording.
             .filter(|r| {
-                table != "kv" || !matches!(&r[0], SqlValue::Text(k) if k == OWNER_CHECKS_MARKER.0)
+                table != "kv" || !matches!(&r[0], SqlValue::Text(k) if k == OWNER_CHECKS_MARKER.0 || k == OWNER_STATES_MARKER.0)
             })
             .map(|r| Value::Array(r.iter().map(cell).collect()))
             .collect();

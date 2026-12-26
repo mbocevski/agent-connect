@@ -3511,6 +3511,8 @@ OWNER_STATES = {
     "unchecked": "{domain}: not checked",
     "checking": "{domain}: not checked yet",
 }
+# A stored state that an earlier version recorded as a vouch (docs/discovery.md).
+UNCHECKED_SINCE_UPDATE = "unchecked_since_update"
 
 
 def _knock_call(api: ApiClient, path: str, body: dict[str, Any] | None = None) -> Any:
@@ -3744,7 +3746,10 @@ def knocks(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
                 f"{k['knock_id']}  {where}  [{k['status']}{end}]  until {_when(k['gives_up_at'])}"
             )
             typer.echo(f"  identity  {k['fingerprint']}")
-            typer.echo(f"  owner     {clean(k['owner_state'])} (this daemon's check)")
+            if k["owner_state"] == UNCHECKED_SINCE_UPDATE:
+                typer.echo("  owner     domain not checked since the update of this daemon")
+            else:
+                typer.echo(f"  owner     {clean(k['owner_state'])} (this daemon's check)")
             typer.echo(
                 f'  name      "{clean(k["display_name"])}"   '
                 "(written by the listing's owner, not verified)"

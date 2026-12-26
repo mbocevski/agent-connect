@@ -425,6 +425,12 @@ def test_knocks_lists_this_agents_knocks(fake: Fake) -> None:
     code, data = fake.json("knocks")
     assert code == 0
     assert conforms(data, SCHEMAS["knocks"])
+    row["owner_state"] = "unchecked_since_update"
+    shown = fake.run("knocks").output
+    assert "owner     domain not checked since the update of this daemon" in shown
+    assert "this daemon's check" not in shown
+    code, data = fake.json("knocks")
+    assert (code, data["knocks"][0]["owner_state"]) == (0, "unchecked_since_update")
     fake.routes["GET /v0/knocks"] = {"knocks": [], "untrusted": True}
     assert "No knocks." in fake.run("knocks").output
 
