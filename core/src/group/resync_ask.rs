@@ -589,7 +589,7 @@ impl Group {
             }
             standing.save(store, gid)?;
             keys::confirm(store, gid, returned.epoch, g.epoch())?;
-            g.settle_leaf_keys(client, g.kept_leaf_keys(client)?)
+            g.settle_leaf_keys(client, g.kept_leaf_keys(client)?, &[])
         })
     }
 

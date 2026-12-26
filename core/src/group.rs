@@ -3120,7 +3120,13 @@ impl Group {
     /// this instance is no longer a member, and stores the rest. With them go
     /// the requests that nobody can answer any more. In an unconfirmed group
     /// nothing goes: whoever is heard there proves nothing.
-    fn settle_leaf_keys<S: Store>(&self, client: &Client<S>, kept: Option<KeptKeys>) -> Result<()> {
+    /// `added` are those the commit that made this epoch added.
+    fn settle_leaf_keys<S: Store>(
+        &self,
+        client: &Client<S>,
+        kept: Option<KeptKeys>,
+        added: &[LeafInfo],
+    ) -> Result<()> {
         let mut kept = match kept {
             _ if !self.mls.is_active() => KeptKeys::default(),
             Some(kept) => kept,
@@ -3136,7 +3142,15 @@ impl Group {
                 .map_or(FOLLOWERS, |f| f.identities);
             let me = self.member_info(self.mls.own_leaf_index())?;
             let k = usize::try_from(k).map_err(|_| Error::Internal("freshness identities"))?;
-            kept.erase_followed(&me, &self.members()?, k);
+            let members = self.members()?;
+            for m in &members {
+                let is_m =
+                    |a: &LeafInfo| a.identity == m.identity && a.instance_id == m.instance_id;
+                if added.iter().any(is_m) {
+                    kept.join(m, self.epoch());
+                }
+            }
+            kept.erase_followed(&me, &members, k);
         }
         if self.mls.is_active() {
             // As no key goes in an unconfirmed group, neither does a request.
@@ -3152,7 +3166,7 @@ impl Group {
         if let Some(mut kept) = self.kept_leaf_keys(client)?
             && kept.hear(sender, epoch)
         {
-            self.settle_leaf_keys(client, Some(kept))?;
+            self.settle_leaf_keys(client, Some(kept), &[])?;
         }
         Ok(())
     }
@@ -4534,7 +4548,7 @@ impl Group {
         if let (Some(kept), Some(key)) = (&mut kept, replaced) {
             kept.keep(key, self.epoch(), Some(client.now()));
         }
-        self.settle_leaf_keys(client, kept)?;
+        self.settle_leaf_keys(client, kept, &inspection.added)?;
         OwnCommits {
             epoch: self.epoch(),
             confirmed: sent,
@@ -4559,7 +4573,7 @@ impl Group {
         if let Some(kept) = &mut kept {
             self.keep_pending_leaf_key(kept)?;
         }
-        self.settle_leaf_keys(client, kept)?;
+        self.settle_leaf_keys(client, kept, &[])?;
         let mut own = OwnCommits::load(client.provider.records(), self.group_id(), self.epoch())?;
         own.discard_pending();
         own.save(client.provider.records(), self.group_id())?;
@@ -4670,7 +4684,7 @@ impl Group {
             if !self_removed {
                 self.shared(client, self.epoch())?;
             }
-            self.settle_leaf_keys(client, kept)?;
+            self.settle_leaf_keys(client, kept, &inspection.added)?;
         }
         let summary = self.summary(inspection, had_pending)?;
         Ok(if self_removed {
