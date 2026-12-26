@@ -2045,6 +2045,37 @@ fn the_relay_reads_no_identity_in_a_succession_commit() {
     assert!(!succeed(&mut m, "seal-ok"));
 }
 
+/// The seal is made from what the SPEC names, computed here without the
+/// group's own helpers.
+#[test]
+fn the_votes_are_sealed_for_the_groups_id_and_epoch() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "seal-spec";
+    let mut m = succession_group(label, &clock);
+    let votes = [vote_of(&m, label, 1, 3), vote_of(&m, label, 2, 3)];
+    let out = m.gs[1].succession_commit(&m.cs[1], &votes).unwrap();
+    let CommitAad::SealedVotes(sealed) = parse_commit_aad(&readable_aad(&out.commit))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("readable")
+    };
+    let g = &m.gs[4].mls;
+    let id: [u8; 16] = g.group_id().as_slice().try_into().unwrap();
+    let key = g
+        .export_secret(
+            m.cs[4].provider.crypto(),
+            "agentconnect/v0/succession",
+            &id,
+            32,
+        )
+        .unwrap();
+    let key = EpochKey::new(key.as_slice().try_into().unwrap());
+    let json = open_votes(&key, &id, g.epoch().as_u64(), &sealed).unwrap();
+    let set = SuccessionVotes::from_json(&json).unwrap();
+    assert_eq!(set.votes.len(), 2);
+}
+
 #[test]
 fn a_member_that_cannot_open_the_seal_keeps_the_votes_readable() {
     let clock = Arc::new(FakeClock::default());

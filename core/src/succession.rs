@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::identity::{Identity, parse_identity};
 use crate::policy::GroupPolicy;
 use crate::rng::Rng;
-use crate::sealed::{self, EpochKey, Place, SealError};
+use crate::sealed::{self, EpochKey, Place};
 
 const VOTE_LABEL: &[u8] = b"agentconnect/v0/succession-vote";
 
@@ -403,10 +403,8 @@ pub(crate) fn seal_votes(
     epoch: u64,
     json: &[u8],
 ) -> Result<Vec<u8>> {
-    sealed::seal(rng, key, &sealed_place(group_id, epoch), json).map_err(|e| match e {
-        SealError::Internal(e) => e,
-        _ => Error::InvalidSuccessionVote("too many votes"),
-    })
+    sealed::seal(rng, key, &sealed_place(group_id, epoch), json)
+        .map_err(|e| e.or(Error::InvalidSuccessionVote("too many votes")))
 }
 
 /// Opens what [`seal_votes`] made.
@@ -416,10 +414,8 @@ pub(crate) fn open_votes(
     epoch: u64,
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    sealed::open(key, &sealed_place(group_id, epoch), sealed).map_err(|e| match e {
-        SealError::Internal(e) => e,
-        _ => Error::Unauthorized("sealed succession votes"),
-    })
+    sealed::open(key, &sealed_place(group_id, epoch), sealed)
+        .map_err(|e| e.or(Error::Unauthorized("sealed succession votes")))
 }
 
 #[cfg(test)]

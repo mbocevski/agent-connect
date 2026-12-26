@@ -80,6 +80,16 @@ pub(crate) enum SealError {
     Internal(Error),
 }
 
+impl SealError {
+    /// `refused`, unless this side failed: that says nothing about the seal.
+    pub(crate) fn or(self, refused: Error) -> Error {
+        match self {
+            Self::Internal(e) => e,
+            _ => refused,
+        }
+    }
+}
+
 impl From<Error> for SealError {
     fn from(e: Error) -> Self {
         Self::Internal(e)

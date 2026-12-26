@@ -150,3 +150,10 @@ fn debug_shows_no_key() {
     let f = Fixture::new("debug");
     assert_eq!(format!("{:?}", f.key.clone()), "EpochKey { .. }");
 }
+
+#[test]
+fn a_failure_of_this_side_refuses_nothing() {
+    let refused = || Error::Unauthorized("test");
+    assert_eq!(SealError::from(Error::Rng).or(refused()), Error::Rng);
+    assert_eq!(SealError::Seal.or(refused()), refused());
+}
