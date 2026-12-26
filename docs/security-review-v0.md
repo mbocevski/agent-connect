@@ -22,19 +22,35 @@ The review measures the code against the canonical claim of
 > operator included.
 
 Finding [SR-01](#sr-01-a-member-can-choose-the-short-code-by-trying-commits)
-shows that the second sentence does not hold yet against an attacker in the
-middle who can spend a few core-hours of computation. It stays open until
-the protocol changes. Everything else is measured against
+showed that the second sentence did not hold at the reviewed commit against
+an attacker in the middle who could spend a few core-hours of computation.
+The protocol was changed to fix it (#67). Everything else is measured against
 [SPEC §12](../SPEC.md#12-threat-model).
+
+## Open now
+
+As of 2026-12-26. These are the findings of this review and the known
+advisories that are open. It is not a list of every known problem.
+
+- [SR-53](#findings-info) (Info), in part: `control.close.reason` is still
+  free text.
+- [RUSTSEC-2026-0502](#rustsec-2026-0502) (CVE-2026-119375), in the SQLite
+  inside the bundled SQLCipher.
+- Notices about unmaintained crates, not vulnerabilities, excepted in
+  `deny.toml`: RUSTSEC-2026-0173, -0370, -0371 and -0372.
+- OpenMLS is a release candidate (0.10.0-rc.1).
+- No [external review](#external-review) has taken place.
 
 ## Contents
 
+- [Open now](#open-now)
 - [Method](#method)
 - [Summary](#summary)
 - [Findings: High](#findings-high)
 - [Findings: Medium](#findings-medium)
 - [Findings: Low](#findings-low)
 - [Findings: Info](#findings-info)
+- [Dependency advisories](#dependency-advisories)
 - [Threat model mapping](#threat-model-mapping)
 - [MLS usage](#mls-usage)
 - [Group mode](#group-mode)
@@ -75,7 +91,7 @@ the protocol changes. Everything else is measured against
 | High | 1 | Fixed in #67 |
 | Medium | 12 | SR-61 fixed in #72; SR-02 and SR-07 fixed in #71; SR-06 fixed in #74; SR-03 to SR-05 fixed in #73 (SR-05's frame rate limit in #74); SR-11 fixed in #87; SR-12 fixed in #89; SR-09 fixed in #103; SR-08 fixed in #107; SR-10 fixed in #108 |
 | Low | 29 | SR-13 and SR-15 fixed in #74; SR-14 fixed in #74 and #77; SR-16 fixed in #74 and #73; SR-17 and SR-18 fixed in #73; SR-19 fixed in #71; SR-28 fixed in #61; SR-30 fixed in #108 and #113; SR-31 fixed in #117; SR-62 fixed in #115; the others fixed too, each in its row under [Findings: Low](#findings-low) |
-| Info | 20 | Notes; 7 accepted; SR-54 fixed in #87 |
+| Info | 20 | Notes; 7 accepted; SR-53 partly open; the others fixed, each in its row under [Findings: Info](#findings-info) |
 
 - **SR-01 (High).** The short code is a 39-bit (decimal) or 42-bit (emoji)
   truncation of a value that the last committer of an epoch chooses. An
@@ -84,7 +100,7 @@ the protocol changes. Everything else is measured against
   takes about 2^21 commits per view. The probe chose 12 bits of the honest
   member's next code in 808 tries at 8.3 ms each. This defeats the SAS
   fork detection that the SPEC §12 rows "Malicious relay" and "Link
-  leaked before use" rely on.
+  leaked before use" rely on. Fixed in #67.
 - Nothing found lets the relay read plaintext or invite secrets. The relay
   parses no `ct`, stores no secret and logs no message body at its default
   levels (SR-14 was the trace-level exception; fixed in #74 and #77).
@@ -636,9 +652,35 @@ store written the old way.
 | SR-55 | daemon | Approving a peer task's first update lets its later updates through unseen for up to 600 s. | Accepted: documented in `docs/safety.md`. |
 | SR-56 | daemon | A modified peer daemon can send `origin: "human"`, hop 0 or `control.resume` and reset the receiver's loop guard. | Accepted: SPEC §12 residual, documented in `docs/safety.md`. |
 | SR-57 | relay | A malicious relay can inject a `queue_overflow` marker and stop a member's sends in a group until it re-syncs. | Accepted: relay denial of service is a v0 non-goal. |
-| SR-58 | dependencies | The OpenMLS provider crates are patched to an unreleased upstream commit, and the hpke-rs crates are MPL-2.0 under a scoped exception. | Accepted: ADR-001 §2 and §4; `scripts/check_cargo_patch.py` guards the patch. |
+| SR-58 | dependencies | The OpenMLS provider crates are patched to an unreleased upstream commit, and the hpke-rs crates are MPL-2.0 under a scoped exception. | Accepted: ADR-001 §2 and §4. The patch went away with the move to OpenMLS 0.10.0-rc.1 (#381); the licence exception stays in `deny.toml`. |
 | SR-59 | SPEC | SPEC §12 differs from the code in seven places; see [SPEC claims that don't match](#spec-claims-that-dont-match). | Fixed: the seven statements are corrected, the last of them in #291. |
 | SR-60 | tests | Nine mitigations have no test or only a positive one; see [Test gaps](#test-gaps). | Fixed: the tests are in, the last of them in #293. |
+
+## Dependency advisories
+
+Advisories published after the review against code that AgentConnect ships.
+
+### RUSTSEC-2026-0502
+
+- **Component:** `core/` and `runtime/`, and so the daemon, the CLI, the
+  SDK's embedded mode and the MCP server, through `libsqlite3-sys` 0.39.1.
+  The relay and directory binaries don't include SQLCipher.
+- **Advisory:** CVE-2026-119375. SQLite before 3.54.0 can return
+  uninitialised page-cache memory when a process opens a database together
+  with a `-wal` file whose page size differs from the database's. The bundled
+  SQLCipher 4.19.0 is built on SQLite 3.53.4.
+- **Who could use it:** someone who can write a database and its `-wal` file
+  into the data directory. The directory is created for its owner only, so
+  that is your own user or root; in the separate-OS-user mode the agent's
+  user can't write there. The
+  [0.1.0a7 notes](releases/0.1.0a7.md#rustsec-2026-0502) explain it.
+- **What to do:** don't start the runtime on a data directory, or restore a
+  copy of one, that someone you don't trust could have changed.
+- **Status:** open, with an exception in `deny.toml`. The fix is SQLCipher on
+  SQLite 3.54.0 or later (`sqlcipher-src` 420, through `libsqlite3-sys`
+  0.40). The OpenMLS SQLite store pins an older `rusqlite`; the move waits for
+  `refinery` to support `rusqlite` 0.43 and for an `openmls_sqlite_storage`
+  release that depends on it.
 
 ## Threat model mapping
 
@@ -1479,8 +1521,8 @@ Suggested scope, in priority order:
    symbolic model (Tamarin or ProVerif) of invite, join, knock and
    verification.
 2. **The post-quantum suite integration:** suite TBD1 of
-   `draft-ietf-mls-pq-ciphersuites` through OpenMLS 0.9.1 and the provider
-   patched to an unreleased upstream commit, the labelled `DeriveKeyPair`,
+   `draft-ietf-mls-pq-ciphersuites` through OpenMLS 0.10.0-rc.1, a release
+   candidate, and its libcrux provider, the labelled `DeriveKeyPair`,
    the KEM and key length checks, and hpke-rs 0.8.
 3. **Invite and knock binding:** the JoinRequest MAC, the AEAD-wrapped
    Welcome without a PSK, the sealed knock (HPKE base mode, the signature
@@ -1502,9 +1544,9 @@ Suggested scope, in priority order:
 
 ## Follow-up tasks
 
-One line per open item, ready to file.
+One line per task filed from the review, with the pull request that did it.
 
-- **T-01 (High, SR-01):** Redesign SAS verification so that no member can
+- **T-01 (High, SR-01):** (done in #67) Redesign SAS verification so that no member can
   choose the code: commit-then-reveal nonces inside the group, with SPEC
   §11, vectors, CLI and daemon changes; state the residual in SPEC §1 and
   §12 until it lands.
@@ -1620,7 +1662,7 @@ One line per open item, ready to file.
 - **T-51 (Info, SR-51):** (done in #108) Daemon: apply the `callback_url` rule to
   `a2a.local_agent_url`.
 - **T-53 (Info, SR-53):** (done in #294) Daemon: restrict control words to
-  `[a-z0-9._/-]`.
+  `[a-z0-9._/-]`. `control.close.reason` stays free text.
 - **T-59 (Info, SR-59):** (done in #291) SPEC: correct the seven §12 statements listed
   under [SPEC claims that don't match](#spec-claims-that-dont-match).
 - **T-60 (Info, SR-60):** (done in #293) Tests: add the nine tests listed under
