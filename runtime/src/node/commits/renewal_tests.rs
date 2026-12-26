@@ -12,7 +12,7 @@ use crate::node::outbox::tests::{next, query, say, step, write};
 use crate::node::renewal;
 use crate::platform::SqlValue;
 use crate::receive::Dispatching as _;
-use crate::store::kv;
+use crate::store::{kv, running};
 
 /// The node in the other member's group, as an admin, with its key's time
 /// stored.
@@ -64,7 +64,7 @@ fn change(w: &World, change: impl FnOnce(&mut Renewal)) {
 /// The update is due now.
 fn due(w: &World) {
     let now = w.node.now_secs();
-    change(w, |r| r.due = now);
+    change(w, |r| (r.from, r.after) = (now, 0));
 }
 
 /// The update that is queued, if one is.
@@ -126,8 +126,8 @@ async fn a_due_update_goes_out_and_renews_the_key() {
     let first = stored(&w);
     let now = w.node.now_secs();
     let range = now + RENEW_AFTER_SECS.0..=now + RENEW_AFTER_SECS.1;
-    assert!(range.contains(&first.due), "{first:?}");
-    assert_eq!(check(&w), Some(first.due));
+    assert!(range.contains(&first.due()), "{first:?}");
+    assert_eq!(check(&w), Some(first.due()));
     let theirs = w.update();
     arrives(&mut w, &theirs).await;
     check(&w);
@@ -148,7 +148,7 @@ async fn a_due_update_goes_out_and_renews_the_key() {
     let renewed = stored(&w);
     assert_ne!(renewed.leaf, first.leaf);
     assert_eq!(renewed.renewed_at, Some(w.node.now_secs()));
-    assert!(range.contains(&renewed.due), "{renewed:?}");
+    assert!(range.contains(&renewed.due()), "{renewed:?}");
     assert_eq!(started(&w), None);
 }
 
@@ -252,7 +252,7 @@ async fn an_update_that_loses_its_epoch_waits_for_another_time() {
         let now = w.node.now_secs();
         let renewal = stored(&w);
         assert_eq!(renewal.lost, lost);
-        assert!((now..=now + SPREAD_SECS).contains(&renewal.due));
+        assert!((now..=now + SPREAD_SECS).contains(&renewal.due()));
     }
     due(&w);
     check(&w);
@@ -381,4 +381,107 @@ async fn nothing_of_the_key_outlives_the_groups_data() {
         .outbox_stored(|tx| crate::store::membership::delete_data(tx, &w.id))
         .unwrap();
     assert_eq!(query(&w.node, of_keys).len(), 0);
+}
+
+/// The clock was a year ahead when the key came, and is right now. The update
+/// comes once the node has run as long as the delay is, and nothing that was
+/// stored is changed until then.
+#[tokio::test]
+async fn an_update_after_a_clock_that_was_ahead_goes_by_the_running_time() {
+    let w = admin().await;
+    let hour = std::time::Duration::from_hours(1);
+    let ahead = w.node.now_secs() + 365 * 86_400;
+    change(&w, |r| {
+        (r.renewed_at, r.seen_at, r.from) = (Some(ahead), ahead, ahead + 5);
+    });
+    let before = stored(&w);
+    let hours = before.after.div_euclid(3600);
+    w.node.count_running();
+    for ran in 0..=hours {
+        assert!(check(&w).unwrap() >= w.node.now_secs() + 3600, "{ran}");
+        assert_eq!((started(&w), stored(&w)), (None, before.clone()), "{ran}");
+        w.node.timer.advance(hour);
+        w.node.count_running();
+    }
+    // What passes before the first count after it was noticed isn't counted.
+    w.node.timer.advance(hour);
+    w.node.count_running();
+    check(&w);
+    // It may have been due since an hour ago, and then waits once more.
+    w.node.timer.advance(hour);
+    check(&w);
+    assert!(started(&w).is_some());
+}
+
+/// The same, for the word that the key is overdue.
+#[tokio::test]
+async fn a_key_of_a_clock_that_was_ahead_is_overdue_by_the_running_time() {
+    let w = admin().await;
+    let ahead = w.node.now_secs() + 365 * 86_400;
+    let overdue = || {
+        let shown = w.node.transact(None, |t| renewal::details(t, &w.id));
+        Value::from(&shown.unwrap())["overdue"] == json!(true)
+    };
+    change(&w, |r| {
+        (r.renewed_at, r.seen_at) = (Some(ahead), ahead);
+        (r.from, r.after) = (ahead + 5, 1000 * 3600);
+    });
+    w.node.count_running();
+    // The first of them is only noticed.
+    for ran in 0..=OVERDUE_SECS / 3600 {
+        assert!(!overdue(), "{ran}");
+        w.node.timer.advance(std::time::Duration::from_hours(1));
+        w.node.count_running();
+    }
+    assert!(overdue());
+}
+
+/// One that is due by the running time waits for a short-code run as well.
+#[tokio::test]
+async fn an_update_due_by_the_running_time_waits_for_a_short_code_run() {
+    let w = admin().await;
+    let ahead = w.node.now_secs() + 365 * 86_400;
+    change(&w, |r| (r.from, r.after, r.spread) = (ahead, 600, true));
+    for _ in 0..3 {
+        w.node.count_running();
+        w.node.timer.advance(std::time::Duration::from_mins(20));
+    }
+    w.node.count_running();
+    crate::node::sas::tests::with_peer(&w.node, &w.id);
+    crate::node::sas::tests::start(&w.node, &w.id);
+    assert_eq!(check(&w), Some(w.node.now_secs() + 60));
+    assert_eq!(started(&w), None);
+}
+
+/// Each stored time that lies in the future is counted under its own name.
+#[tokio::test]
+async fn each_of_the_keys_times_is_counted() {
+    let w = admin().await;
+    let ahead = w.node.now_secs() + 365 * 86_400;
+    for (renewed, key) in [(Some(ahead + 1), ahead + 1), (None, ahead + 2)] {
+        change(&w, |r| {
+            (r.renewed_at, r.seen_at, r.from) = (renewed, ahead + 2, ahead + 3);
+            r.refused = Some(("x".into(), ahead + 4));
+        });
+        for _ in 0..3 {
+            w.node.timer.advance(std::time::Duration::from_mins(10));
+            w.node.count_running();
+        }
+        let now = w.node.now_secs();
+        for (what, at) in [("key", key), ("wait", ahead + 3), ("refused", ahead + 4)] {
+            let name = running::renewal(&w.id, what);
+            let age = w.node.outbox_stored(|tx| running::age(tx, &name, at, now));
+            assert!(age.unwrap() >= 600, "{what}");
+        }
+    }
+    // A value that can't be read holds up no count.
+    write(
+        &w.node,
+        "UPDATE kv SET value = 'x' WHERE key LIKE 'key-renewal/%'",
+    );
+    w.node.count_running();
+    assert_eq!(
+        query(&w.node, "SELECT 1 FROM kv WHERE key = 'future-times'").len(),
+        0
+    );
 }

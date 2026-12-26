@@ -9,13 +9,13 @@ use agentconnect_core::policy::Role;
 use super::groups::GroupsHost;
 use super::tx::InTx;
 use crate::commit::RENEWAL;
-use crate::groups::renewal::{Refused, Renewal, View, key, step};
+use crate::groups::renewal::{Refused, Renewal, Time, View, key, step};
 use crate::groups::{GroupError, PolicyHost as _, leaving};
 use crate::inbound::Failure;
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
-use crate::store::{GroupRow, groups, kv, outbox};
+use crate::store::{GroupRow, groups, kv, outbox, running};
 
 /// What is stored for the group.
 ///
@@ -36,6 +36,45 @@ fn save(tx: &mut dyn Tx, group_id: &str, renewal: &Renewal) -> Result<(), Storag
     let text =
         serde_json::to_string(renewal).map_err(|_| StorageError::Backend("key-renewal".into()))?;
     kv::set(tx, &key(group_id), &text)
+}
+
+/// How long ago each time of `stored` is ([`running::age`]).
+struct Ages {
+    now: i64,
+    known: Vec<(Time, i64, i64)>,
+}
+
+impl Ages {
+    fn load(
+        tx: &dyn Tx,
+        group_id: &str,
+        stored: Option<&Renewal>,
+        now: i64,
+    ) -> Result<Self, StorageError> {
+        let times = stored.into_iter().flat_map(|r| {
+            let refused = r.refused.as_ref().map(|(_, since)| *since);
+            let key = Some(r.renewed_at.unwrap_or(r.seen_at));
+            [
+                (Time::Key, key),
+                (Time::Wait, Some(r.from)),
+                (Time::Refused, refused),
+            ]
+        });
+        let known = times
+            .filter_map(|(time, at)| Some((time, at?)))
+            .map(|(time, at)| {
+                let name = running::renewal(group_id, time.name());
+                Ok((time, at, running::age(tx, &name, at, now)?))
+            })
+            .collect::<Result<_, StorageError>>()?;
+        Ok(Self { now, known })
+    }
+
+    /// One that isn't stored yet hasn't been counted either.
+    fn of(&self, time: Time, at: i64) -> i64 {
+        let known = self.known.iter().find(|(t, a, _)| (*t, *a) == (time, at));
+        known.map_or((self.now - at).max(0), |(_, _, age)| *age)
+    }
 }
 
 /// A number of `low..=high` from `rng`; `high`, the later choice, if the source
@@ -108,6 +147,7 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
     stored: Option<&Renewal>,
+    ages: &Ages,
 ) -> Result<Option<View>, Failure> {
     // Asked again: the timer listed it before.
     let Some(group) = current(t, group_id)? else {
@@ -123,7 +163,8 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
         || !t.node.link_drained()
         || leaving(&host, group_id).map_err(failed)?
         || t.stored(|tx| queued(tx, group_id))?;
-    let due = stored.is_some_and(|r| r.leaf == view.leaf && r.due <= t.now_secs());
+    let due =
+        stored.is_some_and(|r| r.leaf == view.leaf && r.waited(&|time, at| ages.of(time, at)) >= 0);
     view.busy = view.busy || (due && t.node.sas_defer(t, group_id)?);
     Ok(Some(view))
 }
@@ -145,6 +186,7 @@ pub(super) fn details<T: Transport + 'static, M: Timer + 'static>(
     };
     let host = GroupsHost::new(t);
     let view = look(&host, &t.node.me(), &group).map_err(|e| host.failure(group_id, e))?;
+    let ages = t.stored(|tx| Ages::load(tx, group_id, Some(&stored), t.now_secs()))?;
     // A key that came since the last look is new.
     let same = stored.leaf == view.leaf;
     let renewed_at = if same {
@@ -154,7 +196,7 @@ pub(super) fn details<T: Transport + 'static, M: Timer + 'static>(
     };
     Ok(json_object! {
         "renewed_at": renewed_at.map_or(Json::Null, |at| Json::Number(at.into())),
-        "overdue": same && stored.overdue(&view, t.now_secs()),
+        "overdue": same && stored.overdue(&view, &|time, at| ages.of(time, at)),
         "paused": view.paused().map_or(Json::Null, |p| Json::from(p.name())),
     })
 }
@@ -169,11 +211,14 @@ pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
     group_id: &str,
 ) -> Result<Option<i64>, Failure> {
     let stored = t.stored(|tx| load(tx, group_id))?;
-    let Some(view) = view(t, group_id, stored.as_ref())? else {
+    let now = t.now_secs();
+    let ages = t.stored(|tx| Ages::load(tx, group_id, stored.as_ref(), now))?;
+    let Some(view) = view(t, group_id, stored.as_ref(), &ages)? else {
         return Ok(None);
     };
     let rng = &t.node.backoff_rng;
-    let step = step(stored.clone(), &view, t.now_secs(), &mut |low, high| {
+    let age = |time, at| ages.of(time, at);
+    let step = step(stored.clone(), &view, now, &age, &mut |low, high| {
         draw(rng, low, high)
     });
     if stored.as_ref() != Some(&step.renewal) {

@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::owner_domains::Key;
 use super::{int, kv, text};
-use crate::platform::{StorageError, Tx};
+use crate::groups::renewal::Time;
+use crate::platform::{SqlValue, StorageError, Tx};
 
 /// The `kv` key of what is noted; there is none while no time is.
 const NOTED: &str = "future-times";
@@ -51,6 +52,13 @@ pub fn vouch(key: Key<'_>) -> String {
     serde_json::json!(["vouch", key.0, key.1, key.2, key.3]).to_string()
 }
 
+/// The name of the time `what` of a group's own key
+/// ([`crate::groups::renewal::Time`]).
+#[must_use]
+pub fn renewal(group_id: &str, what: &str) -> String {
+    serde_json::json!(["renewal", group_id, what]).to_string()
+}
+
 fn load(tx: &dyn Tx) -> Result<Noted, StorageError> {
     kv::get(tx, NOTED)?.map_or_else(
         || Ok(Noted::default()),
@@ -67,7 +75,8 @@ fn save(tx: &mut dyn Tx, noted: &Noted) -> Result<(), StorageError> {
 }
 
 /// The times that open connections run from: their approvals, and the last
-/// vouch of the domain each rests on.
+/// vouch of the domain each rests on. And those of the groups' own keys, by
+/// which these are renewed.
 fn times(tx: &dyn Tx) -> Result<BTreeMap<String, i64>, StorageError> {
     let mut found = BTreeMap::new();
     for r in tx.query(
@@ -93,6 +102,23 @@ fn times(tx: &dyn Tx) -> Result<BTreeMap<String, i64>, StorageError> {
             vouch((&domain, &identity, &directory, &name)),
             int(&r[4], w)?,
         );
+    }
+    for r in tx.query(
+        "SELECT substr(key, 13), \
+         COALESCE(json_extract(value, '$.renewed_at'), json_extract(value, '$.seen_at')), \
+         json_extract(value, '$.from'), json_extract(value, '$.refused[1]') \
+         FROM kv WHERE key LIKE 'key-renewal/%' AND json_valid(value)",
+        &[],
+    )? {
+        let group_id = text(&r[0], "kv")?;
+        for (time, at) in [Time::Key, Time::Wait, Time::Refused]
+            .into_iter()
+            .zip(&r[1..])
+        {
+            if let SqlValue::Integer(at) = at {
+                found.insert(renewal(&group_id, time.name()), *at);
+            }
+        }
     }
     Ok(found)
 }

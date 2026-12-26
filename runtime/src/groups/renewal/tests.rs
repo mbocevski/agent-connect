@@ -1,6 +1,8 @@
 //! The rules, on a clock that the tests move and with draws from the seed of the
 //! run.
 
+use std::collections::HashMap;
+
 use agentconnect_core::Rng;
 
 use super::*;
@@ -36,8 +38,12 @@ fn admin() -> View {
     }
 }
 
-/// One instance: its view, what it stored, and its draws.
+/// One instance: its view, what it stored, and its draws. It runs all the time:
+/// what passes from one step to the next is counted, unless the clock was set.
 struct One {
+    ran: i64,
+    last: i64,
+    noted: HashMap<(Time, i64), i64>,
     view: View,
     stored: Option<Renewal>,
     drawn: Drawn,
@@ -47,6 +53,9 @@ impl One {
     fn new(view: View, label: &str) -> Self {
         let drawn = Drawn::new(label);
         Self {
+            ran: 0,
+            last: i64::MAX,
+            noted: HashMap::new(),
             view,
             stored: None,
             drawn,
@@ -54,19 +63,38 @@ impl One {
     }
 
     fn step(&mut self, now: i64) -> Step {
+        self.ran += (now - self.last).max(0);
+        self.last = now;
+        if let Some(r) = &self.stored {
+            let refused = r.refused.as_ref().map(|(_, since)| *since);
+            let times = [(Time::Key, r.key_from()), (Time::Wait, r.from)];
+            for (time, at) in times
+                .into_iter()
+                .chain(refused.map(|at| (Time::Refused, at)))
+            {
+                if at > now {
+                    self.noted.entry((time, at)).or_insert(self.ran);
+                }
+            }
+        }
+        let (noted, ran) = (&self.noted, self.ran);
+        let age = |time, at| {
+            let counted = noted.get(&(time, at)).map_or(0, |from| ran - from);
+            (now - at).max(counted).max(0)
+        };
         let drawn = &mut self.drawn;
         // As the store gives it back.
         let stored = self.stored.take().map(|r| {
             let text = serde_json::to_string(&r).unwrap();
             serde_json::from_str(&text).unwrap()
         });
-        let step = step(stored, &self.view, now, &mut |l, h| drawn.draw(l, h));
+        let step = step(stored, &self.view, now, &age, &mut |l, h| drawn.draw(l, h));
         self.stored = Some(step.renewal.clone());
         step
     }
 
     fn due(&self) -> i64 {
-        self.stored.as_ref().unwrap().due
+        self.stored.as_ref().unwrap().due()
     }
 
     fn lose(&mut self, now: i64) -> bool {
@@ -126,7 +154,7 @@ fn only_a_new_key_counts_as_a_renewal() {
     one.step(T0 + 2 * HOUR + 3);
     let stored = one.stored.clone().unwrap();
     assert_eq!(stored.renewed_at, Some(T0 + 2 * HOUR));
-    assert!((T0 + 20 * HOUR..=T0 + 24 * HOUR).contains(&stored.due));
+    assert!((T0 + 20 * HOUR..=T0 + 24 * HOUR).contains(&stored.due()));
     // Seen before what follows the commit is recorded.
     one.view.leaf = "c".into();
     one.step(T0 + 3 * HOUR);
@@ -386,9 +414,9 @@ fn a_key_that_is_never_renewed_is_told_once() {
     assert!(one.step(T0 + OVERDUE_SECS).overdue);
 }
 
-/// The clock was a year ahead when the key came, or when a commit was refused.
-/// Once it is right, the next Update is one random delay away at most, and an
-/// old key is told.
+/// The clock was a year ahead when the key came. Once it is right, nothing that
+/// was stored is changed; the next Update comes as long after that as it would
+/// have, and an old key is told.
 #[test]
 fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
     let ahead = T0 + 365 * 24 * HOUR;
@@ -398,21 +426,38 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
         // known age.
         one.view.lists_resync = lists_resync;
         one.view.last_own_commit_at = ahead;
+        one.step(ahead);
+        let before = one.stored.clone();
+        let step = one.step(T0);
+        assert!(!step.start && !step.overdue);
+        assert!(step.next.unwrap() >= T0 + HOUR, "not at once again");
+        one.step(T0 + 60);
+        assert_eq!(one.stored, before, "nothing is changed");
+        let (least, most) = if lists_resync {
+            RENEW_AFTER_SECS
+        } else {
+            (0, 500 * 60)
+        };
+        let started = one.runs(T0 + 60, T0 + 30 * HOUR).unwrap();
+        // The look after the hour's count.
+        assert!((T0 + least..=T0 + most + HOUR).contains(&started));
+
+        let mut one = One::new(admin(), "renewal overdue ahead");
+        one.view.lists_resync = lists_resync;
+        one.view.last_own_commit_at = ahead;
         one.view.busy = true;
         one.step(ahead);
-        let step = one.step(T0);
-        assert!(!step.start);
-        let within = if lists_resync { SPREAD_SECS } else { 500 * 60 };
-        assert!((T0..=T0 + within).contains(&one.due()));
-        let due = one.due();
-        one.step(T0 + 1);
-        assert_eq!(one.due(), due, "drawn once");
+        one.step(T0);
         assert!(!one.step(T0 + OVERDUE_SECS - 1).overdue);
         assert!(one.step(T0 + OVERDUE_SECS).overdue);
-        one.view.busy = false;
-        let from = T0 + OVERDUE_SECS + 1;
-        assert!(one.runs(from, from + SPREAD_SECS).is_some());
     }
+
+    // Little is left, but it is counted once an hour only.
+    let mut one = One::new(admin(), "renewal little left");
+    one.step(T0);
+    let r = one.stored.as_mut().unwrap();
+    (r.from, r.after) = (ahead, 60);
+    assert_eq!(one.step(T0).next, Some(T0 + HOUR));
 
     let mut one = One::new(admin(), "renewal refused ahead");
     one.view.refused = Some(Refused {
@@ -420,20 +465,10 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
         key_kept: true,
     });
     one.step(ahead);
+    let refused = one.stored.clone().unwrap().refused;
     one.step(T0);
-    let end = T0 + REFUSED_HOLDS_SECS + SPREAD_SECS;
+    assert_eq!(one.stored.clone().unwrap().refused, refused);
+    let end = T0 + REFUSED_HOLDS_SECS + 2 * SPREAD_SECS;
     let started = one.runs(T0, end).unwrap();
     assert!(started >= T0 + REFUSED_HOLDS_SECS);
-}
-
-/// The latest time that a right clock can draw is left as it is.
-#[test]
-fn the_latest_due_time_is_no_wrong_clock() {
-    let mut latest = |_: i64, high: i64| high;
-    let first = step(None, &admin(), T0, &mut latest).renewal;
-    assert_eq!(first.due, T0 + 22 * HOUR);
-    let again = step(Some(first.clone()), &admin(), T0, &mut latest);
-    assert_eq!(again.renewal, first);
-    let before = step(Some(first.clone()), &admin(), T0 - 1, &mut latest);
-    assert_eq!(before.renewal.due, T0 - 1 + SPREAD_SECS);
 }

@@ -1046,7 +1046,7 @@ pub(super) mod tests {
         // Due again when this instance's key is, before the vote lapses.
         let again = node.group_timer_step(&mut revoke).await;
         let renewal = node.stored(|tx| super::super::renewal::load(tx, &group));
-        let renewal = renewal.unwrap().unwrap().due;
+        let renewal = renewal.unwrap().unwrap().due();
         assert!(renewal < int(vote.expires_at));
         assert_eq!(again, Ok(Some(renewal as f64)));
         assert_eq!(

@@ -61,9 +61,11 @@ pub struct Renewal {
     pub renewed_at: Option<i64>,
     /// When this was first stored for the key.
     pub seen_at: i64,
-    /// When the next Update is due.
-    pub due: i64,
-    /// Whether [`Renewal::due`] has been moved by a delay of up to
+    /// The next Update is due [`Renewal::after`] seconds after this.
+    pub from: i64,
+    /// How long that is.
+    pub after: i64,
+    /// Whether it has been put off by a delay of up to
     /// [`Renewal::within`]. It isn't moved again for being late, or an instance
     /// whose connection keeps dropping would never get to it.
     pub spread: bool,
@@ -174,6 +176,40 @@ impl View {
     }
 }
 
+/// A stored time that a delay or an age runs from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Time {
+    /// When the key came, or was first seen.
+    Key,
+    /// [`Renewal::from`].
+    Wait,
+    /// When the relay refused the commit that is pending.
+    Refused,
+}
+
+impl Time {
+    /// The running time's name for it ([`crate::store::running::renewal`]).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Wait => "wait",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// How long ago a stored time is. One in the future was stored while the clock
+/// was ahead, or the clock is behind now: it stays as it is, and what has been
+/// counted of the running time is its age ([`crate::store::running`]).
+pub type Age<'a> = &'a dyn Fn(Time, i64) -> i64;
+
+/// When to look again at what `left` seconds are left of. The running time is
+/// counted once an hour, so for a time in the future no look before that helps.
+fn look(at: i64, left: i64, now: i64) -> i64 {
+    now + if at > now { left.max(HOUR) } else { left }
+}
+
 /// What a pass comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
@@ -212,16 +248,17 @@ impl Renewal {
             // key as it was.
             None => view.lists_resync.then_some(own),
         };
-        let (due, spread) = match renewed_at {
-            Some(at) => (at + draw(RENEW_AFTER_SECS.0, RENEW_AFTER_SECS.1), false),
+        let (from, after, spread) = match renewed_at {
+            Some(at) => (at, draw(RENEW_AFTER_SECS.0, RENEW_AFTER_SECS.1), false),
             // A whole group may have been upgraded at once.
-            None => (now + draw(0, view.within()), true),
+            None => (now, draw(0, view.within()), true),
         };
         Self {
             leaf: view.leaf.clone(),
             renewed_at,
             seen_at: now,
-            due,
+            from,
+            after,
             spread,
             within: view.within(),
             lost: 0,
@@ -239,63 +276,66 @@ impl Renewal {
     }
 
     fn delay(&mut self, now: i64, draw: Draw<'_>) {
-        self.due = now + draw(0, self.within);
+        (self.from, self.after) = (now, draw(0, self.within));
         self.spread = true;
     }
 
-    /// The clock was ahead when this was stored, and is right now: its times
-    /// would hold the Update back, and the word that it is overdue, for as
-    /// long as it was ahead.
-    fn clock_was_ahead(&mut self, now: i64, draw: Draw<'_>) {
-        self.renewed_at = self.renewed_at.map(|at| at.min(now));
-        self.seen_at = self.seen_at.min(now);
-        self.delay(now, draw);
+    /// When the next Update is due by the clock.
+    #[must_use]
+    pub const fn due(&self) -> i64 {
+        self.from + self.after
+    }
+
+    /// Since when it has been due, in seconds, or in how many it will be, as a
+    /// number below 0.
+    #[must_use]
+    pub fn waited(&self, age: Age<'_>) -> i64 {
+        age(Time::Wait, self.from) - self.after
+    }
+
+    /// The time that the key's age runs from.
+    fn key_from(&self) -> i64 {
+        self.renewed_at.unwrap_or(self.seen_at)
     }
 
     /// Whether the leaf of an instance that is to renew it, or would if it
     /// weren't paused, has been the same for too long.
     #[must_use]
-    pub fn overdue(&self, view: &View, now: i64) -> bool {
-        view.watched() && now - self.renewed_at.unwrap_or(self.seen_at) >= OVERDUE_SECS
+    pub fn overdue(&self, view: &View, age: Age<'_>) -> bool {
+        view.watched() && age(Time::Key, self.key_from()) >= OVERDUE_SECS
     }
 
     /// Notes the refused commit that is pending now; until when it holds an
     /// Update back, if it does.
-    fn hold(&mut self, refused: Option<&Refused>, now: i64) -> Hold {
+    fn hold(&mut self, refused: Option<&Refused>, now: i64, age: Age<'_>) -> Hold {
         let Some(refused) = refused else {
             self.refused = None;
             return Hold::Free;
         };
         let since = match &self.refused {
-            // Not in the future: the clock may have been ahead.
-            Some((commit, since)) if *commit == refused.commit => (*since).min(now),
+            Some((commit, since)) if *commit == refused.commit => *since,
             _ => now,
         };
         self.refused = Some((refused.commit.clone(), since));
         if !refused.key_kept {
             return Hold::Settled;
         }
-        let until = since + REFUSED_HOLDS_SECS;
-        if now < until {
-            Hold::Until(until)
-        } else {
-            Hold::Free
+        match REFUSED_HOLDS_SECS - age(Time::Refused, since) {
+            left @ 1.. => Hold::Until(look(since, left, now)),
+            _ => Hold::Free,
         }
     }
 }
 
 /// One look at the group.
-pub fn step(stored: Option<Renewal>, view: &View, now: i64, draw: Draw<'_>) -> Step {
+pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: Draw<'_>) -> Step {
     let mut r = match stored {
         Some(r) if r.leaf == view.leaf => r,
         before => Renewal::new(before.as_ref(), view, now, draw),
     };
     r.within = view.within();
-    if r.due - now > RENEW_AFTER_SECS.1 {
-        r.clock_was_ahead(now, draw);
-    }
     // Whatever else is in the way: its time runs from the refusal.
-    let hold = r.hold(view.refused.as_ref(), now);
+    let hold = r.hold(view.refused.as_ref(), now, age);
     if !view.watched() {
         return Step {
             renewal: r,
@@ -304,12 +344,16 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, draw: Draw<'_>) -> S
             overdue: false,
         };
     }
-    let is_overdue = r.overdue(view, now);
+    let is_overdue = r.overdue(view, age);
     let overdue = is_overdue && !r.told;
     r.told = is_overdue;
-    let tell = (!r.told).then(|| r.renewed_at.unwrap_or(r.seen_at) + OVERDUE_SECS);
-    let (start, next) = if now < r.due {
-        (false, Some(r.due))
+    let tell = (!r.told).then(|| {
+        let from = r.key_from();
+        look(from, OVERDUE_SECS - age(Time::Key, from), now)
+    });
+    let waited = r.waited(age);
+    let (start, next) = if waited < 0 {
+        (false, Some(look(r.from, -waited, now)))
     } else if view.paused().is_some()
         || view.kept_keys >= KEPT_KEYS
         || matches!(hold, Hold::Settled)
@@ -319,13 +363,13 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, draw: Draw<'_>) -> S
         (false, Some(until))
     } else if view.busy {
         (false, Some(now + AGAIN_SECS))
-    } else if !r.spread && now - r.due > LATE_SECS {
+    } else if !r.spread && waited > LATE_SECS {
         r.delay(now, draw);
-        (false, Some(r.due))
+        (false, Some(r.due()))
     } else {
         // Whatever becomes of it, the next isn't at once.
         r.delay(now, draw);
-        (true, Some(r.due))
+        (true, Some(r.due()))
     };
     Step {
         renewal: r,
