@@ -281,28 +281,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// While the clock isn't believed, ask the relay for its own; if the two
-    /// agree, the clock is believed and what is due is deleted ([`trusted`]).
+    /// While the clock isn't believed, ask the relay for its own. If the two
+    /// have agreed for long enough, the clock is believed and what is due is
+    /// deleted ([`trusted`]). A relay on this computer has the same clock and
+    /// isn't asked.
     async fn ask_relay_time(&self) {
         let waits = || super::lock(&self.housekeeping.counted).is_some_and(|c| c.trusted.waits());
-        if !waits() || !self.link_connected() {
+        if !waits() || !self.link_connected() || self.rest.is_local() {
             return;
         }
         let Some(relay) = self.rest.time().await else {
             return;
         };
-        {
-            let mut counted = super::lock(&self.housekeeping.counted);
-            let now = self.now_secs();
-            let agrees = relay.abs_diff(now) <= trusted::AGREES_SECS;
-            tracing::info!(agrees, "relay_time");
-            let Some(counted) = counted.as_mut().filter(|_| agrees) else {
-                return;
-            };
-            // Stored by the next count, as the end of a wait.
-            counted.trusted = Trusted::clock(now);
+        // To the time of the answer; what it changes is stored by the next.
+        self.count_running();
+        if let Some(counted) = super::lock(&self.housekeeping.counted).as_mut() {
+            counted.trusted = counted.trusted.heard(relay);
         }
-        self.housekeep().await;
+        if waits() {
+            self.count_running();
+        } else {
+            self.housekeep().await;
+        }
     }
 
     /// The time that retention deletes by: the clock's, unless that has just

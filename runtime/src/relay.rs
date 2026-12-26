@@ -430,6 +430,14 @@ impl Why {
     }
 }
 
+/// The host of a URL's `host:port`, an IPv6 address without its brackets.
+fn host_of(host_port: &str) -> &str {
+    match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    }
+}
+
 /// Whether `host` is this machine, as the Python runtime's config decides
 /// it for a plain `ws://` relay.
 fn loopback(host: &str) -> bool {
@@ -462,10 +470,7 @@ pub fn check_relay_url(url: &str, secure: &str, plain: &str) -> Result<(), Relay
             host_port
         };
     let bad = |why: &str| Err(RelayError::BadUrl(format!("{why}: {scheme}://{shown}")));
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.split(':').next().unwrap_or_default(),
-    };
+    let host = host_of(host_port);
     if host.is_empty() {
         return bad("no host");
     }
@@ -1646,6 +1651,13 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
             });
         }
         Ok(Value::Object(data))
+    }
+
+    /// Whether the relay's address says that it runs on this computer. A proxy
+    /// or a public name can hide it.
+    pub fn is_local(&self) -> bool {
+        let authority = self.base.split_once("://").map_or("", |(_, rest)| rest);
+        loopback(host_of(authority.split('/').next().unwrap_or_default()))
     }
 
     /// The relay's clock, in unix seconds: the `Date` of its answer to a request

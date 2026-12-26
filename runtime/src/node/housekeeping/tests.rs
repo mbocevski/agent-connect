@@ -1721,18 +1721,51 @@ async fn after_a_day_of_running_retention_goes_by_the_clock() {
     drop(dir);
 }
 
-/// The relay's clock ends the wait if it agrees with ours, at the first start
-/// too, and what is due is deleted at once. One that says something else, or
-/// nothing, leaves the wait as it is, and a clock that is believed asks nothing.
+/// [`node_with`] whose relay is on another computer.
+fn elsewhere(
+    clock: Arc<FakeClock>,
+    timer: Arc<ManualTimer>,
+    transport: Arc<MemoryTransport>,
+) -> (
+    tempfile::TempDir,
+    crate::node::outbox::tests::Memory,
+    String,
+) {
+    let keys = Arc::new(crate::platform::MemoryKeyStore::new());
+    crate::node::test_support::node_set_up(clock, timer, keys, transport, |cfg| {
+        cfg.relay_url = "wss://relay.test".into();
+    })
+}
+
+/// A relay on this computer has the same clock, so it isn't asked.
+#[tokio::test(flavor = "current_thread")]
+async fn a_relay_on_this_computer_is_not_asked() {
+    let clock = Arc::new(FakeClock::new(START));
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let transport = Arc::new(transport.with_pings());
+    let (_dir, node, _group) = node_with(clock, timer, Arc::clone(&transport));
+    let _relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+    node.on_connected().await;
+    assert_eq!(transport.requests().len(), 0);
+    assert_ne!(node.retention_now(), node.now_secs(), "it waits");
+    node.stop().await;
+}
+
+/// The relay's clock ends the wait if it agrees with ours twice, most of an hour
+/// of running apart, at the first start too, and what is due is deleted then.
+/// One that says something else, or nothing, leaves the wait as it is, a relay
+/// on this computer isn't asked, and a clock that is believed asks nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
-    // START, 2025-01-01, in the forms the relay could send, and whether it ends.
+    // It answers the same at 2025-01-01 00:00 (START) and 50 minutes later.
     for (date, ends) in [
         (Some("Wed, 01 Jan 2025 00:00:00 GMT"), true),
         (Some("Wed, 01 Jan 2025 01:00:00 GMT"), true),
-        (Some("Tue, 31 Dec 2024 23:00:00 GMT"), true),
+        (Some("Tue, 31 Dec 2024 23:50:00 GMT"), true),
         (Some("Wed, 01 Jan 2025 01:00:01 GMT"), false),
-        (Some("Tue, 31 Dec 2024 22:59:59 GMT"), false),
+        (Some("Tue, 31 Dec 2024 23:49:59 GMT"), false),
         (Some("Thu, 01 Jan 2026 00:00:00 GMT"), false),
         (Some("now"), false),
         (None, false),
@@ -1750,7 +1783,7 @@ async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
         });
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
         let transport = Arc::new(transport.with_pings());
-        let (_dir, node, group) = node_with(clock, timer, Arc::clone(&transport));
+        let (_dir, node, group) = elsewhere(clock, Arc::clone(&timer), Arc::clone(&transport));
         let now = node.now_secs();
         node.tx(|tx| {
             tx.execute(
@@ -1766,19 +1799,79 @@ async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
                 .len()
         };
         let asked = || transport.requests().len();
+        // As after a kill: only the store is left of it.
+        let killed = || *crate::node::lock(&node.housekeeping.counted) = None;
         // Not connected: nobody to ask.
         node.on_connected().await;
         assert_eq!((old(), asked()), (1, 0), "{date:?}");
-        let _peer = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+        let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
         node.on_connected().await;
-        assert_eq!((old(), asked()), (usize::from(!ends), 1), "{date:?}");
-        assert_eq!(node.retention_now(), if ends { now } else { 0 }, "{date:?}");
-        // As after a kill: only the store is left of it.
-        *crate::node::lock(&node.housekeeping.counted) = None;
+        assert_eq!((old(), asked()), (1, 1), "{date:?}: one isn't enough");
+        idle(&timer, &mut relay, 3000).await;
+        node.count_running();
+        killed();
         node.on_connected().await;
-        assert_eq!(asked(), if ends { 1 } else { 2 }, "{date:?}");
+        assert_eq!((old(), asked()), (usize::from(!ends), 2), "{date:?}");
+        let believed = node.retention_now() == node.now_secs();
+        assert_eq!(believed, ends, "{date:?}");
+        killed();
+        node.on_connected().await;
+        assert_eq!(asked(), if ends { 2 } else { 3 }, "{date:?}");
         node.stop().await;
     }
+}
+
+/// A clock that is wrong at the start, for the relay too, and then put right:
+/// the first answer agrees, and nothing is deleted.
+#[tokio::test(flavor = "current_thread")]
+async fn a_relay_with_the_same_wrong_clock_deletes_nothing() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.node.believe_clock();
+    history(&w, now - 10);
+    let all = left(&w);
+    let hear = |at| {
+        w.node.count_running();
+        let mut counted = crate::node::lock(&w.node.housekeeping.counted);
+        let c = counted.as_mut().unwrap();
+        c.trusted = c.trusted.heard(at);
+    };
+    w.jump(now + 400 * 86_400);
+    hear(now + 400 * 86_400);
+    w.node.housekeep().await;
+    assert_eq!(left(&w), all);
+    w.jump(now + 60);
+    hear(now + 60);
+    w.node.housekeep().await;
+    assert_eq!(left(&w), all);
+    w.node.stop().await;
+}
+
+/// The join ledger keeps its entries for the wait, and lets them go after it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_join_ledger_empties_after_the_wait() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.node.believe_clock();
+    let kp_ref = agentconnect_core::encoding::b64(&w.node.event_rng().array::<32>().unwrap());
+    w.execute(
+        "INSERT INTO join_ledger (request_id, invite_id, kp_ref, forget_after) \
+         VALUES ('one', 'inv', ?, ?)",
+        &[SqlValue::Text(kp_ref), SqlValue::Integer(now + 5)],
+    );
+    let held = || {
+        w.node
+            .stored(|tx| Ok(w.node.joins.with_ledger(tx, |l| l.len())))
+            .unwrap()
+            .unwrap()
+    };
+    w.jump(now + 3 * 86_400);
+    w.node.housekeep().await;
+    assert_eq!(held(), 1);
+    w.node.believe_clock();
+    w.node.housekeep().await;
+    assert_eq!(held(), 0);
+    w.node.stop().await;
 }
 
 /// A jump while connected is asked about by the hourly count.
@@ -1789,7 +1882,7 @@ async fn a_jump_while_connected_is_asked_about() {
         MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
     let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
     let transport = Arc::new(transport.with_pings());
-    let (_dir, node, _group) = node_with(clock, Arc::clone(&timer), Arc::clone(&transport));
+    let (_dir, node, _group) = elsewhere(clock, Arc::clone(&timer), Arc::clone(&transport));
     let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
     node.believe_clock();
     {

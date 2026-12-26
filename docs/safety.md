@@ -1008,22 +1008,32 @@ running. Retention then goes by the time from before, plus what the daemon runs.
 That holds for the transcript, the audit log, events, the knocks and what the
 rules' caps count. The limits by number and size apply all the time.
 
-The daemon believes the clock again as soon as the relay's clock agrees with it
-to within an hour. It asks the relay when it connects, and every hour while it is
-connected. The relay can only confirm the clock: the daemon never takes the time
-from it. Without such an answer, the daemon believes the clock once it has run
-for a day in all.
+The daemon believes the clock again once it has run for a day in all, or sooner if
+the relay's clock agrees with it to within an hour, twice, with most of an hour
+of running between the two answers. It asks the relay when it connects, and every
+hour while it is connected. It never takes the time from the relay. But an answer
+isn't proof: a relay on the same computer has the same clock, and a dishonest one
+can say what fits. The daemon doesn't ask a relay whose address is this computer;
+behind a proxy or a public name it can't tell. A clock that is wrong for hours,
+with a relay that agrees, is believed.
 
 A computer that was off or asleep for more than a day looks the same as a jump,
-and so does the first start. With a relay that answers, this ends with the next
-connection. Without one, as for a daemon that stays offline or in a browser,
-old entries stay until the day is over, and each further break of more than a
-day begins it again. If the daemon never runs for a day in all between two such
-breaks, retention by age falls behind.
+and so does the first start. Without a relay that answers, as for a daemon that
+stays offline, in a browser, or with its relay on the same computer, old entries
+stay until the day is over, and each further break of more than a day begins it
+again. If the daemon never runs for a day in all between two such breaks,
+retention by age falls behind.
 
-A clock that stays wrong for longer is believed in the end. Entries stored while
-the clock was behind go by the time they were stored with, so they are deleted
-after that day if it lies further back than the retention.
+Steps of less than a day are believed one by one, however many there are, since a
+computer that is off every night takes one every day.
+
+Only retention waits. What has a time limit still ends by the clock, also when it
+is ahead: invites, pending joins, connections that a rule made, messages held for
+approval, and messages kept while the relay is out of reach.
+
+Entries stored while the clock was behind go by the time they were stored with.
+Once the clock is believed again, they are deleted if that lies further back than
+the retention.
 
 ## Standing rules
 

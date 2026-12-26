@@ -7,10 +7,16 @@
 //! looks the same, and so does the first start; then what is old is only deleted
 //! that much later. The limits by number and size need no time and go on.
 //!
-//! The relay can end the wait, as a second witness: if its clock agrees with
-//! ours ([`AGREES_SECS`]), ours is believed. It can do no more than that. It
-//! never sets the time, so a relay that lies can only confirm a clock that is
-//! wrong already, or leave the wait as it is.
+//! The relay can shorten the wait: if its clock agrees with ours
+//! ([`AGREES_SECS`]) twice, with [`AGREES_FOR_SECS`] of running between the two
+//! and neither a jump nor an answer that disagrees, ours is believed. It never
+//! sets the time. It isn't independent, though: it may run on this computer,
+//! or repeat the time that we sign our requests with. So one answer isn't
+//! enough: until the second, time synchronisation has normally put right a
+//! clock that was wrong at the start.
+//!
+//! Steps of less than [`STEP_SECS`] are believed one by one. Their sum isn't
+//! limited: a computer that is off every night takes such a step every day.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +30,10 @@ pub const STEP_SECS: i64 = 86_400;
 pub const WAIT_SECS: i64 = 86_400;
 /// How far the relay's clock may be from ours and still confirm it.
 pub const AGREES_SECS: u64 = 3600;
-/// How old what is stored gets, at most, while the runtime runs.
+/// How long the runtime has to run from one answer that agrees to the one that
+/// ends the wait: a little less than an hour, as it asks every hour.
+pub const AGREES_FOR_SECS: i64 = 3000;
+/// How old what is stored gets, at most, while the clock is believed.
 const SAVE_EVERY_SECS: i64 = 3600;
 
 /// The `kv` key it is kept under.
@@ -38,6 +47,8 @@ pub struct Trusted {
     clock: i64,
     /// What has yet to run until the clock is believed again.
     wait: i64,
+    /// What `wait` was when the relay's clock first agreed.
+    agreed: Option<i64>,
 }
 
 impl Trusted {
@@ -48,6 +59,7 @@ impl Trusted {
             at: now,
             clock: now,
             wait: 0,
+            agreed: None,
         }
     }
 
@@ -59,6 +71,7 @@ impl Trusted {
             at: 0,
             clock: now,
             wait: WAIT_SECS,
+            agreed: None,
         }
     }
 
@@ -87,15 +100,37 @@ impl Trusted {
             at,
             clock: now,
             wait,
+            // It says nothing of a clock that has been set since.
+            agreed: self.agreed.filter(|_| wait > 0 && ahead.abs() <= STEP_SECS),
         }
     }
 
-    /// Whether this is to be stored, where `saved` is: at a jump, at the end of
-    /// a wait, and every hour.
+    /// With the relay's clock at `relay`, the clock being where the last
+    /// [`Self::step`] had it.
+    #[must_use]
+    pub fn heard(self, relay: i64) -> Self {
+        if relay.abs_diff(self.clock) > AGREES_SECS {
+            return Self {
+                agreed: None,
+                ..self
+            };
+        }
+        match self.agreed {
+            Some(first) if first - self.wait >= AGREES_FOR_SECS => Self::clock(self.clock),
+            Some(_) => self,
+            None => Self {
+                agreed: Some(self.wait),
+                ..self
+            },
+        }
+    }
+
+    /// Whether this is to be stored, where `saved` is: whatever changes during a
+    /// wait, so that a run of less than an hour counts too, and else every hour.
     #[must_use]
     pub fn differs(self, saved: Self) -> bool {
-        (self.wait == 0) != (saved.wait == 0)
-            || self.wait > saved.wait
+        self.wait != saved.wait
+            || self.agreed != saved.agreed
             || self.clock.abs_diff(saved.clock) >= SAVE_EVERY_SECS.unsigned_abs()
     }
 }
@@ -168,15 +203,44 @@ mod tests {
         assert_eq!(t.step(NOW + 900, 0).at, NOW + 500);
     }
 
+    /// Two answers that agree end the wait, if the runtime has run long enough
+    /// between them, a restart or a night off notwithstanding.
     #[test]
-    fn it_is_stored_at_a_change_and_every_hour() {
+    fn the_relay_confirms_with_two_answers() {
+        let t = Trusted::clock(NOW).step(NOW + YEARS, 0);
+        let once = t.heard(NOW + YEARS + 3600);
+        assert_eq!((once.at, once.wait), (NOW, WAIT_SECS));
+        assert_eq!(once.heard(NOW + YEARS), once);
+        let ran = |t: Trusted, secs| t.step(t.clock + secs, secs);
+        let short = ran(once, AGREES_FOR_SECS - 1);
+        assert!(short.heard(short.clock).waits());
+        let night = short.step(short.clock + 40_000, 0);
+        let long = ran(night, 1);
+        assert!(long.waits(), "not by itself");
+        assert_eq!(long.heard(long.clock - 3600), Trusted::clock(long.clock));
+        // One that disagrees, or a clock that has been set, begins again.
+        for off in [-3601, 3601, -YEARS] {
+            let no = long.heard(long.clock + off);
+            assert!(no.waits() && no.agreed.is_none(), "{off}");
+            assert!(no.heard(no.clock).waits(), "{off}");
+        }
+        for set in [YEARS, STEP_SECS + 1, -STEP_SECS - 1, -YEARS] {
+            let t = long.step(long.clock + set, 0);
+            assert!(t.heard(t.clock).waits(), "{set}");
+        }
+    }
+
+    #[test]
+    fn it_is_stored_every_hour_and_at_each_change_of_a_wait() {
         let t = Trusted::clock(NOW);
         assert!(!t.step(NOW + 3599, 3599).differs(t));
         assert!(t.step(NOW + 3600, 3600).differs(t));
         assert!(t.step(NOW - 3600, 0).differs(t));
         let jumped = t.step(NOW + YEARS, 0);
         assert!(jumped.differs(t));
-        assert!(!jumped.step(NOW + YEARS + 60, 60).differs(jumped));
+        assert!(!jumped.step(NOW + YEARS + 60, 0).differs(jumped));
+        assert!(jumped.step(NOW + YEARS + 60, 60).differs(jumped));
+        assert!(jumped.heard(jumped.clock).differs(jumped));
         let last = Trusted { wait: 5, ..jumped };
         assert!(last.step(jumped.clock + 5, 5).differs(last));
         let again = Trusted {

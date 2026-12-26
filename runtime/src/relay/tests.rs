@@ -2597,3 +2597,31 @@ fn http_dates_are_read() {
         assert_eq!(super::http_date(date), secs, "{date}");
     }
 }
+
+/// Which addresses say that the relay runs on this computer.
+#[test]
+fn a_relay_on_this_computer_is_told_by_its_address() {
+    let w = world("relay-local");
+    for (base, local) in [
+        ("https://relay.example.org", false),
+        ("https://relay.example.org:8443/x", false),
+        ("https://localhost.example.org", false),
+        ("http://localhost:8080", true),
+        ("https://127.0.0.1", true),
+        ("http://[::1]:8080/", true),
+    ] {
+        let (transport, _incoming) = MemoryTransport::new(|_| json_answer(204, &json!({})));
+        let rest = RelayRest::new(
+            base,
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rest.is_local(), local, "{base}");
+    }
+}
