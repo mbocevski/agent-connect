@@ -578,7 +578,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("locked.sqlite3");
         let open = || {
-            let conn = Connection::open(&path).unwrap();
+            let conn = crate::db::open_connection(&path, OpenFlags::default()).unwrap();
             conn.busy_timeout(std::time::Duration::ZERO).unwrap();
             conn
         };
