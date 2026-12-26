@@ -730,3 +730,25 @@ async fn a_rules_approval_sends_the_knocker_what_the_humans_does() {
     };
     assert_eq!(approved(true).await, approved(false).await);
 }
+
+/// A knock under the node's own identity is dropped before any rule is asked,
+/// also one that would let another in.
+#[tokio::test]
+async fn a_knock_under_the_nodes_own_identity_is_dropped_whatever_a_rule_says() {
+    let w = world(&["alice"]);
+    let secret = w.node.keys().get(crate::identity::IDENTITY).unwrap();
+    let identity = Identity::from_secret_bytes(&secret.unwrap()[..].try_into().unwrap());
+    let rng = Rng::for_test("own-knock");
+    let clock = Arc::clone(&w.clock);
+    let instance = identity.create_instance(&rng, &*clock).unwrap();
+    let copy = Knocker {
+        identity: identity.id(),
+        client: Client::new(MemoryStore::new(), rng, instance, clock).unwrap(),
+    };
+    assert_eq!(copy.identity, w.node.me());
+    w.pinned("pinned", 10, &[&copy.identity]);
+    w.knock(&w.doors[0], &copy, None).await;
+    assert_eq!(w.knocks("status"), [""; 0]);
+    let dropped = w.texts("SELECT reason FROM audit WHERE decision = 'drop'");
+    assert_eq!(dropped, ["knock_self"]);
+}

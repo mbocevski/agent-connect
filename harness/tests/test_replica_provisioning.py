@@ -193,6 +193,37 @@ async def test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_t
     ]
 
 
+async def test_an_ordinary_invite_lets_no_device_of_the_inviter_in_unasked(
+    cluster: Cluster, group: GroupFixture
+) -> None:
+    """The inviter approves joins by itself (auto_approve is on), but not that
+    of a device which has its own identity (SPEC 6.2): its human is asked, and
+    the group stays as it is until then."""
+    (a, b), gid = await group(2)
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
+    await converged([a, b], gid)
+    epoch = b.epoch(gid)
+    invite = await b.create_invite(gid, max_uses=2)
+    copy = await cluster.node("copy", identity_of=b)
+    await copy.accept_invite(invite["url"])
+    await b.wait(lambda: len(b.approvals()) == 1)
+    (waiting,) = b.approvals()
+    assert (waiting["identity"], waiting["instance_id"]) == (b.me, copy.instance_id)
+    assert waiting["claims"] == "own_identity"
+    (told,) = b.human_events(gid, "pending_approval")
+    assert (told["claims"], told["warning"]) == (waiting["claims"], waiting["warning"])
+
+    # A stranger on the same invite, later: approved, so the copy's request
+    # had its turn and was left alone.
+    stranger = await cluster.node("stranger")
+    await stranger.accept_invite(invite["url"])
+    await converged([a, b, stranger], gid)
+    assert b.epoch(gid) == epoch + 1
+    assert not copy.has_group(gid)
+    assert [w["request_id"] for w in b.approvals()] == [waiting["request_id"]]
+    assert data(a, "instance_joined") == []
+
+
 async def test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite(
     cluster: Cluster, group: GroupFixture
 ) -> None:

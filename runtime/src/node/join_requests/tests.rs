@@ -1856,3 +1856,128 @@ async fn an_added_instances_other_requests_end() {
     );
     w.node.stop().await;
 }
+
+/// A device of `identity`, with an instance of its own.
+fn device_of(w: &World, label: &str, identity: &Identity) -> Client<MemoryStore> {
+    let rng = Rng::for_test(label);
+    let instance = identity.create_instance(&rng, w.clock.as_ref()).unwrap();
+    Client::new(
+        MemoryStore::new(),
+        Rng::for_test(&format!("{label}/client")),
+        instance,
+        Arc::clone(&w.clock) as Arc<dyn crate::platform::Clock>,
+    )
+    .unwrap()
+}
+
+/// A device with a copy of the node's own identity key.
+fn copy_of_own_key(w: &World, label: &str) -> Client<MemoryStore> {
+    let secret = w.node.keys().get(crate::identity::IDENTITY).unwrap();
+    let identity = Identity::from_secret_bytes(&secret.unwrap()[..].try_into().unwrap());
+    device_of(w, label, &identity)
+}
+
+/// The request waits for the human, who is told what it claims; no Add is queued
+/// and no rule was used.
+fn waits(w: &World, env: &Value) {
+    let id = env["msg_id"].as_str().unwrap();
+    assert_eq!(statuses(w, &[id]), ["pending"], "waits for the human");
+    assert_eq!(
+        count(w, "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'"),
+        0
+    );
+    assert_eq!(count(w, "SELECT COUNT(*) FROM auto_connections"), 0);
+    assert_eq!(count(w, "SELECT COUNT(*) FROM rule_uses"), 0);
+    let told = events(w, "pending_approval").pop().unwrap();
+    assert_eq!(told["claims"], "own_identity");
+    let warning = told["warning"].as_str().unwrap();
+    assert!(warning.contains("claims to be you"), "{warning}");
+}
+
+/// A device under the node's own identity is let in by nobody but the human,
+/// whatever lets others in unasked: `auto_approve` on an ordinary invite, or
+/// the pinned rule on an invite made for it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_device_under_the_nodes_own_identity_waits_for_the_human() {
+    for (label, pinned_only) in [("own-auto", false), ("own-pinned", true)] {
+        let w = world(label, |c| c.auto_approve = true);
+        let copy = copy_of_own_key(&w, &format!("node-join-request/{label}/copy"));
+        let me = w.node.transact(None, |t| Ok(t.node.me())).unwrap();
+        assert_eq!(copy.instance().identity(), me);
+        pin(&w, &me);
+        let secret = invite_pinned(&w, 1, pinned_only);
+        let (raw, mailbox) = request(&copy, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        waits(&w, &env);
+        w.node.stop().await;
+    }
+}
+
+/// Another device of another member is approved as before: only the node's own
+/// identity is left to the human here.
+#[tokio::test(flavor = "current_thread")]
+async fn auto_approve_still_takes_another_device_of_another_member() {
+    let w = world("member-auto", |c| c.auto_approve = true);
+    let identity = w.joiner.instance().identity().to_owned();
+    let instances = json!([{"instance_id": "0011223344556677", "mailbox_id": "m"}]);
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, role, instances) \
+                 VALUES (?, ?, 'member', ?)",
+                &[
+                    text(&w.group),
+                    text(&identity),
+                    text(&instances.to_string()),
+                ],
+            )
+        })
+        .unwrap();
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&w.joiner, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(
+        statuses(&w, &[env["msg_id"].as_str().unwrap()]),
+        ["approving"]
+    );
+    assert_eq!(events(&w, "pending_approval")[0].get("claims"), None);
+    w.node.stop().await;
+}
+
+/// A replica invite the human pinned to one device is their word for that
+/// device: `auto_approve` lets it in, as before. Unpinned, it waits.
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_replica_invite_pinned_to_a_device_lets_it_in_unasked() {
+    for (label, pinned, want) in [
+        ("replica-pinned", true, "approving"),
+        ("replica-unpinned", false, "pending"),
+    ] {
+        let w = world(label, |c| c.auto_approve = true);
+        let copy = copy_of_own_key(&w, &format!("node-join-request/{label}/copy"));
+        let secret = invite(&w, 1);
+        let instance = format!("{:016x}", copy.instance().instance_id());
+        w.node
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE invites SET replica = 1, instance = ? WHERE invite_id = ?",
+                    &[
+                        if pinned {
+                            text(&instance)
+                        } else {
+                            SqlValue::Null
+                        },
+                        text(&secret.id_b64()),
+                    ],
+                )
+            })
+            .unwrap();
+        let (raw, mailbox) = request(&copy, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        let id = env["msg_id"].as_str().unwrap();
+        assert_eq!(statuses(&w, &[id]), [want], "{label}");
+        w.node.stop().await;
+    }
+}

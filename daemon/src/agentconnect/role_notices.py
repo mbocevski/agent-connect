@@ -1,7 +1,8 @@
 """What ``agentconnect events`` tells the human below the events about who
 holds a role, about a removal that failed, about a member that has sent nothing
 (docs/groups.md, "Departed roles" and "Membership events"), about a change that
-waits, may have failed or landed late, and about a message that was never sent. Identities
+waits, may have failed or landed late, about a message that was never sent, and
+about a request from a device that claims to be the human's own. Identities
 and names come from peers: every value is cleaned."""
 
 from __future__ import annotations
@@ -52,19 +53,22 @@ def notice(event: Mapping[str, Any]) -> list[str]:
     if not isinstance(data, Mapping):
         return []
     match event.get("type"):
+        case "pending_approval":
+            lines = [clean(data["warning"])] if data.get("warning") else []
         case "roles_held":
-            return [
+            lines = [
                 "This is a new instance of yours. Who holds a role in the group:",
                 *_holders(event, data),
             ]
         case "group_rejoined" if data.get("roles"):
-            return ["Who holds a role in the group:", *_holders(event, data)]
+            lines = ["Who holds a role in the group:", *_holders(event, data)]
         case "removal_failed":
-            return _removal(data)
+            lines = _removal(data)
         case "member_silent":
-            return _silent(event, data)
+            lines = _silent(event, data)
         case kind:
-            return _unanswered(kind, data)
+            lines = _unanswered(kind, data)
+    return lines
 
 
 def _holders(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:

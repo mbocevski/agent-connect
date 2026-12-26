@@ -173,7 +173,7 @@ fn run(
             let group = a["group_id"].as_str().unwrap();
             approvals::testing::rule_still_approves(h, tx, group, &approval).map(|()| Value::Null)
         }
-        "list" => approvals::join_approvals(h, tx, human)
+        "list" => approvals::join_approvals(h, tx, "ac:v0:me", human)
             .map(|all| Value::Array(all.iter().map(Value::from).collect())),
         other => panic!("an op the vectors don't make: {other}"),
     }

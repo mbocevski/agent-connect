@@ -390,10 +390,33 @@ fn a_request_whose_identity_isnt_one_fails_the_list() {
     let (_dir, store) = store_with_request("ac:v0:not-a-key");
     let h = Host { room: Ok(None) };
     let got = store
-        .transaction(|tx| Ok(approvals::join_approvals(&h, tx, &human())))
+        .transaction(|tx| Ok(approvals::join_approvals(&h, tx, "ac:v0:me", &human())))
         .unwrap();
     assert!(
         matches!(&got, Err(GroupError::Failed(m)) if m == "unreadable row: approvals.identity"),
         "{got:?}"
     );
+}
+
+/// A request under this runtime's own identity is listed with a warning, one
+/// under any other without.
+#[test]
+fn a_request_under_the_own_identity_is_listed_with_a_warning() {
+    let rng = agentconnect_core::Rng::for_test("approvals/own-identity");
+    let who = agentconnect_core::Identity::generate(&rng).unwrap().id();
+    let (_dir, store) = store_with_request(&who);
+    let h = Host { room: Ok(None) };
+    for (me, claims) in [(who.as_str(), Some("own_identity")), ("ac:v0:me", None)] {
+        let listed = store
+            .transaction(|tx| Ok(approvals::join_approvals(&h, tx, me, &human())))
+            .unwrap()
+            .unwrap();
+        let [listed] = &listed[..] else {
+            panic!("{listed:?}")
+        };
+        let listed = serde_json::Value::from(listed);
+        assert_eq!(listed["identity"], who);
+        assert_eq!(listed["claims"].as_str(), claims);
+        assert_eq!(listed["warning"].is_string(), claims.is_some());
+    }
 }

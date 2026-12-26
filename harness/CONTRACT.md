@@ -123,7 +123,10 @@ and `reject_message`, and the choice of a group's adapters through
 in `stored.py` reads from a node's database, which it stops the node for;
 `kept_until` does so until the node has written what is expected.
 `identity_of` makes a node a replica: it starts with a copy of
-the other node's identity key.
+the other node's identity key. A node never lets a device of its own identity in
+by itself: `Cluster.invite` and `Cluster.group` approve it
+as the inviter's human, and a scenario that accepts an invite itself calls
+`Cluster.admitted`.
 A group's events read the same whether or not the node still holds it,
 so a test that asserts an event is absent first checks the node holds, or
 held, the group.

@@ -181,6 +181,8 @@ APPROVAL: dict[str, Any] = {
     "known?": {"groups": "int", "verified_in": ["str"]},
     "owner_domain?": "str",
     "owner_domain_check?": Opt("str"),
+    "claims?": "str",
+    "warning?": "str",
 }
 HELD_DECISION: dict[str, Any] = {"hold_id": "str", "group_id": "str", "status": "str"}
 SAFETY: dict[str, Any] = {"group_id": "str", "settings": "object", "overrides": "object"}
@@ -339,6 +341,8 @@ SCHEMAS: dict[str, Any] = {
                 "identity": "str",
                 "fingerprint": "str",
                 "received_at": "int",
+                "claims?": "str",
+                "warning?": "str",
                 "identity_requests?": "int",
                 "instance_id?": Opt("str"),
                 "mailbox_id?": "str",
@@ -535,7 +539,9 @@ NOTES: dict[str, str] = {
         "`scope` is `human`, or `agent` when only the agent token is at hand (an agent's "
         "user in the separate-OS-user mode): then the list holds only the agent's own held "
         "sends, whatever waits for the human. `messages` are the messages the safety policy "
-        "holds: `direction` is `in` (from `sender`) or `out` (your agent's)."
+        "holds: `direction` is `in` (from `sender`) or `out` (your agent's). `claims` and "
+        "`warning` are there for a join by a device that claims to be you: `own_identity`, "
+        "and what to check."
     ),
     "approvals approve": "`status` is `approving`.",
     "approvals approve (knock)": (

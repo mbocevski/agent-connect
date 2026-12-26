@@ -656,14 +656,32 @@ class Cluster:
         self, inviter: Node, joiner: Node, group_id: str, approve: bool = True
     ) -> None:
         """Create an invite, redeem it, and (with auto-approve) wait until the
-        joiner and every existing member have settled on the new epoch."""
+        joiner and every existing member have settled on the new epoch. The
+        inviter's human lets in another device of its own (:meth:`admitted`)."""
         before = inviter.epoch(group_id)
         invite = await inviter.create_invite(group_id)
         await joiner.accept_invite(invite["url"])
         if not approve:
             return
-        await joiner.wait(lambda: joiner.has_group(group_id))
+        await self.admitted(inviter, joiner, group_id)
         await self.settle(group_id, before + 1)
+
+    async def admitted(self, inviter: Node, joiner: Node, group_id: str) -> None:
+        """Wait until ``joiner``, which accepted an invite of ``inviter``, is in
+        the group. Auto-approve leaves another device of the inviter's own
+        identity to the human (SPEC 6.2), who approves it here."""
+
+        def waiting() -> list[str]:
+            return [
+                a["request_id"]
+                for a in inviter.approvals()
+                if a["group_id"] == group_id and a["identity"] == joiner.me and "claims" in a
+            ]
+
+        await joiner.wait(lambda: joiner.has_group(group_id) or bool(waiting()))
+        for request_id in waiting():
+            await inviter.approve(request_id)
+        await joiner.wait(lambda: joiner.has_group(group_id))
 
     async def settle(self, group_id: str, epoch: int) -> None:
         """Wait until every member node is at ``epoch`` with an idle outbox."""
@@ -704,7 +722,7 @@ class Cluster:
             else:
                 before = first.epoch(gid)
                 await joiner.accept_invite(url)
-                await joiner.wait(lambda j=joiner: j.has_group(gid))
+                await self.admitted(first, joiner, gid)
                 await self.settle(gid, before + 1)
             nodes.append(joiner)
         return nodes, gid
