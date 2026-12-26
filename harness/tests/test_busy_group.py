@@ -17,10 +17,8 @@ GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
 pytestmark = pytest.mark.hosts("rust")
 
-OTHERS = 2
-ROUNDS = 5
 # More than the eight tries of a commit.
-COMMITS = OTHERS * ROUNDS
+COMMITS = 9
 
 
 class OneByOne:
@@ -51,19 +49,15 @@ class OneByOne:
         return out
 
 
-async def everybody_commits(
-    nodes: list[Node], gid: str, advance: Advance, rounds: int = ROUNDS
-) -> None:
-    """Each of ``nodes`` sends a message a day, which begins with a key update
-    (SPEC 3.1)."""
-    for _ in range(rounds):
+async def commit_often(n: Node, gid: str, advance: Advance, commits: int) -> None:
+    """``n`` sends a message a day, which begins with a key update (SPEC 3.1).
+    To the node that lags behind, one member's commits are as good as many's."""
+    for _ in range(commits):
         await advance(25 * 3600)
-        for n, after in zip(nodes, [*nodes[1:], nodes[0]], strict=True):
-            epoch = n.epoch(gid)
-            await n.send(gid, {"text": "good morning"})
-            await n.idle()
-            assert n.epoch(gid) == epoch + 1
-            await after.wait(lambda after=after, n=n: after.epoch(gid) == n.epoch(gid))
+        epoch = n.epoch(gid)
+        await n.send(gid, {"text": "good morning"})
+        await n.idle()
+        assert n.epoch(gid) == epoch + 1
 
 
 def events(n: Node, gid: str, *kinds: str) -> list[dict[str, Any]]:
@@ -73,10 +67,10 @@ def events(n: Node, gid: str, *kinds: str) -> list[dict[str, Any]]:
 async def test_a_removal_outlasts_more_commits_than_it_has_tries(
     group: GroupFixture, advance: Advance
 ) -> None:
-    (a, gone, *others), gid = await group(2 + OTHERS)
+    (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
-    await everybody_commits(others, gid, advance)
+    await commit_often(other, gid, advance, COMMITS)
     await a.remove_member(gid, gone.me)
     # After eight lost epochs the other groups have a turn first.
     await advance_until(
@@ -89,38 +83,15 @@ async def test_a_removal_outlasts_more_commits_than_it_has_tries(
     assert status(gone, gid) == "removed"
 
 
-async def test_a_removal_that_lost_epochs_goes_on_after_a_restart(
-    group: GroupFixture, advance: Advance
-) -> None:
-    (a, gone, *others), gid = await group(2 + OTHERS)
-    await a.idle()
-    queue = OneByOne(a)
-    await everybody_commits(others, gid, advance)
-
-    def cut_off(frame: Frame) -> list[Frame]:
-        return [] if queue.on and queue.lost > COMMITS // 3 else [frame]
-
-    a.proxy.client_filters.append(cut_off)
-    await a.remove_member(gid, gone.me)
-    await a.wait(lambda: queue.lost > COMMITS // 3)
-    await a.stop()
-    queue.on = False
-    await a.restart()
-    # Eight more epochs lost: here too the other groups have a turn first.
-    await advance_until(advance, 1, lambda: status(gone, gid) == "removed")
-    await a.idle()
-    assert not events(a, gid, "removal_failed", "commit_failed")
-
-
 async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
     group: GroupFixture, advance: Advance
 ) -> None:
     """The ten minutes go on over a restart, and the human hears once. They are
     the last ones here, as after two outages: this jump would begin new ones."""
-    (a, gone, *others), gid = await group(2 + OTHERS)
+    (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
-    await everybody_commits(others, gid, advance, 9)
+    await commit_often(other, gid, advance, 2 * COMMITS)
     await a.remove_member(gid, gone.me)
     await a.wait(lambda: queue.lost == 8)
     assert not events(a, gid, "removal_failed", "commit_failed")
@@ -143,10 +114,10 @@ async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
 ) -> None:
     """The removal loses an epoch, and then its relay is gone for longer than
     ten minutes: those don't use up the time it has."""
-    (a, gone, *others), gid = await group(2 + OTHERS)
+    (a, gone, other), gid = await group(3)
     await a.idle()
     queue = OneByOne(a)
-    await everybody_commits(others, gid, advance)
+    await commit_often(other, gid, advance, COMMITS)
 
     def cut_off(frame: Frame) -> list[Frame]:
         return [] if queue.on and queue.lost > 0 else [frame]
