@@ -1216,53 +1216,61 @@ impl Relayed {
 /// fails are recorded before the Welcome is handled, which would leave them
 /// unreadable: however long it failed, for all groups or this one's rows, with
 /// a dropped connection or without. The human hears once that it failed.
-#[test]
-fn what_came_before_a_rejoin_outlasts_an_outage() {
-    for (fails, one_group) in [
-        (Fails::Core, false),
-        (Fails::Runtime, false),
-        (Fails::Nothing, true),
-    ] {
-        for (outage, reconnect) in [20, 100, 150, 1800]
-            .into_iter()
-            .flat_map(|outage| [(outage, false), (outage, true)])
-        {
-            let what = format!("{fails:?} for {outage} s, reconnect: {reconnect}");
-            let mut r = Relayed::new();
-            let mut group = r.w.another_group();
-            r.falls_out_of_sync(&group);
-            let mut frames: Vec<_> = ["m-1", "m-2", "m-3"]
-                .iter()
-                .map(|id| r.w.message_in(&mut group, id))
-                .collect();
-            let mut sent = ids(&frames.iter().collect::<Vec<_>>());
-            frames.push(r.removal(&mut group, "c-0"));
-            frames.push(r.joins(&mut group, "w-1", true));
-            let new = r.w.message_in(&mut group, "m-new");
-            sent.extend(ids(&[&new]));
-            frames.push(new);
-            r.fails = fails;
-            if one_group {
-                r.damaged.insert(b64(group.group_id()));
-            }
-            for frame in frames {
-                r.send(frame);
-            }
-            for second in 0..outage {
-                while r.deliver() {}
-                r.second();
-                if reconnect && second == outage / 2 {
-                    r.connect();
-                }
-            }
-            r.fails = Fails::Nothing;
-            r.damaged.clear();
-            r.settle(400, &what);
-            r.has_all(&group, &sent, &what);
-            assert_eq!(r.told("application_gap"), 0, "{what}");
-            assert!(r.told("processing_failed") <= 1, "{what}: told again");
+fn what_came_before_a_rejoin_is_recorded(fails: Fails, one_group: bool) {
+    for (outage, reconnect) in [20, 100, 150, 1800]
+        .into_iter()
+        .flat_map(|outage| [(outage, false), (outage, true)])
+    {
+        let what = format!("{fails:?} for {outage} s, reconnect: {reconnect}");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        let mut frames: Vec<_> = ["m-1", "m-2", "m-3"]
+            .iter()
+            .map(|id| r.w.message_in(&mut group, id))
+            .collect();
+        let mut sent = ids(&frames.iter().collect::<Vec<_>>());
+        frames.push(r.removal(&mut group, "c-0"));
+        frames.push(r.joins(&mut group, "w-1", true));
+        let new = r.w.message_in(&mut group, "m-new");
+        sent.extend(ids(&[&new]));
+        frames.push(new);
+        r.fails = fails;
+        if one_group {
+            r.damaged.insert(b64(group.group_id()));
         }
+        for frame in frames {
+            r.send(frame);
+        }
+        for second in 0..outage {
+            while r.deliver() {}
+            r.second();
+            if reconnect && second == outage / 2 {
+                r.connect();
+            }
+        }
+        r.fails = Fails::Nothing;
+        r.damaged.clear();
+        r.settle(400, &what);
+        r.has_all(&group, &sent, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+        assert!(r.told("processing_failed") <= 1, "{what}: told again");
     }
+}
+
+#[test]
+fn what_came_before_a_rejoin_outlasts_an_outage_of_the_core() {
+    what_came_before_a_rejoin_is_recorded(Fails::Core, false);
+}
+
+#[test]
+fn what_came_before_a_rejoin_outlasts_an_outage_of_the_runtime() {
+    what_came_before_a_rejoin_is_recorded(Fails::Runtime, false);
+}
+
+#[test]
+fn what_came_before_a_rejoin_outlasts_its_groups_damaged_rows() {
+    what_came_before_a_rejoin_is_recorded(Fails::Nothing, true);
 }
 
 /// A message that keeps failing doesn't block its group's rejoin for good. The

@@ -20,6 +20,12 @@ GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 
 pytestmark = pytest.mark.hosts("rust")
 
+# After how long the human hears that a change waits. The tests go most of the
+# way in one step: each step takes real time, and many take most of a wait's.
+TOLD_AFTER = 600
+# For how long, at least, the relay gives no answer to a change before it ends.
+GIVEN_UP_AFTER = 900
+
 
 class Lie:
     """The relay takes the node's next commit and tells the node that it
@@ -29,6 +35,7 @@ class Lie:
         self.node = n
         self.code = code
         self.sent: list[str] = []
+        self.answers = 0
         self.copy: Frame | None = None
         n.proxy.client_filters.append(self._note)
         n.proxy.server_filters.append(self._answer)
@@ -46,7 +53,17 @@ class Lie:
         if frame.get("t") == "deliver":
             self.copy = frame
             return []
+        self.answers += 1
         return [{"t": "error", "msg_id": about, "code": self.code, "detail": ""}]
+
+    async def next_answer(
+        self, advance: Advance, step: float, over: Callable[[], bool] = lambda: False
+    ) -> None:
+        """Advance until the node's next try has its answer, or ``over`` holds.
+        An answer still on its way when the clock moves may come too late to
+        count."""
+        before = self.answers
+        await advance_until(advance, step, lambda: self.answers > before or over())
 
     async def hand_on(self) -> None:
         await self.node.wait(lambda: self.copy is not None)
@@ -156,7 +173,13 @@ async def test_not_now_holds_the_groups_messages(group: GroupFixture, advance: A
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
     await a.send(gid, {"text": "later"})
+    await a.wait(lambda: lie.answers > 0)
+    await advance(TOLD_AFTER - 20)
+    await lie.next_answer(advance, 1)
+    assert not events(a, gid, "change_waiting")
     await advance_until(advance, 30, lambda: bool(events(a, gid, "change_waiting")))
+    (told,) = events(a, gid, "change_waiting")
+    assert told["at"] - told["data"]["since"] >= TOLD_AFTER
     assert not events(a, gid, "commit_failed")
     assert "later" not in b.adapter.texts(gid)
     await lie.hand_on()
@@ -173,9 +196,12 @@ async def test_a_commit_the_relay_never_answers_doesnt_hold_the_group_for_good(
     await a.remove_member(gid, c.me)
     await c.wait(lambda: status(c, gid) == "removed")
     await a.send(gid, {"text": "later"})
-    await advance_until(advance, 30, lambda: bool(events(a, gid, "commit_failed")))
-    assert events(a, gid, "change_waiting")
+    await a.wait(lambda: lie.answers > 0)
+    while not events(a, gid, "commit_failed"):
+        await lie.next_answer(advance, 60, lambda: bool(events(a, gid, "commit_failed")))
+    (told,) = events(a, gid, "change_waiting")
     (failed,) = events(a, gid, "commit_failed")
+    assert failed["at"] - told["data"]["since"] >= GIVEN_UP_AFTER
     assert failed["data"] == {
         "intent": "remove",
         "code": "attempts_exhausted",
@@ -215,9 +241,14 @@ async def test_a_key_update_without_an_answer_holds_up_only_its_own_group(
         await a.send(gid, {"text": text})
     await a.send(other, {"text": "elsewhere"})
     await d.wait_texts(other, 1)
+    await advance(TOLD_AFTER - 20)
+    await a.send(other, {"text": "meanwhile"})
+    assert await d.wait_texts(other, 2) == ["elsewhere", "meanwhile"]
+    assert not events(a, gid, "change_waiting")
     await advance_until(advance, 30, lambda: bool(events(a, gid, "change_waiting")))
     (told,) = events(a, gid, "change_waiting")
     assert (told["data"]["intent"], told["data"]["messages_waiting"]) == ("update", 3)
+    assert told["at"] - told["data"]["since"] >= TOLD_AFTER
     assert not events(a, other, "change_waiting")
     assert b.adapter.texts(gid) == []
 
