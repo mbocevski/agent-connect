@@ -175,6 +175,25 @@ jobs:
           tool: just,cargo-nextest
       - run: just nightly-relay-load
 
+  # Random orders of messages, joins and database failures. Each run prints
+  # its AC_TEST_SEED first, so the last one printed repeats a failure.
+  outages:
+    runs-on: ubuntu-24.04
+    # The runs take 10 minutes; the rest is the build.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: just,cargo-nextest
+      - run: just nightly-outages
+
   # Quarantined tests and long property runs (non-gating).
   python-long:
     runs-on: ubuntu-24.04
@@ -267,7 +286,19 @@ jobs:
   # which mutants shard or image failed.
   notify:
     if: always()
-    needs: [platforms, audit, image-scan, mutants, python-long, crashes, browser, rust-branch-coverage, links]
+    needs:
+      - platforms
+      - audit
+      - image-scan
+      - mutants
+      - fuzz
+      - relay-load
+      - outages
+      - python-long
+      - crashes
+      - browser
+      - rust-branch-coverage
+      - links
     runs-on: ubuntu-24.04
     permissions:
       actions: read
