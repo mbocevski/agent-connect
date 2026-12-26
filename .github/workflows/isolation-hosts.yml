@@ -20,6 +20,7 @@ on:
       - runtime/src/isolation/**
       - runtime/src/api_server.rs
       - runtime/src/api_server/gate.rs
+      - runtime/src/api_server/server.rs
 
 permissions:
   contents: read
