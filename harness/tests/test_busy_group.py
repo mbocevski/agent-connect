@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import Node, advance_until, status
+from agentconnect_harness.cluster import Node, advance_until, on_the_store, status
 from agentconnect_harness.proxy import Frame
 
 Advance = Callable[[float], Awaitable[None]]
@@ -115,7 +115,8 @@ async def test_a_removal_that_lost_epochs_goes_on_after_a_restart(
 async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
     group: GroupFixture, advance: Advance
 ) -> None:
-    """The ten minutes go on over a restart, and the human hears once."""
+    """The ten minutes go on over a restart, and the human hears once. They are
+    the last ones here, as after two outages: this jump would begin new ones."""
     (a, gone, *others), gid = await group(2 + OTHERS)
     await a.idle()
     queue = OneByOne(a)
@@ -125,6 +126,7 @@ async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
     assert not events(a, gid, "removal_failed", "commit_failed")
     await a.stop()
     queue.frames.clear()  # the relay sends them again
+    on_the_store(a, "UPDATE outbox SET payload = json_set(payload, '$.outrun_times', 3)")
     await a.restart()
     await advance(600)
     await advance_until(advance, 1, lambda: bool(events(a, gid, "removal_failed")))
@@ -134,3 +136,33 @@ async def test_a_removal_that_loses_epochs_for_ten_minutes_ends(
     assert told["data"]["still_member"] is True
     assert len(events(a, gid, "commit_failed")) == 1
     assert status(gone, gid) == "active"
+
+
+async def test_an_outage_between_lost_epochs_doesnt_end_a_removal(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """The removal loses an epoch, and then its relay is gone for longer than
+    ten minutes: those don't use up the time it has."""
+    (a, gone, *others), gid = await group(2 + OTHERS)
+    await a.idle()
+    queue = OneByOne(a)
+    await everybody_commits(others, gid, advance)
+
+    def cut_off(frame: Frame) -> list[Frame]:
+        return [] if queue.on and queue.lost > 0 else [frame]
+
+    a.proxy.client_filters.append(cut_off)
+    await a.remove_member(gid, gone.me)
+    await a.wait(lambda: queue.lost == 1)
+    await a.stop()
+    a.proxy.client_filters.remove(cut_off)
+    queue.frames.clear()  # the relay sends them again
+    await advance(900)
+    await a.restart()
+    await advance_until(
+        advance,
+        1,
+        lambda: status(gone, gid) == "removed" or bool(events(a, gid, "removal_failed")),
+    )
+    assert not events(a, gid, "removal_failed", "commit_failed")
+    assert status(gone, gid) == "removed"

@@ -104,6 +104,8 @@ def _removal(data: Mapping[str, Any]) -> list[str]:
     still = []
     if data.get("still_member") is True:
         still = [f"As this node sees the group, {whom} is STILL A MEMBER."]
+        if named:
+            still = [f"As this node sees the group, at least one of the {whom} is STILL IN IT."]
     if data.get("outcome") == "failed":
         return [f"The removal of {whom} failed ({code}).", *still]
     return [

@@ -62,6 +62,13 @@ const OUTRUN_SECS: i64 = 600;
 /// In a person's change: since when its commits have lost epochs to other
 /// members' ones (unix seconds).
 const OUTRUN_SINCE: &str = "outrun_since";
+/// In a person's change: when it last lost an epoch to one of them.
+const OUTRUN_LAST: &str = "outrun_last";
+/// In a person's change: how often [`OUTRUN_SECS`] have begun.
+const OUTRUN_TIMES: &str = "outrun_times";
+/// How often they may begin. With no limit, a relay and a member could keep a
+/// change going without an end, one epoch at a time.
+const MAX_OUTRUN_TIMES: i64 = 3;
 /// In a person's change: how many tries it has lost to them after
 /// [`OUTRUN_SECS`].
 const OUTRUN_TRIES: &str = "outrun_tries";
@@ -906,25 +913,35 @@ enum Settled {
     /// epoch.
     Again,
     /// Another one won its epoch, and that isn't one of its tries.
-    Outrun,
+    Overtaken,
     /// The row ended.
     Ended(Ran),
 }
 
 /// Another member's commit, which the core checked and merged, won the epoch
 /// of the row's commit. Whether that isn't one of the row's tries: for
-/// [`OUTRUN_SECS`] after the first one, for a change that a person makes. The
-/// payload holds the count, so that a restart doesn't begin it again.
+/// [`OUTRUN_SECS`] after the first one, for a change that a person makes. They
+/// begin again if none was lost for as long, as in an outage, but only
+/// [`MAX_OUTRUN_TIMES`] in all. The payload holds the count, so that a restart
+/// doesn't begin it again.
 fn outrun(payload: &mut Json, now: i64) -> bool {
     let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
     if OWN_INTENTS.contains(&kind(&intent)) {
         return false;
     }
-    let since = payload.get(OUTRUN_SINCE).and_then(number);
-    let since = since.unwrap_or_else(|| {
+    let held = |key| payload.get(key).and_then(number);
+    let (mut since, last) = (held(OUTRUN_SINCE), held(OUTRUN_LAST));
+    let times = held(OUTRUN_TIMES).unwrap_or(0);
+    if last.is_some_and(|last| now.saturating_sub(last) >= OUTRUN_SECS) && times < MAX_OUTRUN_TIMES
+    {
+        since = None;
+    }
+    if since.is_none() {
+        set(payload, OUTRUN_TIMES, Json::Number((times + 1).into()));
         set(payload, OUTRUN_SINCE, Json::Number(now.into()));
-        now
-    });
+    }
+    set(payload, OUTRUN_LAST, Json::Number(now.into()));
+    let since = since.unwrap_or(now);
     // A clock that was set back gives no more time.
     if (0..OUTRUN_SECS).contains(&now.saturating_sub(since)) {
         return true;
@@ -989,7 +1006,7 @@ async fn await_settled<H: CommitHost + ?Sized>(
     }
     Ok(match ended {
         Some(ran) => Settled::Ended(ran),
-        None if free => Settled::Outrun,
+        None if free => Settled::Overtaken,
         None => Settled::Again,
     })
 }
@@ -1280,7 +1297,7 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                             match await_settled(host, row, group, &mut payload, &refusal).await? {
                                 Settled::Merged => merged = true,
                                 Settled::Again => continue,
-                                Settled::Outrun => {
+                                Settled::Overtaken => {
                                     tries -= 1;
                                     outrun += 1;
                                     if outrun < MAX_COMMIT_ATTEMPTS {

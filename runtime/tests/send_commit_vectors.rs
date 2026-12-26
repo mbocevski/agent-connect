@@ -930,6 +930,32 @@ fn a_persons_change_outlasts_more_commits_than_it_has_tries() {
     }
 }
 
+/// An outage between two lost epochs doesn't use the ten minutes up: they
+/// begin again, three times in all.
+#[test]
+fn the_ten_minutes_of_a_change_begin_again_after_an_outage() {
+    let mut payload = r#"{"intent": {"type": "remove", "identity": "x"}}"#.to_owned();
+    let one = ["epoch_conflict", "internal"];
+    let tries = |payload: &str| loads(payload).get("outrun_tries").map(pyjson::dumps);
+    for (now, counted) in [
+        (1000, None),
+        (1599, None),
+        // Lost ten minutes after the last one, not after the first.
+        (2199, None),
+        (2798, None),
+        (3398, None),
+        (3997, None),
+        (4597, Some("1")),
+        (9000, Some("2")),
+    ] {
+        let case = outrun_case(&payload, &one, now);
+        let host = plain_host(&case);
+        assert_eq!(run_on(&host, &case), Err(Stop::Transient));
+        payload = stored(&host);
+        assert_eq!(tries(&payload).as_deref(), counted, "{now}: {payload}");
+    }
+}
+
 /// After the ten minutes the tries add up over the runs: a member that starts
 /// again and again doesn't get new ones. Nor does a clock that was set back
 /// give it more time.
