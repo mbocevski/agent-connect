@@ -24,6 +24,7 @@ internal = [
     "core/src/lib.rs",
     "core/src/clock.rs",
     "core/src/commit_check.rs",
+    "core/src/read_check.rs",
     "core/src/reopen.rs",
     "core/src/db.rs",
     "core/src/error.rs",
