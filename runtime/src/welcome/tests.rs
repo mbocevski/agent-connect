@@ -141,6 +141,38 @@ fn frame(sender: &str, msg_id: &str) -> Value {
     json!({"sender": sender, "msg_id": msg_id, "kind": "app"})
 }
 
+/// What a later join loses of what is held: the first application message of
+/// the lowest epoch from the given one on, also one that was pushed out.
+#[test]
+fn the_first_message_held_since_an_epoch_is_found() {
+    let sent = |id: &str, kind: &str, epoch: u64| json!({"sender": "a", "msg_id": id, "kind": kind, "epoch": epoch});
+    let mut parked = Parked::default();
+    assert_eq!(parked.first_since("g", 0), None);
+    for (id, kind, epoch) in [
+        ("old", "application", 1),
+        ("commit", "commit", 2),
+        ("later", "application", 4),
+        ("first", "application", 3),
+        ("second", "application", 3),
+    ] {
+        assert!(parked.park("g", &sent(id, kind, epoch)));
+    }
+    assert!(parked.park("other", &sent("other", "application", 2)));
+    let found = |parked: &Parked, since| parked.first_since("g", since);
+    assert_eq!(found(&parked, 2), Some(("first".to_owned(), 3)));
+    assert_eq!(found(&parked, 4), Some(("later".to_owned(), 4)));
+    assert_eq!(found(&parked, 5), None);
+    let mut full = Parked::default();
+    for n in 0..=MAX_PARKED_PER_GROUP {
+        full.hold(
+            "g",
+            &sent(&format!("m{n}"), "application", 2 + u64::from(n > 0)),
+        );
+    }
+    assert_eq!(found(&full, 2), Some(("m0".to_owned(), 2)), "pushed out");
+    assert_eq!(found(&full, 3), Some(("m1".to_owned(), 3)));
+}
+
 /// Frames are parked group by group and released in the order parked; a
 /// second copy of one (the same sender and id) isn't kept twice.
 #[test]

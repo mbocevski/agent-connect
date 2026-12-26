@@ -71,6 +71,9 @@ struct Relayed {
     one_read: Option<usize>,
     /// The journal's pending entries can't be read.
     unlisted: bool,
+    /// The groups whose joins the core made and nothing can finish, and how
+    /// that fails; not for a database.
+    unfinished: Vec<(String, Kind)>,
     connections: u64,
 }
 
@@ -116,6 +119,7 @@ impl Relayed {
             unknown: None,
             one_read: None,
             unlisted: false,
+            unfinished: Vec::new(),
             connections: 0,
         };
         relayed.connect();
@@ -145,6 +149,7 @@ impl Relayed {
             .map(|id| (id.clone(), true))
             .chain(self.unreadable.clone())
             .collect();
+        (*crate::node::lock(&self.w.node.outage.unfinished_joins)).clone_from(&self.unfinished);
         let databases = self.w.node.databases().unwrap();
         if let Some(after) = self.one_read.take() {
             let faults = databases.store().faults();
@@ -1161,6 +1166,7 @@ impl Relayed {
     /// gone, and the relay delivers again.
     fn restart(&mut self) {
         *self.w.node.outage.state() = State::default();
+        self.w.node.clear_parked();
         self.connect();
     }
 
@@ -2480,6 +2486,338 @@ fn a_join_finished_by_a_later_replay_forgets_the_message_it_passed() {
     assert!(r.is_caught_up());
 }
 
+/// The pending joins can't be read when a Welcome comes, and its envelope names
+/// another group than it is for. It waits in that group's line only until they
+/// can be read, also if the group stays damaged and no other Welcome comes.
+#[test]
+fn a_welcome_leaves_the_wrong_line_once_its_join_can_be_read() {
+    let mut r = Relayed::new();
+    let (mut named, mut group) = (r.w.another_group(), r.w.another_group());
+    let named_id = b64(named.group_id());
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut named, "m-1");
+    r.damaged.insert(named_id.clone());
+    r.send(old);
+    while r.deliver() {}
+    drop(r.removal(&mut group, "c-0"));
+    let mut welcome = r.joins(&mut group, "w-1", true);
+    welcome["env"]["group_id"] = json!(named_id);
+    r.fails = Fails::Runtime;
+    r.send(welcome);
+    while r.deliver() {}
+    r.fails = Fails::Nothing;
+    r.settle_for(10);
+    r.is_up_to_date(&group, "rejoined");
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.send(new);
+    r.settle_for(10);
+    r.has_all(&group, &sent, "after the join");
+    assert_eq!(r.recorded(&named), [""; 0], "it is damaged still");
+}
+
+/// Why a join that the core made can't be finished.
+#[derive(Clone, Copy, Debug)]
+enum Unfinished {
+    /// Nothing on the node finishes a knock's yet.
+    Knock,
+    /// The core lost the group.
+    Lost,
+    /// It fails so.
+    Fails(Kind),
+}
+
+/// The oldest step is a join that can't be finished, and not for a database.
+/// The steps of the other groups are finished all the same, whatever they are,
+/// before what those groups send next, whether the relay still has a copy of
+/// their messages or not.
+fn stops_no_other_group(cause: Unfinished) {
+    for step in ["message", "commit", "own commit"] {
+        for next in ["message", "commit"] {
+            for copy in [true, false] {
+                behind_a_join(cause, step, next, copy);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_join_that_fails_stops_no_other_group() {
+    stops_no_other_group(Unfinished::Fails(Kind::Fails));
+}
+
+#[test]
+fn a_join_that_fails_for_a_while_stops_no_other_group() {
+    stops_no_other_group(Unfinished::Fails(Kind::Transient));
+}
+
+#[test]
+fn a_join_that_is_kept_stops_no_other_group() {
+    stops_no_other_group(Unfinished::Fails(Kind::Kept));
+}
+
+#[test]
+fn a_join_that_nothing_serves_stops_no_other_group() {
+    stops_no_other_group(Unfinished::Fails(Kind::NotServed));
+}
+
+#[test]
+fn a_join_that_waits_stops_no_other_group() {
+    stops_no_other_group(Unfinished::Fails(Kind::WaitsUnbounded));
+}
+
+#[test]
+fn a_join_by_a_knock_stops_no_other_group() {
+    stops_no_other_group(Unfinished::Knock);
+}
+
+#[test]
+fn a_join_to_a_lost_group_stops_no_other_group() {
+    stops_no_other_group(Unfinished::Lost);
+}
+
+impl Relayed {
+    /// The core joins the group of `welcome`, the runtime can't record it, and
+    /// the relay has no copy any more.
+    fn journals(&mut self, welcome: &Value) {
+        self.fails = Fails::Writes;
+        self.send(welcome.clone());
+        while self.deliver() {}
+        self.forgets();
+    }
+
+    /// The relay has nothing any more, and the node nothing in memory.
+    fn forgets(&mut self) {
+        self.fails = Fails::Nothing;
+        self.queued.clear();
+        self.delivered = 0;
+        *self.w.node.outage.state() = State::default();
+    }
+
+    /// The join of `group` by `welcome` can't be finished from here on.
+    fn cant_finish(&mut self, group: &Group, welcome: &Value, cause: Unfinished) {
+        match cause {
+            Unfinished::Knock => {
+                let context = crate::journal::context(&welcome["env"], true, None, Some("k-1"));
+                let context = String::from_utf8(context).unwrap();
+                self.damages_journal(&format!(
+                    "UPDATE agentconnect_journal SET context = CAST('{context}' AS BLOB)
+                     WHERE key LIKE '%/{}'",
+                    msg_id_of(welcome)
+                ));
+            }
+            Unfinished::Lost => {
+                let id: Vec<String> = group.group_id().iter().map(u8::to_string).collect();
+                self.damages_journal(&format!(
+                    "DELETE FROM openmls_group_data WHERE CAST(group_id AS TEXT) LIKE '%{}%'",
+                    id.join(",")
+                ));
+            }
+            Unfinished::Fails(kind) => self.unfinished = vec![(b64(group.group_id()), kind)],
+        }
+    }
+}
+
+fn behind_a_join(cause: Unfinished, step: &str, next: &str, copy: bool) {
+    let what = format!("{cause:?}: {step}, then a {next}, copy {copy}");
+    let mut r = Relayed::new();
+    let mut joined = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let mut group = r.w.another_group();
+    let welcome = r.joins(&mut joined, "w-1", false);
+    r.journals(&welcome);
+    r.cant_finish(&joined, &welcome, cause);
+    let old = match step {
+        "message" => r.w.message_in(&mut group, "old"),
+        "commit" => r.w.commit_in(&mut group, "old"),
+        _ => r.own_commit(&mut group),
+    };
+    if step != "own commit" {
+        r.journals(&old);
+    }
+    let entries = r.w.node.journal_pending().unwrap();
+    assert_eq!(entries.len(), 2, "{what}");
+    assert!(entries[0].welcome, "{what}");
+    if copy {
+        r.send(old.clone());
+    }
+    r.restart();
+    let new = match next {
+        "message" => r.w.message_in(&mut group, "new"),
+        _ => r.w.commit_in(&mut group, "new"),
+    };
+    let sent = ids(&[&old, &new]);
+    r.send(new);
+    r.settle_for(5);
+    r.has_all(&group, &sent, &what);
+    r.is_up_to_date(&group, &what);
+    assert!(r.queued.is_empty(), "{what}");
+    let entries = r.w.node.journal_pending().unwrap();
+    assert_eq!(entries.len(), 1, "{what}: the join isn't forgotten");
+    assert_eq!(r.told("application_gap"), 0, "{what}");
+}
+
+/// Once nothing keeps a join from being finished, it is, without a restart,
+/// and what the group sent comes after it, in order.
+#[test]
+fn a_join_that_waited_is_finished_before_what_follows_it() {
+    for kind in [Kind::Transient, Kind::NotServed, Kind::WaitsUnbounded] {
+        let what = format!("{kind:?}");
+        let mut r = Relayed::new();
+        let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+        let welcome = r.joins(&mut group, "w-1", false);
+        r.journals(&welcome);
+        r.cant_finish(&group, &welcome, Unfinished::Fails(kind));
+        r.restart();
+        let frames = ["m-1", "m-2"].map(|id| r.w.message_in(&mut group, id));
+        let sent = ids(&[&frames[0], &frames[1]]);
+        for frame in frames {
+            r.send(frame);
+        }
+        r.settle_for(300);
+        assert_eq!(r.recorded(&group), [""; 0], "{what}");
+        assert_eq!(r.queued.len(), 2, "{what}: acked");
+        r.unfinished.clear();
+        r.settle(120, &what);
+        r.has_all(&group, &sent, &what);
+        assert!(r.is_caught_up(), "{what}");
+        assert_eq!(r.w.node.journal_pending().unwrap(), [], "{what}");
+    }
+}
+
+/// A join that never works is tried for as long as before, however often the
+/// node connects meanwhile, and its human hears of it: once while it is tried,
+/// and once when it is given up, with its group shown out of sync.
+#[test]
+fn a_join_that_never_works_is_given_up_and_told() {
+    let mut r = Relayed::new();
+    let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let welcome = r.joins(&mut group, "w-1", false);
+    r.journals(&welcome);
+    r.cant_finish(&group, &welcome, Unfinished::Lost);
+    r.restart();
+    for _ in 0..20 {
+        r.connect();
+        r.settle_for(60);
+    }
+    assert_eq!(r.w.node.journal_pending().unwrap().len(), 1, "too soon");
+    assert_eq!(r.told("processing_failed"), 1);
+    assert_eq!(r.told("message_failed"), 0);
+    r.settle_for(7200);
+    assert_eq!(r.w.node.journal_pending().unwrap(), []);
+    assert_eq!(r.told("processing_failed"), 1);
+    assert_eq!(r.told("message_failed"), 1);
+    assert_eq!(r.told("out_of_sync"), 1);
+    assert!(r.is_caught_up());
+}
+
+/// A join that waits for what nothing on the node does yet is never given up,
+/// and its human hears of it once.
+#[test]
+fn a_join_nothing_finishes_yet_is_told_once_and_kept() {
+    let mut r = Relayed::new();
+    let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let welcome = r.joins(&mut group, "w-1", false);
+    r.journals(&welcome);
+    r.cant_finish(&group, &welcome, Unfinished::Knock);
+    r.restart();
+    r.settle_for(10_000);
+    assert_eq!(r.w.node.journal_pending().unwrap().len(), 1);
+    assert_eq!(r.told("processing_failed"), 1);
+    assert_eq!(r.told("message_failed"), 0);
+}
+
+/// A message is held for a rejoin that the node can't record yet, and the human
+/// rejoins once more: the second Welcome waits for the first, however long that
+/// takes, as the message couldn't be read after it. A restart changes nothing.
+#[test]
+fn what_is_held_for_a_join_is_recorded_before_the_next_one() {
+    for (restart, copy) in [(false, false), (false, true), (true, true)] {
+        let what = format!("restart: {restart}, the relay has the first Welcome: {copy}");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        drop(r.removal(&mut group, "c-0"));
+        let first = r.joins(&mut group, "w-1", true);
+        let held = r.w.message_in(&mut group, "m-held");
+        drop(r.removal(&mut group, "c-1"));
+        let second = r.joins(&mut group, "w-2", true);
+        let new = r.w.message_in(&mut group, "m-new");
+        let sent = ids(&[&held, &new]);
+        r.send(held);
+        while r.deliver() {}
+        r.fails = Fails::Writes;
+        r.send(first);
+        r.settle_for(5);
+        if !copy {
+            r.queued.retain(|frame| !is_welcome(frame));
+        }
+        r.connect();
+        r.send(second);
+        r.settle_for(300);
+        r.fails = Fails::Nothing;
+        if restart {
+            r.restart();
+        }
+        r.send(new);
+        r.settle(600, &what);
+        r.has_all(&group, &sent, &what);
+        r.is_up_to_date(&group, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+    }
+}
+
+/// The first join can't be recorded for so long that the node gives up its copy
+/// of the Welcome, which the relay has dropped too. The next Welcome passes that
+/// join then, and the human hears once that what was held for it is lost.
+#[test]
+fn what_is_held_for_a_join_that_another_passes_is_told() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    drop(r.removal(&mut group, "c-0"));
+    let first = r.joins(&mut group, "w-1", true);
+    let held = r.w.message_in(&mut group, "m-held");
+    drop(r.removal(&mut group, "c-1"));
+    let second = r.joins(&mut group, "w-2", true);
+    let new = r.w.message_in(&mut group, "m-new");
+    let (lost, sent) = (ids(&[&held]), ids(&[&new]));
+    r.send(held);
+    while r.deliver() {}
+    r.fails = Fails::Writes;
+    r.send(first);
+    r.settle_for(5);
+    r.queued.clear();
+    r.delivered = 0;
+    r.connect();
+    let welcomes = |r: &Relayed| {
+        let state = r.w.node.outage.state();
+        state.kept.iter().filter(|k| is_welcome(&k.frame)).count()
+    };
+    assert_eq!(welcomes(&r), 1);
+    r.w.timer.advance(KEPT_FOR);
+    for _ in 0..30 {
+        if welcomes(&r) > 0 {
+            r.w.timer.advance(Duration::from_hours(1));
+            r.settle_for(3);
+        }
+    }
+    assert_eq!(welcomes(&r), 0, "given up");
+    r.send(second);
+    r.settle_for(300);
+    let made = r.w.node.journal_pending().unwrap().len();
+    assert_eq!(made, 2, "the core made both joins");
+    r.fails = Fails::Nothing;
+    r.send(new);
+    r.settle(600, "healed");
+    r.has_all(&group, &sent, "healed");
+    r.is_up_to_date(&group, "healed");
+    assert!(!r.recorded(&group).contains(&lost[0]), "it is lost");
+    assert_eq!(r.told("application_gap"), 1);
+    r.restart();
+    r.settle(60, "restarted");
+    assert_eq!(r.told("application_gap"), 1, "once");
+}
+
 /// What the random test knows of one group.
 struct Told {
     group: Group,
@@ -2654,6 +2992,7 @@ fn nothing_is_lost_in(round: usize) {
     r.unknown = None;
     r.one_read = None;
     r.unlisted = false;
+    r.unfinished.clear();
     let bad = usize::try_from(dice.below(3)).unwrap();
     let how = dice.below(3);
     groups[bad].lossy |= how == 2;
@@ -2761,6 +3100,15 @@ fn step_of(
             r.restart();
         }
         8 if dice.one_in(3) => r.unlisted = !r.unlisted,
+        8 if dice.one_in(3) => {
+            let kinds = [Kind::NotServed, Kind::WaitsUnbounded];
+            let kind = kinds[usize::from(dice.one_in(2))];
+            r.unfinished = if r.unfinished.is_empty() {
+                vec![(b64(told.group.group_id()), kind)]
+            } else {
+                Vec::new()
+            };
+        }
         8 if dice.one_in(3) => {
             r.one_read = Some(usize::try_from(dice.below(12)).unwrap());
         }

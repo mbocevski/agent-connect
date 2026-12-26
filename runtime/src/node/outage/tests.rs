@@ -213,7 +213,9 @@ impl World {
     /// The inbound worker handles `frame` as the node's own does, its pauses
     /// passing at once; how long they took.
     fn take(&self, frame: &Value) -> Duration {
-        let counter = Counter::new(&self.node, self.clock.as_ref());
+        // As the node's worker: the replay counts with it.
+        let shared = Arc::clone(&self.node.inbound.counted);
+        let counter = Counter::sharing(&self.node, self.clock.as_ref(), shared);
         let backoff = Backoff::new(1.0, 300.0, 2.0, Rng::for_test("outage/take")).unwrap();
         let mut worker = Inbound::new(
             &self.node,

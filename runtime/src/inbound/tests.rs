@@ -34,6 +34,7 @@ enum Call {
     /// The message recorded failed with no report (`_fail_bare`).
     Bare(&'static str),
     GaveUp(Option<String>, String),
+    SetAside(&'static str),
     Processed(&'static str),
 }
 
@@ -55,6 +56,8 @@ struct FakeFrames {
     /// Recording a bare failure raises too.
     bare_fails: Mutex<bool>,
     followups: Mutex<VecDeque<Frame>>,
+    /// Its frames are tried apart.
+    apart: Mutex<bool>,
 }
 
 impl FakeFrames {
@@ -156,8 +159,16 @@ impl Frames for FakeFrames {
         Box::pin(async {})
     }
 
-    fn set_aside(&self, _: &Frame, _: &Failure) -> bool {
-        false
+    fn set_aside(&self, frame: &Frame, _: &Failure) -> bool {
+        let apart = self.tried_apart(frame);
+        if apart {
+            self.record(Call::SetAside(frame.name));
+        }
+        apart
+    }
+
+    fn tried_apart(&self, _: &Frame) -> bool {
+        *self.apart.lock().unwrap()
     }
 
     fn next_try(&self) -> Option<SystemTime> {
@@ -436,6 +447,42 @@ async fn a_replay_that_stops_counts_against_its_entry_and_the_entry_fails_alone(
     assert_eq!(dispatched, 2);
     assert!(!calls.iter().any(|c| matches!(c, Call::GaveUp(..))));
     assert_eq!(count(&s, "entry"), 0);
+}
+
+/// A frame that is tried apart is set aside after one try, whatever it fails
+/// with. What nothing serves is never counted; another failure ends once the
+/// handlings run out, and if even that can't be recorded, the frame isn't
+/// dropped: it is set aside again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_tried_apart_is_set_aside_and_never_dropped() {
+    let s = setup();
+    let replay = Frame {
+        name: "replay",
+        key: None,
+    };
+    *s.frames.apart.lock().unwrap() = true;
+    *s.frames.stop_at.lock().unwrap() = Some("entry".into());
+    let tries: Vec<_> = (0..MAX_ENTRY_ATTEMPTS)
+        .map(|_| failing(Kind::Transient))
+        .collect();
+    let served = [failing(Kind::NotServed), failing(Kind::WaitsUnbounded)];
+    s.frames
+        .answer("replay", served.into_iter().chain(tries).collect());
+    run(&s, &vec![replay.clone(); 2]).await;
+    assert_eq!(count(&s, "entry"), 0);
+    run(&s, &vec![replay; 8]).await;
+    assert_eq!(count(&s, "entry"), MAX_ENTRY_ATTEMPTS);
+    let calls = s.frames.calls();
+    let of = |call: &Call| calls.iter().filter(|c| *c == call).count();
+    assert_eq!(of(&Call::Dispatch("replay")), 10, "one try each");
+    assert_eq!(of(&Call::SetAside("replay")), 10);
+    assert_eq!(
+        of(&Call::FailEntry("entry".into())),
+        1,
+        "the handlings ran out"
+    );
+    assert_eq!(of(&Call::FailEntryBare("entry".into())), 1);
+    assert!(!calls.iter().any(|c| matches!(c, Call::GaveUp(..))));
 }
 
 #[tokio::test(flavor = "current_thread")]

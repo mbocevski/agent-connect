@@ -57,6 +57,8 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use agentconnect_core::encoding::b64;
+use agentconnect_core::journal::JournalEntry;
 use agentconnect_core::provider::StoreFaults;
 
 use super::Node;
@@ -99,6 +101,10 @@ const MAX_KEPT_BYTES: usize = 16 << 20;
 /// once the human was told ([`MAX_TRANSIENT_RETRIES`]), one a minute.
 const LONGEST_PAUSE: Duration = Duration::from_secs(64);
 const LATER_PAUSE: Duration = Duration::from_mins(1);
+
+/// In the frame that replays a group's entries: whether one can't be finished
+/// for another reason than a database that fails.
+const UNFINISHED: &str = "unfinished";
 
 /// How long a frame is kept: as long as the relay keeps a message. Nothing is
 /// expected to come later than that ([`crate::retention::HOP_MEMORY_SECS`]).
@@ -457,6 +463,9 @@ pub(super) struct Outage {
     /// and whether their Welcomes' do too.
     #[cfg(test)]
     damaged_entries: Mutex<Vec<(String, bool)>>,
+    /// The groups whose joins nothing can finish, and how that fails.
+    #[cfg(test)]
+    unfinished_joins: Mutex<Vec<(String, Kind)>>,
 }
 
 impl Outage {
@@ -596,6 +605,12 @@ impl Outage {
             last_try: if now_tried > 0 { Some(now) } else { last_try },
         });
         Some(tries)
+    }
+
+    /// Whether the replay of `group` is kept, and `is` so.
+    fn kept_replay(&self, group: &str, is: impl Fn(&Kept) -> bool) -> bool {
+        let key = replay_key(group);
+        self.state().kept.iter().any(|k| k.key == key && is(k))
     }
 
     /// When the next kept frame is to be tried, on `connection`.
@@ -1174,6 +1189,23 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         hit
     }
 
+    /// **Tests only**: how finishing `entry` fails, if it is one of the joins
+    /// that can't be finished.
+    #[cfg(test)]
+    pub(super) fn unfinished(
+        &self,
+        entry: &agentconnect_core::journal::JournalEntry,
+    ) -> Option<Failure> {
+        let group = agentconnect_core::encoding::b64(&entry.group_id);
+        let joins = super::lock(&self.outage.unfinished_joins);
+        let (_, kind) = joins.iter().find(|(id, _)| entry.welcome && *id == group)?;
+        Some(Failure {
+            kind: *kind,
+            group_id: None,
+            reason: "unfinished".into(),
+        })
+    }
+
     /// How many calls of the node's databases have failed because one
     /// couldn't work; what a later reading is compared with.
     pub(super) fn outages(&self) -> u64 {
@@ -1268,8 +1300,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Some(line) = self.outage.known_line(key) {
             return Some(line);
         }
-        let read = |frame: &Value| self.welcome_rejoins(&frame["env"]);
-        let Ok(rejoins) = read(frame) else {
+        let Ok(rejoins) = self.welcome_rejoins(&frame["env"]) else {
             return Some(Line {
                 group: named.to_owned(),
                 known: false,
@@ -1277,17 +1308,26 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         // An older one that couldn't be read when it came goes first, if it is
         // for the same group.
+        self.line_up_unread();
+        let group = rejoins.unwrap_or_else(|| named.to_owned());
+        Some(Line { group, known: true })
+    }
+
+    /// The kept Welcomes whose pending joins couldn't be read when they came
+    /// stand in the line of the group they are for, if they can be read now.
+    fn line_up_unread(&self) {
         for (key, frame) in self.outage.unread_welcomes() {
-            let named = group_of(&frame).map(str::to_owned);
-            if let Ok(Some(group)) = read(&frame).map(|rejoins| rejoins.or(named)) {
+            let Ok(rejoins) = self.welcome_rejoins(&frame["env"]) else {
+                return;
+            };
+            let named = || group_of(&frame).map(str::to_owned);
+            if let Some(group) = rejoins.or_else(named) {
                 let line = Line { group, known: true };
                 if self.outage.line_up(&key, line, self.link.connections()) {
                     self.ask_reconnect();
                 }
             }
         }
-        let group = rejoins.unwrap_or_else(|| named.to_owned());
-        Some(Line { group, known: true })
     }
 
     /// Whether the message `frame` of `group` may be of the membership a
@@ -1384,7 +1424,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 reason: STORE_FAILS.into(),
             });
         }
-        Ok(state.passed.get(group_id).cloned().flatten())
+        let passed = state.passed.get(group_id).cloned().flatten();
+        drop(state);
+        // What was held for a join that isn't finished yet could have been read
+        // after it, and is older than the membership this one gives.
+        let unfinished = |e: &&JournalEntry| e.welcome && b64(&e.group_id) == group_id;
+        let held = match pending.iter().find(unfinished) {
+            Some(entry) => {
+                let since = self.core_epoch(&entry.group_id).map_err(storage)?;
+                self.first_held(group_id, since).map(|(msg_id, epoch)| {
+                    let env = json!({"group_id": group_id, "msg_id": msg_id, "epoch": epoch});
+                    marker(&env, "application")
+                })
+            }
+            None => None,
+        };
+        let sent = |lost: &Value| lost["epoch"].as_u64().unwrap_or(u64::MAX);
+        Ok(passed.into_iter().chain(held).min_by_key(sent))
+    }
+
+    /// The epoch of the group `gid` in the core.
+    fn core_epoch(&self, gid: &[u8]) -> Result<u64, String> {
+        let databases = self.databases().ok_or("stopped")?;
+        let core = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let group = core.load_group(gid).map_err(|e| e.to_string())?;
+        Ok(group.ok_or("no group")?.epoch())
     }
 
     /// `frame`'s handling ended with `failure`, which an outage may be
@@ -1408,9 +1475,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         let connections = self.link.connections();
         let marked = frame.get(CONNECTION_KEY).and_then(Value::as_u64);
+        let mut frame = frame.clone();
+        let own_step = text(&frame, "t") == Some(REPLAY_GROUP);
+        if own_step {
+            frame[UNFINISHED] = json!(!failure.store_fails());
+        }
         let tries = self.outage.keep(
             (group, &key),
-            frame,
+            &frame,
             marked.unwrap_or(connections),
             self.timer.now(),
             1,
@@ -1418,6 +1490,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         self.not_caught_up();
         match tries {
             Some(tries) if tries < MAX_TRANSIENT_RETRIES => {}
+            // Told once, as an outage is, also of what nothing serves yet: it
+            // is a step of the node's own, and nobody can send any.
+            Some(tries) if own_step && !failure.store_fails() => {
+                if tries == MAX_TRANSIENT_RETRIES {
+                    let kind = Kind::Transient;
+                    let (group_id, reason) = (failure.group_id.clone(), failure.reason.clone());
+                    self.tell_give_up(&Failure {
+                        kind,
+                        group_id,
+                        reason,
+                    });
+                }
+            }
             Some(_) => self.tell_give_up(failure),
             None => {
                 self.tell_give_up(failure);
@@ -1427,7 +1512,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         true
     }
 
-    /// The replay stopped for a database at an entry of `group`, or at the
+    /// The replay stopped at an entry of `group`, or for a database at the
     /// refused joins: they are tried again apart from the others.
     pub(super) fn keep_replay(&self, group: Option<&str>, failure: &Failure) {
         let frame = match group {
@@ -1436,6 +1521,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         self.note_outage(&frame, failure);
         self.keep_for_later(&frame, failure);
+    }
+
+    /// Whether the entries of `group` are tried apart, after one failed for
+    /// another reason than a database: a new connection changes nothing then.
+    pub(super) fn replayed_apart(&self, group: &str) -> bool {
+        self.outage
+            .kept_replay(group, |k| k.frame[UNFINISHED] == json!(true))
+    }
+
+    /// Whether the try in hand of the entries of `group` counts as a handling:
+    /// one in as many as a frame is tried in place ([`MAX_TRANSIENT_RETRIES`]).
+    pub(super) fn counts_try(&self, group: &str) -> bool {
+        self.outage
+            .kept_replay(group, |k| k.tries % MAX_TRANSIENT_RETRIES == 0)
     }
 
     /// The journal's entries can't be read, whatever the reason: `failure` as
@@ -1465,6 +1564,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The kept frame whose try is due, if one is.
     pub(super) fn kept_due(&self) -> Option<Value> {
         self.give_up_overdue();
+        // Before the turns are told: in the line it was only named for, one
+        // could wait for a group that is none of its own.
+        self.line_up_unread();
         self.outage.due(self.timer.now(), self.link.connections())
     }
 
