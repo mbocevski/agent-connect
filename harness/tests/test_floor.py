@@ -650,7 +650,9 @@ async def test_a_receivers_own_rate_limit_doesnt_change_its_floor(group: GroupFi
     for who in (a, c, a):
         await b.grant_floor(gid, who.me)
 
-    await c.wait(lambda: len(audited(c, gid)) == 3)
+    # a holds the floor after the first grant as well: before it has all three,
+    # it may agree with the others and then not.
+    await c.wait(lambda: len(audited(a, gid)) == len(audited(c, gid)) == 3)
     assert "rate_limited" in audited(c, gid)
     assert await agreed([a, b, c], gid) == a.me
     # Storage: of one epoch's grants only the greatest is kept.
