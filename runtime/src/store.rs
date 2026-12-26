@@ -280,6 +280,7 @@ pub mod settled;
 pub mod succession;
 pub mod tasks;
 pub mod trust;
+pub mod trusted;
 
 /// The `kv` table: small values the runtime keeps by name.
 pub mod kv {

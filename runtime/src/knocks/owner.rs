@@ -547,6 +547,11 @@ pub trait KnockOwnerHost: Send + Sync {
     /// long. `None` when it can't be read (the runtime is stopping): the
     /// pass then purges nothing.
     fn audit_retention_days(&self) -> Option<i64>;
+    /// The time that the purges delete by: [`Self::now`], unless the clock has
+    /// just gone far ahead.
+    fn retention_now(&self) -> i64 {
+        self.now()
+    }
     /// The knocker's knocks that got no Welcome lapse (`lapse_due`).
     ///
     /// # Errors

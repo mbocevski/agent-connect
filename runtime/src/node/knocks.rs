@@ -738,6 +738,10 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         )
     }
     /// The node's; none once it is gone (stopping).
+    fn retention_now(&self) -> i64 {
+        let node = self.node.get();
+        node.map_or(0, |n| n.retention_now())
+    }
     fn audit_retention_days(&self) -> Option<i64> {
         self.node.get().map(|n| n.audit_retention_days())
     }
@@ -2257,6 +2261,7 @@ mod tests {
                     .collect();
                 execute(&node, statement[0].as_str().unwrap(), &args);
             }
+            node.believe_clock();
             let before = everything(&node);
             node.end_lapsed_connections();
             let want = &case["recorded"];
@@ -2390,6 +2395,36 @@ mod tests {
             .transaction(|tx| tx.query("SELECT COUNT(*) FROM auto_connections", &[]))
             .unwrap();
         assert_eq!(left, [[SqlValue::Integer(1)]]);
+    }
+
+    /// What a rule used of its caps, and whom an open one connected, aren't
+    /// forgotten while the clock is ahead: that would open the caps again.
+    #[tokio::test]
+    async fn a_clock_that_jumps_ahead_forgets_no_uses() {
+        let (_dir, node, _group, _peer) = crate::node::outbox::tests::connected().await;
+        let now = node.now_secs();
+        for sql in [
+            "INSERT INTO rule_uses (rule, at) VALUES ('r', ?)",
+            "INSERT INTO open_identities (rule, mac, at) VALUES ('r', 'm', ?)",
+        ] {
+            execute(&node, sql, &[SqlValue::Integer(now)]);
+        }
+        let left = || {
+            let sql = "SELECT (SELECT COUNT(*) FROM rule_uses), \
+                       (SELECT COUNT(*) FROM open_identities)";
+            query(&node, sql, &[])
+        };
+        let owner = OwnerKnocks::new(NodeKnockHost::new(&node).unwrap()).unwrap();
+        node.count_running();
+        let day = std::time::Duration::from_hours(24);
+        node.timer.set_clock(node.timer.now() + day * 3);
+        node.count_running();
+        owner.purge_knocks().unwrap();
+        assert_eq!(left(), [[SqlValue::Integer(1), SqlValue::Integer(1)]]);
+        // Three days that have really passed.
+        node.timer.advance(day * 3);
+        owner.purge_knocks().unwrap();
+        assert_eq!(left(), [[SqlValue::Integer(0), SqlValue::Integer(0)]]);
     }
 
     /// A rule's connection from `approved_at` for a day, and one that never

@@ -1000,6 +1000,21 @@ Reading the transcript needs the human token. It holds peer content, so
 treat it as untrusted too. The transcript is local to your daemon: other
 members can't see whether you keep one, so assume every member might.
 
+### When the clock jumps
+
+What retention deletes doesn't come back, so the daemon doesn't believe a clock
+that has gone ahead by more than a day beyond the time the daemon has been
+running. Retention then goes by the time from before, plus what the daemon runs,
+and believes the clock again once it has run for a day in all. That holds for
+the transcript, the audit log, events, the knocks and what the rules' caps count.
+A computer that was off for a few days looks the same: old entries then stay
+for up to a day of running longer. The limits by number and size apply all the
+time.
+
+A clock that stays wrong for longer is believed in the end. Entries stored while
+the clock was behind go by the time they were stored with, so they are deleted
+after that day if it lies further back than the retention.
+
 ## Standing rules
 
 Standing rules ([isolation.md](isolation.md#standing-rules)) are the human's: the

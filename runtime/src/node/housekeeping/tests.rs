@@ -85,8 +85,14 @@ fn world() -> World {
 }
 
 impl World {
-    /// The clock at `at`, in unix seconds.
+    /// The clock at `at`, in unix seconds, the time until then having passed.
     fn at(&self, at: i64) {
+        self.jump(at);
+        self.node.believe_clock();
+    }
+
+    /// The clock set to `at`, with no time having passed.
+    fn jump(&self, at: i64) {
         self.clock
             .set(UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap()));
     }
@@ -1624,4 +1630,92 @@ async fn the_running_time_is_counted_all_along() {
     timer.advance(Duration::from_secs(10));
     node.stop().await;
     assert_eq!(counted(&databases), 3614);
+}
+
+/// The tables that keep a history, with a row of each stored at `at`.
+fn history(w: &World, at: i64) {
+    for sql in [
+        "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, inner) \
+         VALUES (?, ?, 'in', 's', 'kept', 'text', '{}')",
+        "INSERT INTO audit (group_id, at, direction, sender, msg_id, kind, size, decision, \
+         reason) VALUES (?, ?, 'in', 's', 'kept', 'text', 1, 'deliver', '')",
+        "INSERT INTO inbox (sender, msg_id, group_id, state, received_at) \
+         VALUES ('s', 'kept', ?, 'done', ?)",
+        "INSERT INTO hops (group_id, msg_id, hop, at) VALUES (?, 'kept', 1, ?)",
+    ] {
+        let params = [SqlValue::Text(w.group.clone()), SqlValue::Integer(at)];
+        w.execute(sql, &params);
+    }
+}
+
+/// Which of them still have it.
+fn left(w: &World) -> Vec<&'static str> {
+    ["transcript", "audit", "inbox", "hops"]
+        .into_iter()
+        .filter(|t| {
+            let sql = format!("SELECT 1 FROM {t} WHERE msg_id = 'kept'");
+            !query(&w.node, &sql).is_empty()
+        })
+        .collect()
+}
+
+/// A clock that jumps ahead for one pass, by a wrong time server say, deletes
+/// nothing: what is deleted doesn't come back once it is right.
+#[tokio::test(flavor = "current_thread")]
+async fn a_clock_that_jumps_ahead_deletes_no_history() {
+    let all = ["transcript", "audit", "inbox", "hops"];
+    for ahead in [31 * 86_400, 40 * 365 * 86_400] {
+        let w = world();
+        let now = w.node.now_secs();
+        history(&w, now - 10);
+        w.node.housekeep().await;
+        w.jump(now + ahead);
+        w.node.housekeep().await;
+        assert_eq!(left(&w), all, "{ahead}");
+        w.jump(now + 60);
+        w.node.housekeep().await;
+        assert_eq!(left(&w), all, "{ahead}");
+        w.node.stop().await;
+    }
+}
+
+/// Rows stored while the clock was behind are kept for the wait once it is
+/// right, and so are the ones stored before.
+#[tokio::test(flavor = "current_thread")]
+async fn a_clock_that_was_behind_deletes_no_history_at_once() {
+    let w = world();
+    let now = w.node.now_secs();
+    w.jump(now - 1_000_000_000);
+    w.node.housekeep().await;
+    history(&w, now - 1_000_000_000);
+    w.jump(now);
+    w.node.housekeep().await;
+    assert_eq!(left(&w), ["transcript", "audit", "inbox", "hops"]);
+    w.node.stop().await;
+}
+
+/// The wait lasts for a day of running, over a restart, and then retention
+/// goes by the clock again.
+#[tokio::test(flavor = "current_thread")]
+async fn after_a_day_of_running_retention_goes_by_the_clock() {
+    let (dir, node, timer, _relay) = online(true).await;
+    let now = node.now_secs();
+
+    node.housekeep().await;
+    node.timer
+        .set_clock(UNIX_EPOCH + START + Duration::from_hours(24 * 400) + Duration::from_secs(5));
+    node.housekeep().await;
+    assert_eq!(node.retention_now(), now);
+    timer.advance(Duration::from_hours(23));
+    assert_eq!(node.retention_now(), now + 23 * 3600);
+    node.housekeep().await;
+    // Only the store is left of it, as after a kill.
+    *crate::node::lock(&node.housekeeping.counted) = None;
+    node.housekeep().await;
+    assert_eq!(node.retention_now(), now + 23 * 3600);
+    timer.advance(Duration::from_hours(1));
+    node.housekeep().await;
+    assert_eq!(node.retention_now(), node.now_secs());
+    node.stop().await;
+    drop(dir);
 }

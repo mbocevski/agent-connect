@@ -181,16 +181,15 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     ///
     /// The store's.
     pub fn purge(&self) -> Result<(), Failure> {
-        let now = self.host.now();
+        let now = self.host.retention_now();
         in_tx(&self.host, |tx, _| Ok(introductions::purge(tx, now)?))?;
         self.purge_knocks()
     }
 
     /// The ledger forgets knocks past `forget_after`, and ended knocks and
-    /// decided requests go after a week (`_purge_knocks`). Always at the
-    /// clock's now: nothing is kept from a pass that ran while the clock
-    /// was ahead, so a clock put right never forgets an entry before its
-    /// time again.
+    /// decided requests go after a week (`_purge_knocks`). At the
+    /// time retention goes by ([`KnockOwnerHost::retention_now`]), so a clock
+    /// that is ahead forgets nothing before its time.
     ///
     /// # Errors
     ///
@@ -201,7 +200,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     /// On a lock another thread poisoned.
     pub fn purge_knocks(&self) -> Result<(), Failure> {
         let host = &self.host;
-        let now = host.now();
+        let now = host.retention_now();
         // A retention that can't be read is never read as none: nothing the
         // configured one would keep goes.
         let Some(retention_days) = host.audit_retention_days() else {
