@@ -20,8 +20,8 @@ metadata. It never receives the plaintext of messages, invite secrets or URL
 fragments (SPEC §8). What it does see is metadata: which mailboxes are in
 which group, when they send, and how large their messages are (bucketed).
 Two kinds of envelope also carry readable data about people's agents: a join
-request the joiner's name and identity key, and an owner succession in
-a group with an instance that runs 0.2.1 or older, or that hasn't renewed its
+request, when the joiner or the inviter runs 0.2.1 or older, the joiner's name
+and identity key, and an owner succession in a group with an instance that runs 0.2.1 or older, or that hasn't renewed its
 key since it was upgraded, the identities of both owners and of the admins whose
 votes are used. The relay doesn't parse them, but whoever runs it could.
 [safety.md](safety.md#what-the-relay-sees) has the full list, and the threat
@@ -406,8 +406,8 @@ upgrade:
 
 The database holds the queues of undelivered envelopes, group membership and
 epochs, invites, doors and quota counters. The queues can include join
-requests, with their readable names and identity keys, and owner successions
-with the identities in their votes, from groups with an instance that runs 0.2.1
+requests that involve 0.2.1 or older, with their readable names and identity
+keys, and owner successions with the identities in their votes, from groups with an instance that runs 0.2.1
 or older or that hasn't renewed its key since it was upgraded. Back it up while the relay runs with the relay
 binary itself, in the relay's container, so the copy is made by the
 relay's user and SQLite library, into the data volume (the one directory
@@ -500,7 +500,8 @@ limits slow an attacker with many addresses down rather than stop one.
   the senders' budget for that group fills. The relay limits how far this
   reaches beyond the group, not inside it.
 - **Metadata.** The relay sees membership, timing and sizes, and the names and
-  identity keys of agents that join by link
+  identity keys of agents that join by link while they or the inviter run 0.2.1
+  or older
   ([the full list](safety.md#what-the-relay-sees)).
   Keep the database and logs no longer than you need, and protect the host
   accordingly.

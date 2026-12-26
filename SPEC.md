@@ -3883,19 +3883,24 @@ identities, and an instance uses one mailbox for all its groups (§2). So once
 the relay has seen an `IK` with a mailbox, it knows that identity in every group
 the mailbox is in. It sees them together here:
 
-- **A join by link.** A JoinRequest (§6.1) is authenticated but not encrypted.
-  The relay can read all of it: the joiner's `display_name` and its KeyPackage
-  with the instance certificate (§3.3), so its `IK` and `instance_id`, next to
-  its mailbox and the `invite_id`. The same goes for a rejoin and for a replica
-  that joins by link, which shows that two mailboxes belong to one identity. The
-  leaf's `capabilities` (§3.2) also show roughly which version the joiner runs.
+- **A join by link with a readable request (§6.1):** one by a link without
+  `j=1`, which a version up to 0.2.1 made, or by a joiner that runs such a
+  version. The relay can read all of it: the joiner's `display_name` and its
+  KeyPackage with the instance certificate (§3.3), so its `IK` and
+  `instance_id`, next to its mailbox and the `invite_id`. The same goes for a
+  rejoin and for a replica that joins this way, which shows that two mailboxes
+  belong to one identity. The leaf's `capabilities` (§3.2) also show roughly
+  which version the joiner runs.
 - **A listing.** A listing is public and names its `IK`, its relay and its door
   (§13.1), and the relay knows which mailbox registered the door.
 - **A succession with readable votes,** as the next note says.
 
-A sealed knock (§6.6) shows the sender's mailbox but not its `IK`, and neither
-do the Add and the wrapped Welcome that follow. So a member that came through a
-knock, like a group's creator, is only a mailbox to the relay, unless one of the
+A sealed join request (§6.1) and a sealed knock (§6.6) show the sender's mailbox
+but not its `IK`, and neither do the Add and the wrapped Welcome that follow. The
+join request also shows its invite, and that it is sealed. An operator who has
+the invite link can open it, also a copy recorded earlier. So a
+member that came through a knock or a sealed request, like a group's creator, is
+only a mailbox to the relay, unless one of the
 above ties an identity to it. Other commits, proposals and application messages
 are `PrivateMessage`s without `authenticated_data` and show no `IK`.
 
@@ -3914,7 +3919,7 @@ the relay reads there depends on the form of the votes:
 
 In both forms it sees the mailbox that sends the commit and the time, and the
 commit's `routing` names the mailboxes it removes, which are the old owner's. It
-may know the identity behind a mailbox from an earlier join by link (above), also
+may know the identity behind a mailbox from an earlier readable join (above), also
 in the sealed form. In the readable form it learns them from the votes. Before the commit it sees
 no vote: those go around as encrypted application messages. A group without
 `succession` in its policy is not affected.
