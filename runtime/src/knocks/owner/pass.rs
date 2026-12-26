@@ -236,7 +236,6 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     pub fn next_due(&self) -> Result<Option<i64>, Failure> {
         let host = &self.host;
         let now = host.now();
-        // Not in the transaction: `KnockOwnerHost::retention_now`.
         let purged_by = host.retention_now();
         let mut times = in_tx(host, |tx, _| {
             let mut times: Vec<i64> = knocks::in_states(tx, &["pending", "checking"])?

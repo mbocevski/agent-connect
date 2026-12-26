@@ -548,8 +548,7 @@ pub trait KnockOwnerHost: Send + Sync {
     /// pass then purges nothing.
     fn audit_retention_days(&self) -> Option<i64>;
     /// The time that the purges delete by: [`Self::now`], unless the clock has
-    /// just gone far ahead. Never asked for in a transaction, as it can wait for
-    /// one.
+    /// just gone far ahead.
     fn retention_now(&self) -> i64 {
         self.now()
     }

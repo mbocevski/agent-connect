@@ -1848,6 +1848,36 @@ async fn a_relay_with_the_same_wrong_clock_deletes_nothing() {
     w.node.stop().await;
 }
 
+/// Whoever is in a transaction can ask for the time of retention while a count
+/// waits for the store: neither waits for the other.
+#[test]
+fn a_count_that_waits_for_the_store_blocks_nobody() {
+    let World { dir, node, .. } = world();
+    let node = Arc::new(node);
+    let (done, finished) = std::sync::mpsc::channel();
+    // Not joined: with a wrong order it would never end.
+    std::thread::spawn({
+        let node = Arc::clone(&node);
+        move || {
+            let databases = node.databases().unwrap();
+            let count = databases.store().transaction(|_| {
+                let counter = Arc::clone(&node);
+                let count = std::thread::spawn(move || counter.count_running());
+                while !node.is_counting() {
+                    std::thread::yield_now();
+                }
+                node.retention_now();
+                Ok(count)
+            });
+            count.unwrap().join().unwrap();
+            done.send(node.retention_now()).unwrap();
+        }
+    });
+    let answer = finished.recv_timeout(Duration::from_secs(8));
+    assert!(answer.is_ok(), "each waits for the other");
+    drop(dir);
+}
+
 /// A stored state that can't be read counts as nothing known of the clock: the
 /// wait begins, and it is replaced. Before any count nothing is old either.
 #[tokio::test(flavor = "current_thread")]

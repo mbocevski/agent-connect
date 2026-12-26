@@ -71,7 +71,12 @@ const DEFAULT_TRANSCRIPT_DAYS: i64 = crate::policy::DEFAULT_TRANSCRIPT_RETENTION
 pub(super) struct HousekeepingState {
     trimmed: Mutex<Trimmed>,
     online_noted: Mutex<i64>,
-    /// What [`Node::count_running`] keeps, from its first call.
+    /// Held by a count from its start to its end, and by whatever changes
+    /// `counted` beside it: one at a time.
+    counting: Mutex<()>,
+    /// What [`Node::count_running`] keeps, from its first call. Only held to
+    /// read or to set it, never while the store is waited for: it is asked for
+    /// inside transactions.
     counted: Mutex<Option<Counted>>,
     event_retention_days: i64,
 }
@@ -106,6 +111,7 @@ impl HousekeepingState {
         Self {
             trimmed: Mutex::new(Trimmed::default()),
             online_noted: Mutex::new(0),
+            counting: Mutex::new(()),
             counted: Mutex::new(None),
             event_retention_days: config.event_retention_days,
         }
@@ -300,8 +306,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         // To the time of the answer; what it changes is stored by the next.
         self.count_running();
-        if let Some(counted) = super::lock(&self.housekeeping.counted).as_mut() {
-            counted.trusted = counted.trusted.heard(relay);
+        {
+            let _one = super::lock(&self.housekeeping.counting);
+            if let Some(counted) = super::lock(&self.housekeeping.counted).as_mut() {
+                counted.trusted = counted.trusted.heard(relay);
+            }
         }
         if waits() {
             self.count_running();
@@ -313,14 +322,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The time that retention deletes by: the clock's, unless that has just
     /// gone far ahead ([`trusted`]). Before anything was counted nothing is known
     /// of the clock: a time by which nothing is old.
-    ///
-    /// Not inside a store transaction: [`Self::count_running`] opens one under
-    /// the lock that this takes, so each would wait for the other.
     pub(super) fn retention_now(&self) -> i64 {
-        debug_assert!(
-            !crate::platform::in_transaction(),
-            "retention_now in a transaction"
-        );
         let now = self.now_secs();
         let counted = *super::lock(&self.housekeeping.counted);
         counted.map_or(0, |c| {
@@ -329,6 +331,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 .step(now, i64::try_from(ran).unwrap_or(i64::MAX))
                 .at
         })
+    }
+
+    /// Whether a count is under way, which may wait for the store.
+    #[cfg(test)]
+    pub(super) fn is_counting(&self) -> bool {
+        self.housekeeping.counting.try_lock().is_err()
     }
 
     /// Believe the clock as it is: a test that moves it stands for time that
@@ -345,9 +353,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// [`Self::count_running`] in `store`, for a stop, which has taken it.
     pub(super) fn count_running_in(&self, store: &SqlCipherStorage) {
-        let mut counted = super::lock(&self.housekeeping.counted);
+        let _one = super::lock(&self.housekeeping.counting);
         let (now, running) = (self.now_secs(), self.timer.running());
-        let last = *counted;
+        let last = *super::lock(&self.housekeeping.counted);
         let since = last.map_or(running, |c| c.since);
         // Whole seconds; the rest is left for the next.
         let ran = running.saturating_sub(since).as_secs();
@@ -372,7 +380,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         });
         match done {
             Ok((trusted, saved)) => {
-                *counted = Some(Counted {
+                *super::lock(&self.housekeeping.counted) = Some(Counted {
                     since: since + Duration::from_secs(ran),
                     trusted,
                     saved,
