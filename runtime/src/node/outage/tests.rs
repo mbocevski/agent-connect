@@ -905,9 +905,14 @@ fn handled_once(w: &World, at: &str) {
 /// A walk over every page of a file, as one test for each name: the names
 /// share the pages out, so that none of them takes long. A walk gives how
 /// many pages were needed, and ends once they are as many as it is told.
-/// A share may have none, so the test named last sees that the file has one.
+/// A share may have none, so the test named last sees that the file has one. It
+/// looks at each page, or at one in so many: that is quicker if the first one
+/// needed is far in and has others next to it.
 macro_rules! shared_out {
-    ($walk:ident: $($name:ident)+ $(; $one:ident)?) => {
+    ($walk:ident: $($name:ident)+; $one:ident) => {
+        shared_out!($walk: $($name)+; $one by 1);
+    };
+    ($walk:ident: $($name:ident)+ $(; $one:ident by $step:literal)?) => {
         mod $walk {
             const NAMES: &[&str] = &[$(stringify!($name)),+];
 
@@ -919,7 +924,7 @@ macro_rules! shared_out {
 
             $(#[test]
             fn $one() {
-                assert_eq!(super::$walk((1..).step_by(1), 1), 1);
+                assert_eq!(super::$walk((1..).step_by($step), 1), 1);
             })?
         }
     };
@@ -1111,7 +1116,7 @@ fn a_replayed_message_outlasts_each_damaged_page_of_the_core(pages: Pages, enoug
     let make = World::message;
     outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
 }
-shared_out!(a_replayed_message_outlasts_each_damaged_page_of_the_core: a b c d; one_is_needed);
+shared_out!(a_replayed_message_outlasts_each_damaged_page_of_the_core: a b c d; one_is_needed by 3);
 
 fn a_replayed_commit_outlasts_each_damaged_page_of_the_core(pages: Pages, enough: usize) -> usize {
     let make = World::commit;
@@ -1129,4 +1134,4 @@ fn a_replayed_long_message_outlasts_each_damaged_page_of_the_core(
     let make = World::long_message;
     outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
 }
-shared_out!(a_replayed_long_message_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed);
+shared_out!(a_replayed_long_message_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed by 3);
