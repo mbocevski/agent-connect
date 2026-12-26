@@ -1158,6 +1158,13 @@ pub(super) mod tests {
         peer
     }
 
+    /// The wait for the drain starts with the connection, and is past after
+    /// `APP_HOLD_SECS`.
+    pub(in crate::node) fn held_since_now(node: &Memory) {
+        let (now, connections) = (node.now_f64(), node.link.connections());
+        lock(&node.outbox.sched).app_messages_held(now, connections, node.drained());
+    }
+
     /// [`connected`], with its application messages still held for the
     /// drain when `held` (the clock not moved past `APP_HOLD_SECS`).
     pub(in crate::node) async fn connected_holding(
@@ -1171,10 +1178,7 @@ pub(super) mod tests {
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
         let (dir, node, group) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
         let peer = incoming_peer(&node, &mut incoming).await;
-        // The wait for the drain starts with the connection, and is past
-        // after `APP_HOLD_SECS`.
-        let (now, connections) = (node.now_f64(), node.link.connections());
-        lock(&node.outbox.sched).app_messages_held(now, connections, node.drained());
+        held_since_now(&node);
         if !held {
             clock.advance(Duration::from_secs(61));
         }
@@ -2939,8 +2943,8 @@ pub(super) mod tests {
     /// unsent. Run again, it goes out from the stored envelope, never
     /// sealed a second time, and reaches the relay once. Its code had taken
     /// the nonce when the step failed, so the rollback ended the run; the
-    /// run hears the seal again before that send, and an ended run is left
-    /// as it is.
+    /// run hears the seal again before that send, and its end is told then,
+    /// as a warning.
     #[tokio::test]
     async fn a_sealed_row_whose_sas_step_failed_goes_once_from_its_stored_envelope() {
         use agentconnect_core::encoding::{b64, b64_decode};
@@ -3030,6 +3034,14 @@ pub(super) mod tests {
             [[SqlValue::Integer(0)]],
             "ended, with no code"
         );
+        // The peer has the nonce by then, so the human is warned.
+        let told = "SELECT json_extract(data, '$.reason'), json_extract(data, '$.warning') \
+                    FROM events WHERE type = 'sas_aborted'";
+        let warned = [[SqlValue::Text("epoch_changed".into()), SqlValue::Integer(1)]];
+        assert_eq!(query(&node, told), warned);
+        // Once, whatever looks at the run next.
+        node.sas_step().unwrap();
+        assert_eq!(query(&node, told), warned);
     }
 
     /// A run that ends just before its reveal is sealed, as the inbound

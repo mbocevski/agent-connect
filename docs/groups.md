@@ -475,6 +475,9 @@ takes the human token, and no operation that an agent can call does it.
   randomness, an internal error) doesn't end a run. Starting it, or deriving
   the code, is tried again about a second later. A run whose step still
   fails after 8 tries, or at its deadline, ends `failed` and shows no code.
+  A run also ends if the store fails at the moment its nonce is used up,
+  for example while its code is saved. You are told once the store works
+  again. It is a warning if the other side may have the nonce by then.
   It never reads as the epoch having moved on.
 - The codes and the run events (`sas_requested`, `sas_paired`, `sas_code`,
   `sas_aborted`, `sas_unpaired`, `sas_stopped`, `verifications_reset`) are
