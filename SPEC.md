@@ -173,10 +173,10 @@ will move to IANA-assigned values if the protocol is standardised.
 
 `0xF0A5` is reserved.
 
-**Listed extensions.** Every LeafNode, in a KeyPackage or a commit's path, MUST
-list `ac_sealed_votes` in its `capabilities` if its instance can open
-sealed votes, as every implementation of this version can. It isn't in
-`RequiredCapabilities`, and receivers accept a leaf without it: versions up to
+**Listed extensions.** Every LeafNode in a KeyPackage or in the path of an Update
+(§3.1) MUST list `ac_sealed_votes` in its `capabilities` if its instance can open
+sealed votes, as every implementation of this version can. The path of another commit MAY keep the list that the
+committer's leaf had. The type isn't in `RequiredCapabilities`, and receivers accept a leaf without it: versions up to
 0.2.1 don't list it. Once every leaf of a group lists the type, receivers MUST
 reject a commit whose path gives the committer a leaf that no longer does (`unauthorized_commit`). An Add of a leaf without it is still
 accepted. So an entry that every instance lists stays for as long as v0 does.
