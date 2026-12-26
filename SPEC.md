@@ -3845,16 +3845,15 @@ the relay reads there depends on the form of the votes:
   doesn't land.
 
 In both forms it sees the mailbox that sends the commit and the time, and the
-commit's `routing` names the mailboxes it removes, which are the old owner's. In
-the readable form it can link them to that identity. Before the commit it sees
+commit's `routing` names the mailboxes it removes, which are the old owner's. It
+may know the identity behind a mailbox from an earlier join by link (above), also
+in the sealed form. In the readable form it learns them from the votes. Before the commit it sees
 no vote: those go around as encrypted application messages. A group without
 `succession` in its policy is not affected.
 
 The relay can keep a group on the readable form by not delivering the commit
 with which an instance renews its leaf. So can a member, by adding an instance
-of its own identity that runs an old version, and an admin with a vote that
-stands, since the owner's instance renews its leaf only while it knows of no
-vote. The daemon names the instances that the group waits for (§9.2). The old
+of its own identity that runs an old version. The daemon names the instances that the group waits for (§9.2). The old
 owner can open the seal of the commit that replaces it, and it was
 sent the votes before, like every member.
 

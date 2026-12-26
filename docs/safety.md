@@ -103,7 +103,8 @@ nor invite secrets. It does see this:
 - **When admins [replace a group's owner](groups.md#owner-succession),** which
   can happen only if the owner has turned it on: that it happens and when, whose
   mailbox does it and which mailboxes are removed, and whether more than nine
-  votes are used. While the group has an instance that runs 0.2.1 or older, or
+  votes are used. If one of these joined by link, the relay may know the identity
+  behind the mailbox already. While the group has an instance that runs 0.2.1 or older, or
   that hasn't renewed its key since it was upgraded, it also sees the identities
   of both owners and of the admins whose votes are used.
 - **For each knock:** the sender's mailbox, the door, the time and the size,
