@@ -15,8 +15,8 @@ use agentconnect_runtime::owner_domains::{
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlCipherStorage, SqlValue, StorageError, Tx,
 };
-use agentconnect_runtime::store::Store;
 use agentconnect_runtime::store::owner_domains::{self as table, OwnerDomainHistory};
+use agentconnect_runtime::store::{Store, running};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -285,42 +285,143 @@ fn a_vouch_from_the_future_waits_for_a_new_check() {
             table::put_fetch(tx, KEY.0, NOW, Some(&vouching(&[KEY.1])), None)?;
             assert_eq!(check(tx, NOW), Some("vouches"));
             assert_eq!(standing(tx, NOW).as_deref(), Some("vouches"));
-            // That vouch has its own time: a failed fetch leaves it the
-            // grace, and no more.
-            let grace = owner_domains::FAILURE_GRACE_SECS;
-            table::put_fetch(tx, KEY.0, NOW + grace - 1, None, Some("unreachable"))?;
-            assert_eq!(standing(tx, NOW + grace - 1).as_deref(), Some("vouches"));
-            assert!(!owner_domains::revoked(tx, KEY, NOW + grace - 1)?);
-            assert_eq!(standing(tx, NOW + grace).as_deref(), Some("failed"));
-            assert!(owner_domains::revoked(tx, KEY, NOW + grace)?);
+            // With a stored time that lies ahead there is no grace for a
+            // decision once a fetch fails, however recent the vouch.
+            table::put_fetch(tx, KEY.0, NOW + 60, None, Some("unreachable"))?;
+            assert_eq!(standing(tx, NOW + 60).as_deref(), Some("failed"));
             Ok(())
         })
         .unwrap();
 }
 
-/// A failed fetch doesn't keep a vouch from the future alive, then or once
-/// the time it was stored with has come.
+/// An open connection that rests on [`KEY`], so that its vouch is watched.
+fn connected(tx: &mut dyn Tx) {
+    tx.execute(
+        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+         rule_hash, approved_at, owner_domain, directory, name) \
+         VALUES ('g', ?, 'r', 'owner_domain', 'knock', 'q', 'h', ?, ?, ?, ?)",
+        &[KEY.1, "", KEY.0, KEY.2, KEY.3]
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match i {
+                1 => SqlValue::Integer(NOW),
+                _ => SqlValue::Text((*v).into()),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+}
+
+/// A vouch from the future gives a new knock no grace. A connection keeps it
+/// for the week that is really counted, whichever way the clock was wrong:
+/// a failed fetch says nothing against it.
 #[test]
-fn a_failed_fetch_ends_a_vouch_from_the_future() {
+fn a_vouch_from_the_future_keeps_a_connection_for_a_counted_week() {
     let (_dir, store) = open();
     store
         .transaction(|tx| {
+            connected(tx);
             vouched_ahead(tx);
             table::put_fetch(tx, KEY.0, NOW, None, Some("unreachable"))?;
-            // Before the check is folded into the history, too.
             assert_eq!(check(tx, NOW), Some("failed"));
-            for now in [NOW, AHEAD, AHEAD + 1] {
-                assert_eq!(standing(tx, now).as_deref(), Some("failed"), "at {now}");
-                assert!(owner_domains::revoked(tx, KEY, now)?, "at {now}");
-            }
+            assert_eq!(standing(tx, NOW).as_deref(), Some("failed"));
+            running::pass(tx, NOW, 0)?;
+            running::pass(tx, NOW, 60)?;
+            assert!(!owner_domains::revoked(tx, KEY, NOW)?);
+            running::pass(tx, NOW, 7 * DAY - 1)?;
+            assert!(!owner_domains::revoked(tx, KEY, NOW)?);
+            running::pass(tx, NOW, 1)?;
+            assert!(owner_domains::revoked(tx, KEY, NOW)?);
+            // The stored time is as it was.
+            let seen = owner_domains::history(tx, KEY)?;
+            assert_eq!(seen.last_vouched_at, Some(AHEAD));
             Ok(())
         })
         .unwrap();
 }
 
+/// Each vouch begins the week again, though the stored time stays the one from
+/// the future; the same fetch read again doesn't.
+#[test]
+fn a_new_vouch_begins_the_counted_week_again() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            connected(tx);
+            vouched_ahead(tx);
+            running::pass(tx, NOW, 0)?;
+            running::pass(tx, NOW, 0)?;
+            running::pass(tx, NOW, 6 * DAY)?;
+            table::put_fetch(tx, KEY.0, NOW, Some(&vouching(&[KEY.1])), None)?;
+            assert_eq!(check(tx, NOW), Some("vouches"));
+            running::pass(tx, NOW, 0)?;
+            running::pass(tx, NOW, 0)?;
+            running::pass(tx, NOW, 6 * DAY)?;
+            assert_eq!(check(tx, NOW), Some("vouches"));
+            let seen = owner_domains::history(tx, KEY)?;
+            assert_eq!(seen.last_vouched_at, Some(AHEAD));
+            assert_eq!(seen.latest_at, Some(NOW));
+            table::put_fetch(tx, KEY.0, NOW + 1, None, Some("unreachable"))?;
+            assert_eq!(check(tx, NOW + 1), Some("failed"));
+            assert!(!owner_domains::revoked(tx, KEY, NOW + 1)?);
+            running::pass(tx, NOW, DAY)?;
+            assert!(owner_domains::revoked(tx, KEY, NOW + 1)?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A vouch while the clock is behind isn't an old one once it is right.
+#[test]
+fn a_vouch_while_the_clock_is_behind_keeps_the_later_time() {
+    let (_dir, store) = open();
+    store
+        .transaction(|tx| {
+            connected(tx);
+            for at in [NOW, NOW - 30 * DAY] {
+                table::put_fetch(tx, KEY.0, at, Some(&vouching(&[KEY.1])), None)?;
+                assert_eq!(check(tx, at), Some("vouches"));
+            }
+            table::put_fetch(tx, KEY.0, NOW + 60, None, Some("unreachable"))?;
+            assert_eq!(check(tx, NOW + 60), Some("failed"));
+            assert!(!owner_domains::revoked(tx, KEY, NOW + 60)?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The clock is behind, by an hour or by years, as after a boot without a
+/// battery, and the fetch it makes due fails: the connection stays, and once
+/// the clock is right its week is the one it had.
+#[test]
+fn a_clock_that_is_behind_ends_no_connection() {
+    for behind in [3600, NOW - 60] {
+        let (_dir, store) = open();
+        store
+            .transaction(|tx| {
+                connected(tx);
+                table::put_fetch(tx, KEY.0, NOW, Some(&vouching(&[KEY.1])), None)?;
+                assert_eq!(check(tx, NOW), Some("vouches"));
+                let then = NOW - behind;
+                running::pass(tx, then, 0)?;
+                table::put_fetch(tx, KEY.0, then, None, Some("unreachable"))?;
+                assert_eq!(check(tx, then), Some("failed"));
+                assert!(!owner_domains::revoked(tx, KEY, then)?, "{behind}");
+                running::pass(tx, then, 3600)?;
+                let grace = owner_domains::FAILURE_GRACE_SECS;
+                assert!(!owner_domains::revoked(tx, KEY, NOW + grace - 1)?);
+                assert!(owner_domains::revoked(tx, KEY, NOW + grace)?);
+                let stands = standing(tx, NOW + 3600);
+                assert_eq!(stands.as_deref(), Some("vouches"), "{behind}");
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
 /// A clock set back by a few minutes right after a fetch changes nothing: a
-/// vouch four minutes ahead is fresh, and has its grace when the next fetch
-/// fails. One six minutes ahead doesn't and hasn't.
+/// vouch four minutes ahead is fresh, and has its grace for a knock when the
+/// next fetch fails. One six minutes ahead isn't and hasn't.
 #[test]
 fn a_vouch_a_few_minutes_ahead_still_counts() {
     let vouches = Some("vouches");
@@ -338,11 +439,8 @@ fn a_vouch_a_few_minutes_ahead_still_counts() {
                 let now = NOW + 1;
                 assert_eq!(check(tx, now), Some("failed"), "{ahead}");
                 // A second later, it lies a second less ahead.
-                assert_eq!(
-                    owner_domains::revoked(tx, KEY, now)?,
-                    ahead - 1 > 300,
-                    "{ahead}"
-                );
+                let grace = if ahead - 1 > 300 { "failed" } else { "vouches" };
+                assert_eq!(standing(tx, now).as_deref(), Some(grace), "{ahead}");
                 Ok(())
             })
             .unwrap();
@@ -369,23 +467,6 @@ fn a_negative_answer_counts_against_a_vouch_a_few_minutes_ahead() {
         .unwrap();
 }
 
-/// A vouch and a failure, both stored in the future: no grace either.
-#[test]
-fn a_failure_from_the_future_gives_no_grace() {
-    let (_dir, store) = open();
-    store
-        .transaction(|tx| {
-            vouched_ahead(tx);
-            table::put_fetch(tx, KEY.0, AHEAD + 60, None, Some("unreachable"))?;
-            assert_eq!(check(tx, AHEAD + 60), Some("failed"));
-            assert!(!owner_domains::revoked(tx, KEY, AHEAD + 60)?);
-            assert!(owner_domains::revoked(tx, KEY, NOW)?);
-            assert_eq!(standing(tx, NOW), None);
-            Ok(())
-        })
-        .unwrap();
-}
-
 /// What the file held against the identity isn't a permission: stored in the
 /// future, it stays decisive, through a failed fetch as well.
 #[test]
@@ -398,7 +479,6 @@ fn a_negative_answer_from_the_future_stays() {
             table::put_fetch(tx, KEY.0, NOW, None, Some("unreachable"))?;
             assert_eq!(standing(tx, NOW).as_deref(), Some("does_not_vouch"));
             assert!(owner_domains::revoked(tx, KEY, NOW)?);
-            assert_eq!(owner_domains::history(tx, KEY)?.last_negative_at, Some(NOW));
             table::put_fetch(tx, KEY.0, NOW + 60, Some(&vouching(&[KEY.1])), None)?;
             assert_eq!(standing(tx, NOW + 60).as_deref(), Some("vouches"));
             Ok(())

@@ -63,6 +63,8 @@ extern "C" {
     fn set_timeout(callback: &JsValue, ms: f64) -> JsValue;
     #[wasm_bindgen(js_name = clearTimeout)]
     fn clear_timeout(handle: &JsValue);
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
 }
 
 /// What a socket's event handlers report.
@@ -459,6 +461,10 @@ fn arm(ms: f64) -> oneshot::Receiver<()> {
 impl Timer for BrowserTimer {
     fn now(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs_f64(js_sys::Date::now() / 1000.0)
+    }
+
+    fn running(&self) -> Duration {
+        Duration::from_secs_f64((performance_now() / 1000.0).max(0.0))
     }
 
     async fn sleep_until(&self, at: SystemTime) {

@@ -18,11 +18,12 @@
 //! waiting knocks are read by their own modules and passed in ([`Rule`],
 //! [`OpenAuto`]).
 //!
-//! A fetch or a vouch stored in the future, while the clock was ahead, never
-//! counts for an identity: the domain is due at once, and the vouch is
-//! forgotten by the next fetch, whatever that says. What such a fetch held
-//! against an identity stays. A few minutes ahead ([`CLOCK_STEP_SECS`]) isn't
-//! the future: time synchronisation sets a clock back by that much.
+//! A fetch stored in the future is due again at once, and until then it doesn't
+//! count for the identity of a new knock; what it held against one stays. A few
+//! minutes ahead ([`CLOCK_STEP_SECS`]) isn't the future: time synchronisation
+//! sets a clock back by that much. A connection keeps its anchor meanwhile: the
+//! clock may have been ahead then or be behind now, so its week without a vouch
+//! is counted ([`running`]).
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -39,6 +40,7 @@ use crate::platform::{Storage, StorageError, Tx};
 use crate::pyjson::Json;
 use crate::store::Store;
 use crate::store::owner_domains::{self as table, Key, OwnerDomainFetch, OwnerDomainHistory};
+use crate::store::running;
 
 /// A fetch is fresh this long: at most one per domain in this window, and
 /// the longest a new revocation can go unseen when a knock is decided.
@@ -109,22 +111,6 @@ fn ahead(at: i64, now: i64) -> bool {
     at > now.saturating_add(CLOCK_STEP_SECS)
 }
 
-/// `history` without what was stored in the future, while the clock was
-/// ahead, for a fetch at `fetched_at` to be folded in at `now`: a vouch from
-/// then is forgotten, or a failed fetch would keep it alive, and the rest
-/// happened by that fetch.
-fn without_future(
-    mut history: OwnerDomainHistory,
-    fetched_at: i64,
-    now: i64,
-) -> OwnerDomainHistory {
-    let past = |at: i64| if at > now { fetched_at } else { at };
-    history.last_vouched_at = history.last_vouched_at.filter(|v| !ahead(*v, now));
-    history.last_negative_at = history.last_negative_at.map(past);
-    history.latest_at = history.latest_at.map(past);
-    history
-}
-
 /// What `fetch` says about `identity` in the listing `name` at
 /// `directory` (`vouches`, `does_not_vouch`, `revoked` or `failed`), folded
 /// into that listing's history unless this fetch already was.
@@ -148,7 +134,6 @@ pub fn judge(
     let key = (fetch.domain.as_str(), identity, directory, name);
     let seen = history(tx, key)?;
     if seen.latest_at != Some(fetch.fetched_at) {
-        let seen = without_future(seen, fetch.fetched_at, now);
         let negative = match (seen.last_negative_at, &seen.last_negative) {
             (None, _) => None,
             (Some(at), Some(verdict)) => {
@@ -167,7 +152,9 @@ pub fn judge(
         let latest = match (seen.latest_at, &seen.latest) {
             (None, _) => None,
             (Some(at), Some(r)) => Some(LatestFetch {
-                at: seconds(at),
+                // The core raises a fetch to the time of the last: not to one
+                // from the future, or this fetch would lose its own time.
+                at: seconds(if ahead(at, now) { fetch.fetched_at } else { at }),
                 result: fetch_result(r)?,
             }),
             (Some(_), None) => return Err(unreadable()),
@@ -179,8 +166,14 @@ pub fn judge(
             skipped: false,
         };
         checks.record(seconds(fetch.fetched_at), fetch_result(result)?);
+        if result == "vouches" {
+            // The week begins again, also with a stored time that stays.
+            running::restart(tx, &running::vouch(key))?;
+        }
         let folded = OwnerDomainHistory {
-            last_vouched_at: checks.last_vouched_at.map(stored),
+            // Never earlier than it was: the clock may be behind now, and the
+            // vouch would look old once it is right.
+            last_vouched_at: checks.last_vouched_at.map(stored).max(seen.last_vouched_at),
             last_negative_at: checks.last_negative.map(|(at, _)| stored(at)),
             last_negative: checks.last_negative.map(|(_, v)| v.as_str().to_owned()),
             latest_at: checks.latest.map(|l| stored(l.at)),
@@ -221,7 +214,8 @@ pub fn check(
 /// stops it. A negative verdict stays decisive through failed fetches until
 /// a later one vouches; otherwise a failed fetch doesn't stop it within the
 /// grace after the last one that vouched. A fetch from the future only
-/// counts if it is negative: `None` otherwise, as before any fetch.
+/// counts if it is negative (`None` otherwise, as before any fetch), and a
+/// vouch from the future has no grace.
 ///
 /// # Errors
 ///
@@ -249,7 +243,8 @@ pub fn standing(
     if ahead(fetch.fetched_at, now) {
         return Ok(None);
     }
-    let lapsed = seen.last_vouched_at.is_none() || revoked(tx, key, now)?;
+    let vouched = seen.last_vouched_at.is_some_and(|at| !ahead(at, now));
+    let lapsed = !vouched || revoked(tx, key, now)?;
     Ok(Some(if lapsed { "failed" } else { "vouches" }.to_owned()))
 }
 
@@ -279,8 +274,8 @@ pub fn mark_told(tx: &mut dyn Tx, key: Key<'_>, at: Option<i64>) -> Result<(), S
 
 /// After a fetch: whether a connection made on this listing lost its
 /// anchor: the history stands on a negative verdict, or the latest fetch
-/// failed and none has vouched for [`FAILURE_GRACE_SECS`] (a vouch from the
-/// future is none).
+/// failed and none has vouched for [`FAILURE_GRACE_SECS`]. For a vouch from
+/// the future that is counted ([`running::age`]).
 ///
 /// # Errors
 ///
@@ -297,9 +292,10 @@ pub fn revoked(tx: &dyn Tx, key: Key<'_>, now: i64) -> Result<bool, StorageError
     if negative(&seen).is_some() {
         return Ok(true);
     }
-    let lapsed = seen
-        .last_vouched_at
-        .is_none_or(|vouched| ahead(vouched, now) || now - vouched >= FAILURE_GRACE_SECS);
+    let lapsed = match seen.last_vouched_at {
+        None => true,
+        Some(at) => running::age(tx, &running::vouch(key), at, now)? >= FAILURE_GRACE_SECS,
+    };
     Ok(seen.latest.as_deref() == Some("failed") && lapsed)
 }
 

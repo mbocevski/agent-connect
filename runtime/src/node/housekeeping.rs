@@ -38,11 +38,13 @@ use crate::expire::{
 };
 use crate::inbound::{BoxFuture, Failure};
 use crate::joins::check::{CheckJoinsHost, check_joins};
-use crate::platform::{KeyStoreError, StorageError, Timer, Transport, Tx};
+use crate::platform::{
+    KeyStoreError, SqlCipherStorage, Storage as _, StorageError, Timer, Transport, Tx,
+};
 use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::retention::{self, Forgetting, Trimmed, Trimming};
-use crate::store::{attempts, events, inbox, invites, kv, policy, settled};
+use crate::store::{attempts, events, inbox, invites, kv, policy, running, settled};
 use crate::violations::{self, Purging};
 
 /// How often, at most, a pass notes the mailbox as read
@@ -68,6 +70,8 @@ const DEFAULT_TRANSCRIPT_DAYS: i64 = crate::policy::DEFAULT_TRANSCRIPT_RETENTION
 pub(super) struct HousekeepingState {
     trimmed: Mutex<Trimmed>,
     online_noted: Mutex<i64>,
+    /// How far the running time is counted ([`Node::count_running`]).
+    counted: Mutex<Option<Duration>>,
     event_retention_days: i64,
 }
 
@@ -91,6 +95,7 @@ impl HousekeepingState {
         Self {
             trimmed: Mutex::new(Trimmed::default()),
             online_noted: Mutex::new(0),
+            counted: Mutex::new(None),
             event_retention_days: config.event_retention_days,
         }
     }
@@ -100,6 +105,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// One housekeeping pass at the node's time (`_housekeeping`): a
     /// failure is logged, never answered.
     pub(super) async fn housekeep(&self) {
+        self.count_running();
         let now = self.now_secs();
         if let Err(failure) = expire::expire(&Housekeeper(self), now).await {
             tracing::warn!(kind = ?failure.kind, reason = %failure.reason, "housekeeping_failed");
@@ -244,6 +250,33 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 .sleep_until(self.clock.now() + ONLINE_EVERY)
                 .await;
             self.note_heard();
+            self.count_running();
+        }
+    }
+
+    /// Count the time that has really passed since the last call, for what
+    /// runs from a time in the future ([`running::pass`]), and note what does
+    /// now. It writes only while there is something to count. A failure is
+    /// logged, and the time is counted by the next call.
+    pub(super) fn count_running(&self) {
+        if let Some(databases) = self.databases() {
+            self.count_running_in(databases.store());
+        }
+    }
+
+    /// [`Self::count_running`] in `store`, for a stop, which has taken it.
+    pub(super) fn count_running_in(&self, store: &SqlCipherStorage) {
+        let mut counted = super::lock(&self.housekeeping.counted);
+        let running = self.timer.running();
+        let since = *counted.get_or_insert(running);
+        // Whole seconds; the rest is left for the next.
+        let ran = running.saturating_sub(since).as_secs();
+        let secs = i64::try_from(ran).unwrap_or(i64::MAX);
+        match store.transaction(|tx| running::pass(tx, self.now_secs(), secs)) {
+            Ok(()) => *counted = Some(since + Duration::from_secs(ran)),
+            Err(failure) => {
+                tracing::warn!(error = %failure, "count_running_failed");
+            }
         }
     }
 

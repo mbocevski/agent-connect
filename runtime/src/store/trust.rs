@@ -385,34 +385,17 @@ pub fn open_autos(tx: &dyn Tx) -> Result<Vec<AutoConnection>, StorageError> {
     .collect()
 }
 
-/// A live connection approved after `now` was made while the clock was
-/// ahead: its approval counts as now, and its end stays as long after it.
-/// Otherwise it would live on for as long as the clock was ahead.
-///
-/// # Errors
-///
-/// [`StorageError::Backend`].
-pub fn start_autos_by(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
-    // Both sides read the row as it was.
-    tx.execute(
-        "UPDATE auto_connections SET expires_at = expires_at - (approved_at - ?), \
-         approved_at = ? WHERE ended_at IS NULL AND approved_at > ?",
-        &[
-            SqlValue::Integer(now),
-            SqlValue::Integer(now),
-            SqlValue::Integer(now),
-        ],
-    )
-    .map(drop)
-}
-
 /// Put a live connection under another rule (`trust pin`, ADR-007 Decision
 /// 4): its anchor, rule hash and lifetime change, and a domain that vouched
-/// for it no longer governs it.
+/// for it no longer governs it. `expires_at` is its end if the lifetime starts
+/// at `now`. If the approval is later (the clock was ahead, or is behind now),
+/// it starts with that and is counted from the beginning
+/// ([`running`](super::running)).
 ///
 /// # Errors
 ///
-/// [`StorageError::Backend`].
+/// [`StorageError::Backend`], and [`running::restart`](super::running::restart)'s.
+#[allow(clippy::too_many_arguments)] // one per column
 pub fn move_auto(
     tx: &mut dyn Tx,
     group_id: &str,
@@ -421,15 +404,19 @@ pub fn move_auto(
     anchor: &str,
     rule_hash: &str,
     expires_at: Option<i64>,
+    now: i64,
 ) -> Result<(), StorageError> {
+    super::running::restart(tx, &super::running::connection(group_id, identity))?;
     tx.execute(
-        "UPDATE auto_connections SET rule = ?, anchor = ?, rule_hash = ?, expires_at = ?, \
+        "UPDATE auto_connections SET rule = ?, anchor = ?, rule_hash = ?, \
+         expires_at = ? + MAX(approved_at - ?, 0), \
          owner_domain = NULL WHERE group_id = ? AND identity = ? AND ended_at IS NULL",
         &[
             t(rule),
             t(anchor),
             t(rule_hash),
             opt_i(expires_at),
+            SqlValue::Integer(now),
             t(group_id),
             t(identity),
         ],

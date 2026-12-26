@@ -437,7 +437,7 @@ pub(crate) fn rule_still_approves(
             return Ok(Ok(()));
         };
         let now = h.now();
-        if auto.expires_at.is_some_and(|at| now >= at) {
+        if crate::rules::connections::lapsed(&*tx, &auto, now)? {
             // Its lifetime passed before the Add: the connection is over.
             h.withdraw_join(tx, group_id, identity, request_id)?;
             let msg = "the connection's lifetime passed before its Add";
@@ -489,7 +489,7 @@ pub(crate) fn join_withdrawn(
     if auto.ending.is_some() {
         return Ok(true); // revoked, or its rule disabled with its connections
     }
-    let ends = crate::rules::connections::ends_at_with(tx, &auto, tier_lifetime)?;
+    let ends = crate::rules::connections::ends_at_with(tx, &auto, tier_lifetime, h.now())?;
     if auto.ended_at.is_some() || ends.is_some_and(|at| h.now() >= at) {
         return Ok(true);
     }

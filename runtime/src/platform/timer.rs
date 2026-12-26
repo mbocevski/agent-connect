@@ -2,7 +2,7 @@
 //! [`Timer`] that sleeps on it.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "native")]
@@ -15,6 +15,11 @@ pub trait Timer: Send + Sync {
     /// The time it sleeps against: a deadline for [`Timer::sleep_until`]
     /// taken from any other clock could disagree with it.
     fn now(&self) -> SystemTime;
+
+    /// How long it has been running, by a clock that no one sets: a jump of
+    /// [`Timer::now`] adds nothing. Only the difference of two readings means
+    /// anything.
+    fn running(&self) -> Duration;
 
     /// Resolve once the clock reads `at` or later.
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send;
@@ -36,6 +41,12 @@ pub struct TokioTimer;
 impl Timer for TokioTimer {
     fn now(&self) -> SystemTime {
         SystemClock.now()
+    }
+
+    fn running(&self) -> Duration {
+        static FIRST: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        FIRST.elapsed()
     }
 
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
@@ -63,6 +74,8 @@ type Sleepers = Vec<Sleeper>;
 pub struct ManualTimer {
     clock: Arc<FakeClock>,
     sleepers: Mutex<Sleepers>,
+    /// What [`ManualTimer::advance`] moved it by: a clock that is set isn't.
+    ran: Mutex<Duration>,
 }
 
 impl ManualTimer {
@@ -72,13 +85,12 @@ impl ManualTimer {
         Self {
             clock,
             sleepers: Mutex::new(Vec::new()),
+            ran: Mutex::new(Duration::ZERO),
         }
     }
 
     fn sleepers(&self) -> std::sync::MutexGuard<'_, Sleepers> {
-        self.sleepers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.sleepers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many sleeps are waiting: the code under test is blocked on a
@@ -134,6 +146,7 @@ impl ManualTimer {
     /// Move the clock forward by `by` and wake every sleeper now due.
     pub fn advance(&self, by: Duration) {
         self.clock.advance(by);
+        *self.ran.lock().unwrap_or_else(PoisonError::into_inner) += by;
         let now = self.clock.now();
         let mut sleepers = self.sleepers();
         let (due, later): (Sleepers, Sleepers) = sleepers.drain(..).partition(|s| s.at <= now);
@@ -142,6 +155,12 @@ impl ManualTimer {
         for sleeper in due {
             let _ = sleeper.wake.send(());
         }
+    }
+
+    /// Set the clock to `to`, as time synchronisation or a person does: no time
+    /// has passed by it ([`Timer::running`]), and no sleeper wakes.
+    pub fn set_clock(&self, to: SystemTime) {
+        self.clock.set(to);
     }
 
     fn wait(&self, at: SystemTime, guard: bool) -> impl Future<Output = ()> + Send + use<> {
@@ -162,6 +181,10 @@ impl<T: Timer> Timer for Arc<T> {
         (**self).now()
     }
 
+    fn running(&self) -> Duration {
+        (**self).running()
+    }
+
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {
         (**self).sleep_until(at)
     }
@@ -174,6 +197,10 @@ impl<T: Timer> Timer for Arc<T> {
 impl Timer for ManualTimer {
     fn now(&self) -> SystemTime {
         self.clock.now()
+    }
+
+    fn running(&self) -> Duration {
+        *self.ran.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {

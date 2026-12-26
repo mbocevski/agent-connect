@@ -33,9 +33,10 @@ use agentconnect_runtime::platform::{
     TokioSpawn, TokioTimer, Tx,
 };
 use agentconnect_runtime::pyjson::Json;
-use agentconnect_runtime::rules::DisableOptions;
+use agentconnect_runtime::rules::{DisableOptions, connections};
 use agentconnect_runtime::sse::{SseHub, Subscription};
 use agentconnect_runtime::store::policy::AuditKeep;
+use agentconnect_runtime::store::{running, trust};
 use agentconnect_runtime::tokens::{
     API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
 };
@@ -1220,9 +1221,8 @@ async fn a_group_pinned_out_of_the_tier_shows_the_main_agent_no_context_of_it() 
 }
 
 /// A connection that a rule approved while the clock was ahead, and that the
-/// human pins once the clock is right: its lifetime is the pinned rule's from
-/// now. The approval counts as now too, or the time the clock was ahead would
-/// be taken off that lifetime, and the connection would end at once.
+/// human pins once the clock is right: its lifetime is the pinned rule's, all
+/// of it, and what was counted before the pin isn't taken off.
 #[tokio::test]
 async fn a_connection_from_the_future_that_is_pinned_has_the_pinned_lifetime() {
     const DAY: i64 = 86_400;
@@ -1263,27 +1263,20 @@ async fn a_connection_from_the_future_that_is_pinned_has_the_pinned_lifetime() {
     body["hash"] = json!(hash);
     node.trust_rule_commit(&human, &Json::from(&body))
         .expect("pinned");
-    let times = node
-        .databases()
-        .unwrap()
-        .store()
-        .transaction(|tx| {
-            tx.query(
-                "SELECT a.approved_at - r.created_at, a.expires_at - r.created_at, a.group_id \
-                 FROM auto_connections a JOIN trust_rules r ON r.name = a.rule \
-                 WHERE r.name = 'pinned'",
-                &[],
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        times,
-        [[
-            SqlValue::Integer(0),
-            SqlValue::Integer(7 * DAY),
-            txt(&group)
-        ]]
-    );
+    let store = node.databases().unwrap();
+    let left = |ran: i64| {
+        store
+            .store()
+            .transaction(|tx| {
+                running::pass(tx, START, ran)?;
+                let auto = trust::open_autos(&*tx)?.remove(0);
+                assert_eq!((auto.rule.as_str(), &auto.group_id), ("pinned", &group));
+                assert_eq!(auto.approved_at, START + 400 * DAY);
+                Ok(connections::ends_at_with(&*tx, &auto, None, START)?.unwrap() - START)
+            })
+            .unwrap()
+    };
+    assert_eq!([left(0), left(5), left(DAY)], [7 * DAY, 7 * DAY, 6 * DAY]);
     node.stop().await;
 }
 

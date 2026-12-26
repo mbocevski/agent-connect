@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
+use crate::store::running;
 use crate::store::trust::{self as store, AutoConnection};
 use crate::trust::{INTRODUCTION_ANCHOR, OWNER_DOMAIN, PINNED, identity_fingerprint, lifetime};
 
@@ -748,7 +749,7 @@ pub fn ends_at(
     tx: &dyn Tx,
     c: &AutoConnection,
 ) -> Result<Option<i64>, StorageError> {
-    ends_at_with(tx, c, h.tier_lifetime(tx, &c.group_id)?)
+    ends_at_with(tx, c, h.tier_lifetime(tx, &c.group_id)?, h.now())
 }
 
 /// [`ends_at`] with the restricted tier's connection lifetime already read
@@ -761,6 +762,7 @@ pub fn ends_at_with(
     tx: &dyn Tx,
     c: &AutoConnection,
     tier_lifetime: Option<i64>,
+    now: i64,
 ) -> Result<Option<i64>, StorageError> {
     let mut ends: Vec<i64> = c.expires_at.into_iter().collect();
     if let Some(l) = rule_lifetime(tx, &c.rule)? {
@@ -769,7 +771,29 @@ pub fn ends_at_with(
     if let Some(t) = tier_lifetime {
         ends.push(c.approved_at.saturating_add(t));
     }
-    Ok(ends.into_iter().min())
+    let early = early(tx, c, now)?;
+    Ok(ends.into_iter().min().map(|e| e.saturating_sub(early)))
+}
+
+/// How much earlier than its stored times a connection ends: 0, unless its
+/// approval lies in the future, or did. What it has lasted is counted then
+/// ([`running::age`]), and the rest is left from `now`.
+fn early(tx: &dyn Tx, c: &AutoConnection, now: i64) -> Result<i64, StorageError> {
+    let name = running::connection(&c.group_id, &c.identity);
+    let age = running::age(tx, &name, c.approved_at, now)?;
+    let by_the_clock = now.saturating_sub(c.approved_at);
+    Ok(age.saturating_sub(by_the_clock))
+}
+
+/// Whether the lifetime that a connection was made with has passed at `now`.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn lapsed(tx: &dyn Tx, c: &AutoConnection, now: i64) -> Result<bool, StorageError> {
+    let early = early(tx, c, now)?;
+    Ok(c.expires_at
+        .is_some_and(|at| now >= at.saturating_sub(early)))
 }
 
 /// When the next connection a rule made ends, if one does (`next_end`).
@@ -795,15 +819,13 @@ pub fn next_end(h: &dyn ConnectionsHost) -> Result<Option<i64>, StorageError> {
 /// (`end_due`): the removal tells both sides what any removal tells them. A
 /// member's connection ends as a revoked one does; a knock not added yet has
 /// its approval withdrawn; a join not added yet is withdrawn
-/// ([`withdraw_join`]). One stored while the clock was ahead starts now
-/// ([`store::start_autos_by`]).
+/// ([`withdraw_join`]).
 ///
 /// # Errors
 ///
 /// The store's.
 pub fn end_due(h: &dyn ConnectionsHost) -> Result<(), StorageError> {
     let now = h.now();
-    h.transaction(&mut |tx| store::start_autos_by(tx, now))?;
     for c in in_tx(h, |tx| store::open_autos(tx))? {
         let ends = in_tx(h, |tx| ends_at(h, tx, &c))?;
         if ends.is_none_or(|e| now < e) || c.ending.is_some() {

@@ -701,8 +701,8 @@ included. Approving it lets the task's later inbound updates
 through without a hold, for `task_approval_window_secs` (600 seconds, at
 most 3600, apart from how long a hold may wait) or until the task ends,
 whichever comes first; after that, the next update is held again as
-a new first update. So is the next one after an approval stored while this
-computer's clock was ahead, once the clock is right. Rejecting it, or letting it expire, drops the task's
+a new first update. So is the next one if the approval was stored with a time
+later than this computer's clock shows. Rejecting it, or letting it expire, drops the task's
 updates (`task_rejected`) for as long. None of these count as violations.
 
 The approval covers only what the peer sends on that task. It never covers
@@ -1030,11 +1030,11 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   `result`, `on_revoke`). A fetch that fails has no effect until no fetch has
   vouched for 7 days; then `on_revoke` applies too. It never undoes a
   revocation, or a file that stopped vouching: that stays decisive, through any
-  number of failed fetches, until a fetch vouches again. If this computer's
-  clock was more than 5 minutes ahead at a fetch and is then put right, the domain is read again at
-  once, and that fetch's vouch no longer counts: a knock waits for the new
-  fetch, and if that one fails, `on_revoke` applies without the 7 days.
-  `remove` ends the
+  number of failed fetches, until a fetch vouches again. If the last
+  fetch was stored more than 5 minutes ahead of this computer's clock, the
+  domain is read again at once, and a knock waits for that. A connection stays
+  meanwhile: its 7 days are counted as a lifetime is
+  ([Caps and lifetimes](#caps-and-lifetimes)). `remove` ends the
   connection as a revoked one ends (`auto_connection_ended`, reason
   `owner_domain_revoked`), a verified member's included. `leave` keeps it. A failed fetch raises
   `owner_domain_check_failed` (`domain`, `reason`), at most once a day per
@@ -1107,13 +1107,20 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
 Every rule has four caps: new connections per hour and per day, connections
 open at once, and a connection lifetime. The hour and day windows roll over the
 stored approvals, so a restart doesn't reset them, and an approval stored after
-the current time counts as now, so a clock put back can't reopen a window. A
-connection's lifetime follows the same rule: one made while the clock was ahead
-lasts its lifetime from when the daemon sees the clock put right, so in all it
-can last longer by the time the clock was wrong. Every
+the current time counts as now, so a clock put back can't reopen a window. Every
 approval counts, whether or not its connection was made. A rule removed and made
 again under its name starts its own hour and day afresh, while the 80 a day
 across rules still counts the approvals it made before.
+
+A connection's lifetime runs by this computer's clock. If the approval's stored
+time is later than the clock shows, the clock was ahead then or is behind now,
+and the daemon can't tell which. It changes no stored time. Instead it counts
+the time it has been running since it noticed, which it does within an hour, and
+ends the connection once that reaches the lifetime. So a clock that is behind,
+as after a start without a network, ends nothing early, and one that was ahead
+doesn't keep a connection open for as long as it was ahead. The time that the
+daemon is off isn't counted, nor what ran since the last hourly count if it is
+killed, so such a connection can last longer by that.
 
 A rule at a cap is passed over and the next one tried. Nothing tells the
 requester. If a rule with another anchor matched, the request waits for the
