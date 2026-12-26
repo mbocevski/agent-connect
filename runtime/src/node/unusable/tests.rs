@@ -177,6 +177,32 @@ fn the_event_waits_until_it_can_be_recorded() {
     assert_eq!(w.status(), []);
 }
 
+/// Every hour a node that gets nothing counts its running time, which can
+/// write to a database that works again. What was wrong with it is told as it
+/// was, not as something nobody knows any more.
+#[test]
+fn what_was_wrong_is_told_before_the_hourly_count_writes() {
+    let w = world();
+    let now = SqlValue::Integer(w.node.now_secs() + 86_400);
+    let from_the_future = "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+         request_id, rule_hash, approved_at) VALUES ('g', 'i', 'r', 'pinned', 'join', 'q', 'h', ?)";
+    w.node.tx(|tx| tx.execute(from_the_future, &[now])).unwrap();
+    let mut worker = std::pin::pin!(w.node.online_worker());
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(worker.as_mut().poll(&mut context).is_pending());
+    w.node.databases().unwrap().store().faults().fail("", FULL);
+    w.node.status(&Caller::Agent).unwrap_err();
+    w.heal();
+    w.node.timer.advance(Duration::from_hours(1));
+    assert!(worker.as_mut().poll(&mut context).is_pending());
+    let counted = "SELECT 1 FROM kv WHERE key = 'future-times'";
+    let counted = w.node.tx(|tx| tx.query(counted, &[])).unwrap();
+    assert_eq!(counted.len(), 1, "the count wrote");
+    let events = w.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1, "the disk is full");
+}
+
 /// The log has the file, the problem in the runtime's own words and the number
 /// of failures, and nothing else: no path, and nothing that `SQLite` said.
 #[test]
