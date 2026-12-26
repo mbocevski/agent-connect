@@ -38,7 +38,7 @@ struct World {
     dir: tempfile::TempDir,
     clock: Arc<FakeClock>,
     timer: Arc<ManualTimer>,
-    node: Paced,
+    node: Arc<Paced>,
     ann: Peer,
     cat: Peer,
 }
@@ -111,7 +111,7 @@ fn world_of(
         dir,
         clock,
         timer,
-        node,
+        node: Arc::new(node),
         ann: Peer { client: ann, group },
         cat: Peer {
             client: cat,
@@ -215,10 +215,10 @@ impl World {
     fn take(&self, frame: &Value) -> Duration {
         // As the node's worker: the replay counts with it.
         let shared = Arc::clone(&self.node.inbound.counted);
-        let counter = Counter::sharing(&self.node, self.clock.as_ref(), shared);
+        let counter = Counter::sharing(&*self.node, self.clock.as_ref(), shared);
         let backoff = Backoff::new(1.0, 300.0, 2.0, Rng::for_test("outage/take")).unwrap();
         let mut worker = Inbound::new(
-            &self.node,
+            &*self.node,
             &counter,
             self.clock.as_ref(),
             self.timer.as_ref(),
@@ -316,7 +316,7 @@ fn every_kind_of_group_message_outlasts_a_failing_store() {
         for (call, code) in [("", IOERR), (call, IOERR), (call, CORRUPT), (call, FULL)] {
             let mut w = world();
             let frame = make(&mut w, "m-1");
-            let key = Frames::key(&w.node, &frame).unwrap();
+            let key = Frames::key(&*w.node, &frame).unwrap();
             let databases = w.node.databases().unwrap();
             databases.core_faults().fail(call, code);
             for _ in 0..=MAX_ENTRY_ATTEMPTS {
@@ -345,7 +345,7 @@ fn every_kind_of_group_message_outlasts_a_failure_of_the_runtimes_database() {
         for (call, code) in [("query", IOERR), ("execute", FULL)] {
             let mut w = world();
             let frame = make(&mut w, "m-1");
-            let key = Frames::key(&w.node, &frame).unwrap();
+            let key = Frames::key(&*w.node, &frame).unwrap();
             let databases = w.node.databases().unwrap();
             databases.store().faults().fail(call, code);
             for _ in 0..=MAX_ENTRY_ATTEMPTS {
@@ -373,7 +373,8 @@ fn a_message_outlasts_a_restart_during_the_outage() {
     w.take(&frame);
     assert_eq!(w.node.acks_sent(), 0);
     drop(w.node);
-    w.node = open_at(w.dir.path(), Arc::clone(&w.clock), Arc::clone(&w.timer)).unwrap();
+    let opened = open_at(w.dir.path(), Arc::clone(&w.clock), Arc::clone(&w.timer));
+    w.node = Arc::new(opened.unwrap());
     w.take(&frame);
     assert_eq!(w.node.acks_sent(), 1);
     assert_eq!(w.epoch(), w.ann.group.epoch());
@@ -505,7 +506,7 @@ fn a_transaction_that_cant_be_undone_loses_nothing() {
     *raw.last_mut().unwrap() ^= 1;
     bad["env"]["ct"] = json!(b64(&raw));
     let good = w.message("m-good");
-    let key = Frames::key(&w.node, &good).unwrap();
+    let key = Frames::key(&*w.node, &good).unwrap();
     let databases = w.node.databases().unwrap();
     databases.core_faults().fail(UNDO, IOERR);
     w.take(&bad);
@@ -867,10 +868,10 @@ fn what_is_no_message_is_told_apart() {
 /// Hands `frame` to the inbound worker; `after_a_try` runs whenever it waits,
 /// and once it is done.
 fn take_with(w: &World, frame: &Value, after_a_try: &dyn Fn()) {
-    let counter = Counter::new(&w.node, w.clock.as_ref());
+    let counter = Counter::new(&*w.node, w.clock.as_ref());
     let backoff = Backoff::new(1.0, 300.0, 2.0, Rng::for_test("outage/take")).unwrap();
     let (clock, timer) = (w.clock.as_ref(), w.timer.as_ref());
-    let mut worker = Inbound::new(&w.node, &counter, clock, timer, backoff);
+    let mut worker = Inbound::new(&*w.node, &counter, clock, timer, backoff);
     let mut taken = Box::pin(worker.take(frame.clone()));
     let mut waited = 0;
     let mut context = Context::from_waker(Waker::noop());
@@ -1013,7 +1014,7 @@ fn outlasts_damaged_pages(
                 dir,
                 clock: Arc::clone(&clock),
                 timer: Arc::clone(&timer),
-                node,
+                node: Arc::new(node),
                 ann,
                 cat,
             };

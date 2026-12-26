@@ -5,11 +5,13 @@ use std::collections::BTreeSet;
 use std::task::Poll;
 
 use agentconnect_core::commit_check::{COMMIT_LOST, COMMIT_UNREADABLE};
+use agentconnect_core::knock::Door;
 use agentconnect_core::rng::test_seed;
 
 use super::*;
 use crate::commit::CommitHost as _;
 use crate::node::commits::Committer;
+use crate::node::knocker::tests::owner_listing;
 use crate::node::test_support::{node_on_keys, open_at_seed};
 use crate::platform::{KeyStore, MemoryKeyStore};
 use crate::send::Stop;
@@ -218,7 +220,7 @@ impl Relayed {
         let (clock, timer) = (Arc::clone(&self.w.clock), Arc::clone(&self.w.timer));
         // The databases must be let go of first: another node stands in.
         let (_dir, other, _) = node_on(Arc::clone(&clock), Arc::clone(&timer));
-        let ended = std::mem::replace(&mut self.w.node, other);
+        let ended = std::mem::replace(&mut self.w.node, Arc::new(other));
         {
             let mut stopping = std::pin::pin!(ended.stop());
             let mut waiting = Context::from_waker(Waker::noop());
@@ -230,7 +232,8 @@ impl Relayed {
         let keys = Arc::clone(&self.keys) as Arc<dyn KeyStore>;
         let transport = Arc::new(NativeTransport::new().unwrap());
         let (dir, seed) = (self.w.dir.path(), test_seed() ^ (self.connections << 32));
-        self.w.node = open_at_seed(dir, clock, timer, keys, transport, |_| {}, seed).unwrap();
+        let opened = open_at_seed(dir, clock, timer, keys, transport, |_| {}, seed);
+        self.w.node = Arc::new(opened.unwrap());
         assert!(!self.w.node.outcome_unknown());
         self.connect();
     }
@@ -2594,6 +2597,66 @@ impl Relayed {
         self.forgets();
     }
 
+    fn starts_knocker(&self) {
+        let none = serde_json::Map::new();
+        let path = std::path::Path::new("/c/config.toml");
+        let config = crate::config::Config::from_tables(
+            &none,
+            false,
+            path,
+            &std::collections::BTreeMap::new(),
+        );
+        self.w.node.start_knocker(&config.unwrap());
+    }
+
+    /// The node knocked, and `ann` lets it into a new group: the group, and
+    /// the Welcome.
+    fn knocks(&mut self, msg_id: &str) -> (Group, Value) {
+        let ann = &self.w.ann.client;
+        let now = self.w.node.now_secs();
+        let secs = u64::try_from(now).unwrap();
+        let owner = Identity::generate(&Rng::for_test("outage/ann")).unwrap();
+        assert_eq!(owner.id(), ann.instance().identity());
+        let door = Door::generate(&Rng::for_test("outage/door"), secs + 24 * 3600).unwrap();
+        let (sealed, knock) = {
+            let databases = self.w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            core.create_knock(door.id(), door.public_key(), "Bob", None)
+                .unwrap()
+        };
+        self.w
+            .node
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO knocks (knock_id, directory, name, identity, door_id, listing, \
+                     listing_sha256, owner_state, display_name, msg_id, ts, gives_up_at, \
+                     created_at, status, secret) VALUES ('k-1', 'directory.example.org', \
+                     'planner', ?, 'd', ?, 'sha', 'unclaimed', 'Bob', 'k-m', ?, ?, ?, 'sent', ?)",
+                    &[
+                        SqlValue::Text(ann.instance().identity().to_owned()),
+                        SqlValue::Blob(owner_listing(&owner, secs)),
+                        SqlValue::Integer(now),
+                        SqlValue::Integer(now + 3600),
+                        SqlValue::Integer(now),
+                        SqlValue::Blob(knock.to_json().to_vec()),
+                    ],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let opened = door.open_knock(door.id(), &sealed, secs).unwrap();
+        let mut group = ann.create_group("planner", "Plans").unwrap();
+        let verified = ann.verify_knock(opened).unwrap();
+        let out = group.add_knocker(ann, &verified).unwrap();
+        group.confirm_pending_commit(ann, &out.msg_id).unwrap();
+        let id = b64(group.group_id());
+        self.welcomes.push((named_id(msg_id), id.clone()));
+        let welcome = json!({"t": "deliver", "env": {"v": 0, "kind": "welcome_wrapped",
+            "msg_id": named_id(msg_id), "sender": ann.instance().mailbox_id(),
+            "group_id": id, "ct": b64(&out.welcome.unwrap())}});
+        (group, welcome)
+    }
+
     /// The relay has nothing any more, and the node nothing in memory.
     fn forgets(&mut self) {
         self.fails = Fails::Nothing;
@@ -2690,6 +2753,48 @@ fn a_join_that_waited_is_finished_before_what_follows_it() {
         assert!(r.is_caught_up(), "{what}");
         assert_eq!(r.w.node.journal_pending().unwrap(), [], "{what}");
     }
+}
+
+/// The core joined a knock's group, and the node stopped before it recorded
+/// that. Opened again, it finishes the join only once its knocker runs: until
+/// then the group's messages wait, unacked, and the other groups go on.
+#[test]
+fn a_knocks_join_is_finished_once_the_knocker_runs() {
+    let mut r = Relayed::new();
+    let mut other = r.w.another_group();
+    r.starts_knocker();
+    let (mut group, welcome) = r.knocks("w-1");
+    r.journals(&welcome);
+    let entries = r.w.node.journal_pending().unwrap();
+    assert_eq!(entries.len(), 1, "the core joined");
+    r.opens_again();
+    let elsewhere = r.w.message_in(&mut other, "elsewhere");
+    let frames = [
+        r.w.message_in(&mut group, "m-1"),
+        r.w.commit_in(&mut group, "c-1"),
+        r.w.message_in(&mut group, "m-2"),
+    ];
+    let sent = ids(&[&frames[0], &frames[1], &frames[2]]);
+    for frame in frames {
+        r.send(frame);
+    }
+    let others = ids(&[&elsewhere]);
+    r.send(elsewhere);
+    r.settle_for(300);
+    r.has_all(&other, &others, "the other group");
+    assert_eq!(r.recorded(&group), [""; 0]);
+    assert_eq!(r.queued.len(), 3, "acked");
+    let status = |r: &Relayed| r.w.rows("SELECT status FROM knocks");
+    assert_eq!(status(&r), [[SqlValue::Text("sent".into())]]);
+    r.starts_knocker();
+    r.settle(120, "the knocker runs");
+    r.has_all(&group, &sent, "the knocker runs");
+    r.is_up_to_date(&group, "the knocker runs");
+    assert!(r.is_caught_up());
+    assert_eq!(r.w.node.journal_pending().unwrap(), []);
+    assert_eq!(status(&r), [[SqlValue::Text("joined".into())]]);
+    assert_eq!(r.told("joined"), 1);
+    assert_eq!(r.told("message_failed") + r.told("application_gap"), 0);
 }
 
 /// A join that never works is tried for as long as before, however often the
