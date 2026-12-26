@@ -55,7 +55,9 @@ There is no bounty.
   reproduces it locally.
 - The fix ships in a new preview release. Its `CHANGELOG.md` entry sits under
   `### Security` and names the finding, and the release notes list it under
-  "What was fixed", with the findings that remain open.
+  "What was fixed". The
+  [v0 security review](docs/security-review-v0.md#open-now) lists the findings
+  of the review and known advisories that are open.
 - After the release is out, we publish a GitHub security advisory for the
   repository, with the affected and fixed versions and a CVE or GHSA id when
   one is assigned.
@@ -176,5 +178,6 @@ The rules below keep a known advisory from sitting unnoticed in the tree.
 - **Release blockers.** The nightly run, audit included, has to be green
   before a release. A confirmed finding that the release gate names, or an
   advisory with a fix available, blocks the preview until it is fixed. A
-  finding that remains open when we release is listed in the release notes
-  with a link to its entry in the security review.
+  The findings of the review and known advisories that are open when we release
+  are listed in the
+  [v0 security review](docs/security-review-v0.md#open-now).
