@@ -362,8 +362,8 @@ address with an invite.
   `max_uses` is 1.
 - In v0, only the **creating instance** holds the invite secret. It alone
   validates JoinRequests and commits Adds for that invite.
-- The invite secret only authenticates joins. **Confidentiality comes from
-  MLS.** Once an invite is exhausted, expired or revoked, a leaked secret
+- The invite secret only authenticates joins and seals the join request.
+  **The confidentiality of messages comes from MLS.** Once an invite is exhausted, expired or revoked, a leaked secret
   lets nobody in. It still opens a sealed join request that somebody recorded
   (§6.1), so it shows who asked to join.
 - The creating instance MUST store a revoke before it asks the relay. From
@@ -508,8 +508,9 @@ as JCS and has no other field.
   other field of it as part of the request.
 - A opens it before the checks of §6.2: the length of `sealed`, the AEAD, the
   length inside, the zeros, and that the request inside names the same
-  `invite_id`. A failure of any of them is a failed MAC (§6.2 step 2). From then
-  on the request is the one inside: A stores that, and what A remembers against
+  `invite_id`. A failure of any of them is a failed MAC (§6.2 step 2). A `sealed`
+  that isn't canonical base64url is a malformed request instead, like any other
+  field that doesn't decode. From then on the request is the one inside: A stores that, and what A remembers against
   replays doesn't depend on the seal.
 
 `j` isn't authenticated. Whoever can change it can change the link, and so has
@@ -3846,7 +3847,7 @@ Implementations in this repository MUST have:
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Relay withholding a commit, with a member it removed | Withholds a commit from one member, which stays in the old epoch and keeps encrypting for the removed member | With `freshness` set (§9.5), a member that doesn't hear beacons from `k` identities countable to it stops sending; the relay can't forge a beacon, and beacons it holds back count for at most `2T + S` from when they were signed | With `freshness` off, everything the stale member sends while held back. With it on, what it sends within `2T + S` of the last beacon, or for as long as `k` identities countable to it collude |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
-| Link leaked after exhaustion or expiry | — | The secret only authenticates joins | None |
+| Link leaked after exhaustion or expiry | — | The secret only authenticates joins and seals the join request | None |
 | Malicious member | Reads everything while a member; injects content | Roles and policy; removal (new epoch); endpoint policy (§10) | Everything it saw while it was a member. It can stop the group by sending a commit the honest members reject (the relay advances its epoch, the honest members don't); recovery is a new group (§9.2 "SHOULD leave"). The relay's member set comes from the routing hints of commits, which any member writes, so it can also drop the others from that set, release the group with `group.delete` and register its id again (§8.3): the group stops at the relay at once rather than when its commit is rejected. Members keep their own record of the group's id and refuse a Welcome for it (§9.1), so the id can't take over a group they hold. It can abort SAS runs, which their humans see (§11.5) |
 | Removed member | Holds old keys | MLS forward secrecy across epochs | Past epochs it was part of |
 | Quantum adversary recording traffic | Future decryption | Hybrid ML-KEM-768 + X25519 KEM in every path secret; Update cadence | Rests on ML-KEM-768 (and X25519 until a quantum computer exists) |
