@@ -1467,6 +1467,38 @@ def test_events_say_that_a_vote_no_longer_counts(fake: Fake) -> None:
     assert f"`agentconnect group succession vote {GID} --new {BOB}`" in text
 
 
+def test_events_say_what_unseen_changes_may_mean_and_what_to_do(fake: Fake) -> None:
+    data = {"changes": 63, "since": 1_800_000_000, "at_limit": False}
+    lines, _ = shown_event(fake, "changes_unseen", data)
+    text = " ".join(line.strip() for line in lines[1:])
+    assert "made 63 change(s) to the group since 2027-01-15 08:00 UTC" in text
+    assert "counting the key updates it makes by itself" in text
+    assert "In a quiet group that can be normal" in text
+    assert "have one or two of them send something" in text
+    assert "This node can't tell which" in text
+    assert "If you removed someone, they may still be able to read" in text
+    assert "Ask the others another way" in text
+    assert "can't keep track" not in text
+    full, _ = shown_event(fake, "changes_unseen", {**data, "at_limit": True})
+    assert full[1 : len(lines)] == lines[1:]
+    assert "can't keep track of more changes" in full[len(lines)]
+
+
+def test_groups_show_says_what_isnt_seen_yet(fake: Fake) -> None:
+    sas_routes(fake)
+    shown = fake.routes[f"GET /v0/groups/{GID}"]
+    assert "Unseen" not in fake.run("groups", "show", GID).stdout
+    unseen = {"changes": 2, "since": 1_800_000_000}
+    fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
+    text = " ".join(fake.run("groups", "show", GID).stdout.split())
+    assert "Unseen 2 change(s) by this node since 2027-01-15 08:00 UTC, counting the key" in text
+    assert "They may have had nothing to send since" in text
+    assert "someone you removed may still be able to read" in text
+    out = fake.json("groups", "show", GID)[1]
+    assert out["changes_unseen"] == unseen
+    assert conforms(out, SCHEMAS["groups show"])
+
+
 def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:
     data = {"intent": "remove", "since": 0, "messages_waiting": 0}
     lines, _ = shown_event(fake, "change_waiting", data)
@@ -1520,6 +1552,7 @@ def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
         ("removal_failed", {"identity": bad, "code": bad, "outcome": "unknown"}),
         ("member_silent", {"identity": bad}),
         ("succession_vote_void", {"new_owner": bad}),
+        ("changes_unseen", {"changes": bad, "since": bad}),
     ):
         lines, _ = shown_event(fake, kind, data)
         assert any("ac:v0:?[2J??owner" in line for line in lines)

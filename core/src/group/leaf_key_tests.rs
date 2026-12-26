@@ -571,6 +571,74 @@ fn alone_nothing_is_kept() {
     assert!(w.opens(0, 0));
 }
 
+/// The relay shows a removal to nobody. Those the remover adds afterwards
+/// begin in its view: their messages don't say that the others followed.
+#[test]
+fn whoever_joins_later_says_nothing_about_the_others() {
+    let clock = Arc::new(FakeClock::default());
+    let mem = || SqliteStore::open_in_memory().unwrap();
+    let b = identity("b");
+    let mut w = World::new(client("a", &clock), None);
+    w.join(open(&b, "b", mem(), &clock));
+    w.join(client("c", &clock));
+    w.join(client("x", &clock));
+    w.all_heard();
+    let x = w.cs[3].instance().identity().to_owned();
+    let out = w.gs[0].remove(&w.cs[0], &x).unwrap();
+    w.accept_alone(0, &out);
+    let removed = w.gs[0].epoch();
+    // The commits that add them reach only those who are in A's view.
+    let mut behind = World {
+        cs: w.cs.split_off(1),
+        gs: w.gs.split_off(1),
+    };
+    w.join(client("d", &clock));
+    w.join(client("e", &clock));
+    w.join(open(&b, "b2", mem(), &clock));
+    for from in 1..4 {
+        w.hear(0, from);
+    }
+    // Each Add is a change as well. B and C were there for all four and are
+    // silent. Only the last Add has two others who were: D and E.
+    assert_eq!(w.kept(0), 3);
+    let unseen = w.gs[0].changes_unseen(&w.cs[0]).unwrap().unwrap();
+    assert_eq!((unseen.count, unseen.first_epoch), (3, removed));
+    // B is still where X reads along, and A has the key of its leaf there.
+    let ct = behind.sealed(0);
+    assert!(behind.gs[2].process(&behind.cs[2], &ct).is_ok());
+    let index = w.gs[0].mls.own_leaf_index();
+    let leaf = behind.gs[0].mls.public_group().leaf(index).unwrap();
+    let public = leaf_keys::public_of(leaf).unwrap();
+    assert!(opens(&w.cs[0], &w.gs[0], &public));
+    // D and E were there for the next change, so they are signs for that one.
+    let out = w.update(0);
+    w.accept(0, &out);
+    assert_eq!(w.kept(0), 4);
+    w.hear(0, 1);
+    w.hear(0, 2);
+    assert_eq!(w.kept(0), 3);
+}
+
+/// A second instance of the only other member joins: it says nothing about
+/// the first one, which is still waited for.
+#[test]
+fn a_new_replica_doesnt_speak_for_the_instance_that_was_there() {
+    let clock = Arc::new(FakeClock::default());
+    let mem = || SqliteStore::open_in_memory().unwrap();
+    let b = identity("b");
+    let mut w = World::new(client("a", &clock), None);
+    w.join(open(&b, "b", mem(), &clock));
+    w.all_heard();
+    let out = w.update(0);
+    w.accept(0, &out);
+    w.join(open(&b, "b2", mem(), &clock));
+    w.hear(0, 2);
+    // The update, and the Add of the second instance.
+    assert_eq!(w.kept(0), 2);
+    w.hear(0, 1);
+    assert_eq!(w.kept(0), 0);
+}
+
 /// Who left the group is no longer waited for.
 #[test]
 fn removing_the_silent_member_lets_the_keys_go() {
@@ -741,6 +809,47 @@ fn keys_kept_before_go_with_the_membership() {
     assert_eq!(w.cs[1].store().holders_for_testing(&keys[1]), NOWHERE);
 }
 
+/// What the human is shown: only what the relay accepted, from the first one
+/// on, until the others are seen to follow; also after a restart, as it is
+/// read from the store.
+#[test]
+fn own_changes_are_unseen_until_the_others_follow() {
+    let clock = Arc::new(FakeClock::default());
+    let mut w = World::new(client("a", &clock), None);
+    w.join(client("b", &clock));
+    w.join(client("c", &clock));
+    w.all_heard();
+    let unseen = |w: &World| {
+        let u = w.gs[0].changes_unseen(&w.cs[0]).unwrap()?;
+        Some((u.count, u.since, u.first_epoch, u.leaf_keys))
+    };
+    assert_eq!(unseen(&w), None);
+    w.update(0);
+    w.discard(0);
+    assert_eq!(unseen(&w), None, "the relay refused it");
+
+    let first = clock.unix_millis() / 1000;
+    let out = w.update(0);
+    w.accept(0, &out);
+    let epoch = w.gs[0].epoch();
+    clock.advance(Duration::from_hours(24));
+    let c = w.cs[2].instance().identity().to_owned();
+    let out = w.gs[0].remove(&w.cs[0], &c).unwrap();
+    w.accept(0, &out);
+    assert_eq!(unseen(&w), Some((2, first, epoch, 4)));
+    let again = w.cs[0].load_group(w.gs[0].group_id()).unwrap().unwrap();
+    let read = again.changes_unseen(&w.cs[0]).unwrap().unwrap();
+    assert_eq!((read.count, read.since), (2, first));
+
+    // A client that keeps no keys can't tell.
+    w.cs[0].keep_leaf_keys_for_testing(false);
+    assert_eq!(unseen(&w), None);
+    w.cs[0].keep_leaf_keys_for_testing(true);
+
+    w.hear(0, 1);
+    assert_eq!(unseen(&w), None);
+}
+
 /// A request to come back names every leaf there is a key for, and may name
 /// 256: at the limit the current one has to fit in.
 #[test]
@@ -753,7 +862,7 @@ fn at_the_limit_a_request_can_still_name_every_leaf() {
             hash: rng.array().unwrap(),
             private: rng.array::<32>().unwrap().to_vec().into(),
         };
-        kept.keep(key, w.gs[0].epoch(), true);
+        kept.keep(key, w.gs[0].epoch(), Some(7));
     }
     records::save_kept_leaf_keys(w.cs[0].provider.records(), w.gs[0].group_id(), &kept).unwrap();
     assert_eq!(w.gs[0].leaf_key_hashes(&w.cs[0]).unwrap().len(), 256);

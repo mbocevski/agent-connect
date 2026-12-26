@@ -31,7 +31,6 @@ import re
 import secrets
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -70,6 +69,7 @@ from agentconnect.cli_support import (
     resolve_group,
     unverified_hint,
 )
+from agentconnect.cli_support import when as _when
 from agentconnect.config import ConfigError
 from agentconnect.isolation import IsolationError
 from agentconnect.keystore import DataDirAccessError, DataDirLockedError, KeystoreError
@@ -180,10 +180,6 @@ MAX_NAME = 80  # SPEC 4.2: group names are 1 to 80 characters
 def _say(text: str = "", *, as_json: bool = False) -> None:
     """Human-readable output; in ``--json`` mode it goes to stderr."""
     typer.echo(text, err=as_json)
-
-
-def _when(ts: int) -> str:
-    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _require_yes(as_json: bool, yes: bool, what: str) -> None:
@@ -1333,6 +1329,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
             )
         _echo_own_leave(view)
         _echo_own_key(view["own_key"])
+        _echo_unseen(view["changes_unseen"])
         typer.echo(f"Pending approvals  {view['pending_approvals']}")
         for leave in view["pending_leaves"]:
             typer.echo(f"Leaving   {leave['identity']} instance {leave['instance_id']}")
@@ -2060,6 +2057,19 @@ def _echo_own_key(key: dict[str, Any] | None) -> None:
     }
     if key["paused"]:
         typer.echo(f"  {why.get(key['paused'], clean(str(key['paused'])))}")
+
+
+def _echo_unseen(unseen: dict[str, Any] | None) -> None:
+    """Own changes the others haven't been seen to follow."""
+    if unseen is None:
+        return
+    typer.echo(
+        f"Unseen    {unseen['changes']} change(s) by this node since {_when(unseen['since'])}, "
+        "counting the"
+    )
+    typer.echo("  key updates it makes by itself: it hasn't seen the others follow them yet. They")
+    typer.echo("  may have had nothing to send since. Until they follow, someone you removed may")
+    typer.echo("  still be able to read what they send.")
 
 
 def _mismatch_leave(leave: dict[str, Any]) -> str:

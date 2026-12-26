@@ -33,10 +33,30 @@ use crate::provider::{Provider, Store};
 
 /// How many leaves a request to come back may name: every one there is a key
 /// for, the current one included.
-pub(crate) const MAX_LEAVES: usize = 256;
+pub const MAX_LEAVES: usize = 256;
 
 /// How many old keys are kept at most, beside the current leaf's.
 const MAX_KEPT: usize = MAX_LEAVES - 1;
+
+/// This instance's own changes that the other members haven't been seen to
+/// follow ([`crate::Group::changes_unseen`]).
+///
+/// It says what isn't known, not that something is wrong: members that send
+/// nothing look the same as members that don't get the changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangesUnseen {
+    /// How many: own commits that the relay accepted and that gave this
+    /// instance a new leaf key. With [`MAX_LEAVES`] keys, at least so many.
+    pub count: usize,
+    /// When the first of them was merged here (unix seconds, by this
+    /// instance's clock).
+    pub since: u64,
+    /// The epoch that one made. It stays while the first stays unseen.
+    pub first_epoch: u64,
+    /// How many leaf keys this instance has for the group, the current one
+    /// and those of refused commits included.
+    pub leaf_keys: usize,
+}
 
 /// The first byte of the stored form.
 const FORM: u8 = 1;
@@ -78,6 +98,20 @@ enum StagedState {
 struct StagedKeys {
     new_keypairs: Vec<Pair>,
     new_leaf_keypair_option: Option<Pair>,
+}
+
+/// Notes `epoch` for `member` in `marks`; whether it is later than before.
+fn note(marks: &mut Vec<Mark>, member: &MemberInfo, epoch: u64) -> bool {
+    match marks.iter_mut().find(|mark| mark.is_of(member)) {
+        Some(mark) if mark.epoch >= epoch => return false,
+        Some(mark) => mark.epoch = epoch,
+        None => marks.push(Mark {
+            identity: member.identity.clone(),
+            instance_id: member.instance_id,
+            epoch,
+        }),
+    }
+    true
 }
 
 /// The private key of one leaf, named by the SHA-256 of the leaf's
@@ -178,23 +212,34 @@ struct Kept {
     /// The first epoch of this instance's view without the leaf: a member
     /// heard there or later isn't on a branch that has it.
     until: u64,
-    /// Whether the leaf was this instance's in its own view, not only the
-    /// new one of a commit that was dropped.
-    held: bool,
+    /// When this instance merged the own commit that replaced the leaf (unix
+    /// seconds, its own clock). `None` if the leaf never was this instance's
+    /// in its own view: the new one of a commit that was dropped.
+    replaced: Option<u64>,
 }
 
-/// The latest epoch in which one other instance sealed something.
-struct Heard {
+/// One other instance, and an epoch that says something about it.
+struct Mark {
     identity: String,
     instance_id: u64,
     epoch: u64,
 }
 
-/// A group's kept keys, oldest first, and who was heard since.
+impl Mark {
+    fn is_of(&self, member: &MemberInfo) -> bool {
+        self.identity == member.identity && self.instance_id == member.instance_id
+    }
+}
+
+/// A group's kept keys, oldest first, and what is known of the others since.
 #[derive(Default)]
 pub(crate) struct KeptKeys {
     keys: Vec<Kept>,
-    heard: Vec<Heard>,
+    /// The latest epoch in which each sealed something.
+    heard: Vec<Mark>,
+    /// The first epoch of each that was added while a key was kept. It began
+    /// in this instance's view, so it says nothing about the changes before.
+    joined: Vec<Mark>,
 }
 
 impl KeptKeys {
@@ -204,13 +249,17 @@ impl KeptKeys {
     /// With more than [`MAX_KEPT`], the oldest leaf this instance held stays,
     /// since it is the last one the group was seen to have, and of the others
     /// the newest.
-    pub fn keep(&mut self, key: LeafKey, until: u64, held: bool) {
+    pub fn keep(&mut self, key: LeafKey, until: u64, replaced: Option<u64>) {
         if self.keys.iter().any(|k| k.key.hash == key.hash) {
             return;
         }
-        self.keys.push(Kept { key, until, held });
+        self.keys.push(Kept {
+            key,
+            until,
+            replaced,
+        });
         if self.keys.len() > MAX_KEPT {
-            let seen = self.keys.iter().position(|k| k.held);
+            let seen = self.keys.iter().position(|k| k.replaced.is_some());
             self.keys.remove(usize::from(seen == Some(0)));
         }
     }
@@ -221,64 +270,80 @@ impl KeptKeys {
         if !self.keys.iter().any(|k| k.until <= epoch) {
             return false;
         }
-        let known = self
-            .heard
-            .iter_mut()
-            .find(|h| h.identity == member.identity && h.instance_id == member.instance_id);
-        match known {
-            Some(h) if h.epoch >= epoch => return false,
-            Some(h) => h.epoch = epoch,
-            None => self.heard.push(Heard {
-                identity: member.identity.clone(),
-                instance_id: member.instance_id,
-                epoch,
-            }),
+        note(&mut self.heard, member, epoch)
+    }
+
+    /// Notes that `epoch` is the first one of `member`, whom the commit that
+    /// made it added.
+    pub fn join(&mut self, member: &MemberInfo, epoch: u64) {
+        if self.keys.iter().any(|k| k.until <= epoch) {
+            note(&mut self.joined, member, epoch);
         }
-        true
     }
 
     /// Erases each key that the group is seen not to need: `k` other
     /// identities of `members`, or all of them if there are fewer, were heard
     /// in an epoch without its leaf. With no other identity the other
     /// instances of `me` count instead, and alone nobody is waited for.
+    ///
+    /// Only instances that were in the group while it had the leaf count,
+    /// for the number as well: one added since never was on a branch with it.
     pub fn erase_followed(&mut self, me: &MemberInfo, members: &[MemberInfo], k: usize) {
         let others: Vec<&MemberInfo> = members
             .iter()
             .filter(|m| m.leaf_index != me.leaf_index)
             .collect();
-        let alone = others.iter().all(|m| m.identity == me.identity);
-        let voice = |m: &MemberInfo| {
-            if alone {
-                Some((m.identity.clone(), m.instance_id))
-            } else {
-                // Its replicas are one voice, this instance's own none.
-                (m.identity != me.identity).then(|| (m.identity.clone(), 0))
-            }
-        };
-        let all: BTreeSet<_> = others.iter().filter_map(|m| voice(m)).collect();
-        let need = k.min(all.len());
-        self.keys.retain(|key| {
-            let followed: BTreeSet<_> = others
+        let (heard, joined) = (&self.heard, &self.joined);
+        let since = |marks: &[Mark], m: &MemberInfo, epoch| {
+            marks
                 .iter()
-                .filter(|m| {
-                    self.heard.iter().any(|h| {
-                        h.identity == m.identity
-                            && h.instance_id == m.instance_id
-                            && h.epoch >= key.until
-                    })
-                })
+                .any(|mark| mark.is_of(m) && mark.epoch >= epoch)
+        };
+        self.keys.retain(|key| {
+            let there: Vec<&MemberInfo> = others
+                .iter()
+                .copied()
+                .filter(|m| !since(joined, m, key.until))
+                .collect();
+            let alone = there.iter().all(|m| m.identity == me.identity);
+            let voice = |m: &MemberInfo| {
+                if alone {
+                    Some((m.identity.clone(), m.instance_id))
+                } else {
+                    // Its replicas are one voice, this instance's own none.
+                    (m.identity != me.identity).then(|| (m.identity.clone(), 0))
+                }
+            };
+            let all: BTreeSet<_> = there.iter().filter_map(|m| voice(m)).collect();
+            let followed: BTreeSet<_> = there
+                .iter()
+                .filter(|m| since(heard, m, key.until))
                 .filter_map(|m| voice(m))
                 .collect();
-            followed.len() < need
+            followed.len() < k.min(all.len())
         });
-        if self.keys.is_empty() {
-            self.heard.clear();
+        for marks in [&mut self.heard, &mut self.joined] {
+            marks.retain(|mark| {
+                others.iter().any(|m| mark.is_of(m))
+                    && self.keys.iter().any(|k| k.until <= mark.epoch)
+            });
         }
-        self.heard.retain(|h| {
-            others
-                .iter()
-                .any(|m| h.identity == m.identity && h.instance_id == m.instance_id)
-        });
+    }
+
+    /// The own commits that were merged here and that the group isn't seen to
+    /// have followed. One the relay refused isn't among them.
+    pub fn unseen(&self) -> Option<ChangesUnseen> {
+        let mut merged = self
+            .keys
+            .iter()
+            .filter_map(|k| Some((k.until, k.replaced?)));
+        let (first_epoch, since) = merged.next()?;
+        Some(ChangesUnseen {
+            count: 1 + merged.count(),
+            since,
+            first_epoch,
+            leaf_keys: self.keys.len() + 1,
+        })
     }
 
     /// Whether nothing is kept.
@@ -295,16 +360,20 @@ impl KeptKeys {
     /// buffer of the right size, which is zeroized.
     pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         let too_long = |_| Error::Internal("leaf key encoding");
-        let size = 9
+        let size = 13
             + self
                 .keys
                 .iter()
-                .map(|k| 32 + 8 + 1 + 4 + k.key.private.len())
+                .map(|k| {
+                    let replaced = k.replaced.map_or(0, |_| 8);
+                    32 + 8 + 1 + replaced + 4 + k.key.private.len()
+                })
                 .sum::<usize>()
             + self
                 .heard
                 .iter()
-                .map(|h| 8 + 8 + 4 + h.identity.len())
+                .chain(&self.joined)
+                .map(|mark| 8 + 8 + 4 + mark.identity.len())
                 .sum::<usize>();
         let mut out = Zeroizing::new(Vec::with_capacity(size));
         let part = |out: &mut Vec<u8>, bytes: &[u8]| {
@@ -321,18 +390,19 @@ impl KeptKeys {
         for k in &self.keys {
             out.extend(k.key.hash);
             out.extend(k.until.to_be_bytes());
-            out.push(u8::from(k.held));
+            out.push(u8::from(k.replaced.is_some()));
+            if let Some(at) = k.replaced {
+                out.extend(at.to_be_bytes());
+            }
             part(&mut out, &k.key.private)?;
         }
-        out.extend(
-            u32::try_from(self.heard.len())
-                .map_err(too_long)?
-                .to_be_bytes(),
-        );
-        for h in &self.heard {
-            out.extend(h.instance_id.to_be_bytes());
-            out.extend(h.epoch.to_be_bytes());
-            part(&mut out, h.identity.as_bytes())?;
+        for marks in [&self.heard, &self.joined] {
+            out.extend(u32::try_from(marks.len()).map_err(too_long)?.to_be_bytes());
+            for mark in marks {
+                out.extend(mark.instance_id.to_be_bytes());
+                out.extend(mark.epoch.to_be_bytes());
+                part(&mut out, mark.identity.as_bytes())?;
+            }
         }
         Ok(out)
     }
@@ -347,27 +417,26 @@ impl KeptKeys {
         for _ in 0..r.u32()? {
             let hash = r.array()?;
             let until = r.u64()?;
-            let held = match r.array::<1>()? {
-                [0] => false,
-                [1] => true,
+            let replaced = match r.array::<1>()? {
+                [0] => None,
+                [1] => Some(r.u64()?),
                 _ => return Err(corrupt()),
             };
             let private = r.part()?.into();
             out.keys.push(Kept {
                 key: LeafKey { hash, private },
                 until,
-                held,
+                replaced,
             });
         }
-        for _ in 0..r.u32()? {
-            let instance_id = r.u64()?;
-            let epoch = r.u64()?;
-            let identity = String::from_utf8(r.part()?.to_vec()).map_err(|_| corrupt())?;
-            out.heard.push(Heard {
-                identity,
-                instance_id,
-                epoch,
-            });
+        for marks in [&mut out.heard, &mut out.joined] {
+            for _ in 0..r.u32()? {
+                marks.push(Mark {
+                    instance_id: r.u64()?,
+                    epoch: r.u64()?,
+                    identity: String::from_utf8(r.part()?.to_vec()).map_err(|_| corrupt())?,
+                });
+            }
         }
         if r.0.is_empty() {
             Ok(out)
@@ -439,7 +508,8 @@ mod tests {
         let held = first
             .iter()
             .copied()
-            .chain(std::iter::repeat_n(true, MAX_KEPT));
+            .chain(std::iter::repeat_n(true, MAX_KEPT))
+            .map(|held| held.then_some(7));
         for (n, held) in held.enumerate() {
             kept.keep(key(n), 1, held);
             assert_eq!(kept.keys.len(), (n + 1).min(MAX_KEPT));
@@ -464,8 +534,8 @@ mod tests {
     #[test]
     fn a_key_is_kept_once() {
         let mut kept = KeptKeys::default();
-        kept.keep(key(1), 3, true);
-        kept.keep(key(1), 9, false);
+        kept.keep(key(1), 3, Some(7));
+        kept.keep(key(1), 9, None);
         assert_eq!((kept.keys.len(), kept.keys[0].until), (1, 3));
     }
 
@@ -474,7 +544,7 @@ mod tests {
         let b = member(1, "b");
         let mut kept = KeptKeys::default();
         assert!(!kept.hear(&b, 9), "nothing is kept");
-        kept.keep(key(1), 3, true);
+        kept.keep(key(1), 3, Some(7));
         assert!(!kept.hear(&b, 2));
         assert!(kept.hear(&b, 3));
         assert!(!kept.hear(&b, 3));
@@ -493,7 +563,7 @@ mod tests {
             member(3, "d"),
         ];
         let mut kept = KeptKeys::default();
-        kept.keep(key(1), 3, true);
+        kept.keep(key(1), 3, Some(7));
         kept.hear(&members[1], 3);
         kept.erase_followed(&members[0], &members, 2);
         assert_eq!((kept.keys.len(), kept.heard.len()), (1, 1));
@@ -504,12 +574,77 @@ mod tests {
         assert_eq!((kept.keys.len(), kept.heard.len()), (1, 0));
     }
 
+    #[test]
+    fn only_own_merged_changes_are_counted_and_dated() {
+        let unseen = |kept: &KeptKeys| {
+            let u = kept.unseen()?;
+            Some((u.count, u.since, u.first_epoch, u.leaf_keys))
+        };
+        let mut kept = KeptKeys::default();
+        assert_eq!(unseen(&kept), None);
+        kept.keep(key(1), 3, None);
+        assert_eq!(unseen(&kept), None, "a refused commit is none");
+        kept.keep(key(2), 4, Some(50));
+        kept.keep(key(3), 5, None);
+        kept.keep(key(4), 6, Some(70));
+        assert_eq!(unseen(&kept), Some((2, 50, 4, 5)));
+        // The first is followed: the date is the next one's.
+        let members = [member(0, "a"), member(1, "b")];
+        kept.hear(&members[1], 5);
+        kept.erase_followed(&members[0], &members, 2);
+        assert_eq!(unseen(&kept), Some((1, 70, 6, 2)));
+    }
+
+    #[test]
+    fn at_the_limit_the_first_change_keeps_its_date() {
+        let mut kept = KeptKeys::default();
+        for n in 0..MAX_KEPT + 5 {
+            kept.keep(key(n), n as u64 + 1, Some(n as u64 + 100));
+        }
+        let unseen = kept.unseen().unwrap();
+        assert_eq!((unseen.since, unseen.first_epoch), (100, 1));
+        assert_eq!((unseen.count, unseen.leaf_keys), (MAX_KEPT, MAX_LEAVES));
+    }
+
+    #[test]
+    fn whoever_joined_since_is_neither_waited_for_nor_a_sign() {
+        let all = [
+            member(0, "a"),
+            member(1, "b"),
+            member(2, "c"),
+            member(3, "d"),
+            member(4, "e"),
+        ];
+        let mut kept = KeptKeys::default();
+        kept.join(&all[1], 2);
+        assert!(kept.joined.is_empty(), "nothing is kept");
+        kept.keep(key(1), 3, Some(7));
+        // D came with the commit that replaced the first leaf, E later.
+        kept.join(&all[3], 3);
+        kept.join(&all[4], 4);
+        kept.keep(key(2), 5, Some(8));
+        for m in &all[3..] {
+            kept.hear(m, 5);
+        }
+        kept.erase_followed(&all[0], &all, 2);
+        let epochs = |kept: &KeptKeys| kept.keys.iter().map(|k| k.until).collect::<Vec<_>>();
+        assert_eq!(epochs(&kept), [3], "both were there for the second");
+        // Of those who were there for the first, B is the only one left.
+        let left = [all[0].clone(), all[1].clone(), all[3].clone()];
+        kept.erase_followed(&all[0], &left, 2);
+        assert_eq!((epochs(&kept), kept.joined.len()), (vec![3], 1));
+        kept.hear(&all[1], 5);
+        kept.erase_followed(&all[0], &left, 2);
+        assert!(kept.keys.is_empty() && kept.heard.is_empty() && kept.joined.is_empty());
+    }
+
     fn sample() -> KeptKeys {
         let mut kept = KeptKeys::default();
-        kept.keep(key(1), 3, true);
-        kept.keep(key(2), 4, false);
+        kept.keep(key(1), 3, Some(1_700_000_000));
+        kept.keep(key(2), 4, None);
         kept.hear(&member(1, "b"), 3);
         kept.hear(&member(2, "identity-c"), 5);
+        kept.join(&member(3, "d"), 4);
         kept
     }
 
@@ -519,16 +654,20 @@ mod tests {
         assert_eq!(raw.len(), raw.capacity());
         let read = KeptKeys::from_bytes(&raw).unwrap();
         assert_eq!(*read.to_bytes().unwrap(), *raw);
-        let of = |k: &Kept| (k.key.hash, k.key.private.to_vec(), k.until, k.held);
+        let of = |k: &Kept| (k.key.hash, k.key.private.to_vec(), k.until, k.replaced);
         assert_eq!(
             read.keys.iter().map(of).collect::<Vec<_>>(),
             sample().keys.iter().map(of).collect::<Vec<_>>()
         );
-        let of = |h: &Heard| (h.identity.clone(), h.instance_id, h.epoch);
+        let of = |marks: &[Mark]| {
+            let of = |mark: &Mark| (mark.identity.clone(), mark.instance_id, mark.epoch);
+            marks.iter().map(of).collect::<Vec<_>>()
+        };
         assert_eq!(
-            read.heard.iter().map(of).collect::<Vec<_>>(),
+            of(&read.heard),
             [("b".into(), 8, 3), ("identity-c".into(), 9, 5)]
         );
+        assert_eq!(of(&read.joined), [("d".into(), 10, 4)]);
         assert!(KeptKeys::default().is_empty() && !read.is_empty());
     }
 
@@ -556,7 +695,7 @@ mod tests {
             bytes
         };
         fails(&changed(0, FORM + 1));
-        // The first key's `held`, after the form, the count, hash and epoch.
+        // Whether the first leaf was held, after the form, the count, hash and epoch.
         fails(&changed(1 + 4 + 32 + 8, 2));
         // The last byte is the end of an identity: no longer UTF-8.
         fails(&changed(raw.len() - 1, 0xff));

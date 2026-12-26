@@ -12,6 +12,7 @@ import unicodedata
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, override
 
@@ -161,6 +162,11 @@ def clean(text: object) -> str:
     and surrogate characters become ``?``. Names and purposes are attacker
     controlled (SPEC 4.2)."""
     return "".join("?" if unicodedata.category(c)[0] == "C" else c for c in str(text))
+
+
+def when(ts: int) -> str:
+    """Unix seconds, as a person reads them."""
+    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def emit_json(value: Any) -> None:
@@ -493,6 +499,7 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
         "leaving": info.get("leaving"),
         "mismatch_leave": info.get("mismatch_leave"),
         "own_key": info.get("own_key"),
+        "changes_unseen": info.get("changes_unseen"),
         "policy_summary": info["policy_summary"],
         "floor": info["floor"],
         "pending_leaves": info["pending_leaves"],

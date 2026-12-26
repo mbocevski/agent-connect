@@ -34,6 +34,7 @@ GROUP_VIEW: dict[str, Any] = {
     "leaving": Opt({"since": "int", "blocked": "bool"}),
     "mismatch_leave": Opt({"state": "str", "until": "int"}),
     "own_key": Opt({"renewed_at": Opt("int"), "overdue": "bool", "paused": Opt("str")}),
+    "changes_unseen": Opt({"changes": "int", "since": "int"}),
     "policy_summary": {
         "invite": Opt("str"),
         "remove": Opt("str"),

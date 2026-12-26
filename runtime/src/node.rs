@@ -157,6 +157,7 @@ pub use stopping::{apart, unless_overdue};
 pub(crate) mod test_support;
 mod tier;
 mod tx;
+mod unseen;
 mod unstarted;
 mod unusable;
 mod waiting;

@@ -135,6 +135,7 @@ fn events_are_recorded_as_the_python_records_them() {
     human.extend(
         [
             "change_waiting",
+            "changes_unseen",
             "member_silent",
             "queue_unserved",
             "removal_failed",

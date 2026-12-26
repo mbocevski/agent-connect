@@ -1,16 +1,16 @@
 """What ``agentconnect events`` tells the human below the events about who
 holds a role, about a removal that failed, about a member that has sent nothing
 (docs/groups.md, "Departed roles" and "Membership events"), about a change that
-waits, may have failed or landed late, about a message that was never sent, and
-about a request from a device that claims to be the human's own. Identities
-and names come from peers: every value is cleaned."""
+waits, may have failed, landed late or isn't seen to be followed, about a message
+that was never sent, and about a request from a device that claims to be the
+human's own. Identities and names come from peers: every value is cleaned."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
 
-from agentconnect.cli_support import clean
+from agentconnect.cli_support import clean, when
 
 #: What each value of ``seen`` says of a role holder's instances.
 SEEN = {
@@ -68,6 +68,8 @@ def notice(event: Mapping[str, Any]) -> list[str]:
             lines = _silent(event, data)
         case "succession_vote_void":
             lines = _void(event, data)
+        case "changes_unseen":
+            lines = _unseen(data)
         case kind:
             lines = _unanswered(kind, data)
     return lines
@@ -110,6 +112,28 @@ def _void(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
         "and succession is still on, vote again:",
         f"`agentconnect group succession vote {group} --new {whom}`.",
     ]
+
+
+def _unseen(data: Mapping[str, Any]) -> list[str]:
+    since = data.get("since")
+    date = when(since) if isinstance(since, int) else "?"
+    lines = [
+        f"This node has made {clean(data.get('changes'))} change(s) to the group since {date},",
+        "counting the key updates it makes by itself, and hasn't seen the others follow them.",
+        "In a quiet group that can be normal: they may be offline, or have had nothing to",
+        "send. The relay may also be holding the changes back. This node can't tell which.",
+        "If you removed someone, they may still be able to read what the others send,",
+        "until the others follow.",
+        "Ask the others another way, not through this group, whether they see your latest",
+        "change. If they do, have one or two of them send something: that settles this. If",
+        "they are online and don't see it, start a new group through another relay.",
+    ]
+    if data.get("at_limit") is True:
+        lines += [
+            "This node can't keep track of more changes. You can still make them, a removal",
+            "too. But if it loses sync with the group, it may not get back without an invite.",
+        ]
+    return lines
 
 
 def _removal(data: Mapping[str, Any]) -> list[str]:

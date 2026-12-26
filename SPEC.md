@@ -1687,6 +1687,16 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   A member held back that hears anything from the new epoch notices on its
   own (§7.1, `epoch_ahead`) and stops sending, so this check covers the
   member the relay keeps in the dark about the new epoch altogether.
+  If nobody sends anything, that check has nothing to go by. A sender MAY
+  count its accepted commits that the others haven't been seen to follow. One
+  counts until enough other identities have sealed something in the epoch it
+  made or in a later one: the `identities` of `freshness` with an interval,
+  otherwise two, or all of them if there are fewer. Only instances that were
+  in the group before the commit count: one added by it or later starts in
+  the new state, and shows nothing about the others. A sender that shows
+  its human the number and the date of the first MUST NOT call it a fault, as
+  members that have nothing to send look the same. It SHOULD say that a
+  member it removed may still read what the others send until they follow.
 
   An MLS member can't decrypt its own `PrivateMessage`, and its sender data
   is encrypted under a key every member holds, so "the header names my
