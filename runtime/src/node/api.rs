@@ -450,7 +450,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             serves_queue: self.serves_deliveries(),
             now: self.now_secs(),
         };
-        let mut status = self.api_tx(|tx| status::status(tx, &facts, scope))?;
+        let mut status = self.api_tx(|tx| {
+            let held = crate::store::held::held_items(tx, "pending")?;
+            let held = self.held_ending(tx, facts.now, held)?;
+            status::status(tx, &facts, scope, &held)
+        })?;
         // Read last: a database that failed for the counts above is in it.
         let mut unusable = self.unusable_now();
         if !unusable.is_empty() {

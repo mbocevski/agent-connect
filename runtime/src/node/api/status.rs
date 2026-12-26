@@ -30,7 +30,8 @@ use crate::knocks::owner::knock_lapsed;
 use crate::limits::MAX_DEPTH;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
-use crate::store::{groups, held, inbox, invites, knocks, kv, outbox, queue};
+use crate::store::held::HeldRow;
+use crate::store::{groups, inbox, invites, knocks, kv, outbox, queue};
 
 use super::super::events::{flags, hidden};
 
@@ -75,12 +76,18 @@ pub struct Facts<'a> {
     pub now: i64,
 }
 
-/// The status (`Engine.status`, `AgentApi.status`).
+/// The status (`Engine.status`, `AgentApi.status`), `held` being the pending
+/// held messages with the ends of their windows as they are now.
 ///
 /// # Errors
 ///
 /// The store's, also for a stored `last_online` that isn't a number.
-pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, StorageError> {
+pub fn status(
+    tx: &dyn Tx,
+    facts: &Facts<'_>,
+    scope: Scope,
+    held: &[HeldRow],
+) -> Result<Json, StorageError> {
     let agent = scope == Scope::Agent;
     let now = facts.now;
     let all = groups::all(tx)?;
@@ -122,14 +129,14 @@ pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, Stor
         .filter(|r| counted(r.group_id.as_deref()))
         .count();
     let mut held_count = 0;
-    for r in held::held_items(tx, "pending")? {
+    for r in held {
         if agent {
             // Its own sends, in a group it sees (`AgentApi._shown`: a group
             // with no row is hidden).
-            if held_shown(&r, now, Some("out")) && !hidden(flags(tx, &r.group_id)?) {
+            if held_shown(r, now, Some("out")) && !hidden(flags(tx, &r.group_id)?) {
                 held_count += 1;
             }
-        } else if held_shown(&r, now, None) {
+        } else if held_shown(r, now, None) {
             held_count += 1;
         }
     }

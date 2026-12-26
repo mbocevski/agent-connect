@@ -158,9 +158,16 @@ impl ManualTimer {
     }
 
     /// Set the clock to `to`, as time synchronisation or a person does: no time
-    /// has passed by it ([`Timer::running`]), and no sleeper wakes.
+    /// has passed by it ([`Timer::running`]), and no sleeper wakes. Each sleeps
+    /// for what it had left, as the native timer's do.
     pub fn set_clock(&self, to: SystemTime) {
+        let mut sleepers = self.sleepers();
+        let from = self.clock.now();
         self.clock.set(to);
+        for sleeper in sleepers.iter_mut() {
+            let left = sleeper.at.duration_since(from).unwrap_or_default();
+            sleeper.at = to + left;
+        }
     }
 
     fn wait(&self, at: SystemTime, guard: bool) -> impl Future<Output = ()> + Send + use<> {

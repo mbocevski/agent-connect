@@ -43,6 +43,7 @@ use agentconnect_runtime::platform::{
     TokioSpawn, TokioTimer,
 };
 use agentconnect_runtime::pyjson::{self, Json};
+use agentconnect_runtime::store::trusted;
 use agentconnect_runtime::tokens::{API_TOKEN_FILE, HUMAN_TOKEN_FILE, RESTRICTED_TOKEN_FILE};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -203,7 +204,8 @@ fn node(
                     row[1].as_array().unwrap().iter().map(sql_value).collect();
                 tx.execute(row[0].as_str().unwrap(), &params)?;
             }
-            Ok(())
+            // The Python believes its clock.
+            trusted::save(tx, trusted::Trusted::clock(i64::try_from(start).unwrap()))
         })
         .unwrap();
     let node = Arc::new(node);

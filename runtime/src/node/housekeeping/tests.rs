@@ -2046,7 +2046,7 @@ async fn a_jump_while_connected_is_asked_about() {
         assert!(runs(worker.as_mut()));
         assert_eq!(transport.requests().len(), 0);
         timer.set_clock(UNIX_EPOCH + START + Duration::from_hours(24 * 400));
-        timer.advance(Duration::ZERO);
+        idle(&timer, &mut relay, 3600).await;
         assert!(runs(worker.as_mut()));
         assert_eq!(transport.requests().len(), 1);
     }

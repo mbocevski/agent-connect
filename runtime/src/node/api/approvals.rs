@@ -98,7 +98,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     fn humans_approvals(&self, human: &Human<'_>) -> Result<Json, ApiError> {
-        let messages = self.held_list(|h| held::held_messages(h, human, None))?;
+        let messages = self.held_list(|h| {
+            let mut shown = held::held_messages(h, human, None)?;
+            h.marked(&mut shown)?;
+            Ok(shown)
+        })?;
         let now = self.now_secs();
         let me = self.me();
         let mut waiting =

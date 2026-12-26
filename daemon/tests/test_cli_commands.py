@@ -2064,6 +2064,20 @@ def test_approvals_list_shows_held_messages(held: Fake) -> None:
     assert conforms(data, SCHEMAS["approvals list"])
 
 
+def test_a_held_message_that_a_doubted_clock_keeps_says_why(held: Fake) -> None:
+    out = held.run("approvals").stdout
+    assert "  held         " in out
+    assert "Can't be approved now" not in out
+    unsure = {**HELD_ITEM, "clock_unsure": True}
+    held.routes["GET /v0/approvals"] = {"approvals": [], "messages": [unsure]}
+    out = held.run("approvals").stdout
+    assert "Can't be approved now" in out
+    assert "reject the message and have it sent again." in out
+    code, data = held.json("approvals", "list")
+    assert (code, data["messages"]) == (0, [unsure])
+    assert conforms(data, SCHEMAS["approvals list"])
+
+
 def test_approving_a_held_message_shows_it_and_needs_the_human(held: Fake) -> None:
     decided = {"hold_id": "h1", "group_id": GID, "status": "approved"}
     held.routes["POST /v0/approvals/messages/h1/approve"] = decided

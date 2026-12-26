@@ -261,6 +261,7 @@ pub mod doors;
 pub mod events;
 pub mod floor;
 pub mod held;
+pub mod held_times;
 pub mod inbox;
 pub mod introductions;
 pub mod invites;

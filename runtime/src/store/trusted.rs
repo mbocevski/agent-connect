@@ -33,6 +33,8 @@ pub const AGREES_SECS: u64 = 3600;
 /// How long the runtime has to run from one answer that agrees to the one that
 /// ends the wait.
 pub const AGREES_FOR_SECS: i64 = 3600;
+/// How far a clock is corrected in passing: no time that was off or asleep.
+pub const ADJUST_SECS: i64 = 60;
 /// How old what is stored gets, at most, while the clock is believed.
 const SAVE_EVERY_SECS: i64 = 3600;
 
@@ -103,6 +105,41 @@ impl Trusted {
             // It says nothing of a clock that has been set since.
             agreed: self.agreed.filter(|_| wait > 0 && ahead.abs() <= STEP_SECS),
         }
+    }
+
+    /// What has passed from this to `next`, its [`Self::step`] after `ran` more
+    /// seconds: those, and the time off or asleep if the clock is believed at both.
+    #[must_use]
+    pub fn passed(self, next: Self, ran: i64) -> i64 {
+        let more = next.clock.saturating_sub(self.clock).saturating_sub(ran);
+        if self.waits() || next.waits() || more <= ADJUST_SECS {
+            return ran;
+        }
+        ran.saturating_add(more)
+    }
+
+    /// At most what has passed from this to `next`: every step forward of the
+    /// clock counts as time off, believed or not.
+    #[must_use]
+    pub fn passed_at_most(self, next: Self, ran: i64) -> i64 {
+        let more = next.clock.saturating_sub(self.clock).saturating_sub(ran);
+        if more <= ADJUST_SECS {
+            return ran;
+        }
+        ran.saturating_add(more)
+    }
+
+    /// Whether the clock is before `clock`, where it was, by more than it is
+    /// corrected in passing.
+    #[must_use]
+    pub const fn was_put_back(self, clock: i64) -> bool {
+        self.clock < clock.saturating_sub(ADJUST_SECS)
+    }
+
+    /// This, last looked at with the clock at `clock`.
+    #[must_use]
+    pub const fn at_clock(self, clock: i64) -> Self {
+        Self { clock, ..self }
     }
 
     /// With the relay's clock at `relay`, the clock being where the last

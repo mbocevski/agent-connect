@@ -664,10 +664,19 @@ fn only_so_many_groups_wait() {
     let frame = json!({});
     for n in 0..MAX_GROUPS {
         let group = format!("g-{n}");
-        let tries = outage.keep((Some(&group), &format!("k-{n}")), &frame, 1, now, 1);
+        let tries = outage.keep(
+            (Some(&group), &format!("k-{n}")),
+            &frame,
+            1,
+            Moment::of(now),
+            1,
+        );
         assert_eq!(tries.is_some(), n < MAX_KEPT, "{n}");
     }
-    assert_eq!(outage.keep((Some("late"), "k"), &frame, 1, now, 1), None);
+    assert_eq!(
+        outage.keep((Some("late"), "k"), &frame, 1, Moment::of(now), 1),
+        None
+    );
     assert_eq!(outage.state().groups.len(), MAX_GROUPS);
     assert!(outage.shuts("late", 1) && !outage.shuts("late", 2));
     assert_eq!(outage.state().kept.len(), MAX_KEPT);
@@ -726,7 +735,11 @@ fn a_group_refused_on_an_earlier_connection_is_open_when_settled() {
     let outage = &w.node.outage;
     let frame = json!({"t": "deliver"});
     let now = w.timer.now();
-    assert!(outage.keep((Some("g"), "k"), &frame, 1, now, 1).is_some());
+    assert!(
+        outage
+            .keep((Some("g"), "k"), &frame, 1, Moment::of(now), 1)
+            .is_some()
+    );
     assert!(outage.refuses("g", "later", Some(1), 1));
     assert!(!outage.settled(Some("g"), "k", 2), "comes anyway");
     assert!(outage.state().groups.is_empty());
@@ -745,12 +758,15 @@ fn message_of(group: &str, msg_id: &str) -> (String, Value) {
 fn a_message_that_never_comes_again_holds_up_nothing() {
     let (outage, now) = (Outage::default(), SystemTime::UNIX_EPOCH);
     for n in 0..MAX_KEPT {
-        let kept = outage.keep((None, &format!("k-{n}")), &json!({}), 1, now, 1);
+        let kept = outage.keep((None, &format!("k-{n}")), &json!({}), 1, Moment::of(now), 1);
         assert!(kept.is_some());
     }
     let (key, frame) = message_of("g", "m-1");
     outage.begin(Some(&key), Some(1), None);
-    assert_eq!(outage.keep((Some("g"), &key), &frame, 1, now, 1), None);
+    assert_eq!(
+        outage.keep((Some("g"), &key), &frame, 1, Moment::of(now), 1),
+        None
+    );
     assert!(!outage.drained(1), "it failed on this one");
     assert!(outage.shuts("g", 2), "it may come again");
     assert!(outage.drained(2), "it didn't");
@@ -785,7 +801,7 @@ fn a_kept_message_waits_for_what_its_group_refused() {
     let (first, second) = (message_of("g", "m-1"), message_of("g", "m-2"));
     for (key, frame) in [&first, &second] {
         outage.begin(Some(key), Some(1), None);
-        outage.keep((Some("g"), key), frame, 1, now, 1);
+        outage.keep((Some("g"), key), frame, 1, Moment::of(now), 1);
     }
     outage.refuse("g", 1);
     assert!(outage.settled(Some("g"), &second.0, 1), "to come again");
@@ -810,16 +826,16 @@ fn a_notice_of_a_loss_that_is_passed_is_told_all_the_same() {
         known: true,
     };
     outage.begin(Some(&key), Some(1), None);
-    outage.keep((Some("g"), &key), &notice, 1, now, 1);
+    outage.keep((Some("g"), &key), &notice, 1, Moment::of(now), 1);
     outage.begin(Some("w"), Some(1), Some(line.clone()));
     assert!(outage.welcome_waits(("g", "w"), 1, |_| false));
-    outage.keep((None, "w"), &json!({"w": 1}), 1, now, 0);
+    outage.keep((None, "w"), &json!({"w": 1}), 1, Moment::of(now), 0);
     for _ in 1..MAX_TRANSIENT_RETRIES {
         now += LONGEST_PAUSE;
         // The Welcome's turn doesn't come before.
         assert_eq!(outage.due(now, 1), Some(notice.clone()));
         outage.begin(Some(&key), None, None);
-        outage.keep((Some("g"), &key), &notice, 1, now, 1);
+        outage.keep((Some("g"), &key), &notice, 1, Moment::of(now), 1);
     }
     assert_eq!(outage.next_try(1), Some(SystemTime::UNIX_EPOCH), "at once");
     assert_eq!(outage.due(now, 1), Some(json!({"w": 1})));

@@ -14,6 +14,7 @@ use agentconnect_runtime::node::api::status::{Facts, Scope, status};
 use agentconnect_runtime::platform::{
     KeyStore, MemoryKeyStore, SqlValue, Storage as _, Tx, url_origin,
 };
+use agentconnect_runtime::store::held::held_items;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -115,7 +116,12 @@ fn the_status_is_the_pythons_for_the_human_and_the_agent() {
             now: case["now"].as_i64().unwrap(),
         };
         for (scope, key) in [(Scope::Human, "human"), (Scope::Agent, "agent")] {
-            let got = store.transaction(|tx| status(tx, &facts, scope)).unwrap();
+            let got = store
+                .transaction(|tx| {
+                    let held = held_items(tx, "pending")?;
+                    status(tx, &facts, scope, &held)
+                })
+                .unwrap();
             let mut want = case[key].clone();
             if scope == Scope::Agent {
                 let less = store
