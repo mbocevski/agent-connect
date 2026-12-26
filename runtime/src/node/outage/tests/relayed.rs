@@ -793,14 +793,16 @@ async fn only_the_waiting_groups_own_rows_wait() {
 /// one that won over it: the winner waits for the page, and so does the
 /// group's own row, but not the other group, whose steps work on the database
 /// opened again. With the page right again the winner is handled.
-#[tokio::test]
-async fn a_damaged_page_under_the_winning_commit_holds_up_one_group() {
+fn a_damaged_page_under_the_winning_commit_holds_up_one_group(
+    pages: Pages,
+    enough: usize,
+) -> usize {
     use std::os::unix::fs::FileExt as _;
 
     const PAGE: usize = 4096;
     let mut met = 0;
-    for page in 1_u64.. {
-        let at = page * PAGE as u64;
+    for page in pages {
+        let at = (page * PAGE) as u64;
         let mut r = Relayed::new();
         let mut bad = r.w.another_group();
         let (ours, healthy) = (b64(bad.group_id()), r.w.group());
@@ -839,12 +841,19 @@ async fn a_damaged_page_under_the_winning_commit_holds_up_one_group() {
         file.write_all_at(&right, at).unwrap();
         r.settle(400, &format!("page {page} right again"));
         let own = Committer::new(&r.w.node);
-        assert_eq!(own.await_epoch(&ours, built).await, Ok(()), "page {page}");
+        let mut won = std::pin::pin!(own.await_epoch(&ours, built));
+        let mut waiting = Context::from_waker(Waker::noop());
+        let settled = won.as_mut().poll(&mut waiting);
+        assert_eq!(settled, Poll::Ready(Ok(())), "page {page}");
         r.is_up_to_date(&bad, &format!("page {page}"));
         assert!(r.w.state("m-1").is_some(), "page {page}");
+        if met >= enough {
+            break;
+        }
     }
-    assert!(met > 0, "no page that only the one group needs");
+    met
 }
+shared_out!(a_damaged_page_under_the_winning_commit_holds_up_one_group: a b c d; one_is_needed);
 
 /// What fails for good for the group that its human rejoins: its messages, or
 /// the rejoin's Welcome too.

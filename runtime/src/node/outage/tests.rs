@@ -893,28 +893,45 @@ fn handled_once(w: &World, at: &str) {
     assert_eq!(w.epoch(), w.ann.group.epoch(), "{at}");
 }
 
-/// `make`'s message, with each page of `file` damaged in turn, for good or
-/// until it has been tried once. It is handled, or it waits: never failed,
+/// A walk over every page of a file, as one test for each name: the names
+/// share the pages out, so that none of them takes long. A walk gives how
+/// many pages were needed, and ends once they are as many as it is told.
+/// A share may have none, so the test named last sees that the file has one.
+macro_rules! shared_out {
+    ($walk:ident: $($name:ident)+ $(; $one:ident)?) => {
+        mod $walk {
+            const NAMES: &[&str] = &[$(stringify!($name)),+];
+
+            $(#[test]
+            fn $name() {
+                let first = NAMES.iter().position(|n| *n == stringify!($name)).unwrap();
+                super::$walk((first + 1..).step_by(NAMES.len()), usize::MAX);
+            })+
+
+            $(#[test]
+            fn $one() {
+                assert_eq!(super::$walk((1..).step_by(1), 1), 1);
+            })?
+        }
+    };
+}
+use shared_out;
+
+/// The pages of a share.
+type Pages = std::iter::StepBy<std::ops::RangeFrom<usize>>;
+
+/// `make`'s message, with each of these pages of `file` damaged in turn, for
+/// good or until it has been tried once. It is handled, or it waits: never failed,
 /// never acked unhandled, the group never out of sync. With the page right
 /// again it is handled, once, by the same node. Gives how many pages it needs.
 /// If `replayed`, the core has processed the message already and the runtime
 /// ended before it finished it: its journal entry is replayed first.
-fn outlasts_each_damaged_page(
-    file: &str,
-    make: fn(&mut World, &str) -> Value,
-    how_long: &[bool],
-    replayed: bool,
-) -> usize {
-    outlasts_damaged_pages(file, make, how_long, replayed, 1..)
-}
-
-/// [`outlasts_each_damaged_page`] for these pages.
 fn outlasts_damaged_pages(
     file: &str,
     make: fn(&mut World, &str) -> Value,
     how_long: &[bool],
     replayed: bool,
-    pages: impl Iterator<Item = usize>,
+    (pages, enough): (Pages, usize),
 ) -> usize {
     use std::os::unix::fs::FileExt as _;
 
@@ -1014,71 +1031,81 @@ fn outlasts_damaged_pages(
             assert!(w.node.acks_sent() > 0, "{at}");
             handled_once(&w, &at);
             peers = (w.dir, w.ann, w.cat);
+            if needed >= enough {
+                return needed;
+            }
         }
     }
     needed
 }
 
-#[test]
-fn a_message_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::message, &[false, true], false) > 0);
+fn a_message_outlasts_each_damaged_page_of_the_core(pages: Pages, enough: usize) -> usize {
+    let make = World::message;
+    outlasts_damaged_pages("mls.sqlite3", make, &[false, true], false, (pages, enough))
 }
+shared_out!(a_message_outlasts_each_damaged_page_of_the_core: a b c d; one_is_needed);
 
-#[test]
-fn a_commit_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::commit, &[false, true], false) > 0);
+fn a_commit_outlasts_each_damaged_page_of_the_core(pages: Pages, enough: usize) -> usize {
+    let make = World::commit;
+    outlasts_damaged_pages("mls.sqlite3", make, &[false, true], false, (pages, enough))
 }
+shared_out!(a_commit_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed);
 
-#[test]
-fn a_proposal_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::proposal, &[false, true], false) > 0);
+fn a_proposal_outlasts_each_damaged_page_of_the_core(pages: Pages, enough: usize) -> usize {
+    let make = World::proposal;
+    outlasts_damaged_pages("mls.sqlite3", make, &[false, true], false, (pages, enough))
 }
+shared_out!(a_proposal_outlasts_each_damaged_page_of_the_core: a b c d; one_is_needed);
 
-#[test]
-fn a_message_outlasts_each_damaged_page_of_the_runtime() {
-    assert!(
-        outlasts_each_damaged_page("daemon.sqlite3", World::message, &[false, true], false) > 0
-    );
+fn a_message_outlasts_each_damaged_page_of_the_runtime(pages: Pages, enough: usize) -> usize {
+    let make = World::message;
+    outlasts_damaged_pages(
+        "daemon.sqlite3",
+        make,
+        &[false, true],
+        false,
+        (pages, enough),
+    )
 }
+shared_out!(a_message_outlasts_each_damaged_page_of_the_runtime: a b c d e f; one_is_needed);
 
-/// Every page, in halves, as the runtime's database has many.
-#[test]
-fn a_commit_outlasts_each_odd_damaged_page_of_the_runtime() {
-    let pages = (1..).step_by(2);
-    outlasts_damaged_pages("daemon.sqlite3", World::commit, &[false], false, pages);
+fn a_commit_outlasts_each_damaged_page_of_the_runtime(pages: Pages, enough: usize) -> usize {
+    outlasts_damaged_pages(
+        "daemon.sqlite3",
+        World::commit,
+        &[false],
+        false,
+        (pages, enough),
+    )
 }
-
-#[test]
-fn a_commit_outlasts_each_even_damaged_page_of_the_runtime() {
-    let pages = (2..).step_by(2);
-    outlasts_damaged_pages("daemon.sqlite3", World::commit, &[false], false, pages);
-}
+shared_out!(a_commit_outlasts_each_damaged_page_of_the_runtime: a b c d e f; one_is_needed);
 
 /// Read wrong once, a page costs no second delivery: a later try of the first
 /// finds the database opened again.
-#[test]
-fn a_commit_outlasts_each_odd_bad_read_of_the_runtime() {
-    let pages = (1..).step_by(2);
-    let waited = outlasts_damaged_pages("daemon.sqlite3", World::commit, &[true], false, pages);
+fn a_commit_outlasts_each_bad_read_of_the_runtime(pages: Pages, enough: usize) -> usize {
+    let waited = outlasts_damaged_pages(
+        "daemon.sqlite3",
+        World::commit,
+        &[true],
+        false,
+        (pages, enough),
+    );
     assert_eq!(waited, 0);
+    waited
 }
-
-#[test]
-fn a_commit_outlasts_each_even_bad_read_of_the_runtime() {
-    let pages = (2..).step_by(2);
-    let waited = outlasts_damaged_pages("daemon.sqlite3", World::commit, &[true], false, pages);
-    assert_eq!(waited, 0);
-}
+shared_out!(a_commit_outlasts_each_bad_read_of_the_runtime: a b c d e f);
 
 /// The journal entry holds the only copy of a message that the core has
 /// processed: read wrong, it is neither replayed as something else nor
 /// dropped.
-#[test]
-fn a_replayed_message_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::message, &[false, true], true) > 0);
+fn a_replayed_message_outlasts_each_damaged_page_of_the_core(pages: Pages, enough: usize) -> usize {
+    let make = World::message;
+    outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
 }
+shared_out!(a_replayed_message_outlasts_each_damaged_page_of_the_core: a b c d; one_is_needed);
 
-#[test]
-fn a_replayed_commit_outlasts_each_damaged_page_of_the_core() {
-    assert!(outlasts_each_damaged_page("mls.sqlite3", World::commit, &[false, true], true) > 0);
+fn a_replayed_commit_outlasts_each_damaged_page_of_the_core(pages: Pages, enough: usize) -> usize {
+    let make = World::commit;
+    outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
 }
+shared_out!(a_replayed_commit_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed);
