@@ -24,18 +24,16 @@ use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::{CURRENT_VERSION, Entity, StorageProvider as _, traits};
 use openmls_traits::types::HpkePrivateKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result, storage};
 use crate::group::MemberInfo;
+use crate::mls::leaf_key_hash;
 use crate::provider::{Provider, Store};
+use crate::resync::MAX_LEAVES;
 
-/// How many leaves a request to come back may name: every one there is a key
-/// for, the current one included.
-pub(crate) const MAX_LEAVES: usize = 256;
-
-/// How many old keys are kept at most, beside the current leaf's.
+/// How many old keys are kept at most: a request to come back names each of
+/// their leaves and the current one.
 const MAX_KEPT: usize = MAX_LEAVES - 1;
 
 /// The first byte of the stored form.
@@ -107,11 +105,12 @@ pub(crate) fn public_of(leaf: &LeafNode) -> Result<Vec<u8>> {
 
 fn find(pairs: impl IntoIterator<Item = Pair>, leaf: &LeafNode) -> Result<LeafKey> {
     let public = public_of(leaf)?;
+    let hash = leaf_key_hash(leaf)?;
     pairs
         .into_iter()
         .find(|p| p.public_key.key.as_slice() == public)
         .map(|p| LeafKey {
-            hash: Sha256::digest(&public).into(),
+            hash,
             private: p.private_key.key,
         })
         .ok_or(Error::Internal("the leaf's private key is missing"))

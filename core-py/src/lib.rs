@@ -2358,6 +2358,101 @@ fn verify_introduction<'py>(
     Ok(d)
 }
 
+/// Parses a request to be let back into a group (ADR-014, SPEC §9.6) and
+/// checks it for a commit made in `commit_epoch` of the group `group_id`
+/// that would replace the leaf with the certificate `cert` (its JCS), the
+/// `signature_key` `sig_key` and the `encryption_key` whose SHA-256 is
+/// `key_hash`. No check uses a clock. Returns the request's fields and its
+/// `digest`.
+#[pyfunction]
+#[pyo3(signature = (data, *, group_id, commit_epoch, cert, sig_key, key_hash))]
+fn verify_resync_request<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    group_id: &[u8],
+    commit_epoch: u64,
+    cert: &[u8],
+    sig_key: &[u8],
+    key_hash: &[u8],
+) -> PyResult<Bound<'py, PyDict>> {
+    use core::resync::{ReplacedLeaf, ResyncRequest};
+    let sig_key: [u8; 32] = array(sig_key, "sig_key")?;
+    let key_hash: [u8; 32] = array(key_hash, "key_hash")?;
+    let leaf = ReplacedLeaf {
+        cert,
+        sig_key: &sig_key,
+        key_hash: &key_hash,
+    };
+    let request = guarded(|| {
+        let request = ResyncRequest::from_json(data).map_err(err)?;
+        request.check(group_id, commit_epoch, &leaf).map_err(err)?;
+        Ok(request)
+    })?;
+    let leaves: Vec<_> = request.leaves.iter().map(|l| PyBytes::new(py, l)).collect();
+    let d = PyDict::new(py);
+    d.set_item("group_id", PyBytes::new(py, &request.group_id))?;
+    d.set_item("epoch", request.epoch)?;
+    d.set_item("last_sent", request.last_sent)?;
+    d.set_item("leaves", leaves)?;
+    d.set_item("key_package", PyBytes::new(py, &request.key_package))?;
+    d.set_item("issued_at", request.issued_at)?;
+    d.set_item("expires_at", request.expires_at)?;
+    d.set_item("digest", PyBytes::new(py, &request.digest()))?;
+    Ok(d)
+}
+
+/// Opens the `ct` of a `resync_request` envelope (ADR-014, SPEC §9.6) with
+/// the outer fields `group_id`, `epoch` and `sender`, and the `keys` of
+/// epochs the member still has. Returns the request's JCS, which
+/// `verify_resync_request` has to check, or `None` if no key opens it.
+#[pyfunction]
+#[pyo3(signature = (ct, *, group_id, epoch, sender, keys))]
+fn open_resync_request<'py>(
+    py: Python<'py>,
+    ct: &[u8],
+    group_id: &[u8],
+    epoch: u64,
+    sender: &str,
+    keys: HashMap<u64, Vec<u8>>,
+) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    use core::resync::seal::{Outer, ResyncKey, open_request};
+    let group_id: [u8; 16] = array(group_id, "group_id")?;
+    let keys = keys
+        .into_iter()
+        .map(|(epoch, key)| {
+            let key = secret32(&Zeroizing::new(key))?;
+            Ok((epoch, ResyncKey::new(&key)))
+        })
+        .collect::<PyResult<HashMap<_, _>>>()?;
+    let outer = Outer {
+        group_id: &group_id,
+        epoch,
+        sender,
+    };
+    let request =
+        guarded(|| open_request(&outer, |epoch| keys.get(&epoch).cloned(), ct).map_err(err))?;
+    Ok(request.map(|r| PyBytes::new(py, &r.to_json())))
+}
+
+/// Opens the request that a commit made in `commit_epoch` answers, with that
+/// epoch's `key` (ADR-014, SPEC §9.6). Returns the request's JCS.
+#[pyfunction]
+#[pyo3(signature = (sealed, *, group_id, commit_epoch, key))]
+fn open_resync_commit<'py>(
+    py: Python<'py>,
+    sealed: &[u8],
+    group_id: &[u8],
+    commit_epoch: u64,
+    key: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    use core::resync::seal::{ResyncKey, open_from_commit};
+    let group_id: [u8; 16] = array(group_id, "group_id")?;
+    let key = secret32(key)?;
+    let key = ResyncKey::new(&key);
+    let request = guarded(|| open_from_commit(&group_id, commit_epoch, &key, sealed).map_err(err))?;
+    Ok(PyBytes::new(py, &request.to_json()))
+}
+
 /// Parses a succession vote (ADR-008) and checks it under `policy` (the
 /// group's `ac_group_policy`, JCS) for the group `group_id`: the checks
 /// that use no clock, and with `now` also the receiver's clock checks.
@@ -2578,6 +2673,9 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(forward_node_logs, m)?,
         wrap_pyfunction!(supports_protocol, m)?,
         wrap_pyfunction!(verify_introduction, m)?,
+        wrap_pyfunction!(verify_resync_request, m)?,
+        wrap_pyfunction!(open_resync_request, m)?,
+        wrap_pyfunction!(open_resync_commit, m)?,
         wrap_pyfunction!(verify_succession_vote, m)?,
         wrap_pyfunction!(verify_succession_votes, m)?,
         wrap_pyfunction!(parse_invite_url, m)?,

@@ -60,3 +60,10 @@ path = "fuzz_targets/wire_json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "resync_open"
+path = "fuzz_targets/resync_open.rs"
+test = false
+doc = false
+bench = false

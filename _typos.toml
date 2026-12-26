@@ -21,6 +21,8 @@ extend-exclude = [
     "testdata/succession-votes.json",
     "testdata/sealed-votes.json",
     "testdata/sealed-join-requests.json",
+    "testdata/resync.json",
+    "testdata/resync-seal.json",
     "testdata/group-policy.json",
     # The runtime's recorded vectors: random
     # identities, bodies and JSON fragments.

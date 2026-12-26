@@ -742,7 +742,8 @@ fn keys_kept_before_go_with_the_membership() {
 }
 
 /// A request to come back names every leaf there is a key for, and may name
-/// 256: at the limit the current one has to fit in.
+/// 256: at the limit the current one has to fit in, and the request is still
+/// one that the others read.
 #[test]
 fn at_the_limit_a_request_can_still_name_every_leaf() {
     let mut w = World::of(&["a", "b", "c"]);
@@ -756,9 +757,16 @@ fn at_the_limit_a_request_can_still_name_every_leaf() {
         kept.keep(key, w.gs[0].epoch(), true);
     }
     records::save_kept_leaf_keys(w.cs[0].provider.records(), w.gs[0].group_id(), &kept).unwrap();
-    assert_eq!(w.gs[0].leaf_key_hashes(&w.cs[0]).unwrap().len(), 256);
+    let named = |w: &World| {
+        let leaves = w.gs[0].leaf_key_hashes(&w.cs[0]).unwrap();
+        let request = crate::resync::tests::setup("leaf-key-limit").with(|f| f.leaves = leaves);
+        let read = crate::resync::ResyncRequest::from_json(&request.to_json()).unwrap();
+        assert_eq!(read, request);
+        read.leaves.len()
+    };
+    assert_eq!(named(&w), 256);
     let out = w.update(0);
     w.accept_alone(0, &out);
-    assert_eq!(w.gs[0].leaf_key_hashes(&w.cs[0]).unwrap().len(), 256);
+    assert_eq!(named(&w), 256);
     assert!(w.opens(0, 0) && w.opens(0, 1));
 }
