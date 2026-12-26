@@ -2756,10 +2756,11 @@ async fn the_replay_finishes_journalled_messages_by_their_path() {
     node.stop().await;
 }
 
-/// A context the runtime didn't write is dropped: the entry is consumed,
-/// nothing recorded (`_replay_entry`).
+/// An entry whose context the runtime didn't write can't be finished: its
+/// message is recorded as failed, the human hears of it, and the entry goes.
 #[tokio::test]
-async fn the_replay_drops_an_entry_whose_context_it_didnt_write() {
+async fn the_replay_tells_of_an_entry_whose_context_it_didnt_write() {
+    use agentconnect_runtime::platform::{SqlValue, Storage as _};
     use agentconnect_runtime::receive::Dispatching;
 
     let (dir, keys) = fixture();
@@ -2770,7 +2771,11 @@ async fn the_replay_drops_an_entry_whose_context_it_didnt_write() {
     peer.journal(&node, &env, &ct, b"[\"not the runtime's\"]");
     node.replay_journal().await.unwrap();
     assert_eq!(pending_keys(&node), Vec::<String>::new());
-    assert_eq!(inbox_state(&node, "m-foreign"), None);
+    assert_eq!(inbox_state(&node, "m-foreign").as_deref(), Some("failed"));
+    let sql = "SELECT group_id FROM events WHERE type = 'message_failed'";
+    let told = node.databases().unwrap();
+    let told = told.store().transaction(|tx| tx.query(sql, &[])).unwrap();
+    assert_eq!(told, [[SqlValue::Text(peer.group_id.clone())]]);
     node.stop().await;
 }
 

@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::journal::JournalEntry;
 
 use super::Node;
 use crate::commit::CommitHost as _;
@@ -110,9 +111,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The groups the core has joined whose record a crash held back
-    /// (`_joined_unrecorded`). None if the journal can't be read.
+    /// (`_joined_unrecorded`). None if the journal can't be read, or an entry
+    /// of it can't: that may be such a join.
     fn joined_unrecorded(&self) -> Option<BTreeSet<Vec<u8>>> {
         match self.journal_pending() {
+            Ok(entries) if entries.iter().any(JournalEntry::is_damaged) => {
+                tracing::warn!("rejoined_groups_unknown");
+                None
+            }
             Ok(entries) => Some(
                 entries
                     .into_iter()
@@ -320,7 +326,9 @@ mod tests {
         );
         node.recover();
         assert_eq!(pending(&node, &group), Some(false), "kept");
+        assert!(node.joined_again(&group), "it may be");
         run("DELETE FROM agentconnect_journal");
+        assert!(!node.joined_again(&group));
         node.recover();
         assert_eq!(pending(&node, &group), None);
     }

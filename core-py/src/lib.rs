@@ -1485,7 +1485,7 @@ impl Client {
 
     /// Journal entries not consumed yet, oldest first: dicts with
     /// `group_id`, `key`, `welcome`, `context` and `event` (an event dict,
-    /// or `None` for a Welcome).
+    /// or `None` for a Welcome and for an entry that doesn't decode).
     fn journal_pending<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let entries = with_client!(self, py, |c, _g| c.journal_pending())?;
         let out = PyList::empty(py);

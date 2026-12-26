@@ -57,6 +57,8 @@ struct Relayed {
     unreadable: Option<(String, bool)>,
     /// The Welcomes, with the group each is to, whatever its envelope names.
     welcomes: Vec<(String, String)>,
+    /// The groups with a Welcome the relay lost its copy of.
+    unwelcomed: BTreeSet<String>,
     /// The last Welcome of a first join.
     first: Option<String>,
     /// The id of a message that fails.
@@ -67,6 +69,8 @@ struct Relayed {
     /// One read of the runtime's fails while the next frame is handled, after
     /// this many that go well.
     one_read: Option<usize>,
+    /// The journal's pending entries can't be read.
+    unlisted: bool,
     connections: u64,
 }
 
@@ -106,10 +110,12 @@ impl Relayed {
             damaged: BTreeSet::new(),
             unreadable: None,
             welcomes: Vec::new(),
+            unwelcomed: BTreeSet::new(),
             first: None,
             stuck: None,
             unknown: None,
             one_read: None,
+            unlisted: false,
             connections: 0,
         };
         relayed.connect();
@@ -176,6 +182,10 @@ impl Relayed {
                 COMMIT_LOST
             };
             faults.fail_some(commit, IOERR, after, 1);
+        }
+        if self.unlisted {
+            let faults = databases.core_faults();
+            faults.fail(agentconnect_core::provider::JOURNAL_LIST, IOERR);
         }
         drop(databases);
         self.w.take(frame);
@@ -318,6 +328,31 @@ impl Relayed {
                 .unwrap();
             w.frame(&w.ann, "commit", msg_id, epoch, &out.commit)
         })
+    }
+
+    /// The node commits an update of its own in `group`, and stops before
+    /// anything but the core has it: the copy the relay sends of it.
+    fn own_commit(&mut self, group: &mut Group) -> Value {
+        let id = b64(group.group_id());
+        let databases = self.w.node.databases().unwrap();
+        let out = {
+            let core = databases.client().lock().unwrap();
+            let mut ours = core.load_group(group.group_id()).unwrap().unwrap();
+            ours.update(&core).unwrap()
+        };
+        let mailbox = self.w.node.mailbox();
+        let copy = json!({"t": "deliver", "env": {"v": 0, "kind": "commit",
+            "msg_id": out.msg_id, "sender": mailbox, "group_id": id,
+            "epoch": group.epoch(), "ct": b64(&out.commit)}});
+        let mut env = copy["env"].clone();
+        env["ct"] = json!("");
+        let env = crate::pyjson::loads(env.to_string().as_bytes(), 8).unwrap();
+        let key = envelope::journal_key(&mailbox, &out.msg_id);
+        Committer::new(&self.w.node)
+            .confirm_pending_commit(&id, &out.msg_id, &key, &env)
+            .unwrap();
+        group.process(&self.w.ann.client, &out.commit).unwrap();
+        copy
     }
 
     /// The node's human accepts an invite of `ann`'s to `group`, naming it as
@@ -1129,6 +1164,33 @@ impl Relayed {
         self.connect();
     }
 
+    /// Runs `sql` on the core's database, to damage its journal.
+    fn damages_journal(&self, sql: &str) {
+        let key = self.w.node.keys().get(crate::data_dir::DB_KEY).unwrap();
+        let core = agentconnect_core::provider::open_keyed(
+            &self.w.dir.path().join(crate::data_dir::MLS_DB),
+            &agentconnect_core::DbKey::from_bytes(&key.unwrap()).unwrap(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        assert!(core.execute(sql, ()).unwrap() > 0);
+    }
+
+    /// The relay has no copy any more of what the node has journalled or
+    /// recorded.
+    fn loses_copies(&mut self) {
+        let node = &self.w.node;
+        let (lost, left) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|frame| node.is_safe(frame));
+        self.queued = left;
+        let lost: Vec<Value> = lost;
+        let welcomes = self.welcomes.iter();
+        let gone = welcomes.filter(|(id, _)| lost.iter().any(|frame| id == msg_id_of(frame)));
+        self.unwelcomed.extend(gone.map(|(_, group)| group.clone()));
+        self.delivered = self.delivered.min(self.queued.len());
+    }
+
     /// How many events of `kind` there are.
     fn told(&self, kind: &str) -> usize {
         let sql = format!("SELECT 1 FROM events WHERE type = '{kind}'");
@@ -1651,6 +1713,396 @@ fn a_new_message_waits_for_an_unfinished_step() {
     assert!((1..20).contains(&failed), "{failed}");
 }
 
+/// The pending entries can't be read at a start, so nobody knows which group
+/// has an unfinished step: nothing the relay sends is handled or acked before
+/// that step, whatever it is, whether the relay still has a copy of its message
+/// or not.
+#[test]
+fn nothing_passes_a_step_that_cant_be_read() {
+    for step in ["message", "commit", "own commit", "welcome"] {
+        for next in ["message", "commit"] {
+            for (copy, heals) in [(false, true), (false, false), (true, true), (true, false)] {
+                unread_step(step, next, copy, heals);
+            }
+        }
+    }
+}
+
+fn unread_step(step: &str, next: &str, copy: bool, heals: bool) {
+    let what = format!("{step}, then a {next}, copy {copy}, heals {heals}");
+    let mut r = Relayed::new();
+    let mut group = if step == "welcome" {
+        r.w.ann.client.create_group("Trip", "Plan").unwrap()
+    } else {
+        r.w.another_group()
+    };
+    let old = match step {
+        "message" => r.w.message_in(&mut group, "old"),
+        "commit" => r.w.commit_in(&mut group, "old"),
+        "own commit" => r.own_commit(&mut group),
+        _ => r.joins(&mut group, "old", false),
+    };
+    r.fails = Fails::Writes;
+    if step != "own commit" {
+        r.send(old.clone());
+        while r.deliver() {}
+        r.queued.clear();
+    }
+    assert_eq!(r.w.node.journal_pending().unwrap().len(), 1, "{what}");
+    r.fails = Fails::Nothing;
+    if copy {
+        r.send(old.clone());
+    }
+    r.unlisted = true;
+    r.restart();
+    r.unlisted = !heals;
+    let new = match next {
+        "message" => r.w.message_in(&mut group, "new"),
+        _ => r.w.commit_in(&mut group, "new"),
+    };
+    let sent = ids(&[&old, &new]);
+    r.send(new);
+    while r.deliver() {}
+    assert!(r.recorded(&group).is_empty(), "{what}");
+    assert_eq!(r.queued.len(), if copy { 2 } else { 1 }, "{what}");
+    assert!(!r.is_caught_up(), "{what}");
+    r.unlisted = false;
+    r.settle(400, &what);
+    r.has_all(&group, &sent, &what);
+    assert!(r.is_caught_up(), "{what}");
+    assert_eq!(r.told("processing_failed"), 1, "{what}");
+    assert_eq!(r.told("application_gap"), 0, "{what}");
+}
+
+/// One entry of the journal doesn't decode, of three groups that each have an
+/// unfinished step. It fails alone and is told of: the other groups have all
+/// their messages in order, and later ones arrive, after another restart too.
+#[test]
+fn a_damaged_step_stops_no_other_group() {
+    for step in ["message", "commit", "own commit"] {
+        for (damage, copy) in [
+            ("result = X'00'", true),
+            ("result = X'00'", false),
+            ("result = X'00', context = X'00'", false),
+            ("context = X'00'", true),
+            ("context = X'00'", false),
+        ] {
+            damaged_step(step, damage, copy);
+        }
+    }
+}
+
+fn damaged_step(step: &str, damage: &str, copy: bool) {
+    let what = format!("{step}, {damage}, copy {copy}");
+    let mut r = Relayed::new();
+    let mut groups = [(); 3].map(|()| r.w.another_group());
+    let mut sent: [Vec<String>; 3] = Default::default();
+    r.fails = Fails::Writes;
+    let mut copies = Vec::new();
+    for (n, group) in groups.iter_mut().enumerate() {
+        let id = ["old-0", "old-1", "old-2"][n];
+        let old = match step {
+            "message" => r.w.message_in(group, id),
+            "commit" => r.w.commit_in(group, id),
+            _ => r.own_commit(group),
+        };
+        sent[n].push(msg_id_of(&old).to_owned());
+        copies.push(old.clone());
+        if step != "own commit" {
+            r.send(old);
+        }
+    }
+    while r.deliver() {}
+    assert_eq!(r.w.node.journal_pending().unwrap().len(), 3, "{what}");
+    r.fails = Fails::Nothing;
+    r.queued = if copy { copies } else { Vec::new() };
+    let id = b64(groups[1].group_id());
+    r.damages_journal(&format!(
+        "UPDATE agentconnect_journal SET {damage} WHERE key LIKE '%/{}'",
+        sent[1][0]
+    ));
+    r.restart();
+    for msg_ids in [["new-0", "new-1", "new-2"], ["new-3", "new-4", "new-5"]] {
+        for (n, group) in groups.iter_mut().enumerate() {
+            let new = r.w.message_in(group, msg_ids[n]);
+            sent[n].push(msg_id_of(&new).to_owned());
+            r.send(new);
+        }
+        r.settle(5, &what);
+        assert!(r.is_caught_up(), "{what}");
+        r.restart();
+    }
+    r.settle(5, &what);
+    r.has_all(&groups[0], &sent[0], &what);
+    r.has_all(&groups[2], &sent[2], &what);
+    // As after any commit that fails alone, what follows is from an epoch ahead.
+    let recorded = if step == "message" { 3 } else { 1 };
+    assert_eq!(r.recorded(&groups[1]), sent[1][..recorded], "{what}");
+    assert!(r.w.node.journal_pending().unwrap().is_empty(), "{what}");
+    // The human hears once which group lost a step, and only a lost change
+    // puts it out of sync.
+    let changed = step != "message" || damage.starts_with("result = X'00', context");
+    let told = "SELECT group_id FROM events WHERE type = ";
+    let ids = |rows: bool| vec![vec![SqlValue::Text(id.clone())]; usize::from(rows)];
+    assert_eq!(
+        r.w.rows(&format!("{told}'message_failed'")),
+        ids(true),
+        "{what}"
+    );
+    assert_eq!(
+        r.w.rows(&format!("{told}'out_of_sync'")),
+        ids(changed),
+        "{what}"
+    );
+    assert_eq!(r.told("processing_failed"), 0, "{what}");
+}
+
+/// A damaged entry of a join loses nothing: that the core joined the group is
+/// all it said.
+#[test]
+fn a_join_whose_entry_is_damaged_is_finished() {
+    let mut r = Relayed::new();
+    let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let welcome = r.joins(&mut group, "w-1", false);
+    r.fails = Fails::Writes;
+    r.send(welcome);
+    while r.deliver() {}
+    r.fails = Fails::Nothing;
+    r.queued.clear();
+    r.damages_journal("UPDATE agentconnect_journal SET result = X'00'");
+    r.restart();
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.send(new);
+    r.settle(5, "damaged");
+    r.has_all(&group, &sent, "damaged");
+    assert_eq!(r.told("message_failed"), 0);
+}
+
+/// The context of a join's entry is damaged, so it can't be finished: the group
+/// is shown all the same, out of sync.
+#[test]
+fn a_join_whose_context_is_damaged_is_shown() {
+    let mut r = Relayed::new();
+    let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let welcome = r.joins(&mut group, "w-1", false);
+    r.fails = Fails::Writes;
+    r.send(welcome);
+    while r.deliver() {}
+    r.fails = Fails::Nothing;
+    r.queued.clear();
+    r.damages_journal("UPDATE agentconnect_journal SET context = X'00'");
+    r.restart();
+    r.settle(5, "damaged");
+    assert_eq!(r.status(&group).as_deref(), Some("active"));
+    assert_eq!(r.told("out_of_sync"), 1);
+    assert_eq!(r.w.node.journal_pending().unwrap(), []);
+}
+
+/// A damaged entry that names no group the node has: the others go on, and the
+/// human hears once that a step is lost and which groups it may be of.
+#[test]
+fn a_damaged_step_of_no_known_group_names_those_it_may_be_of() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    let other = r.w.another_group();
+    let left = r.w.another_group();
+    let gone = b64(left.group_id());
+    let sql = format!("UPDATE groups SET status = 'left' WHERE group_id = '{gone}'");
+    let node = &r.w.node;
+    node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+    r.damages_journal(
+        "INSERT INTO agentconnect_journal (scope, key, group_id, hash, at, result) \
+         VALUES (X'00', 'unread', X'00', 'h', 0, X'00')",
+    );
+    r.restart();
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.send(new);
+    r.settle(5, "damaged");
+    r.restart();
+    r.settle(5, "again");
+    r.has_all(&group, &sent, "damaged");
+    assert_eq!(r.w.node.journal_pending().unwrap(), []);
+    let rows =
+        r.w.rows("SELECT data, event_id FROM events WHERE type = 'message_failed'");
+    let [row] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    let [SqlValue::Text(data), SqlValue::Text(id)] = row.as_slice() else {
+        panic!("{row:?}");
+    };
+    let node = &r.w.node;
+    let agents = node.tx(|tx| crate::store::events::agent_visible(tx, id));
+    assert!(!agents.unwrap(), "some groups may be hidden from the agent");
+    let data: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(data["reason"], "step_unreadable");
+    let groups = data["groups"].as_array().unwrap();
+    for id in [&group, &other].map(|g| b64(g.group_id())) {
+        assert!(groups.contains(&json!(id)), "{data}");
+    }
+    assert!(!groups.contains(&json!(gone)), "{data}");
+}
+
+/// A row that isn't one of the journal's at all can't be read, and the others
+/// not either: every group waits, though the database works.
+#[test]
+fn a_row_that_cant_be_read_holds_every_group() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.damages_journal(
+        "INSERT INTO agentconnect_journal (scope, key, group_id, hash, at, result) \
+         VALUES (X'00', 'unread', X'00', X'00', 0, X'00')",
+    );
+    r.restart();
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.send(new);
+    r.settle_for(600);
+    assert_eq!(r.recorded(&group), [""; 0]);
+    assert_eq!(r.told("processing_failed"), 1);
+    r.damages_journal("DELETE FROM agentconnect_journal WHERE key = 'unread'");
+    r.settle(400, "without it");
+    r.has_all(&group, &sent, "without it");
+}
+
+/// While a damaged step can't be recorded as failed, only its group waits.
+#[test]
+fn a_damaged_step_that_cant_be_recorded_holds_its_own_group() {
+    let mut r = Relayed::new();
+    let mut groups = [(); 2].map(|()| r.w.another_group());
+    let old = r.w.commit_in(&mut groups[0], "old");
+    r.fails = Fails::Writes;
+    r.send(old.clone());
+    while r.deliver() {}
+    r.queued.clear();
+    r.fails = Fails::Nothing;
+    r.damages_journal("UPDATE agentconnect_journal SET result = X'00'");
+    r.unreadable = Some((b64(groups[0].group_id()), true));
+    r.restart();
+    let held = r.w.message_in(&mut groups[0], "new-0");
+    let taken = r.w.message_in(&mut groups[1], "new-1");
+    let sent = ids(&[&taken]);
+    r.send(held);
+    r.send(taken);
+    r.settle_for(5);
+    r.has_all(&groups[1], &sent, "failing");
+    assert_eq!(r.recorded(&groups[0]), [""; 0]);
+    assert_eq!(r.told("out_of_sync"), 0);
+    r.unreadable = None;
+    r.settle(200, "healed");
+    // As after any commit that fails alone, what follows is from an epoch ahead.
+    assert_eq!(r.recorded(&groups[0]), ids(&[&old]));
+    assert_eq!(r.told("out_of_sync"), 1);
+}
+
+/// While the pending entries can't be read, the node tries again with growing
+/// pauses, and the human hears of it once.
+#[test]
+fn a_list_that_is_never_read_is_told_once_and_tried_with_pauses() {
+    let mut r = Relayed::new();
+    let mut groups = [r.w.another_group(), r.w.another_group()];
+    let mut sent = Vec::new();
+    r.unlisted = true;
+    r.restart();
+    for (i, group) in groups.iter_mut().enumerate() {
+        let frame = r.w.message_in(group, &format!("m-{i}"));
+        sent.push(ids(&[&frame]));
+        r.send(frame);
+    }
+    let before = r.connections;
+    let until = r.w.timer.now() + Duration::from_hours(6);
+    while r.w.timer.now() < until {
+        while r.deliver() {}
+        r.second();
+    }
+    let tried = r.connections - before;
+    assert!((2..360).contains(&tried), "{tried} connections in 6 hours");
+    assert_eq!(r.queued.len(), 2);
+    assert_eq!(r.told("processing_failed"), 1);
+    r.unlisted = false;
+    r.settle(1000, "read again");
+    for (group, sent) in groups.iter().zip(&sent) {
+        r.has_all(group, sent, "read again");
+    }
+    assert!(r.is_caught_up());
+    // The next one is told of again.
+    r.unlisted = true;
+    r.connect();
+    assert_eq!(r.told("processing_failed"), 2);
+}
+
+/// While the entries can't be read, and on the connection that was refused
+/// something for it, every group waits: the node isn't caught up, no own commit
+/// is confirmed, and a kept message isn't tried. Only that message's own try is
+/// exempt afterwards, not another copy of it.
+#[test]
+fn every_group_waits_while_the_entries_cant_be_read() {
+    let mut r = Relayed::new();
+    let mut groups = [(); 2].map(|()| r.w.another_group());
+    let ids = groups.each_ref().map(|group| b64(group.group_id()));
+    r.damaged.insert(ids[0].clone());
+    let kept = r.w.message_in(&mut groups[0], "kept");
+    r.send(kept.clone());
+    while r.deliver() {}
+    let node = &r.w.node;
+    let on = node.link.connections();
+    assert!(node.next_kept_try().is_some());
+    assert!(!node.group_waits(&ids[1]));
+    r.unlisted = true;
+    r.connect();
+    r.unlisted = false;
+    r.w.timer.advance(Duration::from_secs(600));
+    let node = &r.w.node;
+    let waits = |what: &str| {
+        assert!(node.outage_waits(), "{what}");
+        assert!(ids.iter().all(|id| node.group_waits(id)), "{what}");
+        assert_eq!(node.next_kept_try(), None, "{what}");
+        assert_eq!(node.kept_due(), None, "{what}");
+    };
+    waits("unread");
+    let outage = &node.outage;
+    let (_, key) = subject(&kept).unwrap();
+    outage.state().trying = Some(key.clone());
+    assert!(outage.refuses_all(&key, on), "not even a kept one's try");
+    outage.state().unread = false;
+    outage.state().all_closed = Some(on + 1);
+    waits("refused on this connection");
+    assert!(!outage.refuses_all(&key, on), "the kept one's own try");
+    assert!(outage.refuses_all(&key, on + 1), "another copy of it");
+    assert!(outage.refuses_all("another", on));
+    assert!(!outage.refuses_all("another", on + 2));
+    outage.state().kept.clear();
+    outage.state().groups.clear();
+    assert!(node.outage_waits(), "though nothing is kept");
+    outage.state().all_closed = None;
+    assert!(!node.outage_waits());
+}
+
+/// A message of a new connection can be in hand before that one's replay: it
+/// is refused as well, and comes again once the entries were read.
+#[test]
+fn what_a_new_connection_delivers_before_its_replay_waits_too() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.unlisted = true;
+    r.restart();
+    r.unlisted = false;
+    let frame = r.w.message_in(&mut group, "m-1");
+    let sent = ids(&[&frame]);
+    r.send(frame);
+    r.acks = Box::new(r.w.node.link.connects_for_test());
+    (r.delivered, r.drained) = (0, false);
+    assert!(r.deliver());
+    r.w.asked();
+    r.take(&json!({"t": crate::inbound::REPLAY_JOURNAL}));
+    assert_eq!(r.recorded(&group), [""; 0]);
+    assert!(!r.is_caught_up());
+    r.settle(400, "after the replay");
+    r.has_all(&group, &sent, "after the replay");
+    assert!(r.is_caught_up());
+}
+
 /// A Welcome that only the node still has waits behind a message. That one
 /// gets as far as the core, and the node reconnects: its replay fails, and
 /// still goes before the Welcome.
@@ -2166,6 +2618,21 @@ fn nothing_is_lost_in(round: usize) {
                 told.lossy = true;
             }
         }
+        if r.unlisted {
+            // A step that the core did and the runtime couldn't finish is one
+            // of the runtime's from here on: it can fail again and again while
+            // a later Welcome of its group, still to be opened, doesn't. After
+            // the 8th try the Welcome may go first, and the step's message is
+            // lost. That is the case `lossy` stands for, so a loss is allowed
+            // in the groups with such a step, and in no other. It must be told
+            // all the same.
+            for entry in r.w.node.journal_pending().unwrap() {
+                let mut groups = groups.iter_mut();
+                if let Some(told) = groups.find(|t| t.group.group_id() == entry.group_id) {
+                    told.lossy = true;
+                }
+            }
+        }
         if let Some((.., welcome)) = late.last_mut().filter(|_| lies && dice.one_in(4)) {
             let other = usize::try_from(dice.below(3)).unwrap();
             welcome["env"]["group_id"] = json!(names[other]);
@@ -2186,6 +2653,7 @@ fn nothing_is_lost_in(round: usize) {
     r.unreadable = None;
     r.unknown = None;
     r.one_read = None;
+    r.unlisted = false;
     let bad = usize::try_from(dice.below(3)).unwrap();
     let how = dice.below(3);
     groups[bad].lossy |= how == 2;
@@ -2202,8 +2670,14 @@ fn nothing_is_lost_in(round: usize) {
             r.is_up_to_date(&told.group, &what);
         }
     }
-    if how == 2 && groups[bad].member && !delayed(&bad) {
-        // Only its messages fail: its Welcome got past them.
+    let copied = !r.unwelcomed.contains(&b64(groups[bad].group.group_id()));
+    if how == 2 && groups[bad].member && !delayed(&bad) && copied {
+        // Only its messages fail: its Welcome got past them. A group is left
+        // out here if the relay lost its copy of one of its Welcomes. The core
+        // had joined by then, so the join is a step in the journal, and the
+        // steps of a group are finished strictly in order: it waits for the
+        // one that fails, until the database works. The checks below, once it
+        // does, are for this group too.
         let group = &groups[bad].group;
         let sql = format!(
             "SELECT 1 FROM groups WHERE group_id = '{}' AND status = 'active' AND NOT out_of_sync",
@@ -2280,7 +2754,13 @@ fn step_of(
             }
         }
         8 if dice.one_in(3) => r.connect(),
-        8 if dice.one_in(3) => r.restart(),
+        8 if dice.one_in(3) => {
+            if dice.one_in(2) {
+                r.loses_copies();
+            }
+            r.restart();
+        }
+        8 if dice.one_in(3) => r.unlisted = !r.unlisted,
         8 if dice.one_in(3) => {
             r.one_read = Some(usize::try_from(dice.below(12)).unwrap());
         }

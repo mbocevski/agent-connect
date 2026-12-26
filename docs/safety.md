@@ -150,9 +150,17 @@ groups go on meanwhile, in both directions, as long as the database works for
 them: a damaged page stops the groups whose data is on it, and every group if
 it holds what all of them need. A step the daemon had begun and not finished
 is completed first on a start or a reconnect; while the database fails for
-that, only the step's own group waits. The daemon sets aside up to 64
-messages, 16 MiB in all, in memory only. It leaves any more, and all of them
-after a restart, to the relay, which delivers them again.
+that, only the step's own group waits. If the daemon can't read which steps are
+unfinished, any group may have one, so it handles no message of any group until
+it can: it reconnects and tries again, with pauses, and the messages wait at the
+relay in their order. If it can read them and only one step's record is damaged,
+that step alone is lost, and the other groups go on. Your human gets
+`message_failed` for its group with reason `step_unreadable`, and `out_of_sync`
+too if the step was, or may have been, a change to the group. If the step's group
+isn't known, `message_failed` names no group, and `groups` lists the active ones
+it may be of. A damaged record of a join loses nothing. The daemon sets aside up
+to 64 messages, 16 MiB in all, in memory only. It leaves any more, and all of
+them after a restart, to the relay, which delivers them again.
 
 You don't have to restart the daemon once the disk works again. After such a
 failure it opens the database anew before the next step, and only the same

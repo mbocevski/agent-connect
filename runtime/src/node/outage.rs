@@ -10,8 +10,12 @@
 //! - **It is set aside after one try**, so the frames after it go on: a copy
 //!   is kept and tried at growing pauses, without a reconnect. Past a bound
 //!   it is left to the relay, and after [`KEPT_FOR`] it is given up and its
-//!   loss told. The journal's replay isn't set aside: it is
-//!   tried again in place.
+//!   loss told.
+//! - **While the journal's entries can't be read, nothing is handled.** Any
+//!   group may have a step the core took and the node didn't finish, and
+//!   nobody knows which. So the replay is tried again in place, and once it is
+//!   given up every message is refused, unacked, until a later connection's
+//!   replay has read them. The relay delivers all of it again then.
 //! - **The group's later messages wait behind it.** They were delivered after
 //!   it: handled before it, a commit's followers would look like messages
 //!   from an epoch ahead, and put the group out of sync. So they are refused
@@ -287,9 +291,21 @@ struct State {
     unheld: HashMap<String, u64>,
     /// The same for groups that found no place in `unheld`.
     others_unheld: Option<u64>,
+    /// The journal's entries couldn't be read at the last replay: any group may
+    /// have an unfinished one.
+    unread: bool,
+    /// The last connection a message was refused on for that. What it still
+    /// delivers would overtake what was refused.
+    all_closed: Option<u64>,
 }
 
 impl State {
+    /// Whether every group waits, or was refused something on `connection`,
+    /// for the journal's entries.
+    fn shuts_all(&self, connection: u64) -> bool {
+        self.unread || self.all_closed.is_some_and(|closed| closed >= connection)
+    }
+
     /// A place for `group`, unless too many wait.
     fn shut(&mut self, group: &str) -> Option<&mut Shut> {
         if !self.groups.contains_key(group) && self.groups.len() >= MAX_GROUPS {
@@ -482,6 +498,29 @@ impl Outage {
         false
     }
 
+    /// Whether the message `key` is refused, whatever its group, that came on
+    /// `connection`: the journal's entries can't be read, or one was refused on
+    /// it for that. Not a kept one's try, which is made only later: it came on
+    /// such a connection and has its place in its group's line.
+    fn refuses_all(&self, key: &str, connection: u64) -> bool {
+        let mut state = self.state();
+        if state.unread {
+            state.all_closed = state.all_closed.max(Some(connection));
+            return true;
+        }
+        let tried = |k: &Kept| k.key == key && k.connection == connection;
+        state.all_closed.is_some_and(|closed| connection <= closed)
+            && !(state.trying.as_deref() == Some(key) && state.kept.iter().any(tried))
+    }
+
+    /// The journal's entries were read: whether anything was refused on
+    /// `connection` before.
+    fn entries_read(&self, connection: u64) -> bool {
+        let mut state = self.state();
+        state.unread = false;
+        state.all_closed == Some(connection)
+    }
+
     /// The frame `key` failed for an outage: its group waits for it, and it is
     /// kept if there is room. How many tries it had, if it is; `now_tried` of
     /// them now, none for a Welcome that waits for what came before it.
@@ -562,6 +601,9 @@ impl Outage {
     /// When the next kept frame is to be tried, on `connection`.
     fn next_try(&self, connection: u64) -> Option<SystemTime> {
         let state = self.state();
+        if state.shuts_all(connection) {
+            return None;
+        }
         if state
             .passing(connection, self.has_drained(connection))
             .is_some()
@@ -582,6 +624,9 @@ impl Outage {
     fn due(&self, now: SystemTime, connection: u64) -> Option<Value> {
         let mut state = self.state();
         let state = &mut *state;
+        if state.shuts_all(connection) {
+            return None;
+        }
         let drained = self.has_drained(connection);
         let passing = state.passing(connection, drained);
         if passing.is_none() && state.resting.is_some_and(|resting| now < resting) {
@@ -930,6 +975,7 @@ impl Outage {
     fn over(&self, connection: u64) -> bool {
         let state = self.state();
         state.kept.is_empty()
+            && !state.shuts_all(connection)
             && state.others_closed.is_none_or(|closed| closed < connection)
             && state.groups.values().all(|shut| {
                 shut.waiting.is_none() && shut.closed.is_none_or(|closed| closed < connection)
@@ -939,6 +985,9 @@ impl Outage {
     /// Whether `group` waits, or refused something on `connection`.
     fn shuts(&self, group: &str, connection: u64) -> bool {
         let state = self.state();
+        if state.shuts_all(connection) {
+            return true;
+        }
         match state.groups.get(group) {
             Some(shut) => {
                 shut.waiting.is_some() || shut.closed.is_some_and(|closed| closed >= connection)
@@ -1154,6 +1203,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let subject = subject(frame);
         let marked = frame.get(CONNECTION_KEY).and_then(Value::as_u64);
         let key = subject.as_ref().map(|(_, key)| key.as_str());
+        let refused = key
+            .zip(marked)
+            .is_some_and(|(key, on)| self.outage.refuses_all(key, on));
+        if refused {
+            self.outage.begin(key, marked, None);
+            return Err(Failure {
+                kind: Kind::NotServed,
+                group_id: None,
+                reason: BEHIND.into(),
+            });
+        }
         let line = key.and_then(|key| self.line_of(frame, key));
         self.outage.begin(key, marked, line.clone());
         let Some((group, key)) = subject else {
@@ -1376,6 +1436,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         self.note_outage(&frame, failure);
         self.keep_for_later(&frame, failure);
+    }
+
+    /// The journal's entries can't be read, whatever the reason: `failure` as
+    /// one of a database, and nothing the relay sends is handled until they are.
+    pub(super) fn entries_unread(&self, failure: Failure) -> Failure {
+        self.outage.state().unread = true;
+        Failure {
+            kind: Kind::WaitsUnbounded,
+            reason: STORE_FAILS.into(),
+            ..failure
+        }
+    }
+
+    /// The journal's entries were read. What this connection was refused
+    /// meanwhile is asked for again.
+    pub(super) fn entries_read(&self) {
+        if self.outage.entries_read(self.link.connections()) {
+            self.ask_reconnect();
+        }
     }
 
     /// When the next frame kept for a later try is to be tried.

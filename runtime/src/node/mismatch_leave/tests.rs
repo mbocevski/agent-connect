@@ -452,6 +452,28 @@ async fn a_state_that_wasnt_erased_goes_unless_joined_again() {
     }
 }
 
+/// A damaged entry of the journal may be a join of the group: nothing is done
+/// with what the core holds of it.
+#[tokio::test]
+async fn a_damaged_entry_may_be_a_join_of_the_group() {
+    let w = World::reported().await;
+    let core = w.core_db();
+    let took = || {
+        let left = w.node.in_left_group(&w.id, |_, _| Ok(()));
+        !matches!(left.unwrap(), Left::JoinedAgain)
+    };
+    assert!(took());
+    core.execute_batch(
+        "INSERT INTO agentconnect_journal (scope, key, group_id, hash, at, result) \
+         VALUES (X'00', 'k', X'00', 'h', 0, X'00')",
+    )
+    .unwrap();
+    assert!(!took());
+    core.execute_batch("DELETE FROM agentconnect_journal WHERE key = 'k'")
+        .unwrap();
+    assert!(took());
+}
+
 /// A first try leaves the state to a leave under way, as a later one does.
 #[tokio::test]
 async fn no_try_erases_the_state_of_a_leave_under_way() {
