@@ -7,7 +7,7 @@
 //! is only the `Storage` seam (in memory), as the browser's is.
 //!
 //! The recording is of version 4 and stays so. What later versions added
-//! ([`ADDED`]) is checked here and left out before a file is compared.
+//! ([`ADDED`], [`OWNER_CHECKS_MARKER`]) is checked here and left out before a file is compared.
 
 use std::path::Path;
 
@@ -17,7 +17,7 @@ use agentconnect_runtime::platform::{
     MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
 use agentconnect_runtime::store::sas;
-use agentconnect_runtime::store::schema::{self, SCHEMA, SCHEMA_VERSION};
+use agentconnect_runtime::store::schema::{self, OWNER_CHECKS_MARKER, SCHEMA, SCHEMA_VERSION};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -67,7 +67,10 @@ fn state<S: Storage>(db: &S, fresh: &[Value]) -> Value {
     for row in &master {
         let name = row[1].as_str().unwrap();
         if row[0] == "table" && !name.starts_with("sqlite_") {
-            let found = query(db, &format!("SELECT * FROM {name} ORDER BY rowid"));
+            let mut found = query(db, &format!("SELECT * FROM {name} ORDER BY rowid"));
+            if name == "kv" {
+                found.retain(|r| r[0] != OWNER_CHECKS_MARKER.0);
+            }
             if !found.is_empty() {
                 rows.insert(name.to_owned(), json!(found));
             }
@@ -382,4 +385,65 @@ fn a_version_5_file_keeps_its_held_commitments_on_open() {
         .remove(0);
     assert_eq!((held.instance.as_str(), held.at), ("i", 7));
     assert_eq!((held.commitment, held.names), (vec![1, 2], false));
+}
+
+/// A file from before owner checks were kept to one domain and key may hold a
+/// vouch for another one: opening it drops the vouches, once, and keeps the
+/// negative results and the rollback marks.
+#[test]
+fn an_older_files_vouches_are_dropped_once() {
+    let rows = "SELECT name, hw_issued_at, last_vouched_at, last_negative_at, last_negative, \
+                latest_at, latest, seen_at FROM listings_seen ORDER BY name";
+    let see = |db: &MemoryStorage, name: &str, vouched: Option<i64>, negative: Option<&str>| {
+        let at = |v: Option<i64>| v.map_or(SqlValue::Null, SqlValue::Integer);
+        let latest = negative.unwrap_or("vouches");
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO listings_seen (directory, name, hw_issued_at, last_vouched_at, \
+                 last_negative_at, last_negative, latest_at, latest, seen_at) \
+                 VALUES ('d', ?, 5, ?, ?, ?, 8, ?, 9)",
+                &[
+                    SqlValue::Text(name.into()),
+                    at(vouched),
+                    at(negative.map(|_| 8)),
+                    negative.map_or(SqlValue::Null, |n| SqlValue::Text(n.into())),
+                    SqlValue::Text(latest.into()),
+                ],
+            )
+        })
+        .unwrap();
+    };
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM kv WHERE key = ?",
+            &[SqlValue::Text(OWNER_CHECKS_MARKER.0.into())],
+        )
+    })
+    .unwrap();
+    see(&db, "a", Some(8), None);
+    see(&db, "b", Some(7), Some("revoked"));
+    schema::prepare(&db).unwrap();
+    let kept = [
+        json!(["a", 5, null, null, null, null, null, 9]),
+        json!(["b", 5, null, 8, "revoked", null, null, 9]),
+    ];
+    assert_eq!(json!(query(&db, rows)), json!(kept));
+
+    see(&db, "c", Some(8), None);
+    schema::prepare(&db).unwrap();
+    assert_eq!(
+        query(&db, rows)[2],
+        vec![
+            json!("c"),
+            json!(5),
+            json!(8),
+            json!(null),
+            json!(null),
+            json!(8),
+            json!("vouches"),
+            json!(9)
+        ]
+    );
 }

@@ -351,7 +351,10 @@ used. The domain's web server learns that someone is about to knock, and
 from which address, so `agentconnect knock` asks first (the default answer
 is `knock.domain_check`); `--no-domain-check` skips it and the owner shows
 as not checked. The organization in the card is shown only next to a
-verified domain.
+verified domain: one that vouched for the listing's key at the last check, or
+within 24 hours before it if the domain can't be reached now. What a check
+found counts only for the domain and key it was made for. When a listing
+names another domain or passes to another key, it starts unverified.
 
 **Claiming your own owner domain.** A knock can carry an owner domain of
 yours, so that the listing owner's `owner_domain` rule can approve it once

@@ -230,6 +230,10 @@ def test_knock_declined_names_no_domain_when_the_listing_dropped_it(fake: Fake) 
     ("owner", "line"),
     [
         ({"state": "failed", "fetch": "unreachable"}, "could not fetch example.com"),
+        (
+            {"state": "verified", "fetch": "timeout"},
+            "example.com: verified within the last day; could not fetch it now",
+        ),
         ({"state": "failed"}, "example.com does not vouch for this key"),
         ({"state": "revoked"}, "example.com: revoked this key"),
         ({"state": "stale"}, "example.com: vouched before, not at the last check"),
