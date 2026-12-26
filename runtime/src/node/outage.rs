@@ -68,13 +68,14 @@ use crate::envelope;
 use crate::errors::ApiError;
 use crate::expire::WELCOME_WAITING;
 use crate::inbound::{
-    Failure, Kind, MAX_TRANSIENT_RETRIES, REPLAY_GROUP, REPLAY_REFUSED, STORE_FAILS,
+    Failure, FrameFailing, Kind, MAX_TRANSIENT_RETRIES, REPLAY_GROUP, REPLAY_REFUSED, STORE_FAILS,
 };
-use crate::platform::{Timer, Transport};
+use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::receive::{Dispatching, text};
 use crate::relay::CONNECTION_KEY;
 use crate::retention::MAILBOX_TTL_SECS;
 use crate::store::kv;
+use crate::store::membership::REJOINED;
 use crate::welcome;
 
 /// Why a message waits behind an earlier one of its group.
@@ -105,6 +106,9 @@ const LATER_PAUSE: Duration = Duration::from_mins(1);
 /// In the frame that replays a group's entries: whether one can't be finished
 /// for another reason than a database that fails.
 const UNFINISHED: &str = "unfinished";
+
+/// After the epoch of a rejoin ([`REJOINED`]): its loss was told.
+const LOSS_TOLD: &str = " told";
 
 /// How long a frame is kept: as long as the relay keeps a message. Nothing is
 /// expected to come later than that ([`crate::retention::HOP_MEMORY_SECS`]).
@@ -292,6 +296,9 @@ struct State {
     /// The groups whose Welcome passed a message that failed, and what tells
     /// of what the join loses, if it loses anything.
     passed: HashMap<String, Option<Value>>,
+    /// The groups this instance rejoined, with [`rejoin_of`] each, as last read
+    /// from the store ([`Node::load_rejoins`]).
+    rejoined: HashMap<String, (u64, bool)>,
     /// The groups a join may come for whose messages found no room to be held
     /// ([`crate::welcome::Parked`]), with the connection of the last one.
     unheld: HashMap<String, u64>,
@@ -453,6 +460,8 @@ impl State {
 #[derive(Default)]
 pub(super) struct Outage {
     state: Mutex<State>,
+    /// [`State::rejoined`] is what the store has.
+    rejoins_read: AtomicBool,
     /// The connection a frame last failed on for an outage.
     connection: Mutex<Option<u64>>,
     /// The connection whose drain was handled to its end last.
@@ -469,6 +478,12 @@ pub(super) struct Outage {
 }
 
 impl Outage {
+    /// A rejoin, or that its loss was told, is being recorded: it is read again
+    /// before the next frame.
+    pub(super) fn rejoins_changed(&self) {
+        self.rejoins_read.store(false, Ordering::SeqCst);
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1063,6 +1078,56 @@ fn marker(env: &Value, lost: &str) -> Value {
         "epoch": env["epoch"], "lost": lost})
 }
 
+fn rejoined_key(group_id: &str) -> String {
+    format!("{REJOINED}/{group_id}")
+}
+
+/// The epoch of an instance's last rejoin, and whether the human was told that
+/// messages from before it are lost; `None` for what doesn't read.
+fn rejoin_of(kept: &str) -> Option<(u64, bool)> {
+    let (epoch, told) = match kept.strip_suffix(LOSS_TOLD) {
+        Some(epoch) => (epoch, true),
+        None => (kept, false),
+    };
+    Some((epoch.parse().ok()?, told))
+}
+
+/// The groups this instance rejoined, with [`rejoin_of`] each.
+fn rejoins(tx: &mut dyn Tx) -> Result<HashMap<String, (u64, bool)>, StorageError> {
+    let kept = tx.query(
+        "SELECT key, value FROM kv WHERE key GLOB ?",
+        &[SqlValue::Text(rejoined_key("*"))],
+    )?;
+    let mut rejoins = HashMap::new();
+    for row in kept {
+        let (Some(SqlValue::Text(key)), Some(SqlValue::Text(value))) = (row.first(), row.get(1))
+        else {
+            continue;
+        };
+        if let (Some(group), Some(rejoin)) = (key.strip_prefix(&rejoined_key("")), rejoin_of(value))
+        {
+            rejoins.insert(group.to_owned(), rejoin);
+        }
+    }
+    Ok(rejoins)
+}
+
+/// This instance rejoined `group_id` in `epoch`, noted with the join.
+pub(super) fn note_rejoin(tx: &mut dyn Tx, group_id: &str, epoch: i64) -> Result<(), StorageError> {
+    kv::set(tx, &rejoined_key(group_id), &epoch.to_string())
+}
+
+/// The human is told that messages from before the rejoin of `group_id` are
+/// lost.
+pub(super) fn rejoin_loss_told(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    let kept = kv::get(tx, &rejoined_key(group_id))?;
+    // One that doesn't read counts as none, and must not end a join.
+    match kept.as_deref().and_then(rejoin_of) {
+        Some((epoch, _)) => kv::set(tx, &rejoined_key(group_id), &format!("{epoch}{LOSS_TOLD}")),
+        None => Ok(()),
+    }
+}
+
 /// What a frame is of: its group, if it is a message of one or tells of one's
 /// lost messages, and a key of its own. `None` for a frame that is no
 /// delivery, or that names nothing.
@@ -1609,6 +1674,63 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 }
             }
             self.outage_settled(&frame);
+        }
+    }
+
+    /// Whether the message `frame`, which failed for a database, is from before
+    /// this instance's rejoin of its group: the new membership can't read it,
+    /// however often it is tried. It is acked then, and holds nothing up. The
+    /// human is told of the loss, unless that was done or the message is
+    /// recorded. It waits as before while the loss can't be recorded, and if it
+    /// is journalled, or that can't be read: the replay records it.
+    pub(super) fn lost_to_a_rejoin(&self, frame: &Value) -> bool {
+        let Some((group, _)) = group_message(frame) else {
+            return false;
+        };
+        let lost = self.lose_to_a_rejoin(group, &frame["env"]);
+        let lost = lost.unwrap_or(false);
+        if lost {
+            self.send_ack(&envelope::msg_id(&frame["env"]));
+        }
+        lost
+    }
+
+    fn lose_to_a_rejoin(&self, group: &str, env: &Value) -> Result<bool, Failure> {
+        let Some((joined, told)) = self.outage.state().rejoined.get(group).copied() else {
+            return Ok(false);
+        };
+        let sent = env.get("epoch").and_then(Value::as_u64);
+        if sent.is_none_or(|sent| sent >= joined) || self.journal_entry(env)?.is_some() {
+            return Ok(false);
+        }
+        let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
+        let recorded = self.tx(|tx| crate::store::inbox::state(tx, &sender, &msg_id));
+        // One that can't be looked up may be lost, so it is told of.
+        let lost = !matches!(recorded, Ok(Some(_)));
+        if lost && !told && text(env, "kind") == Some("application") {
+            // The rejoin's own: a message told of after an earlier one may come
+            // again, and its event would be no new one.
+            let cause = format!("{REJOINED}/{group}/{joined}");
+            self.transact(None, |t| {
+                let data = crate::receive::gap(env);
+                t.emit(Some(group), "application_gap", Some(&cause), &data)?;
+                t.stored(|tx| rejoin_loss_told(tx, group))
+            })?;
+            self.outage.rejoins_changed();
+        }
+        Ok(true)
+    }
+
+    /// Reads which groups this instance rejoined, if that may have changed or
+    /// couldn't be read before. It is read ahead of a message: while one
+    /// fails, it may be that nothing can be read.
+    pub(super) fn load_rejoins(&self) {
+        if self.outage.rejoins_read.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        match self.tx(|tx| rejoins(tx)) {
+            Ok(rejoined) => self.outage.state().rejoined = rejoined,
+            Err(_) => self.outage.rejoins_changed(),
         }
     }
 

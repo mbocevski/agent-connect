@@ -28,8 +28,8 @@ use super::{Databases, Node};
 use crate::emit::Recording;
 use crate::emit::Scope;
 use crate::envelope;
-use crate::groups::GroupError;
 use crate::groups::rejoin::{self, Before};
+use crate::groups::{GroupError, MemberHost};
 use crate::inbound::{Failure, Kind};
 use crate::joins::malformed::Unread;
 use crate::journal::{self, Step, step};
@@ -234,7 +234,16 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T
         self.t.stored(|tx| f(tx))
     }
     fn emit(&self, group_id: Option<&str>, kind: &str, data: &Json) -> Result<(), Failure> {
-        self.t.emit(group_id, kind, None, data)
+        self.t.emit(group_id, kind, None, data)?;
+        // The one a join tells of: what it loses.
+        match group_id {
+            Some(group_id) if kind == "application_gap" => {
+                self.t.node.outage.rejoins_changed();
+                self.t
+                    .stored(|tx| super::outage::rejoin_loss_told(tx, group_id))
+            }
+            _ => Ok(()),
+        }
     }
     fn rejoined(&self, group_id: &str, meta: &GroupMeta) -> Result<Before, Failure> {
         self.groups(group_id, |host| {
@@ -242,9 +251,13 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinTx for NodeJoinTx<'_, '_, T
         })
     }
     fn tell_rejoined(&self, group_id: &str, before: &Before, inviter: &str) -> Result<(), Failure> {
-        self.groups(group_id, |host| {
-            run_to_end(rejoin::tell_rejoined(host, group_id, before, inviter))
-        })
+        let epoch = self.groups(group_id, |host| {
+            let told = run_to_end(rejoin::tell_rejoined(host, group_id, before, inviter))?;
+            Some(told.and_then(|()| MemberHost::epoch(host, group_id)))
+        })?;
+        self.t.node.outage.rejoins_changed();
+        self.t
+            .stored(|tx| super::outage::note_rejoin(tx, group_id, epoch))
     }
     fn tell_roles_held(&self, group_id: &str) -> Result<(), Failure> {
         self.groups(group_id, |host| {
