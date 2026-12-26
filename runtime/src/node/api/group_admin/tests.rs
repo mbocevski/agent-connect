@@ -758,3 +758,30 @@ async fn a_change_behind_an_unanswered_commit_says_that_it_waits() {
         );
     }
 }
+
+/// Removing instances of somebody who isn't in the group is refused, and
+/// nothing is queued.
+#[tokio::test]
+async fn instances_of_a_non_member_cant_be_removed() {
+    let (_dir, node, group) = node();
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let before = outbox_commits(&node);
+    let refused = node
+        .remove_member(
+            &human,
+            &group,
+            "ac:v0:nobody",
+            &body(&json!({"instances": ["0101010101010101"]})),
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            refused.status,
+            refused.code.as_str(),
+            refused.message.as_str()
+        ),
+        (404, "not_found", "no such member")
+    );
+    assert_eq!(outbox_commits(&node), before);
+}

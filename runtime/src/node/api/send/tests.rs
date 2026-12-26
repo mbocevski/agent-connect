@@ -299,3 +299,46 @@ async fn a_stale_groups_answer_says_so_unless_the_message_goes_at_once() {
     assert_eq!(humans["status"], "queued");
     assert!(humans.get("stale").is_none(), "{humans}");
 }
+
+/// A send the queue refuses answers the refusal, not a queued id: here the
+/// tier's budget for the day is used up.
+#[tokio::test]
+async fn a_send_over_the_days_budget_answers_the_refusal() {
+    use crate::budget::DAY_SECS;
+    use crate::store::budgets::{self, Item};
+
+    let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+    let limit = crate::tier::restricted_limits(None).unwrap()["endpoint_sends_per_day"];
+    let spent = Item {
+        key: format!("sends/{group}"),
+        amount: limit,
+        limit,
+    };
+    let day = node.now_secs().div_euclid(DAY_SECS);
+    node.databases()
+        .unwrap()
+        .store()
+        .transaction(|tx| {
+            tx.execute("UPDATE groups SET tier = 1", &[])?;
+            budgets::take(tx, &[spent], day)
+        })
+        .unwrap();
+    let rows = || {
+        node.tx(|tx| tx.query("SELECT 1 FROM outbox", &[]))
+            .unwrap()
+            .len()
+    };
+    let before = rows();
+    let refused = node
+        .send_message(
+            &Caller::Restricted,
+            &group,
+            &Json::from(&json!({"text": "hello"})),
+        )
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (429, "rate_limited")
+    );
+    assert_eq!(rows(), before, "nothing queued");
+}
