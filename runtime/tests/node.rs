@@ -2828,13 +2828,14 @@ async fn an_entry_that_fails_for_good_fails_alone_and_the_replay_goes_on() {
     node.stop().await;
 }
 
-/// A failure that may pass stops the replay at its entry, which stays
-/// pending and is counted for the worker (`stopped_at`); once the store is
-/// back, the next replay finishes it and its count goes. An entry whose
-/// handlings ran out fails alone unreplayed.
+/// An entry that fails for a reason that may pass is set aside: it stays
+/// pending, counted once, and neither the replay nor the next one of a new
+/// connection stops at it. Once nothing keeps it, the replay of a node started
+/// again finishes it and its count goes. An entry whose handlings ran out fails
+/// alone unreplayed.
 #[tokio::test]
-async fn a_transient_failure_stops_the_replay_and_an_exhausted_entry_fails_alone() {
-    use agentconnect_runtime::inbound::{Attempts as _, Frames, Kind, MAX_ENTRY_ATTEMPTS};
+async fn a_transient_failure_sets_its_entry_aside_and_an_exhausted_entry_fails_alone() {
+    use agentconnect_runtime::inbound::{Attempts as _, Frames, MAX_ENTRY_ATTEMPTS};
     use agentconnect_runtime::platform::Storage as _;
     use agentconnect_runtime::receive::Dispatching;
 
@@ -2845,16 +2846,15 @@ async fn a_transient_failure_stops_the_replay_and_an_exhausted_entry_fails_alone
     peer.journal_message(&node, "m-later", true);
     let key = pending_keys(&node).remove(0);
     exec(&node, "ALTER TABLE audit RENAME TO audit_away");
-    let stopped = node.replay_journal().await.unwrap_err();
-    assert_eq!(stopped.kind, Kind::Transient, "{stopped:?}");
-    assert_eq!(pending_keys(&node), vec![key.clone()], "it stays pending");
-    assert_eq!(
-        Frames::stopped_at(&node).map(|e| e.key),
-        Some(key.clone()),
-        "the worker counts it"
-    );
-    assert_eq!(node.count(&key).unwrap(), 1, "counted once");
+    for _ in 0..2 {
+        node.replay_journal().await.unwrap();
+        assert_eq!(pending_keys(&node), vec![key.clone()], "it stays pending");
+        assert_eq!(node.count(&key).unwrap(), 1, "counted once");
+    }
+    assert!(Frames::next_try(&node).is_some(), "it is tried apart");
     exec(&node, "ALTER TABLE audit_away RENAME TO audit");
+    node.stop().await;
+    let node = open(&config(dir.path(), Some("ws://127.0.0.1:9")), &keys, &clock).unwrap();
     node.replay_journal().await.unwrap();
     assert_eq!(pending_keys(&node), Vec::<String>::new());
     assert!(inbox_state(&node, "m-later").is_some());

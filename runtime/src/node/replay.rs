@@ -20,11 +20,11 @@
 //! - An entry whose message fails for a reason that would repeat fails
 //!   alone ([`Node::fail_message`]) and is consumed, so the others go on.
 //!
-//! A replay that stops (a failure that may pass, or one nothing on the node
-//! serves yet) leaves the entry it stopped at for the worker
-//! ([`crate::inbound::Frames::stopped_at`]), which counts it with the
-//! counter the replay shares. A database that fails for an entry stops only
-//! the entries of its group, which are tried again apart.
+//! An entry that can't be finished (a failure that may pass, a database that
+//! fails, or what nothing on the node serves yet) stops only the entries of its
+//! group. They are tried again apart, and that replay leaves the entry it
+//! stopped at for the worker ([`crate::inbound::Frames::stopped_at`]), which
+//! counts it with the counter the replay shares.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -62,8 +62,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// the inbound worker's counting. If it stops, the entry it stopped at
     /// is kept for the worker.
     ///
-    /// A database that fails for one group's entry stops only the entries of
-    /// that group: they are kept to be tried again apart
+    /// An entry that can't be finished, whatever the reason, stops only the
+    /// entries of its group: they are kept to be tried again apart
     /// ([`Node::replay_group`]), and the group's messages wait for them. The
     /// refused joins, which are of no group, are kept apart in the same way.
     pub(super) async fn replay(&self) -> Result<(), Failure> {
@@ -314,7 +314,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Drop for Healed<'_, T, M> {
 struct Replaying<'a, T: Transport + 'static, M: Timer + 'static> {
     node: &'a Node<T, M>,
     only: Option<&'a str>,
-    /// The groups whose entries stay, as the database fails for one of them.
+    /// The groups whose entries stay, as one of them can't be finished.
     left: Mutex<HashSet<String>>,
 }
 
@@ -336,13 +336,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Replaying<'_, T, M>
         };
         let mut entries = entries?;
         entries.retain(|entry| b64(&entry.group_id) == group);
+        if !self.node.counts_try(group) {
+            // Tried again so soon, it isn't given up the sooner: the count is
+            // only read if this handling has one already.
+            let mut counted = super::lock(&self.node.inbound.counted);
+            counted.extend(entries.iter().map(|entry| (entry.key.clone(), 0)));
+        }
         Ok(entries)
     }
 
     /// Kept to be tried again apart, unless this is that try: its frame is
     /// kept already.
     fn set_aside(&self, entry: &JournalEntry, failure: &Failure) -> bool {
-        if self.only.is_some() || !failure.store_fails() {
+        if self.only.is_some() {
             return false;
         }
         let group = b64(&entry.group_id);
@@ -352,7 +358,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Replaying<'_, T, M>
     }
 
     fn passes_over(&self, entry: &JournalEntry) -> bool {
-        self.left().contains(&b64(&entry.group_id))
+        let group = b64(&entry.group_id);
+        self.left().contains(&group) || self.only.is_none() && self.node.replayed_apart(&group)
     }
 
     fn key(&self, entry: &JournalEntry) -> String {
@@ -375,6 +382,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Replaying<'_, T, M>
         Box::pin(async move {
             #[cfg(test)]
             let _healed = self.node.damages(entry).then(|| Healed(self.node));
+            #[cfg(test)]
+            if let Some(failure) = self.node.unfinished(entry) {
+                return Err(failure);
+            }
             let outages = self.node.outages();
             let finished = self.node.finish_entry(entry, step).await;
             finished.map_err(|failure| self.node.judged(outages, failure))

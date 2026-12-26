@@ -276,10 +276,16 @@ pub trait Frames {
     /// ([`Kind::NotServed`]), which waits for a later connection.
     fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()>;
 
-    /// The frame waits for a database that can't work, and is seen to for
-    /// now: kept for a later try, or left for the relay to deliver again, so
+    /// The frame waits for a database that can't work, or is
+    /// [tried apart](Self::tried_apart), and is seen to for now: kept for a later try, or left for the relay to deliver again, so
     /// that the frames after it go on. `false`: it is tried again in place.
     fn set_aside(&self, frame: &Self::Frame, failure: &Failure) -> bool;
+
+    /// Whether `frame` is set aside whatever it fails with: a step of the
+    /// node's own, which holds up its group alone.
+    fn tried_apart(&self, _frame: &Self::Frame) -> bool {
+        false
+    }
 
     /// When the next frame set aside is to be tried, if one is kept.
     fn next_try(&self) -> Option<SystemTime>;
@@ -697,7 +703,8 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
                 .as_ref()
                 .map(|e| self.frames.entry_key(e))
                 .or_else(|| key.clone());
-            if failure.not_served() {
+            let apart = self.frames.tried_apart(frame);
+            if failure.not_served() && !apart {
                 // Nothing on the node serves it now: tried once, never
                 // counted, given up for a later connection, and the frames
                 // after it go on.
@@ -705,19 +712,23 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
                 self.frames.gave_up(&failure).await;
                 break;
             }
-            if failure.waits_unbounded() {
+            let uncounted = failure.waits_unbounded() || failure.not_served();
+            if uncounted {
                 // Never counted: it says nothing about the message.
                 self.uncount(failing.as_deref());
             }
-            if failure.store_fails() && self.frames.set_aside(frame, &failure) {
+            let spent = || !uncounted && self.count(failing.as_deref()) >= MAX_ENTRY_ATTEMPTS;
+            if (failure.store_fails() || apart && !spent())
+                && self.frames.set_aside(frame, &failure)
+            {
                 break;
             }
-            if attempt < MAX_TRANSIENT_RETRIES && failure.transient() {
+            if attempt < MAX_TRANSIENT_RETRIES && failure.transient() && !apart {
                 let until = self.clock.now() + self.backoff.next_duration();
                 self.timer.sleep_until(until).await;
                 continue;
             }
-            if !failure.waits_unbounded() && self.count(failing.as_deref()) >= MAX_ENTRY_ATTEMPTS {
+            if spent() {
                 // Tried on every reconnect and restart, and it never
                 // passed: it fails alone now.
                 match stopped {
@@ -736,6 +747,10 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
                         }
                     }
                 }
+            }
+            // Not even its failure could be recorded.
+            if apart && self.frames.set_aside(frame, &failure) {
+                break;
             }
             // Given up for now: unacked, the relay redelivers it after the
             // reconnect this asks for.

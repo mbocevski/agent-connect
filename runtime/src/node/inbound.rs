@@ -776,6 +776,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
         self.keep_for_later(frame, failure)
     }
 
+    fn tried_apart(&self, frame: &Value) -> bool {
+        frame.get("t").and_then(Value::as_str) == Some(crate::inbound::REPLAY_GROUP)
+    }
+
     fn next_try(&self) -> Option<std::time::SystemTime> {
         self.next_kept_try()
     }
