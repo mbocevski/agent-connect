@@ -57,6 +57,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Ok(_) => match self.keys().delete(&format!("join/{invite_id}")) {
                 // No secret can be kept under a name the keystore refuses.
                 Ok(_) | Err(KeyStoreError::Name) => true,
+                // Asked again: the note stays until it is.
+                Err(KeyStoreError::Unwritten) => {
+                    tracing::info!("unstarted_secret_not_deleted_yet");
+                    false
+                }
                 Err(KeyStoreError::Backend(_)) => {
                     // Never the invite: it says which join it was.
                     tracing::warn!(error = "KeyStoreError", "unstarted_secret_not_deleted");

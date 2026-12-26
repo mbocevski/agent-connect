@@ -25,7 +25,7 @@ use crate::groups::{
     Delay, GroupError, InviteHost, InviteRevokeHost, LeaveTimeoutHost as _, RevokeFailure, Revoked,
 };
 use crate::inbound::Failure;
-use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
+use crate::platform::{KeyStoreError, Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::relay::RelayError;
 use crate::silent;
@@ -183,9 +183,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let deleted = self
             .delete_ended(name)
             .map_err(|f| GroupError::Failed(f.reason))?;
-        if deleted.is_ok() {
+        let Err(why) = deleted else {
             return Ok(());
-        }
+        };
         self.stored(|tx| {
             let text = kv::get(tx, KEPT_SECRETS)?.unwrap_or_default();
             let text = if text.is_empty() { "[]" } else { text.as_str() };
@@ -197,7 +197,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let list = Json::Array(names.into_iter().map(Json::String).collect());
             kv::set(tx, KEPT_SECRETS, &pyjson::dumps(&list))
         })?;
-        tracing::warn!(error = "KeyStoreError", "secret_kept");
+        // A later pass that finds it still there does warn.
+        if why == KeyStoreError::Unwritten {
+            tracing::info!("secret_kept_until_written");
+        } else {
+            tracing::warn!(error = "KeyStoreError", "secret_kept");
+        }
         Ok(())
     }
 
@@ -356,9 +361,7 @@ pub(super) mod tests {
     use super::*;
     use crate::node::groups::GroupsHost;
     use crate::node::test_support::{node, node_on, node_on_keys, open_at};
-    use crate::platform::{
-        KeyStore, KeyStoreError, ManualTimer, MemoryKeyStore, NativeTransport, SqlValue,
-    };
+    use crate::platform::{KeyStore, ManualTimer, MemoryKeyStore, NativeTransport, SqlValue};
 
     /// A keystore whose deletions fail while `failing` is set, as a locked
     /// one's do.
@@ -366,6 +369,8 @@ pub(super) mod tests {
     struct Locked {
         keys: MemoryKeyStore,
         failing: AtomicBool,
+        /// Then as one that writes behind and hasn't yet.
+        behind: AtomicBool,
     }
 
     impl KeyStore for Locked {
@@ -380,9 +385,46 @@ pub(super) mod tests {
         }
         fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
             if self.failing.load(Ordering::SeqCst) {
-                return Err(KeyStoreError::Backend("locked".into()));
+                return Err(if self.behind.load(Ordering::SeqCst) {
+                    KeyStoreError::Unwritten
+                } else {
+                    KeyStoreError::Backend("locked".into())
+                });
             }
             self.keys.delete(name)
+        }
+    }
+
+    /// A keystore that fails is a warning; one that hasn't written a deletion
+    /// yet is none, until a later pass finds the secret still there. Either
+    /// way the secret stays on the list.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_a_deletion_that_failed_is_a_warning() {
+        for (behind, first) in [(false, "secret_kept"), (true, "secret_kept_until_written")] {
+            let keys = Arc::new(Locked::default());
+            keys.failing.store(true, Ordering::SeqCst);
+            keys.behind.store(behind, Ordering::SeqCst);
+            let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+            let (_dir, node, _) = node_on_keys(
+                Arc::clone(&clock),
+                Arc::new(ManualTimer::new(clock)),
+                Arc::clone(&keys) as Arc<dyn KeyStore>,
+            );
+            let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&records);
+            let _guard = tracing::subscriber::set_default(crate::log::Collector::new(
+                tracing::Level::INFO,
+                move |r| sink.lock().unwrap().push((r.level, r.event)),
+            ));
+            node.forget_secret("invite/one").unwrap();
+            assert_eq!(kept(&node).unwrap(), r#"["invite/one"]"#);
+            let level = if behind {
+                tracing::Level::INFO
+            } else {
+                tracing::Level::WARN
+            };
+            let said = std::mem::take(&mut *records.lock().unwrap());
+            assert_eq!(said, [(level, first.to_owned())]);
         }
     }
 
