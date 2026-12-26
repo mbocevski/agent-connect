@@ -20,16 +20,16 @@
 //!   opened: closing any handle of ours to it would drop the locks that
 //!   `SQLite` holds on it for the whole process.
 //! - **Wrong content is an error.** A damaged page that continues a long value
-//!   is read as zeros, without one ([`check`]).
+//!   is read as zeros, without one ([`crate::read_check`]).
 //! - **Nothing is written** until the old connection is gone: it may still
 //!   hold a transaction that couldn't be rolled back, and its lock.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, OpenFlags};
 
-use crate::provider::{DbKey, StoreFaults, check_key, drop_cached_pages, set_key};
+use crate::provider::{DbKey, StoreFaults, check_key, set_key};
 use crate::{Error, Result};
 
 /// What to open a store's database again with. It holds the key for as long
@@ -134,46 +134,6 @@ impl Reopen {
     }
 }
 
-/// Whether what was read on `conn` can be relied on. A page that can't be
-/// decrypted comes as zeros. `SQLite` notices that for a page of a table or an
-/// index, but not for one that continues a long value: the value is wrong in
-/// part, and no call fails. `SQLCipher` remembers the error and only shows it
-/// when it next reads or writes a page. So the schema's pages are read here,
-/// which are cached until then.
-///
-/// Call it with no statement being read, and
-///
-/// - before the commit of a transaction that changed something, so that it is
-///   undone if this fails. Its commit may say nothing: `SQLite` counts a row
-///   that is set to what it already is, but writes no page for it. Page 1 stays
-///   cached in a transaction, so the schema must need more than that one, as
-///   those of both databases do (their tests fail otherwise).
-///   With a rollback journal and an undone step in it, that isn't possible
-///   yet: the store then writes a page itself, on which the commit fails.
-/// - after any other transaction, and after a read outside one.
-///
-/// Another connection's lock isn't an error, so a read goes unlooked at while
-/// another program holds the file. Any other is noted in `faults`.
-///
-/// # Errors
-///
-/// The connection has broken: nothing read on it since the last check counts.
-pub fn check(conn: &Connection, faults: &StoreFaults) -> rusqlite::Result<()> {
-    let read = drop_cached_pages(conn)
-        .and_then(|()| conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())));
-    match read {
-        Err(e)
-            if matches!(
-                e.sqlite_error_code(),
-                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-            ) =>
-        {
-            Ok(())
-        }
-        read => read.inspect_err(|e| faults.note(e)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::FileExt as _;
@@ -182,6 +142,7 @@ mod tests {
     use crate::Rng;
     use crate::provider::sealed::Backend as _;
     use crate::provider::{JournalRow, SqliteStore, Trouble};
+    use crate::read_check::check;
 
     fn key(label: &str) -> DbKey {
         DbKey::generate(&Rng::for_test(label)).unwrap()
@@ -190,6 +151,38 @@ mod tests {
     fn overwrite(path: &Path, at: u64, bytes: &[u8]) {
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.write_all_at(bytes, at).unwrap();
+    }
+
+    type Open = fn(&Path, &DbKey) -> Result<SqliteStore>;
+
+    /// Natively, and as in a browser: by name in a VFS, with a rollback
+    /// journal.
+    const OPENS: [Open; 2] = [
+        |path, key| SqliteStore::open(path, key),
+        |path, key| SqliteStore::open_in("unix", path.to_str().unwrap(), key, &NoCopies),
+    ];
+
+    /// A VFS's files for a store that needs no migration.
+    struct NoCopies;
+
+    impl crate::provider::VfsFiles for NoCopies {
+        fn has_content(&self, name: &str) -> Result<bool> {
+            Ok(std::fs::metadata(name).is_ok_and(|m| m.len() > 0))
+        }
+        fn copy(&self, _: &str, _: &str) -> Result<()> {
+            Err(Error::Internal("a copy of a store that is up to date"))
+        }
+        fn remove(&self, _: &str) -> Result<()> {
+            Err(Error::Internal("a copy to remove"))
+        }
+    }
+
+    /// The file as it was, without what a store before left beside it.
+    fn put_back(path: &Path, bytes: &[u8]) {
+        for beside in ["sqlite3-journal", "sqlite3-wal", "sqlite3-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(beside));
+        }
+        std::fs::write(path, bytes).unwrap();
     }
 
     fn put(store: &SqliteStore, value: &[u8]) -> Result<()> {
@@ -337,11 +330,17 @@ mod tests {
     /// in it or not. What the caller is told is what is in the file after.
     #[test]
     fn beside_a_damaged_page_the_caller_is_told_what_was_saved() {
+        for open in OPENS {
+            beside_a_damaged_page_the_caller_is_told_what_was_saved_opened_by(open);
+        }
+    }
+
+    fn beside_a_damaged_page_the_caller_is_told_what_was_saved_opened_by(open: Open) {
         const PAGE: usize = 4096;
         let dir = tempfile::tempdir().unwrap();
         let (path, k) = (dir.path().join("mls.sqlite3"), key("told"));
         let long = vec![b'v'; 18000];
-        let store = SqliteStore::open(&path, &k).unwrap();
+        let store = open(&path, &k).unwrap();
         store.put_record(b"k", Some(&long)).unwrap();
         drop(store);
         let bytes = std::fs::read(&path).unwrap();
@@ -358,8 +357,8 @@ mod tests {
                     let right = &bytes[page * PAGE..(page + 1) * PAGE];
                     let mut wrong = right.to_vec();
                     wrong[100..164].fill(0x5a);
-                    std::fs::write(&path, &bytes).unwrap();
-                    let store = SqliteStore::open(&path, &k).unwrap();
+                    put_back(&path, &bytes);
+                    let store = open(&path, &k).unwrap();
                     drop_cached(&store);
                     let mut seen = false;
                     let done = crate::journal::Tx::begin(&store).and_then(|tx| {
@@ -384,7 +383,7 @@ mod tests {
                     if now[page * PAGE..(page + 1) * PAGE] == wrong[..] {
                         overwrite(&path, (page * PAGE) as u64, right);
                     }
-                    let store = SqliteStore::open(&path, &k).unwrap();
+                    let store = open(&path, &k).unwrap();
                     let there = store.get_record(b"other").unwrap().is_some();
                     assert_eq!(there, done.is_ok(), "{at}");
                     assert!(store.get_record(b"undone").unwrap().is_none(), "{at}");
@@ -399,11 +398,17 @@ mod tests {
     /// is written, so the commit says nothing of one that was read wrong.
     #[test]
     fn a_wrong_read_beside_an_unchanged_write_is_an_error() {
+        for open in OPENS {
+            a_wrong_read_beside_an_unchanged_write_is_an_error_opened_by(open);
+        }
+    }
+
+    fn a_wrong_read_beside_an_unchanged_write_is_an_error_opened_by(open: Open) {
         const PAGE: usize = 4096;
         let dir = tempfile::tempdir().unwrap();
         let (path, k) = (dir.path().join("mls.sqlite3"), key("unchanged"));
         let long = vec![b'v'; 18000];
-        let store = SqliteStore::open(&path, &k).unwrap();
+        let store = open(&path, &k).unwrap();
         store.put_record(b"k", Some(&long)).unwrap();
         store.put_record(b"other", Some(b"same")).unwrap();
         drop(store);
@@ -411,9 +416,9 @@ mod tests {
         let mut wrong = 0;
         for page in 1..bytes.len() / PAGE {
             for (write_first, undo) in [(true, false), (false, false), (true, true)] {
-                std::fs::write(&path, &bytes).unwrap();
+                put_back(&path, &bytes);
                 overwrite(&path, (page * PAGE + 100) as u64, &[0x5a; 64]);
-                let Ok(store) = SqliteStore::open(&path, &k) else {
+                let Ok(store) = open(&path, &k) else {
                     continue;
                 };
                 let mut seen = false;
@@ -446,6 +451,12 @@ mod tests {
     /// drops an entry whose context it doesn't know.
     #[test]
     fn nothing_is_read_wrong() {
+        for open in OPENS {
+            nothing_is_read_wrong_opened_by(open);
+        }
+    }
+
+    fn nothing_is_read_wrong_opened_by(open: Open) {
         type Read = fn(&SqliteStore) -> Result<Vec<Vec<u8>>>;
 
         const PAGE: usize = 4096;
@@ -461,7 +472,7 @@ mod tests {
             result: Some(vec![b'r'; 3000 * n]),
             context: Some(vec![b'c'; 2500 * n]),
         };
-        let store = SqliteStore::open(&path, &k).unwrap();
+        let store = open(&path, &k).unwrap();
         let tx = crate::journal::Tx::begin(&store).unwrap();
         for n in 1..=3 {
             store.journal_put(&row(n)).unwrap();
@@ -498,7 +509,7 @@ mod tests {
         let mut refused = [0; 3];
         for page in 1..bytes.len() / PAGE {
             for damage in [vec![0x5a; 64], vec![0; PAGE]] {
-                std::fs::write(&path, &bytes).unwrap();
+                put_back(&path, &bytes);
                 overwrite(
                     &path,
                     (page * PAGE + (PAGE - damage.len()) / 2) as u64,
@@ -506,7 +517,7 @@ mod tests {
                 );
                 for (which, (name, read)) in reads.iter().enumerate() {
                     for in_transaction in [false, true] {
-                        let Ok(store) = SqliteStore::open(&path, &k) else {
+                        let Ok(store) = open(&path, &k) else {
                             continue;
                         };
                         let before = store.faults().unwrap().outages();

@@ -20,5 +20,8 @@ cargo build --locked -p agentconnect-runtime-wasm --target "$target" --features 
 rm -rf "$web"
 wasm-bindgen --target web --out-dir "$web" "$out/$target/debug/agentconnect_runtime_wasm.wasm"
 uv run --frozen --all-packages --group browser playwright install chromium firefox webkit
-AC_WASM_WEB="$(realpath "$web")" uv run --frozen --all-packages --group browser \
+# The browsers' profiles, and with them the members' databases, are in RAM: a
+# first opening flushes often, which takes many seconds on a busy disk.
+AC_WASM_WEB="$(realpath "$web")" scripts/ram-tmp.sh \
+	uv run --frozen --all-packages --group browser \
 	pytest -q -n 3 --dist loadgroup harness/browser/tests "$@"

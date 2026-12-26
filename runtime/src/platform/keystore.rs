@@ -16,6 +16,11 @@ pub enum KeyStoreError {
     /// name's, never the store's state.
     #[error("keystore: invalid secret name")]
     Name,
+    /// The secret is forgotten, but its record is still stored: a keystore
+    /// that writes behind says so of a deletion it has only begun. No fault,
+    /// unless it says so again later.
+    #[error("keystore: the deletion isn't written yet")]
+    Unwritten,
 }
 
 /// Whether `name` is a secret name a keystore takes
@@ -87,8 +92,9 @@ pub trait KeyStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`KeyStoreError::Backend`], also of a keystore that writes behind while
-    /// an ended invite's or join's secret is still stored: it is asked again.
+    /// [`KeyStoreError::Backend`]; [`KeyStoreError::Unwritten`] of a keystore
+    /// that writes behind, while an ended invite's or join's secret is still
+    /// stored: it is asked again.
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError>;
 
     /// Wait until every change made before this call is durable. The runtime

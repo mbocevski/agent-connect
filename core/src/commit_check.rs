@@ -80,7 +80,7 @@ pub enum CommitFailed {
 }
 
 /// Ends the outermost transaction open on `conn` with `commit`. In a store
-/// that asks ([`StoreFaults::ask_after_commits`]), a transaction that wrote
+/// that asks ([`StoreFaults::set_lone`]), a transaction that wrote
 /// since `changes` was [`Connection::total_changes`] is marked first, and if
 /// its commit fails the database is asked for the mark. What fails is noted.
 ///
@@ -97,7 +97,7 @@ pub fn commit(
         faults.note(&e);
         CommitFailed::Undone(e)
     };
-    let mark = (faults.asks() && conn.total_changes() != changes)
+    let mark = (faults.lone() && conn.total_changes() != changes)
         .then(|| Mark::write(conn))
         .transpose()
         .map_err(undone)?;

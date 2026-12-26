@@ -325,9 +325,10 @@ impl Databases {
                 if all.ended() != [true, true] {
                     tracing::error!("store_outcome_unknown");
                 }
-                stop.send_replace(true);
                 all.store().faults().end();
                 all.core_faults.end();
+                // Last: who waits for it finds both ended.
+                stop.send_replace(true);
             });
         }
     }

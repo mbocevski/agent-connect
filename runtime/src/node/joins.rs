@@ -123,7 +123,7 @@ pub(super) fn invite_object<T: Transport + 'static, M: Timer + 'static>(
     let Some(secret) = node.keys().get(&name).map_err(|e| match e {
         // A name the keystore refuses is the code's, never its state's.
         KeyStoreError::Name => GroupError::Failed("keystore".into()),
-        KeyStoreError::Backend(_) => GroupError::Locked,
+        KeyStoreError::Backend(_) | KeyStoreError::Unwritten => GroupError::Locked,
     })?
     else {
         return Ok(None);

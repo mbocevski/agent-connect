@@ -329,10 +329,12 @@ contract.
     that wasn't can be repeated. If the database can't be read either,
     nobody can tell. The caller then hears `interrupted`, both databases
     take no further transaction, and the node's workers end; the host has to
-    watch for it (`Node::outcome_unknown`), stop the node and open it again,
-    since nothing tells the person that the node has ended. A commit that fails in a native
+    open the node again. A commit that fails in a native
     database is undone as long as the process runs, so those write no such
-    number. The
+    number. What a browser's database gives is checked as natively, since a
+    damaged page can be read as zeros without an error, but a connection
+    that has broken isn't replaced in place: the node ends, as after an
+    unknown outcome. The
     databases open through the host's gate, after the randomness check
     runs again. Part of a member's state gone (a database, or the database
     key while its files remain) is lost state, refused before anything is
@@ -362,6 +364,29 @@ contract.
     each start goes through. A worker is ended at that write, right after
     it and at the deletion in the browser tests. The module exports nothing
     that opens a node yet.
+    A module that panicked or whose node ended is never used again. A panic
+    aborts only the call or task it is in, and the next one would go on with
+    the memory it left. So the first panic, or the node's own end, ends the
+    module (`end`): no call through a handle is answered, no task takes
+    another step, and the worker tells the page why in one fixed word. The
+    page's script (`js/supervisor.js`) ends the worker and starts another,
+    which opens the node from what is stored. A call under way fails as
+    `interrupted`, since nobody knows whether it was carried out, and is
+    never made again by the script. Each start in a row waits longer, and
+    after five the script gives up, or at once if another try changes nothing
+    (lost state, another version's databases, refused settings). It then
+    gives the application the reason and what helps, and starts again when
+    the person asks, without the page being loaded anew. It deletes nothing.
+    The browser ends a worker that hangs too, and frees its lock and files
+    only then; the new worker waits for both, so two never have the
+    databases, and neither do two tabs. A wait that gets no answer ends too:
+    the script gives a node 90 s to open, then tells the reason `held`.
+    WebKit may not end a loop that never leaves the module: that worker then
+    keeps the databases, and a processor busy, until the whole browser is
+    closed. No other opens
+    them meanwhile, and the help for `held` names the way out. This was seen
+    in Playwright's WebKit 27.2. Safari itself wasn't tried; WebKit's bug
+    328618 reports the same of Safari 27.0.1.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.

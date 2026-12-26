@@ -46,6 +46,10 @@ pub enum HostError {
     /// The node refused.
     #[error(transparent)]
     Node(#[from] agentconnect_runtime::node::NodeError),
+    /// Another worker or tab owns the member's storage, or holds its files
+    /// while it goes away.
+    #[error("{0}")]
+    Held(String),
     /// The storage refused (see [`BrowserDataDir`]).
     #[error(transparent)]
     Storage(#[from] agentconnect_runtime::platform::StorageError),

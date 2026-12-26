@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use agentconnect_core::commit_check::{COMMIT, COMMIT_SAVED, COMMIT_UNREADABLE};
 use agentconnect_core::encoding::b64_decode;
+use agentconnect_core::provider::Trouble;
 use serde_json::json;
 
 use super::Caller;
@@ -267,9 +268,9 @@ async fn a_listed_peers_owner_domain_that_doesnt_read_isnt_shown_as_none() {
 fn asking() -> (tempfile::TempDir, Arc<Native>, String) {
     let (dir, node, group) = node();
     let databases = node.databases().unwrap();
-    databases.store().faults().ask_after_commits();
+    databases.store().faults().set_lone();
     let core = databases.client().lock().unwrap().store_faults();
-    core.ask_after_commits();
+    core.set_lone();
     (dir, Arc::new(node), group)
 }
 
@@ -396,6 +397,42 @@ async fn a_core_step_of_unknown_outcome_ends_the_node() {
     );
 }
 
+/// Whoever waits for a node to end by itself hears what was wrong with the
+/// database, of either, and nothing when its host stopped it. The wait keeps
+/// nothing of the node.
+#[tokio::test]
+async fn a_node_that_ends_by_itself_says_why() {
+    const FULL: i32 = 13;
+    for (in_core, code, why) in [(false, FULL, Trouble::Full), (true, IOERR, Trouble::Io)] {
+        let (_dir, node, group) = asking();
+        let ended = node.ended_by_itself();
+        let databases = node.databases().unwrap();
+        let faults = if in_core {
+            databases.core_faults.clone()
+        } else {
+            databases.store().faults().clone()
+        };
+        faults.fail(COMMIT_UNREADABLE, code);
+        if in_core {
+            let client = databases.client().lock().unwrap();
+            let group = b64_decode(&group, "group id").unwrap();
+            let mut held = client.load_group(&group).unwrap().unwrap();
+            held.update(&client).unwrap_err();
+        } else {
+            databases
+                .store()
+                .transaction(|tx| tx.execute("DELETE FROM groups", &[]).map(|_| ()))
+                .unwrap_err();
+        }
+        assert_eq!(ended.await, Some(why), "in the core: {in_core}");
+    }
+    let (_dir, node, _group) = asking();
+    let ended = node.ended_by_itself();
+    node.stop().await;
+    drop(node);
+    assert_eq!(ended.await, None);
+}
+
 /// A group whose creation nobody can tell was saved keeps its core state:
 /// the node opened again finds both, or neither, never a group without keys.
 #[tokio::test]
@@ -440,7 +477,7 @@ async fn a_native_node_goes_on_after_a_failed_commit() {
     let databases = node.databases().unwrap();
     let core = databases.client().lock().unwrap().store_faults();
     let store = databases.store().faults().clone();
-    assert!(!core.asks() && !store.asks());
+    assert!(!core.lone() && !store.lone());
     let send = || {
         let body = Json::from(&json!({"body": {"text": "hi"}}));
         node.send_message(&Caller::Agent, &group, &body)

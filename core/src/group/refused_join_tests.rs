@@ -658,7 +658,7 @@ fn a_refusal_nobody_knows_to_be_saved_isnt_told_as_one() {
     let mut w = world();
     let again = w.invite_b();
     let refuse = |b: &Client<SqliteStore>, fault| {
-        b.store_faults().ask_after_commits();
+        b.store_faults().set_lone();
         b.store_faults().fail(fault, IOERR);
         let e = join_as(b, &again, &w.known(), None, &[]).unwrap_err();
         b.store_faults().heal();

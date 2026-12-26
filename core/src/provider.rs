@@ -167,9 +167,8 @@ pub(crate) mod sealed {
     pub struct SqliteMls {
         pub(crate) conn: rusqlite::Connection,
         pub(crate) faults: super::StoreFaults,
-        /// Whether what is read is checked ([`crate::reopen::check`]): in a
-        /// database that can be opened again.
-        #[cfg_attr(not(unix), allow(dead_code))]
+        /// Whether what is read is checked ([`crate::read_check::check`]): in
+        /// a database file, however it was opened.
         pub(crate) checks: bool,
     }
 
@@ -320,9 +319,8 @@ struct Faults {
     /// Test-only: the calls that fail.
     injected: Mutex<Option<Injected>>,
     armed: AtomicBool,
-    /// Whether the store asks after a commit that failed
-    /// ([`StoreFaults::ask_after_commits`]).
-    asks: AtomicBool,
+    /// Whether the store is a browser's ([`StoreFaults::set_lone`]).
+    lone: AtomicBool,
     /// Whether it takes no further transaction ([`StoreFaults::end`]).
     ended: AtomicBool,
     /// What to run then ([`StoreFaults::on_end`]).
@@ -414,10 +412,14 @@ impl StoreFaults {
             let trouble = Trouble::of(e);
             // Once a page couldn't be read or decrypted, `SQLCipher` says the
             // file is damaged, or that it can't be written, whatever is asked.
-            if matches!(trouble, Trouble::Damaged | Trouble::Refused) {
+            let broken = matches!(trouble, Trouble::Damaged | Trouble::Refused);
+            if broken {
                 self.0.broken.store(true, Ordering::SeqCst);
             }
             self.unusable(Some(trouble));
+            if broken && self.lone() {
+                self.end();
+            }
         }
     }
 
@@ -496,23 +498,25 @@ impl StoreFaults {
         }
     }
 
-    /// Has the store ask what became of a commit that failed, as one with a
-    /// rollback journal emptied at each commit must
-    /// ([`crate::commit_check`]). Its opener says so, before
-    /// the first transaction.
-    pub fn ask_after_commits(&self) {
-        self.0.asks.store(true, Ordering::SeqCst);
+    /// The store is a browser's: alone with its file in a VFS, with a
+    /// rollback journal emptied at each commit. So it asks what became of a
+    /// commit that failed ([`crate::commit_check`]), and it ends once its
+    /// connection has broken, as it isn't opened again in place. Its opener
+    /// says so, before the first transaction.
+    pub fn set_lone(&self) {
+        self.0.lone.store(true, Ordering::SeqCst);
     }
 
-    /// Whether the store asks what became of a commit that failed.
+    /// Whether the store is a browser's ([`StoreFaults::set_lone`]).
     #[must_use]
-    pub fn asks(&self) -> bool {
-        self.0.asks.load(Ordering::SeqCst)
+    pub fn lone(&self) -> bool {
+        self.0.lone.load(Ordering::SeqCst)
     }
 
-    /// The store takes no further transaction: nobody can tell whether a
-    /// step was saved, so what is in memory may differ from it until it is
-    /// opened again. Runs [`StoreFaults::on_end`]'s action, once.
+    /// The store takes no further transaction. Nobody can tell whether a step
+    /// was saved, so what is in memory may differ from it; or a browser's
+    /// connection has broken, which gives nothing that can be relied on. Its
+    /// host opens it anew. Runs [`StoreFaults::on_end`]'s action, once.
     pub fn end(&self) {
         if !self.0.ended.swap(true, Ordering::SeqCst)
             && let Some(told) = self.0.on_end.get()
@@ -822,7 +826,7 @@ impl SqliteMls {
     }
 
     /// Notes a failure, and lets nothing out that may have been read wrong
-    /// ([`crate::reopen::check`]): every result of the store's passes here
+    /// ([`crate::read_check::check`]): every result of the store's passes here
     /// before anyone acts on it. In a transaction it is looked at when that
     /// ends ([`sealed::Backend::commit`]), as no result leaves it before.
     fn checked<T>(&self, out: rusqlite::Result<T>) -> rusqlite::Result<T> {
@@ -835,12 +839,10 @@ impl SqliteMls {
 
     /// Fails if the connection has broken without a call having said so.
     /// Nothing is looked at in a transaction, or if it is known.
-    #[cfg_attr(not(unix), allow(clippy::unused_self, clippy::unnecessary_wraps))]
     fn check(&self) -> rusqlite::Result<()> {
-        #[cfg(unix)]
         if self.checks && !self.faults.broken() && self.conn.is_autocommit() && !self.conn.is_busy()
         {
-            crate::reopen::check(&self.conn, &self.faults)?;
+            crate::read_check::check(&self.conn, &self.faults)?;
         }
         Ok(())
     }
@@ -1902,8 +1904,9 @@ impl SqliteStore {
                 // with bytes in it would stop the VFS copying the file.
                 conn.execute_batch("PRAGMA journal_mode = TRUNCATE;")
                     .map_err(storage)?;
-                let store = Self::from_connection(conn)?;
-                store.mls.faults.ask_after_commits();
+                let mut store = Self::from_connection(conn)?;
+                store.mls.faults.set_lone();
+                store.mls.checks = true;
                 Ok(store)
             });
         if migrating {
@@ -2095,7 +2098,7 @@ impl SqliteStore {
     /// The store, asking after a failed commit as the browser's does.
     #[cfg(test)]
     pub(crate) fn asking_for_testing(self) -> Self {
-        self.mls.faults.ask_after_commits();
+        self.mls.faults.set_lone();
         self
     }
 }
@@ -2144,18 +2147,15 @@ impl sealed::Backend for SqliteStore {
         // After a step was undone the cache may give a wrong page 1 until the
         // transaction ends ([`drop_cached_pages`]): a sound file would look
         // damaged.
-        #[cfg(unix)]
         let look_first = changed && !self.rolled_back.get();
         if self.depth.get() == 1 {
-            #[cfg(unix)]
-            if self.reopen.is_some() && look_first {
-                crate::reopen::check(self.conn(), &self.mls.faults).map_err(storage)?;
+            if self.mls.checks && look_first {
+                crate::read_check::check(self.conn(), &self.mls.faults).map_err(storage)?;
             }
             // With an undone step it can't be looked at yet, and once it is
             // committed it is too late to say that it failed. With a page
             // written here the commit itself fails if the connection has broken.
-            #[cfg(unix)]
-            if self.reopen.is_some() && changed && !look_first {
+            if self.mls.checks && changed && !look_first {
                 const KEY: &[u8] = b"ac/commit-writes";
                 self.put_record(KEY, Some(b"1"))?;
                 self.put_record(KEY, None)?;
@@ -3262,6 +3262,23 @@ mod tests {
         assert_eq!(store.get_record(b"k").unwrap().unwrap(), b"1");
         store.begin().unwrap();
         store.commit().unwrap();
+    }
+
+    /// So it is if the look at what was read fails as well.
+    #[test]
+    fn a_store_that_cant_say_isnt_taken_for_one_that_undid() {
+        use super::sealed::Backend as _;
+        use crate::commit_check::COMMIT_UNREADABLE;
+        use crate::read_check::READ_CHECK;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (k, path, files) = (key("cant-say-or-read"), db(&dir), DiskFiles::default());
+        let store = SqliteStore::open_in("unix", name(&path), &k, &files).unwrap();
+        let faults = store.faults().unwrap().clone();
+        let armed = faults.clone();
+        faults.on_end(move || armed.fail(READ_CHECK, rusqlite::ffi::SQLITE_IOERR));
+        let unknown = put_with(&store, COMMIT_UNREADABLE, b"1");
+        assert_eq!(unknown, Err(Error::OutcomeUnknown));
     }
 
     /// Whoever asked is told once that the store ended, and not before.

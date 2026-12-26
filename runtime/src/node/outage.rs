@@ -59,7 +59,7 @@ use serde_json::{Value, json};
 
 use agentconnect_core::encoding::b64;
 use agentconnect_core::journal::JournalEntry;
-use agentconnect_core::provider::StoreFaults;
+use agentconnect_core::provider::{StoreFaults, Trouble};
 
 use super::Node;
 use super::inbound::storage;
@@ -1156,11 +1156,30 @@ fn group_message(frame: &Value) -> Option<(&str, String)> {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// Whether nobody can tell if a step was saved. The node does nothing
-    /// more: its host stops it and opens it again, which reads what is there.
+    /// Whether nobody can tell if a step was saved, or, in a browser, a
+    /// database can't be relied on any more. The node does nothing more: its
+    /// host stops it and opens it again, which reads what is there.
     #[must_use]
     pub fn outcome_unknown(&self) -> bool {
         self.core_faults.ended()
+    }
+
+    /// Waits until the node stops: what was wrong with its databases if it
+    /// ended by itself ([`Node::outcome_unknown`]), and `None` if its host
+    /// stopped it. The host opens one that ended again. It keeps nothing of
+    /// the node.
+    pub fn ended_by_itself(&self) -> impl Future<Output = Option<Trouble>> + use<T, M> {
+        let mut stop = self.stop.subscribe();
+        let core = self.core_faults.clone();
+        let store = self.databases().map(|d| d.store().faults().clone());
+        async move {
+            let _ = stop.wait_for(|stopped| *stopped).await;
+            core.ended().then(|| {
+                core.trouble()
+                    .or_else(|| store.and_then(|faults| faults.trouble()))
+                    .unwrap_or(Trouble::Other)
+            })
+        }
     }
 
     /// Watch what a call that begins now meets.

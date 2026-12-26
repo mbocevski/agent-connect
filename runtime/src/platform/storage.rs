@@ -466,17 +466,17 @@ impl Sql {
         if let Some(reopen) = self.reopen.as_ref().filter(|_| self.faults.broken()) {
             reopen.replace(conn, &self.faults).map_err(backend)?;
         }
-        #[cfg(feature = "native")]
         let changes = conn.total_changes();
         let out = self.run_on(conn, f);
         // A read can have given wrong content without an error. If something
-        // was changed, that was looked at before the commit.
-        #[cfg(feature = "native")]
-        if self.reopen.is_some()
+        // was changed, that was looked at before the commit. That a step may be
+        // saved must be heard, whatever a look says then.
+        if self.checks()
             && !self.faults.broken()
+            && !matches!(out, Err(StorageError::OutcomeUnknown))
             && (out.is_err() || conn.total_changes() == changes)
         {
-            agentconnect_core::reopen::check(conn, &self.faults).map_err(backend)?;
+            agentconnect_core::read_check::check(conn, &self.faults).map_err(backend)?;
         }
         out
     }
@@ -508,9 +508,12 @@ impl Sql {
             return Err(StorageError::Aborted(POISONED.into()));
         }
         let step_undone = sql_tx.step_undone;
-        #[cfg(feature = "native")]
-        if self.reopen.is_some() && conn.total_changes() != changes {
-            agentconnect_core::reopen::check(conn, &self.faults).map_err(backend)?;
+        // In a browser's store an undone step can leave a wrong page 1 in the
+        // cache until the transaction ends: a sound file would look damaged.
+        // The mark its commit writes fails there instead (`commit_check`).
+        let look_first = !(step_undone && self.faults.lone());
+        if self.checks() && look_first && conn.total_changes() != changes {
+            agentconnect_core::read_check::check(conn, &self.faults).map_err(backend)?;
         }
         commit_check::commit(conn, &self.faults, changes, || tx.commit()).map_err(|failed| {
             match failed {
@@ -525,6 +528,17 @@ impl Sql {
     fn failed(&self, e: rusqlite::Error) -> StorageError {
         self.faults.note(&e);
         backend(e)
+    }
+
+    /// Whether what is read is checked
+    /// ([`read_check`](agentconnect_core::read_check)): in a database file,
+    /// however it was opened.
+    fn checks(&self) -> bool {
+        #[cfg(feature = "native")]
+        let again = self.reopen.is_some();
+        #[cfg(not(feature = "native"))]
+        let again = false;
+        again || self.faults.lone()
     }
 }
 
@@ -836,7 +850,7 @@ impl SqlCipherStorage {
         .map_err(backend)?;
         let sql = Sql::new(conn);
         // Such a journal can report a saved commit as failed.
-        sql.faults.ask_after_commits();
+        sql.faults.set_lone();
         Ok(Self { sql })
     }
 

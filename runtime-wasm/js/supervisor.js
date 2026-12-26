@@ -1,0 +1,195 @@
+// Keeps a member's worker running (ADR-011 phase 4). A module that panicked,
+// or whose database can't be relied on, is never used again: its worker is
+// ended, and a new one opens the node from what is stored.
+
+// How long before each start after a worker that ended, and with that how
+// many there are in a row: then it gives up.
+export const DELAYS_MS = [1000, 2000, 5000, 15000, 60000];
+// A worker that ran this long starts the row anew.
+export const SOUND_MS = 10 * 60 * 1000;
+// How long a node may take to open, once its module is loaded. The waits for
+// the lock and the files (storage.rs) end long before.
+export const OPEN_MS = 90 * 1000;
+
+// "Free some storage" makes people clear the site's data, which is the member.
+const KEEP = "Don't clear this site's data: that deletes your identity and groups on this device for good.";
+
+// What helps, for each reason a member doesn't run. Nothing here deletes
+// anything, and neither does a restart: what is stored stays as it is.
+export const HELP = {
+  panicked: "Try again. If it goes on, reload the page: a newer version may have the fix.",
+  full: `This device or browser has no room left. Delete files or apps you don't need, then try again. ${KEEP}`,
+  storage: `The stored data can't be used now. The device may be full, or the data may be damaged. Free space elsewhere on the device, restart the browser and try again. ${KEEP}`,
+  damaged: `Stored data is damaged. Restart the browser and try again. If it stays like this, this member can't go on: ask to be invited again as a new one. ${KEEP}`,
+  held: "Another tab or window runs this member. Go on there, or close it and try again. If that doesn't help, close the browser completely and open it again.",
+  lost: `Part of this member's stored data is gone, so it can't go on: ask to be invited again as a new one. ${KEEP}`,
+  version: "The stored data is from another version. Reload the page to get the newest one, then try again.",
+  settings: "The application's settings are refused: they have to be corrected.",
+  worker: "The member's program didn't load. Check the connection, then reload the page.",
+  other: "Try again. If it goes on, reload the page.",
+};
+// Trying again by itself changes nothing about these.
+const HOPELESS = ["lost", "version", "settings"];
+
+// Why a call got no answer: `interrupted` if it may have been carried out,
+// `not_running` if it never reached a worker. Neither is tried again here.
+export class CallError extends Error {
+  constructor(code) {
+    super(code === "interrupted"
+      ? "the member's worker ended: the call may or may not have been carried out"
+      : "the member isn't running: the call wasn't made");
+    this.code = code;
+  }
+}
+
+// `start` makes a worker that serves the module (worker.js); `open(call)`
+// opens the node in it. `tell(state)` hears what the page should show:
+//   {state: "running"}                        the node is open; after a
+//                                             restart, what is stored counts
+//   {state: "starting"}                       after `restart()`
+//   {state: "restarting", why, inMs}
+//   {state: "gave_up", why, help}             until `restart()`
+// `why` and `help` are a word and its sentence of HELP.
+export class Supervisor {
+  #start; #open; #tell; #time;
+  #worker = null;
+  #calls = new Map();
+  #next = 1;
+  #running = false;
+  #failures = 0;
+  #since = 0;
+  #timer = null;
+  #opening = null;
+  #stopped = false;
+
+  constructor({ start, open, tell, time = {} }) {
+    [this.#start, this.#open, this.#tell] = [start, open, tell];
+    this.#time = {
+      now: () => performance.now(),
+      after: (ms, f) => setTimeout(f, ms),
+      cancel: (timer) => clearTimeout(timer),
+      ...time,
+    };
+    this.#begin();
+  }
+
+  // Calls the export `name` in the worker.
+  call(name, ...args) {
+    if (!this.#running) return Promise.reject(new CallError("not_running"));
+    return this.#send(this.#worker, name, args);
+  }
+
+  // Starts a new worker now, when the person asks for it: after it gave up,
+  // instead of waiting, or because the one there answers nothing.
+  restart() {
+    if (this.#stopped) return;
+    this.#cancel();
+    this.#end();
+    this.#failures = 0;
+    // Told last: the application may stop it, or ask again, as it hears.
+    if (this.#again()) this.#tell({ state: "starting" });
+  }
+
+  // Ends the worker for good. A node that should end tidily is stopped first.
+  stop() {
+    this.#stopped = true;
+    this.#cancel();
+    this.#end();
+  }
+
+  #cancel() {
+    if (this.#timer !== null) this.#time.cancel(this.#timer);
+    this.#timer = null;
+  }
+
+  // Begins once more; a worker that can't even be made is a fault like others.
+  #again() {
+    try {
+      this.#begin();
+      return true;
+    } catch {
+      this.#failed("worker");
+      return false;
+    }
+  }
+
+  #begin() {
+    this.#timer = null;
+    this.#since = this.#time.now();
+    const worker = this.#start();
+    this.#worker = worker;
+    // What comes from a worker that was replaced counts for nothing.
+    const failed = (why) => worker === this.#worker && this.#failed(why);
+    // Before it is ready its script didn't load; after that the module broke.
+    // Firefox tells only the page of a full stack in a task.
+    let ready = false;
+    worker.addEventListener("error", () => failed(ready ? "panicked" : "worker"));
+    worker.addEventListener("messageerror", () => failed("worker"));
+    worker.addEventListener("message", ({ data: [what, ...rest] }) => {
+      if (worker !== this.#worker) return;
+      if (what === "ended") {
+        // Where a panic was, for whoever looks into it: never what it said.
+        if (rest[1]) console.error(`the member's module panicked at ${rest[1]}`);
+        return failed(rest[0]);
+      }
+      if (what === "ready") {
+        ready = true;
+        this.#opening = this.#time.after(OPEN_MS, () => failed("held"));
+        return this.#open((name, ...args) => this.#send(worker, name, args)).then(
+          () => {
+            if (worker !== this.#worker) return;
+            this.#opened();
+            this.#running = true;
+            this.#tell({ state: "running" });
+          },
+          (e) => failed(e.why),
+        );
+      }
+      const call = this.#calls.get(what);
+      this.#calls.delete(what);
+      const [done, said, why] = rest;
+      if (done) call?.resolve(said);
+      else call?.reject(Object.assign(new Error(said), { why }));
+    });
+  }
+
+  // The limit for opening no longer counts.
+  #opened() {
+    if (this.#opening !== null) this.#time.cancel(this.#opening);
+    this.#opening = null;
+  }
+
+  #send(worker, name, args) {
+    if (worker !== this.#worker) return Promise.reject(new CallError("not_running"));
+    return new Promise((resolve, reject) => {
+      const id = this.#next++;
+      this.#calls.set(id, { resolve, reject });
+      worker.postMessage([id, name, args]);
+    });
+  }
+
+  // The browser ends a worker even in the middle of a loop, and only then
+  // lets go of its lock and its files, maybe a moment later. The next worker
+  // waits for them (storage.js, storage.rs), so two never have them. WebKit
+  // may not end a loop that never leaves the module: that worker keeps them,
+  // and the next ones say `held`, until the browser is closed.
+  #end() {
+    this.#worker?.terminate();
+    this.#worker = null;
+    this.#opened();
+    this.#running = false;
+    const calls = [...this.#calls.values()];
+    this.#calls.clear();
+    for (const { reject } of calls) reject(new CallError("interrupted"));
+  }
+
+  #failed(why) {
+    if (this.#time.now() - this.#since >= SOUND_MS) this.#failures = 0;
+    this.#end();
+    if (!Object.hasOwn(HELP, why)) why = "other";
+    const inMs = HOPELESS.includes(why) ? undefined : DELAYS_MS[this.#failures++];
+    if (inMs === undefined) return this.#tell({ state: "gave_up", why, help: HELP[why] });
+    this.#timer = this.#time.after(inMs, () => this.#again());
+    this.#tell({ state: "restarting", why, inMs });
+  }
+}

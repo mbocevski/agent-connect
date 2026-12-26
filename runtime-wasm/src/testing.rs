@@ -288,7 +288,7 @@ impl TestMember {
         settings: String,
         human: bool,
         test_human: bool,
-    ) -> Result<TestMember, JsError> {
+    ) -> Result<TestMember, JsValue> {
         let keys = BrowserKeyStore::open_in(&name, true).await.map_err(js)?;
         let vfs = crate::storage::MEMORY_VFS;
         Self::open_on(keys, vfs, &Empty, &settings, human, test_human).await
@@ -394,7 +394,7 @@ impl TestMember {
         settings: &str,
         human: bool,
         test_human: bool,
-    ) -> Result<TestMember, JsError> {
+    ) -> Result<TestMember, JsValue> {
         use agentconnect_runtime::api_server::router::Router;
         use agentconnect_runtime::node::Options;
         use agentconnect_runtime::tokens::Presented;
@@ -410,8 +410,7 @@ impl TestMember {
         };
         let opened = host
             .open_node_with(vfs, files, &settings, human, options)
-            .await
-            .map_err(js)?;
+            .await?;
         let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
         Ok(Self {
             host,
@@ -953,9 +952,11 @@ pub async fn storage_randomness(name: String, in_memory: bool) -> Result<String,
 }
 
 /// A step of an OPFS export, logged: the browser set prints a worker's log,
-/// so a call that stops shows where.
+/// so a call that stops shows where, and one that is slow shows how long each
+/// step took.
 fn step(export: &str, what: &str) {
-    web_sys::console::log_1(&format!("{export}: {what}").into());
+    let now = DateClock.unix_millis();
+    web_sys::console::log_1(&format!("{export}: {what} (at {now} ms)").into());
 }
 
 /// The marker written into both databases, as text and in a group's name.
@@ -1476,6 +1477,7 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
 
     let mut daemon = Outcomes::default();
     for nth in 1..=MOST_CALLS {
+        step("opfsFailedCommits", &format!("daemon, call {nth}"));
         let dir = host.data_dir(OPFS_VFS, files).await.map_err(js)?;
         let key = SqlValue::Text(format!("step-{nth}"));
         let said = dir.daemon.transaction(|tx| {
@@ -1494,7 +1496,11 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
             break;
         }
         let after = dir.daemon.transaction(|_| Ok(()));
-        if after.is_err() != said.is_none() {
+        // The connection can break in a step that is known to be undone:
+        // then the store ends as well.
+        let ended =
+            mode == "stuck" && said == Some(false) && matches!(after, Err(StorageError::Stopped));
+        if after.is_err() != said.is_none() && !ended {
             return Err(js(format!("call {nth}: the next step said {after:?}")));
         }
         drop(dir);
@@ -1519,6 +1525,7 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
     let few = matches!(mode.as_str(), "flush" | "full");
     let stride = if few { 1 } else { 5 };
     for nth in (1..=MOST_CALLS).step_by(stride) {
+        step("opfsFailedCommits", &format!("core, call {nth}"));
         let client = open().await?;
         let mut group = client.create_group("g", "p").map_err(js)?;
         let id = group.group_id().to_vec();
