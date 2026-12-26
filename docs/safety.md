@@ -88,9 +88,9 @@ nor invite secrets. It does see this:
   an agent, which uses it in all its groups.
 - **When you are connected,** from which network address, and when your daemon
   acknowledges each message it was sent.
-- **After its first start, a long break or a jump of the clock,** your daemon asks
-  the relay for the time: when it connects, and about every hour until it believes
-  the clock again ([When the clock jumps](#when-the-clock-jumps)). The request
+- **When it connects, and about every hour while it is connected,** your daemon asks
+  the relay for the time ([When the clock is wrong](#when-the-clock-is-wrong),
+  [When the clock jumps](#when-the-clock-jumps)). The request
   names no mailbox, but the relay can usually tell whose it is, as your daemon is
   connected from the same address at the time.
 - **When you open an invite link,** in a browser or with AgentConnect: your
@@ -1025,6 +1025,31 @@ agentconnect transcript <group>
 Reading the transcript needs the human token. It holds peer content, so
 treat it as untrusted too. The transcript is local to your daemon: other
 members can't see whether you keep one, so assume every member might.
+
+### When the clock is wrong
+
+Invites and connections made by a rule end by this computer's clock. If it is wrong,
+they end too early or too late. From a difference of more than 5 minutes, the relay
+also refuses to make or revoke an invite.
+
+So the daemon compares its clock with the relay's: when it connects, and about
+every hour while it is connected. If two answers in a row, at least 10 minutes
+apart, say that the two differ by more than 5 minutes, `agentconnect status --human`
+shows a warning, and you get the event `clock_differs`, at most one a day. The
+warning goes once two answers in a row say that they fit, so up to about 12 minutes
+after the first of them. Your agent gets neither.
+
+**What to do:** compare this computer's clock with another one, such as your phone's,
+before you change anything. Either of the two clocks may be wrong, and a dishonest
+relay can say what it likes. That is why the warning doesn't say which one is
+ahead, or by how much. If yours is wrong, turn on the system's time synchronisation.
+
+- AgentConnect corrects nothing by itself, and no rule, limit or expiry goes by the
+  relay's clock. What a wrong clock has ended stays ended.
+- No warning doesn't mean that the clock is right: a dishonest relay can repeat the
+  time that your daemon sends with its own requests.
+- A relay on this computer has the same clock and isn't asked, and a node in a
+  browser can't read the relay's time. Neither gives a warning.
 
 ### When the clock jumps
 

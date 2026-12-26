@@ -73,6 +73,7 @@ pub mod api;
 mod apply;
 #[allow(dead_code, reason = "the knocker's join calls send_capabilities, next")]
 mod capabilities;
+mod clocks;
 mod commits;
 mod crash;
 mod decide;
@@ -530,6 +531,8 @@ pub struct Node<T: Transport, M: Timer> {
     joins: join_requests::JoinState,
     /// What the housekeeping passes keep between them.
     housekeeping: housekeeping::HousekeepingState,
+    /// The questions for the relay's time ([`Node::clocks_worker`]).
+    asking: clocks::Asking,
 }
 
 impl<T: Transport, M: Timer> std::fmt::Debug for Node<T, M> {
@@ -821,6 +824,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             knocking: knocks::KnockState::of(config),
             joins: join_requests::JoinState::of(config),
             housekeeping: housekeeping::HousekeepingState::of(config),
+            asking: clocks::Asking::default(),
         })
     }
 
@@ -1063,6 +1067,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let node = Arc::clone(&node);
             Box::pin(async move { node.online_worker().await })
         });
+        // The relay's clock beside this computer's. A browser can't see it.
+        if cfg!(not(target_arch = "wasm32")) {
+            let node = Arc::clone(self);
+            self.spawn_worker(spawn, "clocks", move || {
+                let node = Arc::clone(&node);
+                Box::pin(async move { node.clocks_worker().await })
+            });
+        }
         // The membership timer: the invites closed meanwhile revoked first.
         let node = Arc::clone(self);
         self.spawn_worker(spawn, "group_timer", move || {

@@ -1662,7 +1662,8 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
 
     /// The relay's clock, in unix seconds: the `Date` of its answer to a request
     /// that asks for nothing, whatever its status. `None` if there is no answer,
-    /// or none with a time, as in a browser, which doesn't show the header.
+    /// or none with a time, as in a browser, which doesn't show the header, or if
+    /// it comes from a cache (`Age`), whose time is an old one.
     pub async fn time(&self) -> Option<i64> {
         let request = HttpRequest {
             method: "GET".into(),
@@ -1675,6 +1676,9 @@ impl<T: Transport, M: Timer> RelayRest<T, M> {
             () = after(self.timer.as_ref(), self.clock.as_ref(), REQUEST_TIMEOUT) => return None,
         };
         let headers = answer.ok()?.headers;
+        if headers.iter().any(|(name, _)| name == "age") {
+            return None;
+        }
         let mut dates = headers.iter().filter(|(name, _)| name == "date");
         match (dates.next(), dates.next()) {
             (Some((_, date)), None) => http_date(date),

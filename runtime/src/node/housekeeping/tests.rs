@@ -368,7 +368,7 @@ async fn settle() {
 
 /// `secs` pass in which the relay answers the link's pings and sends nothing
 /// else.
-async fn idle(timer: &ManualTimer, peer: &mut Peer, secs: u64) {
+pub(in crate::node) async fn idle(timer: &ManualTimer, peer: &mut Peer, secs: u64) {
     for _ in 0..secs / LOOK_EVERY.as_secs() {
         settle().await;
         if peer.pings.try_recv().is_ok() {
@@ -386,7 +386,7 @@ fn shortly_before(noted: i64, at: i64) -> bool {
 }
 
 /// Poll `worker` once: whether it still runs.
-fn runs<F: Future<Output = ()>>(worker: std::pin::Pin<&mut F>) -> bool {
+pub(in crate::node) fn runs<F: Future<Output = ()>>(worker: std::pin::Pin<&mut F>) -> bool {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     worker.poll(&mut cx).is_pending()
 }
@@ -1722,7 +1722,7 @@ async fn after_a_day_of_running_retention_goes_by_the_clock() {
 }
 
 /// [`node_with`] whose relay is on another computer.
-fn elsewhere(
+pub(in crate::node) fn elsewhere(
     clock: Arc<FakeClock>,
     timer: Arc<ManualTimer>,
     transport: Arc<MemoryTransport>,
@@ -1756,7 +1756,7 @@ async fn a_relay_on_this_computer_is_not_asked() {
 /// The relay's clock ends the wait if it agrees with ours twice, an hour of
 /// running apart, at the first start too, and what is due is deleted then.
 /// One that says something else, or nothing, leaves the wait as it is, a relay
-/// on this computer isn't asked, and a clock that is believed asks nothing.
+/// on this computer isn't asked, and a clock that is believed stays so.
 #[tokio::test(flavor = "current_thread")]
 async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
     // It answers the same at 2025-01-01 00:00 (START) and an hour later.
@@ -1817,7 +1817,12 @@ async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
         assert_eq!(believed, ends, "{date:?}");
         killed();
         node.on_connected().await;
-        assert_eq!(asked(), if ends { 2 } else { 3 }, "{date:?}");
+        assert_eq!(
+            asked(),
+            3,
+            "{date:?}: whether the clocks fit is asked for always"
+        );
+        assert_eq!(node.retention_now() == node.now_secs(), ends, "{date:?}");
         node.stop().await;
     }
 }

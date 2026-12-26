@@ -1665,6 +1665,31 @@ def test_status_over_fake(fake: Fake) -> None:
     assert "warning      offline for days: soon gone" in fake.run("status").stdout
 
 
+def test_status_warns_of_the_clock_and_asks_as_the_human_only_when_told_to(fake: Fake) -> None:
+    fake.routes["GET /v0/status"] = {
+        "identity": ME,
+        "fingerprint": "fp",
+        "relay": {"url": "wss://relay.example.org", "connected": True},
+        "groups": 0,
+        "out_of_sync": [],
+        "outbox_queued": 0,
+        "inbox_pending": 0,
+        "pending_approvals": 0,
+    }
+    assert "warning" not in fake.run("status", "--human").stdout
+    assert fake.calls[-1][0] is True
+    fake.routes["GET /v0/status"]["clock_warning"] = "the clocks differ"
+    assert "warning      the clocks differ" in fake.run("status", "--human").stdout
+    # The agent runs the same command: without the option it is its own view.
+    fake.run("status")
+    assert fake.calls[-1][0] is False
+
+
+def test_events_say_what_clocks_that_differ_mean(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "clock_differs", {"warning": "the clocks differ"})
+    assert "    the clocks differ" in lines
+
+
 def test_status_says_which_database_fails_and_what_helps(fake: Fake) -> None:
     said = "daemon.sqlite3 can't be used: the disk is full. Free some disk space."
     fake.routes["GET /v0/status"] = ApiClientError(503, "database_unusable", said)
