@@ -2826,7 +2826,10 @@ mod tests {
         let (owner, m) = (member("seal-owner", false), member("seal-m", false));
         let unsealed_by = || {
             let shown = node.transact(None, |t| {
-                Ok(super::super::api::group_info::unsealed_by(t, &group).ok())
+                Ok(super::super::api::group_info::core_view(t, &group)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.unsealed_by))
             });
             shown
                 .unwrap()
