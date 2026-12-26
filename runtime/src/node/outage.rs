@@ -1268,8 +1268,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Some(line) = self.outage.known_line(key) {
             return Some(line);
         }
-        let read = |frame: &Value| self.welcome_rejoins(&frame["env"]);
-        let Ok(rejoins) = read(frame) else {
+        let Ok(rejoins) = self.welcome_rejoins(&frame["env"]) else {
             return Some(Line {
                 group: named.to_owned(),
                 known: false,
@@ -1277,17 +1276,26 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         // An older one that couldn't be read when it came goes first, if it is
         // for the same group.
+        self.line_up_unread();
+        let group = rejoins.unwrap_or_else(|| named.to_owned());
+        Some(Line { group, known: true })
+    }
+
+    /// The kept Welcomes whose pending joins couldn't be read when they came
+    /// stand in the line of the group they are for, if they can be read now.
+    fn line_up_unread(&self) {
         for (key, frame) in self.outage.unread_welcomes() {
-            let named = group_of(&frame).map(str::to_owned);
-            if let Ok(Some(group)) = read(&frame).map(|rejoins| rejoins.or(named)) {
+            let Ok(rejoins) = self.welcome_rejoins(&frame["env"]) else {
+                return;
+            };
+            let named = || group_of(&frame).map(str::to_owned);
+            if let Some(group) = rejoins.or_else(named) {
                 let line = Line { group, known: true };
                 if self.outage.line_up(&key, line, self.link.connections()) {
                     self.ask_reconnect();
                 }
             }
         }
-        let group = rejoins.unwrap_or_else(|| named.to_owned());
-        Some(Line { group, known: true })
     }
 
     /// Whether the message `frame` of `group` may be of the membership a
@@ -1465,6 +1473,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The kept frame whose try is due, if one is.
     pub(super) fn kept_due(&self) -> Option<Value> {
         self.give_up_overdue();
+        // Before the turns are told: in the line it was only named for, one
+        // could wait for a group that is none of its own.
+        self.line_up_unread();
         self.outage.due(self.timer.now(), self.link.connections())
     }
 

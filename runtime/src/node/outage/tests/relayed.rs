@@ -2480,6 +2480,36 @@ fn a_join_finished_by_a_later_replay_forgets_the_message_it_passed() {
     assert!(r.is_caught_up());
 }
 
+/// The pending joins can't be read when a Welcome comes, and its envelope names
+/// another group than it is for. It waits in that group's line only until they
+/// can be read, also if the group stays damaged and no other Welcome comes.
+#[test]
+fn a_welcome_leaves_the_wrong_line_once_its_join_can_be_read() {
+    let mut r = Relayed::new();
+    let (mut named, mut group) = (r.w.another_group(), r.w.another_group());
+    let named_id = b64(named.group_id());
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut named, "m-1");
+    r.damaged.insert(named_id.clone());
+    r.send(old);
+    while r.deliver() {}
+    drop(r.removal(&mut group, "c-0"));
+    let mut welcome = r.joins(&mut group, "w-1", true);
+    welcome["env"]["group_id"] = json!(named_id);
+    r.fails = Fails::Runtime;
+    r.send(welcome);
+    while r.deliver() {}
+    r.fails = Fails::Nothing;
+    r.settle_for(10);
+    r.is_up_to_date(&group, "rejoined");
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.send(new);
+    r.settle_for(10);
+    r.has_all(&group, &sent, "after the join");
+    assert_eq!(r.recorded(&named), [""; 0], "it is damaged still");
+}
+
 /// What the random test knows of one group.
 struct Told {
     group: Group,
