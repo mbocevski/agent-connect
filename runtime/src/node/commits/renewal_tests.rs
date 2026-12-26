@@ -253,6 +253,114 @@ async fn an_admin_that_commits_often_needs_no_renewal_after_an_upgrade() {
     }
 }
 
+/// The node, upgraded, as the owner's only instance in a group with
+/// `succession` on, whose other member is an admin and not upgraded yet.
+async fn owner() -> World {
+    let mut w = World::upgraded().await;
+    let mut policy = w.theirs.policy().unwrap();
+    policy.admins = vec![std::mem::replace(&mut policy.owner, w.node.me())];
+    policy.succession = Some(agentconnect_core::policy::Succession { quorum: 1 });
+    let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    write(&w.node, "DELETE FROM outbox");
+    w
+}
+
+/// The other member's leaf lists everything from now on.
+async fn they_upgrade(w: &mut World) {
+    w.them.list_as_now_for_testing();
+    let update = w.update();
+    arrives(w, &update).await;
+}
+
+/// The admin's vote is kept in the policy's round.
+fn a_vote_comes(w: &World) {
+    let round = w.theirs.policy().unwrap().succession_round;
+    write(
+        &w.node,
+        &format!(
+            "INSERT INTO succession_votes (group_id, voter, old_owner, new_owner, round, seq, \
+             expires_at, vote, received_at) VALUES ('{}', 'v', 'o', 'n', {round}, 0, 0, x'', 0)",
+            w.id
+        ),
+    );
+    w.node.outbox_stored(crate::succession::recover).unwrap();
+}
+
+/// The owner's leaf is renewed once every other is, and the votes are sealed
+/// from then on.
+#[tokio::test]
+async fn the_owners_leaf_is_renewed_last() {
+    let mut w = owner().await;
+    let without = |w: &World| w.theirs.members_without_sealed_votes().unwrap().len();
+    check(&w);
+    due(&w);
+    check(&w);
+    assert_eq!((without(&w), started(&w)), (2, None));
+    they_upgrade(&mut w).await;
+    let now = w.node.now_secs();
+    let next = check(&w).unwrap();
+    assert!((now..=now + SPREAD_SECS).contains(&next), "{next}");
+    due(&w);
+    check(&w);
+    let seq = started(&w).expect("it is due");
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+    let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+    w.theirs.process(&w.them, &commit).unwrap();
+    assert_eq!(without(&w), 0);
+    ended(&w, seq);
+    check(&w);
+    due(&w);
+    check(&w);
+    assert_eq!(started(&w), None, "once");
+}
+
+/// A vote that came holds it back, whatever became of the vote since, and also
+/// if it came after the commit was queued or before the relay's queue was
+/// read. After seven days that the node ran it goes out all the same.
+#[tokio::test]
+async fn a_vote_holds_the_owners_renewal_back() {
+    let mut w = owner().await;
+    they_upgrade(&mut w).await;
+    check(&w);
+    due(&w);
+    check(&w);
+    let seq = started(&w).expect("it is due");
+    let benign = |ran: &(Result<Ran, Stop>, Vec<Value>)| {
+        assert_eq!((&ran.0, ran.1.len()), (&Ok(Ran::Failed(BENIGN.into())), 0));
+    };
+    w.node.caught_up(0);
+    benign(&run(&mut w, seq, 0).await);
+    w.node.caught_up(w.node.link.connections());
+    a_vote_comes(&w);
+    benign(&run(&mut w, seq, 0).await);
+    ended(&w, seq);
+
+    // The clock says it expired long ago.
+    let now = w.node.now_secs();
+    w.node
+        .outbox_stored(|tx| crate::succession::purge(tx, now))
+        .unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT voter FROM succession_votes").len(),
+        0
+    );
+    due(&w);
+    w.node.count_running();
+    let hour = std::time::Duration::from_hours(1);
+    for ran in 0..=7 * 24 {
+        assert_eq!(check(&w), Some(w.node.now_secs() + 3600), "{ran}");
+        assert_eq!(started(&w), None, "{ran}");
+        w.node.timer.advance(hour);
+        w.node.count_running();
+        w.node.caught_up(w.node.link.connections());
+    }
+    check(&w);
+    assert!(started(&w).is_some(), "seven days are over");
+}
+
 /// What an update waits for, or isn't made for at all.
 #[tokio::test]
 async fn no_update_starts_while_something_is_in_the_way() {
@@ -489,6 +597,34 @@ async fn a_group_left_meanwhile_gets_no_update() {
     assert_eq!(again, Ok(false));
     let left = w.node.outbox_stored(|tx| renewal::load(tx, &w.id));
     assert_eq!(left, Ok(None));
+}
+
+/// The core has dropped the group, and its row still says `active`: a queued
+/// update ends without a word and without an envelope.
+#[tokio::test]
+async fn a_queued_update_ends_while_a_removal_is_applied() {
+    let mut w = admin().await;
+    due(&w);
+    check(&w);
+    let seq = started(&w).expect("it is due");
+    let out = w.theirs.remove(&w.them, &w.node.me()).unwrap();
+    {
+        let databases = w.node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let gid = b64_decode(&w.id, "group_id").unwrap();
+        let mut group = client.load_group(&gid).unwrap().unwrap();
+        let from = w.them.instance().mailbox_id();
+        group
+            .process_journaled(&client, "removal", &from, b"{}", &out.commit)
+            .unwrap();
+    }
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Failed(BENIGN.into())), 0));
+    let row = query(
+        &w.node,
+        &format!("SELECT json_extract(payload, '$.env') FROM outbox WHERE seq = {seq}"),
+    );
+    assert_eq!(row, [[SqlValue::Null]]);
 }
 
 /// What a damaged database holds of the key is reported, not taken for a key

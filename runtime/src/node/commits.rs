@@ -533,6 +533,12 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.stored(|tx| outbox::asked_change(tx, group_id))
     }
 
+    fn renewal_held(&self, group_id: &str) -> Result<bool, Stop> {
+        self.node
+            .transact(None, |t| super::renewal::held(t, group_id))
+            .map_err(stop_of)
+    }
+
     fn renewal_lost(&self, group_id: &str) -> Result<bool, Stop> {
         let (now, rng) = (self.node.now_secs(), &self.node.backoff_rng);
         let at_once = self.stored(|tx| super::renewal::lost(tx, group_id, now, rng))?;

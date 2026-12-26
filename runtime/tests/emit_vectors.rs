@@ -139,6 +139,7 @@ fn events_are_recorded_as_the_python_records_them() {
             "queue_unserved",
             "removal_failed",
             "roles_held",
+            "succession_vote_void",
         ]
         .map(str::to_owned),
     );

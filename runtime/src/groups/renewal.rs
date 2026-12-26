@@ -44,6 +44,15 @@ pub const KEPT_KEYS: usize = 64;
 /// A leaf this old is overdue: the group's details and the log say so.
 pub const OVERDUE_SECS: i64 = 72 * HOUR;
 
+/// How long an open vote holds back the Update that seals the votes, by the
+/// running time. It is as long as a daemon keeps a vote, so that each one
+/// that was open when the Update became due has expired by then.
+pub const VOTES_HOLD_SECS: i64 = crate::succession::LIFETIME_SECS;
+
+/// Once another instance of the owner's has ended the round, one that is to
+/// renew as well follows within this long: fewer votes come between the two.
+pub const FOLLOW_SECS: i64 = 300;
+
 /// Where a group's [`Renewal`] is kept (`key-renewal/{group}`).
 #[must_use]
 pub fn key(group_id: &str) -> String {
@@ -77,6 +86,18 @@ pub struct Renewal {
     pub refused: Option<(String, i64)>,
     /// Whether the log has said that the leaf is overdue.
     pub told: bool,
+    /// What is known of the Update that seals the votes ([`Presence::seals`]).
+    pub sealing: Option<Sealing>,
+}
+
+/// The one Update of an owner's instance while `succession` is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sealing {
+    /// The round of votes at the last look.
+    pub round: i64,
+    /// When it was first due, whatever held it back since. It stays until the
+    /// leaf is new, so votes that keep coming don't hold it back for good.
+    pub due_since: Option<i64>,
 }
 
 /// A refused commit that is still pending.
@@ -86,6 +107,20 @@ pub struct Refused {
     pub commit: String,
     /// Whether its key is kept once another commit takes its place.
     pub key_kept: bool,
+}
+
+/// What an instance of the owner's sees while `succession` is set: each of its
+/// commits voids the votes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Presence {
+    /// Whether its Update is what is missing for the votes to be sealed: its
+    /// leaf doesn't list `ac_sealed_votes`, and every leaf but the owner's does.
+    pub seals: bool,
+    /// The round of votes.
+    pub round: i64,
+    /// Whether a vote of this round has come here. One that was withdrawn, or
+    /// that expired by the clock, still counts: the clock may be ahead.
+    pub voted: bool,
 }
 
 /// How the group is now.
@@ -99,9 +134,8 @@ pub struct View {
     pub is_current: bool,
     /// Whether this instance is one of the owner's or of an admin's.
     pub in_charge: bool,
-    /// Whether it is the owner's and `succession` is set: each of its commits
-    /// voids the votes.
-    pub presence: bool,
+    /// If it is the owner's and `succession` is set.
+    pub presence: Option<Presence>,
     /// How many instances are in the group, with this one.
     pub members: usize,
     /// When this instance last merged a commit of its own.
@@ -139,7 +173,13 @@ impl Paused {
 impl View {
     /// Whether this instance is to renew its key by itself.
     fn renews(&self) -> bool {
-        !self.alone() && !self.presence && (self.in_charge || !self.is_current)
+        let wanted = self.in_charge || !self.is_current;
+        !self.alone() && self.presence.map_or(wanted, |p| p.seals)
+    }
+
+    /// If its Update is the one that seals the votes.
+    fn sealing(&self) -> Option<Presence> {
+        self.presence.filter(|p| p.seals && !self.alone())
     }
 
     /// Whether there is no other member.
@@ -150,7 +190,7 @@ impl View {
     /// The range of a delay that keeps the instances from renewing at once: how
     /// many may be waiting depends on why.
     fn within(&self) -> i64 {
-        if self.is_current {
+        if self.is_current || self.sealing().is_some() {
             return SPREAD_SECS;
         }
         let each =
@@ -169,7 +209,7 @@ impl View {
     pub fn paused(&self) -> Option<Paused> {
         if self.alone() || !self.in_charge {
             None
-        } else if self.presence {
+        } else if self.presence.is_some_and(|p| !p.seals) {
             Some(Paused::Succession)
         } else {
             (self.kept_keys >= KEPT_KEYS).then_some(Paused::KeptKeys)
@@ -186,6 +226,9 @@ pub enum Time {
     Wait,
     /// When the relay refused the commit that is pending.
     Refused,
+    /// [`Sealing::due_since`]. Its age is the running time alone: an owner that
+    /// was away for weeks doesn't know of the votes meanwhile.
+    Votes,
 }
 
 impl Time {
@@ -196,6 +239,7 @@ impl Time {
             Self::Key => "key",
             Self::Wait => "wait",
             Self::Refused => "refused",
+            Self::Votes => "votes",
         }
     }
 }
@@ -264,7 +308,46 @@ impl Renewal {
             lost: 0,
             refused: None,
             told: false,
+            sealing: None,
         }
+    }
+
+    /// Notes what `view` says of the Update that seals the votes. It is due
+    /// after a delay from when the others' leaves were first seen to be ready,
+    /// or sooner once another instance of the owner's ended the round.
+    fn seal(&mut self, view: &View, now: i64, draw: Draw<'_>) {
+        let Some(seen) = view.sealing() else {
+            return;
+        };
+        let Some(known) = &mut self.sealing else {
+            self.sealing = Some(Sealing {
+                round: seen.round,
+                due_since: None,
+            });
+            return self.delay(now, draw);
+        };
+        if known.round != seen.round {
+            known.round = seen.round;
+            let after = draw(0, FOLLOW_SECS);
+            if !seen.voted && now + after < self.due() {
+                (self.from, self.after, self.spread) = (now, after, true);
+            }
+        }
+    }
+
+    /// For how long yet an open vote holds the Update back that seals the votes.
+    fn votes_hold(&self, view: &View, age: Age<'_>) -> Option<i64> {
+        view.sealing().filter(|p| p.voted)?;
+        let since = self.sealing.as_ref().and_then(|s| s.due_since);
+        let waited = since.map_or(0, |at| age(Time::Votes, at));
+        Some(VOTES_HOLD_SECS - waited).filter(|left| *left > 0)
+    }
+
+    /// Whether an Update that is queued isn't to be built after all: since it
+    /// was, a vote came, or `succession` was set.
+    #[must_use]
+    pub fn holds(&self, view: &View, age: Age<'_>) -> bool {
+        view.presence.is_some_and(|p| !p.seals) || self.votes_hold(view, age).is_some()
     }
 
     /// The Update that was started lost its epoch to another commit: the next is
@@ -334,6 +417,7 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
         before => Renewal::new(before.as_ref(), view, now, draw),
     };
     r.within = view.within();
+    r.seal(view, now, draw);
     // Whatever else is in the way: its time runs from the refusal.
     let hold = r.hold(view.refused.as_ref(), now, age);
     if !view.watched() {
@@ -352,6 +436,12 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
         look(from, OVERDUE_SECS - age(Time::Key, from), now)
     });
     let waited = r.waited(age);
+    if waited >= 0
+        && view.sealing().is_some()
+        && let Some(sealing) = &mut r.sealing
+    {
+        sealing.due_since.get_or_insert(now);
+    }
     let (start, next) = if waited < 0 {
         (false, Some(look(r.from, -waited, now)))
     } else if view.paused().is_some()
@@ -361,6 +451,9 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
         (false, None)
     } else if let Hold::Until(until) = hold {
         (false, Some(until))
+    } else if let Some(left) = r.votes_hold(view, age) {
+        // The running time is counted once an hour.
+        (false, Some(now + left.clamp(AGAIN_SECS, HOUR)))
     } else if view.busy {
         (false, Some(now + AGAIN_SECS))
     } else if !r.spread && waited > LATE_SECS {

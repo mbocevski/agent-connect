@@ -199,7 +199,8 @@ everyone to leave; leaving is the human's decision) and the delivery events
 change that neither landed nor failed for 10 minutes, and how many messages
 wait for it,
 [groups.md](groups.md#membership-events)),
-and `succession_vote` and `owner_succeeded` ([owner
+and `succession_vote`, `succession_vote_void` (a vote of yours that the
+owner's commit ended) and `owner_succeeded` ([owner
 succession](groups.md#owner-succession)), and `mismatch_leave` (how the leave
 after a short-code mismatch ended,
 [groups.md](groups.md#after-a-short-code-mismatch)), and `member_silent` (an

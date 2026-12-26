@@ -10,7 +10,7 @@
 //! the true age, so nothing ends too early by it, and a clock put right heals
 //! everything. It stands still while the runtime is off.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -76,8 +76,12 @@ fn save(tx: &mut dyn Tx, noted: &Noted) -> Result<(), StorageError> {
 
 /// The times that open connections run from: their approvals, and the last
 /// vouch of the domain each rests on. And those of the groups' own keys, by
-/// which these are renewed.
-fn times(tx: &dyn Tx) -> Result<BTreeMap<String, i64>, StorageError> {
+/// which these are renewed; those that the running time alone counts for,
+/// wherever they lie, go to `always` too.
+fn times(
+    tx: &dyn Tx,
+    always: &mut BTreeSet<String>,
+) -> Result<BTreeMap<String, i64>, StorageError> {
     let mut found = BTreeMap::new();
     for r in tx.query(
         "SELECT group_id, identity, approved_at FROM auto_connections WHERE ended_at IS NULL",
@@ -106,17 +110,22 @@ fn times(tx: &dyn Tx) -> Result<BTreeMap<String, i64>, StorageError> {
     for r in tx.query(
         "SELECT substr(key, 13), \
          COALESCE(json_extract(value, '$.renewed_at'), json_extract(value, '$.seen_at')), \
-         json_extract(value, '$.from'), json_extract(value, '$.refused[1]') \
+         json_extract(value, '$.from'), json_extract(value, '$.refused[1]'), \
+         json_extract(value, '$.sealing.due_since') \
          FROM kv WHERE key LIKE 'key-renewal/%' AND json_valid(value)",
         &[],
     )? {
         let group_id = text(&r[0], "kv")?;
-        for (time, at) in [Time::Key, Time::Wait, Time::Refused]
+        for (time, at) in [Time::Key, Time::Wait, Time::Refused, Time::Votes]
             .into_iter()
             .zip(&r[1..])
         {
             if let SqlValue::Integer(at) = at {
-                found.insert(renewal(&group_id, time.name()), *at);
+                let name = renewal(&group_id, time.name());
+                if time == Time::Votes {
+                    always.insert(name.clone());
+                }
+                found.insert(name, *at);
             }
         }
     }
@@ -136,10 +145,11 @@ pub fn pass(tx: &mut dyn Tx, now: i64, ran: i64) -> Result<(), StorageError> {
     for note in noted.times.values_mut() {
         note.from.get_or_insert(noted.ran);
     }
-    let times = times(tx)?;
+    let mut always = BTreeSet::new();
+    let times = times(tx, &mut always)?;
     noted.times.retain(|k, n| times.get(k) == Some(&n.at));
     for (name, at) in times {
-        if at > now {
+        if at > now || always.contains(&name) {
             noted.times.entry(name).or_insert(Note { at, from: None });
         }
     }
@@ -159,14 +169,18 @@ pub fn pass(tx: &mut dyn Tx, now: i64, ran: i64) -> Result<(), StorageError> {
 ///
 /// As [`pass`].
 pub fn age(tx: &dyn Tx, name: &str, at: i64, now: i64) -> Result<i64, StorageError> {
+    Ok(now.saturating_sub(at).max(counted(tx, name, at)?).max(0))
+}
+
+/// What was counted since `at` was noticed, the time noted as `name`.
+///
+/// # Errors
+///
+/// As [`pass`].
+pub fn counted(tx: &dyn Tx, name: &str, at: i64) -> Result<i64, StorageError> {
     let noted = load(tx)?;
-    let counted = noted
-        .times
-        .get(name)
-        .filter(|n| n.at == at)
-        .and_then(|n| n.from)
-        .map_or(0, |from| noted.ran - from);
-    Ok(now.saturating_sub(at).max(counted).max(0))
+    let note = noted.times.get(name).filter(|n| n.at == at);
+    Ok(note.and_then(|n| n.from).map_or(0, |from| noted.ran - from))
 }
 
 /// Count `name` from the start again: a person gave what it stands for anew.

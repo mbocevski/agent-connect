@@ -376,6 +376,15 @@ pub trait CommitHost: Sync {
     /// The store's.
     fn gives_way(&self, group_id: &str) -> Result<bool, Stop>;
 
+    /// Whether the key update of a row marked [`RENEWAL`] isn't to be built now:
+    /// it would void votes that came since it was queued. The row ends, and
+    /// another is queued in its own time.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn renewal_held(&self, group_id: &str) -> Result<bool, Stop>;
+
     /// The key update of a row marked [`RENEWAL`] lost its epoch to another
     /// commit: whether it is built again at once. If not, the row ends, and
     /// another is queued in its own time.
@@ -1250,7 +1259,8 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
         }
         if kind(&intent) == "update"
             && (!has(&payload, "env") || truthy(payload.get(UNSENT)))
-            && host.gives_way(&group.group_id)?
+            && (host.gives_way(&group.group_id)?
+                || (truthy(payload.get(RENEWAL)) && host.renewal_held(&group.group_id)?))
         {
             if has(&payload, "env") {
                 host.discard_pending_commit(&group.group_id);

@@ -1458,6 +1458,15 @@ def test_events_say_what_a_silent_member_may_mean(fake: Fake) -> None:
     assert "failed" not in text
 
 
+def test_events_say_that_a_vote_no_longer_counts(fake: Fake) -> None:
+    data = {"old_owner": "ac:v0:alice", "new_owner": BOB}
+    lines, _ = shown_event(fake, "succession_vote_void", data)
+    text = " ".join(line.strip() for line in lines[1:])
+    assert f"Your vote for {BOB} as the new owner no longer counts" in text
+    assert "It may have done so by itself." in text
+    assert f"`agentconnect group succession vote {GID} --new {BOB}`" in text
+
+
 def test_events_say_what_a_waiting_change_means(fake: Fake) -> None:
     data = {"intent": "remove", "since": 0, "messages_waiting": 0}
     lines, _ = shown_event(fake, "change_waiting", data)
@@ -1510,6 +1519,7 @@ def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
         ("group_rejoined", {"roles": [holder]}),
         ("removal_failed", {"identity": bad, "code": bad, "outcome": "unknown"}),
         ("member_silent", {"identity": bad}),
+        ("succession_vote_void", {"new_owner": bad}),
     ):
         lines, _ = shown_event(fake, kind, data)
         assert any("ac:v0:?[2J??owner" in line for line in lines)
