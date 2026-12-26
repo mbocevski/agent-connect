@@ -88,6 +88,7 @@ HELD: dict[str, Any] = {
     "task_id": Opt("str"),
     "created_at": "int",
     "expires_at": "int",
+    "clock_unsure?": "bool",
 }
 # The runtime's listing (`GET /v0/listing`, `listing status`).
 LISTING: dict[str, Any] = {

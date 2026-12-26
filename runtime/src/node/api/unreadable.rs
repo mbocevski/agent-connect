@@ -157,6 +157,8 @@ fn an_approval_that_cant_be_recorded_leaves_the_knock_waiting() {
         let client = databases.client().lock().unwrap();
         assert!(client.create_group("spent", "").is_err());
     }
+    // The first count notes the clock, whatever becomes of the call.
+    node.count_running();
     let digest = HumanDigest::for_tests("t");
     let human = digest.admit("t").unwrap();
     let as_human = Caller::Human(digest.admit("t").unwrap());

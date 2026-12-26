@@ -535,6 +535,19 @@ pub trait HeldRoutes: Holding {
     /// The store's failure.
     fn approval_ttl(&self, group_id: &str) -> Result<i64, Failure>;
 
+    /// Whether nobody knows if the window of the pending item `hold_id` has
+    /// passed, as the clock may be wrong or was: it is kept, shown and can
+    /// be rejected, but not approved. Never, for a host that takes the clock as
+    /// it is.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn unsure(&self, hold_id: &str) -> Result<bool, Failure> {
+        let _ = hold_id;
+        Ok(false)
+    }
+
     /// Whether the group is still active.
     ///
     /// # Errors
@@ -931,7 +944,8 @@ crate::redact::redacting_debug!(Approved {
 /// # Errors
 ///
 /// `not_found` for no pending item or a group no longer active, `expired`
-/// past its window, `already_decided` for one another call decided after
+/// past its window, `clock_unsure` if nobody can tell whether it is
+/// ([`HeldRoutes::unsure`]), `already_decided` for one another call decided after
 /// the check; the store's failure.
 pub fn approve_message<H: HeldRoutes + ?Sized>(
     host: &H,
@@ -941,6 +955,15 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
     let item = pending(host, hold_id)?;
     if !host.group_active(&item.group_id)? {
         return Err(refused("not_found", "the group is no longer active"));
+    }
+    if host.unsure(hold_id)? {
+        return Err(refused(
+            "clock_unsure",
+            "nobody can tell whether the approval window has passed: this computer's clock may be \
+             wrong, or was when the message was held, or the computer was off for over a day. The \
+             message is kept until its window has passed while the daemon runs. If the clock is \
+             wrong, set it right and try again; else reject the message and have it sent again",
+        ));
     }
     let mut decided = true;
     let events = host.in_transaction(&mut || {
@@ -968,6 +991,9 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
             // The task's updates held behind this one follow the human's
             // decision (SPEC §9.3).
             for queued in task_rows(host, &item)? {
+                if host.unsure(&queued.hold_id)? {
+                    continue; // it stays, to be decided on its own
+                }
                 if host.set_held_status(&queued.hold_id, "approved")? {
                     host.release_inbound(&queued)?;
                     host.audit(&held_of(&queued), "approved")?;
