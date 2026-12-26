@@ -1117,10 +1117,12 @@ time is later than the clock shows, the clock was ahead then or is behind now,
 and the daemon can't tell which. It changes no stored time. Instead it counts
 the time it has been running since it noticed, which it does within an hour, and
 ends the connection once that reaches the lifetime. So a clock that is behind,
-as after a start without a network, ends nothing early, and one that was ahead
-doesn't keep a connection open for as long as it was ahead. The time that the
-daemon is off isn't counted, nor what ran since the last hourly count if it is
-killed, so such a connection can last longer by that.
+as after a start without a network, ends no connection early that was approved
+before, and one that was ahead doesn't keep a connection open for as long as it
+was ahead. A connection approved while the clock was behind looks older once it
+is right, and can end at once. The time that the daemon is off or the computer
+asleep isn't counted, nor what ran since the last hourly count if the daemon is
+killed, so a connection that is counted can last longer by that.
 
 A rule at a cap is passed over and the next one tried. Nothing tells the
 requester. If a rule with another anchor matched, the request waits for the
