@@ -26,7 +26,7 @@ export const HELP = {
   version: "The stored data is from another version. Reload the page to get the newest one, then try again.",
   settings: "The application's settings are refused: they have to be corrected.",
   worker: "The member's program didn't load. Check the connection, then reload the page.",
-  slow: "Starting takes longer than usual. Wait a little, or try again. If that doesn't help, close the browser completely and open it again.",
+  slow: "Starting takes longer than usual. It goes on: wait for it first, since trying again starts from the beginning. If waiting doesn't help, close the browser completely and open it again.",
   other: "Try again. If it goes on, reload the page.",
 };
 // Trying again by itself changes nothing about these.

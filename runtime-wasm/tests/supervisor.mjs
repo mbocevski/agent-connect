@@ -176,6 +176,30 @@ for (const loaded of [false, true]) {
   supervisor.stop();
   assert.deepEqual(slow, []);
 }
+// Another one asked for while it opens: that one is told as slow in its own
+// time, the old one never. One that fails after all says its own reason.
+{
+  let fail;
+  const { supervisor, workers, told, slow } = made({ open: () => new Promise((_, no) => (fail = no)) });
+  await workers[0].say("ready");
+  const [old] = slow;
+  supervisor.restart();
+  assert.ok(workers[0].ended);
+  assert.equal(slow.length, 1);
+  assert.notEqual(slow[0], old, "the old one's is cancelled");
+  await workers[1].say("ready");
+  slow.shift().f();
+  supervisor.restart();
+  assert.deepEqual(told.at(-1), { state: "starting" }, "nothing of the notice is left");
+  await workers[2].say("ready");
+  slow.shift().f();
+  assert.deepEqual(told.at(-1), { state: "starting", why: "slow", help: HELP.slow });
+  fail(Object.assign(new Error("no"), { why: "damaged" }));
+  await settled();
+  assert.deepEqual(told.at(-1), { state: "restarting", why: "damaged", inMs: DELAYS_MS[0] });
+  assert.notEqual(HELP.slow, HELP.held);
+  assert.match(HELP.slow, /wait for it first/);
+}
 {
   const { workers, slow, next } = made();
   await workers[0].say("ended", "panicked");
