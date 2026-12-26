@@ -864,8 +864,12 @@ A member on 0.2.x rejects a re-sync commit. It knows no `ac_resync`, and it
 sees an owner's leaf removed by someone else. The relay has moved on by then,
 so that member would be out of sync itself. So:
 
-- An instance that can re-sync lists `ac_resync` in the `extensions` of its
-  leaf's capabilities. 0.2.x accepts a leaf that lists more than it knows.
+- An instance lists `ac_resync` in the `extensions` of its leaf's capabilities.
+  0.2.x accepts a leaf that lists more than it knows. Listing it is a promise
+  about other members' returns: this version accepts a re-sync commit, and marks
+  the instance that came back as not verified. So no release lists it before it
+  does both. One that listed it earlier would be sent a commit that it rejects,
+  and be out of sync itself, or would go on showing a returned copy as verified.
   After an upgrade, an instance's next commit brings the new list. It makes an
   Update for that at its first start, unless it is the owner's and `succession`
   is set: then its human is told that re-sync waits for the owner's next commit.
@@ -937,7 +941,7 @@ feature is off until slice 7.
    - after the discard, and after a commit merged alone, nothing holds the key
      that is needed. That is the lockout this slice ends.
 
-   Nothing is kept yet in this slice. Slice 2 switches it on, as it brings the
+   Nothing is kept yet in this slice. Slice 6 switches it on, as it brings the
    capability the keeping depends on, and only once the refused commits are in:
    until then a relay could fill the 256 places by refusing.
 
@@ -971,12 +975,12 @@ feature is off until slice 7.
    peer and a second instance on either side, with an owner's own replicas only
    (where the keys wait for a replica), and with nobody else, the keys go too.
 
-2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
-   Update in every Add; the [daily Update](#the-daily-update) of the owner's and
-   admins' instances; the keeping of the leaf's keys, switched on, with its text in
-   SPEC §8.3; the `resync_key` of each epoch, and the rule for how long it is kept.
-   It can ship ahead of the rest, so that groups are ready.
-   *Tests:* a stored 0.2.0 group accepts the new leaf; no daily Update by a
+2. **Newer keys.** The Update after an upgrade; an Update in every Add; the
+   [daily Update](#the-daily-update) of the owner's and admins' instances; the
+   `resync_key` of each epoch, and the rule for how long it is kept, switched off
+   until slice 6. This can ship ahead of the rest. No leaf lists `ac_resync` yet
+   ([why](#members-on-02x)).
+   *Tests:* no daily Update by a
    plain member, by the owner while `succession` is set, during a short-code run
    or while leaving; 49 daily Updates due when the relay comes back don't make a
    removal fail, and another member's commit draws no new time; a connection that
@@ -984,12 +988,7 @@ feature is off until slice 7.
    Update doesn't count as a renewal; after three lost tries the fourth goes at once; a refused commit holds the Update back for 24
    hours if its key is kept, and for as long as it is pending if not, with the keeping
    off and with a member on 0.2.x; a waiting removal goes before an Update that is
-   built but not sent, also with a crash in between; the old key stays after a commit that removes the last
-   member on 0.2.x and reaches nobody, and after an Add of one that reaches
-   nobody. *Negative:* no key is kept while another member doesn't list it, and
-   none is erased because such a member is added; an Update that drops the
-   capability, in a group where all list it, is rejected; where one doesn't, it
-   is accepted.
+   built but not sent, also with a crash in between.
 
 3. **The request, in the core.** `ResyncRequest`, its label, vectors in
    `testdata/resync.json` for both languages. *Negative:* each field changed;
@@ -1043,7 +1042,15 @@ feature is off until slice 7.
 6. **The answering side, in the runtime.** Who commits, the delay, the beacon,
    `member_resynced`, `instance_replaced`, and the instance's confirmed state
    ([rules](#an-instance-that-came-back-isnt-verified)). It needs trust to be kept
-   for each instance, which is built before this slice or with it.
+   for each instance, which is built before this slice or with it. With the mark in
+   place, **leaves list `ac_resync`**, and the keeping of the leaf's keys and of each
+   epoch's `resync_key` is switched on, with its text in SPEC §8.3.
+   *Tests of the listing:* a stored 0.2.0 group accepts the new leaf; the old key
+   stays after a commit that removes the last member on 0.2.x and reaches nobody,
+   and after an Add of one that reaches nobody. *Negative:* no key is kept while
+   another member doesn't list it, and none is erased because such a member is
+   added; an Update that drops the capability, in a group where all list it, is
+   rejected; where one doesn't, it is accepted.
    *Tests:* two members race, and one Welcome goes out; each limit on repeated
    requests, beacons and events; one mailbox's bad requests don't stop
    another's; a repeated request is answered once what stood in the way is
