@@ -119,7 +119,12 @@ pub fn commit(
             .or_else(|| faults.injected(COMMIT_SAVED))
             .map_or(Ok(()), Err)
     });
-    let Err(e) = done else { return Ok(()) };
+    let Err(e) = done else {
+        if conn.total_changes() != changes {
+            faults.works();
+        }
+        return Ok(());
+    };
     let Some(mark) = mark else {
         return Err(undone(e));
     };

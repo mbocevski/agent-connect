@@ -555,3 +555,99 @@ fn bare_welcome(
         event: None,
     }
 }
+
+/// A joined Welcome that fails for good while the core's database can't work:
+/// nothing is recorded, as what the core holds of the group isn't known. The
+/// join waits with its secret, and the group is recorded with its name once
+/// the core can be read.
+#[test]
+fn a_core_that_cant_be_read_records_no_empty_group() {
+    let (_dir, node, group) = node();
+    let recorded = || rows(&node, "SELECT name, status FROM groups");
+    let known = recorded();
+    exec(
+        &node,
+        "DELETE FROM groups WHERE group_id = ?",
+        &[text(&group)],
+    );
+    pending_join(&node, "inv-1");
+    let joined = (group.clone(), Some("inv-1".to_owned()));
+    let fail = || node.fail_message(&welcome("m-jw"), &failure(), None, Some(&joined), true);
+    let databases = node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    fail().unwrap_err();
+    assert_eq!(recorded(), json!([]));
+    assert_eq!(
+        rows(&node, "SELECT status FROM joins"),
+        json!([["pending"]])
+    );
+    assert!(node.keys().get("join/inv-1").unwrap().is_some());
+    databases.core_faults().heal();
+    fail().unwrap();
+    assert_eq!(recorded(), known);
+    assert_eq!(rows(&node, "SELECT status FROM joins"), json!([["joined"]]));
+}
+
+/// A joined group whose policy the core's database can't give now isn't
+/// recorded without one; a group that the core refuses to show still is.
+#[test]
+fn a_group_isnt_kept_without_the_policy_a_database_couldnt_give() {
+    let (_dir, node, group) = node();
+    let refresh = |group: &str| node.transact(None, |t| Node::refresh_joined(t, group));
+    let databases = node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    refresh(&group).unwrap_err();
+    databases.core_faults().heal();
+    refresh(&group).unwrap();
+    refresh("AAAAAAAAAAAAAAAAAAAAAA").unwrap();
+}
+
+/// The other rejoins of a group joined that way take only newer Welcomes. A
+/// database that can't say the epoch now refuses none of them for good.
+#[test]
+fn a_core_that_cant_be_read_refuses_no_other_rejoin() {
+    let (_dir, node, group) = node();
+    pending_join(&node, "inv-2");
+    let key = format!("{}/inv-2", crate::invites::REJOIN_KEY);
+    let target = json!({"group_id": group});
+    exec(
+        &node,
+        "INSERT INTO kv (key, value) VALUES (?, ?)",
+        &[text(&key), text(&target.to_string())],
+    );
+    let kept = || {
+        let value = rows(&node, &format!("SELECT value FROM kv WHERE key = '{key}'"));
+        parsed(&value[0][0])
+    };
+    let joined = (group.clone(), None);
+    let fail = || node.fail_message(&welcome("m-jw"), &failure(), None, Some(&joined), true);
+    let databases = node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    fail().unwrap_err();
+    assert_eq!(kept(), target);
+    databases.core_faults().heal();
+    fail().unwrap();
+    let epoch = rows(&node, "SELECT epoch FROM groups")[0][0].clone();
+    assert_eq!(kept(), json!({"group_id": group, "joined_at": epoch}));
+}
+
+/// The runtime stops as a failed Welcome's group is looked up: nothing is
+/// known of it, and nothing can be recorded of it either, so the relay's next
+/// delivery finds it as it was.
+#[tokio::test]
+async fn a_stopped_runtime_records_no_joined_group() {
+    let (_dir, node, group) = node();
+    let gid = b64_decode(&group, "group_id").unwrap();
+    assert!(node.core_joined(&gid).unwrap().2.is_some());
+    node.stop().await;
+    let unknown = (String::new(), String::new(), None);
+    assert_eq!(node.core_joined(&gid).unwrap(), unknown);
+    node.fail_message(
+        &welcome("m-jw"),
+        &failure(),
+        None,
+        Some(&(group.clone(), None)),
+        true,
+    )
+    .unwrap_err();
+}

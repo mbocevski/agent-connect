@@ -272,20 +272,25 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Deciding<'b, 'a, T, M> 
         let group_id = self.group_id_();
         let hop = self.received_hop(tx, inner).map_err(storage)?;
         let floor = match self.group.policy.get("floor") {
-            None => "free",
-            Some(Value::String(f)) => f.as_str(),
+            // The core writes a mode in every policy: without one, the group
+            // was recorded but its policy never was. What it allows isn't
+            // known, so the agent only sees the message.
+            None => None,
+            Some(Value::String(f)) => Some(f.as_str()),
             // `str()` of anything else is no floor mode.
-            Some(_) => "",
+            Some(_) => Some(""),
         };
-        let mut addressed = addressed_to_me(
-            floor,
-            inner,
-            &self.me,
-            &self.my_instance,
-            moderator,
-            holder,
-            Some(identity),
-        );
+        let mut addressed = floor.is_some_and(|floor| {
+            addressed_to_me(
+                floor,
+                inner,
+                &self.me,
+                &self.my_instance,
+                moderator,
+                holder,
+                Some(identity),
+            )
+        });
         let kind = inner
             .get("kind")
             .and_then(Value::as_str)
@@ -1651,22 +1656,26 @@ mod tests {
         );
     }
 
-    /// A policy with no `floor` is a free floor, so a message to everyone is
-    /// addressed to this instance. A `floor` that names no mode (a number) is
-    /// no floor mode: nothing is addressed to this instance, which holds
-    /// neither the moderator's role nor the floor.
+    /// A policy with no `floor` was never recorded, as when the core couldn't
+    /// be read at a join: nothing is addressed to this instance, whose agent
+    /// only sees the message. A `floor` that names no mode (a number) is no
+    /// floor mode: neither is anything then, as this instance holds neither
+    /// the moderator's role nor the floor.
     #[tokio::test]
-    async fn a_policy_without_a_floor_is_free_and_one_without_a_mode_addresses_nobody() {
+    async fn a_policy_without_a_floor_or_a_mode_addresses_nobody() {
         let (_dir, node, group) = node();
         let addressed = |msg_id: &str| delivery_of(&node, msg_id)["addressed_to_me"].clone();
-        write(
+        write(&node, "UPDATE groups SET policy = '{}'");
+        receive(
             &node,
-            "UPDATE groups SET policy = json_remove(policy, '$.floor')",
-        );
-        receive(&node, &group, "m-free", &event_of(&message(), false), true)
-            .await
-            .unwrap();
-        assert_eq!(addressed("m-free"), true);
+            &group,
+            "m-unknown",
+            &event_of(&message(), false),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(addressed("m-unknown"), false);
         write(
             &node,
             "UPDATE groups SET policy = json_set(policy, '$.floor', 7)",

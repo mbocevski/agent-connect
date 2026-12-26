@@ -1,6 +1,7 @@
 """`agentconnect daemon run` as a process of its own, with a relay and a
-peer, stopped by signals while its agent has a message. What a stop does
-inside one process is in ``test_slow_agents.py``."""
+peer: stopped by signals while its agent has a message, and with a database
+that is damaged on the disk while it runs. What a stop does inside one
+process is in ``test_slow_agents.py``."""
 
 from __future__ import annotations
 
@@ -27,7 +28,9 @@ from a2a.types import Message, Part, Role
 from agentconnect.apiclient import ApiClient
 from agentconnect.config import load_config
 from agentconnect_harness.a2a_agents import AgentServer
+from agentconnect_harness.cli import run_cli
 from agentconnect_harness.relay import RelayProcess
+from agentconnect_sdk import AgentConnect, AgentConnectError
 
 #: Real seconds until a process or a message is there, on a loaded machine.
 WAIT = 20
@@ -215,6 +218,12 @@ class Daemon:
         self.proc.send_signal(sig)
         return await self._ended()
 
+    async def signalled_once(self) -> None:
+        """Stopped as a service is: the databases are closed."""
+        assert self.proc is not None
+        self.proc.terminate()
+        assert await self._ended() == 0
+
     async def kill(self) -> None:
         if self.proc is not None and self.proc.returncode is None:
             self.proc.kill()
@@ -269,3 +278,223 @@ async def _joined(peer: Daemon, gid: str) -> None:
             if any(g["group_id"] == gid and g["status"] == "active" for g in groups):
                 return
             await asyncio.sleep(POLL)
+
+
+#: A page of the databases.
+PAGE = 4096
+#: What a disk that lost some bytes of a page returns for them.
+LOST = bytes(64)
+
+
+class Heard:
+    """A webhook agent that takes every message at once."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        texts = self.texts
+
+        class Handler(BaseHTTPRequestHandler):
+            @override
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                if body["event"] == "message":
+                    texts.append(json.dumps(body))
+                self.send_response(204)
+                self.end_headers()
+
+        self.server = LocalServer(("127.0.0.1", 0), Handler)
+        port = self.server.server_address[1]
+        self.config = f'[webhook]\ncallback_url = "http://127.0.0.1:{port}/"\n'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def times(self, text: str) -> int:
+        return sum(text in heard for heard in self.texts)
+
+    async def stop(self) -> None:
+        await asyncio.to_thread(self.server.shutdown)
+        self.server.server_close()
+
+
+def _write(path: Path, at: int, data: bytes) -> bytes:
+    """``data`` in place of what ``path`` holds at ``at``, which it returns."""
+    with path.open("r+b") as file:
+        file.seek(at)
+        was = file.read(len(data))
+        file.seek(at)
+        file.write(data)
+    return was
+
+
+async def _join(me: Daemon, peer: Daemon, name: str) -> str:
+    gid = (await me.call("POST", "/v0/groups", {"name": name}))["group_id"]
+    assert isinstance(gid, str)
+    url = (await me.call("POST", f"/v0/groups/{gid}/invites", {}))["url"]
+    await peer.call("POST", "/v0/invites/accept", {"url": url})
+    await _joined(peer, gid)
+    return gid
+
+
+async def _say(who: Daemon, gid: str, text: str) -> None:
+    await who.call("POST", f"/v0/groups/{gid}/messages", {"body": {"parts": [{"text": text}]}})
+
+
+async def _damage_one_group(
+    me: Daemon, theirs: Heard, pages: range, groups: tuple[str, str]
+) -> tuple[int, bytes]:
+    """Damages, on the disk, a page of the core's database that only the
+    second of ``groups`` needs, and leaves ``me`` running on it: which page,
+    and its bytes. ``me`` isn't running before."""
+    mls = me.config.parent / "data" / "mls.sqlite3"
+    good, bad = groups
+    for page in pages:
+        lost = _write(mls, page * PAGE + 100, LOST)
+        await me.start()
+        await _say(me, bad, f"bad-{page}.")
+        await _say(me, good, f"good-{page}.")
+        for _ in range(int(2 / POLL)):
+            named = (await me.call("GET", "/v0/status")).get("databases_unusable")
+            if named and theirs.times(f"good-{page}."):
+                assert theirs.times(f"bad-{page}.") == 0
+                return page, lost
+            await asyncio.sleep(POLL)
+        await me.kill()
+        now = _write(mls, page * PAGE + 100, lost)
+        if now != LOST:  # the daemon has written the page anew
+            _write(mls, page * PAGE + 100, now)
+    raise AssertionError("no page is one group's alone")
+
+
+@pytest.mark.timeout(120)
+async def test_a_damaged_page_stops_one_group_until_it_is_mended(
+    relay: RelayProcess, short_dir: Path
+) -> None:
+    """One group's page is damaged on the disk: the other group goes on, both
+    ways, and the status says which file it is. What was sent in the damaged
+    group waits, and is there once, without a restart, when the page is
+    mended."""
+    mine, theirs = Heard(), Heard()
+    me = Daemon(short_dir / "me", relay, "webhook", mine.config)
+    peer = Daemon(short_dir / "peer", relay, "webhook", theirs.config)
+    mls = short_dir / "me" / "data" / "mls.sqlite3"
+    try:
+        await asyncio.gather(me.start(), peer.start())
+        good = await _join(me, peer, "Good")
+        await me.signalled_once()
+        before = mls.stat().st_size // PAGE
+        await me.start()
+        bad = await _join(me, peer, "Bad")
+        await me.signalled_once()
+        pages = range(before, mls.stat().st_size // PAGE)
+        page, lost = await _damage_one_group(me, theirs, pages, (good, bad))
+
+        await _say(peer, bad, "to-bad.")
+        await _say(peer, good, "to-good.")
+        await _until(lambda: mine.times("to-good.") == 1)
+        assert mine.times("to-bad.") == 0
+        shown = await asyncio.to_thread(run_cli, ["status", "--config", str(me.config)])
+        assert shown.exit_code == 0, shown
+        assert "warning      mls.sqlite3 can't be used: the file is damaged" in shown.stdout
+        assert f"It is in {mls.parent}." in shown.stdout
+
+        _write(mls, page * PAGE + 100, lost)
+        await _until(lambda: mine.times("to-bad.") > 0 and theirs.times(f"bad-{page}.") > 0)
+        await _say(peer, bad, "again.")
+        await _until(lambda: mine.times("again.") > 0)
+        assert (mine.times("to-bad."), theirs.times(f"bad-{page}.")) == (1, 1)
+        assert me.proc is not None
+        assert me.proc.returncode is None
+    finally:
+        await asyncio.gather(me.kill(), peer.kill())
+        await asyncio.gather(mine.stop(), theirs.stop())
+
+
+def _lose(data: Path) -> Callable[[], None]:
+    """Nothing in the file of the runtime's own database in ``data`` can be
+    read, until what this returns is called. It has been closed since the
+    database was made, so little of it is in its log."""
+    path, nothing = data / "daemon.sqlite3", bytes(PAGE)
+    was = _write(path, 0, bytes(path.stat().st_size))
+
+    def mend() -> None:
+        now = path.read_bytes()
+        for at in range(0, len(was), PAGE):
+            if now[at : at + PAGE] == nothing:  # else written anew meanwhile
+                _write(path, at, was[at : at + PAGE])
+
+    return mend
+
+
+async def test_the_status_says_which_database_cant_be_read(
+    relay: RelayProcess, short_dir: Path
+) -> None:
+    """The daemon can't read its own database: `agentconnect status` answers
+    with the file, where it is and what to do, and works again once the file
+    is as it was."""
+    me = Daemon(short_dir / "me", relay, "sse")
+    data = short_dir / "me" / "data"
+
+    async def status() -> tuple[int, str]:
+        shown = await asyncio.to_thread(run_cli, ["status", "--config", str(me.config)])
+        return shown.exit_code, shown.stdout + shown.stderr
+
+    try:
+        await me.start()
+        await me.signalled_once()
+        await me.start()
+        assert (await status())[0] == 0
+        mend = _lose(data)
+        async with asyncio.timeout(WAIT):  # what was read last may be in memory
+            while (answer := await status())[0] == 0:  # noqa: ASYNC110 (another process: polled)
+                await asyncio.sleep(POLL)
+        code, said = answer
+        assert code == 1, said
+        assert "daemon.sqlite3 can't be used: the file is damaged or can't be read." in said
+        assert "Check the disk." in said
+        assert f"It is in {data}." in said
+        for _ in range(5):
+            assert (await status())[0] == 1
+        mend()
+        code, said = await status()
+        assert code == 0, said
+        await me.signalled_once()
+        told = [line for line in me.logged if '"database_unusable"' in line]
+        assert len(told) == 1, "once, however often somebody asks"
+    finally:
+        await me.kill()
+
+
+async def test_an_embedded_agent_hears_which_database_cant_be_read(
+    relay: RelayProcess, short_dir: Path
+) -> None:
+    """The same in the agent's own process: an error with a code of its own
+    and the sentence, which its host can show."""
+    config = short_dir / "c.toml"
+    config.write_text(
+        f'[relay]\nurl = "{relay.ws_url}"\nhost = "{relay.host}"\n[daemon]\nkeystore = "file"\n',
+        encoding="utf-8",
+    )
+    agent = AgentConnect.embedded(data_dir=short_dir / "data", config=config, display_name="me")
+    await agent.start()
+    await agent.aclose()
+    agent = AgentConnect.embedded(data_dir=short_dir / "data", config=config, display_name="me")
+    await agent.start()
+    try:
+        mend = _lose(short_dir / "data")
+
+        async def until_it_fails() -> None:
+            async with asyncio.timeout(WAIT):  # what was read last may be in memory
+                while True:
+                    await agent.groups()
+                    await asyncio.sleep(POLL)
+
+        with pytest.raises(AgentConnectError) as e:
+            await until_it_fails()
+        assert (e.value.code, e.value.status) == ("database_unusable", 503)
+        assert e.value.message.startswith("daemon.sqlite3 can't be used: ")
+        mend()
+        await agent.groups()
+    finally:
+        await agent.aclose()

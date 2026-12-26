@@ -347,6 +347,41 @@ fn sent_by<'e, S: Store>(client: &'e Client<S>, event: &'e Event) -> std::borrow
     }
 }
 
+#[cfg(all(feature = "sqlite", unix))]
+impl Client<crate::provider::SqliteStore> {
+    /// Opens the store's database again if its connection has broken
+    /// ([`SqliteStore::reopen_if_broken`](crate::provider::SqliteStore::reopen_if_broken)).
+    /// A [`Group`] in memory is as it was after its last step: one that failed
+    /// was undone in it, too.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be opened: try again.
+    pub fn reopen_if_broken(&mut self) -> Result<bool> {
+        self.provider.store_mut().reopen_if_broken()
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Client<crate::provider::SqliteStore> {
+    /// Writes to the store, and leaves nothing behind: whether it can be
+    /// written again, which [`StoreFaults::trouble`] then tells. Needed only
+    /// after a failure, as every step that is saved says the same.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn try_a_write(&self) -> Result<()> {
+        use crate::provider::sealed::Backend;
+
+        const KEY: &[u8] = b"ac/try-a-write";
+        let tx = Tx::begin(self.store())?;
+        Backend::put_record(self.store(), KEY, Some(b"1"))?;
+        Backend::put_record(self.store(), KEY, None)?;
+        tx.commit()
+    }
+}
+
 impl<S: Store> Client<S> {
     /// A client for `instance` over `store`.
     ///
@@ -4285,6 +4320,8 @@ mod refused_commit_tests;
 mod refused_join_tests;
 #[cfg(test)]
 mod rejoin_tests;
+#[cfg(all(test, feature = "sqlite", unix))]
+mod reopen_tests;
 #[cfg(test)]
 mod sas_grind_tests;
 #[cfg(all(test, feature = "sqlite"))]

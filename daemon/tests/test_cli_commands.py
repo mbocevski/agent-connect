@@ -1533,6 +1533,41 @@ def test_status_over_fake(fake: Fake) -> None:
     assert "warning      offline for days: soon gone" in fake.run("status").stdout
 
 
+def test_status_says_which_database_fails_and_what_helps(fake: Fake) -> None:
+    said = "daemon.sqlite3 can't be used: the disk is full. Free some disk space."
+    fake.routes["GET /v0/status"] = ApiClientError(503, "database_unusable", said)
+    result = fake.run("status")
+    assert result.exit_code == 1
+    assert said in result.output
+    assert "It is in " in result.output
+    assert fake.json("status")[1]["error"]["code"] == "database_unusable"
+    # Another failure is said as before.
+    fake.routes["GET /v0/status"] = ApiClientError(503, "busy", "the node is stopped")
+    assert "It is in " not in fake.run("status").output
+    # The core's database alone: the status answers and warns.
+    fake.routes["GET /v0/status"] = {
+        "identity": ME,
+        "fingerprint": "fp",
+        "relay": {"url": "ws://r", "connected": True},
+        "groups": 1,
+        "out_of_sync": [],
+        "outbox_queued": 0,
+        "inbox_pending": 0,
+        "pending_approvals": 0,
+        "databases_unusable": [
+            {
+                "database": "mls.sqlite3",
+                "problem": "disk I/O error",
+                "help": "Check the disk.",
+            }
+        ],
+    }
+    result = fake.run("status")
+    assert result.exit_code == 0
+    line = "warning      mls.sqlite3 can't be used: disk I/O error. Check the disk. It is in "
+    assert line in result.stdout
+
+
 def test_help_documents_exit_codes_and_the_human_token() -> None:
     top = runner.invoke(cli.app, ["--help"]).stdout
     assert "Exit codes" in top

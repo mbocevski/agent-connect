@@ -894,14 +894,22 @@ fn restarted(dir: &tempfile::TempDir) -> ListingManager<Host> {
 
 /// [`restarted`], with the host changed by `change` first.
 fn restarted_with(dir: &tempfile::TempDir, change: impl FnOnce(&mut Host)) -> ListingManager<Host> {
+    let manager = unloaded(reopen(dir.path()), change);
+    manager.load_doors().unwrap();
+    manager
+}
+
+/// [`restarted_with`] over `store`, its doors not loaded yet.
+fn unloaded(
+    store: Store<SqlCipherStorage>,
+    change: impl FnOnce(&mut Host),
+) -> ListingManager<Host> {
     let text = std::fs::read_to_string(testdata("runtime-listing-worker.json")).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
     let case = json!({"doors_made": []});
-    let mut host = host(&case, &v["context"], reopen(dir.path()), None);
+    let mut host = host(&case, &v["context"], store, None);
     change(&mut host);
-    let manager = ListingManager::new(host);
-    manager.load_doors().unwrap();
-    manager
+    ListingManager::new(host)
 }
 
 /// A renewal that waits for the directory until `held` is dropped, and a
@@ -1622,4 +1630,58 @@ async fn failing_renewals_keep_few_doors_and_are_reported_once() {
     let row = listing_row(&manager, "planner");
     assert_eq!((row.state.as_str(), row.stale_since), ("published", None));
     assert_eq!(recorded(&manager, "listing_renewed").len(), 1);
+}
+
+/// A signed listing waits to be posted again, its door registered, so nothing
+/// is written before it goes out. Whatever page of the database is damaged,
+/// the directory gets the bytes that were signed, or nothing. (A pass reads
+/// the row more than once; that one read alone is never wrong is tested where
+/// the store reads.)
+#[tokio::test]
+async fn a_listing_read_wrong_is_never_posted() {
+    use std::os::unix::fs::FileExt as _;
+
+    const PAGE: usize = 4096;
+    let (dir, manager) = worker_case_failing("step_renews", Some("listing.after_sign"));
+    let _ = manager.step().await;
+    let signed = vec![b'x'; 9000];
+    let changed = manager.host().store.transaction(|tx| {
+        let sql = "UPDATE listings SET pending = ? WHERE pending IS NOT NULL";
+        tx.execute(sql, &[SqlValue::Blob(signed.clone())])
+    });
+    assert_eq!(changed.unwrap().changes, 1);
+    drop(manager);
+    let right: String = Sha256::digest(&signed)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = dir.path().join("daemon.sqlite3");
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut posted, mut held_back) = (0, 0);
+    for page in 1..bytes.len() / PAGE {
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[0x5a; 64], (page * PAGE + 100) as u64)
+            .unwrap();
+        let keys = MemoryKeyStore::new();
+        let key = Sha256::digest(b"agentconnect/test/data-dir-db-key");
+        keys.put(DB_KEY, &key).unwrap();
+        // What is read at the start says so there.
+        let Ok(data) = DataDir::open(dir.path(), &keys) else {
+            continue;
+        };
+        let manager = unloaded(Store::new(data.daemon), |_| ());
+        if manager.load_doors().is_err() {
+            continue;
+        }
+        let step = manager.step().await;
+        let calls = manager.host().calls.lock().unwrap().clone();
+        let sent: Vec<_> = calls.iter().filter(|c| c[0] == "publish").collect();
+        for call in &sent {
+            assert_eq!(call[1], json!(right), "page {page}");
+        }
+        posted += usize::from(!sent.is_empty());
+        held_back += usize::from(sent.is_empty() && step.is_err());
+    }
+    assert!(posted > 0 && held_back > 1, "{posted}, {held_back}");
 }

@@ -265,6 +265,9 @@ struct Sql {
     conn: Mutex<Connection>,
     /// What failed in the store itself ([`StoreFaults`]).
     faults: StoreFaults,
+    /// How to open it again; none for one in memory or in a VFS.
+    #[cfg(feature = "native")]
+    reopen: Option<agentconnect_core::reopen::Reopen>,
 }
 
 /// How the SQL that rolls a step back starts.
@@ -344,6 +347,8 @@ impl Sql {
         Self {
             conn: Mutex::new(conn),
             faults: StoreFaults::default(),
+            #[cfg(feature = "native")]
+            reopen: None,
         }
     }
 
@@ -366,8 +371,8 @@ impl Sql {
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         Self::may_open()?;
-        let conn = self.lock();
-        self.run(&conn, f)
+        let mut conn = self.lock();
+        self.run(&mut conn, f)
     }
 
     /// Whether a transaction may open on this thread now.
@@ -407,7 +412,7 @@ impl Sql {
         Self::may_open()?;
         let deadline = std::time::Instant::now() + limit;
         let mut pause = std::time::Duration::from_millis(1);
-        let conn = loop {
+        let mut conn = loop {
             match self.conn.try_lock() {
                 // As `lock` takes a poisoned one: rolled back as it unwound.
                 Ok(conn) => break conn,
@@ -424,7 +429,7 @@ impl Sql {
                 }
             }
         };
-        self.run(&conn, f)
+        self.run(&mut conn, f)
     }
 
     /// The same where there is one thread: nothing can let the lock go while
@@ -436,7 +441,7 @@ impl Sql {
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         Self::may_open()?;
-        let conn = match self.conn.try_lock() {
+        let mut conn = match self.conn.try_lock() {
             Ok(conn) => conn,
             // As `lock` takes a poisoned one: rolled back as it unwound.
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -444,19 +449,44 @@ impl Sql {
                 return Err(StorageError::Backend("the store is busy".into()));
             }
         };
-        self.run(&conn, f)
+        self.run(&mut conn, f)
     }
 
     /// Run `f` in one transaction on `conn`, the connection's lock held.
     fn run<R>(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         let _open = Open::enter();
         if self.faults.ended() {
             return Err(StorageError::Stopped);
         }
+        #[cfg(feature = "native")]
+        if let Some(reopen) = self.reopen.as_ref().filter(|_| self.faults.broken()) {
+            reopen.replace(conn, &self.faults).map_err(backend)?;
+        }
+        #[cfg(feature = "native")]
+        let changes = conn.total_changes();
+        let out = self.run_on(conn, f);
+        // A read can have given wrong content without an error. If something
+        // was changed, that was looked at before the commit.
+        #[cfg(feature = "native")]
+        if self.reopen.is_some()
+            && !self.faults.broken()
+            && (out.is_err() || conn.total_changes() == changes)
+        {
+            agentconnect_core::reopen::check(conn, &self.faults).map_err(backend)?;
+        }
+        out
+    }
+
+    /// [`Sql::run`] on a connection that works.
+    fn run_on<R>(
+        &self,
+        conn: &Connection,
+        f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
         let changes = conn.total_changes();
         // IMMEDIATE: the write lock is taken at the start, so a transaction
         // never fails half-way for want of it. Dropped without a commit (an
@@ -478,6 +508,10 @@ impl Sql {
             return Err(StorageError::Aborted(POISONED.into()));
         }
         let step_undone = sql_tx.step_undone;
+        #[cfg(feature = "native")]
+        if self.reopen.is_some() && conn.total_changes() != changes {
+            agentconnect_core::reopen::check(conn, &self.faults).map_err(backend)?;
+        }
         commit_check::commit(conn, &self.faults, changes, || tx.commit()).map_err(|failed| {
             match failed {
                 CommitFailed::Undone(e) => backend(e),
@@ -638,6 +672,27 @@ impl std::fmt::Debug for SqlCipherStorage {
     }
 }
 
+/// Sets up a connection to a database opened again, as the first one was. It
+/// has its write-ahead log already: setting that would write.
+#[cfg(feature = "native")]
+fn set_up_again(conn: &Connection) -> agentconnect_core::Result<()> {
+    let failed = |e: rusqlite::Error| agentconnect_core::Error::Storage(e.to_string());
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;")
+        .map_err(failed)?;
+    let journal: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .map_err(failed)?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(failed)?;
+    if journal != "wal" || version > crate::store::schema::SCHEMA_VERSION {
+        return Err(agentconnect_core::Error::Storage(
+            "the database is of another version".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Create `path` empty if it is missing and make it 0600, its directory
 /// (and parents) made 0700 (`keystore.private_file`).
 #[cfg(feature = "native")]
@@ -693,9 +748,10 @@ impl SqlCipherStorage {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
         )
         .map_err(backend)?;
-        Ok(Self {
-            sql: Sql::new(conn),
-        })
+        let mut sql = Sql::new(conn);
+        let again = agentconnect_core::reopen::Reopen::new(path, key, true, set_up_again);
+        sql.reopen = Some(again.map_err(backend)?);
+        Ok(Self { sql })
     }
 
     /// Opens the database at `path` under `key`, creating it first if it is

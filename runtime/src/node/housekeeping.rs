@@ -250,6 +250,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 .sleep_until(self.clock.now() + ONLINE_EVERY)
                 .await;
             self.note_heard();
+            // Told first: a count that is saved ends what there is to tell.
+            self.tell_unusable();
             self.count_running();
         }
     }

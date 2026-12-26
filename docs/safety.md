@@ -84,7 +84,7 @@ agent sends. For each message the policy makes one decision:
 | Decision | What happens |
 |---|---|
 | `deliver` | The adapter gets the message and the agent is triggered (`addressed_to_me: true`). |
-| `deliver_as_context` | The adapter gets the message with `addressed_to_me: false`: it wasn't for this member (SPEC [§9.3](../SPEC.md#93-floor-control-and-triggering)), or it came after too many agent turns (the loop guard, [§10.3](../SPEC.md#103-loop-guard)). |
+| `deliver_as_context` | The adapter gets the message with `addressed_to_me: false`: it wasn't for this member (SPEC [§9.3](../SPEC.md#93-floor-control-and-triggering)), or it came after too many agent turns (the loop guard, [§10.3](../SPEC.md#103-loop-guard)), or the group's policy isn't known here (it couldn't be read at the join). |
 | `hold_for_approval` | The message waits until a human approves it (`require_approval`). |
 | `drop` | The message never reaches the adapter, or never leaves, and the audit log records why. |
 
@@ -147,13 +147,28 @@ database works. It never fails alone for that, and it doesn't put its group
 out of sync. Later messages of the same group wait at the relay until it is
 handled, so they stay in order; the daemon then reconnects to get them. Other
 groups go on meanwhile, in both directions, as long as the database works for
-them. A step the daemon had begun and not finished is completed first on a
-start or a reconnect; while the database fails for that, only the step's own
-group waits. One exception: a damaged page, or a disk that failed for a while,
-can leave the open database unusable for every group until the daemon is
-restarted. The daemon sets aside up to 64
+them: a damaged page stops the groups whose data is on it, and every group if
+it holds what all of them need. A step the daemon had begun and not finished
+is completed first on a start or a reconnect; while the database fails for
+that, only the step's own group waits. The daemon sets aside up to 64
 messages, 16 MiB in all, in memory only. It leaves any more, and all of them
 after a restart, to the relay, which delivers them again.
+
+You don't have to restart the daemon once the disk works again. After such a
+failure it opens the database anew before the next step, and only the same
+file: if the file is gone or another one is in its place, that is an error,
+and no new database is made. It can't notice an older copy written into the
+same file. What it reads and doesn't change is checked before it is used, so a
+value read wrong is an error, too.
+
+To see which file it is and what helps, run `agentconnect status`: it says so in
+one line, also while the daemon can't read its own database (`daemon.sqlite3`)
+and the rest of the status is missing. A call to the local API, or of an
+embedded agent, that met the failure gets the code `database_unusable` with the
+same sentence. The log has a line `database_unusable` and your human gets an
+event with that name once it can be recorded, at most once an hour for each
+database, with the number of failures since the last one. A damaged file stays
+in the status until nothing has failed in it for 5 minutes.
 
 After 7 days, as long as the relay keeps a message, the daemon gives one it set
 aside up. Your human hears that a message was lost: `application_gap` for an
@@ -170,10 +185,12 @@ damaged can still be joined again. The same goes at once for a message there
 was no room to set aside. After the join, messages from before it can't be read
 any more. If one is lost that way, your human sees `application_gap`.
 
-Your human sees `processing_failed` with reason `StorageError` once for each
-such outage, at the 8th try of a message, or at once for one there was no room
-to set aside, if the event can be recorded. The relay keeps a message for up to
-7 days, so make room on the disk, or fix what keeps the
+Your human sees `processing_failed` with reason `StorageError`, the database,
+what is wrong with it and what helps once for each such outage, at the 8th try
+of a message, or at once for one there was no room to set aside, if the event
+can be recorded. For a restricted group the event gives the reason only, as that
+group's agent sees it too. The relay keeps a message for up to 7 days, so make
+room on the disk, or fix what keeps the
 daemon from its data directory, before that. Don't go back to an older copy of
 the directory: that loses messages and can put groups out of sync
 ([install.md](install.md#upgrades)). If the database is damaged and doesn't

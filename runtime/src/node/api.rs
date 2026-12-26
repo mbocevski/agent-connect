@@ -448,7 +448,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             serves_queue: self.serves_deliveries(),
             now: self.now_secs(),
         };
-        self.api_tx(|tx| status::status(tx, &facts, scope))
+        let mut status = self.api_tx(|tx| status::status(tx, &facts, scope))?;
+        // Read last: a database that failed for the counts above is in it.
+        let mut unusable = self.unusable_now();
+        if !unusable.is_empty() {
+            self.tell_unusable();
+            unusable = self.unusable_now();
+        }
+        if let (false, crate::pyjson::Json::Object(fields)) = (unusable.is_empty(), &mut status) {
+            fields.push((
+                "databases_unusable".into(),
+                crate::pyjson::Json::Array(unusable),
+            ));
+        }
+        Ok(status)
     }
 
     /// Run one of an adapter's own calls, its send or a withdrawal.
@@ -465,7 +478,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let _lent = self.lend().ok_or_else(stopped)?;
         let outcome = self.outcome();
         call().map_err(|e| {
-            let e = outcome.of(e);
+            let e = outcome.of(e, true);
             // The stop took the databases before the call did.
             if e.code == "internal" && self.databases().is_none() {
                 stopped()

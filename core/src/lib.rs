@@ -63,6 +63,8 @@ pub mod panic;
 pub mod policy;
 pub mod provider;
 mod records;
+#[cfg(all(feature = "sqlite", unix))]
+pub mod reopen;
 pub mod rng;
 pub mod sas;
 pub mod succession;

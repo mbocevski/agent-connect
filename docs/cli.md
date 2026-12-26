@@ -397,7 +397,7 @@ agentconnect version [OPTIONS]
 
 ### `agentconnect status`
 
-Show the running daemon's status (reads the local API), with a warning when it has been offline for days: the relay keeps a mailbox for 7. Says so too when an MCP session left messages that this runtime doesn't deliver.
+Show the running daemon's status (reads the local API), with a warning when it has been offline for days: the relay keeps a mailbox for 7. Says so too when an MCP session left messages that this runtime doesn't deliver, and warns of a database that can't be used: which file it is and what helps.
 
 ```text
 agentconnect status [OPTIONS]

@@ -1306,10 +1306,18 @@ mod tests {
         // Merged: a refusal now would discard nothing.
         let ct =
             agentconnect_core::encoding::b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
+        let c = Committer::new(&node);
+        let msg_id = env["msg_id"].as_str().unwrap();
+        assert_eq!(c.keep_refused(&group, msg_id, &ct), Ok(Keep::Merged));
+        // Nor does a core that can't say so now: that isn't a "no".
+        let databases = node.databases().unwrap();
+        let faults = databases.core_faults();
+        faults.fail(agentconnect_core::provider::RECORD_READ, 11);
         assert_eq!(
-            Committer::new(&node).keep_refused(&group, env["msg_id"].as_str().unwrap(), &ct),
-            Ok(Keep::Merged)
+            c.keep_refused(&group, msg_id, &ct),
+            Err(CoreError::Transient)
         );
+        faults.heal();
     }
 
     /// An own commit the relay took whose follow-up then fails: the

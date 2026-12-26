@@ -155,6 +155,7 @@ pub(crate) mod test_support;
 mod tier;
 mod tx;
 mod unstarted;
+mod unusable;
 mod waiting;
 
 use crate::runner::{SUPERVISOR_BASE, SUPERVISOR_CAP};
@@ -291,6 +292,11 @@ impl Databases {
         &self.core_faults
     }
 
+    /// The failures of both: the runtime's database, then the core's store.
+    pub(crate) fn both_faults(&self) -> [&StoreFaults; 2] {
+        [self.store().faults(), &self.core_faults]
+    }
+
     /// How many calls of either database have failed because it couldn't
     /// work: a full disk, an I/O error, a damaged page. Nothing a peer sends
     /// makes one ([`agentconnect_core::provider::is_outage`]).
@@ -340,15 +346,24 @@ impl Databases {
 pub struct CoreClient(Mutex<Client<SqliteStore>>);
 
 impl CoreClient {
-    /// Lock the client, as [`Mutex::lock`].
+    /// Lock the client, as [`Mutex::lock`]. A database whose connection has
+    /// broken is opened again first.
     ///
     /// # Errors
     ///
     /// A poisoned lock, with its guard, as [`Mutex::lock`].
-    pub fn lock(&self) -> LockResult<ClientGuard<'_>> {
-        let held = |guard| ClientGuard {
-            guard,
-            _held: CoreHeld::enter(),
+    pub fn lock<'a>(&'a self) -> LockResult<ClientGuard<'a>> {
+        let held = |guard: MutexGuard<'a, Client<SqliteStore>>| {
+            #[cfg(feature = "native")]
+            let mut guard = guard;
+            // No step is under way. If it can't be opened, the next one fails
+            // on it and is an outage's, as this one would be.
+            #[cfg(feature = "native")]
+            let _ = guard.reopen_if_broken();
+            ClientGuard {
+                guard,
+                _held: CoreHeld::enter(),
+            }
         };
         self.0
             .lock()
@@ -418,6 +433,8 @@ pub struct Node<T: Transport, M: Timer> {
     inbound: inbound::InboundState,
     /// What a database that couldn't work left waiting.
     outage: outage::Outage,
+    /// What the human was told of a database that can't work.
+    telling: unusable::Telling,
     events: events::EventsState,
     /// Queueing's wake-ups of the outbox.
     send: Arc<send::SendState>,
@@ -759,6 +776,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             host_calls: watch::Sender::new(0),
             inbound: inbound::InboundState::new(frames_in),
             outage: outage::Outage::default(),
+            telling: unusable::Telling::default(),
             events: events::EventsState::new(rng(options.testing, "event-ids")?),
             send: Arc::default(),
             outbox: outbox::OutboxState::new(rng(options.testing, "outbox")?),

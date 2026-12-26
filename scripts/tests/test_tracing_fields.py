@@ -57,6 +57,8 @@ CODE_FIELDS = {
     "connection",
     "connections",
     "count",
+    # One of the runtime's two files, by its fixed name.
+    "database",
     # Seconds to the next try, of the reconnect backoff.
     "delay",
     "error",

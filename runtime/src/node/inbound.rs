@@ -325,7 +325,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if failure.not_served() || !self.tells_give_up(failure) {
             return;
         }
-        let data = crate::json_object! { "reason": crate::inbound::reported(reason) };
+        let mut data = vec![(
+            "reason".to_owned(),
+            Json::String(crate::inbound::reported(reason).into()),
+        )];
+        // Not to the agent of a restricted group, which sees this event: a call
+        // of its that fails doesn't say so either. The human has
+        // `database_unusable`.
+        let restricted = failure.group_id.as_deref().is_some_and(|g| {
+            crate::emit::Recording::visible_to_restricted(self, g).unwrap_or(true)
+        });
+        if failure.store_fails() && !restricted {
+            data.extend(self.blamed());
+        }
+        let data = Json::Object(data);
         let (group, mut events) = (failure.group_id.as_deref(), Vec::new());
         let told = self.emit_batched(self, group, "processing_failed", None, &data, &mut events);
         // Told once it is on record, even if the database fails right after.
