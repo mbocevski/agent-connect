@@ -174,6 +174,10 @@ pub struct Options {
     /// The backoff jitter's randomness (`Options.backoff_rng`); the
     /// operating system's if none.
     pub backoff_rng: Option<Rng>,
+    /// A test's human, on a host that has none, who may also own groups:
+    /// test builds only.
+    #[cfg(all(feature = "testing", not(feature = "native")))]
+    pub testing_human: Option<crate::tokens::Presented>,
 }
 
 impl Default for Options {
@@ -184,6 +188,8 @@ impl Default for Options {
             holder: Holder::Daemon,
             keystore_kind: "file",
             backoff_rng: None,
+            #[cfg(all(feature = "testing", not(feature = "native")))]
+            testing_human: None,
         }
     }
 }
@@ -430,6 +436,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// The received succession votes' rates (`Succession`).
     succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
+    /// Whether this member may own a group: not in a browser (ADR-011 §7).
+    may_own: bool,
     /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
     #[cfg(feature = "native")]
     card_keys: CardKeys,
@@ -567,6 +575,7 @@ struct Opened {
     mls: SqliteStore,
     daemon: SqlCipherStorage,
     tokens: Tokens,
+    may_own: bool,
     #[cfg(feature = "native")]
     card_keys: CardKeys,
     #[cfg(feature = "native")]
@@ -658,6 +667,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             mls,
             daemon,
             tokens,
+            may_own,
             #[cfg(feature = "native")]
             card_keys,
             #[cfg(feature = "native")]
@@ -759,6 +769,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             erasing: Arc::default(),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
+            may_own,
             #[cfg(feature = "native")]
             card_keys,
             #[cfg(feature = "native")]

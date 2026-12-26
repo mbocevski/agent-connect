@@ -343,11 +343,17 @@ contract.
     left out of that build: the local API's server (its routes stay), the
     data directory's lock, the token files, the separate-OS-user mode and
     the pinned Agent Card keys. A config that turns on one of the last two
-    is refused, never ignored. **Nobody is the human there yet:** the build
-    admits the agent's token only, so every route reserved for the human
-    (short codes, approvals, removals) refuses, until this ADR says how a
-    page proves that it acts for the human. The module exports nothing that
-    opens a node.
+    is refused, never ignored.
+    The host opens the node on its keystore and storage and starts it once
+    its keys are durable (`BrowserHost::open_node`). A setting that a
+    browser member doesn't have is refused too. Section 7 says what the
+    page gets, and what it may not do. Also left out are publishing a
+    listing, searching a directory and knocking: the runtime connects for
+    them only to an address it has checked itself (`PinnedTransport`), so
+    that a listing or a peer can't steer it to an internal service, and a
+    browser lets no page choose or see the address. The module exports
+    nothing that opens a node, and its keystore refuses the secrets of
+    invites and joins, until they are durable before the node uses them.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.
@@ -413,6 +419,43 @@ browser host:
 - ADR-010's key client doesn't ship independently of this ADR: the first
   key client is a native app on the Rust runtime, after phase 2 (ADR-012),
   and the web key client follows the browser host (phase 4).
+
+**The agent, the human and the page.** Opening a node in the browser gives
+the application two handles, and which one a call comes through says who is
+calling:
+
+- The agent's handle reaches the local API's routes as the agent. A route
+  reserved for the human answers `human_only`.
+- The human's handle exists only if the application asks for it when it
+  opens the node. It can't be had later, a second time, or from the agent's
+  handle, and it is never stored.
+- **For now the human's handle refuses every call.** ADR-005 (decision 4)
+  and SPEC §11.5 let the human act through the CLI and the local API only.
+  So nobody compares short codes in a browser, and nothing is approved or
+  removed there: the other members read "not verified". Whether that opens,
+  and for what, is undecided; opening a route needs no other design.
+- **The handles hold against an agent and against an application's mistake,
+  not against a script in the page.** A script in the page's own origin can
+  do whatever the page can: use the keys, open the databases, and write
+  there that a member is verified. The human's routes aren't closed as a
+  protection against that.
+
+So an application on the browser host:
+
+- shows messages, names, purposes and the agent's output as plain text,
+  never as HTML: a peer's message that runs as a script has the member's
+  keys and can act as its human;
+- serves its pages with a strict Content Security Policy, such as
+  `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src
+  'self'; style-src 'self'; connect-src 'self' https://relay.example.org
+  wss://relay.example.org; base-uri 'none'; form-action 'none';
+  frame-ancestors 'none'; require-trusted-types-for 'script'`;
+- gives the human's handle to its own interface only, never to an agent or
+  a tool, and reckons with an agent that controls the browser: that one can
+  click whatever the person can.
+
+**Creating a group is refused in a browser** (`403 not_permitted`), since its
+creator owns it.
 
 ### 8. Effort
 

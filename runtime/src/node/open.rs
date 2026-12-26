@@ -148,6 +148,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 mls,
                 daemon,
                 tokens,
+                may_own: true,
                 card_keys,
                 gate,
                 lock: held,

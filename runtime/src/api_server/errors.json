@@ -92,7 +92,7 @@
   {
     "status": 403,
     "code": "not_permitted",
-    "meaning": "Policy, role or ownership change: the group policy doesn't let this identity make it now (the core's check, SPEC 9.2). Nothing was queued."
+    "meaning": "Policy, role or ownership change: the group policy doesn't let this identity make it now (the core's check, SPEC 9.2). Nothing was queued. Creating a group: a browser member can't own one."
   },
   {
     "status": 404,

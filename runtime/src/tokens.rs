@@ -203,6 +203,15 @@ impl Tokens {
             restricted: None,
         }
     }
+
+    /// These, with a test's `human`.
+    #[cfg(all(feature = "testing", not(feature = "native")))]
+    pub(crate) fn with_human(self, human: &Presented) -> Self {
+        Self {
+            human: Some(HumanDigest::new(human.as_str())),
+            ..self
+        }
+    }
 }
 
 impl fmt::Debug for Tokens {

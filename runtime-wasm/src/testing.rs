@@ -262,108 +262,172 @@ impl agentconnect_core::VfsFiles for Empty {
     }
 }
 
-/// A node opened on Node's memory VFS as member `name`, with `extra` in its
-/// config besides the relay's URL; not started.
-async fn open_node(
-    name: &str,
-    extra: &str,
-    agent: &agentconnect_runtime::tokens::Presented,
-) -> Result<agentconnect_runtime::node::Node<BrowserTransport, BrowserTimer>, JsError> {
-    use agentconnect_runtime::config::Config;
-    use agentconnect_runtime::node::{Node, Options};
-    use agentconnect_runtime::vfs_data_dir::{Found, VfsDataDir, begin_first_start};
-
-    let keys = Arc::new(BrowserKeyStore::open_in(name, true).await.map_err(js)?);
-    begin_first_start(keys.as_ref()).map_err(js)?;
-    let databases = VfsDataDir::open(
-        crate::storage::MEMORY_VFS,
-        &Empty,
-        &|file| format!("{name}-{file}"),
-        keys.as_ref(),
-        Found::Nothing,
-    )
-    .map_err(js)?;
-    let mut tables: Map<String, Value> = serde_json::from_str(extra).map_err(js)?;
-    tables.insert("relay".into(), json!({"url": "wss://relay.example.org"}));
-    let home = [("HOME".to_owned(), "/".to_owned())].into();
-    let config = Config::from_tables(&tables, false, "/config.toml".as_ref(), &home).map_err(js)?;
-    Node::open_on(
-        &config,
-        keys,
-        Arc::new(DateClock),
-        Arc::new(BrowserTimer),
-        Arc::new(BrowserTransport),
-        Options::default(),
-        databases,
-        agent,
-    )
-    .map_err(js)
+/// A member of a test: its node, opened by a host of its own on Node's
+/// memory VFS, and the handles that came with it, each to be taken once.
+#[wasm_bindgen]
+pub struct TestMember {
+    host: BrowserHost,
+    node: Option<crate::node::BrowserNode>,
+    agent: Option<crate::node::AgentHandle>,
+    human: Option<crate::node::HumanHandle>,
+    /// A test's human, who does what no browser offers: creates the group,
+    /// invites, approves and compares.
+    test_human: Option<(
+        agentconnect_runtime::api_server::router::Router<BrowserTransport, BrowserTimer>,
+        String,
+    )>,
 }
 
-/// Whether a node opens with `extra` in its config, or why not.
-#[wasm_bindgen(js_name = nodeOpens)]
-pub async fn node_opens(name: String, extra: String) -> Result<String, JsError> {
-    let agent = agentconnect_runtime::tokens::Presented::new(id16(&Rng::os().map_err(js)?)?);
-    Ok(match open_node(&name, &extra, &agent).await {
-        Ok(_) => "opened".into(),
-        Err(e) => String::from(js_sys::Error::from(JsValue::from(e)).message()),
-    })
-}
+#[wasm_bindgen]
+impl TestMember {
+    /// Open member `name` with `settings`, asking for the human's handle or
+    /// not, with a test's human or without, and with a keystore that takes
+    /// invites' and joins' secrets (`joins`) or the shipped one's rule.
+    pub async fn open(
+        name: String,
+        settings: String,
+        human: bool,
+        test_human: bool,
+        joins: bool,
+    ) -> Result<TestMember, JsError> {
+        use agentconnect_runtime::api_server::router::Router;
+        use agentconnect_runtime::node::Options;
+        use agentconnect_runtime::tokens::Presented;
 
-/// What a browser node's router says to each route of the table, asked with
-/// the agent's token, with another one and with none, each from a
-/// connection that would take the human's token:
-/// `[{route, human, agent, other, none}]`, `null` for let in, else the
-/// refusal's code.
-#[wasm_bindgen(js_name = nodeAdmission)]
-pub async fn node_admission(name: String) -> Result<String, JsError> {
-    use agentconnect_runtime::api_server::head::Head;
-    use agentconnect_runtime::api_server::router::Router;
-    use agentconnect_runtime::api_server::{Conn, Routes as _, routes};
-    use agentconnect_runtime::pyjson::Json;
-    use agentconnect_runtime::tokens::Presented;
-
-    let rng = Rng::os().map_err(js)?;
-    let (agent, other) = (id16(&rng)?, id16(&rng)?);
-    let node = open_node(&name, "{}", &Presented::new(agent.clone())).await?;
-    let router = Router::new(Arc::new(node));
-    let conn = Conn {
-        restricted: false,
-        peer: None,
-        human_allowed: true,
-        restricted_allowed: true,
-    };
-    let ask = |entry: &routes::Entry, token: Option<&str>| {
-        let head = Head {
-            method: entry.method.clone(),
-            target: entry.path.replace(['{', '}'], ""),
-            headers: token
-                .map(|t| ("authorization".to_owned(), format!("Bearer {t}")))
-                .into_iter()
-                .collect(),
-            length: 0,
+        let keys = Arc::new(BrowserKeyStore::open_in(&name, true).await.map_err(js)?);
+        if joins {
+            keys.allow_joins();
+        }
+        let host = BrowserHost::new(keys);
+        let settings: Map<String, Value> = serde_json::from_str(&settings).map_err(js)?;
+        let token = test_human
+            .then(|| Rng::os().map_err(js).and_then(|rng| id16(&rng)))
+            .transpose()?;
+        let options = Options {
+            testing_human: token.clone().map(Presented::new),
+            ..Options::default()
         };
-        router
-            .route(&head, &conn)
-            .err()
-            .map(|refused| match refused.payload.get("code") {
-                Some(Json::String(code)) => code.clone(),
-                _ => "no code".to_owned(),
-            })
-    };
-    let seen: Vec<Value> = routes::table()
-        .iter()
-        .map(|entry| {
-            json!({
-                "route": format!("{} {}", entry.method, entry.path),
-                "human": entry.human,
-                "agent": ask(entry, Some(&agent)),
-                "other": ask(entry, Some(&other)),
-                "none": ask(entry, None),
-            })
+        let opened = host
+            .open_node_with(
+                crate::storage::MEMORY_VFS,
+                &Empty,
+                &settings,
+                human,
+                options,
+            )
+            .await
+            .map_err(js)?;
+        let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
+        Ok(Self {
+            host,
+            node: Some(opened.node),
+            agent: Some(opened.agent),
+            human: opened.human,
+            test_human,
         })
+    }
+
+    #[wasm_bindgen(js_name = takeAgent)]
+    pub fn take_agent(&mut self) -> Option<crate::node::AgentHandle> {
+        self.agent.take()
+    }
+
+    #[wasm_bindgen(js_name = takeHuman)]
+    pub fn take_human(&mut self) -> Option<crate::node::HumanHandle> {
+        self.human.take()
+    }
+
+    /// Why the host doesn't open its node, asking for the human's handle, a
+    /// second time.
+    pub async fn again(&self) -> Result<String, JsError> {
+        match self
+            .host
+            .open_node(crate::storage::MEMORY_VFS, &Empty, &Map::new(), true)
+            .await
+        {
+            Ok(_) => Err(JsError::new("opened twice")),
+            Err(e) => Ok(e.to_string()),
+        }
+    }
+
+    /// A call as the test's human.
+    #[wasm_bindgen(js_name = asTestHuman)]
+    pub async fn as_test_human(
+        &self,
+        method: String,
+        target: String,
+        body: String,
+    ) -> Result<String, JsError> {
+        use agentconnect_runtime::api_server::head::Head;
+        use agentconnect_runtime::api_server::{Conn, Routes as _, Watch};
+
+        let (router, token) = self
+            .test_human
+            .as_ref()
+            .ok_or_else(|| JsError::new("opened without a test's human"))?;
+        let head = Head {
+            method,
+            target,
+            headers: vec![("authorization".into(), format!("Bearer {token}"))],
+            length: body.len(),
+        };
+        let conn = Conn {
+            restricted: false,
+            peer: None,
+            human_allowed: true,
+            restricted_allowed: false,
+        };
+        let answer = match router.route(&head, &conn) {
+            Err(refused) => refused,
+            Ok(route) => router
+                .run(route, body.into_bytes(), Watch::detached())
+                .await
+                .ok_or_else(|| JsError::new("a stream"))?,
+        };
+        Ok(format!(
+            "{{\"status\": {}, \"body\": {}}}",
+            answer.status,
+            agentconnect_runtime::pyjson::dumps(&answer.payload)
+        ))
+    }
+
+    /// The kinds of the events the node has recorded, the human's too.
+    pub fn recorded(&self) -> Result<Vec<String>, JsError> {
+        use agentconnect_runtime::platform::Storage as _;
+
+        let node = self.node.as_ref().ok_or_else(|| JsError::new("stopped"))?;
+        let databases = node
+            .inner()
+            .databases()
+            .ok_or_else(|| JsError::new("stopped"))?;
+        let rows = databases
+            .store()
+            .transaction(|tx| tx.query("SELECT DISTINCT type FROM events", &[]))
+            .map_err(js)?;
+        rows.iter()
+            .map(|row| match &row[0] {
+                agentconnect_runtime::platform::SqlValue::Text(kind) => Ok(kind.clone()),
+                _ => Err(JsError::new("a kind that is no text")),
+            })
+            .collect()
+    }
+
+    pub async fn stop(&mut self) -> Result<(), JsError> {
+        let node = self.node.take().ok_or_else(|| JsError::new("stopped"))?;
+        node.stop().await.map_err(js)
+    }
+}
+
+/// The route table, `[{method, path, human}]`, and the events only the
+/// human sees.
+#[wasm_bindgen(js_name = nodeSurface)]
+pub fn node_surface() -> String {
+    let routes: Vec<Value> = agentconnect_runtime::api_server::routes::table()
+        .iter()
+        .map(|r| json!({"method": r.method, "path": r.path, "human": r.human}))
         .collect();
-    Ok(Value::from(seen).to_string())
+    json!({"routes": routes, "human_events": agentconnect_runtime::emit::HUMAN_EVENTS.as_slice()})
+        .to_string()
 }
 
 // -- the browser keystore (phase 4b) ----------------------------------------
