@@ -627,6 +627,22 @@ def test_a_worktree_with_an_operation_under_way_is_kept(repo: Repo, marker: str)
 needs_proc = pytest.mark.skipif(not Path("/proc/self/cwd").exists(), reason="needs /proc")
 
 
+def table_of(repo: Repo, *pids: int) -> str:
+    """A list of processes with these in it and no other. Each entry is the
+    machine's own, so the script reads a real working directory, in a time that
+    doesn't grow with what else the machine runs."""
+    table = repo.main.parent / "processes"
+    table.mkdir()
+    for pid in pids:
+        (table / str(pid)).symlink_to(f"/proc/{pid}")
+    return str(table)
+
+
+#: For the tests whose subject is the machine's own /proc: the script reads every
+#: process there, 9 s of it for 900 processes at a load of 90.
+reads_the_machines_proc = pytest.mark.timeout(60)
+
+
 @needs_proc
 @pytest.mark.parametrize("below", [False, True], ids=["in-it", "in-a-directory-of-it"])
 def test_a_worktree_some_process_is_working_in_is_kept(repo: Repo, below: bool) -> None:
@@ -643,7 +659,8 @@ def test_a_worktree_some_process_is_working_in_is_kept(repo: Repo, below: bool) 
         cwd.mkdir()
     sitting = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=cwd)
     try:
-        result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC="/proc")
+        table = table_of(repo, os.getpid(), sitting.pid)
+        result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC=table)
     finally:
         sitting.kill()
         sitting.wait()
@@ -658,7 +675,8 @@ def test_once_the_process_has_gone_the_worktree_goes(repo: Repo) -> None:
     where = merged(repo, "feat-1")
     sitting = subprocess.Popen([sys.executable, "-c", "pass"], cwd=where)
     sitting.wait()
-    result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC="/proc")
+    table = table_of(repo, os.getpid(), sitting.pid)
+    result = repo.run("--yes", "--mine", "feat-*", AC_CLEAN_PROC=table)
     assert result.returncode == 0, result.stderr
     assert not where.exists()
 
@@ -697,6 +715,7 @@ def test_reading_processes_from_somewhere_else_is_said_on_every_run(
 
 
 @needs_proc
+@reads_the_machines_proc
 @pytest.mark.parametrize("override", [None, ""], ids=["unset", "set-to-nothing"])
 def test_without_the_override_there_is_no_warning_and_proc_is_read(
     repo: Repo, override: str | None
@@ -735,6 +754,7 @@ def test_an_override_that_names_no_directory_is_refused(
 
 
 @needs_proc
+@reads_the_machines_proc
 def test_on_this_machines_own_proc_a_worktree_nobody_is_in_goes(repo: Repo) -> None:
     """With the real list of processes, none of which is in the worktree."""
     where = merged(repo, "feat-1")
