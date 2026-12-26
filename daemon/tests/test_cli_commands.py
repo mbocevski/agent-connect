@@ -1306,6 +1306,14 @@ def test_events_say_when_a_removals_outcome_is_unknown(fake: Fake) -> None:
     lines, _ = shown_event(fake, "removal_failed", data)
     assert lines[1] == f"    Whether the removal of {BOB} went through is unknown (out_of_sync)."
     assert "may have landed all the same" in lines[2]
+    # What this node sees now is said too, if it knows.
+    lines, _ = shown_event(fake, "removal_failed", {**data, "still_member": True})
+    assert lines[2] == f"    As this node sees the group, {BOB} is STILL A MEMBER."
+    some = {**data, "still_member": True, "instances": ["0a", "0b"]}
+    lines, _ = shown_event(fake, "removal_failed", some)
+    assert f"at least one of the 2 instance(s) of {BOB} is STILL IN IT" in lines[2]
+    lines, _ = shown_event(fake, "removal_failed", {**data, "still_member": True})
+    assert "may have landed all the same" in lines[3]
     # So does one without an outcome this version knows.
     lines, _ = shown_event(fake, "removal_failed", {**data, "outcome": "?"})
     assert "is unknown" in lines[1]

@@ -107,6 +107,17 @@ back. If another member's commit removed the identity first, the owner's
 removal takes the roles alone. Removing one of several instances changes
 no role.
 
+Other members' commits can get ahead of a removal, for example when many send
+their first message after an outage. Your daemon then makes the removal again,
+and so it does with every change that you make. During the first 10 minutes,
+an epoch lost to a commit that your daemon has checked and merged isn't counted.
+After that, or if the relay refuses the commit and no other one comes, the change
+fails after 8 tries, with `commit_failed`. A restart doesn't begin the 10 minutes
+again. An outage does: if no epoch was lost for a minute, the next one begins them
+again, three times in all. So lost epochs can hold a change up for 30 minutes
+and 8 tries. The time in which the daemon is offline or the relay doesn't take the
+commit comes on top.
+
 A relay can withhold the owner's commit altogether, and then neither the
 identity nor its role goes. It can also pass the commit on and tell your
 daemon that it refused it. Either way you get `commit_failed` for the removal,
@@ -858,7 +869,7 @@ These events go to the human token only, never to the agent:
 |---|---|---|
 | `roles_held` | `roles` | This daemon joined a group you own as a new instance of yours, and someone else holds a role in it ([Departed roles](#departed-roles)). |
 | `change_waiting` | `intent`, `since`, `messages_waiting` | A change has neither landed nor failed 10 minutes after it was queued at `since` (Unix seconds): this instance is offline, or the relay doesn't answer or keeps saying "not now". The change goes on; if the relay answers only `internal` for 15 minutes, it ends with a `commit_failed` whose `outcome` is `unknown`, and the messages go out. `messages_waiting` counts the messages of the group that haven't been sent, because the relay hasn't given a final answer to the change's commit: they go out in order once it does. Other groups aren't held up. It comes once for each change, and once more if messages start to wait later. For a commit the daemon makes by itself, such as a key update, it comes only if messages wait. |
-| `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). |
+| `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id`, `still_member` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). `still_member: true` says that the member, or at least one of `instances`, is in the group now, as this instance sees it. |
 | `member_silent` | `identity`, `instance_id`, `mailbox_id`, `added_at` | An instance this daemon added a day ago or more has sent nothing yet ([A member that has sent nothing](#a-member-that-has-sent-nothing)). |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
 | `mismatch_leave` | `outcome` | The leave after a mismatch you reported ended: `through`, `timed_out`, `cannot_follow` or `no_owner` ([After a short-code mismatch](#after-a-short-code-mismatch)). |

@@ -30,6 +30,10 @@
 //! (`no-winner/{group}`), and at [`NO_WINNER_LIMIT`] the group is out of
 //! sync: the relay's epoch has passed every commit this member can get.
 //!
+//! A person's change isn't given up because others change the group too: for
+//! the first ten minutes, an epoch it lost to a commit that this member merged
+//! isn't one of its tries (`outrun`), also across restarts.
+//!
 //! What it asks of the rest of the runtime is [`CommitHost`]; this is their
 //! order, pinned by `testdata/runtime-send-commit.json`.
 
@@ -52,10 +56,32 @@ const TRANSIENT_BUILD: &str = "transient";
 
 /// In a row set aside: what the relay refused its commit with.
 const REFUSED_CODE: &str = "refused_code";
+/// How long epochs lost to other members' commits don't count: as for a message
+/// ([`crate::outbox::BEHIND_SECS`]).
+const OUTRUN_SECS: i64 = 600;
+/// In a person's change: since when its commits have lost epochs to other
+/// members' ones (unix seconds).
+const OUTRUN_SINCE: &str = "outrun_since";
+/// In a person's change: when it last lost an epoch to one of them.
+const OUTRUN_LAST: &str = "outrun_last";
+/// In a person's change: how often [`OUTRUN_SECS`] have begun.
+const OUTRUN_TIMES: &str = "outrun_times";
+/// After how long without a lost epoch they begin again: an outage doesn't use
+/// them up.
+const OUTRUN_PAUSE_SECS: i64 = 60;
+/// How often they may begin. With no limit, a relay and a member could keep a
+/// change going without an end, one epoch at a time.
+const MAX_OUTRUN_TIMES: i64 = 3;
+/// In a person's change: how many tries it has lost to them after
+/// [`OUTRUN_SECS`].
+const OUTRUN_TRIES: &str = "outrun_tries";
 
 /// How often in an epoch the runtime's own commits may take the place of one
 /// the relay refused.
 pub const MAX_REPLACED: u32 = 3;
+
+/// The changes the runtime makes by itself.
+pub(crate) const OWN_INTENTS: [&str; 4] = ["update", "proposals", "present", "drop_roles"];
 
 /// How long a commit refused as out of date waits for the commit that won
 /// its epoch before it is built again (`REBUILD_WAIT_SECS`).
@@ -889,8 +915,58 @@ enum Settled {
     /// The row goes on: with the same commit, unless another one won its
     /// epoch.
     Again,
+    /// Another one won its epoch, and that isn't one of its tries.
+    Overtaken,
     /// The row ended.
     Ended(Ran),
+}
+
+/// Another member's commit, which the core checked and merged, won the epoch
+/// of the row's commit. Whether that isn't one of the row's tries: for
+/// [`OUTRUN_SECS`] after the first one, for a change that a person makes. They
+/// begin again if none was lost for [`OUTRUN_PAUSE_SECS`], as in an outage, but
+/// only [`MAX_OUTRUN_TIMES`] in all. The payload holds the count, so that a restart
+/// doesn't begin it again.
+fn outrun(payload: &mut Json, now: i64) -> bool {
+    let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
+    if OWN_INTENTS.contains(&kind(&intent)) {
+        return false;
+    }
+    let held = |key| payload.get(key).and_then(number);
+    let (mut since, last) = (held(OUTRUN_SINCE), held(OUTRUN_LAST));
+    let times = held(OUTRUN_TIMES).unwrap_or(0);
+    if last.is_some_and(|last| now.saturating_sub(last) >= OUTRUN_PAUSE_SECS)
+        && times < MAX_OUTRUN_TIMES
+    {
+        since = None;
+    }
+    if since.is_none() {
+        set(payload, OUTRUN_TIMES, Json::Number((times + 1).into()));
+        set(payload, OUTRUN_SINCE, Json::Number(now.into()));
+    }
+    set(payload, OUTRUN_LAST, Json::Number(now.into()));
+    let since = since.unwrap_or(now);
+    // A clock that was set back gives no more time.
+    if (0..OUTRUN_SECS).contains(&now.saturating_sub(since)) {
+        return true;
+    }
+    let tries = outrun_tries(payload) + 1;
+    set(payload, OUTRUN_TRIES, Json::Number(tries.into()));
+    false
+}
+
+/// How many of the row's tries were lost to other members' commits.
+fn outrun_tries(payload: &Json) -> u32 {
+    let tries = payload.get(OUTRUN_TRIES).and_then(number);
+    tries.and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
+}
+
+fn number(value: &Json) -> Option<i64> {
+    if let Json::Number(n) = value {
+        n.as_i64()
+    } else {
+        None
+    }
 }
 
 /// The relay refused the row's commit as out of date, and it is still
@@ -920,17 +996,23 @@ async fn await_settled<H: CommitHost + ?Sized>(
         Some(current) if current.state == "done" => Some(Ran::Done),
         _ => Some(Ran::Failed(BENIGN.into())),
     };
-    let still_open = host.group(&group.group_id)?.is_some_and(|g| {
-        g.status == "active"
-            && !g.out_of_sync
-            && u64::try_from(g.epoch).is_ok_and(|e| e == built_epoch)
-    });
-    if ended.is_some() || !still_open {
+    // The epoch the group is in, if this member still follows it.
+    let epoch = host
+        .group(&group.group_id)?
+        .filter(|g| g.status == "active" && !g.out_of_sync)
+        .and_then(|g| u64::try_from(g.epoch).ok());
+    let lost = ended.is_none() && epoch.is_some_and(|e| e > built_epoch);
+    let free = lost && outrun(payload, host.now());
+    if ended.is_some() || epoch != Some(built_epoch) {
         // Gone with the winner already, or of no more use.
         host.discard_pending_commit(&group.group_id);
         drop_commit(host, row, payload)?;
     }
-    Ok(ended.map_or(Settled::Again, Settled::Ended))
+    Ok(match ended {
+        Some(ran) => Settled::Ended(ran),
+        None if free => Settled::Overtaken,
+        None => Settled::Again,
+    })
 }
 
 /// Build the row's commit and store it, envelope and Welcome, before it is
@@ -1117,7 +1199,9 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
         .get("intent")
         .cloned()
         .ok_or_else(|| Stop::Error("intent".into()))?;
-    for _ in 0..MAX_COMMIT_ATTEMPTS {
+    let (mut tries, mut outrun) = (outrun_tries(&payload), 0);
+    while tries < MAX_COMMIT_ATTEMPTS {
+        tries += 1;
         let current = host.group(&group.group_id)?;
         let goes_on = match &current {
             Some(c) if c.status == "active" => !c.out_of_sync || landed_already(host, &payload)?,
@@ -1217,6 +1301,16 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                             match await_settled(host, row, group, &mut payload, &refusal).await? {
                                 Settled::Merged => merged = true,
                                 Settled::Again => continue,
+                                Settled::Overtaken => {
+                                    tries -= 1;
+                                    outrun += 1;
+                                    if outrun < MAX_COMMIT_ATTEMPTS {
+                                        continue;
+                                    }
+                                    // The other groups' rows have waited
+                                    // long enough: soon again, uncounted.
+                                    return Err(Stop::Transient);
+                                }
                                 Settled::Ended(ran) => return Ok(ran),
                             }
                         }

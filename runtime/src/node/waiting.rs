@@ -7,7 +7,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::Node;
-use super::commits::OWN_INTENTS;
+use crate::commit::OWN_INTENTS;
 use crate::emit::caused_id;
 use crate::inbound::Failure;
 use crate::platform::{Timer, Transport};

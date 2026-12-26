@@ -1619,6 +1619,13 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   daemon waits 60 seconds after each refusal and marks it at the third
   (`no_winning_commit`). If the refusals name no later epoch, it stops sending
   after the eighth.
+  Many members can commit at the same time, and one wins each epoch. So a
+  sender SHOULD NOT give up a change that a person made because it lost epochs
+  to commits it has processed, at least not for some minutes. It MUST NOT take
+  a refusal alone for such a commit: a relay could keep the change waiting
+  without an end. The reference daemon doesn't count those epochs for 10
+  minutes from the first, and after that gives up at the eighth lost one. The 10
+  minutes begin again after one without a lost epoch, three times in all.
 
 - **What the human hears:** a change whose commit was refused for good is
   reported as failed with an unknown outcome, and if the commit lands after
