@@ -494,9 +494,9 @@ fn a_message_under_a_wrong_sender_is_acked_only_once_its_warning_is_kept() {
     assert_eq!((w.node.acks_sent(), events.len()), (1, 1));
 }
 
-/// A refused message whose step the core's store can't undo leaves a
-/// transaction open. While that can't be ended, the next message waits,
-/// uncounted; then it is handled.
+/// A message to be refused whose step the core's store can't undo leaves a
+/// transaction open. While that can't be ended, the message and the next one
+/// wait, uncounted; then the first is refused and the next is handled.
 #[test]
 fn a_transaction_that_cant_be_undone_loses_nothing() {
     let mut w = world();
@@ -506,18 +506,22 @@ fn a_transaction_that_cant_be_undone_loses_nothing() {
     *raw.last_mut().unwrap() ^= 1;
     bad["env"]["ct"] = json!(b64(&raw));
     let good = w.message("m-good");
-    let key = Frames::key(&*w.node, &good).unwrap();
+    let keys = [&bad, &good].map(|frame| Frames::key(&*w.node, frame).unwrap());
     let databases = w.node.databases().unwrap();
     databases.core_faults().fail(UNDO, IOERR);
     w.take(&bad);
-    assert_eq!(w.node.acks_sent(), 1, "refused before the store failed");
     for _ in 0..=MAX_ENTRY_ATTEMPTS {
         w.take(&good);
     }
-    assert_eq!(w.node.acks_sent(), 1);
-    assert_eq!(w.node.count(&key).unwrap(), 0, "uncounted");
+    w.later(1000);
+    assert_eq!(w.node.acks_sent(), 0);
+    for key in &keys {
+        assert_eq!(w.node.count(key).unwrap(), 0, "uncounted");
+    }
     assert_eq!((w.state("m-good"), w.told()), (None, 1));
     w.heal();
+    w.later(120);
+    assert_eq!((w.node.acks_sent(), w.state("m-bad")), (1, None), "refused");
     w.take(&good);
     assert_eq!(w.node.acks_sent(), 2);
     assert_eq!(w.state("m-good"), Some(SqlValue::Text("pending".into())));
@@ -1248,4 +1252,58 @@ fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again() {
         peers = (w.dir, w.ann, w.cat);
     }
     assert!(stuck > 0, "no database stayed broken");
+}
+
+/// The core's step for what comes from the relay fails at each of its points,
+/// and can't be undone, for a moment or as long as the database fails. The step
+/// isn't taken for one that was saved: it is done once, the core and the runtime
+/// agree on the group's epoch, and what comes after it is handled.
+#[test]
+fn a_step_that_cant_be_undone_is_done_again() {
+    let kinds: [fn(&mut World, &str) -> Value; 3] =
+        [World::message, World::proposal, World::commit];
+    let points = [
+        "process.before_mls",
+        "process.after_mls",
+        "process.after_merge",
+        "process.before_commit",
+        "consume.before_commit",
+    ];
+    for (kind, make) in kinds.into_iter().enumerate() {
+        for point in points {
+            if point == "process.after_merge" && kind != 2 {
+                continue;
+            }
+            for undos in [1, 2, 3, usize::MAX] {
+                let at = format!("kind {kind}, {point}, {undos}");
+                let mut w = world();
+                let frame = make(&mut w, "m-1");
+                let databases = w.node.databases().unwrap();
+                let core = databases.client().lock().unwrap();
+                let error = agentconnect_core::failpoint::Action::Error;
+                core.failpoints().arm(point, error, 1).unwrap();
+                drop(core);
+                databases.core_faults().fail_some(UNDO, IOERR, 0, undos);
+                w.take(&frame);
+                w.later(5);
+                w.heal();
+                w.later(120);
+                // The relay's copy, which comes again if it wasn't acked.
+                w.take(&frame);
+                assert!(w.node.acks_sent() > 0, "{at}");
+                handled_once(&w, &at);
+                for id in ["m-2", "m-3"] {
+                    let next = w.message(id);
+                    w.take(&next);
+                    w.later(5);
+                    assert_eq!(w.state(id), Some(SqlValue::Text("pending".into())), "{at}");
+                }
+                let gid = w.ann.group.group_id();
+                let core = databases.client().lock().unwrap();
+                let group = core.load_group(gid).unwrap().unwrap();
+                assert_eq!(group.epoch(), w.ann.group.epoch(), "{at}");
+                assert!(core.journal_pending().unwrap().is_empty(), "{at}");
+            }
+        }
+    }
 }

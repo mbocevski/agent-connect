@@ -132,13 +132,7 @@ fn a_refused_write_isnt_a_bad_welcome() {
 #[test]
 fn a_refused_write_isnt_a_bad_message() {
     let kinds: [fn(&mut World) -> Vec<u8>; 3] = [
-        |w| {
-            let instance = w.a.instance();
-            let inner = serde_json::json!({"v": 0, "seq": 1, "sender": instance.identity(),
-                "instance_id": instance.cert().instance_id_hex(), "to": ["*"], "hop": 0,
-                "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": "hi"}]}});
-            w.ga.seal(&w.a, inner.to_string().as_bytes()).unwrap()
-        },
+        hello,
         |w| w.gc.propose_leave(&w.c).unwrap(),
         |w| w.ga.update(&w.a).unwrap().commit,
     ];
@@ -180,4 +174,133 @@ fn a_step_answers_a_store_that_failed_with_the_stores_error() {
     );
     assert_eq!(storage, Err(r#"Storage("disk full")"#.into()));
     assert_eq!(key, Err("StorageKey".into()));
+}
+
+/// B's `step` fails at `point`, and what it did can't be undone, for as many
+/// tries as `undos`. The same step then succeeds as if it were the first.
+fn outlasts_a_failed_undo(
+    point: &str,
+    undos: usize,
+    w: &mut World,
+    step: &mut dyn FnMut(&mut World) -> Result<()>,
+) {
+    let error = crate::failpoint::Action::Error;
+    w.b.failpoints().arm(point, error, 1).unwrap();
+    let faults = w.b.store_faults().clone();
+    let ioerr = rusqlite::ffi::SQLITE_IOERR;
+    faults.fail_some(crate::provider::UNDO, ioerr, 0, undos);
+    let refused = step(w).unwrap_err();
+    let at = format!("{point}, {undos}");
+    assert!(matches!(refused, Error::Storage(_)), "{at}: {refused:?}");
+    faults.heal();
+    assert_eq!(step(w), Ok(()), "{at}");
+}
+
+/// How often an undo fails: only itself, also when it is tried again at once,
+/// and for as long as the disk does.
+const UNDOS: [usize; 3] = [1, 2, usize::MAX];
+
+fn hello(w: &mut World) -> Vec<u8> {
+    let instance = w.a.instance();
+    let inner = serde_json::json!({"v": 0, "seq": 1, "sender": instance.identity(),
+        "instance_id": instance.cert().instance_id_hex(), "to": ["*"], "hop": 0,
+        "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": "hi"}]}});
+    w.ga.seal(&w.a, inner.to_string().as_bytes()).unwrap()
+}
+
+/// What comes from the relay is processed once, with the group in memory or
+/// loaded again, and journalled or not: a step that couldn't be undone is
+/// never taken for one that was saved, and uses no key up.
+#[test]
+fn an_undo_that_fails_uses_up_nothing_that_came() {
+    let kinds: [fn(&mut World) -> Vec<u8>; 3] = [
+        hello,
+        |w| w.gc.propose_leave(&w.c).unwrap(),
+        |w| w.ga.update(&w.a).unwrap().commit,
+    ];
+    let points = [
+        "process.before_mls",
+        "process.after_mls",
+        "process.before_commit",
+    ];
+    for (kind, make) in kinds.into_iter().enumerate() {
+        let merges = (kind == 2).then_some("process.after_merge");
+        for point in points.into_iter().chain(merges) {
+            for undos in UNDOS {
+                for (journalled, again) in [(false, false), (false, true), (true, true)] {
+                    let mut w = world();
+                    let mut group = join(&w.b, &w.added).unwrap();
+                    let ct = make(&mut w);
+                    let sender = if kind == 1 {
+                        w.c.instance()
+                    } else {
+                        w.a.instance()
+                    };
+                    let sender = sender.mailbox_id().clone();
+                    let before = group.epoch();
+                    outlasts_a_failed_undo(point, undos, &mut w, &mut |w| {
+                        if again {
+                            group = w.b.load_group(w.ga.group_id())?.unwrap();
+                        }
+                        if !journalled {
+                            return group.process(&w.b, &ct).map(drop);
+                        }
+                        let done = group.process_journaled(&w.b, "k", &sender, b"", &ct)?;
+                        assert!(!done.replayed, "{point}, {undos}");
+                        Ok(())
+                    });
+                    let stored = w.b.load_group(w.ga.group_id()).unwrap().unwrap();
+                    let epoch = before + u64::from(kind == 2);
+                    assert_eq!((group.epoch(), stored.epoch()), (epoch, epoch));
+                    let kept = w.b.journal_pending().unwrap().len();
+                    assert_eq!(kept, usize::from(journalled));
+                }
+            }
+        }
+    }
+}
+
+/// The same for the node's own commit once the relay took it, for the end of
+/// a journalled step, and for a join.
+#[test]
+fn an_undo_that_fails_uses_up_no_step_of_ones_own() {
+    for undos in UNDOS {
+        for point in ["confirm.after_merge", "confirm.before_commit"] {
+            let mut w = world();
+            let mut group = join(&w.b, &w.added).unwrap();
+            let before = group.epoch();
+            let msg_id = group.update(&w.b).unwrap().msg_id;
+            outlasts_a_failed_undo(point, undos, &mut w, &mut |w| {
+                group = w.b.load_group(w.ga.group_id())?.unwrap();
+                let done = group.confirm_pending_commit_journaled(&w.b, &msg_id, "k", b"")?;
+                assert!(!done.replayed, "{point}, {undos}");
+                Ok(())
+            });
+            let stored = w.b.load_group(w.ga.group_id()).unwrap().unwrap();
+            assert_eq!(stored.epoch(), before + 1, "{point}, {undos}");
+        }
+
+        let mut w = world();
+        let mut group = join(&w.b, &w.added).unwrap();
+        let ct = hello(&mut w);
+        let sender = w.a.instance().mailbox_id().clone();
+        let gid = w.ga.group_id().to_vec();
+        group
+            .process_journaled(&w.b, "k", &sender, b"", &ct)
+            .unwrap();
+        outlasts_a_failed_undo("consume.before_commit", undos, &mut w, &mut |w| {
+            assert!(w.b.journal_consume(Some(&gid), "k")?, "{undos}");
+            Ok(())
+        });
+        assert_eq!(w.b.journal_pending().unwrap().len(), 0, "{undos}");
+
+        for point in ["join.after_stage", "join.before_commit"] {
+            let mut w = world();
+            outlasts_a_failed_undo(point, undos, &mut w, &mut |w| {
+                join(&w.b, &w.added).map(drop)
+            });
+            let ct = hello(&mut w);
+            assert_eq!(process(&w, &ct), Ok(()), "{point}, {undos}");
+        }
+    }
 }
