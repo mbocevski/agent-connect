@@ -477,7 +477,7 @@ fn an_instance_knows_its_own_leaf() {
     let mut w = World::of(&["a", "b"]);
     let own = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap();
     let before = own(&w);
-    assert!(before.lists_resync && before.keeps_keys);
+    assert!(before.is_current && before.keeps_keys);
     assert_eq!(before.kept_keys, 0);
     let out = w.update(1);
     w.accept(1, &out);
@@ -497,9 +497,9 @@ fn a_leaf_from_before_an_upgrade_is_current_after_an_update() {
     let mut older = client("b", &clock);
     older.list_as_0_2_0_for_testing();
     w.join(older);
-    let current = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap().lists_resync;
+    let current = |w: &World| w.gs[1].own_leaf(&w.cs[1]).unwrap().is_current;
     assert!(current(&w), "for that version");
-    w.cs[1].capabilities = capabilities();
+    w.cs[1].list_as_now_for_testing();
     assert!(!current(&w));
     let out = w.update(1);
     w.accept(1, &out);

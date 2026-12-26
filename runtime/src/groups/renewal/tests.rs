@@ -27,7 +27,7 @@ impl Drawn {
 fn admin() -> View {
     View {
         leaf: "a".into(),
-        lists_resync: true,
+        is_current: true,
         in_charge: true,
         presence: false,
         members: 50,
@@ -183,13 +183,13 @@ fn who_renews_its_key_by_itself() {
         ),
         (
             "plain member after an upgrade",
-            |v| (v.in_charge, v.lists_resync) = (false, false),
+            |v| (v.in_charge, v.is_current) = (false, false),
             true,
             None,
         ),
         (
             "owner with succession after an upgrade",
-            |v| (v.presence, v.lists_resync) = (true, false),
+            |v| (v.presence, v.is_current) = (true, false),
             false,
             Some(Paused::Succession),
         ),
@@ -347,7 +347,7 @@ fn spread_after_an_upgrade(members: usize, within: i64) {
     let mut dues: Vec<i64> = (0..49)
         .map(|i| {
             let mut one = One::new(admin(), &format!("renewal upgrade {i}"));
-            one.view.lists_resync = false;
+            one.view.is_current = false;
             one.view.members = members;
             let step = one.step(T0 + 90 * HOUR);
             assert!(!step.overdue, "its age isn't known");
@@ -371,7 +371,7 @@ fn an_upgraded_instance_that_lost_waits_as_long_again() {
     let mut longest = (0, 0);
     for i in 0..49 {
         let mut one = One::new(admin(), &format!("renewal upgrade lost {i}"));
-        one.view.lists_resync = false;
+        one.view.is_current = false;
         // The group has grown since the first look: its size now counts.
         one.view.members = 2;
         one.step(T0);
@@ -420,11 +420,11 @@ fn a_key_that_is_never_renewed_is_told_once() {
 #[test]
 fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
     let ahead = T0 + 365 * 24 * HOUR;
-    for lists_resync in [true, false] {
+    for is_current in [true, false] {
         let mut one = One::new(admin(), "renewal clock ahead");
         // Without the capability it is one from before an upgrade, whose key has no
         // known age.
-        one.view.lists_resync = lists_resync;
+        one.view.is_current = is_current;
         one.view.last_own_commit_at = ahead;
         one.step(ahead);
         let before = one.stored.clone();
@@ -433,7 +433,7 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
         assert!(step.next.unwrap() >= T0 + HOUR, "not at once again");
         one.step(T0 + 60);
         assert_eq!(one.stored, before, "nothing is changed");
-        let (least, most) = if lists_resync {
+        let (least, most) = if is_current {
             RENEW_AFTER_SECS
         } else {
             (0, 500 * 60)
@@ -443,7 +443,7 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
         assert!((T0 + least..=T0 + most + HOUR).contains(&started));
 
         let mut one = One::new(admin(), "renewal overdue ahead");
-        one.view.lists_resync = lists_resync;
+        one.view.is_current = is_current;
         one.view.last_own_commit_at = ahead;
         one.view.busy = true;
         one.step(ahead);

@@ -94,8 +94,9 @@ pub struct Refused {
 pub struct View {
     /// The hash of this instance's leaf key.
     pub leaf: String,
-    /// Whether the leaf lists `ac_resync`; one from before an upgrade doesn't.
-    pub lists_resync: bool,
+    /// Whether the leaf lists all that this version does; one from before an
+    /// upgrade may not.
+    pub is_current: bool,
     /// Whether this instance is one of the owner's or of an admin's.
     pub in_charge: bool,
     /// Whether it is the owner's and `succession` is set: each of its commits
@@ -138,7 +139,7 @@ impl Paused {
 impl View {
     /// Whether this instance is to renew its key by itself.
     fn renews(&self) -> bool {
-        !self.alone() && !self.presence && (self.in_charge || !self.lists_resync)
+        !self.alone() && !self.presence && (self.in_charge || !self.is_current)
     }
 
     /// Whether there is no other member.
@@ -149,7 +150,7 @@ impl View {
     /// The range of a delay that keeps the instances from renewing at once: how
     /// many may be waiting depends on why.
     fn within(&self) -> i64 {
-        if self.lists_resync {
+        if self.is_current {
             return SPREAD_SECS;
         }
         let each =
@@ -244,9 +245,8 @@ impl Renewal {
             // A pass between the merge and what follows it comes too early for
             // the time of the commit.
             Some(old) => Some(if own > old.seen_at { own } else { now }),
-            // The commits of a version that doesn't list it may have left the
-            // key as it was.
-            None => view.lists_resync.then_some(own),
+            // The commits of an older version may have left the key as it was.
+            None => view.is_current.then_some(own),
         };
         let (from, after, spread) = match renewed_at {
             Some(at) => (at, draw(RENEW_AFTER_SECS.0, RENEW_AFTER_SECS.1), false),

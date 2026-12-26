@@ -152,6 +152,39 @@ async fn a_due_update_goes_out_and_renews_the_key() {
     assert_eq!(started(&w), None);
 }
 
+/// A plain member's leaf from before an upgrade is renewed once, within the hour
+/// in a small group, and then says what this version can do.
+#[tokio::test]
+async fn an_upgraded_members_leaf_is_renewed_once() {
+    let mut w = World::upgraded().await;
+    write(&w.node, "DELETE FROM outbox");
+    let without = |w: &World| w.theirs.members_without_sealed_votes().unwrap().len();
+    assert_eq!(without(&w), 2);
+
+    let now = w.node.now_secs();
+    check(&w);
+    let first = stored(&w);
+    assert_eq!(first.renewed_at, None);
+    assert!(
+        (now..=now + SPREAD_SECS).contains(&first.due()),
+        "{first:?}"
+    );
+    due(&w);
+    check(&w);
+    let seq = started(&w).expect("it is due");
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+    let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+    w.theirs.process(&w.them, &commit).unwrap();
+    assert_eq!(without(&w), 1, "only the other member's is left");
+    ended(&w, seq);
+    assert_eq!(
+        (check(&w), started(&w)),
+        (None, None),
+        "a plain member's: once"
+    );
+}
+
 /// What an update waits for, or isn't made for at all.
 #[tokio::test]
 async fn no_update_starts_while_something_is_in_the_way() {

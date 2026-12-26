@@ -418,6 +418,14 @@ impl<S: Store> Client<S> {
         self.capabilities = crate::mls::capabilities_of_0_2_0();
     }
 
+    /// From now on this instance's leaves list what this version lists, as after
+    /// an upgrade. **Tests only**: only with the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn list_as_now_for_testing(&mut self) {
+        self.capabilities = capabilities();
+    }
+
     /// This instance's leaf with a new key. A leaf keeps what it lists, so one
     /// from before an upgrade gets the current list here.
     fn renewed_leaf(&self) -> LeafNodeParameters {
@@ -1782,7 +1790,7 @@ pub struct OwnLeaf {
     pub key: [u8; 32],
     /// Whether it lists all that this version lists (SPEC §3.2). One from before
     /// an upgrade doesn't.
-    pub lists_resync: bool,
+    pub is_current: bool,
     /// How many keys of earlier leaves are kept (ADR-014).
     pub kept_keys: usize,
     /// Whether the key of this leaf, or of a pending commit, is kept once
@@ -2810,7 +2818,7 @@ impl Group {
         let listed = leaf.capabilities().extensions();
         Ok(OwnLeaf {
             key: hashes[0],
-            lists_resync: (client.capabilities.extensions().iter()).all(|e| listed.contains(e)),
+            is_current: (client.capabilities.extensions().iter()).all(|e| listed.contains(e)),
             kept_keys: hashes.len() - 1,
             keeps_keys: client.keeps_leaf_keys,
         })

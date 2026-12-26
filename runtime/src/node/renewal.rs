@@ -116,7 +116,7 @@ fn look<T: Transport + 'static, M: Timer + 'static>(
         let refused = g.pending_refused(c)?;
         Ok(View {
             leaf: agentconnect_core::encoding::hex(&leaf.key),
-            lists_resync: leaf.lists_resync,
+            is_current: leaf.is_current,
             in_charge: role != Role::Member,
             presence: role == Role::Owner && policy.succession.is_some(),
             members: g.members()?.len(),
