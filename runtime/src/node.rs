@@ -36,7 +36,7 @@
 //! may be held across an await or a relay call.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -48,9 +48,9 @@ use tokio::sync::watch;
 use crate::backoff::Backoff;
 use crate::card_keys::{CardKeys, KeysError};
 use crate::config::Config;
-use crate::data_dir::{DAEMON_DB, DataDir, DataDirLock, Holder, LockError, MLS_DB};
-use crate::identity::{IdentityError, Seeded, load_db_key, load_identity, load_instance};
-use crate::isolation::{self, IsolationError, PeerGate, SystemAccounts};
+use crate::data_dir::{DataDirLock, Holder, LockError};
+use crate::identity::{IdentityError, Seeded};
+use crate::isolation::{IsolationError, PeerGate};
 use crate::platform::{
     Clock, CoreHeld, KeyStore, Spawn, SqlCipherStorage, Storage as _, StorageError, Task, Timer,
     Transport,
@@ -119,6 +119,7 @@ mod listing;
 mod mismatch;
 mod mismatch_leave;
 mod notify;
+mod open;
 mod outage;
 mod outbox;
 mod proposals;
@@ -497,10 +498,19 @@ fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, NodeError> {
     }
 }
 
-/// The gate the separate-OS-user setup makes, checked for the user this
-/// process runs as; `None` with the mode off.
-fn checked_gate(config: &Config) -> Result<Option<PeerGate>, IsolationError> {
-    PeerGate::from_config(config, isolation::euid(), &SystemAccounts)
+/// What a host opened before the node is assembled over it. The lock is
+/// last, so dropped after the databases.
+struct Opened {
+    /// The relay's WebSocket URL, and its REST base.
+    relay: (String, String),
+    identity: Identity,
+    instance: Instance,
+    mls: SqliteStore,
+    daemon: SqlCipherStorage,
+    tokens: Tokens,
+    card_keys: CardKeys,
+    gate: Option<PeerGate>,
+    lock: DataDirLock,
 }
 
 /// The node's clock, sized, for the generic workers.
@@ -520,88 +530,6 @@ fn child(rng: &Rng) -> Rng {
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
-    /// Open the node on `config`'s data directory, its keys in `keys`. The
-    /// separate-OS-user setup is checked first, before the data directory's
-    /// lock is taken or a key, token or database is made or opened.
-    ///
-    /// # Errors
-    ///
-    /// [`NodeError`]; the data directory is released.
-    pub fn open(
-        config: &Config,
-        keys: Arc<dyn KeyStore>,
-        clock: Arc<dyn Clock>,
-        timer: Arc<M>,
-        transport: Arc<T>,
-        options: Options,
-    ) -> Result<Self, NodeError> {
-        let gate = checked_gate(config)?;
-        // Released by its drop if the rest fails: after what was opened,
-        // which `open_locked` dropped as it failed.
-        let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
-        Self::open_locked(config, keys, clock, timer, transport, options, (held, gate))
-    }
-
-    /// Open the node on `config`'s data directory, its keys in the keystore
-    /// the config names (`daemon.keystore`, [`crate::platform::open_keystore`]),
-    /// as a production host opens it. The separate-OS-user setup is checked
-    /// first, as [`Node::open`] checks it; then the data directory's lock is
-    /// taken, before any key is touched, as the Python's `Engine` takes it.
-    /// `options.keystore_kind` becomes the kind that was opened. A keystore
-    /// that can't be opened is the error: nothing else is opened in its
-    /// place.
-    ///
-    /// # Errors
-    ///
-    /// [`NodeError`], [`NodeError::Keystore`] among them; the data
-    /// directory is released.
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-    pub fn open_configured(
-        config: &Config,
-        clock: Arc<dyn Clock>,
-        timer: Arc<M>,
-        transport: Arc<T>,
-        options: Options,
-    ) -> Result<Self, NodeError> {
-        Self::open_configured_with(
-            config,
-            (clock, timer, transport),
-            options,
-            crate::platform::usable_for(&config.keystore, crate::platform::keyring_usable),
-            &|dir| Ok(Arc::new(crate::platform::KeyringKeyStore::open(dir)?)),
-        )
-    }
-
-    /// [`Node::open_configured`] with whether a keyring is usable, and how
-    /// one is opened, given: the tests' seam for a keyring that comes and
-    /// goes.
-    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn open_configured_with(
-        config: &Config,
-        (clock, timer, transport): (Arc<dyn Clock>, Arc<M>, Arc<T>),
-        mut options: Options,
-        keyring_usable: bool,
-        keyring: crate::platform::OpenKeyring<'_>,
-    ) -> Result<Self, NodeError> {
-        let gate = checked_gate(config)?;
-        let held = DataDirLock::acquire(&config.data_dir, options.holder, true)?;
-        let keys = crate::platform::DirectoryKeys::open_with(
-            &config.keystore,
-            &config.data_dir,
-            keyring_usable,
-            keyring,
-        )?;
-        crate::data_dir::refuse_unrecorded(&keys, &config.data_dir)?;
-        // Before anything is written: an identity made beside databases that
-        // can't be opened would be a second one, which an export would take.
-        if keys.db_key_is_missing()? {
-            return Err(IdentityError::DbKeyMissing.into());
-        }
-        options.keystore_kind = keys.kind();
-        let keys = keys.recorded()?;
-        Self::open_locked(config, keys, clock, timer, transport, options, (held, gate))
-    }
-
     /// The relay's REST client. Its `ts` starts at the last one a request
     /// used, kept in the store, so a restart in the same second never signs
     /// the same input again (one that isn't a number is a corrupt row, as
@@ -648,37 +576,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         )?)
     }
 
+    /// The node on what its host `opened`, with `config` and `keys`.
     #[allow(clippy::too_many_lines)] // one field for each of the node's services
-    fn open_locked(
+    fn assemble(
         config: &Config,
         keys: Arc<dyn KeyStore>,
-        clock: Arc<dyn Clock>,
-        timer: Arc<M>,
-        transport: Arc<T>,
+        (clock, timer, transport): (Arc<dyn Clock>, Arc<M>, Arc<T>),
         options: Options,
-        (held, gate): (DataDirLock, Option<PeerGate>),
+        opened: Opened,
     ) -> Result<Self, NodeError> {
-        // Under the lock, before anything is written.
-        crate::tokens::remove_leftovers(&config.data_dir);
-        let url = config.relay_ws().ok_or(NodeError::NoRelay)?;
-        let rest_base = config.relay_http().ok_or(NodeError::NoRelay)?;
-        let dir: &Path = &config.data_dir;
-        let identity = load_identity(keys.as_ref(), options.testing)?;
-        let instance = load_instance(keys.as_ref(), &identity, options.testing, clock.as_ref())?;
-        load_db_key(keys.as_ref(), &[&dir.join(MLS_DB), &dir.join(DAEMON_DB)])?;
-        // Before the databases: a refused token file releases the lock as a
-        // failed database does.
-        let tokens = Tokens::load(dir)?;
-        // Pinned card-signing keys (SPEC §10.5), checked on every received
-        // card; a file the Python can't load stops the start here too.
-        let card_keys = match &config.a2a_card_keys_file {
-            Some(path) => CardKeys::load(path).map_err(|reason| NodeError::CardKeys {
-                path: path.clone(),
-                reason,
-            })?,
-            None => CardKeys::default(),
-        };
-        let DataDir { mls, daemon } = DataDir::open(dir, keys.as_ref())?;
+        // The lock first: what is bound last is dropped first, and an error
+        // below must close the databases before the lock is let go.
+        let Opened {
+            lock,
+            relay: (url, rest_base),
+            identity,
+            instance,
+            mls,
+            daemon,
+            tokens,
+            card_keys,
+            gate,
+        } = opened;
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
         let own = Instance::from_secret_bytes(&instance.to_secret_bytes()?)?;
@@ -716,7 +635,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             core_faults: client.store_faults(),
             client: Some(CoreClient(Mutex::new(client))),
             store: Some(daemon),
-            lock: held,
+            lock,
         });
         let stop = watch::Sender::new(false);
         databases.end_together(&stop);
