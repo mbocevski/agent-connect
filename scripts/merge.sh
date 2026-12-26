@@ -178,7 +178,7 @@ twins="$(jq -r --argjson pr "$pr" --arg title "$title" \
     '[.[] | select((.isCrossRepository | not) and .title == $title and .number != $pr) | "#" + (.number | tostring)] | join(", ")' <<<"$open_prs")"
 [[ -z "$twins" ]] || fail "PR #$pr has the same title as $twins; retitle one of them ('$title')"
 jq -r '.title + "\n" + (.body // "")' <<<"$pr_json" \
-    | uv run --frozen python "$root/scripts/hygiene.py" pr "$(field '.author.login')" \
+    | env -u UV_FROZEN uv run --no-project python "$root/scripts/hygiene.py" pr "$(field '.author.login')" \
     || fail "PR title/body contains AI-tool attribution or tooling references"
 
 checks_json="$(gh pr checks "$pr" --json name,bucket 2>/dev/null || echo '[]')"
