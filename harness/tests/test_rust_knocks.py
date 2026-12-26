@@ -224,7 +224,8 @@ async def test_a_knock_the_relay_refuses_fails_and_says_why(
     (told,) = failed()
     assert (told["knock_id"], told["code"]) == (sent["knock_id"], "door_not_open")
     assert await knock_status(k) == "failed"
-    assert (await k.status())["outbox_queued"] == 0
+    # The event is written before the outbox ends the knock's row.
+    await k.idle()
 
 
 async def approved_knock(
