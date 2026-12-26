@@ -705,10 +705,12 @@ accept.
 
 The last line is what remains. The commits are gone once the real instance
 acked them, or after 7 days. To keep the window short, an instance of the owner
-or an admin commits an Update when it is connected and its last commit is 24
-hours old, also when it sends nothing. Then a copy older than a day is of no
-use, unless the instance has been offline or out of sync since, or its
-automatic Updates have paused after 64 days in a silent group.
+or an admin commits an Update [about once a day](#the-daily-update) while it is
+connected, also when it sends nothing. So a copy is of use for about a day while the
+instance is connected. Up to an hour is added after a reconnect, and up to an hour
+for each of at most three lost tries. It is longer if the instance was offline or
+out of sync, if its Updates were held back, or if they have paused after 64 days in
+a silent group. The group's details show how old the instance's own key is.
 
 An instance of the owner doesn't do this while `succession` is set. Each commit
 of the owner ends the round and voids every vote (ADR-008), so a lost device
@@ -730,6 +732,59 @@ with a KeyPackage of the thief's. The real instance can't name that leaf, so
 for an owner's only instance this ends its membership. The pair of them can do
 the same today: every member holds the epoch's keys, and `SK` is the signature,
 so they can write messages and commits as that leaf.
+
+### The daily Update
+
+Today a commit that loses its epoch is built again, 8 tries in all. If many commits
+are due at the same moment, as when a relay comes back, they can use up the tries of
+a person's removal. If a random one wins each epoch, the removal fails in 27% of the
+cases against 10 others, in 62% against 20 and in 84% against 49. The remedy is in the
+count, for every change that a person makes: for the first 10 minutes, a try doesn't
+count if another member's commit ended its epoch, as for messages today. Only
+a commit that this instance checked and merged shows that, never the relay's
+`epoch_conflict` alone. Otherwise a relay could keep a removal going without an end.
+After that the person is told that the member is still in the group.
+
+The daily Updates also stay out of the way, since they would bring such a moment
+about every day:
+
+1. **When it is due.** 18 to 22 hours after the last own commit that was merged and
+   renewed the leaf, or after the join. An Add without an Update doesn't count. The
+   time is drawn once for each such commit, from a hash of the group, the epoch that
+   commit led to, and the instance. Drawn again in every epoch, one Update would set
+   off others.
+2. **After a reconnect.** Only once the queue is read, and then after a drawn delay
+   of up to 60 minutes. The time drawn is stored, and stays when the connection drops
+   again. Otherwise an instance with a bad connection might never get to it.
+3. **When it loses its epoch,** it isn't built again at once. It is due again after a
+   newly drawn delay of up to 60 minutes, which is stored too. After three lost
+   tries in a row it is built again at once, as any commit is.
+4. **What holds it back.** None starts while another commit of the group waits or is
+   open, a leave is pending, a refused commit is kept, or 64 old leaf keys are kept.
+   A refused commit does so for at most 24 hours after its refusal. It can stay
+   pending for good in a quiet group, and a single refusal would then end the
+   Updates. After that the Update takes its place, as one of the
+   [3 times in an epoch](#keys-the-instance-keeps), but only if the refused commit's
+   key will be kept. Without it, the instance would have no way back if that commit
+   landed after all. Where no key is kept, re-sync isn't possible, and the window
+   this shortens doesn't exist.
+5. **A person's change goes first.** While a removal, a leave or a role change by a
+   person waits, no automatic Update starts, the one before a message included. One
+   that is built and certainly not sent is dropped; what may have been sent counts
+   as sent. If one is open with the relay, the change waits for its answer. The
+   command's answer says at once that the change is waiting, and `change_waiting`
+   comes after 10 minutes, as for any change. The change takes the place of an Update
+   only after a refusal that is final, and once the queue is read. No answer, or "not
+   now", is no refusal. The person hears how the change ended, `outcome: unknown`
+   included, also if the instance turns out to be out of sync.
+6. **When it never succeeds.** After 72 hours without an own commit that renewed the
+   leaf, the group's status and the log say so. No event goes to the human.
+
+Rules 2 to 4 hold for the Update after an upgrade too, as a whole group may upgrade
+together. With 49 Updates spread over 60 minutes, a removal lost one epoch in 2.7%
+of simulated cases and two in 0.1%. That assumes 2 seconds from building a commit to
+the relay's answer, which hasn't been measured. With 60 seconds, 0.7% of the
+removals would still fail by the spreading alone, so the count is the main remedy.
 
 ## A dishonest relay or member
 
@@ -813,7 +868,7 @@ so that member would be out of sync itself. So:
 
 - **A restored backup** from before the instance's last commit that renewed its
   leaf. It can't open the Welcome, by design: it is the thief's old copy. With
-  the daily Update that is any copy of an owner's instance older than a day.
+  the daily Update that is any copy of an owner's instance older than about a day.
   [install.md](../install.md) already advises against restoring one.
 - **A dishonest member and the relay together.** They can keep an instance out by
   answering first and sending nothing, or by withholding.
@@ -881,13 +936,19 @@ feature is off until slice 7.
    (where the keys wait for a replica), and with nobody else, the keys go too.
 
 2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
-   Update in every Add; the daily Update of the owner's and admins' instances; the
-   keeping of the leaf's keys, switched on, with its text in SPEC §8.3; the
-   `resync_key` of each epoch, and the rule for how long it is kept.
+   Update in every Add; the [daily Update](#the-daily-update) of the owner's and
+   admins' instances; the keeping of the leaf's keys, switched on, with its text in
+   SPEC §8.3; the `resync_key` of each epoch, and the rule for how long it is kept.
    It can ship ahead of the rest, so that groups are ready.
    *Tests:* a stored 0.2.0 group accepts the new leaf; no daily Update by a
    plain member, by the owner while `succession` is set, during a short-code run
-   or while leaving; the old key stays after a commit that removes the last
+   or while leaving; 49 daily Updates due when the relay comes back don't make a
+   removal fail, and another member's commit draws no new time; a connection that
+   drops every few minutes doesn't put the Update off for good; an Add without an
+   Update doesn't count as a renewal; after three lost tries the fourth goes at once; a refused commit holds the Update back for 24
+   hours if its key is kept, and for as long as it is pending if not, with the keeping
+   off and with a member on 0.2.x; a waiting removal goes before an Update that is
+   built but not sent, also with a crash in between; the old key stays after a commit that removes the last
    member on 0.2.x and reaches nobody, and after an Add of one that reaches
    nobody. *Negative:* no key is kept while another member doesn't list it, and
    none is erased because such a member is added; an Update that drops the
