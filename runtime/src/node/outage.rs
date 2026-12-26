@@ -57,6 +57,8 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use agentconnect_core::encoding::b64;
+use agentconnect_core::journal::JournalEntry;
 use agentconnect_core::provider::StoreFaults;
 
 use super::Node;
@@ -1422,7 +1424,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 reason: STORE_FAILS.into(),
             });
         }
-        Ok(state.passed.get(group_id).cloned().flatten())
+        let passed = state.passed.get(group_id).cloned().flatten();
+        drop(state);
+        // What was held for a join that isn't finished yet could have been read
+        // after it, and is older than the membership this one gives.
+        let unfinished = |e: &&JournalEntry| e.welcome && b64(&e.group_id) == group_id;
+        let held = match pending.iter().find(unfinished) {
+            Some(entry) => {
+                let since = self.core_epoch(&entry.group_id).map_err(storage)?;
+                self.first_held(group_id, since).map(|(msg_id, epoch)| {
+                    let env = json!({"group_id": group_id, "msg_id": msg_id, "epoch": epoch});
+                    marker(&env, "application")
+                })
+            }
+            None => None,
+        };
+        let sent = |lost: &Value| lost["epoch"].as_u64().unwrap_or(u64::MAX);
+        Ok(passed.into_iter().chain(held).min_by_key(sent))
+    }
+
+    /// The epoch of the group `gid` in the core.
+    fn core_epoch(&self, gid: &[u8]) -> Result<u64, String> {
+        let databases = self.databases().ok_or("stopped")?;
+        let core = databases
+            .client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let group = core.load_group(gid).map_err(|e| e.to_string())?;
+        Ok(group.ok_or("no group")?.epoch())
     }
 
     /// `frame`'s handling ended with `failure`, which an outage may be

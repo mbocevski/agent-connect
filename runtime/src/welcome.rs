@@ -260,6 +260,27 @@ impl Parked {
         of_group.is_some_and(|(_, frames)| frames.iter().any(|(e, _)| key(e) == key(env)))
     }
 
+    /// The first application message of `group_id` of the lowest epoch from
+    /// `since` on that is held, or was pushed out: its id and epoch.
+    #[must_use]
+    pub fn first_since(&self, group_id: &str, since: u64) -> Option<(String, u64)> {
+        let of_group = self.groups.iter().filter(|(g, _)| g == group_id);
+        let held = of_group
+            .flat_map(|(_, frames)| frames)
+            .filter_map(|(e, _)| {
+                let application = e.get("kind").and_then(Value::as_str) == Some("application");
+                let epoch = e.get("epoch").and_then(Value::as_u64);
+                Some((envelope::msg_id(e), epoch.filter(|_| application)?))
+            });
+        let missed = self.missed.iter();
+        let missed = missed.filter(|m| m.group_id == group_id && !m.handshake);
+        missed
+            .map(|m| (m.msg_id.clone(), m.epoch))
+            .chain(held)
+            .filter(|(_, epoch)| *epoch >= since)
+            .min_by_key(|(_, epoch)| *epoch)
+    }
+
     /// Hold `env` for `group_id` as [`Parked::park`] does, the group's
     /// oldest frames making room for it: those pushed out, which
     /// [`Parked::missed`] remembers. None goes for a frame that wouldn't fit

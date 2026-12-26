@@ -2766,6 +2766,58 @@ fn what_is_held_for_a_join_is_recorded_before_the_next_one() {
     }
 }
 
+/// The first join can't be recorded for so long that the node gives up its copy
+/// of the Welcome, which the relay has dropped too. The next Welcome passes that
+/// join then, and the human hears once that what was held for it is lost.
+#[test]
+fn what_is_held_for_a_join_that_another_passes_is_told() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    drop(r.removal(&mut group, "c-0"));
+    let first = r.joins(&mut group, "w-1", true);
+    let held = r.w.message_in(&mut group, "m-held");
+    drop(r.removal(&mut group, "c-1"));
+    let second = r.joins(&mut group, "w-2", true);
+    let new = r.w.message_in(&mut group, "m-new");
+    let (lost, sent) = (ids(&[&held]), ids(&[&new]));
+    r.send(held);
+    while r.deliver() {}
+    r.fails = Fails::Writes;
+    r.send(first);
+    r.settle_for(5);
+    r.queued.clear();
+    r.delivered = 0;
+    r.connect();
+    let welcomes = |r: &Relayed| {
+        let state = r.w.node.outage.state();
+        state.kept.iter().filter(|k| is_welcome(&k.frame)).count()
+    };
+    assert_eq!(welcomes(&r), 1);
+    r.w.timer.advance(KEPT_FOR);
+    for _ in 0..30 {
+        if welcomes(&r) > 0 {
+            r.w.timer.advance(Duration::from_hours(1));
+            r.settle_for(3);
+        }
+    }
+    assert_eq!(welcomes(&r), 0, "given up");
+    r.send(second);
+    r.settle_for(300);
+    let made = r.w.node.journal_pending().unwrap().len();
+    assert_eq!(made, 2, "the core made both joins");
+    r.fails = Fails::Nothing;
+    r.send(new);
+    r.settle(600, "healed");
+    r.has_all(&group, &sent, "healed");
+    r.is_up_to_date(&group, "healed");
+    assert!(!r.recorded(&group).contains(&lost[0]), "it is lost");
+    assert_eq!(r.told("application_gap"), 1);
+    r.restart();
+    r.settle(60, "restarted");
+    assert_eq!(r.told("application_gap"), 1, "once");
+}
+
 /// What the random test knows of one group.
 struct Told {
     group: Group,

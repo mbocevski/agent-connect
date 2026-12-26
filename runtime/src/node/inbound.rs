@@ -471,6 +471,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         frame.get("env").is_some_and(held)
     }
 
+    /// The first application message sent to `group_id` since the epoch `since`
+    /// that is held for a join, or was until others needed its room: its id
+    /// and epoch.
+    pub(super) fn first_held(&self, group_id: &str, since: u64) -> Option<(String, u64)> {
+        let places = [&self.inbound.parked, &self.inbound.rejoining];
+        let first = places
+            .iter()
+            .filter_map(|place| lock(place).first_since(group_id, since));
+        first.min_by_key(|(_, epoch)| *epoch)
+    }
+
     /// Whether no join can lose the message `frame`: it is recorded, or
     /// journalled, so that the replay records it.
     pub(super) fn is_safe(&self, frame: &Value) -> bool {
