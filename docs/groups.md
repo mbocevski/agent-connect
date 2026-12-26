@@ -385,24 +385,33 @@ takes the human token, and no operation that an agent can call does it.
   since the code appeared (`sas_mismatch`). Answering that they match marks
   the member verified, within 600 s of the code appearing, also when the
   epoch moved on meanwhile.
-- After 60 s without the other side, `verify` says that your daemons may
-  not see the same group, and offers to treat it as different codes: a fork
-  shows either as codes that differ or as runs that never pair.
+- Your daemon reveals its part of the code only once the other daemon has said
+  which of your comparisons it answers, so it never reveals to one that is
+  over. After 60 s without the other side, or without that answer, `verify`
+  says that your daemons may not see the same group, and offers to treat it
+  as different codes: a fork shows either as codes that differ or as runs that
+  never pair. Ask the other human over another channel whether they have
+  started, and answer `s` if they have: the run then counts as a warning if it
+  times out.
 - A run that ends after your daemon revealed its nonce is a warning, and
   names the member whose commit ended it. After two warnings with one
   member, `verify` stops and offers the mismatch action; the daemon never
   leaves on its own, because a relay that drops messages causes the same.
-- When the other human gives a run up, `verify` ends and says so. Let them
-  stop any run still open on their side and start again before you do: a
-  run they started again at once can hang, and ends as a warning when you
-  start first.
+- When the other human gives a run up, `verify` ends and says so, and you
+  both start again. If the other daemon is version 0.2.1 or older, let them stop any
+  run still open on their side and start again before you do: with such a
+  version, a run they started again at once can hang, and ends as a warning
+  when you start first.
+- One case still gives a false warning: the other human starts, and gives the
+  run up at the moment your daemon reveals its part. Your daemon can't tell this
+  from an attacker who gives up after seeing that part.
 - One run per pair of identities at a time: a second one, also from
   another instance of your identity, answers `409 conflict`.
 - `Ctrl-C` while `verify` waits gives the run up: before your daemon
   revealed its nonce, the other daemon is told (`control.sas_cancel`) and
   nothing is counted. A restart does the same for the commitments it left,
-  and so does a run that the other side's cancel ended: what they start
-  after that waits for you to start again.
+  and so does a run that ended because the other side gave up or started
+  again: what they start after that waits for you to start again.
 - While a run is under way or its code waits for your answer, the daemon
   defers its update cadence, for at most 600 s in total. Another member's
   leave can't wait (no message goes out while a proposal is pending); a run

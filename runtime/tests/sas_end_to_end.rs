@@ -25,7 +25,10 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
-use agentconnect_runtime::sas::{BUDGET, MAX_EPOCH, SIBLING_WINDOW_SECS, label};
+use agentconnect_runtime::sas::{
+    BUDGET, MAX_EPOCH, SAS_PAIR, SAS_REVEAL, SIBLING_WINDOW_SECS, label,
+};
+use agentconnect_runtime::store::outbox::{Reveal, Unsealed};
 use agentconnect_runtime::store::{self, MemberRow, Store};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Map, Value, json};
@@ -364,8 +367,23 @@ impl Host for RealHost<'_> {
 
     fn wake(&mut self) {}
 
-    fn drop_queued_sas(&mut self) -> Result<(), Error> {
-        Ok(())
+    /// What a side queued isn't sealed yet: [`deliver`] takes it as it is.
+    fn withdraw(&mut self, run: &str) -> Result<Reveal, Error> {
+        let queued = &mut self.side.queued;
+        let mut reveal = Reveal::Absent;
+        queued.retain(|q| {
+            let kind = q.meta["kind"].as_str().unwrap();
+            let goes = q.meta["run"] == run && [SAS_REVEAL, SAS_PAIR].contains(&kind);
+            if goes && kind == SAS_REVEAL {
+                reveal = Reveal::Withdrawn;
+            }
+            !goes
+        });
+        Ok(reveal)
+    }
+
+    fn drop_queued_sas(&mut self) -> Result<Vec<Unsealed>, Error> {
+        Ok(Vec::new())
     }
 }
 
@@ -551,9 +569,9 @@ fn exchange_between(
     let (mut nonce_a, mut nonce_b) = (None, None);
     for _ in 0..6 {
         nonce_a = nonce_a.or(revealed(&a));
+        let moved = deliver((store_a, store_b), &mut a, &mut b, a_to_b);
         nonce_b = nonce_b.or(revealed(&b));
-        let moved = deliver((store_a, store_b), &mut a, &mut b, a_to_b)
-            + deliver((store_b, store_a), &mut b, &mut a, b_to_a);
+        let moved = moved + deliver((store_b, store_a), &mut b, &mut a, b_to_a);
         if moved == 0 {
             break;
         }
@@ -638,11 +656,14 @@ fn a_nonce_that_isnt_the_committed_one_gives_no_code() {
 
 #[test]
 fn a_commitment_changed_on_the_way_gives_no_code() {
-    // A's commitment reaches B changed: A's honest reveal doesn't match it.
-    let (_, vb, _, _) = exchange(Tamper::Commitment, Tamper::None);
-    assert_eq!(vb["state"], "aborted", "{vb}");
-    assert_eq!(vb["reason"], "bad_reveal");
-    assert!(vb.get("sas").is_none());
+    // A's commitment reaches B changed. B names what it received, which A
+    // never sent: neither reveals.
+    let (va, vb, a, b) = exchange(Tamper::Commitment, Tamper::None);
+    for (view, side) in [(va, a), (vb, b)] {
+        assert_eq!(view["state"], "exchanging", "{view}");
+        assert!(view.get("sas").is_none());
+        assert!(!told(&side).contains(&"sas_code"));
+    }
 }
 
 #[test]
@@ -1648,9 +1669,11 @@ fn waiting_accepted(
 }
 
 /// The run gave its nonce away at most once: it ended without a code, and
-/// what it queued holds the one reveal. A warning if that one was sealed.
+/// what it queued holds the one reveal, with a warning, if that was sealed. One
+/// that wasn't is withdrawn.
 fn ended_after_one_reveal(a: &Side, view: &Value, sealed: bool) {
-    assert_eq!(queued(a), ["control.sas_reveal"], "sealed: {sealed}");
+    let reveals = ["control.sas_reveal"];
+    assert_eq!(queued(a), reveals[..sealed.into()], "sealed: {sealed}");
     assert_eq!(
         (&view["state"], &view["reason"], &view["warning"]),
         (&json!("aborted"), &json!("failed"), &json!(sealed)),
@@ -1874,11 +1897,17 @@ fn no_code_before_this_sides_own_reveal_is_sealed() {
     let run_b = start(&sb.1, &human, &mut b, &a_id);
     deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
     deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None);
-    // Both reveals are queued; B's arrives while A's still waits.
+    // Each has named the other's commitment. A's reveal waits, and B's
+    // arrives.
+    assert_eq!(queued(&a), [SAS_PAIR, SAS_REVEAL]);
+    let waits = a.queued.pop().unwrap();
+    deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
+    assert_eq!(queued(&b), [SAS_REVEAL]);
     deliver((&sb.1, &sa.1), &mut b, &mut a, Tamper::None);
     let early = view(&sa.1, &human, &mut a, &run_a);
     assert_eq!(early["state"], "exchanging", "{early}");
     assert!(early.get("sas").is_none(), "{early}");
+    a.queued.push(waits);
     deliver((&sa.1, &sb.1), &mut a, &mut b, Tamper::None);
     let (va, vb) = (
         view(&sa.1, &human, &mut a, &run_a),
@@ -2518,4 +2547,523 @@ fn a_reveal_that_drops_a_commitment_uses_up_the_senders_budget() {
         }
     }
     assert_eq!(last.len(), BUDGET - 2, "two were used");
+}
+
+// -- which commitment a run answers -----------------------------------------------
+
+/// `inner`, a commitment, saying which one it answers: what every client since
+/// 0.2.1 says.
+fn answering(mut inner: Map<String, Value>, answers: Value) -> Map<String, Value> {
+    inner["body"]["answers"] = answers;
+    inner
+}
+
+/// `from`'s naming of `answers`, which its `commitment` is paired with.
+fn naming(from: &Side, to: &str, commitment: &[u8; 32], answers: &[u8; 32]) -> Map<String, Value> {
+    let mut inner = ceremony(from, SAS_PAIR, to, commitment);
+    inner["body"]["answers"] = json!(b64(answers));
+    inner
+}
+
+/// The commitment `side` queued last.
+fn committed(side: &Side) -> [u8; 32] {
+    let q = side
+        .queued
+        .iter()
+        .rfind(|q| q.inner["kind"] == "control.sas_commit")
+        .unwrap();
+    let text = q.inner["body"]["commitment"].as_str().unwrap();
+    b64_decode(text, "c").unwrap().try_into().unwrap()
+}
+
+/// The relay takes everything `side` queued, in order; none of it arrives.
+fn taken(store: &Store<SqlCipherStorage>, side: &mut Side) {
+    for q in std::mem::take(&mut side.queued) {
+        on_runs(store, side, |h, runs| {
+            run::on_sealed(h, runs, Some(&q.meta)).unwrap();
+            run::on_sent(h, runs, &q.meta).unwrap();
+        });
+    }
+}
+
+fn give_up(store: &Store<SqlCipherStorage>, human: &Human<'_>, side: &mut Side, run_id: &str) {
+    let group_id = side.group_id();
+    on_runs(store, side, |h, runs| {
+        run::cancel(human, h, runs, &group_id, run_id).unwrap()
+    });
+}
+
+/// How a side's comparisons with the other member went: the reasons they ended
+/// for, and the warnings counted.
+fn ends(side: &Side) -> (Vec<&str>, usize) {
+    let ends = side.told.iter().filter(|(k, _)| k == "sas_aborted");
+    let warnings = ends.clone().filter(|(_, d)| d["warning"] == true).count();
+    (
+        ends.map(|(_, d)| d["reason"].as_str().unwrap()).collect(),
+        warnings,
+    )
+}
+
+/// A's human starts, gives up and starts again while B's human starts: what
+/// the two send crosses on the way. A's second run must not take B's
+/// commitment, which answers the first, for its own: nobody reveals to a run
+/// that is over, and nobody is warned. Started once more, the comparison gives
+/// a code.
+#[test]
+fn a_cancel_that_crosses_the_peers_commitment_warns_nobody() {
+    for b_hears_first in [true, false] {
+        let (mut a, mut b, _clock) = pair_of_sides();
+        let (sa, sb) = (open(), open());
+        let (store_a, store_b) = (&sa.1, &sb.1);
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (a_id, b_id) = (a.identity(), b.identity());
+        let first = start(store_a, &human, &mut a, &b_id);
+        if b_hears_first {
+            // B's commitment answers A's first, and says so.
+            deliver((store_a, store_b), &mut a, &mut b, Tamper::None);
+        }
+        start(store_b, &human, &mut b, &a_id);
+        give_up(store_a, &human, &mut a, &first);
+        start(store_a, &human, &mut a, &b_id);
+        // A sends all it has to before it hears that B's run ended.
+        while deliver((store_b, store_a), &mut b, &mut a, Tamper::None) > 0 {
+            while deliver((store_a, store_b), &mut a, &mut b, Tamper::None) > 0 {}
+        }
+        assert_eq!(ends(&b), (vec!["peer_cancelled"], 0), "{b_hears_first}");
+        assert_eq!(ends(&a).1, 0, "{b_hears_first}");
+        assert!(!told(&a).contains(&"sas_code") && !told(&b).contains(&"sas_code"));
+        // What is left of A's second run or of its commitment pairs now.
+        let _ = try_start(store_b, &human, &mut b, &a_id);
+        let _ = try_start(store_a, &human, &mut a, &b_id);
+        while deliver((store_b, store_a), &mut b, &mut a, Tamper::None)
+            + deliver((store_a, store_b), &mut a, &mut b, Tamper::None)
+            > 0
+        {}
+        for side in [&a, &b] {
+            assert!(told(side).contains(&"sas_code"), "{b_hears_first}");
+            assert_eq!(ends(side).1, 0, "{b_hears_first}");
+        }
+    }
+}
+
+/// A commitment that answers one of this member's that is over, or none that
+/// ever was, is ignored: no pairing, nothing held, and the human isn't asked.
+#[test]
+fn a_commitment_answering_another_than_the_runs_is_ignored() {
+    let rng = Rng::for_test("sas-e2e/answers-another");
+    let other = b64(&rng.array::<32>().unwrap());
+    let values = [json!(other), json!(""), json!("not base64url!"), json!(7)];
+    for (under_way, answers) in [true, false]
+        .iter()
+        .flat_map(|u| values.iter().map(move |v| (*u, v)))
+    {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let run_a = under_way.then(|| start(&store, &human, &mut a, &b.identity()));
+        let before = (a.queued.len(), a.told.len());
+        let commit = ceremony(
+            &b,
+            "control.sas_commit",
+            &a.identity(),
+            &rng.array().unwrap(),
+        );
+        receive(&store, &b, &mut a, &answering(commit, answers.clone()));
+        assert_eq!((a.queued.len(), a.told.len()), before, "{answers}");
+        assert_eq!(stored(&store), [], "{answers}");
+        if let Some(run_a) = run_a {
+            assert_eq!(view(&store, &human, &mut a, &run_a)["state"], "waiting");
+        }
+        assert!(a.errors.is_empty());
+    }
+}
+
+/// The reveal waits until the peer has named this run's commitment. Until
+/// then a naming of another commitment, of another run of the peer, from
+/// another instance, for another member or from another epoch does nothing,
+/// and however many there are, they use up nothing of the peer's budget.
+#[test]
+fn the_reveal_waits_until_the_peer_names_this_runs_commitment() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let rng = Rng::for_test("sas-e2e/naming");
+    let (theirs, other) = (rng.array::<32>().unwrap(), rng.array::<32>().unwrap());
+    let run_a = start(&store, &human, &mut a, &b_id);
+    let ours = committed(&a);
+    taken(&store, &mut a);
+    let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+    receive(&store, &b, &mut a, &answering(commit, Value::Null));
+    let v = view(&store, &human, &mut a, &run_a);
+    assert_eq!(
+        (&v["state"], &v["unpaired"]),
+        (&json!("exchanging"), &json!(false))
+    );
+    // It names theirs, which its own commitment couldn't, and reveals nothing.
+    assert_eq!(queued(&a), [SAS_PAIR]);
+    let body = a.queued.remove(0).inner["body"].clone();
+    assert_eq!(
+        body,
+        json!({"answers": b64(&theirs), "commitment": b64(&ours), "epoch": a.group.epoch()})
+    );
+    let right = naming(&b, &a_id, &theirs, &ours);
+    let mut earlier = right.clone();
+    earlier["body"]["epoch"] = json!(b.group.epoch() + 1);
+    let mut unread = right.clone();
+    unread["body"]["answers"] = Value::Null;
+    let replica = replica_of(&b);
+    let told_before = a.told.len();
+    for _ in 0..2 * BUDGET {
+        for (inner, instance) in [
+            (naming(&b, &a_id, &theirs, &other), &b_instance),
+            (naming(&b, &a_id, &other, &ours), &b_instance),
+            (from_instance(right.clone(), &replica), &replica),
+            (naming(&b, &b_id, &theirs, &ours), &b_instance),
+            (earlier.clone(), &b_instance),
+            (unread.clone(), &b_instance),
+        ] {
+            hear(&store, &mut a, (&b_id, instance), &inner);
+        }
+    }
+    let own = naming(&a, &a_id, &theirs, &ours);
+    let own_replica = replica_of(&a);
+    hear(
+        &store,
+        &mut a,
+        (&a_id, &own_replica),
+        &from_instance(own, &own_replica),
+    );
+    assert_eq!(queued(&a), Vec::<&str>::new());
+    assert_eq!(a.told.len(), told_before);
+    receive(&store, &b, &mut a, &right);
+    assert_eq!(queued(&a), [SAS_REVEAL]);
+    // Heard again it queues no second reveal.
+    receive(&store, &b, &mut a, &right);
+    assert_eq!(queued(&a), [SAS_REVEAL]);
+    assert_eq!(a.queued[0].inner["body"]["answers"], b64(&theirs));
+    // The peer's budget is left: its cancel still counts.
+    receive(
+        &store,
+        &b,
+        &mut a,
+        &ceremony(&b, "control.sas_cancel", &a_id, &theirs),
+    );
+    assert_eq!(ends(&a), (vec!["peer_cancelled"], 0));
+    assert!(a.errors.is_empty());
+}
+
+/// Named before the relay took this run's commitment, the reveal still waits
+/// for that.
+#[test]
+fn a_named_run_still_waits_for_its_commitment_to_be_accepted() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let theirs = Rng::for_test("sas-e2e/early").array::<32>().unwrap();
+    start(&store, &human, &mut a, &b.identity());
+    let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+    let ours = json!(b64(&committed(&a)));
+    receive(&store, &b, &mut a, &answering(commit, ours));
+    // It named ours itself: there is nothing to tell it, and nothing to hold.
+    assert_eq!(queued(&a), ["control.sas_commit"]);
+    assert_eq!(stored(&store), []);
+    let meta = a.queued.remove(0).meta;
+    on_runs(&store, &mut a, |h, runs| {
+        run::on_sent(h, runs, &meta).unwrap()
+    });
+    assert_eq!(queued(&a), [SAS_REVEAL]);
+}
+
+/// The peer's reveal names this run's commitment, once it opens the paired
+/// one. One that doesn't ends the run, and nothing is revealed to it.
+#[test]
+fn a_reveal_names_the_commitment_only_if_it_opens_the_peers() {
+    for opens in [true, false] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (a_id, b_id) = (a.identity(), b.identity());
+        let nonce = Rng::for_test("sas-e2e/reveal-names").array::<32>().unwrap();
+        let theirs = core_sas::commitment(
+            a.group.group_id(),
+            a.group.epoch(),
+            &b_id,
+            b.client.instance().instance_id(),
+            &a_id,
+            &nonce,
+        );
+        let run_a = start(&store, &human, &mut a, &b_id);
+        let ours = committed(&a);
+        taken(&store, &mut a);
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+        receive(&store, &b, &mut a, &answering(commit, Value::Null));
+        a.queued.clear();
+        let mut reveal = ceremony(&b, SAS_REVEAL, &a_id, &theirs);
+        let shown = if opens { nonce } else { theirs };
+        reveal["body"] =
+            json!({"answers": b64(&ours), "epoch": b.group.epoch(), "nonce": b64(&shown)});
+        receive(&store, &b, &mut a, &reveal);
+        if opens {
+            assert_eq!(queued(&a), [SAS_REVEAL]);
+            taken(&store, &mut a);
+            assert_eq!(view(&store, &human, &mut a, &run_a)["state"], "done");
+        } else {
+            assert_eq!(queued(&a), Vec::<&str>::new());
+            assert_eq!(ends(&a), (vec!["bad_reveal"], 1));
+        }
+    }
+}
+
+/// A peer that commits and never names this run's commitment gets no nonce,
+/// and doesn't avoid what a peer that never commits causes: the notice after
+/// 60 s, and the warning if its human says that it started.
+#[test]
+fn a_peer_that_never_names_the_commitment_counts_as_not_paired() {
+    for says_started in [false, true] {
+        let (mut a, b, clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (group_id, a_id) = (a.group_id(), a.identity());
+        let theirs = Rng::for_test("sas-e2e/never-names").array::<32>().unwrap();
+        let run_a = start(&store, &human, &mut a, &b.identity());
+        taken(&store, &mut a);
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &theirs);
+        receive(&store, &b, &mut a, &answering(commit, Value::Null));
+        clock.advance(Duration::from_secs(59));
+        step(&store, &mut a);
+        assert!(!told(&a).contains(&"sas_unpaired"));
+        clock.advance(Duration::from_secs(1));
+        step(&store, &mut a);
+        assert!(told(&a).contains(&"sas_unpaired"));
+        let v = view(&store, &human, &mut a, &run_a);
+        assert_eq!(v["unpaired"], true, "{v}");
+        assert!(v["unpaired_text"].is_string(), "{v}");
+        if says_started {
+            on_runs(&store, &mut a, |h, runs| {
+                run::peer_started(&human, h, runs, &group_id, &run_a).unwrap()
+            });
+        }
+        clock.advance(Duration::from_secs(540));
+        step(&store, &mut a);
+        assert_eq!(ends(&a), (vec!["timed_out"], says_started.into()));
+        assert!(view(&store, &human, &mut a, &run_a)["unpaired_text"].is_string());
+        assert_eq!(queued(&a), [SAS_PAIR, "control.sas_cancel"][1..]);
+    }
+}
+
+/// A run that ends with its reveal queued and not sealed withdraws both: the
+/// reveal is never sent, and the peer is told that the commitment is over,
+/// whatever ended the run.
+#[test]
+fn a_run_that_ends_before_its_reveal_is_sealed_withdraws_its_commitment() {
+    type Ends = fn(&Store<SqlCipherStorage>, &Human<'_>, &mut Side, &Side, &str, &FakeClock);
+    let ways: [(&str, Ends); 4] = [
+        ("cancelled", |store, human, a, _, run_a, _| {
+            give_up(store, human, a, run_a);
+        }),
+        ("timed_out", |store, _, a, _, _, clock| {
+            clock.advance(Duration::from_secs(600));
+            step(store, a);
+        }),
+        ("peer_cancelled", |store, _, a, b, _, _| {
+            let theirs = Rng::for_test("sas-e2e/withdraws").array().unwrap();
+            let cancel = ceremony(b, "control.sas_cancel", &a.identity(), &theirs);
+            receive(store, b, a, &cancel);
+        }),
+        ("peer_restarted", |store, _, a, b, _, _| {
+            let next = Rng::for_test("sas-e2e/withdraws-next").array().unwrap();
+            let commit = ceremony(b, "control.sas_commit", &a.identity(), &next);
+            receive(store, b, a, &answering(commit, Value::Null));
+        }),
+    ];
+    for (reason, end) in ways {
+        for sealed in [false, true] {
+            let (mut a, b, clock) = pair_of_sides();
+            let (_dir, store) = open();
+            let (digest, token) = human_token();
+            let human = digest.admit(&token).unwrap();
+            let theirs = Rng::for_test("sas-e2e/withdraws").array().unwrap();
+            let run_a = start(&store, &human, &mut a, &b.identity());
+            let ours = committed(&a);
+            taken(&store, &mut a);
+            let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+            receive(&store, &b, &mut a, &answering(commit, json!(b64(&ours))));
+            assert_eq!(queued(&a), [SAS_REVEAL], "{reason}");
+            if sealed {
+                taken(&store, &mut a);
+            }
+            end(&store, &human, &mut a, &b, &run_a, &clock);
+            assert!(a.errors.is_empty(), "{reason}: {:?}", a.errors);
+            if sealed {
+                // The nonce is spent: nothing is withdrawn, and the peer's
+                // cancel comes too late to count.
+                assert_eq!(queued(&a), Vec::<&str>::new(), "{reason}");
+                let ended = reason != "peer_cancelled";
+                assert_eq!(ends(&a).0.len(), usize::from(ended), "{reason}");
+                assert_eq!(ends(&a).1, usize::from(ended && reason != "cancelled"));
+                continue;
+            }
+            assert_eq!(ends(&a), (vec![reason], 0), "{reason}");
+            assert_eq!(queued(&a), ["control.sas_cancel"], "{reason}");
+            assert_eq!(a.queued[0].inner["body"]["commitment"], b64(&ours));
+        }
+    }
+}
+
+/// The paired peer commits again, naming this run's commitment: the run ends,
+/// and that commitment with it, so what names it isn't held for a next run.
+#[test]
+fn a_second_commitment_that_names_the_ended_run_is_not_held() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let rng = Rng::for_test("sas-e2e/second-names");
+    start(&store, &human, &mut a, &b.identity());
+    let ours = json!(b64(&committed(&a)));
+    taken(&store, &mut a);
+    let a_id = a.identity();
+    for answers in [Value::Null, ours] {
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &rng.array().unwrap());
+        receive(&store, &b, &mut a, &answering(commit, answers));
+    }
+    assert_eq!(ends(&a), (vec!["peer_restarted"], 0));
+    assert_eq!(stored(&store), []);
+    assert!(!told(&a).contains(&"sas_requested"));
+}
+
+/// Whether a held commitment's sender names what it answers is kept with it
+/// over a restart: the next run says which commitment it answers and reveals
+/// only once named, or at once to a peer that can't name (up to 0.2.1).
+#[test]
+fn a_held_commitment_keeps_whether_its_sender_names_over_a_restart() {
+    for says in [true, false] {
+        let (mut a, b, _clock) = pair_of_sides();
+        let (_dir, store) = open();
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let theirs = Rng::for_test("sas-e2e/held-names").array::<32>().unwrap();
+        let mut commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+        if says {
+            commit = answering(commit, Value::Null);
+        }
+        receive(&store, &b, &mut a, &commit);
+        assert_eq!(told(&a), ["sas_requested"]);
+        let a_id = a.identity();
+        restarted(&store, &mut a);
+        start(&store, &human, &mut a, &b.identity());
+        let ours = committed(&a);
+        assert_eq!(a.queued[0].inner["body"]["answers"], b64(&theirs));
+        taken(&store, &mut a);
+        if says {
+            assert_eq!(queued(&a), Vec::<&str>::new(), "not named yet");
+            receive(&store, &b, &mut a, &naming(&b, &a_id, &theirs, &ours));
+        }
+        assert_eq!(queued(&a), [SAS_REVEAL], "{says}");
+    }
+}
+
+/// A naming that arrives after a restart is for a run that is gone: neither
+/// it, nor the next run, reveals to it.
+#[test]
+fn a_naming_that_arrives_after_a_restart_does_nothing() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let theirs = Rng::for_test("sas-e2e/late-naming").array::<32>().unwrap();
+    start(&store, &human, &mut a, &b.identity());
+    let ours = committed(&a);
+    taken(&store, &mut a);
+    let commit = ceremony(&b, "control.sas_commit", &a.identity(), &theirs);
+    receive(&store, &b, &mut a, &answering(commit, Value::Null));
+    restarted(&store, &mut a);
+    assert_eq!(queued(&a), ["control.sas_cancel"]);
+    a.queued.clear();
+    let late = naming(&b, &a.identity(), &theirs, &ours);
+    receive(&store, &b, &mut a, &late);
+    assert_eq!(queued(&a), Vec::<&str>::new());
+    start(&store, &human, &mut a, &b.identity());
+    taken(&store, &mut a);
+    receive(&store, &b, &mut a, &late);
+    assert_eq!(queued(&a), Vec::<&str>::new());
+    assert!(a.errors.is_empty());
+}
+
+/// Another instance of this identity compares with the peer, whatever its
+/// commitment answers: a run here is refused.
+#[test]
+fn another_instances_commitment_counts_whatever_it_answers() {
+    let (mut a, b, _clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id) = (a.identity(), b.identity());
+    let rng = Rng::for_test("sas-e2e/sibling-answers");
+    let replica = replica_of(&a);
+    let commit = ceremony(&a, "control.sas_commit", &b_id, &rng.array().unwrap());
+    let answers = json!(b64(&rng.array::<32>().unwrap()));
+    let commit = from_instance(answering(commit, answers), &replica);
+    hear(&store, &mut a, (&a_id, &replica), &commit);
+    assert_eq!(
+        try_start(&store, &human, &mut a, &b_id),
+        Err("conflict".into())
+    );
+}
+
+/// `side` as 0.2.1 sends and hears: its commitments don't say what they
+/// answer, and it doesn't know a naming.
+fn as_0_2_1(side: &mut Side) {
+    side.queued.retain(|q| q.inner["kind"] != SAS_PAIR);
+    for q in &mut side.queued {
+        if q.inner["kind"] == "control.sas_commit" {
+            q.inner["body"].as_object_mut().unwrap().remove("answers");
+        }
+    }
+}
+
+/// With a peer up to 0.2.1 a comparison goes as before, whoever starts first: this
+/// side reveals without being named, and sends no naming.
+#[test]
+fn a_peer_that_cant_name_a_commitment_still_gets_a_code() {
+    for a_first in [true, false] {
+        let (mut a, mut b, _clock) = pair_of_sides();
+        let (sa, sb) = (open(), open());
+        let (store_a, store_b) = (&sa.1, &sb.1);
+        let (digest, token) = human_token();
+        let human = digest.admit(&token).unwrap();
+        let (a_id, b_id) = (a.identity(), b.identity());
+        if a_first {
+            start(store_a, &human, &mut a, &b_id);
+            as_0_2_1(&mut a); // what 0.2.1 reads of it
+            deliver((store_a, store_b), &mut a, &mut b, Tamper::None);
+            start(store_b, &human, &mut b, &a_id);
+        } else {
+            start(store_b, &human, &mut b, &a_id);
+            as_0_2_1(&mut b);
+            deliver((store_b, store_a), &mut b, &mut a, Tamper::None);
+            start(store_a, &human, &mut a, &b_id);
+        }
+        loop {
+            assert!(!queued(&a).contains(&SAS_PAIR));
+            as_0_2_1(&mut a);
+            as_0_2_1(&mut b);
+            let moved = deliver((store_a, store_b), &mut a, &mut b, Tamper::None);
+            as_0_2_1(&mut b);
+            if moved + deliver((store_b, store_a), &mut b, &mut a, Tamper::None) == 0 {
+                break;
+            }
+        }
+        for side in [&a, &b] {
+            assert!(told(side).contains(&"sas_code"), "{a_first}");
+            assert_eq!(ends(side), (vec![], 0), "{a_first}");
+        }
+    }
 }

@@ -116,6 +116,10 @@ impl SealTx for Tx<'_, '_> {
         Ok(Some(event).filter(|v| *v != Json::Null))
     }
 
+    fn unsealed(&mut self, _: i64) -> Result<bool, Stop> {
+        Ok(true)
+    }
+
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64) {
         self.0
             .call(format!("freshness_seal:{}:{epoch}", pyjson::dumps(inner)));

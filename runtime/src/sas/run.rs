@@ -42,13 +42,14 @@ use serde_json::{Map, Value};
 use super::{
     ALWAYS_WARNING, BUDGET, BUDGET_WINDOW_SECS, ENDED_KEEP_SECS, HELD_TTL_SECS, MAX_EPOCH,
     MAX_RESTARTS, MAX_STEP_TRIES, NONCE_LEN, OWN_ENDS, PROPOSAL_PENDING, REPLICAS_TEXT,
-    RUN_TIMEOUT_SECS, SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT, SAS_REVEAL, SIBLING_WINDOW_SECS,
-    STOP_TEXT, UNPAIRED_NOTICE_SECS, UNPAIRED_TEXT, UPDATE_DEFER_SECS, WARNING_STOP, WARNING_TEXT,
-    canonical_b64, canonical_identity, label,
+    RUN_TIMEOUT_SECS, SAME_WINDOW_SECS, SAS_CANCEL, SAS_COMMIT, SAS_PAIR, SAS_REVEAL,
+    SIBLING_WINDOW_SECS, STOP_TEXT, UNPAIRED_NOTICE_SECS, UNPAIRED_TEXT, UPDATE_DEFER_SECS,
+    WARNING_STOP, WARNING_TEXT, canonical_b64, canonical_identity, label,
 };
 use crate::errors::{ApiError, status_for};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
+use crate::store::outbox::{Reveal, Unsealed};
 use crate::store::sas::Holding;
 use crate::store::{self, MemberRow};
 use crate::tokens::Human;
@@ -239,13 +240,21 @@ pub trait Host {
     fn tell(&mut self, group_id: &str, kind: &str, data: Json);
     /// Wake the SAS timer.
     fn wake(&mut self);
-    /// Fail the queued ceremony messages of runs a restart ended
-    /// (`Store.drop_queued_sas`): never sent.
+    /// Fail what is queued and not sealed of `run`'s reveal and naming
+    /// ([`store::outbox::withdraw_sas`]): never sent. What the reveal was.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn drop_queued_sas(&mut self) -> Result<(), Error>;
+    fn withdraw(&mut self, run: &str) -> Result<Reveal, Error>;
+    /// Fail the queued ceremony messages of runs a restart ended
+    /// (`Store.drop_queued_sas`): never sent. The reveals among them that
+    /// weren't sealed.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn drop_queued_sas(&mut self) -> Result<Vec<Unsealed>, Error>;
 }
 
 /// One run of this instance with `peer` (SPEC §11.3): the Python's
@@ -266,6 +275,8 @@ struct Run {
     commit_accepted: bool,
     /// The peer instance (hex) and its commitment.
     paired: Option<(String, Vec<u8>)>,
+    /// The paired instance named this run's commitment, or can't (up to 0.2.1).
+    named: bool,
     reveal_queued: bool,
     /// The reveal is sealed: the nonce is spent.
     revealed: bool,
@@ -303,6 +314,7 @@ crate::redact::redacting_debug!(Run {
         commitment,
         commit_accepted,
         paired,
+        named,
         reveal_queued,
         revealed,
         code,
@@ -328,6 +340,12 @@ impl Run {
         matches!(self.state, "starting" | "waiting" | "exchanging")
     }
 
+    /// Paired, and the peer named this run's commitment: until then, for its
+    /// human, the run is one that doesn't pair.
+    fn joined(&self) -> bool {
+        self.paired.is_some() && self.named
+    }
+
     fn epoch_or_zero(&self) -> u64 {
         self.epoch.unwrap_or(0)
     }
@@ -349,6 +367,7 @@ impl Run {
             commitment: self.commitment,
             commit_accepted: self.commit_accepted,
             paired: self.paired.clone(),
+            named: self.named,
             reveal_queued: self.reveal_queued,
             revealed: self.revealed,
             peer_nonce: self.peer_nonce,
@@ -662,8 +681,21 @@ fn send(
     h.enqueue(&group_id, kind, body, to, msg_id, meta)
 }
 
+/// Take back what is queued and not sealed of a run that ends: its reveal and
+/// its naming of the peer's commitment. The store says what the reveal was, not
+/// the run, which hears of its seal only after that is stored.
+fn withdraw(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Reveal, Error> {
+    if runs.all[i].revealed {
+        return Ok(Reveal::Sealed);
+    }
+    h.withdraw(&runs.all[i].id)
+}
+
 /// `_end`: the run ends with `reason`.
 fn end(h: &mut dyn Host, runs: &mut Runs, i: usize, reason: &str) -> Result<(), Error> {
+    if withdraw(h, runs, i)? == Reveal::Sealed {
+        runs.all[i].revealed = true;
+    }
     let run = &mut runs.all[i];
     run.state = "aborted";
     run.reason = Some(reason.to_owned());
@@ -727,10 +759,11 @@ fn abort(
     reason: &str,
     committer: Option<&str>,
 ) -> Result<(), Error> {
+    end(h, runs, i, reason)?;
     let run = &runs.all[i];
     let mut warning =
         ALWAYS_WARNING.contains(&reason) || (run.revealed && !OWN_ENDS.contains(&reason));
-    if reason == "timed_out" && run.paired.is_none() && run.peer_started {
+    if reason == "timed_out" && !run.joined() && run.peer_started {
         warning = true;
     }
     // Only an epoch change names its committer to the human; a warning
@@ -742,7 +775,6 @@ fn abort(
     };
     runs.all[i].committer = told.map(str::to_owned);
     runs.all[i].warning = warning;
-    end(h, runs, i, reason)?;
     if warning {
         warn(h, runs, i, committer)?;
     }
@@ -772,14 +804,18 @@ fn pairable(
     Ok(!store::sas::answered(h.tx(), &group_id, epoch, commitment)?)
 }
 
+/// Step 2: the run pairs with `commitment` of `instance`. `named`: that names
+/// this run's own, or its sender can't.
 fn pair(
     h: &mut dyn Host,
     runs: &mut Runs,
     i: usize,
     instance: &str,
     commitment: Vec<u8>,
+    named: bool,
 ) -> Result<(), Error> {
     runs.all[i].paired = Some((instance.to_owned(), commitment));
+    runs.all[i].named = named;
     runs.all[i].state = "exchanging";
     event(
         h,
@@ -789,6 +825,22 @@ fn pair(
         vec![("peer_instance".into(), text(instance))],
     )?;
     maybe_reveal(h, runs, i)
+}
+
+/// Tell the paired instance which of its commitments this run answers: this
+/// run's own went out before it was known.
+fn name_theirs(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<(), Error> {
+    let run = &runs.all[i];
+    let (Some((_, theirs)), Some(own)) = (&run.paired, &run.commitment) else {
+        return Ok(());
+    };
+    let body = Json::Object(vec![
+        ("answers".into(), text(&b64(theirs))),
+        ("commitment".into(), text(&b64(own))),
+        ("epoch".into(), opt_u64(run.epoch)),
+    ]);
+    let peer = run.peer.clone();
+    send(h, runs, i, SAS_PAIR, body, vec![peer])
 }
 
 /// Whether this instance's commitment `own` is on record as sent and not
@@ -801,8 +853,9 @@ fn unrevealed(h: &mut dyn Host, group_id: &str, own: Option<[u8; 32]>) -> Result
         .any(|s| s.group_id == group_id && own.is_some_and(|c| s.commitment == c)))
 }
 
-/// Step 3: the reveal, once paired and once the relay accepted this
-/// instance's commitment. The answered commitment is stored, and no longer
+/// Step 3: the reveal, once paired, once the relay accepted this instance's
+/// commitment and once the peer named it: a run that ended names none, so it
+/// is never revealed to. The answered commitment is stored, and no longer
 /// held, in the same transaction that queues the reveal, so before the reveal
 /// goes out.
 fn maybe_reveal(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
@@ -810,7 +863,7 @@ fn maybe_reveal(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error
     let Some((instance, commitment)) = run.paired.clone() else {
         return Ok(());
     };
-    if run.reveal_queued || !run.commit_accepted || !run.under_way() {
+    if run.reveal_queued || !run.commit_accepted || !run.named || !run.under_way() {
         return Ok(());
     }
     let (group_id, own) = (run.group_id.clone(), run.commitment);
@@ -940,7 +993,23 @@ fn begin(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
     run.nonce = Some(nonce);
     run.commitment = Some(commitment);
     run.state = "waiting";
+    // A commitment held from before the run (the peer's human started first),
+    // the oldest first. It stays held until it is answered or the run ends: a
+    // restart before then must not lose it.
+    let now = h.now();
+    store::sas::expire_held(h.tx(), now, HELD_TTL_SECS)?;
+    let mut answers = None;
+    for held in store::sas::held(h.tx(), &group_id, &peer, epoch)? {
+        if pairable(h, runs, i, &held.instance, &held.commitment)? {
+            answers = Some(held);
+            break;
+        }
+    }
     let body = Json::Object(vec![
+        (
+            "answers".into(),
+            opt_text(answers.as_ref().map(|a| b64(&a.commitment)).as_deref()),
+        ),
         ("commitment".into(), text(&b64(&commitment))),
         ("epoch".into(), Json::Number(epoch.into())),
         ("peer".into(), text(&peer)),
@@ -950,23 +1019,15 @@ fn begin(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
         epoch,
         peer: peer.clone(),
         commitment: commitment.to_vec(),
-        at: h.now(),
+        at: now,
     };
     // Kept until the reveal or the end, so that a restart can cancel it.
     store::sas::add_sent(h.tx(), &sent)?;
-    send(h, runs, i, SAS_COMMIT, body, vec![peer.clone()])?;
-    // A commitment held from before the run (the peer's human started first),
-    // the oldest first. It stays held until it is answered or the run ends: a
-    // restart before then must not lose it.
-    let now = h.now();
-    store::sas::expire_held(h.tx(), now, HELD_TTL_SECS)?;
-    for held in store::sas::held(h.tx(), &group_id, &peer, epoch)? {
-        if pairable(h, runs, i, &held.instance, &held.commitment)? {
-            pair(h, runs, i, &held.instance, held.commitment)?;
-            break;
-        }
+    send(h, runs, i, SAS_COMMIT, body, vec![peer])?;
+    match answers {
+        Some(a) => pair(h, runs, i, &a.instance, a.commitment, !a.names),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// `start`, also for a restart: `after` is the run this one restarts (same
@@ -1050,6 +1111,7 @@ fn start_run(
         commitment: None,
         commit_accepted: false,
         paired: None,
+        named: false,
         reveal_queued: false,
         revealed: false,
         peer_nonce: None,
@@ -1096,7 +1158,7 @@ fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
     let now = h.now();
     let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
     let (count, committers) = store::sas::warnings(h.tx(), &group_id, &peer)?;
-    let unpaired = run.under_way() && run.paired.is_none() && run.unpaired_told;
+    let unpaired = run.under_way() && !run.joined() && run.unpaired_told;
     let stopped = count >= WARNING_STOP;
     let mut out = vec![
         ("run".to_owned(), text(&run.id)),
@@ -1154,8 +1216,12 @@ fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
         let t = stop_text(h, &group_id, &peer, &committers)?;
         out.push(("stop_text".to_owned(), text(&t)));
     }
-    let never_paired =
-        run.state == "aborted" && run.paired.is_none() && run.reason.as_deref() != Some("mismatch");
+    let reason = run.reason.as_deref();
+    let never_paired = run.state == "aborted"
+        && match run.paired {
+            None => reason != Some("mismatch"),
+            Some(_) => reason == Some("timed_out") && !run.named,
+        };
     if unpaired || never_paired {
         // SPEC §11.5: a run that never pairs is how a fork can show.
         let peer_name = name(h, &group_id, &peer)?;
@@ -1369,16 +1435,24 @@ pub fn peer_started(
 }
 
 /// `_send_cancel`: `control.sas_cancel` for this instance's commitment,
-/// only while its nonce is unrevealed and its epoch is current.
-fn send_cancel(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<(), Error> {
+/// only while its nonce is unrevealed and its epoch is current. `reveal` is
+/// what [`withdraw`] found.
+fn send_cancel(h: &mut dyn Host, runs: &Runs, i: usize, reveal: Reveal) -> Result<(), Error> {
     let run = &runs.all[i];
     let (Some(commitment), Some(epoch)) = (run.commitment, run.epoch) else {
         return Ok(());
     };
-    if run.reveal_queued {
+    let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
+    let unspent = match reveal {
+        Reveal::Withdrawn => true,
+        Reveal::Sealed => false,
+        // The peer may know the nonce: the reveal is sent, or its queuing took
+        // effect though the run went back to before it.
+        Reveal::Absent => unrevealed(h, &group_id, Some(commitment))?,
+    };
+    if !unspent {
         return Ok(());
     }
-    let (group_id, peer) = (run.group_id.clone(), run.peer.clone());
     let current = match h.core_epoch(&group_id) {
         Ok(current) => current,
         // Can't tell now: sent anyway. It names only a commitment already
@@ -1413,7 +1487,8 @@ pub fn cancel(
 ) -> Result<Json, RunError> {
     let i = lookup(runs, group_id, run_id, "no such comparison")?;
     if runs.all[i].under_way() {
-        send_cancel(h, runs, i)?;
+        let reveal = withdraw(h, runs, i)?;
+        send_cancel(h, runs, i, reveal)?;
         abort(h, runs, i, "cancelled", None)?;
     }
     view(human, h, runs, group_id, run_id)
@@ -1499,11 +1574,22 @@ fn within_budget(h: &mut dyn Host, runs: &mut Runs, key: SenderKey) -> bool {
     true
 }
 
+/// What a peer's commitment says of the commitment it answers.
+enum Answers {
+    /// Nothing: a peer up to 0.2.1, which names none.
+    Unsaid,
+    /// It answers none.
+    Nothing,
+    /// It answers this one; `None` for a value that is no commitment.
+    This(Option<Vec<u8>>),
+}
+
 fn hold(
     h: &mut dyn Host,
     (group_id, identity, instance): SenderKey,
     commitment: Vec<u8>,
     epoch: u64,
+    names: bool,
 ) -> Result<(), Error> {
     if store::sas::answered(h.tx(), &group_id, epoch, &commitment)? {
         return Ok(());
@@ -1515,6 +1601,7 @@ fn hold(
         epoch,
         commitment,
         at: h.now(),
+        names,
     };
     // One prompt per sending instance while it holds.
     if store::sas::hold(h.tx(), &held)? == Holding::New {
@@ -1536,13 +1623,24 @@ fn addressed_commit(
     key: SenderKey,
     epoch: u64,
     commitment: Vec<u8>,
+    answers: &Answers,
 ) -> Result<(), Error> {
     let (group_id, identity, instance) = key.clone();
-    let Some(i) = runs
+    let active = runs
         .active_run(&group_id, &identity)
-        .filter(|&i| runs.all[i].state != "starting")
-    else {
-        return hold(h, key, commitment, epoch);
+        .filter(|&i| runs.all[i].state != "starting");
+    let named = if let Answers::This(answered) = answers {
+        let own = active.and_then(|i| runs.all[i].commitment);
+        if own.is_none() || own.map(|c| c.to_vec()) != *answered {
+            return Ok(()); // paired with a commitment that is over
+        }
+        true
+    } else {
+        false
+    };
+    let can_name = !matches!(answers, Answers::Unsaid);
+    let Some(i) = active else {
+        return hold(h, key, commitment, epoch, can_name);
     };
     match runs.all[i].paired.clone() {
         None => {
@@ -1550,23 +1648,35 @@ fn addressed_commit(
             let from = (identity.as_str(), instance.as_str());
             store::sas::forget_held_of(h.tx(), &group_id, from)?;
             if runs.all[i].epoch == Some(epoch) && pairable(h, runs, i, &instance, &commitment)? {
-                // Held until it is answered, as one from before the run.
-                let held = store::sas::Held {
-                    group_id,
-                    peer: identity,
-                    instance: instance.clone(),
-                    epoch,
-                    commitment: commitment.clone(),
-                    at: h.now(),
-                };
-                store::sas::hold(h.tx(), &held)?;
-                pair(h, runs, i, &instance, commitment)?;
+                if !named {
+                    // Held until it is answered, as one from before the run.
+                    // One that names this run's commitment is over with it.
+                    let held = store::sas::Held {
+                        group_id,
+                        peer: identity,
+                        instance: instance.clone(),
+                        epoch,
+                        commitment: commitment.clone(),
+                        at: h.now(),
+                        names: can_name,
+                    };
+                    store::sas::hold(h.tx(), &held)?;
+                }
+                pair(h, runs, i, &instance, commitment, named || !can_name)?;
+                if can_name && !named {
+                    name_theirs(h, runs, i)?;
+                }
             }
         }
         Some((paired, theirs)) if paired == instance && theirs != commitment => {
-            // The paired instance committed again: never answered here.
+            // The paired instance committed again: never answered here, and
+            // this run's own commitment is over before its reveal.
+            let reveal = withdraw(h, runs, i)?;
+            send_cancel(h, runs, i, reveal)?;
             abort(h, runs, i, "peer_restarted", None)?;
-            hold(h, key, commitment, epoch)?;
+            if !named {
+                hold(h, key, commitment, epoch, can_name)?;
+            }
         }
         // Another instance's, or the same one again: ignored.
         Some(_) => {}
@@ -1598,9 +1708,49 @@ fn on_commit(
     } else if peer != h.me() {
         // Addressed to another member: ignored entirely.
     } else if within_budget(h, runs, key.clone()) {
-        addressed_commit(h, runs, key, epoch, commitment)?;
+        let answers = match body.get("answers") {
+            None => Answers::Unsaid,
+            Some(Value::Null) => Answers::Nothing,
+            Some(v) => Answers::This(canonical_b64(v, NONCE_LEN)),
+        };
+        addressed_commit(h, runs, key, epoch, commitment, &answers)?;
     }
     Ok(())
+}
+
+/// The paired instance names this run's commitment, which went out before
+/// theirs did. One that doesn't fit changes nothing, and so doesn't count
+/// against the budget: at most one a run fits.
+fn on_pair(
+    h: &mut dyn Host,
+    runs: &mut Runs,
+    key: SenderKey,
+    epoch: u64,
+    inner: &Map<String, Value>,
+    body: &Map<String, Value>,
+) -> Result<(), Error> {
+    let field = |k: &str| canonical_b64(body.get(k).unwrap_or(&Value::Null), NONCE_LEN);
+    let (Some(answers), Some(commitment)) = (field("answers"), field("commitment")) else {
+        return Ok(());
+    };
+    let me = Value::from(h.me());
+    if !to_is(inner, &me) || key.1 == h.me() {
+        return Ok(());
+    }
+    let (group_id, identity, instance) = key;
+    let Some(i) = runs.active_run(&group_id, &identity) else {
+        return Ok(());
+    };
+    let run = &runs.all[i];
+    if run.named
+        || run.epoch != Some(epoch)
+        || run.commitment.map(|c| c.to_vec()) != Some(answers)
+        || run.paired != Some((instance, commitment))
+    {
+        return Ok(());
+    }
+    runs.all[i].named = true;
+    maybe_reveal(h, runs, i)
 }
 
 /// A peer gives its unrevealed commitment up: honoured for a held
@@ -1630,16 +1780,14 @@ fn on_cancel(
     store::sas::forget_held(h.tx(), &group_id, from, &commitment)?;
     if let Some(i) = runs.active_run(&group_id, &identity) {
         let run = &runs.all[i];
-        if run.paired.as_ref() == Some(&(instance, commitment))
-            && run.epoch == Some(epoch)
-            && !run.revealed
-        {
+        if run.paired.as_ref() == Some(&(instance, commitment)) && run.epoch == Some(epoch) {
+            let reveal = withdraw(h, runs, i)?;
+            if reveal == Reveal::Sealed {
+                return Ok(());
+            }
             // The peer may hold this run's commitment, and would pair its
             // next run with it.
-            let own = run.commitment;
-            if unrevealed(h, &group_id, own)? {
-                send_cancel(h, runs, i)?;
-            }
+            send_cancel(h, runs, i, reveal)?;
             abort(h, runs, i, "peer_cancelled", None)?;
         }
     }
@@ -1705,6 +1853,9 @@ fn on_reveal(
         return abort(h, runs, i, "bad_reveal", None);
     }
     runs.all[i].peer_nonce = Some(nonce);
+    // It opened the paired commitment, and it answers this run's: named.
+    runs.all[i].named = true;
+    maybe_reveal(h, runs, i)?;
     maybe_done(h, runs, i)
 }
 
@@ -1751,6 +1902,7 @@ pub fn on_message(
     match inner.get("kind").and_then(Value::as_str) {
         Some(SAS_COMMIT) => on_commit(h, runs, key, epoch, inner, body),
         Some(SAS_CANCEL) => on_cancel(h, runs, key, epoch, inner, body),
+        Some(SAS_PAIR) => on_pair(h, runs, key, epoch, inner, body),
         _ => on_reveal(h, runs, key, inner, body),
     }
 }
@@ -1830,15 +1982,15 @@ pub fn on_send_failed(
 
 /// Whether a queued ceremony message is dropped instead of sealed in
 /// `epoch`: one of an earlier epoch, never sealed in a new one, and a
-/// reveal of a run that ended before it was sealed, whose nonce stays
-/// unspent.
+/// reveal or a naming of a run that ended before it was sealed: a reveal's nonce
+/// stays unspent, and an ended run names no commitment.
 #[must_use]
 pub fn stale(runs: &Runs, meta: &Value, epoch: u64) -> bool {
     if meta.get("epoch").and_then(Value::as_u64) != Some(epoch) {
         return true;
     }
     let (run, kind) = meta_run(runs, meta);
-    kind == Some(SAS_REVEAL) && run.is_none_or(|i| !runs.all[i].under_way())
+    matches!(kind, Some(SAS_REVEAL | SAS_PAIR)) && run.is_none_or(|i| !runs.all[i].under_way())
 }
 
 /// A commit merged in `group_id` (another member's or this instance's own,
@@ -1887,9 +2039,8 @@ pub fn on_epoch_changed(
             continue; // begins in the new epoch
         }
         if run.epoch.is_some_and(|e| e != epoch) {
-            let again = !run.revealed;
             abort(h, runs, i, "epoch_changed", committer)?;
-            if again {
+            if !runs.all[i].revealed {
                 restart(h, runs, i)?;
             }
         }
@@ -1908,7 +2059,8 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
     let run = &runs.all[i];
     let deadline = run.started_at + RUN_TIMEOUT_SECS;
     if now >= deadline {
-        send_cancel(h, runs, i)?;
+        let reveal = withdraw(h, runs, i)?;
+        send_cancel(h, runs, i, reveal)?;
         abort(h, runs, i, "timed_out", None)?;
         return Ok(Vec::new());
     }
@@ -1916,7 +2068,7 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
     if run.state == "starting" || (run.code_tries > 0 && run.under_way()) {
         due.push(now + 1);
     }
-    if run.paired.is_none() {
+    if !run.joined() {
         let notice = run.started_at + UNPAIRED_NOTICE_SECS;
         if now < notice {
             due.push(notice);
@@ -2025,15 +2177,28 @@ fn epoch_or(h: &mut dyn Host, group_id: &str, otherwise: u64) -> Result<u64, Err
 
 /// On start: runs don't survive a restart, so their queued messages are
 /// dropped, and every commitment sent in the last [`HELD_TTL_SECS`] and not
-/// yet revealed is cancelled, so its peer doesn't pair with it.
+/// yet revealed is cancelled, so its peer doesn't pair with it. That includes
+/// one whose reveal was queued and not sealed.
 ///
 /// # Errors
 ///
 /// [`Error`].
 pub fn recover(h: &mut dyn Host) -> Result<(), Error> {
-    h.drop_queued_sas()?;
+    let mut sent = store::sas::sent(h.tx())?;
+    let (me, instance) = (h.me().to_owned(), instance_number(h.instance())?);
+    for r in h.drop_queued_sas()? {
+        let commitment =
+            h.expected_commitment(&r.group_id, r.epoch, &me, instance, &r.peer, &r.nonce)?;
+        sent.push(store::sas::Sent {
+            group_id: r.group_id,
+            epoch: r.epoch,
+            peer: r.peer,
+            commitment: commitment.to_vec(),
+            at: r.at,
+        });
+    }
     let now = h.now();
-    for row in store::sas::sent(h.tx())? {
+    for row in sent {
         if h.group_status(&row.group_id)?.as_deref() == Some("active")
             && now - row.at < HELD_TTL_SECS
             && row.epoch == epoch_or(h, &row.group_id, row.epoch)?
@@ -2111,6 +2276,7 @@ pub(crate) mod tests {
             commitment: None,
             commit_accepted: false,
             paired: None,
+            named: false,
             reveal_queued: false,
             revealed: false,
             peer_nonce: None,

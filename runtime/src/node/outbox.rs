@@ -936,6 +936,11 @@ impl<T: Transport + 'static, M: Timer + 'static> SealTx for Seal<'_, '_, '_, T, 
         Ok(None)
     }
 
+    fn unsealed(&mut self, seq: i64) -> Result<bool, Stop> {
+        let tx = self.t.lend();
+        outbox::unsealed(&**tx, seq).map_err(retried)
+    }
+
     /// A beacon's body is the epoch it goes in and this instance's clock
     /// (`Freshness.seal`).
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64) {
@@ -2871,6 +2876,95 @@ pub(super) mod tests {
             query(&node, "SELECT COUNT(*) FROM events WHERE type = 'sas_code'"),
             [[SqlValue::Integer(0)]],
             "ended, with no code"
+        );
+    }
+
+    /// A run that ends just before its reveal is sealed, as the inbound
+    /// worker takes the peer's cancel then, reveals nothing: the seal finds
+    /// the reveal gone, and this instance's cancel goes out instead.
+    #[tokio::test]
+    async fn a_reveal_whose_run_ended_just_before_its_seal_is_never_sealed() {
+        use agentconnect_core::encoding::{b64, b64_decode};
+        use agentconnect_core::rng::Rng;
+        use agentconnect_core::sas as core_sas;
+
+        use crate::node::sas::tests::peer;
+        let (_dir, node, group, mut relay) = connected().await;
+        let node = Arc::new(node);
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let theirs = Rng::for_test("outbox sas seal race").array::<32>().unwrap();
+        let commitment = b64(&core_sas::commitment(
+            &gid,
+            0,
+            &peer(),
+            0xaa,
+            &node.me(),
+            &theirs,
+        ));
+        start_run(&node, &group);
+        receive_ceremony(
+            &node,
+            &group,
+            "control.sas_commit",
+            &json!({"commitment": commitment, "epoch": 0, "peer": node.me()}),
+        );
+        let accept = async |relay: &mut Peer| {
+            let frame = next(relay).await;
+            say(
+                relay,
+                &json!({"t": "accepted", "msg_id": frame["env"]["msg_id"]}),
+            );
+            frame["env"]["msg_id"].clone()
+        };
+        tokio::join!(step(&node), accept(&mut relay));
+        let SqlValue::Text(reveal) = ceremony(&node, "control.sas_reveal", "$.msg_id") else {
+            panic!("no reveal queued")
+        };
+        let weak = Arc::downgrade(&node);
+        let (g, once) = (group.clone(), std::sync::Once::new());
+        *lock(&node.outbox.before_seal) = Some(Box::new(move || {
+            once.call_once(|| {
+                let node = weak.upgrade().unwrap();
+                receive_ceremony(
+                    &node,
+                    &g,
+                    "control.sas_cancel",
+                    &json!({"commitment": commitment, "epoch": 0}),
+                );
+            });
+        }));
+        let sent = async {
+            tokio::select! {
+                id = accept(&mut relay) => id,
+                () = async { loop { step(&node).await; tokio::task::yield_now().await } } => unreachable!(),
+            }
+        };
+        let sent = sent.await;
+        assert_ne!(sent, json!(reveal), "the reveal of an ended run went out");
+        assert_eq!(
+            query(
+                &node,
+                "SELECT json_extract(data, '$.reason'), json_extract(data, '$.warning') \
+                 FROM events WHERE type = 'sas_aborted'"
+            ),
+            [[
+                SqlValue::Text("peer_cancelled".into()),
+                SqlValue::Integer(0)
+            ]]
+        );
+        assert_eq!(
+            query(
+                &node,
+                &format!(
+                    "SELECT state FROM outbox WHERE json_extract(payload, '$.msg_id') = '{reveal}'"
+                )
+            ),
+            [[SqlValue::Text("failed".into())]]
+        );
+        assert_eq!(
+            ceremony(&node, "control.sas_cancel", "$.msg_id"),
+            SqlValue::Text(sent.as_str().unwrap().to_owned()),
+            "its own commitment is withdrawn"
         );
     }
 

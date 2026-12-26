@@ -14,10 +14,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use agentconnect_core::encoding::b64_decode;
+use zeroize::Zeroizing;
+
 use super::{bad, int, opt_text, t, text};
 use crate::limits;
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::{self, Json};
+use crate::sas::{NONCE_LEN, SAS_PAIR, SAS_REVEAL};
 
 /// How deep a stored payload's JSON may nest: the inner message's own
 /// bound (SPEC §7.2) and the payload's few levels around it.
@@ -408,6 +412,111 @@ pub fn may_have_landed(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
         let has = |key| row.payload.get(key).is_some_and(|v| *v != Json::Null);
         !has("intent") || has("env") || has(COMMIT_DROPPED)
     }))
+}
+
+/// What a run's reveal in the outbox was ([`withdraw_sas`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reveal {
+    /// None is queued.
+    Absent,
+    /// It was queued and not sealed: failed, so it is never sent.
+    Withdrawn,
+    /// It is sealed, so its nonce is spent. It stays.
+    Sealed,
+}
+
+/// Fail what the outbox still has of the ended run `run` and isn't sealed: its
+/// reveal, whose nonce stays unspent, and its naming of the peer's commitment.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn withdraw_sas(tx: &mut dyn Tx, run: &str) -> Result<Reveal, StorageError> {
+    let rows = tx.query(
+        "SELECT seq, json_extract(payload, '$.sas.kind'), \
+         json_extract(payload, '$.env') IS NOT NULL FROM outbox \
+         WHERE state = 'queued' AND kind = 'app' \
+         AND json_extract(payload, '$.sas.run') = ? \
+         AND json_extract(payload, '$.sas.kind') IN (?, ?)",
+        &[t(run), t(SAS_REVEAL), t(SAS_PAIR)],
+    )?;
+    let mut reveal = Reveal::Absent;
+    for r in &rows {
+        let sealed = int(&r[2], "outbox.payload")? != 0;
+        if !sealed {
+            update(tx, int(&r[0], "outbox.seq")?, None, Some("failed"))?;
+        }
+        if text(&r[1], "outbox.payload")? == SAS_REVEAL {
+            reveal = if sealed {
+                Reveal::Sealed
+            } else {
+                Reveal::Withdrawn
+            };
+        }
+    }
+    Ok(reveal)
+}
+
+/// A queued reveal that isn't sealed, and so tells the peer nothing yet.
+pub struct Unsealed {
+    /// The group.
+    pub group_id: String,
+    /// The run's epoch.
+    pub epoch: u64,
+    /// The member it is for.
+    pub peer: String,
+    /// The nonce it would reveal.
+    pub nonce: Zeroizing<[u8; NONCE_LEN]>,
+    /// When it was queued (unix seconds).
+    pub at: i64,
+}
+
+crate::redact::redacting_debug!(Unsealed {
+    shown: [group_id, epoch, peer, at],
+    hidden: [nonce],
+});
+
+/// The queued reveals that aren't sealed. One this store wouldn't write is
+/// left out.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unsealed_reveals(tx: &dyn Tx) -> Result<Vec<Unsealed>, StorageError> {
+    let rows = tx.query(
+        "SELECT group_id, json_extract(payload, '$.sas.epoch'), \
+         json_extract(payload, '$.inner.to[0]'), \
+         json_extract(payload, '$.inner.body.nonce'), created_at FROM outbox \
+         WHERE state = 'queued' AND kind = 'app' \
+         AND json_extract(payload, '$.sas.kind') = ? \
+         AND json_extract(payload, '$.env') IS NULL ORDER BY seq",
+        &[t(SAS_REVEAL)],
+    )?;
+    let read = |r: &Vec<SqlValue>| {
+        let nonce = Zeroizing::new(b64_decode(&text(&r[3], "nonce").ok()?, "nonce").ok()?);
+        Some(Unsealed {
+            group_id: text(&r[0], "outbox.group_id").ok()?,
+            epoch: u64::try_from(int(&r[1], "epoch").ok()?).ok()?,
+            peer: text(&r[2], "to").ok()?,
+            nonce: Zeroizing::new(nonce.as_slice().try_into().ok()?),
+            at: int(&r[4], "outbox.created_at").ok()?,
+        })
+    };
+    Ok(rows.iter().filter_map(read).collect())
+}
+
+/// Whether row `seq` still waits to be sealed: queued, with no envelope.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unsealed(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
+    let rows = tx.query(
+        "SELECT 1 FROM outbox WHERE seq = ? AND state = 'queued' \
+         AND json_extract(payload, '$.env') IS NULL",
+        &[SqlValue::Integer(seq)],
+    )?;
+    Ok(!rows.is_empty())
 }
 
 /// Fail the queued ceremony messages of runs a restart ended: they are

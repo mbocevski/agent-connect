@@ -16,6 +16,7 @@ use agentconnect_core::encoding::b64;
 use agentconnect_runtime::platform::{
     MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
+use agentconnect_runtime::store::sas;
 use agentconnect_runtime::store::schema::{self, SCHEMA, SCHEMA_VERSION};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -354,5 +355,31 @@ fn a_version_4_file_gains_the_held_commitments_table_on_open() {
         query(&db, "SELECT group_id, peer, count FROM sas_warnings"),
         vec![vec![json!("g"), json!("p"), json!(1)]]
     );
-    assert_eq!(schema::version(&db).unwrap(), 5);
+    assert_eq!(schema::version(&db).unwrap(), 6);
+}
+
+/// A file at version 5 keeps the commitments it holds. None says whether its
+/// sender names what it answers, so each is a peer's that names none.
+#[test]
+fn a_version_5_file_keeps_its_held_commitments_on_open() {
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    db.transaction(|tx| {
+        tx.execute("ALTER TABLE sas_held DROP COLUMN names", &[])?;
+        tx.execute(
+            "INSERT INTO sas_held (group_id, peer, instance, epoch, commitment, at) \
+             VALUES ('g', 'p', 'i', 3, x'0102', 7)",
+            &[],
+        )?;
+        tx.execute("PRAGMA user_version = 5", &[])
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(schema::version(&db).unwrap(), 6);
+    let held = db
+        .transaction(|tx| sas::held(tx, "g", "p", 3))
+        .unwrap()
+        .remove(0);
+    assert_eq!((held.instance.as_str(), held.at), ("i", 7));
+    assert_eq!((held.commitment, held.names), (vec![1, 2], false));
 }

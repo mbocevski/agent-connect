@@ -131,6 +131,14 @@ pub trait SealTx {
         epoch: u64,
     ) -> Result<Option<Json>, Stop>;
 
+    /// Whether the ceremony message's row `seq` is still queued and unsealed:
+    /// its run may have ended, and withdrawn it, since the row was read.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn unsealed(&mut self, seq: i64) -> Result<bool, Stop>;
+
     /// A beacon's body is filled as it is sealed (`Freshness.seal`).
     fn freshness_seal(&mut self, inner: &mut Json, epoch: u64);
 
@@ -549,7 +557,12 @@ pub async fn run_app<H: AppHost + ?Sized>(
             let (group_id, mailbox) = (group.group_id.clone(), host.mailbox().to_owned());
             let mut sealing = payload.clone();
             let mut moved = false;
+            let mut withdrawn = false;
             let sealed = host.seal_tx(&mut |tx| {
+                if sas.is_some() && !tx.unsealed(row.seq)? {
+                    withdrawn = true;
+                    return Err(Stop::Transient);
+                }
                 let mut p = sealing.clone();
                 let mut event = None;
                 if truthy(p.get("floor")) {
@@ -599,6 +612,9 @@ pub async fn run_app<H: AppHost + ?Sized>(
                 sealing = p;
                 Ok(event)
             });
+            if withdrawn {
+                return Ok(Ran::Failed("sas_stale".into()));
+            }
             if moved {
                 overtaken += 1;
                 if overtaken < MAX_OVERTAKEN {
