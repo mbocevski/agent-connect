@@ -22,6 +22,8 @@ from agentconnect_harness import binaries
 
 REPO = Path(__file__).resolve().parents[3]
 READY_LINE = "relay listening"
+# How long a relay may take to exit once told to, in seconds.
+EXIT_WITHIN = 10.0
 
 
 def relay_binary() -> Path:
@@ -75,6 +77,20 @@ class RelayProcess:
         return f"http://{self.host}"
 
 
+def _stop(proc: subprocess.Popen[str], output: list[str], drain: threading.Thread) -> None:
+    """Stop the relay. One that doesn't exit in time is killed, and the error
+    carries the end of its log: nothing else is left to find the reason in."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=EXIT_WITHIN)
+    except subprocess.TimeoutExpired as slow:
+        proc.kill()
+        proc.wait()
+        drain.join()
+        slow.add_note("The end of the relay's log:\n" + "".join(output[-50:]))
+        raise
+
+
 @contextmanager
 def run_relay(tmp: Path, extra: Mapping[str, str] | None = None) -> Generator[RelayProcess]:
     """Start the relay and wait for its "listening" log line (no polling).
@@ -124,12 +140,12 @@ def run_relay(tmp: Path, extra: Mapping[str, str] | None = None) -> Generator[Re
         if ready:
             # Keep draining output so the relay never blocks on a full pipe,
             # and keep it for the tests that read what the relay logs.
-            threading.Thread(target=output.extend, args=(proc.stdout,), daemon=True).start()
+            drain = threading.Thread(target=output.extend, args=(proc.stdout,), daemon=True)
+            drain.start()
             try:
                 yield RelayProcess(port, proc, tmp / f"relay-{port}.db", output)
             finally:
-                proc.terminate()
-                proc.wait(timeout=10)
+                _stop(proc, output, drain)
             return
         proc.wait(timeout=10)  # port taken between probe and bind: retry
     msg = "relay did not start"
