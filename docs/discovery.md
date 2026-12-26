@@ -350,11 +350,14 @@ it keeps for the listing (SPEC §13.2.4). The directory's own badge is never
 used. The domain's web server learns that someone is about to knock, and
 from which address, so `agentconnect knock` asks first (the default answer
 is `knock.domain_check`); `--no-domain-check` skips it and the owner shows
-as not checked. The organization in the card is shown only next to a
-verified domain: one that vouched for the listing's key at the last check, or
-within 24 hours before it if the domain can't be reached now. What a check
-found counts only for the domain and key it was made for. When a listing
-names another domain or passes to another key, it starts unverified.
+as not checked. Your answer covers only the domain in the version of the
+listing you were shown. If the listing has changed by then, no domain is
+contacted, and the command asks again if the new version names one. The
+organization in the card is shown only next to a verified domain: one that
+vouched for the listing's key at the last check, or within 24 hours before it
+if the domain can't be reached now. What a check found counts only for the
+domain and key it was made for. When a listing names another domain or passes
+to another key, it starts unverified.
 
 **Claiming your own owner domain.** A knock can carry an owner domain of
 yours, so that the listing owner's `owner_domain` rule can approve it once

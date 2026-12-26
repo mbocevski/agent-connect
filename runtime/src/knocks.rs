@@ -493,24 +493,43 @@ impl<H: KnockerHost> Lookups<H> {
     }
 
     /// A listing reference checked for a knock (`_check`), kept for the
-    /// knock that names it.
+    /// knock that names it. With `shown`, the `sha256` of the version that
+    /// was looked at, a listing that changed since is refused before its
+    /// owner domain is contacted: who agreed to the check agreed to the
+    /// domain that version names.
     ///
     /// # Errors
     ///
     /// As [`Lookups::reference`], the fetch (`not_found`,
     /// `listing_withdrawn`, `directory`), and the checks
     /// (`listing_invalid`, `listing_mismatch`, `token_invalid`,
-    /// `wrong_relay`, `self_knock`, `door_closed`, `listing_rolled_back`).
+    /// `wrong_relay`, `self_knock`, `door_closed`, `listing_rolled_back`);
+    /// `listing_changed` for another version than `shown`.
     ///
     /// # Panics
     ///
     /// When the cache's lock was poisoned.
-    pub async fn check(&self, reference: &str, domain_check: Option<bool>) -> Result<Checked> {
+    pub async fn check(
+        &self,
+        reference: &str,
+        domain_check: Option<bool>,
+        shown: Option<&str>,
+    ) -> Result<Checked> {
         let (entry, name) = self.reference(reference)?;
         let data = self.fetch(&entry, &name).await?;
         let listing = self.verified(&entry, &name, &data)?;
-        let check = domain_check.unwrap_or_else(|| self.host.domain_check());
+        let changed =
+            shown.is_some_and(|want| want != agentconnect_core::encoding::hex(&listing.sha256()));
+        let check = !changed && domain_check.unwrap_or_else(|| self.host.domain_check());
+        // A changed listing still leaves its rollback mark.
         let owner = self.owner(&listing, check).await?;
+        if changed {
+            return Err(api(
+                409,
+                "listing_changed",
+                "the listing changed since it was shown; inspect it again",
+            ));
+        }
         let checked = Checked {
             entry,
             name,
@@ -534,8 +553,13 @@ impl<H: KnockerHost> Lookups<H> {
     /// # Errors
     ///
     /// As [`Lookups::check`].
-    pub async fn inspect(&self, reference: &str, domain_check: Option<bool>) -> Result<Value> {
-        Ok(view(&self.check(reference, domain_check).await?))
+    pub async fn inspect(
+        &self,
+        reference: &str,
+        domain_check: Option<bool>,
+        shown: Option<&str>,
+    ) -> Result<Value> {
+        Ok(view(&self.check(reference, domain_check, shown).await?))
     }
 
     /// The pinned directory a search goes to: the one named, or the only

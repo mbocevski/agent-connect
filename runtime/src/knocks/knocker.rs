@@ -437,16 +437,12 @@ impl<H: KnockSender> Knocks<H> {
                 let listing = self.lookups.verified(&entry, &name, c.listing.bytes())?;
                 Checked { listing, ..c }
             }
-            _ => self.lookups.check(reference, options.domain_check).await?,
+            _ => {
+                let (check, shown) = (options.domain_check, options.listing_sha256);
+                self.lookups.check(reference, check, shown).await?
+            }
         };
         let sha = checked.sha256();
-        if options.listing_sha256.is_some_and(|want| want != sha) {
-            return Err(api(
-                409,
-                "listing_changed",
-                "the listing changed since it was shown; inspect it again",
-            ));
-        }
         let params = checked.listing.params();
         let Some(door) = params.door.as_ref() else {
             return Err(api(409, "door_closed", "the listing has no open door"));

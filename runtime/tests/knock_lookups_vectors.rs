@@ -234,7 +234,7 @@ async fn the_knockers_lookups_answer_as_the_pythons_do() {
             let got: Result<Value, LookupError> = match step["op"].as_str().unwrap() {
                 "inspect" => {
                     lookups
-                        .inspect(reference, step["domain_check"].as_bool())
+                        .inspect(reference, step["domain_check"].as_bool(), None)
                         .await
                 }
                 "search" => {
@@ -343,7 +343,7 @@ async fn a_new_listing_from_a_directory_at_its_mark_limit_is_refused() {
     }
     let reference = step["ref"].as_str().unwrap();
     let Err(LookupError::Api(e)) = lookups
-        .inspect(reference, step["domain_check"].as_bool())
+        .inspect(reference, step["domain_check"].as_bool(), None)
         .await
     else {
         panic!("a listing past the limit was recorded");
@@ -411,6 +411,13 @@ fn lookups_over(
     (dir, lookups)
 }
 
+/// The same over the recorded context, with `step` as the current one.
+fn lookups_at(step: Value) -> (tempfile::TempDir, Lookups<Host>) {
+    let context = vectors()["context"].clone();
+    let directories = directories(&context);
+    lookups_over(context, directories, step)
+}
+
 /// A listing `who` signs for the name "planner", newer by `step`: it names
 /// `domain`, with an organization of that name, under a token of `directory`.
 fn claiming(directory: &DirectoryKey, who: &Identity, domain: &str, step: u64) -> Value {
@@ -473,7 +480,7 @@ async fn a_vouch_counts_only_for_the_domain_and_key_it_was_for() {
             let step = json!({"served": "before", "owner": "vouches"});
             let (_dir, lookups) = lookups_over(context, directories, step);
             let now = lookups.host().now();
-            let shown = lookups.inspect(reference, Some(true)).await.unwrap();
+            let shown = lookups.inspect(reference, Some(true), None).await.unwrap();
             assert_eq!(shown["owner"]["state"], "verified", "{at}");
             assert_eq!(
                 shown["listing"]["organization"], "The example.net team",
@@ -483,11 +490,11 @@ async fn a_vouch_counts_only_for_the_domain_and_key_it_was_for() {
                 let step = json!({"served": "after", "owner": "timeout", "at": now + hours * 3600});
                 *lookups.host().step.lock().unwrap() = step;
                 if looked_at_first {
-                    let shown = lookups.inspect(reference, Some(false)).await.unwrap();
+                    let shown = lookups.inspect(reference, Some(false), None).await.unwrap();
                     assert_eq!(shown["owner"]["state"], "unchecked", "{at}");
                     assert_eq!(shown["listing"]["organization"], Value::Null, "{at}");
                 }
-                let shown = lookups.inspect(reference, Some(true)).await.unwrap();
+                let shown = lookups.inspect(reference, Some(true), None).await.unwrap();
                 let owner = &shown["owner"];
                 assert_eq!(owner["fetch"], "timeout", "{at}");
                 let want = if kept { state } else { "failed" };
@@ -501,4 +508,53 @@ async fn a_vouch_counts_only_for_the_domain_and_key_it_was_for() {
             }
         }
     }
+}
+
+/// The domain check is agreed to for the version that was shown. One that
+/// names an owner domain only since then is refused before the domain is
+/// contacted, and leaves its rollback mark; asked for by its own hash, it is
+/// checked.
+#[tokio::test]
+async fn a_listing_changed_since_it_was_shown_gets_no_domain_contacted() {
+    let reference = "directory.example.org/a/planner";
+    let (_dir, lookups) = lookups_at(json!({"served": "plain"}));
+    let shown = lookups.inspect(reference, Some(false), None).await.unwrap();
+    let old = shown["listing"]["sha256"].as_str().unwrap().to_owned();
+    // Unchanged, the version shown is checked as asked.
+    lookups
+        .inspect(reference, Some(true), Some(&old))
+        .await
+        .unwrap();
+
+    *lookups.host().step.lock().unwrap() = json!({"served": "owned", "owner": "vouches"});
+    lookups.host().calls.lock().unwrap().clear();
+    let Err(LookupError::Api(e)) = lookups.inspect(reference, Some(true), Some(&old)).await else {
+        panic!("a changed listing was checked");
+    };
+    assert_eq!((e.status, e.code.as_str()), (409, "listing_changed"));
+    let fetched = json!(["fetch_listing", "directory.example.org", "planner"]);
+    assert_eq!(*lookups.host().calls.lock().unwrap(), [fetched]);
+    let mark = lookups
+        .host()
+        .store
+        .transaction(|tx| table::seen(tx, "directory.example.org", "planner"))
+        .unwrap()
+        .unwrap();
+    let last = agentconnect_core::listing::SignedListing::from_bytes(&mark.last.unwrap()).unwrap();
+    assert!(
+        last.params().owner_domain.is_some(),
+        "the new version's mark"
+    );
+    assert_eq!(mark.latest, None, "no check was recorded");
+
+    let shown = lookups.inspect(reference, Some(false), None).await.unwrap();
+    let new = shown["listing"]["sha256"].as_str().unwrap();
+    let checked = lookups
+        .inspect(reference, Some(true), Some(new))
+        .await
+        .unwrap();
+    assert_eq!(checked["owner"]["domain"], shown["owner"]["domain"]);
+    let calls = lookups.host().calls.lock().unwrap().clone();
+    let asked: Vec<&Value> = calls.iter().filter(|c| c[0] == "fetch_owner").collect();
+    assert_eq!(asked, [&json!(["fetch_owner", shown["owner"]["domain"]])]);
 }

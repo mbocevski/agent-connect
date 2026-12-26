@@ -183,6 +183,28 @@ async def test_a_knock_queued_offline_goes_once_the_relay_is_back(
     assert request["identity"] == k.me
 
 
+async def test_an_inspection_can_name_the_version_it_is_for(
+    cluster: Cluster, directory: DirectoryProcess, rng: random.Random
+) -> None:
+    """An inspection for the version the listing is at answers as one that
+    names none; one for another version is refused."""
+    _, ref = await listed(cluster, directory, rng)
+    k = await knocker(cluster, directory)
+    path = "/v0/knocks/inspect"
+    shown = await k.api("POST", path, {"listing": ref})
+    sha = shown["listing"]["sha256"]
+    assert await k.api("POST", path, {"listing": ref, "listing_sha256": sha}) == shown
+    token = k.token("agent")
+    status, answer = await k.request(
+        "POST", path, {"listing": ref, "listing_sha256": "0" * 64}, token=token
+    )
+    assert (status, answer["code"]) == (409, "listing_changed")
+    status, answer = await k.request(
+        "POST", path, {"listing": ref, "listing_sha256": 5}, token=token
+    )
+    assert (status, answer["code"]) == (400, "bad_request")
+
+
 async def test_a_knock_the_relay_refuses_fails_and_says_why(
     cluster: Cluster, directory: DirectoryProcess, rng: random.Random
 ) -> None:
