@@ -23,6 +23,7 @@ use crate::keystore::BrowserKeyStore;
 use crate::transport::{BrowserSpawn, BrowserTimer, BrowserTransport};
 
 mod crash;
+mod restarted;
 
 fn js(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
@@ -288,38 +289,9 @@ impl TestMember {
         human: bool,
         test_human: bool,
     ) -> Result<TestMember, JsError> {
-        use agentconnect_runtime::api_server::router::Router;
-        use agentconnect_runtime::node::Options;
-        use agentconnect_runtime::tokens::Presented;
-
-        let keys = Arc::new(BrowserKeyStore::open_in(&name, true).await.map_err(js)?);
-        let host = BrowserHost::new(keys);
-        let settings: Map<String, Value> = serde_json::from_str(&settings).map_err(js)?;
-        let token = test_human
-            .then(|| Rng::os().map_err(js).and_then(|rng| id16(&rng)))
-            .transpose()?;
-        let options = Options {
-            testing_human: token.clone().map(Presented::new),
-            ..Options::default()
-        };
-        let opened = host
-            .open_node_with(
-                crate::storage::MEMORY_VFS,
-                &Empty,
-                &settings,
-                human,
-                options,
-            )
-            .await
-            .map_err(js)?;
-        let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
-        Ok(Self {
-            host,
-            node: Some(opened.node),
-            agent: Some(opened.agent),
-            human: opened.human,
-            test_human,
-        })
+        let keys = BrowserKeyStore::open_in(&name, true).await.map_err(js)?;
+        let vfs = crate::storage::MEMORY_VFS;
+        Self::open_on(keys, vfs, &Empty, &settings, human, test_human).await
     }
 
     #[wasm_bindgen(js_name = takeAgent)]
@@ -410,6 +382,44 @@ impl TestMember {
     pub async fn stop(&mut self) -> Result<(), JsError> {
         let node = self.node.take().ok_or_else(|| JsError::new("stopped"))?;
         node.stop().await.map_err(js)
+    }
+}
+
+impl TestMember {
+    /// As [`TestMember::open`], on these keys and files.
+    async fn open_on(
+        keys: BrowserKeyStore,
+        vfs: &str,
+        files: &dyn agentconnect_core::VfsFiles,
+        settings: &str,
+        human: bool,
+        test_human: bool,
+    ) -> Result<TestMember, JsError> {
+        use agentconnect_runtime::api_server::router::Router;
+        use agentconnect_runtime::node::Options;
+        use agentconnect_runtime::tokens::Presented;
+
+        let host = BrowserHost::new(Arc::new(keys));
+        let settings: Map<String, Value> = serde_json::from_str(settings).map_err(js)?;
+        let token = test_human
+            .then(|| Rng::os().map_err(js).and_then(|rng| id16(&rng)))
+            .transpose()?;
+        let options = Options {
+            testing_human: token.clone().map(Presented::new),
+            ..Options::default()
+        };
+        let opened = host
+            .open_node_with(vfs, files, &settings, human, options)
+            .await
+            .map_err(js)?;
+        let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
+        Ok(Self {
+            host,
+            node: Some(opened.node),
+            agent: Some(opened.agent),
+            human: opened.human,
+            test_human,
+        })
     }
 }
 

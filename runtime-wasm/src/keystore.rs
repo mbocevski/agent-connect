@@ -8,10 +8,11 @@
 //! there, and writes behind: a change is durable once
 //! [`BrowserKeyStore::flush`] has returned, or [`KeyStore::durable`], which
 //! a running node waits for before it tells anyone of an invite or a join.
-//! A secret that is deleted leaves IndexedDB soon after. Until a flush the keystore has
-//! unflushed writes, and the browser host ([`crate::host::BrowserHost`])
-//! refuses to connect or open storage: a database key that never reached
-//! IndexedDB would make the database unreadable.
+//! A secret that is deleted leaves IndexedDB soon after. Until a flush the
+//! keystore has unflushed writes, and the browser host
+//! ([`crate::host::BrowserHost`]) refuses to connect or open storage: a
+//! database key that never reached IndexedDB would make the database
+//! unreadable.
 //!
 //! A wrapping key is made once, and when two tabs make one at once, the one
 //! stored first is the one both use. One that is gone while wrapped secrets

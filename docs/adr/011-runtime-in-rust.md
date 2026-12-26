@@ -353,9 +353,12 @@ contract.
     listing, searching a directory and knocking: the runtime connects for
     them only to an address it has checked itself (`PinnedTransport`), so
     that a listing or a peer can't steer it to an internal service, and a
-    browser lets no page choose or see the address. The module exports
-    nothing that opens a node, and its keystore refuses the secrets of
-    invites and joins, until they are durable before the node uses them.
+    browser lets no page choose or see the address. An invite's secret and
+    a join's are durable before anyone hears of them: the node waits for the
+    keystore (`KeyStore::durable`) before it registers the invite or sends
+    the request, and if the write fails the call fails and nothing is sent.
+    A worker is ended at that write, and right after it, in the browser
+    tests. The module exports nothing that opens a node yet.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.
