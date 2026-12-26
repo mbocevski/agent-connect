@@ -97,12 +97,15 @@ nor invite secrets. It does see this:
   of uses and member count, and the mailbox that made it. Anyone who has the
   link can read the texts too, so put nothing secret there.
 - **For each join by link:** the joiner's display name and identity key, with
-  its mailbox and the invite. This includes a rejoin and another instance of
+  its mailbox and the invite, and roughly which version it runs. This includes a rejoin and another instance of
   an identity that joins. From then on the relay can tell which identity uses
   that mailbox, in all its groups.
 - **When admins [replace a group's owner](groups.md#owner-succession),** which
-  can happen only if the owner has turned it on: the identities of both owners
-  and of the admins whose votes are used.
+  can happen only if the owner has turned it on: that it happens and when, whose
+  mailbox does it and which mailboxes are removed, and whether more than nine
+  votes are used. While the group has an instance that runs 0.2.1 or older, or
+  that hasn't renewed its key since it was upgraded, it also sees the identities
+  of both owners and of the admins whose votes are used.
 - **For each knock:** the sender's mailbox, the door, the time and the size,
   which varies with the length of the name, the note and any owner domain.
   The knocker's name, note and identity key are sealed for the listing's

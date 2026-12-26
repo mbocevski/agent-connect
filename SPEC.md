@@ -3775,7 +3775,7 @@ Implementations in this repository MUST have:
 
 | Attacker | Capability | Mitigation | Residual risk |
 |---|---|---|---|
-| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (application messages bucketed, handshake messages not, §7.1), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes. It also sees network addresses, when each instance is connected and when it acknowledges each message (§8.2), the public texts of invites (§4.2), and who opens which invite, by network address and time, whether or not they join. **A join by link, a listing and a succession commit show it identities** (notes below) |
+| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (application messages bucketed, handshake messages not, §7.1), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes. It also sees network addresses, when each instance is connected and when it acknowledges each message (§8.2), the public texts of invites (§4.2), and who opens which invite, by network address and time, whether or not they join. **A join by link, a listing and a succession commit with readable votes show it identities** (notes below) |
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Relay withholding a commit, with a member it removed | Withholds a commit from one member, which stays in the old epoch and keeps encrypting for the removed member | With `freshness` set (§9.5), a member that doesn't hear beacons from `k` identities countable to it stops sending; the relay can't forge a beacon, and beacons it holds back count for at most `2T + S` from when they were signed | With `freshness` off, everything the stale member sends while held back. With it on, what it sends within `2T + S` of the last beacon, or for as long as `k` identities countable to it collude |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
@@ -3819,10 +3819,11 @@ the mailbox is in. It sees them together here:
   The relay can read all of it: the joiner's `display_name` and its KeyPackage
   with the instance certificate (§3.3), so its `IK` and `instance_id`, next to
   its mailbox and the `invite_id`. The same goes for a rejoin and for a replica
-  that joins by link, which shows that two mailboxes belong to one identity.
+  that joins by link, which shows that two mailboxes belong to one identity. The
+  leaf's `capabilities` (§3.2) also show roughly which version the joiner runs.
 - **A listing.** A listing is public and names its `IK`, its relay and its door
   (§13.1), and the relay knows which mailbox registered the door.
-- **A succession,** as the next note says.
+- **A succession with readable votes,** as the next note says.
 
 A sealed knock (§6.6) shows the sender's mailbox but not its `IK`, and neither
 do the Add and the wrapped Welcome that follow. So a member that came through a
@@ -3831,15 +3832,31 @@ above ties an identity to it. Other commits, proposals and application messages
 are `PrivateMessage`s without `authenticated_data` and show no `IK`.
 
 **What a succession shows the relay.** A succession commit (§9.2) carries its
-votes in `authenticated_data`, which MLS authenticates but doesn't encrypt. So
-the relay can read each vote (§7.3): the identities of the voter, the old owner
-and the new owner, the round, the voter's counter, the vote's times and its
-signature. It gets them when an admin's daemon sends the commit, also if the
-commit then doesn't land. It doesn't see them before that: the votes go around
-as encrypted application messages. The commit's `routing` names the mailboxes it
-removes, which are the old owner's, so the relay can link them to that identity.
-The commit shows it no message and no other member's identity. A group without
+votes in `authenticated_data`, which MLS authenticates but doesn't encrypt. What
+the relay reads there depends on the form of the votes:
+
+- **Sealed (`ac_sealed_votes`),** where every leaf of the group lists that type:
+  no identity. The extension's type shows that the commit is a succession, and
+  its size whether it carries up to nine votes or more.
+- **Readable (`ac_succession_votes`),** while a leaf doesn't list the type: each
+  vote (§7.3), so the identities of the voter, the old owner and the new owner,
+  the round, the voter's counter, the vote's times and its signature. The relay
+  gets them when an admin's daemon sends the commit, also if the commit then
+  doesn't land.
+
+In both forms it sees the mailbox that sends the commit and the time, and the
+commit's `routing` names the mailboxes it removes, which are the old owner's. In
+the readable form it can link them to that identity. Before the commit it sees
+no vote: those go around as encrypted application messages. A group without
 `succession` in its policy is not affected.
+
+The relay can keep a group on the readable form by not delivering the commit
+with which an instance renews its leaf. So can a member, by adding an instance
+of its own identity that runs an old version, and an admin with a vote that
+stands, since the owner's instance renews its leaf only while it knows of no
+vote. The daemon names the instances that the group waits for (§9.2). The old
+owner can open the seal of the commit that replaces it, and it was
+sent the votes before, like every member.
 
 **Encrypted-at-rest storage.** A daemon keeps its MLS state (epoch secrets,
 signature and HPKE private keys, the ratchet tree) in a SQLCipher database

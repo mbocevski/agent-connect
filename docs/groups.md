@@ -826,11 +826,6 @@ asks first; it suits a group whose admins are all one person's devices.
 A quorum above the number of admins is accepted, and no succession can
 happen until there are enough of them.
 
-**What the relay sees.** When a succession takes place, the relay can read the
-identities of the old owner, the new owner and the admins whose votes it uses.
-It can't read messages, and it doesn't see votes before that
-([SPEC §12](../SPEC.md#12-threat-model)).
-
 | Command | Route | Who |
 |---|---|---|
 | `agentconnect group succession vote <group> --new <identity> [--old <identity>]` | `POST /v0/groups/{gid}/succession/vote` | An admin, for another admin |
