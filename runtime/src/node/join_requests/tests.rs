@@ -8,7 +8,7 @@ use std::sync::Arc;
 use agentconnect_core::encoding::b64;
 use agentconnect_core::invite::{Invite, InviteSecret};
 use agentconnect_core::provider::MemoryStore;
-use agentconnect_core::{Client, Identity, Rng};
+use agentconnect_core::{Client, Identity, Instance, Rng};
 use serde_json::{Value, json};
 
 use crate::envelope::inbox_sender;
@@ -1946,38 +1946,171 @@ async fn auto_approve_still_takes_another_device_of_another_member() {
     w.node.stop().await;
 }
 
-/// A replica invite the human pinned to one device is their word for that
-/// device: `auto_approve` lets it in, as before. Unpinned, it waits.
+/// A device of the node's own identity with `like`'s instance id and a signing
+/// key of its own: a host with a copy of the identity key can make one.
+fn copy_with_the_id_of(w: &World, label: &str, like: &Client<MemoryStore>) -> Client<MemoryStore> {
+    use ed25519_dalek::Signer as _;
+    let secret = w.node.keys().get(crate::identity::IDENTITY).unwrap();
+    let ik: [u8; 32] = secret.unwrap()[..].try_into().unwrap();
+    let identity = Identity::from_secret_bytes(&ik);
+    let rng = Rng::for_test(label);
+    let own = identity.create_instance(&rng, w.clock.as_ref()).unwrap();
+    let mut cert = own.cert().clone();
+    cert.instance_id = like.instance().instance_id();
+    cert.sig = ed25519_dalek::SigningKey::from_bytes(&ik)
+        .sign(&cert.signing_input().unwrap())
+        .to_bytes();
+    let mut stored: Value = serde_json::from_slice(&own.to_secret_bytes().unwrap()).unwrap();
+    stored["cert"] = String::from_utf8(cert.to_json().unwrap()).unwrap().into();
+    let instance = Instance::from_secret_bytes(&serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert_eq!(instance.instance_id(), like.instance().instance_id());
+    assert_ne!(instance.public_key(), like.instance().public_key());
+    Client::new(
+        MemoryStore::new(),
+        Rng::for_test(&format!("{label}/client")),
+        instance,
+        Arc::clone(&w.clock) as Arc<dyn crate::platform::Clock>,
+    )
+    .unwrap()
+}
+
+/// Make the invite of `secret` a replica's, pinned as `pinned` says.
+fn make_replica(w: &World, secret: &InviteSecret, pinned: Option<&str>) {
+    let pinned = pinned.map_or(SqlValue::Null, text);
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE invites SET replica = 1, instance = ? WHERE invite_id = ?",
+                &[pinned, text(&secret.id_b64())],
+            )
+        })
+        .unwrap();
+}
+
+/// A replica invite the human pinned to one device's key is their word for
+/// that device: `auto_approve` lets it in, as before. Unpinned, it waits, and
+/// so it does if an earlier version pinned the invite to the device's id: a
+/// copy of the identity key can use that id too.
 #[tokio::test(flavor = "current_thread")]
-async fn only_a_replica_invite_pinned_to_a_device_lets_it_in_unasked() {
-    for (label, pinned, want) in [
-        ("replica-pinned", true, "approving"),
-        ("replica-unpinned", false, "pending"),
+async fn only_a_replica_invite_pinned_to_a_devices_key_lets_it_in_unasked() {
+    for (label, want) in [
+        ("replica-by-key", "approving"),
+        ("replica-by-id", "pending"),
+        ("replica-unpinned", "pending"),
     ] {
         let w = world(label, |c| c.auto_approve = true);
         let copy = copy_of_own_key(&w, &format!("node-join-request/{label}/copy"));
         let secret = invite(&w, 1);
-        let instance = format!("{:016x}", copy.instance().instance_id());
-        w.node
-            .tx(|tx| {
-                tx.execute(
-                    "UPDATE invites SET replica = 1, instance = ? WHERE invite_id = ?",
-                    &[
-                        if pinned {
-                            text(&instance)
-                        } else {
-                            SqlValue::Null
-                        },
-                        text(&secret.id_b64()),
-                    ],
-                )
-            })
-            .unwrap();
+        let key = crate::device_key::device_key(&copy.instance().public_key());
+        let id = copy.instance().cert().instance_id_hex();
+        let pinned = match label {
+            "replica-by-key" => Some(key.as_str()),
+            "replica-by-id" => Some(id.as_str()),
+            _ => None,
+        };
+        make_replica(&w, &secret, pinned);
         let (raw, mailbox) = request(&copy, &secret);
         let env = envelope(&w, &mailbox, &raw);
         w.node.route_env(&env).await.unwrap();
         let id = env["msg_id"].as_str().unwrap();
         assert_eq!(statuses(&w, &[id]), [want], "{label}");
+        let told = events(&w, "pending_approval").pop().unwrap();
+        assert_eq!(told["device_key"], key.as_str(), "{label}");
+        // No warning of a device that the human named by its key.
+        let warned = told.get("claims").is_some() && told.get("warning").is_some();
+        assert_eq!(warned, label != "replica-by-key", "{label}");
         w.node.stop().await;
     }
+}
+
+/// Regression: a pin compared the instance id alone, which a host picks for
+/// itself. A device with the pinned device's id and another signing key is
+/// dropped, before it takes any of the invite's ledger, whether or not
+/// `auto_approve` is on; the pinned one still gets in by the same link.
+#[tokio::test(flavor = "current_thread")]
+async fn a_device_that_took_the_pinned_ones_id_is_dropped() {
+    for (label, auto) in [("taken-id-auto", true), ("taken-id-asks", false)] {
+        let w = world(label, |c| c.auto_approve = auto);
+        let pinned = copy_of_own_key(&w, &format!("node-join-request/{label}/pinned"));
+        let copy = copy_with_the_id_of(&w, &format!("node-join-request/{label}/copy"), &pinned);
+        let secret = invite(&w, 1);
+        let key = crate::device_key::device_key(&pinned.instance().public_key());
+        make_replica(&w, &secret, Some(&key));
+
+        let (raw, mailbox) = request(&copy, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 0, "{label}");
+        assert_eq!(events(&w, "pending_approval"), Vec::<Value>::new());
+        assert_eq!(
+            count(
+                &w,
+                "SELECT COUNT(*) FROM audit WHERE reason = 'join_not_replica'"
+            ),
+            1
+        );
+
+        let (raw, mailbox) = request(&pinned, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        let id = env["msg_id"].as_str().unwrap();
+        let want = if auto { "approving" } else { "pending" };
+        assert_eq!(statuses(&w, &[id]), [want], "{label}");
+        w.node.stop().await;
+    }
+}
+
+/// The human names the device they expect: the request is approved only if it
+/// comes from that one. A request of another device, whose id is the same,
+/// stays pending, and is listed by its own device key.
+#[tokio::test(flavor = "current_thread")]
+async fn an_approval_that_names_a_device_takes_only_that_one() {
+    let w = world("named-device", |_| {});
+    let mine = copy_of_own_key(&w, "node-join-request/named-device/mine");
+    let copy = copy_with_the_id_of(&w, "node-join-request/named-device/copy", &mine);
+    let secret = invite(&w, 2);
+    let mut ids = Vec::new();
+    for device in [&copy, &mine] {
+        let (raw, mailbox) = request(device, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        ids.push(env["msg_id"].as_str().unwrap().to_owned());
+    }
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    let key = |c: &Client<MemoryStore>| crate::device_key::device_key(&c.instance().public_key());
+    let named = |id: &str, key: &str| {
+        let done = w.node.approve_device(&human, id, None, key);
+        done.map(drop).map_err(|e| (e.status, e.code, e.message))
+    };
+    let refused = |r: Result<(), (u16, String, String)>| r.unwrap_err();
+    let (status, code, _) = refused(named(&ids[0], &key(&mine)));
+    assert_eq!((status, code.as_str()), (409, "device_mismatch"));
+    // Not a device key, such as an export code pasted by mistake: refused,
+    // and not repeated.
+    let mistaken = key(&mine).split_off(crate::device_key::PREFIX.len());
+    let (status, code, message) = refused(named(&ids[1], &mistaken));
+    assert_eq!((status, code.as_str()), (400, "bad_request"));
+    assert!(!message.contains(&mistaken), "{message}");
+    assert_eq!(refused(named("no-such", &key(&mine))).1, "not_found");
+    let both: Vec<_> = ids.iter().map(String::as_str).collect();
+    assert_eq!(statuses(&w, &both), ["pending", "pending"]);
+    named(&ids[1], &key(&mine)).unwrap();
+    assert_eq!(statuses(&w, &both), ["pending", "approving"]);
+    assert_eq!(refused(named(&ids[1], &key(&mine))).1, "not_found");
+
+    // The list shows the one that waits by its own key, whatever its id.
+    let node = Arc::new(w.node);
+    node.start_knocks();
+    let listed = node.approvals_list(&crate::node::api::Caller::Human(human));
+    let listed = Value::from(&listed.unwrap());
+    let [waiting] = &listed["approvals"].as_array().unwrap()[..] else {
+        panic!("{listed}")
+    };
+    assert_eq!(
+        waiting["instance_id"],
+        mine.instance().cert().instance_id_hex()
+    );
+    assert_eq!(waiting["device_key"], key(&copy));
+    node.stop().await;
 }

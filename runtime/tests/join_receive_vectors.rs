@@ -146,6 +146,7 @@ impl ReceiveHost for Host<'_> {
                 display_name: "Jo".into(),
                 mailbox_id: sender.into(),
                 instance_id: "0000000000000000".into(),
+                sig_key: [0; 32],
                 key_package_ref: b64_decode(self.step("kp_ref").as_str().unwrap(), "kp_ref")
                     .unwrap(),
                 forget_after: 1_735_689_600,

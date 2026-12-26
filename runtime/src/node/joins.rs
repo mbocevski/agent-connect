@@ -207,7 +207,8 @@ pub(super) fn join_withdrawn<T: Transport + 'static, M: Timer + 'static>(
 
 /// The human's approval of join request `request_id`
 /// ([`crate::approvals::approve`]) in the route's transaction `t`, with
-/// the first seam its host hit. A refusal is answered with the
+/// the first seam its host hit; only from the device of `device_key`, if
+/// the human names one. A refusal is answered with the
 /// transaction kept, as the Python's store keeps what `_approve_join`
 /// marked before it raised (a request past its hour, or whose invite
 /// closed); any other failure stops the route, which rolls back.
@@ -216,12 +217,20 @@ pub(super) fn human_approve<T: Transport + 'static, M: Timer + 'static>(
     human: &Human<'_>,
     request_id: &str,
     purpose: Option<&str>,
+    device_key: Option<&str>,
 ) -> (
     Result<Result<Json, ApiError>, super::api::Stop>,
     Option<&'static str>,
 ) {
     let host = JoinAddHost::new(t);
-    let approved = crate::approvals::approve(&host, &mut **t.lend(), request_id, purpose, human);
+    let approved = {
+        let mut tx = t.lend();
+        let expected = device_key.map_or(Ok(()), |key| {
+            crate::approvals::expect_device(&**tx, request_id, key)
+        });
+        expected
+            .and_then(|()| crate::approvals::approve(&host, &mut **tx, request_id, purpose, human))
+    };
     let answer = match approved {
         Ok(done) => Ok(Ok(done)),
         Err(GroupError::Refused(e)) => Ok(Err(e)),

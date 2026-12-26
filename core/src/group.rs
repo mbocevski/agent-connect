@@ -273,6 +273,7 @@ pub struct VerifiedJoinRequest {
     key_package_ref: Vec<u8>,
     forget_after: u64,
     info: LeafInfo,
+    sig_key: [u8; 32],
 }
 
 impl VerifiedJoinRequest {
@@ -293,6 +294,13 @@ impl VerifiedJoinRequest {
     #[must_use]
     pub fn instance_id(&self) -> u64 {
         self.info.instance_id
+    }
+
+    /// The joiner's signing key: its instance certificate names it and the
+    /// request is signed with it.
+    #[must_use]
+    pub fn signing_key(&self) -> [u8; 32] {
+        self.sig_key
     }
 
     /// The (unauthenticated) display name.
@@ -776,6 +784,7 @@ impl<S: Store> Client<S> {
             key_package_ref: kp_ref,
             forget_after: invite.expires_at().saturating_add(LEDGER_GRACE_SECS),
             info,
+            sig_key,
         })
     }
 

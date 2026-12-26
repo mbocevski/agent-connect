@@ -248,9 +248,10 @@ def _check_fresh(config: Config) -> tuple[ac.IdentityKeys, bytes | None]:
 
 def import_identity(config: Config, data: bytes, code: str) -> dict[str, Any]:
     """Open an export into this fresh data directory and create a new
-    instance for it: the identity, its fingerprint and the new
-    ``instance_id``. A directory that holds the same identity and nothing
-    else (an import cut before its second write) is finished."""
+    instance for it: the identity, its fingerprint, the new ``instance_id``
+    and its device key, which a replica invite is pinned to. A directory that
+    holds the same identity and nothing else (an import cut before its second
+    write) is finished."""
     with _locked(config.data_dir):
         with (
             _os_errors("data_dir_access", f"can't read the keys in {config.data_dir}"),
@@ -282,5 +283,6 @@ def import_identity(config: Config, data: bytes, code: str) -> dict[str, Any]:
         "identity": identity.id,
         "fingerprint": identity.fingerprint,
         "instance_id": instance.instance_id_hex,
+        "device_key": instance.device_key,
         "data_dir": str(config.data_dir),
     }

@@ -378,6 +378,16 @@ impl Instance {
         guarded(|| Ok(PyBytes::new(py, &self.0.public_key())))
     }
 
+    /// The device key: `public_key` as the text a replica invite is pinned to.
+    #[getter]
+    fn device_key(&self) -> PyResult<String> {
+        guarded(|| {
+            Ok(agentconnect_runtime::device_key::device_key(
+                &self.0.public_key(),
+            ))
+        })
+    }
+
     #[getter]
     fn cert_json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         guarded(|| Ok(PyBytes::new(py, &self.0.cert().to_json().map_err(err)?)))

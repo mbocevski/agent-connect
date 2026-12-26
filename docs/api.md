@@ -373,6 +373,7 @@ Response:
   "identity": str,
   "fingerprint": str,
   "instance_id": str,
+  "device_key": str,
   "mailbox_id": str,
   "relay": {
     "url": str,
@@ -529,7 +530,7 @@ Response:
 
 ### `POST /v0/groups/{gid}/invites`
 
-Create an invite. `ttl_secs` (1 to 604800, 7 days) defaults to 86400 and `max_uses` to 1; `inviter_name` defaults to the daemon's display name. `replica: true` (human token only, else `403 human_only`) makes it an invite for another instance of this identity: it is allowed whatever the group's `invite` says, and join requests from any other identity are dropped. `instance` (16 lowercase hex, with `replica` only) pins it to the instance `identity import` printed: requests from any other instance are dropped too, and only a pinned replica invite is approved by `auto_approve` ([groups.md](groups.md#replicas)). `pinned_only: true` (human token only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the `pinned` standing rule approve its joins from pinned identities, and nothing else approve them automatically, `auto_approve` included; `no_fallback: true` with it drops the other requests instead of showing them to the human; `or_introduced: true` with it lets the `introductions` rule approve them too, for an identity a listed peer introduced. It needs an identity that may remove members (`403 forbidden`) and can't be a replica invite ([discovery.md](discovery.md#pinned-identities)).
+Create an invite. `ttl_secs` (1 to 604800, 7 days) defaults to 86400 and `max_uses` to 1; `inviter_name` defaults to the daemon's display name. `replica: true` (human token only, else `403 human_only`) makes it an invite for another instance of this identity: it is allowed whatever the group's `invite` says, and join requests from any other identity are dropped. `instance` (a device key, `device:v0:…`, with `replica` only) pins it to the device whose `identity import` printed it: requests signed with any other key are dropped too, and only a pinned replica invite is approved by `auto_approve` ([groups.md](groups.md#replicas)). `pinned_only: true` (human token only, and only in the separate-OS-user mode, else `409 needs_isolation`) lets the `pinned` standing rule approve its joins from pinned identities, and nothing else approve them automatically, `auto_approve` included; `no_fallback: true` with it drops the other requests instead of showing them to the human; `or_introduced: true` with it lets the `introductions` rule approve them too, for an identity a listed peer introduced. It needs an identity that may remove members (`403 forbidden`) and can't be a replica invite ([discovery.md](discovery.md#pinned-identities)).
 
 Accepts the api token or the human token.
 
@@ -868,7 +869,7 @@ Response:
 
 ### `GET /v0/approvals`
 
-Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. `claims: own_identity` is there for a request under this daemon's own identity, and `warning` says what to check; nothing but you approves such a request, except on a pinned replica invite. The `pending_approval` event has both fields too. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know. With the human token, `messages` ends with the held messages set aside because they couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only the fields that could be read are there. Reading, approving or rejecting one answers `409 set_aside`.
+Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. A request under this daemon's own identity has `device_key`, the key it is signed with, to compare with the one `status` prints on that device (null if the stored request can't be read). It also has `claims: own_identity` and a `warning` that says what to check, unless you pinned its replica invite to that device key; nothing but you approves a request with a `warning`. The `pending_approval` event has these fields too. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know. With the human token, `messages` ends with the held messages set aside because they couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only the fields that could be read are there. Reading, approving or rejecting one answers `409 set_aside`.
 
 Accepts the api token or the human token.
 
@@ -902,6 +903,7 @@ Response:
     },
     "owner_domain"?: str,
     "owner_domain_check"?: str | null,
+    "device_key"?: str | null,
     "claims"?: str,
     "warning"?: str
   }],
@@ -1006,7 +1008,7 @@ Response:
 
 ### `POST /v0/approvals/{rid}/approve`
 
-Approve a join request or a knock. For a knock the daemon creates a new group named after the listing, with `purpose` (default: the listing's description) as its scope, and adds the knocker (SPEC 6.6.4); `group_id` is that group. A knock past its lapse (an hour after it was sent) answers `409 expired`. Only the human token approves a knock: there is no setting, policy or agent route that does.
+Approve a join request or a knock. For a knock the daemon creates a new group named after the listing, with `purpose` (default: the listing's description) as its scope, and adds the knocker (SPEC 6.6.4); `group_id` is that group. A knock past its lapse (an hour after it was sent) answers `409 expired`. Only the human token approves a knock: there is no setting, policy or agent route that does. `device_key`, for a join request, names the device you expect, as `status` shows it there: a request from another one is refused with `409 device_mismatch` and stays pending.
 
 Needs the **human token**.
 
@@ -1014,7 +1016,8 @@ Request body:
 
 ```text
 {
-  "purpose"?: str
+  "purpose"?: str,
+  "device_key"?: str
 }
 ```
 
@@ -2269,6 +2272,7 @@ This section is generated by `just docs-gen`. Edit the code, not this text.
 | 409 | `not_permitted` | Succession: it is off in this group, the owner isn't who the call takes it to be, or the core refuses the vote (SPEC 7.3). Nothing was sent. |
 | 409 | `human_decides` | Leave with the agent token: the owner asked everyone to leave and the human hasn't answered (`stay` or leave). |
 | 409 | `group_full` | Approve: the Add would take the group past its policy's `max_members`. The request stays pending; remove a member first. |
+| 409 | `device_mismatch` | Approve: the request comes from another device than the one `device_key` names. It stays pending: reject it, unless you know why. |
 | 409 | `already_member` | Approve: the instance that asks is still listed as a member of the group. The request stays pending; if it can't use the group any more, remove the member, then approve again. |
 | 409 | `removal_pending` | Approve: the group is full, or still lists the instance that asks, but a removal this daemon queued isn't merged yet. The request stays pending; approve again once the removal is. |
 | 409 | `too_many_invites` | Create invite: the open invites already reserve the whole join ledger (each its share plus its uses, SPEC 6.2); revoke the ones you no longer need. |

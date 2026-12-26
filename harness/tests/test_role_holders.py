@@ -107,7 +107,7 @@ async def test_the_owner_hears_who_holds_a_role_after_a_rejoin_and_as_a_new_inst
     await second.wait(lambda: instances(second, gid, a.me) == {second.instance_id})
     release()
     # As the human adds a device of one's own: by a replica invite pinned to it.
-    invite = await second.create_invite(gid, replica=True, instance=a.instance_id)
+    invite = await second.create_invite(gid, replica=True, instance=a.device_key)
     await a.accept_invite(invite["url"], rejoin=gid)
     await a.wait(lambda: not info(a, gid)["out_of_sync"])
     await converged([a, b, back, second], gid)
@@ -204,7 +204,7 @@ async def test_the_human_hears_later_that_a_refused_removal_landed(
     await second.wait(lambda: instances(second, gid, a.me) == {second.instance_id})
     await a.wait(lambda: bool(info(a, gid)["out_of_sync"]))
     # As the human adds a device of one's own: by a replica invite pinned to it.
-    invite = await second.create_invite(gid, replica=True, instance=a.instance_id)
+    invite = await second.create_invite(gid, replica=True, instance=a.device_key)
     await a.accept_invite(invite["url"], rejoin=gid)
     await a.wait(lambda: bool(a.human_events(gid, "group_rejoined")))
     (told,) = a.human_events(gid, "group_rejoined")
@@ -292,7 +292,7 @@ async def tell_all(cluster: Cluster, a: Node, n: Node, gid: str, advance: Advanc
     await a.api("POST", f"{path}/{a.me}/remove", {"instances": [n.instance_id]})
     await a.wait(lambda: a.epoch(gid) > epoch)
     release()
-    invite = await a.create_invite(gid, replica=True, instance=n.instance_id)
+    invite = await a.create_invite(gid, replica=True, instance=n.device_key)
     await n.accept_invite(invite["url"], rejoin=gid)
     await n.wait(lambda: not info(n, gid)["out_of_sync"])
     await n.wait(lambda: bool(n.human_events(gid, "group_rejoined")))

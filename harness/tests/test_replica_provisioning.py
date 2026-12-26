@@ -7,6 +7,7 @@ and which its human creates whatever the group's invite policy says."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import shutil
 from collections.abc import Awaitable, Callable
@@ -14,10 +15,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import agentconnect_core as ac
 from agentconnect.apiclient import ApiClient, ApiClientError
 from agentconnect.cli_json import SCHEMAS
 from agentconnect.config import load_config
+from agentconnect.keystore import FileKeystore
 from agentconnect.shapes import conforms
 from agentconnect_harness.cli import run_cli
 from agentconnect_harness.cluster import WAIT, Cluster, Node, converged, status
@@ -136,11 +140,11 @@ async def test_a_replica_provisioned_by_the_cli_joins_by_a_replica_invite_and_is
         gid,
         "--replica",
         "--instance",
-        imported["instance_id"],
+        imported["device_key"],
     )
     assert code == 0, invite
     assert conforms(invite, SCHEMAS["invite create"])
-    assert (invite["replica"], invite["instance"]) == (True, imported["instance_id"])
+    assert (invite["replica"], invite["instance"]) == (True, imported["device_key"])
 
     await x2.accept_invite(invite["url"])
     await converged([a, x, c, x2], gid)
@@ -168,7 +172,7 @@ async def test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_t
 ) -> None:
     """Other identities are dropped; the replica's own request is not
     approved automatically (auto_approve is on), and the human tells it
-    from any other instance of the identity by its instance id."""
+    from any other instance of the identity by its device key."""
     (a, x), gid = await group(2)
     made = await x.create_invite(gid, max_uses=2, replica=True)
     outsider = await cluster.node("outsider")
@@ -185,12 +189,72 @@ async def test_an_unpinned_replica_invite_drops_other_identities_and_waits_for_t
     (waiting,) = x.approvals()
     assert (waiting["identity"], waiting["instance_id"]) == (x.me, x2.instance_id)
     assert waiting["mailbox_id"] == x2.mailbox
+    assert waiting["device_key"] == x2.device_key != x.device_key
     await x.approve(waiting["request_id"])
     await converged([a, x, x2], gid)
     assert not outsider.has_group(gid)
     assert data(a, "instance_joined") == [
         {"identity": x.me, "instance_id": x2.instance_id, "by": x.me}
     ]
+
+
+def jcs(value: dict[str, Any]) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def take_the_id_of(victim: Node, data_dir: Path) -> str:
+    """Give the node of ``data_dir``, before its first start, an instance of
+    ``victim``'s identity with ``victim``'s instance id and a signing key of
+    its own, as anyone with a copy of the identity key can. Its device key."""
+    ik = FileKeystore(victim.data_dir / "keys").get("identity")
+    assert ik is not None
+    own = json.loads(ac.Identity.from_secret_bytes(ik).create_instance().to_secret_bytes())
+    cert = json.loads(own["cert"]) | {"instance_id": victim.instance_id}
+    del cert["sig"]
+    signed = b"agentconnect/v0/instance-cert" + jcs(cert).encode()
+    sig = Ed25519PrivateKey.from_private_bytes(ik).sign(signed)
+    cert["sig"] = base64.urlsafe_b64encode(sig).decode().rstrip("=")
+    instance = jcs(own | {"cert": jcs(cert)}).encode()
+    FileKeystore(data_dir / "keys").put("instance", instance)
+    return ac.Instance.from_secret_bytes(instance).device_key
+
+
+@pytest.mark.parametrize("auto_approve", [True, False])
+async def test_a_pinned_replica_invite_drops_a_copy_that_took_the_replicas_id(
+    cluster: Cluster, group: GroupFixture, auto_approve: bool
+) -> None:
+    """The pin is the replica's signing key: another host with the same identity
+    key and the same instance id is dropped and never shown to the human, and
+    the replica then joins with the same one-use link."""
+    (a, _), gid = await group(2)
+    b = await cluster.node("b", auto_approve=auto_approve)
+    await cluster.invite(a, b, gid)
+    assert await a.change_policy(gid, {"invite": "members"}) == "committing"
+    await converged([*cluster.nodes], gid)
+    others = [*cluster.nodes]
+    replica = await cluster.node("replica", identity_of=b)
+    made = await b.create_invite(gid, replica=True, instance=replica.device_key)
+
+    copy_key = take_the_id_of(replica, cluster.tmp / "copy")
+    copy = await cluster.node("copy", identity_of=b)
+    assert (copy.me, copy.instance_id) == (b.me, replica.instance_id)
+    assert copy.device_key == copy_key != replica.device_key
+    await copy.accept_invite(made["url"])
+    await b.wait(lambda: any(r["reason"] == "join_not_replica" for r in b.audit()))
+    assert b.approvals() == []
+    assert b.human_events(gid, "pending_approval") == []
+
+    await replica.accept_invite(made["url"])
+    if not auto_approve:
+        await b.wait(lambda: len(b.approvals()) == 1)
+        (waiting,) = b.approvals()
+        assert waiting["device_key"] == replica.device_key
+        assert "warning" not in waiting  # b's human named this device
+        await b.approve(waiting["request_id"])
+    await converged([*others, replica], gid)
+    assert not copy.has_group(gid)
+    joined = {"identity": b.me, "instance_id": replica.instance_id, "by": b.me}
+    assert data(a, "instance_joined") == [joined]
 
 
 async def test_an_ordinary_invite_lets_no_device_of_the_inviter_in_unasked(
@@ -232,7 +296,7 @@ async def test_a_replica_invite_stays_open_when_its_creator_may_no_longer_invite
     await converged([a, b], gid)
     plain = await b.create_invite(gid)
     b2 = await cluster.node("b2", identity_of=b)
-    replica = await b.create_invite(gid, replica=True, instance=b2.instance_id)
+    replica = await b.create_invite(gid, replica=True, instance=b2.device_key)
     assert await a.change_policy(gid, {"invite": "owner"}) == "committing"
     await converged([a, b], gid)
 

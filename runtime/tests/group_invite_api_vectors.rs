@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use agentconnect_core::InviteLink;
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::invite::{Invite, InviteSecret};
+use agentconnect_runtime::device_key::{self, device_key};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::groups::{GroupError, InviteHost, InviteRevokeHost, Revoked};
 use agentconnect_runtime::invites::{
@@ -23,12 +24,21 @@ use agentconnect_runtime::store::GroupRow;
 use agentconnect_runtime::store::invites::{InviteRow, NewInvite};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 const START: i64 = 1_735_689_600;
 const GROUP: &str = "fIdXQ_h9VnIUKzSKeIp6xw";
 const ME: &str = "ac:v0:eFmS97jDD1DLH9VG0_TfU7_quqpcBnrUCQJKbD1bCbY";
 const RELAY_HOST: &str = "relay.example.org";
 const OWN_INSTANCE: &str = "00112233445566aa";
+/// The replica that the recorded cases pin.
+const PINNED: &str = "0011223344556677";
+
+/// The signing key that stands for a recorded instance id: the Python pinned
+/// by id, this runtime pins by key.
+fn key_of(instance: &str) -> [u8; 32] {
+    Sha256::digest(format!("agentconnect/test/invite-api/{instance}").as_bytes()).into()
+}
 
 struct Host<'a> {
     case: &'a Value,
@@ -228,8 +238,8 @@ impl InviteApiHost for Host<'_> {
         ME.into()
     }
 
-    fn instance_id_hex(&self) -> String {
-        OWN_INSTANCE.into()
+    fn signing_key(&self) -> [u8; 32] {
+        key_of(OWN_INSTANCE)
     }
 
     fn mailbox(&self) -> String {
@@ -318,7 +328,13 @@ impl InviteApiHost for Host<'_> {
             i.group_id,
             i.expires_at,
             i.max_uses,
-            py_opt(i.instance),
+            // By the id that its key stands for, as recorded.
+            py_opt(i.instance.map(|pin| {
+                let ids = [PINNED, OWN_INSTANCE];
+                *ids.iter()
+                    .find(|id| device_key(&key_of(id)) == pin)
+                    .unwrap()
+            })),
             py_bool(i.no_fallback),
             py_bool(i.or_introduced),
             py_bool(i.pinned_only),
@@ -512,7 +528,10 @@ fn run(host: &Host<'_>) -> Value {
                 max_uses: n["max_uses"].as_i64().unwrap(),
                 inviter_name: n["inviter_name"].as_str().map(str::to_owned),
                 replica: n["replica"].as_bool().unwrap(),
-                instance: n["instance"].as_str().map(str::to_owned),
+                instance: n["instance"].as_str().map(|id| match id {
+                    PINNED | OWN_INSTANCE => device_key(&key_of(id)),
+                    other => other.to_owned(),
+                }),
                 pinned_only: n["pinned_only"].as_bool().unwrap(),
                 no_fallback: n["no_fallback"].as_bool().unwrap(),
                 or_introduced: n["or_introduced"].as_bool().unwrap(),
@@ -597,7 +616,20 @@ fn invites_are_created_revoked_inspected_and_accepted_as_the_python_does() {
             c["calls"],
             "case {i}: the calls, for {case}"
         );
-        assert_eq!(ended, python_ended(&c["ended"]), "case {i}: the answer");
+        let mut want = python_ended(&c["ended"]);
+        // The two refusals that name what a pin is.
+        match want["refused"][2].as_str() {
+            Some("instance must be 16 lowercase hex characters") => {
+                want["refused"][2] = device_key::EXPECTED.into();
+            }
+            Some(m) if m.starts_with("that is this instance: pin the replica's") => {
+                want["refused"][2] = "that is this host's device key: pin the replica's, which \
+                                      `identity import` printed on its host"
+                    .into();
+            }
+            _ => {}
+        }
+        assert_eq!(ended, want, "case {i}: the answer");
     }
 }
 

@@ -106,6 +106,7 @@ fn the_status_is_the_pythons_for_the_human_and_the_agent() {
             identity: text("identity"),
             fingerprint: text("fingerprint"),
             instance_id: text("instance_id"),
+            device_key: "device:v0:key",
             mailbox_id: text("mailbox_id"),
             relay_url: &origin,
             keystore: text("keystore"),
@@ -125,6 +126,8 @@ fn the_status_is_the_pythons_for_the_human_and_the_agent() {
                     left_out[i] += rows;
                 }
             }
+            // Not in the vectors: the Python had no device key.
+            want["device_key"] = "device:v0:key".into();
             assert_eq!(Value::from(&got), want, "case {c}, {key}");
         }
     }

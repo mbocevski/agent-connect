@@ -236,6 +236,8 @@ def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
         relay = "connected" if info["relay"]["connected"] else "disconnected"
         typer.echo(f"identity     {info['identity']}")
         typer.echo(f"fingerprint  {info['fingerprint']}")
+        if key := info.get("device_key"):  # a daemon from before the update has none
+            typer.echo(f"device key   {key} (this device's, public)")
         typer.echo(f"relay        {info['relay']['url']} ({relay})")
         typer.echo(f"groups       {info['groups']} active, {len(info['out_of_sync'])} out of sync")
         typer.echo(
@@ -387,9 +389,9 @@ def mcp_run(  # noqa: PLR0913, PLR0917
 _PROVISION_USAGE = {"runtime_running", "exists", "not_empty", "no_identity", "data_dir_access"}
 _NEXT_STEPS = (
     "Next: start the runtime on this data directory. It is in no group yet. If another "
-    "instance of this identity is running, create an invite there, pinned to the instance "
-    "above, with `agentconnect invite create --group <group> --replica --instance "
-    "<instance>` (human token) and accept it here, once per group. If this is your only "
+    "instance of this identity is running, create an invite there, pinned to the device "
+    "key above, with `agentconnect invite create --group <group> --replica --instance "
+    "<device key>` (human token) and accept it here, once per group. If this is your only "
     "instance, such as after a move to a new data directory, ask for a new invite to each "
     "group and compare the short codes again."
 )
@@ -491,6 +493,7 @@ def identity_import(
         typer.echo(f"Imported {made['identity']} into {made['data_dir']}")
         typer.echo(f"fingerprint  {made['fingerprint']}")
         typer.echo(f"instance     {made['instance_id']} (new)")
+        typer.echo(f"device key   {made['device_key']} (public; not a code to verify with)")
         typer.echo("")
         typer.echo(_NEXT_STEPS)
         typer.echo("")
@@ -1007,9 +1010,10 @@ def invite_create(  # noqa: PLR0913, PLR0917
         str | None,
         typer.Option(
             "--instance",
-            help="With --replica: the instance id `identity import` printed (16 hex "
-            "characters). Only that instance can join, and only a pinned replica invite is "
-            "approved automatically.",
+            help="With --replica: the device key `identity import` printed (device:v0:...; "
+            "`status` on that host shows it too). Only that device can join, and only a pinned "
+            "replica invite is approved automatically. An instance id is refused: any copy of "
+            "the identity key can use it.",
         ),
     ] = None,
     replica: Annotated[
@@ -1106,7 +1110,7 @@ def invite_create(  # noqa: PLR0913, PLR0917
         uses = f"{max_uses} use" + ("" if max_uses == 1 else "s")
         kind = "Replica invite" if replica else "Pinned-only invite" if pinned_only else "Invite"
         if instance is not None:
-            kind += f" for instance {instance}"
+            kind += f" for {instance}"
         typer.echo(f"{kind} for group {gid}, {uses}, expires {_when(made['expires_at'])}:")
         typer.echo("")
         typer.echo(made["url"])
@@ -1369,7 +1373,7 @@ def _approval_view(api: ApiClient, a: dict[str, Any]) -> dict[str, Any]:
         "instance_id": a.get("instance_id"),
         "mailbox_id": a.get("mailbox_id", ""),
         # A device that claims the human's own identity (SPEC 6.2).
-        **{k: a[k] for k in ("claims", "warning") if k in a},
+        **{k: a[k] for k in ("device_key", "claims", "warning") if k in a},
     }
 
 
@@ -1416,6 +1420,14 @@ def _print_approval(v: dict[str, Any], *, as_json: bool = False) -> None:
     _say(f"  fingerprint  {v['fingerprint']}", as_json=as_json)
     instance = v.get("instance_id") or "unknown (a request from before this was recorded)"
     _say(f"  instance     {instance}, mailbox {v.get('mailbox_id') or '?'}", as_json=as_json)
+    if "device_key" in v:
+        key = clean(v["device_key"] or "unknown (the request can't be read)")
+        _say(f"  device key   {key}", as_json=as_json)
+        _say(
+            "               To have it compared: `agentconnect approvals approve "
+            f"{v['request_id']} --device-key <the one that device prints>`",
+            as_json=as_json,
+        )
     if v["identity_requests"] > 1:
         _say(
             f"  NOTE         {v['identity_requests']} requests claim this identity. Anyone who "
@@ -1635,16 +1647,27 @@ def approvals_approve(  # noqa: PLR0913, PLR0917
             help="Knocks only: the new group's purpose (default: the listing's description).",
         ),
     ] = None,
+    device_key: Annotated[
+        str | None,
+        typer.Option(
+            "--device-key",
+            help="Join requests only: the device key that `agentconnect status` prints on the "
+            "device you expect. The request is approved only if it comes from that device.",
+        ),
+    ] = None,
     config: ConfigOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
     with guard(as_json):
         _require_yes(as_json, yes, "approve")
         api = connect(config, human=True)
-        if _held_id(api, request_id):
+        held = _held_id(api, request_id)
+        v = None if held else _pending(api, request_id)
+        if device_key is not None and (v is None or v["kind"] == "knock"):
+            raise CliError("bad_request", "--device-key is for join requests only", EXIT_USAGE)
+        if v is None:
             _approve_held(api, request_id, yes=yes, as_json=as_json, full=full)
             return
-        v = _pending(api, request_id)
         if v["kind"] == "knock":
             _approve_knock(api, v, purpose, yes=yes, as_json=as_json)
             return
@@ -1653,7 +1676,8 @@ def approvals_approve(  # noqa: PLR0913, PLR0917
         _print_approval(v, as_json=as_json)
         if not _confirm("Let this member join?", yes=yes, as_json=as_json):
             raise CliError("declined", "not approved; the request stays pending", EXIT_REFUSED)
-        api.request("POST", f"/v0/approvals/{request_id}/approve")
+        body = None if device_key is None else {"device_key": device_key}
+        api.request("POST", f"/v0/approvals/{request_id}/approve", body)
         if as_json:
             emit_json({"request_id": request_id, "status": "approving", "group_id": v["group_id"]})
         else:

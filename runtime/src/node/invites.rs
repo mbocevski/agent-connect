@@ -95,8 +95,8 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         self.node.me()
     }
 
-    fn instance_id_hex(&self) -> String {
-        self.node.instance().cert().instance_id_hex()
+    fn signing_key(&self) -> [u8; 32] {
+        self.node.instance().public_key()
     }
 
     fn mailbox(&self) -> String {
@@ -1518,7 +1518,7 @@ mod tests {
         assert_ne!(host.stored_members(&w.group).unwrap(), Vec::<String>::new());
         assert!(host.member_count("AAAAAAAAAAAAAAAAAAAAAA").is_err());
         assert!(!host.in_transaction());
-        assert_eq!(host.instance_id_hex().len(), 16);
+        assert_eq!(host.signing_key(), w.node.instance().public_key());
     }
 
     /// Every value of every row the node's database holds, as text.
@@ -1670,6 +1670,32 @@ mod tests {
             .transaction(|tx| tx.query("SELECT 1 FROM invites", &[]))
             .unwrap();
         assert_eq!(rows.len(), 0);
+    }
+
+    /// A replica invite is pinned to a device key, another host's: anything
+    /// else is refused before the relay hears of an invite or one is stored,
+    /// and no refusal repeats it, since an export code looks much the same.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pin_that_is_no_other_hosts_device_key_makes_no_invite() {
+        let w = world();
+        let digest = HumanDigest::for_tests("t");
+        let own = crate::device_key::device_key(&w.node.instance().public_key());
+        let code = own.strip_prefix(crate::device_key::PREFIX).unwrap();
+        let id = w.node.instance().cert().instance_id_hex();
+        for pin in [id.as_str(), code, &format!("{own}="), &own, ""] {
+            let asked = body(&json!({"replica": true, "instance": pin}));
+            let e = w
+                .node
+                .create_invite(&Caller::Human(digest.admit("t").unwrap()), &w.group, &asked)
+                .await
+                .unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (400, "bad_request"), "{pin}");
+            assert!(pin.is_empty() || !e.message.contains(pin), "{}", e.message);
+            assert!(e.message.contains("device key"), "{}", e.message);
+        }
+        assert_eq!(requests(&w), Vec::<(String, String)>::new());
+        let rows = w.node.tx(|tx| tx.query("SELECT 1 FROM invites", &[]));
+        assert_eq!(rows.unwrap().len(), 0);
     }
 
     /// A pending join whose invite was seen closed past the grace, a

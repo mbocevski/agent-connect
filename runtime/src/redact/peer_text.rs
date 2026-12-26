@@ -135,6 +135,7 @@ fn what_a_member_calls_itself_is_hidden() {
         display_name: text(),
         mailbox_id: "m".into(),
         instance_id: "i".into(),
+        sig_key: [0; 32],
         key_package_ref: Vec::new(),
         forget_after: 0,
     };

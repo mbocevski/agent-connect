@@ -13,6 +13,7 @@ use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::invite::{Invite, InviteSecret};
 use agentconnect_runtime::approvals::ApproveHost;
+use agentconnect_runtime::device_key::device_key;
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::evaluation::{Approval, Decision};
 use agentconnect_runtime::groups::GroupError;
@@ -26,6 +27,7 @@ use agentconnect_runtime::store::invites::InviteRow;
 use agentconnect_runtime::store::trust::AutoConnection;
 use agentconnect_runtime::trust::{Introduced, Request};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 const START: i64 = 1_735_689_600;
 
@@ -97,6 +99,12 @@ fn ready<'a, T: Send + 'a>(t: T) -> BoxFuture<'a, T> {
     Box::pin(std::future::ready(t))
 }
 
+/// The signing key that stands for a recorded instance id: the Python pinned
+/// by id, this runtime pins by key.
+fn key_of(instance: &str) -> [u8; 32] {
+    Sha256::digest(format!("agentconnect/test/join-record/{instance}").as_bytes()).into()
+}
+
 fn invite_row(v: &Value) -> InviteRow {
     InviteRow {
         invite_id: v["invite_id"].as_str().unwrap().into(),
@@ -105,7 +113,7 @@ fn invite_row(v: &Value) -> InviteRow {
         max_uses: v["max_uses"].as_i64().unwrap(),
         status: v["status"].as_str().unwrap().into(),
         replica: v["replica"].as_bool().unwrap(),
-        instance: v["instance"].as_str().map(str::to_owned),
+        instance: v["instance"].as_str().map(|id| device_key(&key_of(id))),
         pinned_only: v["pinned_only"].as_bool().unwrap(),
         no_fallback: v["no_fallback"].as_bool().unwrap(),
         or_introduced: v["or_introduced"].as_bool().unwrap(),
@@ -144,13 +152,15 @@ impl ReceiveHost for Host<'_> {
 
     fn verify(&self, _: &[u8], _: &Invite, sender: &str) -> Result<(Verified, ()), CoreError> {
         self.call(format!("verify:{sender}:ok"));
+        // The case's own instance, where it names one.
+        let instance_id = format!("{:016x}", self.c("instance_id").as_u64().unwrap_or(0));
         Ok((
             Verified {
                 identity: self.identity().into(),
                 display_name: "Jo".into(),
                 mailbox_id: sender.into(),
-                // The case's own instance, where it names one.
-                instance_id: format!("{:016x}", self.c("instance_id").as_u64().unwrap_or(0)),
+                sig_key: key_of(&instance_id),
+                instance_id,
                 key_package_ref: b64_decode(self.c("kp_ref").as_str().unwrap(), "kp").unwrap(),
                 forget_after: START + 90_000,
             },
@@ -479,9 +489,15 @@ impl RecordHost for Host<'_> {
         if let (Json::Object(fields), "pending_approval") = (&mut data, kind) {
             let me = Json::String(self.me());
             let own = fields.iter().any(|(k, v)| k == "identity" && *v == me);
+            let named = self.c("invite")["instance"].is_string();
             let all = fields.len();
-            fields.retain(|(k, _)| k != "claims" && k != "warning");
-            assert_eq!(all - fields.len(), if own { 2 } else { 0 });
+            fields.retain(|(k, _)| k != "claims" && k != "warning" && k != "device_key");
+            let more = match (own, named) {
+                (true, false) => 3,
+                (true, true) => 1,
+                (false, _) => 0,
+            };
+            assert_eq!(all - fields.len(), more);
         }
         self.call(format!(
             "emit:{}:{kind}:{}",

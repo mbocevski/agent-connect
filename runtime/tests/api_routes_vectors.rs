@@ -326,6 +326,17 @@ fn undraw(payload: &mut Json, case: &Value, label: &str) {
     }
 }
 
+/// The status without its device key, which the Python's had not.
+fn unkey(payload: &mut Json) {
+    if let Json::Object(fields) = payload
+        && fields.iter().any(|(k, _)| k == "keystore")
+    {
+        let all = fields.len();
+        fields.retain(|(k, _)| k != "device_key");
+        assert_eq!(all - fields.len(), 1);
+    }
+}
+
 /// Every case of every file, against the node.
 #[tokio::test]
 async fn the_node_answers_each_bound_route_as_the_python_does() {
@@ -338,6 +349,7 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
             let label = format!("{name}: {}", case["name"].as_str().unwrap());
             let mut got = answer(&router, case, &head_text(case, &tokens)).await;
             undraw(&mut got.payload, case, &label);
+            unkey(&mut got.payload);
             let body = pyjson::dumps(&got.payload);
             match case["kind"].as_str().unwrap() {
                 "same" => {

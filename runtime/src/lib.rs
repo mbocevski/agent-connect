@@ -73,6 +73,7 @@ pub mod deliver;
 pub mod delivery;
 #[cfg(feature = "sqlite")]
 pub mod delivery_queue;
+pub mod device_key;
 pub mod directory;
 pub mod effects;
 pub mod emit;

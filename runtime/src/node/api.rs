@@ -434,6 +434,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         let (me, fingerprint) = (self.me(), self.identity.fingerprint());
         let (instance_id, mailbox_id) = (self.instance.cert().instance_id_hex(), self.mailbox());
+        let device_key = crate::device_key::device_key(&self.instance.public_key());
         // The relay by its origin only: a password or a token in the
         // configured URL isn't the caller's to see.
         let relay_url = crate::platform::url_origin(&self.relay_url);
@@ -441,6 +442,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             identity: &me,
             fingerprint: &fingerprint,
             instance_id: &instance_id,
+            device_key: &device_key,
             mailbox_id: &mailbox_id,
             relay_url: &relay_url,
             keystore: self.keystore_kind,
