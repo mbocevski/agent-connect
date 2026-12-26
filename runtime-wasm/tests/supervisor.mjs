@@ -7,11 +7,12 @@ import { serve } from "../js/worker.js";
 
 const settled = () => new Promise((done) => setImmediate(done));
 
-function made({ open = async () => {} } = {}) {
+function made({ open = async () => {}, tell = () => {}, refuse = () => false } = {}) {
   const workers = [], told = [], timers = [];
   const time = { at: 0 };
   const supervisor = new Supervisor({
     start() {
+      if (refuse()) throw new Error("no worker");
       const worker = new EventTarget();
       Object.assign(worker, {
         sent: [],
@@ -27,7 +28,10 @@ function made({ open = async () => {} } = {}) {
       return worker;
     },
     open,
-    tell: (state) => told.push(state),
+    tell: (state) => {
+      told.push(state);
+      tell(state, supervisor);
+    },
     time: {
       now: () => time.at,
       after: (ms, f) => timers.push({ ms, f }),
@@ -143,6 +147,45 @@ const refused = (call, code) =>
   assert.deepEqual(told.at(-1), { state: "running" });
 }
 
+// The application stops it, or asks for yet another, as it hears of a start:
+// no worker is left over.
+{
+  const { supervisor, workers, told } = made({
+    tell: ({ state }, it) => state === "starting" && it.stop(),
+  });
+  supervisor.restart();
+  assert.ok(workers.every((w) => w.ended));
+  await workers.at(-1).say("ready");
+  assert.deepEqual(told, [{ state: "starting" }]);
+  await refused(supervisor.call("a"), "not_running");
+}
+{
+  let asked = false;
+  const { supervisor, workers } = made({
+    tell: ({ state }, it) => {
+      if (state !== "starting" || asked) return;
+      asked = true;
+      it.restart();
+    },
+  });
+  supervisor.restart();
+  assert.deepEqual(workers.map((w) => w.ended), [true, true, false]);
+}
+
+// No worker can be made: that is told and tried again like any other fault.
+{
+  let no = false;
+  const { workers, told, next } = made({ refuse: () => no });
+  await workers[0].say("ended", "panicked");
+  no = true;
+  await next();
+  assert.deepEqual(told.at(-1), { state: "restarting", why: "worker", inMs: DELAYS_MS[1] });
+  no = false;
+  await next();
+  await workers[1].say("ready");
+  assert.deepEqual(told.at(-1), { state: "running" });
+}
+
 // One that ran for long starts the row anew. One that was stopped stays so.
 {
   const { supervisor, workers, told, timers, time, next } = made();
@@ -191,5 +234,24 @@ assert.match(HELP.storage, /may be full, or the data may be damaged/);
   ended("damaged");
   await ask(5, "add", [1, 2]);
   assert.deepEqual(said, [["ended", "panicked", undefined]], "said once, and nothing after it");
+}
+// A full stack or memory, by each engine's error for it, in a call and in a task.
+for (const [error, ends] of [
+  [new WebAssembly.RuntimeError("unreachable"), true],
+  [new RangeError("Maximum call stack size exceeded"), true],
+  [Object.assign(new Error("too much recursion"), { name: "InternalError" }), true],
+  [new Error("no"), false],
+]) {
+  for (const inTask of [false, true]) {
+    const scope = new EventTarget(), said = [];
+    scope.postMessage = (m) => said.push(m[0]);
+    serve({ go: () => { throw error; } }, scope);
+    const event = inTask ? Object.assign(new Event("error", { cancelable: true }), { error })
+      : new MessageEvent("message", { data: [1, "go", []] });
+    scope.dispatchEvent(event);
+    await settled();
+    assert.equal(said.includes("ended"), ends, `${error} ${inTask}`);
+    assert.equal(event.defaultPrevented, inTask && ends, "the page hears of it once");
+  }
 }
 console.log("supervisor: a worker that ended is replaced, later each time, and no call is made twice");

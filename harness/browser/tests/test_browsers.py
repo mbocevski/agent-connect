@@ -264,7 +264,17 @@ MEMBER = (
 const { serve } = await import("./worker.js");
 const wasm = await import("./agentconnect_runtime_wasm.js");
 await wasm.default();
-wasm.moduleOnEnd(serve({ ...wasm }));
+// A module that calls itself for ever, until the engine has no stack left.
+const endless = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
+  7, 5, 1, 1, 102, 0, 0, 10, 6, 1, 4, 0, 16, 0, 11,
+]))).exports.f;
+const overflow = (inTask) => {
+  if (!inTask) endless();
+  queueMicrotask(endless);
+  return new Promise(() => {});
+};
+wasm.moduleOnEnd(serve({ ...wasm, overflow }));
 """
 )
 
@@ -963,6 +973,18 @@ async def test_a_module_that_panicked_is_replaced(
     assert await texts(main, 1) == ["text 3"]
     assert any(re.search(r"panicked at .*restarted\.rs:\d+", line) for line in out), out
     assert not any("SECRET" in line for line in out)
+
+
+@pytest.mark.parametrize("in_task", [False, True], ids=["call", "task"])
+async def test_a_module_without_stack_left_is_replaced(
+    page: Page, listed_relay: RelayProcess, in_task: bool
+) -> None:
+    """No panic hook runs then, and each engine has an error of its own."""
+    main = Supervised(page, listed_relay)
+    await main.open()
+    assert await main.said("overflow", in_task) == (False, "interrupted")
+    await main.running()
+    assert await main.ends() == ["panicked"]
 
 
 @pytest.mark.timeout(240)

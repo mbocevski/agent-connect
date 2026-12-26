@@ -15,10 +15,18 @@ export function serve(exports, scope = globalThis) {
     scope.postMessage(["ended", why, place]);
   };
   // A module that ran out of its stack or memory panics nowhere: the call or
-  // the task it was in fails with the engine's own error.
-  const trapped = (e) => e instanceof WebAssembly.RuntimeError || e instanceof RangeError;
-  scope.addEventListener("error", ({ error }) => trapped(error) && ended("panicked"));
-  scope.addEventListener("unhandledrejection", ({ reason }) => trapped(reason) && ended("panicked"));
+  // the task it was in fails with the engine's own error. Firefox's for a full
+  // stack is an InternalError, which other engines don't have.
+  const trapped = (e) =>
+    e instanceof WebAssembly.RuntimeError || e instanceof RangeError || e?.name === "InternalError";
+  // Kept from the page, which would take it for a script that didn't load.
+  const caught = (event, e) => {
+    if (!trapped(e)) return;
+    event.preventDefault();
+    ended("panicked");
+  };
+  scope.addEventListener("error", (event) => caught(event, event.error));
+  scope.addEventListener("unhandledrejection", (event) => caught(event, event.reason));
   scope.addEventListener("message", async ({ data: [id, name, args] }) => {
     if (over) return;
     let said;

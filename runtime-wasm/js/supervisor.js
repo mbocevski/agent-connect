@@ -82,8 +82,8 @@ export class Supervisor {
     this.#cancel();
     this.#end();
     this.#failures = 0;
-    this.#tell({ state: "starting" });
-    this.#begin();
+    // Told last: the application may stop it, or ask again, as it hears.
+    if (this.#again()) this.#tell({ state: "starting" });
   }
 
   // Ends the worker for good. A node that should end tidily is stopped first.
@@ -96,6 +96,17 @@ export class Supervisor {
   #cancel() {
     if (this.#timer !== null) this.#time.cancel(this.#timer);
     this.#timer = null;
+  }
+
+  // Begins once more; a worker that can't even be made is a fault like others.
+  #again() {
+    try {
+      this.#begin();
+      return true;
+    } catch {
+      this.#failed("worker");
+      return false;
+    }
   }
 
   #begin() {
@@ -159,7 +170,7 @@ export class Supervisor {
     if (!Object.hasOwn(HELP, why)) why = "other";
     const inMs = HOPELESS.includes(why) ? undefined : DELAYS_MS[this.#failures++];
     if (inMs === undefined) return this.#tell({ state: "gave_up", why, help: HELP[why] });
-    this.#timer = this.#time.after(inMs, () => this.#begin());
+    this.#timer = this.#time.after(inMs, () => this.#again());
     this.#tell({ state: "restarting", why, inMs });
   }
 }
