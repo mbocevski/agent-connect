@@ -168,4 +168,14 @@ mod tests {
             })
             .unwrap();
     }
+
+    /// What waits for the human isn't the restricted tier's agent's to read:
+    /// to it there is no such endpoint.
+    #[tokio::test]
+    async fn the_restricted_tier_has_no_approvals_to_list() {
+        let (_dir, node, _group) = crate::node::test_support::node();
+        let refused = node.approvals_list(&Caller::Restricted).unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (404, "not_found"));
+        assert!(node.approvals_list(&Caller::Agent).is_ok());
+    }
 }
