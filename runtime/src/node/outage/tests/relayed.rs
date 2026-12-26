@@ -1166,6 +1166,7 @@ impl Relayed {
     /// gone, and the relay delivers again.
     fn restart(&mut self) {
         *self.w.node.outage.state() = State::default();
+        self.w.node.clear_parked();
         self.connect();
     }
 
@@ -2723,6 +2724,46 @@ fn a_join_nothing_finishes_yet_is_told_once_and_kept() {
     assert_eq!(r.w.node.journal_pending().unwrap().len(), 1);
     assert_eq!(r.told("processing_failed"), 1);
     assert_eq!(r.told("message_failed"), 0);
+}
+
+/// A message is held for a rejoin that the node can't record yet, and the human
+/// rejoins once more: the second Welcome waits for the first, however long that
+/// takes, as the message couldn't be read after it. A restart changes nothing.
+#[test]
+fn what_is_held_for_a_join_is_recorded_before_the_next_one() {
+    for (restart, copy) in [(false, false), (false, true), (true, true)] {
+        let what = format!("restart: {restart}, the relay has the first Welcome: {copy}");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        drop(r.removal(&mut group, "c-0"));
+        let first = r.joins(&mut group, "w-1", true);
+        let held = r.w.message_in(&mut group, "m-held");
+        drop(r.removal(&mut group, "c-1"));
+        let second = r.joins(&mut group, "w-2", true);
+        let new = r.w.message_in(&mut group, "m-new");
+        let sent = ids(&[&held, &new]);
+        r.send(held);
+        while r.deliver() {}
+        r.fails = Fails::Writes;
+        r.send(first);
+        r.settle_for(5);
+        if !copy {
+            r.queued.retain(|frame| !is_welcome(frame));
+        }
+        r.connect();
+        r.send(second);
+        r.settle_for(300);
+        r.fails = Fails::Nothing;
+        if restart {
+            r.restart();
+        }
+        r.send(new);
+        r.settle(600, &what);
+        r.has_all(&group, &sent, &what);
+        r.is_up_to_date(&group, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+    }
 }
 
 /// What the random test knows of one group.
