@@ -1339,6 +1339,63 @@ mod tests {
         }
     }
 
+    /// The clock is put right while the runtime is off, or right before it is
+    /// killed: how long it was off can't be told, so a message from the future can
+    /// only be rejected until its window has run.
+    #[tokio::test]
+    async fn a_clock_right_again_at_a_start_leaves_no_approval() {
+        for (ahead, off) in [
+            (8 * DAY, 60),
+            (8 * DAY, 10 * HOUR),
+            (8 * DAY, 5 * DAY),
+            (30 * DAY, 25 * DAY),
+            (20 * HOUR, 10 * HOUR),
+        ] {
+            for put_right_first in [false, true] {
+                let case = format!("{ahead} {off} {put_right_first}");
+                let w = Held::new();
+                w.set(ahead);
+                w.node.count_running();
+                w.hold();
+                w.run(60);
+                w.node.count_running();
+                if put_right_first {
+                    w.set(-ahead);
+                    w.off(off);
+                } else {
+                    w.off(off - ahead);
+                }
+                assert_eq!(w.waiting(), 2, "{case}");
+                assert_eq!(w.readers(), (2, 2, true, false, true), "{case}");
+                w.run(HOUR);
+                assert_eq!(w.waiting(), 0, "{case}");
+            }
+        }
+    }
+
+    /// Such a start leaves a message alone that was held by the right clock, and
+    /// one that is held after it.
+    #[tokio::test]
+    async fn a_clock_right_again_at_a_start_leaves_other_messages_approvable() {
+        let approvable = (2, 2, true, true, true);
+        let w = Held::new();
+        w.hold();
+        w.set(8 * DAY);
+        w.node.count_running();
+        w.off(-8 * DAY + 60);
+        assert_eq!(w.waiting(), 2);
+        assert_eq!(w.readers(), approvable, "held before");
+
+        let w = Held::new();
+        w.set(8 * DAY);
+        w.node.count_running();
+        w.off(-8 * DAY + 60);
+        w.hold();
+        w.run(10 * 60);
+        assert_eq!(w.waiting(), 2);
+        assert_eq!(w.readers(), approvable, "held after");
+    }
+
     /// A small correction of the clock after a hold isn't a clock that was ahead.
     #[tokio::test]
     async fn a_small_correction_keeps_a_message_approvable() {

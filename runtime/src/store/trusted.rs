@@ -129,6 +129,13 @@ impl Trusted {
         ran.saturating_add(more)
     }
 
+    /// Whether the clock is before `clock`, where it was, by more than it is
+    /// corrected in passing.
+    #[must_use]
+    pub const fn was_put_back(self, clock: i64) -> bool {
+        self.clock < clock.saturating_sub(ADJUST_SECS)
+    }
+
     /// This, last looked at with the clock at `clock`.
     #[must_use]
     pub const fn at_clock(self, clock: i64) -> Self {

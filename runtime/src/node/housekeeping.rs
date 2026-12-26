@@ -580,7 +580,12 @@ fn held_from_store(
     let before = before.unwrap_or(trusted);
     // Without a count there is nothing it could have been counted from.
     let before = clock.map_or(trusted, |clock| before.at_clock(clock));
-    Ok(ran.after(before, trusted, secs))
+    let ran = ran.after(before, trusted, secs);
+    // Put back since: how long it was off can't be told.
+    if clock.is_some_and(|clock| trusted.was_put_back(clock)) {
+        return Ok(ran.after_unknown());
+    }
+    Ok(ran)
 }
 
 /// Store the count for the held messages, in a step of its own: messages that

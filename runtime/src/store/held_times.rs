@@ -17,7 +17,8 @@
 //! A message held while the clock was ahead is younger by the right clock than it
 //! is, so then the clock can't tell that its window has passed. For such a one a
 //! second count is asked, which is never less than what has passed
-//! ([`Ran::most`]): it takes every step forward of the clock for time that was off.
+//! ([`Ran::most`]): it takes every step forward of the clock for time that was off. If the clock is
+//! back at a start, the time off can't be told, and it takes any window for passed.
 //!
 //! A note or a count that is lost or can't be read starts again from zero. That
 //! keeps a message longer; what can be approved is still bounded by the clock.
@@ -36,6 +37,9 @@ const FROM: &str = "held-from:";
 /// The first text after every key that begins with [`FROM`].
 const PAST: &str = "held-from;";
 
+/// Longer than any window can be set.
+const UNKNOWN_SECS: i64 = 366 * 86_400;
+
 /// The seconds counted: what has passed lies between the two.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ran {
@@ -53,6 +57,15 @@ impl Ran {
         Self {
             least: self.least.saturating_add(before.passed(next, secs)),
             most: self.most.saturating_add(before.passed_at_most(next, secs)),
+        }
+    }
+
+    /// With a time off that nobody can tell.
+    #[must_use]
+    pub const fn after_unknown(self) -> Self {
+        Self {
+            most: self.most.saturating_add(UNKNOWN_SECS),
+            ..self
         }
     }
 }

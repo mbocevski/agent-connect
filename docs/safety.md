@@ -1069,8 +1069,9 @@ A message that was held while the clock was ahead ends once the daemon has
 counted its window, also when the clock is put right. Until then you can approve
 it, unless the clock has gone forward since by as much as the window, for example
 because the computer was off: then nobody can tell how old the message is, and
-approving it answers `409 clock_unsure` although the clock is right. Reject it and
-have it sent again.
+approving it answers `409 clock_unsure` although the clock is right. The same goes
+for such a message after any restart, a short one too, if the clock was put right
+while the daemon was off. Reject it and have it sent again.
 
 One case can't be noticed: a computer that starts with its clock set back, by an
 empty battery for example, doesn't know how long it was off. Until the clock is
