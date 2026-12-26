@@ -75,3 +75,39 @@ fn a_damaged_page_stops_only_the_groups_that_need_it() {
     }
     assert!(only_bad > 0, "some page is the other group's alone");
 }
+
+/// Trying a write ends an outage that is over, says so of one that isn't, and
+/// leaves nothing in the store.
+#[test]
+fn a_tried_write_says_whether_the_store_works_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = DbKey::generate(&Rng::for_test("reopen-db")).unwrap();
+    let client = open(&dir.path().join("mls.sqlite3"), &key).unwrap();
+    let faults = crate::provider::sealed::Backend::faults(client.store()).unwrap();
+    faults.fail(crate::commit_check::COMMIT, 13);
+    client.try_a_write().unwrap_err();
+    assert_eq!(faults.trouble(), Some(crate::provider::Trouble::Full));
+    faults.heal();
+    assert_eq!(faults.trouble(), Some(crate::provider::Trouble::Full));
+    client.try_a_write().unwrap();
+    assert_eq!(faults.trouble(), None);
+}
+
+/// A step that only reads writes nothing of its own either: on a full disk it
+/// still works.
+#[test]
+fn a_step_that_only_reads_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mls.sqlite3");
+    let key = DbKey::generate(&Rng::for_test("reopen-db")).unwrap();
+    let client = open(&path, &key).unwrap();
+    client.create_group("g", "p").unwrap();
+    // Every page written is encrypted anew, so any write shows.
+    let file = || std::fs::read(&path).unwrap();
+    let before = file();
+    let tx = Tx::begin(client.store()).unwrap();
+    tx.commit().unwrap();
+    assert!(file() == before);
+    client.try_a_write().unwrap();
+    assert!(file() != before);
+}

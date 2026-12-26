@@ -2409,6 +2409,117 @@ mod tests {
     use super::*;
     use crate::clock::FakeClock;
 
+    #[cfg(feature = "sqlite")]
+    fn sqlite_failure(code: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+    }
+
+    /// What is wrong with a database is named from SQLite's code, in fixed
+    /// words. What damage brings about later doesn't hide it; anything else
+    /// that fails after it is the news.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn an_outage_is_named_from_its_code() {
+        use rusqlite::ffi;
+        for (code, trouble, text) in [
+            (ffi::SQLITE_FULL, Trouble::Full, "the disk is full"),
+            (ffi::SQLITE_IOERR, Trouble::Io, "disk I/O error"),
+            (
+                ffi::SQLITE_CORRUPT,
+                Trouble::Damaged,
+                "the file is damaged or can't be read",
+            ),
+            (
+                ffi::SQLITE_NOTADB,
+                Trouble::Damaged,
+                "the file is damaged or can't be read",
+            ),
+            (
+                ffi::SQLITE_PERM,
+                Trouble::Refused,
+                "the file can't be opened or written",
+            ),
+            (
+                ffi::SQLITE_READONLY,
+                Trouble::Refused,
+                "the file can't be opened or written",
+            ),
+            (
+                ffi::SQLITE_CANTOPEN,
+                Trouble::Refused,
+                "the file can't be opened or written",
+            ),
+            (ffi::SQLITE_BUSY, Trouble::Busy, "another program holds it"),
+            (
+                ffi::SQLITE_LOCKED,
+                Trouble::Busy,
+                "another program holds it",
+            ),
+            (ffi::SQLITE_NOMEM, Trouble::Other, "it doesn't work"),
+        ] {
+            let faults = StoreFaults::default();
+            assert_eq!(faults.trouble(), None);
+            faults.note(&sqlite_failure(code));
+            assert_eq!(faults.trouble(), Some(trouble), "{code}");
+            assert_eq!(trouble.to_string(), text);
+
+            let after_damage = StoreFaults::default();
+            after_damage.note(&sqlite_failure(ffi::SQLITE_CORRUPT));
+            after_damage.note(&sqlite_failure(code));
+            let hidden = matches!(trouble, Trouble::Refused | Trouble::Other);
+            let told = if hidden { Trouble::Damaged } else { trouble };
+            assert_eq!(after_damage.trouble(), Some(told), "damage, then {code}");
+
+            let after_full = StoreFaults::default();
+            after_full.note(&sqlite_failure(ffi::SQLITE_FULL));
+            after_full.note(&sqlite_failure(code));
+            assert_eq!(after_full.trouble(), Some(trouble), "full, then {code}");
+        }
+        let faults = StoreFaults::default();
+        faults.note(&sqlite_failure(ffi::SQLITE_ERROR));
+        assert_eq!(faults.trouble(), None, "no outage");
+    }
+
+    /// An outage is over once something was written and committed, not once
+    /// something was read; damage is over only when the caller says so. Each
+    /// opening again is counted.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[test]
+    fn an_outage_is_over_once_something_was_written() {
+        use rusqlite::ffi;
+        use sealed::Backend as _;
+        let store = SqliteStore::open_in_memory().unwrap();
+        let faults = store.faults().unwrap().clone();
+        let record = |value: Option<&[u8]>| {
+            let tx = crate::journal::Tx::begin(&store).unwrap();
+            if let Some(value) = value {
+                store.put_record(b"k", Some(value)).unwrap();
+            }
+            store.get_record(b"k").unwrap();
+            tx.commit().unwrap();
+        };
+        faults.note(&sqlite_failure(ffi::SQLITE_FULL));
+        record(None);
+        assert_eq!(faults.trouble(), Some(Trouble::Full), "only read");
+        record(Some(b"1"));
+        assert_eq!(faults.trouble(), None, "written");
+        faults.note(&sqlite_failure(ffi::SQLITE_CORRUPT));
+        record(Some(b"2"));
+        assert_eq!(faults.trouble(), Some(Trouble::Damaged), "written");
+        faults.damage_over();
+        assert_eq!(faults.trouble(), None);
+
+        for times in 0..3 {
+            assert_eq!(faults.reopened(), times);
+            faults.note_reopening(true, false);
+        }
+        faults.note_reopening(false, true);
+        assert_eq!(
+            (faults.reopened(), faults.trouble()),
+            (3, Some(Trouble::Moved))
+        );
+    }
+
     /// Each statement of the store's own that SQLite refuses is a storage
     /// error and noted, so no step over a message takes it for the message's.
     /// A table that is gone isn't an outage: only what the machine does is.
