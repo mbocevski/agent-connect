@@ -158,16 +158,17 @@ try {
   assert.match(await bob.made.again(), /has opened its node already/);
   // Nothing on the agent's handle but its call (and the bindings' own
   // memory handling), and nothing left on globalThis.
-  const names = new Set();
+  const keys = new Set();
   for (let o = bob.agentHandle; o !== Object.prototype; o = Object.getPrototypeOf(o)) {
     for (const key of Reflect.ownKeys(o)) {
-      names.add(String(key));
+      keys.add(key);
       const value = Reflect.get(o, key, bob.agentHandle);
       assert.ok(["function", "number"].includes(typeof value), `${String(key)} is a ${typeof value}`);
     }
   }
   assert.deepEqual(
-    [...names].filter((n) => !n.startsWith("__") && n !== "Symbol(Symbol.dispose)").sort(),
+    // Known by what it is: how it prints depends on the Node version.
+    [...keys].filter((k) => k !== Symbol.dispose && !String(k).startsWith("__")).map(String).sort(),
     ["call", "constructor", "free"],
   );
   assert.deepEqual(Reflect.ownKeys(globalThis).filter((k) => !before.has(k)), []);
