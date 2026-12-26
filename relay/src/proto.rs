@@ -26,6 +26,12 @@ pub const MAX_JOIN_CT: usize = 16 * 1024;
 /// The Welcome that brings a group to 50 members is about 90 KB, most of it
 /// the ratchet tree.
 pub const MAX_WELCOME_CT: usize = 256 * 1024;
+/// Largest `ct` of a `resync_request` envelope, in decoded bytes (32 KiB).
+/// The relay never looks into it (SPEC §8.3, "Re-sync requests").
+pub const MAX_RESYNC_CT: usize = 32 * 1024;
+/// What this relay takes beyond the frames every v0 relay does, as it says
+/// in `ready` (SPEC §8.2).
+pub const FEATURES: [&str; 1] = ["resync_request"];
 /// Largest `ct` of a commit that may use the storage reserve above the
 /// high-water mark (it adds nobody), in decoded bytes (128 KiB). An Update
 /// in a 50-member group whose tree is sparse sends a path secret to every
@@ -191,6 +197,9 @@ pub enum Kind {
     JoinRequest,
     /// A sealed knock addressed to a door's owner (ADR-006).
     Knock,
+    /// A member that is out of sync asks the group for a way back
+    /// (ADR-014).
+    ResyncRequest,
 }
 
 impl Kind {
@@ -236,7 +245,8 @@ pub struct Envelope {
     /// The door a `knock` is for; absent for every other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door_id: Option<String>,
-    /// Epoch for commit, proposal and application messages.
+    /// Epoch for commit, proposal and application messages, and the one a
+    /// `resync_request` names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
     /// 16 random bytes, base64url.
@@ -278,7 +288,7 @@ impl Envelope {
             return Err("malformed group_id");
         }
         match self.kind {
-            Kind::Commit | Kind::Proposal | Kind::Application => {
+            Kind::Commit | Kind::Proposal | Kind::Application | Kind::ResyncRequest => {
                 if self.group_id.is_none() {
                     return Err("group_id is required");
                 }
@@ -294,7 +304,7 @@ impl Envelope {
                     return Err("group_id is required");
                 }
                 if self.epoch.is_some() {
-                    return Err("epoch is only valid on commit, proposal and application");
+                    return Err("epoch is not valid on this kind");
                 }
                 if self.to.is_empty() || self.to.len() > MAX_WELCOME_RECIPIENTS {
                     return Err("welcome_wrapped needs 1..=50 recipients");
@@ -310,7 +320,7 @@ impl Envelope {
                     return Err("a join_request has no group_id");
                 }
                 if self.epoch.is_some() {
-                    return Err("epoch is only valid on commit, proposal and application");
+                    return Err("epoch is not valid on this kind");
                 }
                 if self.to.len() > MAX_WELCOME_RECIPIENTS {
                     return Err("join_request takes at most 50 recipients");
@@ -458,6 +468,10 @@ pub enum ServerFrame {
     Ready {
         /// The authenticated mailbox.
         mailbox_id: String,
+        /// What the relay takes beyond the frames every v0 relay does:
+        /// [`FEATURES`]. Absent from an older relay.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     /// A queued envelope.
     #[serde(rename = "deliver")]
@@ -551,6 +565,7 @@ fn ct_cap(kind: Kind) -> Option<(usize, &'static str)> {
         Kind::Knock => Some((MAX_KNOCK_CT, "knock ct exceeds 16 KiB")),
         Kind::JoinRequest => Some((MAX_JOIN_CT, "join_request ct exceeds 16 KiB")),
         Kind::WelcomeWrapped => Some((MAX_WELCOME_CT, "welcome_wrapped ct exceeds 256 KiB")),
+        Kind::ResyncRequest => Some((MAX_RESYNC_CT, "resync_request ct exceeds 32 KiB")),
         Kind::Commit | Kind::Proposal | Kind::Application => None,
     }
 }
@@ -802,16 +817,10 @@ mod tests {
         }
         let mut welcome = env(Kind::WelcomeWrapped);
         welcome.to = vec![someone.clone()];
-        assert_eq!(
-            welcome.validate(),
-            Err("epoch is only valid on commit, proposal and application")
-        );
+        assert_eq!(welcome.validate(), Err("epoch is not valid on this kind"));
         let mut e = join();
         e.epoch = Some(0);
-        assert_eq!(
-            e.validate(),
-            Err("epoch is only valid on commit, proposal and application")
-        );
+        assert_eq!(e.validate(), Err("epoch is not valid on this kind"));
         let mut e = join();
         e.group_id = Some(id16(1));
         assert_eq!(e.validate(), Err("a join_request has no group_id"));
@@ -1043,6 +1052,7 @@ mod tests {
     fn server_frames_serialise_as_specified() {
         let f = ServerFrame::Ready {
             mailbox_id: "m".into(),
+            features: vec![],
         };
         assert_eq!(f.to_json(), r#"{"t":"ready","mailbox_id":"m"}"#);
         assert_eq!(ServerFrame::Drained.to_json(), r#"{"t":"drained"}"#);

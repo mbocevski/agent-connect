@@ -26,7 +26,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::auth::{random_bytes, verify_ws_auth};
 use crate::conn::{ConnCtx, Rx, SourceKey, SourceSlot, ws_wire_len};
-use crate::proto::{ClientFrame, ErrorCode, ServerFrame, b64_encode, parse_client_frame};
+use crate::proto::{ClientFrame, ErrorCode, FEATURES, ServerFrame, b64_encode, parse_client_frame};
 use crate::relay::{ConnRefusal, Eviction, Relay, RelayError, Timeout, WsOpenGuard};
 use crate::store::{DEFAULT_FRAME_MAX, Store};
 use crate::timer::Timer;
@@ -944,6 +944,7 @@ async fn session<S: Store>(
     conn.active();
     let ready = ServerFrame::Ready {
         mailbox_id: mailbox,
+        features: FEATURES.map(str::to_owned).to_vec(),
     };
     if conn.send_frame(&ready).await
         && conn.flush(&registration).await

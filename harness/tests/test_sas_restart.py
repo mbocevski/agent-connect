@@ -139,6 +139,7 @@ async def test_what_ended_the_commitment_meanwhile_counts_first(
     queue = Queue(a)
     a.proxy.heal()
     await advance_until(advance, 1, lambda: queue.ended)
+    await a.connected()  # signed in: the step below is longer than a sign-in may take
     await advance(APP_HOLD_SECS / 2)
     assert a.outbox_queued > 0
     assert not queue.sent, "the run's messages wait for the relay's queue"

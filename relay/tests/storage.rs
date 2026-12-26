@@ -65,6 +65,7 @@ impl<'a> Send<'a> {
             to: &self.to,
             msg: m,
             ct_bytes: m.json.len(),
+            over_limit: false,
         };
         s.deliver_group(&send, limits, now).await.unwrap()
     }

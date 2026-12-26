@@ -85,7 +85,7 @@
       "suites": ["rust", "python"]
     },
     "relay-frames.json": {
-      "description": "Envelope-less client frames of the relay protocol, SPEC section 8.2: group.delete frames the relay parses, with the msg_id its reply echoes, and malformed ones it refuses. Parsed by the relay (relay/tests/frame_vectors.rs).",
+      "description": "Frames of the relay protocol, SPEC sections 7.1 and 8.2: group.delete and resync_request frames the relay parses, with the msg_id its reply echoes, and malformed ones it refuses, and the relay's ready frame without and with features. Parsed and written by the relay (relay/tests/frame_vectors.rs); the runtime's client signs in with both ready frames (runtime/src/relay/tests.rs).",
       "suites": ["rust"]
     },
     "runtime-bare.json": {

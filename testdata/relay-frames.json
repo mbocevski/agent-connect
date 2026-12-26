@@ -1,5 +1,5 @@
 {
-  "description": "Client frames of the relay protocol (SPEC section 8.2) that carry no envelope, starting with group.delete: frames the relay accepts, with the msg_id its reply echoes, and frames it refuses before handling them.",
+  "description": "Frames of the relay protocol (SPEC section 8.2). group_delete: client frames that carry no envelope, with the msg_id the reply echoes, and ones the relay refuses before handling them. resync_request: the envelope of a request for a way back (section 7.1), whose ct is opaque to the relay. ready: the relay's answer at sign-in, from a relay without and with features.",
   "group_delete": {
     "valid": [
       {
@@ -47,5 +47,189 @@
         "code": "bad_request"
       }
     ]
+  },
+  "resync_request": {
+    "valid": [
+      {
+        "name": "a request",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": 7,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl"
+          }
+        },
+        "correlation": "EBESExQVFhcYGRobHB0eHw"
+      },
+      {
+        "name": "epoch 0",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": 0,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl"
+          }
+        },
+        "correlation": "EBESExQVFhcYGRobHB0eHw"
+      }
+    ],
+    "invalid": [
+      {
+        "name": "no group_id",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "epoch": 7,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl"
+          }
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "no epoch",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl"
+          }
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "a negative epoch",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": -1,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl"
+          }
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "no ct",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": 7,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw"
+          }
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "ct isn't base64url",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": 7,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl=="
+          }
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "with recipients",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": 7,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl",
+            "to": [
+              "QEFCQ0RFRkdISUpLTE1OTw"
+            ]
+          }
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "with routing",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": 7,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl",
+            "routing": {
+              "add": [],
+              "remove": []
+            }
+          }
+        },
+        "code": "bad_request"
+      },
+      {
+        "name": "with a door_id",
+        "frame": {
+          "t": "send",
+          "env": {
+            "v": 0,
+            "kind": "resync_request",
+            "group_id": "AAECAwQFBgcICQoLDA0ODw",
+            "epoch": 7,
+            "msg_id": "EBESExQVFhcYGRobHB0eHw",
+            "sender": "QEFCQ0RFRkdISUpLTE1OTw",
+            "ct": "b3BhcXVl",
+            "door_id": "AAECAwQFBgcICQoLDA0ODw"
+          }
+        },
+        "code": "bad_request"
+      }
+    ]
+  },
+  "ready": {
+    "without_features": {
+      "t": "ready",
+      "mailbox_id": "QEFCQ0RFRkdISUpLTE1OTw"
+    },
+    "with_features": {
+      "t": "ready",
+      "mailbox_id": "QEFCQ0RFRkdISUpLTE1OTw",
+      "features": [
+        "resync_request"
+      ]
+    }
   }
 }

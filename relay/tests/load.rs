@@ -189,6 +189,7 @@ async fn put(
         to: &[],
         msg: m,
         ct_bytes: m.json.len(),
+        over_limit: false,
     };
     let o = s.deliver_group(&send, limits, now).await.unwrap();
     assert!(

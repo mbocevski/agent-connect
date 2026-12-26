@@ -394,12 +394,13 @@ enum Mark {
 /// The checks every new message goes through before anything is written:
 /// the storage high-water mark, then the sender's budget, in all and for
 /// the message's group. `charged` is the sender the payload is charged to
-/// (`''` for none).
+/// (`''` for none), and `budget` how much it may have stored in all.
 async fn admit(
     tx: &mut SqliteConnection,
     charged: &str,
     group_id: &str,
     size: u64,
+    budget: u64,
     mark: Mark,
     limits: &Limits,
 ) -> StoreResult<Result<(), Refusal>> {
@@ -430,12 +431,22 @@ async fn admit(
         None,
     )
     .await?;
-    if total.saturating_add(size) > limits.sender_max_bytes
+    if total.saturating_add(size) > budget
         || in_group.saturating_add(size) > share(limits.sender_max_bytes)
     {
         return Ok(Err(Refusal::OverBudget));
     }
     Ok(Ok(()))
+}
+
+/// What the sender may have stored in all with this message. Re-sync requests
+/// take it only to half of its budget, so that they leave the rest to
+/// commits.
+fn budget_of(send: &GroupSend<'_>, limits: &Limits) -> u64 {
+    match send.kind {
+        Kind::ResyncRequest => share(limits.sender_max_bytes),
+        _ => limits.sender_max_bytes,
+    }
 }
 
 /// Why [`admit`] refused a message.
@@ -464,6 +475,30 @@ async fn record_activity(
 struct MarkerInfo<'a> {
     group_id: &'a str,
     epoch: u64,
+}
+
+/// What a fan-out does about a recipient without room for its copy.
+enum NoRoom<'a> {
+    /// Nobody gets one: the send is refused.
+    Refuse,
+    /// It misses it, and is told once per episode.
+    Mark(MarkerInfo<'a>),
+    /// It misses it, and overflow episodes are left as they are: a
+    /// `resync_request` comes again (SPEC §8.3).
+    Drop,
+}
+
+impl<'a> NoRoom<'a> {
+    fn of(send: &GroupSend<'a>) -> Self {
+        match send.kind {
+            Kind::WelcomeWrapped => NoRoom::Refuse,
+            Kind::ResyncRequest => NoRoom::Drop,
+            _ => NoRoom::Mark(MarkerInfo {
+                group_id: send.group_id,
+                epoch: send.epoch,
+            }),
+        }
+    }
 }
 
 /// Recipients of a fan-out, split by what happened.
@@ -634,17 +669,18 @@ enum Place {
 /// Queue a message for each recipient, storing its payload once, and
 /// record its idempotency key.
 ///
-/// With a `marker`, a recipient without room is skipped and gets one
+/// With [`NoRoom::Mark`], a recipient without room is skipped and gets one
 /// overflow marker per episode of that (mailbox, part, group), while the
-/// part has [`MARKER_RESERVE`] left above its cap. Without one, a recipient
-/// without room aborts before anything is written and `None` is returned.
+/// part has [`MARKER_RESERVE`] left above its cap. With [`NoRoom::Refuse`],
+/// one without room aborts before anything is written and `None` is
+/// returned.
 async fn enqueue_all(
     tx: &mut SqliteConnection,
     recipients: &[Recipient],
     out: &Outgoing<'_>,
     limits: &Limits,
     now_ms: u64,
-    marker: Option<&MarkerInfo<'_>>,
+    no_room: &NoRoom<'_>,
 ) -> StoreResult<Option<Fanout>> {
     let msg = out.msg;
     let size = len_of(&msg.json);
@@ -655,11 +691,11 @@ async fn enqueue_all(
         let place = if has_room(tx, r, *bucket, out.group_id, size, limits).await? {
             Place::Part
         } else if out.handshake
-            && marker.is_some()
+            && matches!(no_room, NoRoom::Mark(_))
             && has_reserve_room(tx, r, out.group_id, out.charged, size, limits).await?
         {
             Place::Reserve
-        } else if marker.is_none() {
+        } else if matches!(no_room, NoRoom::Refuse) {
             return Ok(None);
         } else {
             Place::Dropped
@@ -689,7 +725,7 @@ async fn enqueue_all(
         .await?;
         let flagged = episode.is_some();
         if place != Place::Dropped {
-            if place == Place::Part && flagged {
+            if place == Place::Part && flagged && !matches!(no_room, NoRoom::Drop) {
                 // The group's share has room again: the episode is over.
                 sqlx::query(
                     "DELETE FROM overflow WHERE mailbox = ? AND bucket = ? AND group_id = ?",
@@ -726,7 +762,7 @@ async fn enqueue_all(
                 charge_reserve(tx, r, out.group_id, out.charged, i64_of(size)).await?;
             }
             fanout.delivered.push(r.clone());
-        } else if let Some(info) = marker {
+        } else if let NoRoom::Mark(info) = no_room {
             // A new episode gets its marker; one that reported only
             // application messages gets a second when it loses a
             // handshake message.
@@ -904,6 +940,18 @@ async fn confirm(tx: &mut SqliteConnection, group_id: &str, mailbox: &str) -> St
     Ok(())
 }
 
+/// True if the relay takes this kind of message for its epoch while the
+/// group is at `current` (SPEC §8.3).
+fn epoch_ok(send: &GroupSend<'_>, current: u64) -> bool {
+    match send.kind {
+        Kind::Commit | Kind::Proposal => send.epoch == current,
+        Kind::Application => send.epoch == current || current.checked_sub(1) == Some(send.epoch),
+        // Only an instance that missed a commit has anything to ask.
+        Kind::ResyncRequest => send.epoch < current,
+        Kind::WelcomeWrapped | Kind::JoinRequest | Kind::Knock => true,
+    }
+}
+
 /// True if a commit would take the group past its size limit.
 fn too_big(send: &GroupSend<'_>, members: &BTreeMap<String, bool>, limits: &Limits) -> bool {
     let mut next: BTreeSet<&str> = members.keys().map(String::as_str).collect();
@@ -946,7 +994,7 @@ fn recipients_of(send: &GroupSend<'_>, members: &BTreeMap<String, bool>) -> Vec<
             .iter()
             .map(|(m, c)| (m.clone(), bucket(*c)))
             .collect(),
-        Kind::Proposal | Kind::Application => members
+        Kind::Proposal | Kind::Application | Kind::ResyncRequest => members
             .iter()
             .filter(|(m, _)| m.as_str() != send.sender)
             .map(|(m, c)| (m.clone(), bucket(*c)))
@@ -1370,17 +1418,13 @@ impl Store for SqliteStore {
         if !members.contains_key(send.sender) {
             return Ok(GroupOutcome::NotMember);
         }
-        let epoch_ok = match send.kind {
-            Kind::Commit | Kind::Proposal => send.epoch == current,
-            Kind::Application => {
-                send.epoch == current || current.checked_sub(1) == Some(send.epoch)
-            }
-            Kind::WelcomeWrapped | Kind::JoinRequest | Kind::Knock => true,
-        };
-        if !epoch_ok {
+        if !epoch_ok(send, current) {
             return Ok(GroupOutcome::EpochConflict {
                 current_epoch: current,
             });
+        }
+        if send.over_limit {
+            return Ok(GroupOutcome::OverLimit);
         }
         let ttl = u64::try_from(limits.message_ttl.as_millis()).unwrap_or(u64::MAX);
         let due_until = i64_of(now_ms.saturating_add(ttl));
@@ -1402,6 +1446,7 @@ impl Store for SqliteStore {
             send.sender,
             send.group_id,
             size,
+            budget_of(send, limits),
             mark_of(send),
             limits,
         )
@@ -1421,10 +1466,7 @@ impl Store for SqliteStore {
         let recipients = recipients_of(send, &members);
         // A Welcome is all or nothing, like a direct send: a dropped one
         // can't be made up for by its recipient, and its sender retries.
-        let marker = (send.kind != Kind::WelcomeWrapped).then_some(MarkerInfo {
-            group_id: send.group_id,
-            epoch: send.epoch,
-        });
+        let no_room = NoRoom::of(send);
         let out = Outgoing {
             msg: send.msg,
             group_id: send.group_id,
@@ -1432,7 +1474,7 @@ impl Store for SqliteStore {
             handshake: send.kind.is_handshake(),
         };
         let Some(fanout) =
-            enqueue_all(&mut tx, &recipients, &out, limits, now_ms, marker.as_ref()).await?
+            enqueue_all(&mut tx, &recipients, &out, limits, now_ms, &no_room).await?
         else {
             return Ok(GroupOutcome::QueueFull);
         };
@@ -1485,6 +1527,7 @@ impl Store for SqliteStore {
             charged,
             "",
             len_of(&msg.json),
+            limits.sender_max_bytes,
             Mark::Ordinary,
             limits,
         )
@@ -1501,7 +1544,7 @@ impl Store for SqliteStore {
             charged,
             handshake: false,
         };
-        if enqueue_all(&mut tx, &recipients, &out, limits, now_ms, None)
+        if enqueue_all(&mut tx, &recipients, &out, limits, now_ms, &NoRoom::Refuse)
             .await?
             .is_none()
         {

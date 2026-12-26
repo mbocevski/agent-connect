@@ -1,9 +1,9 @@
-//! Contract vector `testdata/relay-frames.json`: the envelope-less client
-//! frames the relay parses, the `msg_id` its reply to each echoes, and the
-//! malformed ones it refuses (SPEC §8.2).
+//! Contract vector `testdata/relay-frames.json`: client frames the relay
+//! parses, the `msg_id` its reply to each echoes, the malformed ones it
+//! refuses, and its `ready` frame (SPEC §7.1, §8.2).
 
 use agentconnect_relay::DEFAULT_FRAME_MAX;
-use agentconnect_relay::proto::parse_client_frame;
+use agentconnect_relay::proto::{FEATURES, ServerFrame, parse_client_frame};
 use serde_json::Value;
 
 fn vectors() -> Value {
@@ -13,8 +13,33 @@ fn vectors() -> Value {
 
 #[test]
 fn group_delete_frames_parse_as_the_vectors_say() {
-    let v = vectors();
-    let cases = &v["group_delete"];
+    parse_as_the_vectors_say(&vectors()["group_delete"]);
+}
+
+#[test]
+fn resync_request_frames_parse_as_the_vectors_say() {
+    parse_as_the_vectors_say(&vectors()["resync_request"]);
+}
+
+/// The relay writes the frame with features; one from an older relay reads
+/// as having none.
+#[test]
+fn ready_frames_are_as_the_vectors_say() {
+    let v = &vectors()["ready"];
+    let ready = |features| ServerFrame::Ready {
+        mailbox_id: v["with_features"]["mailbox_id"].as_str().unwrap().into(),
+        features,
+    };
+    let written = ready(FEATURES.map(str::to_owned).to_vec()).to_json();
+    assert_eq!(
+        serde_json::from_str::<Value>(&written).unwrap(),
+        v["with_features"]
+    );
+    let old: ServerFrame = serde_json::from_value(v["without_features"].clone()).unwrap();
+    assert_eq!(old, ready(vec![]));
+}
+
+fn parse_as_the_vectors_say(cases: &Value) {
     for case in cases["valid"].as_array().unwrap() {
         let frame = parse_client_frame(&case["frame"].to_string(), DEFAULT_FRAME_MAX)
             .unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));

@@ -911,10 +911,12 @@ isn't 16 bytes.
 ```text
 Envelope = {
   "v": 0,
-  "kind": "commit" | "proposal" | "application" | "welcome_wrapped" | "join_request" | "knock",
+  "kind": "commit" | "proposal" | "application" | "welcome_wrapped" | "join_request" | "knock"
+          | "resync_request",
   "group_id": "...",           // absent for join_request and knock
   "door_id": "...",            // knock only (§6.6)
-  "epoch": <u64>,              // commit, proposal, application; equals the MLS PrivateMessage epoch
+  "epoch": <u64>,              // commit, proposal, application; equals the MLS PrivateMessage epoch.
+                               // resync_request: the epoch the request names
   "msg_id": "<16 random bytes>",
   "sender": "<mailbox_id>",
   "to": ["<mailbox_id>"],      // welcome_wrapped and join_request only
@@ -922,10 +924,18 @@ Envelope = {
     "add": ["<mailbox_id>"],
     "remove": ["<mailbox_id>"]
   },
-  "ct": "<b64url MLS message, WrappedWelcome, JoinRequest JSON or SealedKnock>"
+  "ct": "<b64url MLS message, WrappedWelcome, JoinRequest JSON, SealedKnock or re-sync request>"
 }
 ```
 
+- A `resync_request` envelope is `{v: 0, kind: "resync_request", group_id,
+  epoch, msg_id, sender, ct}`: a member that is out of sync asks the group
+  for a way back in. `to` and `routing` MUST be absent, and its `ct` is at
+  most 32 KiB once decoded. The relay MUST NOT read anything from that `ct`.
+  §8.3, "Re-sync requests", has the relay's rules. No receiver acts on one
+  yet. One that doesn't know the kind drops it and raises
+  `relay_misbehaviour` (`malformed_envelope`), at most once per group and
+  epoch, although the relay did nothing wrong.
 - A `knock` envelope is `{v: 0, kind: "knock", door_id, msg_id, sender,
   ct}`: `group_id`, `epoch`, `to` and `routing` MUST be absent, and its `ct`
   is a `SealedKnock` (§6.6.2) of at most 16 KiB once decoded. No other kind
@@ -999,11 +1009,12 @@ Envelope = {
   messages, so neither its record nor its journal entry can take a
   member's key.
 - The relay MUST refuse (`bad_request`) an envelope that carries a field
-  its kind doesn't have above: `to` on `commit`, `proposal` or
-  `application`, `epoch` on `welcome_wrapped` or `join_request`, `group_id`
-  on `join_request`. A `join_request`'s `to`, if present, holds at most 50
-  mailbox ids; it is only checked for that shape, and never used for
-  routing: the relay delivers a join request to the invite's inviter.
+  its kind doesn't have above: `to` on `commit`, `proposal`,
+  `application` or `resync_request`, `epoch` on `welcome_wrapped` or
+  `join_request`, `group_id` on `join_request`. A `join_request`'s `to`, if
+  present, holds at most 50 mailbox ids; it is only checked for that shape,
+  and never used for routing: the relay delivers a join request to the
+  invite's inviter.
 - A receiver MUST drop, before any MLS processing, an envelope whose fields
   don't have the types above (for example an `epoch` that isn't an
   integer, a `sender` that isn't a mailbox id's shape, `routing` that
@@ -1416,7 +1427,14 @@ and for `POST /v0/doors`, `owner_mailbox` MUST equal it (else
 1. **Authentication**
    - The server sends `{"t": "challenge", "nonce": "<32 B>"}`.
    - The client replies `{"t": "auth", "sig_key": "<SK.pub>", "sig": Ed25519(SK, "agentconnect/v0/relay-auth" || nonce || relay_host)}`.
-   - The server derives the `mailbox_id` and replies `{"t": "ready", "mailbox_id": "..."}`.
+   - The server derives the `mailbox_id` and replies `{"t": "ready", "mailbox_id": "...", "features": ["..."]}`.
+     `features` names what the relay takes beyond the rest of this section:
+     `resync_request` for the envelope of that kind (§8.3). A relay without
+     any MAY leave the field out, and an older one does. A client MUST ignore
+     names it doesn't know, and MUST NOT rely on a feature that this
+     connection's `ready` doesn't name: a relay refuses a kind it doesn't know
+     with a `bad_request` that carries no `msg_id`, which a client can't match
+     to what it sent.
    - The nonce is exactly 32 bytes. A client MUST refuse to sign, and a
      server MUST refuse to verify, a challenge with a nonce of any other
      length: `relay_host` is not delimited, so a longer nonce ending in
@@ -1628,6 +1646,34 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   epoch is stale and gets `epoch_conflict`; the sender resends it after
   catching up.
 
+- **Re-sync requests** (`resync_request`, §7.1): fanned out to every member
+  except the sender, other instances of its identity included. The relay
+  refuses one with the first of these that applies:
+  - `too_large` for a `ct` over 32 KiB once decoded;
+  - `unknown_group`, or `not_member` for a sender that isn't in the member
+    set, which tells a removed instance that it needs an invite;
+  - `epoch_conflict{current_epoch}` unless `env.epoch < current_epoch`: an
+    instance that is in the current epoch missed no commit;
+  - `quota_exceeded` past 10 requests in an hour or 40 in 24 hours from one
+    mailbox in one group. Only accepted requests count, and a repeat of an
+    accepted `msg_id` is `accepted` as for any send. The code isn't
+    `rate_limited`, for which a client pauses its sends in every group
+    (§8.4). The counts are in memory only;
+  - `storage_full` or `over_budget`, as for an application message.
+
+  A request MUST NOT take the room a commit may need: it uses neither the
+  handshake reserve nor the storage reserve ("Limits" below), and is refused
+  (`over_budget`) if it would take what its sender has stored past half of the
+  sender's budget. A member whose
+  queue can't take it misses it, without a `queue_overflow` marker, and an
+  overflow episode goes on as if there had been no request: a request is sent
+  again, so nothing is lost. The relay learns that this mailbox asks for a
+  way back in, when, for which epoch, and the size of the request.
+
+  The commit and the Welcome that answer one need no rule of their own: a
+  commit whose `routing` removes and adds the same mailbox leaves it a member
+  that is due one Welcome.
+
 - **Welcome** (`welcome_wrapped`): the envelope MUST carry `group_id` and
   1 to 50 `to` mailboxes, and the sender MUST be a member of that group
   (`unknown_group` / `not_member` otherwise). Its `ct` is at most 256 KiB
@@ -1756,9 +1802,9 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
 
 - **Idle groups:** the relay MAY delete a group's state (its epoch and its
   members) once the group is **idle**: for 30 days by default, no
-  `commit`, `proposal`, `application` or `welcome_wrapped` for it was
-  accepted. The relay MUST NOT delete a group while any of its member
-  mailboxes is connected, and MUST NOT delete one sooner than the idle
+  `commit`, `proposal`, `application`, `welcome_wrapped` or
+  `resync_request` for it was accepted. The relay MUST NOT delete a group
+  while any of its member mailboxes is connected, and MUST NOT delete one sooner than the idle
   period after the last accepted send, so a relay that records the time
   coarsely waits that much longer (the reference relay records it to
   within an hour, in the same transaction as the send). The idle period
@@ -1822,6 +1868,7 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     half of it, and one committer at most a quarter, over all the groups it
     shares with the mailbox.
   - Per-mailbox send rate: 50 messages per second
+  - Re-sync requests: 10 an hour and 40 in 24 hours per mailbox and group
   - New groups: 100 per mailbox per 24 hours, 500 per creation key per
     idle period, 100,000 held in all
   - Invites (§4.2): 50 open per mailbox, 500 rows held per creation key,
@@ -1957,7 +2004,9 @@ Mapping of the cases above:
 | `knock` over the per-(door, sender) or per-sender limit (§8.3) | `rate_limited` |
 | `POST /v0/doors` with 4 doors already open for the mailbox | `quota_exceeded` (HTTP 429) |
 | `POST /v0/doors` with a registered (or closed) `door_id`, or an `expires_at` that is past or more than 7 days away | `bad_request` |
-| `knock` or `join_request` whose decoded `ct` is over 16 KiB; `welcome_wrapped` whose decoded `ct` is over 256 KiB | `too_large` |
+| `knock` or `join_request` whose decoded `ct` is over 16 KiB; `resync_request` whose decoded `ct` is over 32 KiB; `welcome_wrapped` whose decoded `ct` is over 256 KiB | `too_large` |
+| `resync_request` for the group's current epoch or a later one | `epoch_conflict` |
+| `resync_request` past the per-mailbox limits (§8.3) | `quota_exceeded` |
 | `knock` envelope inside `send` or `join`; a frame and envelope `door_id` that differ | `bad_request` |
 | Commit that would take a group above 50 instances | `quota_exceeded` |
 | `join` while the inviter's queue is full; a Welcome a recipient's queue can't take | `quota_exceeded` |

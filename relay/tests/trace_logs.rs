@@ -79,6 +79,13 @@ async fn trace_logs_carry_no_ct_and_no_client_address() {
     let mut env = a.envelope("application", &gid, 1);
     env["ct"] = json!(b64_encode(marker.as_bytes()));
     assert_eq!(a.send(&env).await["t"], "accepted");
+    // A re-sync request: one forwarded, one refused for its epoch.
+    let mut resync = a.envelope("resync_request", &gid, 0);
+    resync["ct"] = json!(b64_encode(marker.as_bytes()));
+    assert_eq!(a.send(&resync).await["t"], "accepted");
+    let mut resync = a.envelope("resync_request", &gid, 1);
+    resync["ct"] = json!(b64_encode(marker.as_bytes()));
+    assert_eq!(a.send(&resync).await["code"], "epoch_conflict");
     let r = a.request(&json!({"t": "nonsense", "ct": marker})).await;
     assert_eq!(r["t"], "error");
     // A plain HTTP request too.

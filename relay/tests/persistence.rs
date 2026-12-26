@@ -64,6 +64,7 @@ async fn state_survives_a_restart_and_migrations_are_idempotent() {
             to: &[],
             msg: &message("m1"),
             ct_bytes: 0,
+            over_limit: false,
         };
         assert!(matches!(
             s.deliver_group(&send, &limits, NOW).await.unwrap(),
@@ -229,6 +230,7 @@ async fn ack_removes_only_the_acknowledged_mailbox_copy() {
         to: &[],
         msg: &message("c1"),
         ct_bytes: 0,
+        over_limit: false,
     };
     s.deliver_group(&add, &limits, NOW).await.unwrap();
     assert!(s.ack(A, "c1").await.unwrap());
@@ -243,6 +245,7 @@ async fn ack_removes_only_the_acknowledged_mailbox_copy() {
         to: &to,
         msg: &m,
         ct_bytes: 0,
+        over_limit: false,
     };
     s.deliver_group(&send, &limits, NOW).await.unwrap();
     assert!(s.ack(C, "w1").await.unwrap());
@@ -381,6 +384,7 @@ async fn idle_groups_are_listed_by_last_use_and_deleted_only_while_idle() {
         to: &[],
         msg: &commit,
         ct_bytes: 0,
+        over_limit: false,
     };
     s.deliver_group(&send, &limits, NOW).await.unwrap();
     used(&s, &gid(2), "a2", NOW + 10 * DAY).await;
@@ -438,6 +442,7 @@ async fn idle_groups_are_listed_by_last_use_and_deleted_only_while_idle() {
         to: &[],
         msg: &app,
         ct_bytes: 0,
+        over_limit: false,
     };
     assert!(
         s.delete_group(&gid(0), DeleteWhen::IdleSince(cutoff))
@@ -472,6 +477,7 @@ async fn used(s: &SqliteStore, group_id: &str, msg_id: &str, at: u64) {
         to: &[],
         msg: &m,
         ct_bytes: 0,
+        over_limit: false,
     };
     let out = s
         .deliver_group(&send, &Limits::default(), at)
