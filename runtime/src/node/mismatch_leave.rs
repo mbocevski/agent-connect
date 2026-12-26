@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::group::{Group, MessageKind, peek_header};
+use agentconnect_core::journal::JournalEntry;
 use agentconnect_core::{Client, ErrorKind, SqliteStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -374,7 +375,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .unwrap_or_else(PoisonError::into_inner);
         catch_unwind(AssertUnwindSafe(|| {
             let entries = client.journal_pending()?;
-            if entries.iter().any(|e| e.welcome && e.group_id == gid) {
+            let joins = |e: &JournalEntry| e.welcome && e.group_id == gid;
+            if entries.iter().any(|e| joins(e) || e.is_damaged()) {
                 return Ok(Left::JoinedAgain);
             }
             match client.load_group(&gid)? {

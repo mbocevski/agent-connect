@@ -87,6 +87,28 @@ async fn a_knocks_welcome_entry_waits_for_the_knocker() {
     node.finish_entry(&entry, step).await.unwrap();
 }
 
+/// A copy of this instance's own commit changed nothing, so nothing is lost if
+/// its entry's context can't be read, and the human hears of nothing.
+#[tokio::test]
+async fn an_own_echo_without_its_context_is_dropped_untold() {
+    let (_dir, node, group) = node();
+    let gid = agentconnect_core::encoding::b64_decode(&group, "group_id").unwrap();
+    let events = || {
+        let told = node.tx(|tx| tx.query("SELECT type FROM events", &[]));
+        told.unwrap().len()
+    };
+    let before = events();
+    let echo = JournalEntry {
+        event: Some(Event::OwnEcho),
+        ..application(&gid)
+    };
+    node.finish_entry(&echo, Step::Drop).await.unwrap();
+    assert_eq!(events(), before);
+    let lost = application(&gid);
+    node.finish_entry(&lost, Step::Drop).await.unwrap();
+    assert_eq!(events(), before + 1);
+}
+
 /// A replayed join as the knocker is given it: the envelope, the knock,
 /// the group and the sender.
 type Join = (Value, String, Vec<u8>, String);

@@ -132,10 +132,19 @@ impl World {
     }
 
     fn message(&mut self, msg_id: &str) -> Value {
+        self.message_saying(msg_id, msg_id)
+    }
+
+    /// A message whose journal entry takes several pages of the core's file.
+    fn long_message(&mut self, msg_id: &str) -> Value {
+        self.message_saying(msg_id, &"long ".repeat(4000))
+    }
+
+    fn message_saying(&mut self, msg_id: &str, text: &str) -> Value {
         let instance = self.ann.client.instance();
         let inner = json!({"v": 0, "seq": 1, "sender": instance.identity(),
             "instance_id": instance.cert().instance_id_hex(), "to": ["*"], "hop": 0,
-            "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": msg_id}]}});
+            "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": text}]}});
         let epoch = self.ann.group.epoch();
         let ct = self
             .ann
@@ -1109,3 +1118,15 @@ fn a_replayed_commit_outlasts_each_damaged_page_of_the_core(pages: Pages, enough
     outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
 }
 shared_out!(a_replayed_commit_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed);
+
+/// A long entry's later pages read as zeros when they are damaged, without an
+/// error: the step waits for them then, and isn't taken for a damaged one, which
+/// would be told as lost.
+fn a_replayed_long_message_outlasts_each_damaged_page_of_the_core(
+    pages: Pages,
+    enough: usize,
+) -> usize {
+    let make = World::long_message;
+    outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
+}
+shared_out!(a_replayed_long_message_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed);

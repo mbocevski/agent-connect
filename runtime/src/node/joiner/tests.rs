@@ -3021,8 +3021,59 @@ async fn a_refused_join_that_waits_for_the_database_doesnt_stop_the_start() {
     assert!(!w.node.outage_waits());
 }
 
+/// Recording a refused join fails, and not for the database: the entries are
+/// read all the same, or every message would wait for them.
+#[tokio::test]
+async fn a_refused_join_that_fails_doesnt_keep_the_entries_from_being_read() {
+    let w = world();
+    let (_ann, _again, env) = refused(&w).await;
+    let points = w.node.failpoints_for_tests();
+    let fails = crate::platform::Action::Error;
+    points.arm("welcome.after_core", fails, 1).unwrap();
+    w.node.route_env(&env).await.unwrap_err();
+    w.node
+        .entries_unread(super::super::inbound::storage("unread"));
+    assert!(w.node.outage_waits());
+    let fails = crate::platform::Action::Error;
+    points.arm("welcome.after_consume", fails, 1).unwrap();
+    w.node.replay().await.unwrap_err();
+    assert!(!w.node.outage_waits());
+}
+
+/// The entry of a refused join doesn't decode, so its leave is lost: the human
+/// hears of it once, and the start goes on.
+#[tokio::test]
+async fn a_refused_join_whose_entry_is_damaged_is_told() {
+    let w = world();
+    let (_ann, _again, env) = refused(&w).await;
+    w.node
+        .failpoints_for_tests()
+        .arm("welcome.after_core", crate::platform::Action::Error, 1)
+        .unwrap();
+    w.node.route_env(&env).await.unwrap_err();
+    let key = w.node.keys().get(crate::data_dir::DB_KEY).unwrap();
+    let core = agentconnect_core::provider::open_keyed(
+        &w.dir.path().join(crate::data_dir::MLS_DB),
+        &agentconnect_core::DbKey::from_bytes(&key.unwrap()).unwrap(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    let damage = "UPDATE agentconnect_journal SET result = X'00' WHERE result IS NOT NULL";
+    assert_eq!(core.execute(damage, ()).unwrap(), 1);
+    let groups = || w.node.tx(|tx| crate::store::groups::all(tx)).unwrap();
+    let before = groups();
+    for _ in 0..2 {
+        w.node.replay().await.unwrap();
+        assert_eq!(w.node.journal_pending().unwrap(), []);
+    }
+    assert_eq!(groups(), before);
+    let sql = "SELECT 1 FROM events WHERE type = 'message_failed'";
+    let told = w.node.tx(|tx| tx.query(sql, &[])).unwrap();
+    assert_eq!(told.len(), 1);
+}
+
 /// A kept leave whose context this runtime didn't write is dropped, and
-/// doesn't stop the start.
+/// doesn't stop the start. The human hears of it once.
 #[tokio::test]
 async fn a_kept_leave_without_its_context_is_dropped() {
     let w = world();
@@ -3052,6 +3103,10 @@ async fn a_kept_leave_without_its_context_is_dropped() {
     w.node.replay().await.unwrap();
     assert_eq!(kept_leaves(&w.node).len(), 0);
     assert_eq!(frames(&w.node), []);
+    w.node.replay().await.unwrap();
+    let sql = "SELECT 1 FROM events WHERE type = 'message_failed'";
+    let told = w.node.tx(|tx| tx.query(sql, &[])).unwrap();
+    assert_eq!(told.len(), 1);
 }
 
 /// No leave for a group the node is a working member of, whichever group the

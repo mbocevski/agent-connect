@@ -124,8 +124,24 @@ pub struct JournalEntry {
     pub welcome: bool,
     /// The caller's context bytes, as given.
     pub context: Vec<u8>,
-    /// The event; `None` for a Welcome.
+    /// The event; `None` for a Welcome, and for an entry that is
+    /// [`damaged`](Self::is_damaged).
     pub event: Option<Event>,
+}
+
+impl JournalEntry {
+    /// Whether the entry's result doesn't decode, so that what the core did
+    /// is lost to the caller: the event of a group message, or the leave of a
+    /// refused Welcome, whose entry names no group. A join's says nothing but
+    /// that the core joined the group, so it is never damaged.
+    #[must_use]
+    pub fn is_damaged(&self) -> bool {
+        if self.welcome {
+            self.group_id.is_empty()
+        } else {
+            self.event.is_none()
+        }
+    }
 }
 
 impl std::fmt::Debug for JournalEntry {
@@ -199,29 +215,33 @@ pub(crate) fn record<S: Store>(
     })
 }
 
-/// A pending row as an entry; `None` for a refused Welcome ([`refused`]).
-pub(crate) fn entry(row: JournalRow) -> Result<Option<JournalEntry>> {
-    let event = match decode(row.result.as_deref().unwrap_or_default())? {
-        Stored::Event { event } => Some(event),
-        Stored::Joined => None,
-        Stored::Refused { .. } => return Ok(None),
+/// A pending row as an entry; `None` for a refused Welcome ([`refused`]). One
+/// that doesn't decode is an entry without its event
+/// ([`JournalEntry::is_damaged`]): it mustn't hide the others.
+pub(crate) fn entry(row: JournalRow) -> Option<JournalEntry> {
+    let event = match decode(row.result.as_deref().unwrap_or_default()) {
+        Ok(Stored::Event { event }) => Some(event),
+        Ok(Stored::Refused { .. }) => return None,
+        Ok(Stored::Joined) | Err(_) => None,
     };
-    Ok(Some(JournalEntry {
-        welcome: row.scope == WELCOME_SCOPE,
-        group_id: row.group_id,
+    let welcome = row.scope == WELCOME_SCOPE;
+    Some(JournalEntry {
+        welcome,
+        // What a group message's entry is consumed by, whatever else is damaged.
+        group_id: if welcome { row.group_id } else { row.scope },
         key: row.key,
         context: row.context.unwrap_or_default(),
         event,
-    }))
+    })
 }
 
-/// A pending row as a refused Welcome, if it is one.
-pub(crate) fn refused(row: JournalRow) -> Result<Option<RefusedJoin>> {
+/// A pending row as a refused Welcome, if it is one and decodes.
+pub(crate) fn refused(row: JournalRow) -> Option<RefusedJoin> {
     if row.scope != WELCOME_SCOPE {
-        return Ok(None);
+        return None;
     }
-    Ok(match decode(row.result.as_deref().unwrap_or_default())? {
-        Stored::Refused { why, leave, msg_id } => Some(RefusedJoin {
+    match decode(row.result.as_deref().unwrap_or_default()) {
+        Ok(Stored::Refused { why, leave, msg_id }) => Some(RefusedJoin {
             key: row.key,
             context: row.context.unwrap_or_default(),
             error: why.error(),
@@ -229,7 +249,7 @@ pub(crate) fn refused(row: JournalRow) -> Result<Option<RefusedJoin>> {
             msg_id,
         }),
         _ => None,
-    })
+    }
 }
 
 /// A store transaction: rolled back when dropped without
@@ -336,7 +356,7 @@ mod tests {
             .journal_pending()
             .unwrap()
             .into_iter()
-            .map(|r| entry(r).unwrap().unwrap())
+            .map(|r| entry(r).unwrap())
             .collect();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].event, Some(Event::OwnEcho));
@@ -363,9 +383,79 @@ mod tests {
             lookup(store, gid, "k", None),
             Err(Error::Storage(_))
         ));
+        damaged_rows_are_read(store, gid);
         assert!(keeps_state(&Error::MetaMismatch));
         assert!(!keeps_state(&Error::Storage(String::new())));
         assert!(!keeps_state(&Error::OutcomeUnknown));
+    }
+
+    /// `store` holds one group message's entry, which doesn't decode.
+    fn damaged_rows_are_read<S: Store>(store: &S, gid: &[u8]) {
+        let refused_leave = Stored::Refused {
+            why: Refusal::InUse,
+            leave: b"leave".to_vec(),
+            msg_id: "id".into(),
+        };
+        let of_none = [("junk", None), ("kept", Some(refused_leave))];
+        for (key, stored) in of_none {
+            record(
+                store,
+                WELCOME_SCOPE,
+                b"",
+                key,
+                "h",
+                b"",
+                &Stored::Joined,
+                20,
+            )
+            .unwrap();
+            let mut row = store.journal_get(WELCOME_SCOPE, key).unwrap().unwrap();
+            row.result = Some(stored.map_or(b"junk".to_vec(), |s| encode(&s).unwrap()));
+            store.journal_put(&row).unwrap();
+        }
+        record(
+            store,
+            WELCOME_SCOPE,
+            gid,
+            "join",
+            "h",
+            b"",
+            &Stored::Joined,
+            21,
+        )
+        .unwrap();
+        let mut row = store.journal_get(WELCOME_SCOPE, "join").unwrap().unwrap();
+        row.result = Some(b"junk".to_vec());
+        store.journal_put(&row).unwrap();
+        record(
+            store,
+            gid,
+            gid,
+            "sound",
+            "h",
+            b"",
+            &Stored::Event {
+                event: Event::OwnEcho,
+            },
+            22,
+        )
+        .unwrap();
+        let rows = store.journal_pending().unwrap();
+        let entries: Vec<_> = rows.iter().cloned().filter_map(entry).collect();
+        let read = entries.iter().map(|e| (e.key.as_str(), e.is_damaged()));
+        assert_eq!(
+            read.collect::<Vec<_>>(),
+            [
+                ("k", true),
+                ("junk", true),
+                ("join", false),
+                ("sound", false)
+            ]
+        );
+        assert_eq!(entries[0].group_id, gid);
+        let kept: Vec<_> = rows.into_iter().filter_map(refused).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].key, "kept");
     }
 
     #[test]

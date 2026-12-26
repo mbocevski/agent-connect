@@ -220,6 +220,11 @@ use sealed::SqliteMls;
 #[doc(hidden)]
 pub const RECORD_READ: &str = "core.get_record";
 
+/// The name of reading the journal's pending entries, for
+/// [`StoreFaults::fail`].
+#[doc(hidden)]
+pub const JOURNAL_LIST: &str = "core.journal_list";
+
 /// The name of undoing a transaction, for [`StoreFaults::fail`]: it stays
 /// open while that fails.
 #[doc(hidden)]
@@ -344,7 +349,7 @@ impl StoreFaults {
 
     /// Makes the store fail with SQLite's result `code`: every call of
     /// OpenMLS's, or only the call `name` if it isn't empty (one of
-    /// OpenMLS's, [`RECORD_READ`] or [`UNDO`]). **Tests only**; inert
+    /// OpenMLS's, [`RECORD_READ`], [`JOURNAL_LIST`] or [`UNDO`]). **Tests only**; inert
     /// otherwise, at the cost of one relaxed load per call.
     #[doc(hidden)]
     pub fn fail(&self, name: &'static str, code: i32) {
@@ -2257,6 +2262,9 @@ impl sealed::Backend for SqliteStore {
 
     fn journal_pending(&self) -> Result<Vec<JournalRow>> {
         let rows = || {
+            if let Some(e) = self.mls.faults.injected(JOURNAL_LIST) {
+                return Err(e);
+            }
             self.conn()
                 .prepare(&format!(
                     "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
@@ -2265,6 +2273,8 @@ impl sealed::Backend for SqliteStore {
                 .query_map((), journal_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()
         };
+        // Checked: a damaged page may read as zeros, and an entry that is only
+        // read wrong mustn't be taken for a damaged one.
         self.read(rows())
     }
 

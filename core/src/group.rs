@@ -480,17 +480,15 @@ impl<S: Store> Client<S> {
 
     /// Every journal entry not consumed yet, oldest first (ADR-004): the
     /// results a caller may not have recorded before a crash. Each must be
-    /// finished and then consumed with [`Client::journal_consume`].
+    /// finished and then consumed with [`Client::journal_consume`]. One that
+    /// doesn't decode is among them ([`JournalEntry::is_damaged`]).
     ///
     /// # Errors
     ///
     /// [`Error::Storage`].
     pub fn journal_pending(&self) -> Result<Vec<JournalEntry>> {
-        self.store()
-            .journal_pending()?
-            .into_iter()
-            .filter_map(|row| journal::entry(row).transpose())
-            .collect()
+        let rows = self.store().journal_pending()?;
+        Ok(rows.into_iter().filter_map(journal::entry).collect())
     }
 
     /// Consumes a journal entry once the caller has durably recorded its
@@ -1121,11 +1119,8 @@ impl<S: Store> Client<S> {
     ///
     /// [`Error::Storage`].
     pub fn refused_joins(&self) -> Result<Vec<RefusedJoin>> {
-        let mut out = Vec::new();
-        for row in self.store().journal_pending()? {
-            out.extend(journal::refused(row)?);
-        }
-        Ok(out)
+        let rows = self.store().journal_pending()?;
+        Ok(rows.into_iter().filter_map(journal::refused).collect())
     }
 
     /// Knocker side, SPEC §6.6.5: joins the group an approved knock created

@@ -628,6 +628,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entries = caught(|| client.journal_pending()).map_err(Call::core_error)?;
+        if entries.iter().any(|e| e.key == key && e.is_damaged()) {
+            // It may have been: the replay settles the entry first.
+            return Err(CoreError::Transient);
+        }
         Ok(entries
             .iter()
             .any(|e| e.key == key && matches!(e.event, Some(Event::OwnCommitConfirmed(_)))))
@@ -1351,6 +1355,46 @@ mod tests {
         assert!(resent.is_empty(), "never sent twice: {resent:?}");
         assert_eq!(epoch(&node, &group), before + 1);
         assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(false));
+    }
+
+    /// The same, and the journal's entry is damaged meanwhile: that says
+    /// nothing of whether the commit landed, until the replay has failed the
+    /// entry alone. The commit isn't sent twice then either.
+    #[tokio::test]
+    async fn an_own_commit_whose_entry_is_damaged_is_not_resent() {
+        let (dir, node, group, mut peer) = connected().await;
+        super::super::outbox::tests::write(
+            &node,
+            "CREATE TRIGGER no_events BEFORE INSERT ON events \
+             BEGIN SELECT RAISE(ABORT, 'no events'); END",
+        );
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (_, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        let key = crate::envelope::journal_key(
+            &node.mailbox(),
+            sent[0]["env"]["msg_id"].as_str().unwrap(),
+        );
+        let db_key = node.keys().get(crate::data_dir::DB_KEY).unwrap().unwrap();
+        let core = agentconnect_core::provider::open_keyed(
+            &dir.path().join(crate::data_dir::MLS_DB),
+            &agentconnect_core::DbKey::from_bytes(&db_key).unwrap(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        let damage = "UPDATE agentconnect_journal SET result = X'00' WHERE result IS NOT NULL";
+        assert_eq!(core.execute(damage, ()).unwrap(), 1);
+        assert_eq!(
+            Committer::new(&node).journal_confirms(&key),
+            Err(CoreError::Transient)
+        );
+        super::super::outbox::tests::write(&node, "DROP TRIGGER no_events");
+        node.replay().await.unwrap();
+        assert_eq!(Committer::new(&node).journal_confirms(&key), Ok(false));
+        let reason = SqlValue::Text("commit_unapplied".into());
+        assert_eq!(out_of_sync(&node, &group).0, reason);
+        let (ran, resent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        assert!(resent.is_empty(), "never sent twice: {resent:?}");
     }
 
     /// An own commit confirmed in the core but not yet followed to its end

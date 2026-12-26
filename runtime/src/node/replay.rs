@@ -4,7 +4,8 @@
 //! core committed and before the node recorded the result, is finished as
 //! [`journal::replay`] decides, with the inbound worker's counting.
 //!
-//! - A context the runtime didn't write is dropped: the entry is consumed.
+//! - An entry whose context the runtime can't read can't be finished: the
+//!   human hears of that step too, as of a damaged one, below.
 //! - A group message's entry finishes as the message would have
 //!   ([`receive::finish`]), its event marked replayed, from the relay or
 //!   as an own commit confirmed at its ack (`confirm`, no ack), as its
@@ -14,6 +15,8 @@
 //!   knocker's does, under its Welcome-and-lapse lock
 //!   ([`Node::knock_replay`]). A node whose knocker didn't start leaves a
 //!   knock's waiting, never failed: the core has joined the group.
+//! - A damaged entry, whose result the core can't read, fails alone too: the
+//!   human hears which group lost a step ([`Node::finish_damaged`]).
 //! - An entry whose message fails for a reason that would repeat fails
 //!   alone ([`Node::fail_message`]) and is consumed, so the others go on.
 //!
@@ -26,9 +29,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use agentconnect_core::Event;
 use agentconnect_core::encoding::b64;
 use agentconnect_core::journal::JournalEntry;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::Node;
 use super::inbound::storage;
@@ -36,7 +40,12 @@ use crate::inbound::{BoxFuture, Cause, Counter, Failure, Kind};
 use crate::journal::{self, Journal, Step};
 use crate::limits::{self, MAX_PAYLOAD_DEPTH};
 use crate::platform::{Timer, Transport};
+use crate::pyjson::Json;
 use crate::receive;
+use crate::store::groups;
+
+/// The reason of a step whose entry is damaged, as the human reads it.
+const STEP_UNREADABLE: &str = "step_unreadable";
 
 /// The event the core recorded in `entry`, as core-py's `event()` gives
 /// the Python runtime its `entry["event"]`; `None` for a Welcome's.
@@ -59,14 +68,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// refused joins, which are of no group, are kept apart in the same way.
     pub(super) async fn replay(&self) -> Result<(), Failure> {
         let outages = self.outages();
-        if let Err(failure) = self.finish_refused_joins() {
+        let refused = self.finish_refused_joins().or_else(|failure| {
             let failure = self.judged(outages, failure);
             if !failure.store_fails() {
                 return Err(failure);
             }
             self.keep_replay(None, &failure);
-        }
-        self.replay_of(None).await
+            Ok(())
+        });
+        // Whatever failed there, the entries are read: until they are, no
+        // message may be handled.
+        self.replay_of(None).await?;
+        refused
     }
 
     /// Finish the entries of `group` alone, in their order; the first that
@@ -100,6 +113,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// (`_fail_entry`): whether it went. If anything of it fails, it is
     /// logged and the entry stays, as before.
     pub(super) fn fail_entry(&self, entry: &JournalEntry, failure: &Failure) -> bool {
+        if entry.is_damaged() {
+            return self.finish_damaged(entry).is_ok();
+        }
         if self.failed_unjoined(entry) != Ok(false) {
             // Its message is recorded as failed already, without the group it
             // joined: the bare record shows that.
@@ -140,8 +156,82 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// `entry` doesn't say what the core did, or for which message: its message
+    /// fails alone, and the human hears of it. A lost change of a group, or a
+    /// step that may have been one, puts the group out of sync. If the entry
+    /// names no group the node has, the human hears which groups it may be of.
+    fn finish_damaged(&self, entry: &JournalEntry) -> Result<(), Failure> {
+        let context = limits::loads(&entry.context, MAX_PAYLOAD_DEPTH);
+        let mut env = context
+            .ok()
+            .and_then(|mut context| context.get_mut("env").map(Value::take))
+            .filter(|env| {
+                env.get("sender").is_some_and(Value::is_string)
+                    && env.get("msg_id").is_some_and(Value::is_string)
+            })
+            .unwrap_or_else(|| {
+                let (sender, msg_id) = entry.key.rsplit_once('/').unwrap_or(("", &entry.key));
+                json!({"sender": sender, "msg_id": msg_id})
+            });
+        let named = env.get("group_id").and_then(Value::as_str);
+        let mut known = None;
+        for id in [Some(b64(&entry.group_id).as_str()), named]
+            .into_iter()
+            .flatten()
+        {
+            if known.is_none() {
+                known = self.tx(|tx| groups::get(tx, id))?.map(|g| g.group_id);
+            }
+        }
+        if let Some(group) = known.filter(|_| !entry.welcome) {
+            env["group_id"] = json!(group);
+            let kind = env.get("kind").and_then(Value::as_str);
+            let changed = !matches!(kind, Some("application" | "proposal"));
+            let event = entry_event(entry);
+            let event = event.or_else(|| changed.then(|| json!({"type": "commit"})));
+            let failure = Failure {
+                kind: Kind::Fails,
+                group_id: Some(group),
+                reason: STEP_UNREADABLE.into(),
+            };
+            self.fail_message(&env, &failure, event.as_ref(), None, true)?;
+        } else {
+            self.tell_step_lost(&entry.key)?;
+        }
+        self.drop_entry(entry)
+    }
+
+    /// The step of the entry `key`, of no group that is known, is lost: the
+    /// human hears of it, with the groups it may be of. The human alone
+    /// ([`crate::emit::HUMAN_EVENTS`]): some may be hidden from the agent.
+    pub(super) fn tell_step_lost(&self, key: &str) -> Result<(), Failure> {
+        let groups = self.tx(|tx| groups::all(tx))?;
+        let active = groups.into_iter().filter(|g| g.status == "active");
+        let groups = active.map(|g| Json::String(g.group_id)).collect();
+        let msg_id = key.rsplit_once('/').map_or(key, |(_, msg_id)| msg_id);
+        let text = |value: &str| Json::String(value.into());
+        let data = Json::Object(vec![
+            ("sender".into(), text("unknown")),
+            ("msg_id".into(), text(msg_id)),
+            ("message_kind".into(), text("unknown")),
+            ("reason".into(), text(STEP_UNREADABLE)),
+            ("count".into(), Json::Number(1.into())),
+            ("groups".into(), Json::Array(groups)),
+        ]);
+        let cause = format!("{STEP_UNREADABLE}/{key}");
+        self.emit_event(None, "message_failed", Some(&cause), &data)
+    }
+
+    fn drop_entry(&self, entry: &JournalEntry) -> Result<(), Failure> {
+        let group_id = (!entry.welcome).then_some(entry.group_id.as_slice());
+        journal::Bare::consume(self, &entry.key, group_id).map_err(storage)
+    }
+
     /// Finish `entry` by `step`.
     async fn finish_entry(&self, entry: &JournalEntry, step: Step) -> Result<(), Failure> {
+        if entry.is_damaged() {
+            return self.finish_damaged(entry);
+        }
         if self.failed_unjoined(entry)? {
             // Its message is over; the group is shown, out of sync.
             return if journal::fail_entry_bare(self, entry).await {
@@ -151,10 +241,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
         }
         match step {
-            Step::Drop => {
-                let group_id = (!entry.welcome).then_some(entry.group_id.as_slice());
-                journal::Bare::consume(self, &entry.key, group_id).map_err(storage)
+            // Nothing of it is lost.
+            Step::Drop if entry.event == Some(Event::OwnEcho) => self.drop_entry(entry),
+            // The core joined the group: it is shown, out of sync.
+            Step::Drop if entry.welcome => {
+                if journal::fail_entry_bare(self, entry).await {
+                    Ok(())
+                } else {
+                    Err(storage("unsettled"))
+                }
             }
+            Step::Drop => self.finish_damaged(entry),
             Step::Message {
                 env,
                 from_relay,
@@ -231,10 +328,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Journal for Replaying<'_, T, M>
     type Entry = JournalEntry;
 
     fn pending(&self) -> Result<Vec<JournalEntry>, Failure> {
-        let mut entries = self.node.journal_pending().map_err(storage)?;
-        if let Some(group) = self.only {
-            entries.retain(|entry| b64(&entry.group_id) == group);
-        }
+        let entries = self.node.journal_pending().map_err(storage);
+        let Some(group) = self.only else {
+            let entries = entries.map_err(|failure| self.node.entries_unread(failure))?;
+            self.node.entries_read();
+            return Ok(entries);
+        };
+        let mut entries = entries?;
+        entries.retain(|entry| b64(&entry.group_id) == group);
         Ok(entries)
     }
 

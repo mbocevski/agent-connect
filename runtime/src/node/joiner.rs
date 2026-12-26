@@ -302,6 +302,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             } = step
             else {
                 tracing::warn!("refused_join_dropped");
+                self.tell_step_lost(&refused.key)?;
                 joiner.journal_consume(&refused.key)?;
                 continue;
             };
