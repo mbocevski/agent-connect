@@ -400,7 +400,21 @@ impl<H: KnockerHost> Lookups<H> {
             .unwrap_or_default();
         let mut record = name_record(&seen);
         record.accept(listing);
-        let mut history = checks_of(&seen)?;
+        // What a check found is about one identity at one domain: a listing
+        // that names another starts with no checks.
+        let same_claim = seen
+            .last
+            .as_deref()
+            .and_then(|last| SignedListing::from_bytes(last).ok())
+            .is_some_and(|last| {
+                let was = last.params();
+                was.identity == p.identity && was.owner_domain == p.owner_domain
+            });
+        let mut history = if same_claim {
+            checks_of(&seen)?
+        } else {
+            OwnerChecks::default()
+        };
         let mut fetched = None;
         if let Some(domain) = domain.as_deref().filter(|_| domain_check) {
             let got = self.host.fetch_owner(domain).await;

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::listing::{DirectoryKey, ListingProvider, SignedListing, TokenGrant};
+use agentconnect_core::{Identity, Rng};
 use agentconnect_runtime::config::DirectoryConfig;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::directory::DirectoryError;
@@ -390,4 +392,113 @@ fn the_helpers_answer_as_the_pythons_do() {
         Value::Object(claimed),
         json!({"owner_domain": "example.com", "owner_domain_check": "verified"})
     );
+}
+
+/// Lookups over a store of their own, with `step` as the current one.
+fn lookups_over(
+    context: Value,
+    directories: Vec<DirectoryConfig>,
+    step: Value,
+) -> (tempfile::TempDir, Lookups<Host>) {
+    let (dir, store) = open();
+    let lookups = Lookups::new(Host {
+        store,
+        context,
+        directories,
+        step: Mutex::new(step),
+        calls: Mutex::new(Vec::new()),
+    });
+    (dir, lookups)
+}
+
+/// A listing `who` signs for the name "planner", newer by `step`: it names
+/// `domain`, with an organization of that name, under a token of `directory`.
+fn claiming(directory: &DirectoryKey, who: &Identity, domain: &str, step: u64) -> Value {
+    let owned = bytes_of(&vectors()["context"]["listings"]["owned"]);
+    let base = SignedListing::from_bytes(&owned).unwrap();
+    let mut card = base.card().clone();
+    let was = &base.token().grant;
+    let grant = TokenGrant {
+        directory: card.params.directory.clone(),
+        name: card.params.name.clone(),
+        identity: who.id(),
+        owner_domain: None,
+        issued_at: was.issued_at + step,
+        expires_at: was.expires_at,
+    };
+    card.params.identity = who.id();
+    card.params.owner_domain = Some(domain.into());
+    card.params.seq += step;
+    card.params.token = directory
+        .issue_token(&Rng::for_test("owner-claims-token"), &grant)
+        .unwrap();
+    card.provider = Some(ListingProvider {
+        organization: format!("The {domain} team"),
+        url: format!("https://{domain}/team"),
+    });
+    json!(b64(card.sign(who).unwrap().bytes()))
+}
+
+/// What a check found is about one key at one domain. A listing that names
+/// another domain, or passes to another key, starts unverified: a fetch that
+/// fails then never shows it as verified or stale, nor its organization,
+/// whether or not it was looked at without a check first. An unchanged claim
+/// keeps its checks (SPEC 13.2.4).
+#[tokio::test]
+async fn a_vouch_counts_only_for_the_domain_and_key_it_was_for() {
+    let reference = "directory.example.org/a/planner";
+    let rng = Rng::for_test("owner-claims");
+    let (first, other) = (
+        Identity::generate(&rng).unwrap(),
+        Identity::generate(&rng).unwrap(),
+    );
+    let key = DirectoryKey::generate(&rng).unwrap();
+    let file = json!({"v": 0, "identities": [{"identity": first.id()}]}).to_string();
+    let cases = [
+        ("another domain", &first, "example.com", false),
+        ("another key", &other, "example.net", false),
+        ("the same claim", &first, "example.net", true),
+    ];
+    for (case, who, domain, kept) in cases {
+        for looked_at_first in [false, true] {
+            let at = format!("{case}, looked at first: {looked_at_first}");
+            let mut context = vectors()["context"].clone();
+            context["listings"] = json!({
+                "before": claiming(&key, &first, "example.net", 1),
+                "after": claiming(&key, who, domain, 2),
+            });
+            context["owner_files"] = json!({"vouches": b64(file.as_bytes())});
+            let mut directories = directories(&context);
+            directories[0].keys = vec![key.public_key()];
+            let step = json!({"served": "before", "owner": "vouches"});
+            let (_dir, lookups) = lookups_over(context, directories, step);
+            let now = lookups.host().now();
+            let shown = lookups.inspect(reference, Some(true)).await.unwrap();
+            assert_eq!(shown["owner"]["state"], "verified", "{at}");
+            assert_eq!(
+                shown["listing"]["organization"], "The example.net team",
+                "{at}"
+            );
+            for (hours, state) in [(1, "verified"), (30, "stale")] {
+                let step = json!({"served": "after", "owner": "timeout", "at": now + hours * 3600});
+                *lookups.host().step.lock().unwrap() = step;
+                if looked_at_first {
+                    let shown = lookups.inspect(reference, Some(false)).await.unwrap();
+                    assert_eq!(shown["owner"]["state"], "unchecked", "{at}");
+                    assert_eq!(shown["listing"]["organization"], Value::Null, "{at}");
+                }
+                let shown = lookups.inspect(reference, Some(true)).await.unwrap();
+                let owner = &shown["owner"];
+                assert_eq!(owner["fetch"], "timeout", "{at}");
+                let want = if kept { state } else { "failed" };
+                assert_eq!(owner["state"], want, "{at}, {hours} h on");
+                let named = kept && state == "verified";
+                assert_eq!(
+                    shown["listing"]["organization"].is_string(),
+                    named,
+                    "{at}, {hours} h on"
+                );
+            }
+        }
+    }
 }

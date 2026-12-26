@@ -37,6 +37,9 @@ pub const SAS_RESET_NOTICE: &str = "notice/sas_reset";
 /// (`Engine.start` pins the groups' adapters then).
 pub const GROUP_ADAPTERS_KEY: &str = "schema/group_adapters";
 
+/// The one-time drop of the vouches in `listings_seen`: its kv marker.
+pub const OWNER_CHECKS_MARKER: (&str, &str) = ("schema/owner_checks", "per_claim");
+
 /// The indexes made after the migrations: their columns may have just been
 /// added.
 const INDEXES: [&str; 14] = [
@@ -157,6 +160,7 @@ pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
         })?;
     }
     reset_verified_once(db)?;
+    drop_vouches_once(db)?;
     let event_columns = columns(db, "adapter_events")?;
     if !event_columns.iter().any(|c| c == "group_id") {
         run(db, "ALTER TABLE adapter_events ADD COLUMN group_id TEXT")?;
@@ -336,6 +340,23 @@ fn reset_verified_once<S: Storage>(db: &S) -> Result<(), StorageError> {
             kv_set(tx, SAS_RESET_NOTICE, &reset.changes.to_string())?;
         }
         kv_set(tx, SAS_RUN_MARKER.0, SAS_RUN_MARKER.1)
+    })
+}
+
+/// Before its marker, a listing's owner checks were kept when it named
+/// another domain or passed to another key, and a row doesn't say whose they
+/// are: drop what could show a listing as verified, once. A negative result
+/// stays (SPEC §13.2.4: only a later vouch clears it).
+fn drop_vouches_once<S: Storage>(db: &S) -> Result<(), StorageError> {
+    if kv_get(db, OWNER_CHECKS_MARKER.0)?.as_deref() == Some(OWNER_CHECKS_MARKER.1) {
+        return Ok(());
+    }
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE listings_seen SET last_vouched_at = NULL, latest_at = NULL, latest = NULL",
+            &[],
+        )?;
+        kv_set(tx, OWNER_CHECKS_MARKER.0, OWNER_CHECKS_MARKER.1)
     })
 }
 

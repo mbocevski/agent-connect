@@ -3538,6 +3538,8 @@ def _owner_line(owner: dict[str, Any], *, skipped: bool) -> str:
     if skipped:
         return f"{shown}: not checked, --no-domain-check"
     if owner["fetch"] is not None:
+        if owner["state"] == "verified":
+            return f"{shown}: verified within the last day; could not fetch it now"
         return f"could not fetch {shown}"
     if owner["state"] == "failed":
         return f"{shown} does not vouch for this key"
