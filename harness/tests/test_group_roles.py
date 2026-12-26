@@ -253,7 +253,15 @@ async def test_a_transfer_unblocks_a_leave_waiting_for_it(
     await b.idle()
     assert await a.transfer_ownership(gid, b.me) == "committing"
     await b.wait(lambda: info(b, gid)["leaving"]["blocked"])
-    assert [d["reason"] for d in data(b, "leave_blocked")] == ["owner_must_transfer"]
+    (blocked,) = data(b, "leave_blocked")
+    assert blocked["reason"] == "owner_must_transfer"
+    # Until the hand-over b's agent goes on, and its human is told.
+    assert "your agent still gets this group's messages" in blocked["note"]
+    got = len(b.adapter.deliveries)
+    await a.send(gid, {"text": "to the owner"})
+    await b.wait(lambda: len(b.adapter.deliveries) == got + 1)
+    await b.send(gid, {"text": "from the owner"})
+    await b.idle()
     for n in (a, c):
         malicious_relay(n).server_filters.clear()
     assert await b.transfer_ownership(gid, a.me) == "committing"

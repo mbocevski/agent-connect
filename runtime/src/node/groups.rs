@@ -666,14 +666,22 @@ impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_,
     }
 }
 
+/// What a `leave_blocked` event says about the agent, which goes on
+/// ([`crate::store::leaves::agent_is_out`]).
+const LEAVE_BLOCKED_NOTE: &str =
+    "Until the leave goes on, your agent still gets this group's messages and can send to it.";
+
 impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_, '_, T, M> {
     fn emit<'r>(
         &'r self,
         group_id: &'r str,
         kind: &'r str,
         cause: Option<&'r str>,
-        data: Json,
+        mut data: Json,
     ) -> Followup<'r> {
+        if let ("leave_blocked", Json::Object(fields)) = (kind, &mut data) {
+            fields.push(("note".into(), LEAVE_BLOCKED_NOTE.into()));
+        }
         let mut tx = self.t.lend();
         let emitted = self
             .t

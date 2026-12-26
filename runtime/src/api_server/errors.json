@@ -181,6 +181,11 @@
   },
   {
     "status": 409,
+    "code": "leaving",
+    "meaning": "Send, floor grant or introduce, with the agent token: this instance is leaving the group, so the agent has nothing more to do with it. A leave that is blocked (`leave_blocked`) doesn't count."
+  },
+  {
+    "status": 409,
     "code": "human_decides",
     "meaning": "Leave with the agent token: the owner asked everyone to leave and the human hasn't answered (`stay` or leave)."
   },

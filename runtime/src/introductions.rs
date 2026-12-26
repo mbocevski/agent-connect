@@ -31,6 +31,7 @@ use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::introductions::{self as store, IntroductionRow, Void};
 use crate::store::kv;
+use crate::store::leaves::{LEAVING, agent_is_out};
 use crate::store::trust as rules;
 use crate::tokens::Human;
 use crate::trust::{
@@ -1049,13 +1050,18 @@ pub fn introduce(
     );
     // The agent's leave and count are read again where the introduction is
     // queued: another request may have taken the day's last one, or the
-    // human stopped the agent, while this one was signed.
+    // human stopped the agent or left the group, while this one was signed.
     let mut refused = None;
     h.transaction(&mut |tx| {
         if agent {
             if !agent_allowed(tx, group_id)? {
                 let msg = "introducing needs the human token here";
                 refused = Some(ApiError::new(403, "human_only", msg));
+                return Ok(());
+            }
+            if agent_is_out(tx, group_id)? {
+                let msg = crate::send::LEAVING_MESSAGE;
+                refused = Some(ApiError::new(409, LEAVING, msg));
                 return Ok(());
             }
             let mut times = sent(tx, group_id, now)?;

@@ -624,7 +624,8 @@ introductions <name> --from <peer>` says whose introductions count, and an
 invite made with `invite create --pinned-only --or-introduced` takes
 introduced joiners too. An identity that can't be introduced (one that
 isn't an identity, or the recipient's own) is refused with the refusal's
-kind, as in `identity: malformed`.
+kind, as in `identity: malformed`. Your agent can't introduce anyone in a group
+that you are leaving (`leaving`); you still can.
 
 ## An open door
 

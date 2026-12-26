@@ -89,6 +89,22 @@ pub fn ran(tx: &dyn Tx, group_id: &str, since: &str) -> Result<i64, StorageError
     Ok(leave.map_or(0, |l| l.ran))
 }
 
+/// The reason and the code of what a leave keeps from the agent and refuses.
+pub const LEAVING: &str = "leaving";
+
+/// Whether the agent has nothing more to do with `group_id`, as this instance
+/// is leaving it. While the leave is blocked, since the group would be left
+/// without its owner, the agent goes on.
+///
+/// # Errors
+///
+/// The store's.
+pub fn agent_is_out(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let is = |key: &str| kv::get(tx, &format!("{key}/{group_id}"));
+    Ok(is("leaving")?.as_deref() == Some("1")
+        && is("leave_blocked")?.is_none_or(|blocked| blocked.is_empty()))
+}
+
 /// As if `ran` seconds had been counted.
 #[cfg(test)]
 pub(crate) fn set_for_test(tx: &mut dyn Tx, group_id: &str, since: &str, ran: i64) {

@@ -1460,6 +1460,14 @@ pub trait QueueHost {
     /// The store's.
     fn auto_ending(&self, group_id: &str) -> Result<bool, Stop>;
 
+    /// Whether the agent has nothing more to do with the group, which this
+    /// instance is leaving ([`crate::store::leaves::agent_is_out`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn agent_is_out(&self, group_id: &str) -> Result<bool, Stop>;
+
     /// An agent's message's hop, the ids it replies to and the task ones
     /// among them (`_agent_refs`).
     ///
@@ -1540,6 +1548,10 @@ pub trait QueueHost {
     fn wake_outbox(&self);
 }
 
+/// What the agent is told about a send to a group that it is leaving.
+pub const LEAVING_MESSAGE: &str =
+    "this instance is leaving the group, so your agent can't send to it any more";
+
 /// Queue an application message (`Engine.queue_message`): its msg id and
 /// `queued`, or `held` when the group's `require_approval` holds it for
 /// the human.
@@ -1566,6 +1578,11 @@ pub fn queue_message<H: QueueHost + ?Sized>(
             "not_sent",
             "nothing can be sent to this group right now",
         ));
+    }
+    // What the runtime sends in the agent's name still goes, the notice of the
+    // leave with it, and what a person sends.
+    if m.origin == "agent" && !internal && host.agent_is_out(&m.group_id)? {
+        return Err(refused(crate::store::leaves::LEAVING, LEAVING_MESSAGE));
     }
     if m.kind == "control.close"
         && group.policy.get("owner").and_then(Value::as_str) != Some(host.me())

@@ -219,3 +219,22 @@ fn without_a_race_the_agent_introduces_and_counts_it() {
         Some(format!("[{}, {NOW}]", NOW - 10).as_str())
     );
 }
+
+#[test]
+fn an_agent_introduces_nobody_in_a_group_it_is_leaving() {
+    let leave = |tx: &mut dyn Tx, group: &str| kv::set(tx, &format!("leaving/{group}"), "1");
+    // Before it asked, or while the introduction is signed.
+    for meanwhile in [false, true] {
+        let (_dir, mut h) = racing(&[], Box::new(|_| Ok(())));
+        let group = h.group.clone();
+        if meanwhile {
+            let group = group.clone();
+            h.meanwhile = Box::new(move |tx| leave(tx, &group));
+        } else {
+            h.store.transaction(|tx| leave(tx, &group)).unwrap();
+        }
+        let got = introductions::introduce(&h, Asker::Agent, &group, &identity("c"), false);
+        assert_eq!(refused(got), (409, "leaving".to_owned()), "{meanwhile}");
+        assert_eq!(h.queued.get(), 0, "{meanwhile}");
+    }
+}

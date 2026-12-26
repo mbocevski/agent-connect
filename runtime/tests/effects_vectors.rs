@@ -34,6 +34,8 @@ struct Runtime<'a> {
     /// The case's `made` delivery, its keys in the order the file has them.
     made_delivery: Json,
     calls: Mutex<Vec<String>>,
+    /// This instance is leaving the group.
+    out: bool,
 }
 
 impl Runtime<'_> {
@@ -48,6 +50,10 @@ impl Runtime<'_> {
 }
 
 impl Effects for Runtime<'_> {
+    fn agent_is_out(&self) -> Result<bool, Failure> {
+        Ok(self.out)
+    }
+
     fn record(
         &self,
         state: &str,
@@ -222,6 +228,7 @@ async fn a_groups_events_have_the_pythons_effects() {
             case,
             made_delivery,
             calls: Mutex::new(Vec::new()),
+            out: false,
         };
         let env = serde_json::json!({"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]});
         let size = usize::try_from(case["size"].as_u64().unwrap()).unwrap();
@@ -235,4 +242,62 @@ async fn a_groups_events_have_the_pythons_effects() {
         assert_eq!(*rt.calls.lock().unwrap(), want, "{case}");
         assert_eq!(state.as_deref(), case["state"].as_str(), "{case}");
     }
+}
+
+/// While this instance is leaving, a message for its agent is dropped as it
+/// arrives: no copy of it is stored, held or put in the transcript. What the
+/// group needs of it still happens: the counts, the floor and the loop guard.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_that_arrives_during_a_leave_leaves_no_copy() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/runtime-effects.json"
+    );
+    let (v, ordered) = ordered::load(path);
+    let mut dropped = 0;
+    for (case, ordered_case) in v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(ordered::items(ordered::at(&ordered, "cases")))
+    {
+        if !matches!(case["state"].as_str(), Some("pending" | "held")) {
+            continue;
+        }
+        let rt = Runtime {
+            case,
+            made_delivery: ordered::at(ordered::at(ordered_case, "made"), "delivery").clone(),
+            calls: Mutex::new(Vec::new()),
+            out: true,
+        };
+        let env = serde_json::json!({"sender": "s", "msg_id": "m", "epoch": case["env_epoch"]});
+        let size = usize::try_from(case["size"].as_u64().unwrap()).unwrap();
+        let state = effects(&rt, &env, &case["event"], size).await.ok();
+        assert_eq!(state.as_deref(), Some("dropped"), "{case}");
+        // The case's own calls up to the point where the message is stored, with
+        // the decision replaced.
+        let mut want: Vec<String> = case["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .take_while(|c| !c.starts_with("record:"))
+            .collect();
+        let who = case["event"]["sender"]["identity"].as_str().unwrap();
+        let kind = case["made"]["kind"].as_str().unwrap();
+        for call in &mut want {
+            if call.starts_with("audit:") {
+                *call = format!("audit:{who}:{kind}:{size}:drop:leaving");
+            }
+        }
+        want.push("record:dropped:null:None".into());
+        want.push(format!("violation:{who}:leaving"));
+        if !case["alert"].is_null() {
+            let alert = ordered::at(ordered_case, "alert");
+            want.push(format!("emit:repeated_violations:{}", pyjson::dumps(alert)));
+        }
+        assert_eq!(*rt.calls.lock().unwrap(), want, "{case}");
+        dropped += 1;
+    }
+    assert!(dropped > 100);
 }
