@@ -2,7 +2,8 @@
 // (js/worker.js), with made-up workers and a made-up time.
 import assert from "node:assert/strict";
 
-import { CallError, DELAYS_MS, HELP, SOUND_MS, Supervisor } from "../js/supervisor.js";
+import { CallError, DELAYS_MS, HELP, OPEN_MS, SOUND_MS, Supervisor } from "../js/supervisor.js";
+import { storageLock } from "../js/storage.js";
 import { serve } from "../js/worker.js";
 
 const settled = () => new Promise((done) => setImmediate(done));
@@ -34,8 +35,8 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false } =
     },
     time: {
       now: () => time.at,
-      after: (ms, f) => timers.push({ ms, f }),
-      cancel: () => timers.pop(),
+      after: (ms, f) => timers[timers.push({ ms, f }) - 1],
+      cancel: (timer) => timers.splice(timers.indexOf(timer), 1),
     },
   });
   const next = async () => {
@@ -147,6 +148,37 @@ const refused = (call, code) =>
   assert.deepEqual(told.at(-1), { state: "running" });
 }
 
+// A node that never says whether it opened: the page isn't left waiting. One
+// that opened in time has no limit left, nor has one that was ended.
+{
+  const { workers, told, timers, next } = made({ open: () => new Promise(() => {}) });
+  for (const inMs of DELAYS_MS) {
+    await workers.at(-1).say("ready");
+    assert.deepEqual(timers.map((t) => t.ms), [OPEN_MS]);
+    await next();
+    assert.ok(workers.at(-1).ended);
+    assert.deepEqual(told.at(-1), { state: "restarting", why: "held", inMs });
+    await next();
+  }
+  await workers.at(-1).say("ready");
+  await next();
+  assert.deepEqual(told.at(-1), { state: "gave_up", why: "held", help: HELP.held });
+  assert.deepEqual(timers, []);
+}
+{
+  const { supervisor, workers, timers } = made();
+  await workers[0].say("ready");
+  assert.deepEqual(timers, []);
+  supervisor.restart();
+  assert.deepEqual(timers, []);
+}
+{
+  const { supervisor, workers, timers } = made({ open: () => new Promise(() => {}) });
+  await workers[0].say("ready");
+  supervisor.stop();
+  assert.deepEqual(timers, []);
+}
+
 // The application stops it, or asks for yet another, as it hears of a start:
 // no worker is left over.
 {
@@ -215,6 +247,32 @@ for (const [why, help] of Object.entries(HELP)) {
   assert.equal(/Don't clear this site's data/.test(help), risky, why);
 }
 assert.match(HELP.storage, /may be full, or the data may be damaged/);
+
+// The storage's lock: had, not had in time, refused, and a browser that never
+// answers. One that comes after all isn't kept from the next owner.
+{
+  const real = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const asked = (request) =>
+    Object.defineProperty(globalThis, "navigator", { value: { locks: { request } }, configurable: true });
+  try {
+    let kept;
+    asked((_, __, had) => (kept = had()));
+    const release = await storageLock("one", 1000);
+    assert.equal(await Promise.race([kept, "still held"]), "still held");
+    release();
+    await kept;
+    asked((_, { signal }) => new Promise((_, no) => signal.addEventListener("abort", () => no(signal.reason))));
+    assert.equal(await storageLock("one", 1), null);
+    asked(async () => { throw new TypeError("no"); });
+    await assert.rejects(storageLock("one", 1000), TypeError);
+    let late;
+    asked((_, __, had) => { late = had; return new Promise(() => {}); });
+    assert.equal(await storageLock("one", 1), null);
+    assert.notEqual(await Promise.race([Promise.resolve(late()).then(() => "let go"), settled()]), undefined);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", real);
+  }
+}
 
 // The worker's side.
 {

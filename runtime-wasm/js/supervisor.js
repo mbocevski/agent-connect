@@ -7,6 +7,9 @@
 export const DELAYS_MS = [1000, 2000, 5000, 15000, 60000];
 // A worker that ran this long starts the row anew.
 export const SOUND_MS = 10 * 60 * 1000;
+// How long a node may take to open, once its module is loaded. The waits for
+// the lock and the files (storage.rs) end long before.
+export const OPEN_MS = 90 * 1000;
 
 // "Free some storage" makes people clear the site's data, which is the member.
 const KEEP = "Don't clear this site's data: that deletes your identity and groups on this device for good.";
@@ -56,6 +59,7 @@ export class Supervisor {
   #failures = 0;
   #since = 0;
   #timer = null;
+  #opening = null;
   #stopped = false;
 
   constructor({ start, open, tell, time = {} }) {
@@ -130,9 +134,11 @@ export class Supervisor {
       }
       if (what === "ready") {
         ready = true;
+        this.#opening = this.#time.after(OPEN_MS, () => failed("held"));
         return this.#open((name, ...args) => this.#send(worker, name, args)).then(
           () => {
             if (worker !== this.#worker) return;
+            this.#opened();
             this.#running = true;
             this.#tell({ state: "running" });
           },
@@ -147,6 +153,12 @@ export class Supervisor {
     });
   }
 
+  // The limit for opening no longer counts.
+  #opened() {
+    if (this.#opening !== null) this.#time.cancel(this.#opening);
+    this.#opening = null;
+  }
+
   #send(worker, name, args) {
     if (worker !== this.#worker) return Promise.reject(new CallError("not_running"));
     return new Promise((resolve, reject) => {
@@ -159,11 +171,12 @@ export class Supervisor {
   // The browser ends a worker even in the middle of a loop, and only then
   // lets go of its lock and its files, maybe a moment later. The next worker
   // waits for them (storage.js, storage.rs), so two never have them. WebKit
-  // can't end a loop that never leaves the module: that worker keeps them,
+  // may not end a loop that never leaves the module: that worker keeps them,
   // and the next ones say `held`, until the browser is closed.
   #end() {
     this.#worker?.terminate();
     this.#worker = null;
+    this.#opened();
     this.#running = false;
     const calls = [...this.#calls.values()];
     this.#calls.clear();
