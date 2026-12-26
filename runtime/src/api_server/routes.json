@@ -1692,10 +1692,11 @@
     "method": "POST",
     "path": "/v0/knocks/inspect",
     "handler": "_knock_inspect",
-    "summary": "Fetch a listing (`listing` is `<directory host>/a/<name>`, on a pinned `[[directory]]`) and check it as a knock would: signature, token under the pinned keys, directory and name, relay, door, and no rollback. With `domain_check` (default `knock.domain_check`) the daemon fetches the owner domain's file itself; `owner.state` is that check, never the directory's. The text is the listing's own claim: `untrusted`, with a `notice` to show in front of it. A listing that fails a check answers `422` (`listing_invalid`, `listing_mismatch`, `listing_rolled_back`) or `403 token_invalid`. A new listing from a directory whose live rollback marks (those a token could still be checked against) already fill the limit, 4096, answers `409 directory_marks_full`, and the human gets one `listing_marks_full` event (`directory`) a day; a listing the daemon already recorded, or one a knock or a group names, is still accepted.",
+    "summary": "Fetch a listing (`listing` is `<directory host>/a/<name>`, on a pinned `[[directory]]`) and check it as a knock would: signature, token under the pinned keys, directory and name, relay, door, and no rollback. With `domain_check` (default `knock.domain_check`) the daemon fetches the owner domain's file itself; `owner.state` is that check, never the directory's. The text is the listing's own claim: `untrusted`, with a `notice` to show in front of it. A listing that fails a check answers `422` (`listing_invalid`, `listing_mismatch`, `listing_rolled_back`) or `403 token_invalid`. A new listing from a directory whose live rollback marks (those a token could still be checked against) already fill the limit, 4096, answers `409 directory_marks_full`, and the human gets one `listing_marks_full` event (`directory`) a day; a listing the daemon already recorded, or one a knock or a group names, is still accepted. Pass the `sha256` an earlier inspection showed as `listing_sha256` to have only that version's owner domain fetched: if the listing changed since, the answer is `409 listing_changed`, and no owner domain is contacted.",
     "request": {
       "listing": "str",
-      "domain_check?": "bool"
+      "domain_check?": "bool",
+      "listing_sha256?": "str"
     },
     "response": {
       "listing": {

@@ -522,10 +522,11 @@ where
         &'a self,
         inspect: &'a routes::Inspect,
     ) -> BoxFuture<'a, Result<Value, LookupError>> {
-        Box::pin(
-            self.lookups()
-                .inspect(&inspect.listing, inspect.domain_check),
-        )
+        Box::pin(self.lookups().inspect(
+            &inspect.listing,
+            inspect.domain_check,
+            inspect.listing_sha256.as_deref(),
+        ))
     }
 
     fn knock<'a>(

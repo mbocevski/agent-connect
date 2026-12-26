@@ -525,6 +525,7 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
             .inspect(
                 step["ref"].as_str().unwrap(),
                 step["domain_check"].as_bool(),
+                None,
             )
             .await
             .map(|v| Json::from(&v))
@@ -709,4 +710,43 @@ async fn the_knockers_knocks_answer_as_the_pythons_do() {
             assert_eq!(got, step["tables"], "{name} step {i}: the tables");
         }
     }
+}
+
+/// A knock that names the version it was shown contacts no owner domain
+/// that only a newer version names, also when the inspection is no longer
+/// kept (here, by a runtime that made none).
+#[tokio::test]
+async fn a_knock_on_a_changed_listing_contacts_no_domain() {
+    let context = vectors().0["context"].clone();
+    let shown = agentconnect_core::listing::SignedListing::from_bytes(&bytes_of(
+        &context["listings"]["plain"],
+    ))
+    .unwrap();
+    let step = json!({
+        "op": "knock", "ref": "directory.example.org/a/planner", "served": "owned",
+        "owner": "vouches", "domain_check": true,
+        "sha": agentconnect_core::encoding::hex(&shown.sha256()),
+    });
+    let (_dir, store) = open();
+    let knocks = Knocks::new(Lookups::new(Host {
+        store,
+        directories: directories(&context),
+        context,
+        step: Mutex::new(step.clone()),
+        calls: Mutex::new(Vec::new()),
+        template: template(),
+        made: AtomicU8::new(0),
+        ids: Mutex::new(0),
+        engine: Engine,
+        rng: Rng::seeded([7; 32]),
+    }));
+    assert_eq!(
+        run(&knocks, &step).await.unwrap_err()["code"],
+        "listing_changed"
+    );
+    let calls = knocks.lookups().host().calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        [json!(["fetch_listing", "directory.example.org", "planner"])]
+    );
 }

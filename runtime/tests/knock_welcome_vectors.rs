@@ -716,6 +716,7 @@ async fn run(knocks: &Knocks<Host>, step: &Value) -> Answer {
             .inspect(
                 step["ref"].as_str().unwrap(),
                 step["domain_check"].as_bool(),
+                None,
             )
             .await
             .map(|v| Json::from(&v))

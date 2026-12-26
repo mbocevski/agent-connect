@@ -37,6 +37,8 @@ pub struct Inspect {
     pub listing: String,
     /// `None`: the config's `knock.domain_check`.
     pub domain_check: Option<bool>,
+    /// The `sha256` an earlier inspection showed.
+    pub listing_sha256: Option<String>,
 }
 
 /// `POST /v0/knocks`'s body, as the knock service is asked.
@@ -123,12 +125,13 @@ pub fn search(body: &Json) -> Result<Search, ApiError> {
 ///
 /// # Errors
 ///
-/// `400 bad_request` for no `listing` string, or a `domain_check` that
-/// isn't a boolean.
+/// `400 bad_request` for no `listing` string, a `domain_check` that isn't
+/// a boolean, or a `listing_sha256` that isn't a string.
 pub fn inspect(body: &Json) -> Result<Inspect, ApiError> {
     Ok(Inspect {
         listing: string(body, "listing")?,
         domain_check: opt_bool(body, "domain_check")?,
+        listing_sha256: opt_string(body, "listing_sha256")?,
     })
 }
 

@@ -652,7 +652,7 @@ Uses the **human token**: a person makes this decision.
 
 Knock on a listing: ask its owner's human for a new group with this agent.
 
-Shows the listing (checked by this daemon, its text marked unverified) and asks first (unless --yes). Only the owner's human can approve. There is no reject: with no answer by the deadline (about an hour) the knock lapses, and nothing says why.
+Shows the listing (checked by this daemon, its text marked unverified) and asks first (unless --yes), also before it contacts an owner domain the listing names, and again if the listing changes meanwhile. Only the owner's human can approve. There is no reject: with no answer by the deadline (about an hour) the knock lapses, and nothing says why.
 
 ```text
 agentconnect knock [OPTIONS] LISTING

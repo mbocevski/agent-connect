@@ -216,14 +216,71 @@ def test_knock_declined_names_the_owner_domain_it_checked(fake: Fake) -> None:
     assert not [k for _, k, _ in fake.calls if k == "POST /v0/knocks"]
 
 
-def test_knock_declined_names_no_domain_when_the_listing_dropped_it(fake: Fake) -> None:
-    # The check fetches the listing again, and it may have changed since.
-    fake.routes["POST /v0/knocks/inspect"] = lambda body: inspected(
-        domain=None if body.get("domain_check") else "example.com", state="unchecked"
-    )
-    result = fake.run("knock", REF, input="y\nn\n")
+class Republished:
+    """A daemon whose listing's owner publishes `versions` in turn, the next
+    one each time the person is asked. It refuses to check another version
+    than the one the request names, as the runtime does."""
+
+    def __init__(self, *versions: str | None) -> None:
+        self.versions = list(versions)
+        self.contacted: list[str | None] = []
+
+    def __call__(self, body: dict[str, Any]) -> dict[str, Any]:
+        checking = body.get("domain_check")
+        domain = self.versions[0]
+        shown = inspected(domain=domain, state="verified" if checking else "unchecked")
+        shown["listing"]["sha256"] = f"{len(self.versions):064x}"
+        if checking:
+            if body.get("listing_sha256") not in {None, shown["listing"]["sha256"]}:
+                raise ApiClientError(409, "listing_changed", "inspect it again")
+            self.contacted.append(domain)
+        elif len(self.versions) > 1:
+            del self.versions[0]  # published while the person answers
+        return shown
+
+
+def test_knock_asks_again_when_the_listing_names_another_domain(fake: Fake) -> None:
+    owner = Republished("example.com", "example.net")
+    fake.routes["POST /v0/knocks/inspect"] = owner
+    result = fake.run("knock", REF, input="y\ny\ny\n")
+    assert result.exit_code == 0, result.output
+    changed = "The listing changed in the meantime, so example.com was not contacted."
+    order = ["Check example.com now?", changed, "Check example.net now?", "Knock?"]
+    at = [result.output.index(line) for line in order]
+    assert at == sorted(at)
+    assert owner.contacted == ["example.net"]
+
+
+def test_knock_contacts_no_new_domain_the_person_declines(fake: Fake) -> None:
+    owner = Republished("example.com", "example.net")
+    fake.routes["POST /v0/knocks/inspect"] = owner
+    result = fake.run("knock", REF, input="y\nn\nn\n")
     assert result.exit_code == 3
     assert "the listing was fetched, but no knock was sent" in result.output
+    assert owner.contacted == []
+
+
+def test_knock_contacts_nothing_when_the_listing_dropped_its_domain(fake: Fake) -> None:
+    owner = Republished("example.com", None)
+    fake.routes["POST /v0/knocks/inspect"] = owner
+    result = fake.run("knock", REF, input="y\nn\n")
+    assert result.exit_code == 3
+    assert "Owner       no owner claimed" in result.output
+    assert "the listing was fetched, but no knock was sent" in result.output
+    assert owner.contacted == []
+
+
+def test_a_check_that_fails_otherwise_is_reported(fake: Fake) -> None:
+    def answer(body: dict[str, Any]) -> dict[str, Any]:
+        if body.get("domain_check"):
+            raise ApiClientError(502, "directory", "the directory didn't answer")
+        return inspected(domain="example.com", state="unchecked")
+
+    fake.routes["POST /v0/knocks/inspect"] = answer
+    result = fake.run("knock", REF, input="y\n")
+    assert result.exit_code != 0
+    assert "the directory didn't answer" in result.output
+    assert not [k for _, k, _ in fake.calls if k == "POST /v0/knocks"]
 
 
 @pytest.mark.parametrize(

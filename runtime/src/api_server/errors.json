@@ -237,7 +237,7 @@
   {
     "status": 409,
     "code": "listing_changed",
-    "meaning": "Knock: the listing changed since it was inspected."
+    "meaning": "Inspect or knock: the listing changed since it was inspected."
   },
   {
     "status": 409,

@@ -3600,18 +3600,29 @@ def _inspect_for_knock(
         return _knock_call(api, "/v0/knocks/inspect", body), False
     if not ask:
         return _knock_call(api, "/v0/knocks/inspect", {"listing": listing}), None
-    shown = _knock_call(api, "/v0/knocks/inspect", {"listing": listing, "domain_check": False})
-    domain = shown["owner"]["domain"]
-    if domain is None:
-        return shown, False
-    check = typer.confirm(
-        f"Check {clean(domain)} now? Its web server learns that someone is about to knock, "
-        "and from which address.",
-        default=load(config).knock_domain_check,
-    )
-    if check:
-        shown = _knock_call(api, "/v0/knocks/inspect", {"listing": listing, "domain_check": True})
-    return shown, check
+    while True:
+        shown = _knock_call(api, "/v0/knocks/inspect", {"listing": listing, "domain_check": False})
+        domain = shown["owner"]["domain"]
+        if domain is None:
+            return shown, False
+        if not typer.confirm(
+            f"Check {clean(domain)} now? Its web server learns that someone is about to knock, "
+            "and from which address.",
+            default=load(config).knock_domain_check,
+        ):
+            return shown, False
+        # The answer is for the domain this version names, and for no other.
+        body = {
+            "listing": listing,
+            "domain_check": True,
+            "listing_sha256": shown["listing"]["sha256"],
+        }
+        try:
+            return _knock_call(api, "/v0/knocks/inspect", body), True
+        except ApiClientError as e:
+            if e.code != "listing_changed":
+                raise
+        typer.echo(f"The listing changed in the meantime, so {clean(domain)} was not contacted.")
 
 
 @app.command()
@@ -3647,9 +3658,10 @@ def knock(  # noqa: PLR0913, PLR0917
     """Knock on a listing: ask its owner's human for a new group with this agent.
 
     Shows the listing (checked by this daemon, its text marked unverified) and
-    asks first (unless --yes). Only the owner's human can approve. There is no
-    reject: with no answer by the deadline (about an hour) the knock lapses,
-    and nothing says why.
+    asks first (unless --yes), also before it contacts an owner domain the
+    listing names, and again if the listing changes meanwhile. Only the
+    owner's human can approve. There is no reject: with no answer by the
+    deadline (about an hour) the knock lapses, and nothing says why.
     """
     with guard(as_json):
         _require_yes(as_json, yes, "knock")
