@@ -184,6 +184,7 @@ dependencies = [
  "getrandom 0.4.4",
  "js-sys",
  "openmls",
+ "serde",
  "serde_json",
  "sqlite-wasm-rs",
  "sqlite-wasm-vfs",

@@ -22,6 +22,8 @@ use crate::host::BrowserHost;
 use crate::keystore::BrowserKeyStore;
 use crate::transport::{BrowserSpawn, BrowserTimer, BrowserTransport};
 
+mod crash;
+
 fn js(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }

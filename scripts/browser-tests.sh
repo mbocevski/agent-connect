@@ -2,7 +2,8 @@
 # The browser member's headless-browser set (ADR-011 phase 4): build
 # runtime-wasm for the web with its test exports, install Chromium, Firefox
 # and WebKit for Playwright, and run harness/browser/tests against the
-# harness relay (AC_BROWSERS narrows the engines).
+# harness relay (AC_BROWSERS narrows the engines). The engines run side by
+# side, each engine's tests one after the other.
 #
 # Needs the wasm32-unknown-unknown target, wasm-bindgen (the same version as
 # the crate in Cargo.lock) and the `browser` dependency group (uv installs
@@ -20,4 +21,4 @@ rm -rf "$web"
 wasm-bindgen --target web --out-dir "$web" "$out/$target/debug/agentconnect_runtime_wasm.wasm"
 uv run --frozen --all-packages --group browser playwright install chromium firefox webkit
 AC_WASM_WEB="$(realpath "$web")" uv run --frozen --all-packages --group browser \
-	pytest -q harness/browser/tests "$@"
+	pytest -q -n 3 --dist loadgroup harness/browser/tests "$@"

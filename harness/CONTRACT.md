@@ -29,7 +29,9 @@ browser member will run the same code as WebAssembly.
   Firefox and WebKit against the harness relay, today the relay link over
   the browser's WebSocket, the transport's refusals and the keystore on
   real IndexedDB, and the browser storage on real OPFS in a dedicated
-  worker.
+  worker. A crash test ends that worker at each of the core's failpoints of
+  a receive, around the inbox and between calls on its files, and the member
+  must end where one that was never stopped is.
 
 - **The daemon's and the SDK's tests** (`daemon/tests`, `sdk/python/tests`)
   test the Python that ships around the runtime: the configuration, the CLI,
