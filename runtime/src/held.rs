@@ -1105,6 +1105,9 @@ pub fn hold_for_approval(
     let mut queued = false;
     if let Some(task) = task
         && let Some((state, at)) = tasks::task_decision(&*tx, r.group_id, r.sender, task)?
+        // One from the future, stored while the clock was ahead, has ended:
+        // it would hold until the clock had caught up.
+        && at <= now
         && now.saturating_sub(at) < knob(r.settings, "task_approval_window_secs")
     {
         match state.as_str() {

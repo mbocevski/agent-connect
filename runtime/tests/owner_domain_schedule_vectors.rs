@@ -214,7 +214,7 @@ fn which_domains_are_due_is_the_pythons() {
         let fetched_at = |d: &str| fetches.get(d).map(|f| f["fetched_at"].as_i64().unwrap());
         let due = owner_domains::due(active, &rules, &waiting, &connected, fetched_at, now);
         assert_eq!(json!(due), case["due"], "case {i}: due");
-        let next = owner_domains::next_due(&waiting, &connected, fetched_at);
+        let next = owner_domains::next_due(&waiting, &connected, fetched_at, now);
         assert_eq!(json!(next), case["next_due"], "case {i}: next_due");
     }
 }

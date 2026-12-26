@@ -33,9 +33,10 @@ use agentconnect_runtime::platform::{
     TokioSpawn, TokioTimer, Tx,
 };
 use agentconnect_runtime::pyjson::Json;
-use agentconnect_runtime::rules::DisableOptions;
+use agentconnect_runtime::rules::{DisableOptions, connections};
 use agentconnect_runtime::sse::{SseHub, Subscription};
 use agentconnect_runtime::store::policy::AuditKeep;
+use agentconnect_runtime::store::{running, trust};
 use agentconnect_runtime::tokens::{
     API_TOKEN_FILE, HUMAN_TOKEN_FILE, Presented, RESTRICTED_TOKEN_FILE,
 };
@@ -1216,6 +1217,77 @@ async fn a_group_pinned_out_of_the_tier_shows_the_main_agent_no_context_of_it() 
     node.trust_revoke(&human, &group, None, false, false)
         .expect("revoked");
     assert_eq!(kept_by(&node, "restricted-a2a", &group), ["m-own"]);
+    node.stop().await;
+}
+
+/// A connection that a rule approved while the clock was ahead, and that the
+/// human pins once the clock is right: its lifetime is the pinned rule's, all
+/// of it, and what was counted before the pin isn't taken off.
+#[tokio::test]
+async fn a_connection_from_the_future_that_is_pinned_has_the_pinned_lifetime() {
+    const DAY: i64 = 86_400;
+    let (_dir, node, token, group) = revoking(Vec::new()).await;
+    run_sql(
+        &node,
+        &[
+            ("DELETE FROM trust_rules", Vec::new()),
+            rule_row(
+                "open",
+                "open",
+                r#"{"directory": "directory.example.org", "name": "a-listing"}"#,
+            ),
+            (
+                "UPDATE auto_connections SET rule = 'open', approved_at = ?, expires_at = ?",
+                vec![
+                    SqlValue::Integer(START + 400 * DAY),
+                    SqlValue::Integer(START + 401 * DAY),
+                ],
+            ),
+        ],
+    );
+    // Most of the old lifetime is counted by now.
+    let store = node.databases().unwrap();
+    store
+        .store()
+        .transaction(|tx| {
+            [0, 0, DAY - 1]
+                .iter()
+                .try_for_each(|ran| running::pass(tx, START, *ran))
+        })
+        .unwrap();
+    drop(store);
+    let (presented, access, peer) = human!(node, token);
+    let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
+        panic!("the human");
+    };
+    let mut body = json!({
+        "action": "create", "name": "pinned", "kind": "pinned",
+        "caps": {"lifetime_secs": 7 * DAY, "new_per_day": 20, "new_per_hour": 10, "open_at_once": 50},
+        "fields": {"entries": [{"identity": PEER, "label": null}]},
+    });
+    let preview = node
+        .trust_rule_preview(&human, &Json::from(&body))
+        .expect("previewed");
+    let Some(Json::String(hash)) = preview.get("hash") else {
+        panic!("a hash");
+    };
+    body["hash"] = json!(hash);
+    node.trust_rule_commit(&human, &Json::from(&body))
+        .expect("pinned");
+    let store = node.databases().unwrap();
+    let left = |ran: i64| {
+        store
+            .store()
+            .transaction(|tx| {
+                running::pass(tx, START, ran)?;
+                let auto = trust::open_autos(&*tx)?.remove(0);
+                assert_eq!((auto.rule.as_str(), &auto.group_id), ("pinned", &group));
+                assert_eq!(auto.approved_at, START + 400 * DAY);
+                Ok(connections::ends_at_with(&*tx, &auto, None, START)?.unwrap() - START)
+            })
+            .unwrap()
+    };
+    assert_eq!([left(0), left(5), left(DAY)], [7 * DAY, 7 * DAY, 6 * DAY]);
     node.stop().await;
 }
 

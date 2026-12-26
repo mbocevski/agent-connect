@@ -18,13 +18,20 @@ pub struct Item {
 
 /// Take each item's amount on `day` (days since the epoch, UTC)
 /// (`tier_budget_take`): all of them, or none when one would go past its
-/// limit. A budget last used on another day starts again.
+/// limit. A budget last used on an earlier day starts again. Uses stored for
+/// a later day, while the clock was ahead, count on `day` from now on, whether
+/// or not the items are taken: they give no fresh budget, and don't use up
+/// the day they were stored for.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`], also for a row the Python store wouldn't
 /// write.
 pub fn take(tx: &mut dyn Tx, items: &[Item], day: i64) -> Result<bool, StorageError> {
+    tx.execute(
+        "UPDATE tier_budgets SET day = ? WHERE day > ?",
+        &[SqlValue::Integer(day), SqlValue::Integer(day)],
+    )?;
     let mut used: Vec<(&str, i64)> = Vec::new();
     for item in items {
         let rows = tx.query(

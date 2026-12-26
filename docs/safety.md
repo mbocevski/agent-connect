@@ -701,7 +701,8 @@ included. Approving it lets the task's later inbound updates
 through without a hold, for `task_approval_window_secs` (600 seconds, at
 most 3600, apart from how long a hold may wait) or until the task ends,
 whichever comes first; after that, the next update is held again as
-a new first update. Rejecting it, or letting it expire, drops the task's
+a new first update. So is the next one if the approval was stored with a time
+later than this computer's clock shows. Rejecting it, or letting it expire, drops the task's
 updates (`task_rejected`) for as long. None of these count as violations.
 
 The approval covers only what the peer sends on that task. It never covers
@@ -1029,7 +1030,11 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   `result`, `on_revoke`). A fetch that fails has no effect until no fetch has
   vouched for 7 days; then `on_revoke` applies too. It never undoes a
   revocation, or a file that stopped vouching: that stays decisive, through any
-  number of failed fetches, until a fetch vouches again. `remove` ends the
+  number of failed fetches, until a fetch vouches again. If the last
+  fetch was stored more than 5 minutes ahead of this computer's clock, the
+  domain is read again at once, and a knock waits for that. A connection stays
+  meanwhile: its 7 days are counted as a lifetime is
+  ([Caps and lifetimes](#caps-and-lifetimes)). `remove` ends the
   connection as a revoked one ends (`auto_connection_ended`, reason
   `owner_domain_revoked`), a verified member's included. `leave` keeps it. A failed fetch raises
   `owner_domain_check_failed` (`domain`, `reason`), at most once a day per
@@ -1107,6 +1112,18 @@ approval counts, whether or not its connection was made. A rule removed and made
 again under its name starts its own hour and day afresh, while the 80 a day
 across rules still counts the approvals it made before.
 
+A connection's lifetime runs by this computer's clock. If the approval's stored
+time is later than the clock shows, the clock was ahead then or is behind now,
+and the daemon can't tell which. It changes no stored time. Instead it counts
+the time it has been running since it noticed, which it does within an hour, and
+ends the connection once that reaches the lifetime. So a clock that is behind,
+as after a start without a network, ends no connection early that was approved
+before, and one that was ahead doesn't keep a connection open for as long as it
+was ahead. A connection approved while the clock was behind looks older once it
+is right, and can end at once. The time that the daemon is off or the computer
+asleep isn't counted, nor what ran since the last hourly count if the daemon is
+killed, so a connection that is counted can last longer by that.
+
 A rule at a cap is passed over and the next one tried. Nothing tells the
 requester. If a rule with another anchor matched, the request waits for the
 human; a knock whose only match was an `open` rule at its cap is dropped, so a
@@ -1161,7 +1178,11 @@ profile until the daemon has a restricted tier to connect into.
   `tier: "restricted"`, whatever the group's `allow_files` and
   `frame_text` say.
 - The daily budgets are kept in the encrypted database, so a restart doesn't
-  reset them, and the reconnect drain doesn't pass them. A day is a UTC day.
+  reset them, and the reconnect drain doesn't pass them. A day is a UTC day by
+  this computer's clock. If the clock goes ahead to a later day, that day's
+  budget is there to use; once the clock is put back, what was used of it
+  counts for the current day. So each time the clock goes ahead and back, a
+  connection can get at most one day's budget extra.
 - A message past a budget is dropped. Nothing tells the sender, it isn't a
   violation of its, and the human hears `tier_budget_exhausted` (`data`:
   `rule`) once per rule and day.

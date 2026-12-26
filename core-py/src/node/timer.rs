@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 #[cfg(feature = "test-hooks")]
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "test-hooks")]
 use agentconnect_runtime::platform::ManualTimer;
@@ -30,6 +30,14 @@ impl Timer for NodeTimer {
             Self::System(t) => t.now(),
             #[cfg(feature = "test-hooks")]
             Self::Test(t) => t.now(),
+        }
+    }
+
+    fn running(&self) -> Duration {
+        match self {
+            Self::System(t) => t.running(),
+            #[cfg(feature = "test-hooks")]
+            Self::Test(t) => t.running(),
         }
     }
 

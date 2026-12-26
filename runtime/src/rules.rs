@@ -917,6 +917,7 @@ fn record_writes(h: &mut dyn RulesHost, change: &Change<'_>) -> Result<(), Error
                 PINNED.anchor,
                 &hash,
                 expires_at,
+                now,
             )?;
             if m["reveals_group"] == true && after["profile"] != "restricted" {
                 h.tx().execute(

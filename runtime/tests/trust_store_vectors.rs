@@ -203,6 +203,7 @@ fn step(tx: &mut dyn Tx, s: &Value) -> Result<Value, StorageError> {
                 &st("anchor"),
                 &st("rule_hash"),
                 a["expires_at"].as_i64(),
+                i64::MAX, // no approval is later
             )?;
             Value::Null
         }

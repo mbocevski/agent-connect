@@ -537,7 +537,8 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         // The tier's lifetime, read one way, as the trust routes read it.
         let tier = super::tier::tier_profile(tx, group_id)?
             .and_then(|profile| profile.get("lifetime_secs").copied());
-        Ok(Some((c.ended_at, connections::ends_at_with(tx, &c, tier)?)))
+        let ends = connections::ends_at_with(tx, &c, tier, self.now())?;
+        Ok(Some((c.ended_at, ends)))
     }
     /// The approved knock's new group, in the node's core: this instance
     /// alone in it, the knocker added by the Add the approval queues.
@@ -718,6 +719,9 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
     /// The node starts only with none active while their port is missing
     /// ([`Node::open`](super::Node::open)), so none is left active here.
     fn end_due(&self) -> Result<(), StorageError> {
+        if let Some(node) = self.node.get() {
+            node.count_running();
+        }
         self.with_rules(|h| crate::rules::connections::end_due(h))
     }
     fn next_end(&self) -> Result<Option<i64>, StorageError> {
@@ -1368,8 +1372,8 @@ mod tests {
         SqlValue::Text(s.to_owned())
     }
 
-    fn execute<M: Timer + 'static>(
-        node: &Node<NativeTransport, M>,
+    fn execute<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
         sql: &str,
         params: &[SqlValue],
     ) {
@@ -1380,8 +1384,8 @@ mod tests {
             .unwrap();
     }
 
-    fn query<M: Timer + 'static>(
-        node: &Node<NativeTransport, M>,
+    fn query<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
         sql: &str,
         params: &[SqlValue],
     ) -> Vec<Vec<SqlValue>> {
@@ -2386,6 +2390,106 @@ mod tests {
             .transaction(|tx| tx.query("SELECT COUNT(*) FROM auto_connections", &[]))
             .unwrap();
         assert_eq!(left, [[SqlValue::Integer(1)]]);
+    }
+
+    /// A rule's connection from `approved_at` for a day, and one that never
+    /// ends, on a node whose clock is at `now`.
+    fn made<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        group: &str,
+        approved_at: i64,
+    ) {
+        for (identity, expires_at) in [
+            ("ac:v0:a", SqlValue::Integer(approved_at + 86_400)),
+            ("ac:v0:b", SqlValue::Null),
+        ] {
+            execute(
+                node,
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                 request_id, rule_hash, approved_at, expires_at, mailbox_id) VALUES (?, ?, \
+                 'gone', 'pinned', 'join', ?, 'h', ?, ?, 'mb-k')",
+                &[
+                    text(group),
+                    text(identity),
+                    text(identity),
+                    SqlValue::Integer(approved_at),
+                    expires_at,
+                ],
+            );
+        }
+    }
+
+    /// Which of the two are open, and that their times are as stored.
+    fn open_of<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        approved_at: i64,
+    ) -> Vec<bool> {
+        let rows = query(
+            node,
+            "SELECT approved_at, ended_at IS NULL FROM auto_connections ORDER BY identity",
+            &[],
+        );
+        let at = SqlValue::Integer(approved_at);
+        assert!(rows.iter().all(|r| r[0] == at), "no time is rewritten");
+        rows.iter().map(|r| r[1] == SqlValue::Integer(1)).collect()
+    }
+
+    /// A rule's connection made while the clock was ahead lasts its lifetime
+    /// from when the node noticed it, not until the time it was stored with.
+    #[tokio::test]
+    async fn a_connection_made_in_the_future_ends_after_its_lifetime() {
+        let hour = std::time::Duration::from_hours(1);
+        for ahead in [3600, 30 * 86_400, 40 * 365 * 86_400] {
+            let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+            let at = node.now_secs() + ahead;
+            made(&node, &group, at);
+            let host = NodeKnockHost::new(&node).unwrap();
+            host.end_due().unwrap();
+            let left = || host.next_end().unwrap().map(|e| e - node.now_secs());
+            assert_eq!(left(), Some(86_400), "{ahead}");
+            // Counted from the first pass after the one that noticed it.
+            node.timer.advance(hour);
+            host.end_due().unwrap();
+            assert_eq!(left(), Some(86_400), "{ahead}");
+            node.timer.advance(std::time::Duration::from_secs(86_399));
+            host.end_due().unwrap();
+            assert_eq!(left(), Some(1), "{ahead}");
+            assert_eq!(open_of(&node, at), [true, true], "{ahead}");
+            node.timer.advance(std::time::Duration::from_secs(1));
+            host.end_due().unwrap();
+            assert_eq!(open_of(&node, at), [false, true], "{ahead}");
+            assert_eq!(left(), None);
+        }
+    }
+
+    /// The clock is behind for an hour, by an hour or by years, and then put
+    /// right: a rule's connection ends when it would have, not before.
+    #[tokio::test]
+    async fn a_clock_that_is_behind_ends_no_connection() {
+        for behind in [3600, 1_700_000_000_i64] {
+            let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+            let real = node.now_secs() + behind;
+            made(&node, &group, real - 60);
+            let host = NodeKnockHost::new(&node).unwrap();
+            for _ in 0..3 {
+                host.end_due().unwrap();
+                node.timer.advance(std::time::Duration::from_mins(20));
+            }
+            // Put right by a jump, which counts nothing.
+            let set = |at: i64| {
+                let since = std::time::Duration::from_secs(u64::try_from(at).unwrap());
+                node.timer.set_clock(std::time::UNIX_EPOCH + since);
+            };
+            set(real + 3600);
+            host.end_due().unwrap();
+            assert_eq!(host.next_end().unwrap(), Some(real - 60 + 86_400));
+            set(real - 60 + 86_399);
+            host.end_due().unwrap();
+            assert_eq!(open_of(&node, real - 60), [true, true], "{behind}");
+            set(real - 60 + 86_400);
+            host.end_due().unwrap();
+            assert_eq!(open_of(&node, real - 60), [false, true], "{behind}");
+        }
     }
 
     /// A rule's connection past its end whose knocker is a member ends

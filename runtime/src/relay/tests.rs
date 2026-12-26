@@ -2402,6 +2402,10 @@ impl Timer for Laptop {
         Clock::now(self)
     }
 
+    fn running(&self) -> Duration {
+        self.started.elapsed()
+    }
+
     /// As the native timer: what is left by the wall clock, waited on the
     /// monotonic one.
     fn sleep_until(&self, at: SystemTime) -> impl Future<Output = ()> + Send {

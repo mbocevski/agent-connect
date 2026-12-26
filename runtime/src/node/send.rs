@@ -1183,6 +1183,40 @@ mod tests {
         assert!(matches!(send(), Queued::Done(_, "queued")), "a new day");
     }
 
+    /// A day's budget used up while the clock was ahead is used up today, once
+    /// the clock is right, and starts again tomorrow: not only once the day it
+    /// was stored with has passed. The refused send keeps that, so nothing
+    /// else has to run in between.
+    #[tokio::test]
+    async fn a_budget_used_up_on_a_future_day_starts_again_tomorrow() {
+        use crate::budget::DAY_SECS;
+        use crate::store::budgets::{self, Item};
+
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let send = || {
+            node.queue_message(&agents(&group, "a2a.message", &text()))
+                .unwrap()
+        };
+        let limit = crate::tier::restricted_limits(None).unwrap()["endpoint_sends_per_day"];
+        let day = node.now_secs().div_euclid(DAY_SECS);
+        let spent = Item {
+            key: format!("sends/{group}"),
+            amount: limit,
+            limit,
+        };
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                tx.execute("UPDATE groups SET tier = 1", &[])?;
+                budgets::take(tx, &[spent], day + 30)
+            })
+            .unwrap();
+        assert!(matches!(send(), Queued::Refused(r) if r.code == "rate_limited"));
+        node.timer.advance(std::time::Duration::from_hours(24));
+        assert!(matches!(send(), Queued::Done(_, "queued")), "a new day");
+    }
+
     /// A message to a group that requires the human's approval of what this
     /// instance sends is held (`_hold_outbound`): its held item keeps the
     /// payload, `message_held` is recorded with the message's transaction,
