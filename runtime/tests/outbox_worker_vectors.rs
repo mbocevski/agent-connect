@@ -18,7 +18,7 @@ use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::send::{BoxFuture, Ran, Stop};
 use agentconnect_runtime::store::outbox::{self, OutboxRow, STORED_DEPTH};
 use agentconnect_runtime::store::{GroupRow, Store};
-use agentconnect_runtime::worker::{Sched, WorkerHost, step};
+use agentconnect_runtime::worker::{RowFailedHost, Sched, WorkerHost, row_failed, step};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -127,31 +127,47 @@ impl WorkerHost for Host<'_> {
         self.run("run_proposal", row.seq)
     }
 
-    fn finish_row(
-        &self,
-        seq: i64,
-        state: &str,
-        unsent: Option<(&str, &str)>,
-    ) -> Result<Option<Json>, Stop> {
+    fn end_row<'a>(
+        &'a self,
+        row: &'a OutboxRow,
+        state: &'a str,
+        code: &'a str,
+        unsent: Option<(&'a str, &'a str)>,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
         self.call("tx".into());
-        self.call(format!("update_outbox:{seq}:None:{state}"));
-        let mut event = None;
+        self.call(format!("update_outbox:{}:None:{state}", row.seq));
+        let mut event = Json::Null;
         if let Some((group_id, msg_id)) = unsent {
             self.call(format!("floor_unsent:{group_id}:{msg_id}"));
-            event = Some(self.floor_event.clone()).filter(|e| *e != Json::Null);
+            event = self.floor_event.clone();
         }
         self.call("tx_end".into());
-        Ok(event)
+        if event != Json::Null {
+            self.call(format!("notify:{}", pyjson::dumps(&event)));
+        }
+        Box::pin(async move {
+            if state == "done" {
+                return Ok(());
+            }
+            row_failed(self, row, code).await
+        })
     }
 
     fn fail_unreadable(&self) -> Result<Option<i64>, StorageError> {
         panic!("the vectors' rows are all readable");
     }
 
-    fn notify(&self, event: Json) -> BoxFuture<'_, Result<(), Stop>> {
-        self.call(format!("notify:{}", pyjson::dumps(&event)));
-        ready(Ok(()))
+    fn may_have_landed(&self, _: i64) -> bool {
+        false
     }
+
+    fn pulse(&self) {
+        self.call("pulse".into());
+    }
+}
+
+impl RowFailedHost for Host<'_> {
+    type Error = Stop;
 
     fn sas_send_failed(&self, sas: &Json, code: &str) {
         self.call(format!("sas_send_failed:{}:{code}", pyjson::dumps(sas)));
@@ -174,10 +190,6 @@ impl WorkerHost for Host<'_> {
         true
     }
 
-    fn may_have_landed(&self, _: i64) -> bool {
-        false
-    }
-
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -195,10 +207,6 @@ impl WorkerHost for Host<'_> {
             pyjson::dumps(&data)
         ));
         ready(Ok(()))
-    }
-
-    fn pulse(&self) {
-        self.call("pulse".into());
     }
 }
 
@@ -389,43 +397,22 @@ fn a_turn_fails_an_unreadable_row_or_reports_the_failure() {
         ) -> BoxFuture<'a, Result<Ran, Stop>> {
             unreachable!()
         }
-        fn finish_row(
-            &self,
-            _: i64,
-            _: &str,
-            _: Option<(&str, &str)>,
-        ) -> Result<Option<Json>, Stop> {
+        fn end_row<'a>(
+            &'a self,
+            _: &'a OutboxRow,
+            _: &'a str,
+            _: &'a str,
+            _: Option<(&'a str, &'a str)>,
+        ) -> BoxFuture<'a, Result<(), Stop>> {
             unreachable!()
         }
         fn fail_unreadable(&self) -> Result<Option<i64>, StorageError> {
             Ok(self.unreadable.lock().unwrap().take())
         }
-        fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
-            unreachable!()
-        }
-        fn sas_send_failed(&self, _: &Json, _: &str) {}
-        fn removal_failed(&self, _: &str, _: &str, _: &str) -> Result<(), Stop> {
-            unreachable!()
-        }
-        fn succession_failed(&self, _: &str, _: &Json) -> Result<bool, Stop> {
-            unreachable!()
-        }
         fn may_have_landed(&self, _: i64) -> bool {
             true
         }
 
-        fn in_sync(&self, _: &str) -> bool {
-            unreachable!()
-        }
-        fn emit<'a>(
-            &'a self,
-            _: &'a str,
-            _: &'a str,
-            _: Option<&'a str>,
-            _: Json,
-        ) -> BoxFuture<'a, Result<(), Stop>> {
-            unreachable!()
-        }
         fn pulse(&self) {
             self.calls.lock().unwrap().push("pulse".into());
         }

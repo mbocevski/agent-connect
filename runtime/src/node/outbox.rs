@@ -38,11 +38,13 @@ use agentconnect_core::rng::Rng;
 use serde_json::Value;
 
 use super::Node;
+use super::apply::run_to_end;
 use super::commits::Committer;
+use super::tx::InTx;
 use crate::commit::Refusal;
 use crate::freshness;
 use crate::groups;
-use crate::inbound::Kind;
+use crate::inbound::{Failure, Kind};
 use crate::outbox::{Conflict, Queue, Refused, Scheduler};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
@@ -200,46 +202,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ) -> Result<(), Stop> {
         self.transact(None, |t| t.emit(Some(group_id), kind, cause, data))
             .map_err(stop_of)
-    }
-
-    /// A removal that ends a rule's connection failed for good
-    /// (`Rules.removal_failed`): the rules record it and the human hears
-    /// `auto_connection_end_failed`, in a transaction of its own, before the
-    /// row's `commit_failed`. A seam the rules reach waits for its port.
-    pub(super) fn outbox_removal_failed(
-        &self,
-        group_id: &str,
-        identity: &str,
-        code: &str,
-    ) -> Result<(), Stop> {
-        self.transact(None, |t| {
-            let host = super::api::hosts::ApiHost::new(t);
-            let told = {
-                let mut tx = t.lend();
-                crate::rules::connections::removal_failed(
-                    &host, &mut **tx, group_id, identity, code,
-                )
-            };
-            if let Some(port) = host.seam() {
-                return Err(super::inbound::not_ported(port));
-            }
-            told.map_err(super::inbound::storage)
-        })
-        .map_err(stop_of)
-    }
-
-    /// A succession commit failed for good
-    /// (`Engine._succession_failed`), in a transaction of its own: whether
-    /// the human is to hear of it.
-    pub(super) fn outbox_succession_failed(
-        &self,
-        group_id: &str,
-        intent: &Json,
-    ) -> Result<bool, Stop> {
-        self.transact(None, |t| {
-            super::succession::commit_failed(t, group_id, intent)
-        })
-        .map_err(stop_of)
     }
 
     /// One short transaction of the store, its failure retried.
@@ -447,6 +409,149 @@ impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
     }
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
+    fn end(
+        &self,
+        row: &OutboxRow,
+        state: &str,
+        code: &str,
+        unsent: Option<(&str, &str)>,
+    ) -> Result<(), Stop> {
+        // The core is asked before the store is locked.
+        let named = match (row.group_id.as_deref(), row.payload.get("intent")) {
+            (Some(group_id), Some(intent)) if state != "done" => {
+                self.named_member(group_id, intent)
+            }
+            _ => None,
+        };
+        let ended = |t: &InTx<'_, T, M>| {
+            t.stored(|tx| match state {
+                outbox::REFUSED => outbox::set_refused(tx, row.seq, None),
+                _ => outbox::update(tx, row.seq, None, Some(state)),
+            })?;
+            unsent.map_or(Ok(()), |(group_id, msg_id)| {
+                super::floor::unsent(t, group_id, msg_id)
+            })
+        };
+        let told = self.node.transact(None, |t| {
+            ended(t)?;
+            if state != "done" {
+                let host = Ending::new(t, named);
+                // Every step of it is ready at once.
+                run_to_end(worker::row_failed(&host, row, code)).unwrap_or_else(|| {
+                    Err(super::inbound::storage(StorageError::Backend(
+                        "row_failed: pending".into(),
+                    )))
+                })?;
+            }
+            t.failpoints("outbox_end")
+        });
+        match told {
+            Err(f) if !matches!(f.kind, Kind::Transient | Kind::WaitsUnbounded) => {
+                // It would fail on every try: the row ends all the same, or it
+                // would hold up every row behind it for good.
+                tracing::error!(kind = %row.kind, "outbox_failure_untold");
+                self.node.transact(None, ended).map_err(stop_of)?;
+            }
+            told => told.map_err(stop_of)?,
+        }
+        if state != "done"
+            && row.kind == "app"
+            && let Some(sas) = row.payload.get("sas").filter(|s| **s != Json::Null)
+        {
+            self.sas_send_failed(sas, code);
+        }
+        Ok(())
+    }
+
+    /// The SAS runs hear of it (`Sas.on_send_failed`), in a transaction
+    /// of their own: a run doesn't outlive this process. Its failure is
+    /// logged: the row has failed already.
+    fn sas_send_failed(&self, sas: &Json, code: &str) {
+        let meta = Value::from(sas);
+        let told = self
+            .node
+            .transact(None, |t| self.node.sas_send_failed(t, &meta, code));
+        if let Err(failure) = told {
+            // The kind only: a store failure's reason may carry its text.
+            tracing::warn!(kind = ?failure.kind, "sas_send_failed_unheard");
+        }
+    }
+}
+
+/// Telling whoever waits for a row that failed, in the transaction that ends
+/// it ([`worker::row_failed`]).
+struct Ending<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
+    t: &'b InTx<'a, T, M>,
+    /// Whether one that a removal names is in the group, as
+    /// [`Worker::named_member`] says.
+    named: Option<bool>,
+}
+
+impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Ending<'b, 'a, T, M> {
+    fn new(t: &'b InTx<'a, T, M>, named: Option<bool>) -> Self {
+        Self { t, named }
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> worker::RowFailedHost for Ending<'_, '_, T, M> {
+    type Error = Failure;
+
+    /// Heard once the row has ended ([`Worker::end`]).
+    fn sas_send_failed(&self, _: &Json, _: &str) {}
+
+    /// The rules record it and the human hears `auto_connection_end_failed`,
+    /// before the row's `commit_failed`.
+    fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Failure> {
+        let host = super::api::hosts::ApiHost::new(self.t);
+        let told = {
+            let mut tx = self.t.lend();
+            crate::rules::connections::removal_failed(&host, &mut **tx, group_id, identity, code)
+        };
+        if let Some(port) = host.seam() {
+            return Err(super::inbound::not_ported(port));
+        }
+        told.map_err(super::inbound::storage)
+    }
+
+    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Failure> {
+        super::succession::commit_failed(self.t, group_id, intent)
+    }
+
+    /// As the core has the group now. A group this instance is no longer in
+    /// shows only who was there when it went.
+    fn still_there(&self, _: &str, intent: &Json) -> Option<bool> {
+        self.named
+            .filter(|_| matches!(intent.get("instances"), Some(Json::Array(_))))
+    }
+
+    fn still_member(&self, _: &str, _: &Json) -> bool {
+        self.named == Some(true)
+    }
+
+    fn in_sync(&self, group_id: &str) -> bool {
+        self.t
+            .stored(|tx| store::groups::get(tx, group_id))
+            .is_ok_and(|g| g.is_some_and(|g| g.status == "active" && !g.out_of_sync))
+    }
+
+    fn emit<'r>(
+        &'r self,
+        group_id: &'r str,
+        kind: &'r str,
+        cause: Option<&'r str>,
+        data: Json,
+    ) -> BoxFuture<'r, Result<(), Failure>> {
+        let update = Json::String("update".into());
+        if kind == "commit_failed" && data.get("intent") == Some(&update) {
+            // A key update a message began with (SPEC 3.1), which nobody
+            // asked for: the next message begins with one again.
+            return ready(Ok(()));
+        }
+        ready(self.t.emit(Some(group_id), kind, cause, &data))
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M> {
     fn wait_connected(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.node.link.wait_connected())
@@ -524,32 +629,17 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         })
     }
 
-    /// The row's state, and a failed floor grant's write taken back in the
-    /// same transaction (`FloorService.unsent`); its `floor_changed` is
-    /// recorded there and told once it commits, so nothing is left to tell.
-    fn finish_row(
-        &self,
-        seq: i64,
-        state: &str,
-        unsent: Option<(&str, &str)>,
-    ) -> Result<Option<Json>, Stop> {
-        if state == outbox::REFUSED {
-            self.node
-                .outbox_stored(|tx| outbox::set_refused(tx, seq, None))?;
-            return Ok(None);
-        }
-        let Some((group_id, msg_id)) = unsent else {
-            self.node
-                .outbox_stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
-            return Ok(None);
-        };
-        self.node
-            .transact(None, |t| {
-                t.stored(|tx| outbox::update(tx, seq, None, Some(state)))?;
-                super::floor::unsent(t, group_id, msg_id)
-            })
-            .map_err(super::floor::stop_of)?;
-        Ok(None)
+    /// One transaction for the row's state, a failed floor grant's write and
+    /// what [`worker::row_failed`] tells, so that none is there without the
+    /// others.
+    fn end_row<'a>(
+        &'a self,
+        row: &'a OutboxRow,
+        state: &'a str,
+        code: &'a str,
+        unsent: Option<(&'a str, &'a str)>,
+    ) -> BoxFuture<'a, Result<(), Stop>> {
+        ready(self.end(row, state, code, unsent))
     }
 
     fn fail_unreadable(&self) -> Result<Option<i64>, StorageError> {
@@ -566,46 +656,6 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         Ok(failed)
     }
 
-    /// Only the floor's come here, and the node records them in their
-    /// transaction and tells them once it commits: nothing is left to tell.
-    fn notify(&self, _: Json) -> BoxFuture<'_, Result<(), Stop>> {
-        ready(Ok(()))
-    }
-
-    /// The SAS runs hear of it (`Sas.on_send_failed`), in a transaction
-    /// of their own. Its failure is logged: the row has failed already.
-    fn sas_send_failed(&self, sas: &Json, code: &str) {
-        let meta = Value::from(sas);
-        let told = self
-            .node
-            .transact(None, |t| self.node.sas_send_failed(t, &meta, code));
-        if let Err(failure) = told {
-            // The kind only: a store failure's reason may carry its text.
-            tracing::warn!(kind = ?failure.kind, "sas_send_failed_unheard");
-        }
-    }
-
-    fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop> {
-        self.node.outbox_removal_failed(group_id, identity, code)
-    }
-
-    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop> {
-        self.node.outbox_succession_failed(group_id, intent)
-    }
-
-    /// As the core has the group now. A group this instance is no longer in
-    /// shows only who was there when it went.
-    fn still_there(&self, group_id: &str, intent: &Json) -> Option<bool> {
-        let Some(Json::Array(_)) = intent.get("instances") else {
-            return None;
-        };
-        self.named_member(group_id, intent)
-    }
-
-    fn still_member(&self, group_id: &str, intent: &Json) -> bool {
-        self.named_member(group_id, intent) == Some(true)
-    }
-
     fn never_sent(&self, seq: i64) -> bool {
         self.node
             .outbox_stored(|tx| outbox::never_sent(tx, seq))
@@ -616,28 +666,6 @@ impl<T: Transport + 'static, M: Timer + 'static> WorkerHost for Worker<'_, T, M>
         self.node
             .outbox_stored(|tx| outbox::may_have_landed(tx, seq))
             .unwrap_or(true)
-    }
-
-    fn in_sync(&self, group_id: &str) -> bool {
-        self.node
-            .outbox_stored(|tx| store::groups::get(tx, group_id))
-            .is_ok_and(|g| g.is_some_and(|g| g.status == "active" && !g.out_of_sync))
-    }
-
-    fn emit<'a>(
-        &'a self,
-        group_id: &'a str,
-        kind: &'a str,
-        cause: Option<&'a str>,
-        data: Json,
-    ) -> BoxFuture<'a, Result<(), Stop>> {
-        let update = Json::String("update".into());
-        if kind == "commit_failed" && data.get("intent") == Some(&update) {
-            // A key update a message began with (SPEC 3.1), which nobody
-            // asked for: the next message begins with one again.
-            return ready(Ok(()));
-        }
-        ready(self.node.outbox_emit(group_id, kind, cause, &data))
     }
 
     fn pulse(&self) {
@@ -1158,9 +1186,11 @@ pub(super) mod tests {
     }
 
     pub(in crate::node) async fn step(node: &Memory) {
-        worker::step(&Worker { node }, &mut NodeSched { node })
-            .await
-            .unwrap();
+        turn(node).await.unwrap();
+    }
+
+    pub(in crate::node) async fn turn(node: &Memory) -> Result<(), Stop> {
+        worker::step(&Worker { node }, &mut NodeSched { node }).await
     }
 
     fn row(node: &Memory, msg_id: &str) -> Vec<SqlValue> {
@@ -1861,24 +1891,18 @@ pub(super) mod tests {
         assert!(lock(&node.outbox.sched).state().throttled_until > 0.0);
         let worker = Worker { node: &node };
         assert_eq!(worker.fail_unreadable().unwrap(), None);
-        assert_eq!(worker.notify(Json::Null).await, Ok(()), "recorded already");
         worker.sas_send_failed(&Json::Null, "x");
-        // A removal for no rule's connection: nothing to tell.
-        assert_eq!(worker.removal_failed(&group, "ac:v0:p", "x"), Ok(()));
         // A grant the register holds nothing pending for: nothing taken back.
+        let sent = OutboxRow {
+            payload: json_object! {"msg_id": "m"},
+            ..row
+        };
         assert_eq!(
-            worker.finish_row(1, "failed", Some((&group, "m"))),
-            Ok(None)
+            worker
+                .end_row(&sent, "failed", "x", Some((&group, "m")))
+                .await,
+            Ok(())
         );
-        worker
-            .emit(
-                &group,
-                "send_failed",
-                None,
-                json_object! {"msg_id": "m", "code": "x"},
-            )
-            .await
-            .unwrap();
         let app = App::new(&node);
         assert!(!app.has_pending_proposals(&group).unwrap());
         assert_eq!(
@@ -2682,24 +2706,27 @@ pub(super) mod tests {
         assert_eq!(stop_of(failure(Kind::WaitsUnbounded)), Stop::Transient);
     }
 
-    /// The outbox's event about a group whose row no reader can interpret
-    /// fails the row alone, never retried for ever.
+    /// What can never be told about a row, as its group's own row can't be
+    /// read, doesn't keep the row: it would hold up the ones behind it for good.
     #[tokio::test]
-    async fn an_event_the_outbox_cant_record_for_good_fails_its_row() {
+    async fn a_row_ends_untold_if_telling_can_never_work() {
         let (_dir, node, group, _peer) = connected().await;
+        let app = App::new(&node);
+        let payload = json_object! {"msg_id": "m"};
+        let seq = app.enqueue("app", &group, &payload, 0).unwrap();
+        let row = app.outbox_row(seq).unwrap().unwrap();
         write(
             &node,
             "UPDATE groups SET hidden = 'not a flag', tier = 'not a flag'",
         );
-        let emitted = Worker { node: &node }
-            .emit(
-                &group,
-                "send_failed",
-                None,
-                json_object! {"msg_id": "m", "code": "x"},
-            )
-            .await;
-        assert!(matches!(emitted, Err(Stop::Error(_))), "{emitted:?}");
+        let worker = Worker { node: &node };
+        assert_eq!(worker.end_row(&row, "failed", "x", None).await, Ok(()));
+        assert_eq!(app.outbox_row(seq).unwrap().unwrap().state, "failed");
+        let told = query(
+            &node,
+            "SELECT count(*) FROM events WHERE type = 'send_failed'",
+        );
+        assert_eq!(told[0][0], SqlValue::Integer(0));
     }
 
     /// Start a SAS run with the peer the SAS tests use, as the human's

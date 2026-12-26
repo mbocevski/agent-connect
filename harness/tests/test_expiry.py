@@ -6,8 +6,11 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 
+import pytest
+
 from agentconnect.keystore import FileKeystore
 from agentconnect_harness.cluster import Cluster, Node
+from agentconnect_harness.crash import arm, cut_off
 from agentconnect_harness.limits import JOIN_CLOSED_GRACE_SECS
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.stored import stored
@@ -61,3 +64,32 @@ async def test_expired_invites_and_joins_lose_their_secrets(
     (join,) = (await stored(b, "joins"))["joins"]
     assert (join["status"], join["group_id"]) == ("expired", None)
     assert b_keys.get(f"join/{iid}") is None
+
+
+@pytest.mark.hosts("rust")
+@pytest.mark.parametrize("step", ["in_tx", "after_tx"])
+async def test_a_crash_as_a_join_ends_loses_no_news(
+    cluster: Cluster, advance: Advance, step: str
+) -> None:
+    """The join ends and the human is told in one step, and its secret goes
+    after a restart too."""
+    a = await cluster.node("a", auto_approve=False)
+    b = await cluster.node("b")
+    gid = await a.create_group("Short")
+    await a.idle()
+    invite = await a.create_invite(gid, ttl_secs=600)
+    await b.accept_invite(invite["url"])
+    await a.wait(lambda: len(a.approvals()) == 1)
+    await b.idle()
+    await b.stop()
+    await advance(600 + 30 + JOIN_CLOSED_GRACE_SECS)
+    await b.start()
+    arm(b, f"join_end.{step}")
+    await cut_off(b, f"join_end.{step}")
+
+    await advance(JOIN_CLOSED_GRACE_SECS)
+    await b.wait(lambda: bool(b.adapter.of_type("join_failed")))
+    kept = await stored(b, "joins", "events")
+    assert [j["status"] for j in kept["joins"]] == ["expired"]
+    assert [e["type"] for e in kept["events"] if e["type"] == "join_failed"] == ["join_failed"]
+    assert FileKeystore(b.data_dir / "keys").get(f"join/{invite['invite_id']}") is None

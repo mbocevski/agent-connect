@@ -1061,17 +1061,16 @@ impl crate::joins::check::CheckJoinsHost for Closed<'_> {
         }
         read
     }
-    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, crate::inbound::Failure> {
-        self.host.end_join(invite_id, status)
+    fn fail_join(
+        &self,
+        invite_id: &str,
+        status: &str,
+        data: crate::pyjson::Json,
+    ) -> Result<bool, crate::inbound::Failure> {
+        self.host.fail_join(invite_id, status, data)
     }
     fn forget_secret(&self, name: &str) -> Result<(), crate::inbound::Failure> {
         self.host.forget_secret(name)
-    }
-    fn emit_join_failed(
-        &self,
-        data: crate::pyjson::Json,
-    ) -> crate::inbound::BoxFuture<'_, Result<(), crate::inbound::Failure>> {
-        self.host.emit_join_failed(data)
     }
 }
 
@@ -1294,8 +1293,11 @@ async fn the_expiry_pass_leaves_a_join_a_welcome_ended_meanwhile() {
     node.tx(|tx| crate::store::invites::finish_join(tx, "inv-x", "joined", Some("g-1")))
         .unwrap();
     let host = super::Housekeeper(&node);
-    assert!(!host.expire_join("inv-x").unwrap(), "joined meanwhile");
-    assert!(host.expire_join("inv-y").unwrap());
+    let told = || query(&node, "SELECT data FROM events WHERE type = 'join_failed'").len();
+    host.expire_join("inv-x").unwrap();
+    assert_eq!(told(), 0, "joined meanwhile");
+    host.expire_join("inv-y").unwrap();
+    assert_eq!(told(), 1);
     assert_eq!(
         query(
             &node,
@@ -1506,4 +1508,62 @@ async fn a_secret_that_can_be_neither_deleted_nor_kept_is_logged_without_its_nam
         "{lines:?}"
     );
     w.node.stop().await;
+}
+
+/// The store fails as the end of a join is told: the join is as before, and
+/// the next look ends it and tells it, once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_join_doesnt_end_without_being_told() {
+    for expired in [false, true] {
+        let keys = Arc::new(MemoryKeyStore::new());
+        let (_dir, node, _) = node_on_keys(
+            Arc::new(FakeClock::new(START)),
+            Arc::new(TokioTimer),
+            Arc::clone(&keys) as Arc<dyn KeyStore>,
+        );
+        pending_join(&node, &keys, "inv-x");
+        let end = async || {
+            let host = super::Housekeeper(&node);
+            if expired {
+                return crate::expire::Expiring::expire_join(&host, "inv-x");
+            }
+            let closed = Closed {
+                host,
+                seen: "0",
+                racing: false,
+            };
+            let now = node.now_secs();
+            crate::joins::check::check_joins(&closed, Some(now))
+                .await
+                .map(drop)
+        };
+        let left = || {
+            let count = |sql: &str| query(&node, sql).remove(0).remove(0);
+            (
+                count("SELECT status FROM joins"),
+                count("SELECT COUNT(*) FROM events WHERE type = 'join_failed'"),
+            )
+        };
+        node.tx(|tx| {
+            tx.execute(
+                "CREATE TRIGGER full BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'full'); END",
+                &[],
+            )
+        })
+        .unwrap();
+        assert!(end().await.is_err());
+        assert_eq!(
+            left(),
+            (SqlValue::Text("pending".into()), SqlValue::Integer(0))
+        );
+        node.tx(|tx| tx.execute("DROP TRIGGER full", &[])).unwrap();
+        for _ in 0..2 {
+            end().await.unwrap();
+            let status = if expired { "expired" } else { "failed" };
+            assert_eq!(
+                left(),
+                (SqlValue::Text(status.into()), SqlValue::Integer(1))
+            );
+        }
+    }
 }

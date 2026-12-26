@@ -69,14 +69,16 @@ pub trait CheckJoinsHost {
     /// The store's.
     fn join_status(&self, invite_id: &str) -> Result<Option<(String, Option<String>)>, Failure>;
 
-    /// End the join as `status`, with no group, if it is still pending:
-    /// whether it was (a Welcome on another worker may have joined it since
-    /// [`CheckJoinsHost::join_status`] read it).
+    /// End the join as `status`, with no group, if it is still pending (a
+    /// Welcome on another worker may have joined it since
+    /// [`CheckJoinsHost::join_status`] read it), and tell the human with
+    /// `data` (`join_failed`): in one transaction, as a join that ended is
+    /// looked at no more. Whether it was pending.
     ///
     /// # Errors
     ///
     /// The store's.
-    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, Failure>;
+    fn fail_join(&self, invite_id: &str, status: &str, data: Json) -> Result<bool, Failure>;
 
     /// Delete a secret whose join ended (`_forget_secret`): one the keystore
     /// can't delete now is kept for a later housekeeping pass.
@@ -85,13 +87,6 @@ pub trait CheckJoinsHost {
     ///
     /// The store's, or a name the keystore refuses.
     fn forget_secret(&self, name: &str) -> Result<(), Failure>;
-
-    /// Tell the human the join failed (`join_failed`).
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn emit_join_failed(&self, data: Json) -> BoxFuture<'_, Result<(), Failure>>;
 }
 
 /// A kv time as Python's `int()` reads it: an integer, with blanks around
@@ -192,14 +187,12 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(
                 // and would leave it behind (SPEC §6.3). A Welcome that
                 // joined on another worker has no more use for it.
                 host.forget_secret(&format!("join/{invite_id}"))?;
-                if host.end_join(&invite_id, "expired")? {
-                    let text = |s: &str| Json::String(s.to_owned());
-                    host.emit_join_failed(Json::Object(vec![
-                        ("invite_id".into(), text(&invite_id)),
-                        ("reason".into(), text("expired")),
-                    ]))
-                    .await?;
-                }
+                let text = |s: &str| Json::String(s.to_owned());
+                let data = Json::Object(vec![
+                    ("invite_id".into(), text(&invite_id)),
+                    ("reason".into(), text("expired")),
+                ]);
+                host.fail_join(&invite_id, "expired", data)?;
                 continue;
             }
             again(lapses);
@@ -239,17 +232,15 @@ pub async fn check_joins<H: CheckJoinsHost + ?Sized>(
         if host.join_status(&invite_id)? != Some(("pending".to_owned(), None)) {
             continue; // the Welcome arrived meanwhile
         }
-        if !host.end_join(&invite_id, "failed")? {
-            continue; // and since the read, on another worker
-        }
-        host.forget_secret(&format!("join/{invite_id}"))?;
         let text = |s: &str| Json::String(s.to_owned());
-        host.emit_join_failed(Json::Object(vec![
+        let data = Json::Object(vec![
             ("invite_id".into(), text(&invite_id)),
             ("reason".into(), text("invite_used")),
             ("warning".into(), text(INVITE_WARNING)),
-        ]))
-        .await?;
+        ]);
+        if host.fail_join(&invite_id, "failed", data)? {
+            host.forget_secret(&format!("join/{invite_id}"))?;
+        }
     }
     Ok(due)
 }

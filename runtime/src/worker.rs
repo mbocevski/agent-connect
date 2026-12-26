@@ -106,19 +106,22 @@ pub trait WorkerHost: Sync {
         group: &'a GroupRow,
     ) -> BoxFuture<'a, Result<Ran, Stop>>;
 
-    /// In one transaction: set row `seq`'s state, and take back a failed
-    /// floor grant's write (`FloorService.unsent`) when one is given; the
-    /// floor's event, if any.
+    /// The row ended in `state`, a failed one with `code`: in one transaction,
+    /// set its state, take back a failed floor grant's write
+    /// (`FloorService.unsent`) when one is given, and tell whoever waits for a
+    /// row that failed ([`row_failed`]). A row is never looked at again once it
+    /// ended, so a step on its own after that could be lost for good.
     ///
     /// # Errors
     ///
-    /// The store's.
-    fn finish_row(
-        &self,
-        seq: i64,
-        state: &str,
-        unsent: Option<(&str, &str)>,
-    ) -> Result<Option<Json>, Stop>;
+    /// The store's: the row is as before, and runs again.
+    fn end_row<'a>(
+        &'a self,
+        row: &'a OutboxRow,
+        state: &'a str,
+        code: &'a str,
+        unsent: Option<(&'a str, &'a str)>,
+    ) -> BoxFuture<'a, Result<(), Stop>>;
 
     /// Fail the first queued row whose payload the store can't read, if
     /// one is ([`crate::store::outbox::fail_unreadable`]).
@@ -127,44 +130,6 @@ pub trait WorkerHost: Sync {
     ///
     /// The store's.
     fn fail_unreadable(&self) -> Result<Option<i64>, StorageError>;
-
-    /// Tell an event.
-    fn notify(&self, event: Json) -> BoxFuture<'_, Result<(), Stop>>;
-
-    /// A ceremony message failed for good (`Sas.on_send_failed`).
-    fn sas_send_failed(&self, sas: &Json, code: &str);
-
-    /// The removal that ends a rule's connection failed
-    /// (`Rules.removal_failed`).
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop>;
-
-    /// A succession commit failed for good (`Engine._succession_failed`):
-    /// whether the human is to hear of it.
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop>;
-
-    /// Whether an instance that the removal `intent` names is still in the
-    /// group; `None` if the host can't tell.
-    fn still_there(&self, _group_id: &str, _intent: &Json) -> Option<bool> {
-        None
-    }
-
-    /// Whether whom the removal `intent` names is in the group now, as this
-    /// instance sees it; not if it is out of sync.
-    fn still_member(&self, _group_id: &str, _intent: &Json) -> bool {
-        false
-    }
-
-    /// Whether this instance is in the group and in sync with it, so that it
-    /// knows what became of a commit it queued; not if that can't be told.
-    fn in_sync(&self, group_id: &str) -> bool;
 
     /// Whether a commit of the removal in row `seq` may have reached the
     /// group, whatever the relay said of it
@@ -178,17 +143,6 @@ pub trait WorkerHost: Sync {
     fn never_sent(&self, _seq: i64) -> bool {
         false
     }
-
-    /// Emit an event about the group; `cause`, if any, names it (the
-    /// Python's `emit(..., cause=...)`, from which its id comes), and is
-    /// never part of its data.
-    fn emit<'a>(
-        &'a self,
-        group_id: &'a str,
-        kind: &'a str,
-        cause: Option<&'a str>,
-        data: Json,
-    ) -> BoxFuture<'a, Result<(), Stop>>;
 
     /// Tell those watching that the outbox moved (`_pulse`).
     fn pulse(&self);
@@ -242,7 +196,8 @@ async fn run_row<H: WorkerHost + ?Sized>(host: &H, row: &OutboxRow) -> Result<Ra
 
 /// What telling whoever waits for a row that failed asks of the runtime
 /// ([`row_failed`]): the outbox worker's, and a rejoin's for the rows of
-/// the old membership, each with its own error.
+/// the old membership, each with its own error. Its steps are part of the
+/// transaction that ends the row.
 pub trait RowFailedHost {
     /// What the host fails with.
     type Error;
@@ -283,7 +238,9 @@ pub trait RowFailedHost {
     /// knows what became of a commit it queued; not if that can't be told.
     fn in_sync(&self, group_id: &str) -> bool;
 
-    /// Emit an event about the group, named by `cause` if any.
+    /// Emit an event about the group; `cause`, if any, names it (the
+    /// Python's `emit(..., cause=...)`, from which its id comes), and is
+    /// never part of its data.
     fn emit<'a>(
         &'a self,
         group_id: &'a str,
@@ -291,44 +248,6 @@ pub trait RowFailedHost {
         cause: Option<&'a str>,
         data: Json,
     ) -> BoxFuture<'a, Result<(), Self::Error>>;
-}
-
-impl<H: WorkerHost + ?Sized> RowFailedHost for H {
-    type Error = Stop;
-
-    fn sas_send_failed(&self, sas: &Json, code: &str) {
-        WorkerHost::sas_send_failed(self, sas, code);
-    }
-
-    fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Stop> {
-        WorkerHost::removal_failed(self, group_id, identity, code)
-    }
-
-    fn succession_failed(&self, group_id: &str, intent: &Json) -> Result<bool, Stop> {
-        WorkerHost::succession_failed(self, group_id, intent)
-    }
-
-    fn still_there(&self, group_id: &str, intent: &Json) -> Option<bool> {
-        WorkerHost::still_there(self, group_id, intent)
-    }
-
-    fn still_member(&self, group_id: &str, intent: &Json) -> bool {
-        WorkerHost::still_member(self, group_id, intent)
-    }
-
-    fn in_sync(&self, group_id: &str) -> bool {
-        WorkerHost::in_sync(self, group_id)
-    }
-
-    fn emit<'a>(
-        &'a self,
-        group_id: &'a str,
-        kind: &'a str,
-        cause: Option<&'a str>,
-        data: Json,
-    ) -> BoxFuture<'a, Result<(), Stop>> {
-        WorkerHost::emit(self, group_id, kind, cause, data)
-    }
 }
 
 /// The data of `removal_failed`, which tells the human whom the removal
@@ -467,8 +386,7 @@ pub async fn row_failed<H: RowFailedHost + ?Sized>(
 ///
 /// # Errors
 ///
-/// A store failure that isn't an unreadable row (the caller backs off), or
-/// a failure telling whoever waits on a failed row.
+/// A store failure that isn't an unreadable row (the caller backs off).
 pub async fn step<H: WorkerHost + ?Sized>(
     host: &H,
     sched: &mut (dyn Sched + Send),
@@ -565,12 +483,7 @@ pub async fn step<H: WorkerHost + ?Sized>(
     // the same transaction.
     let unsent = (state == "failed" && row.kind == "app" && truthy(row.payload.get("floor")))
         .then_some((group_id.as_str(), msg_id.as_str()));
-    if let Some(event) = host.finish_row(row.seq, state, unsent)? {
-        host.notify(event).await?;
-    }
-    if state != "done" {
-        row_failed(host, &row, &code).await?;
-    }
+    host.end_row(&row, state, &code, unsent).await?;
     host.pulse();
     Ok(())
 }
