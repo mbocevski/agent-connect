@@ -292,6 +292,84 @@ async def test_a_crash_as_a_removal_ends_loses_no_news(group: GroupFixture, step
     assert told["data"]["commit_failed_event_id"] == failed["event_id"]
 
 
+async def update_refused_then_removal(
+    group: GroupFixture, advance: Advance, *, landed: bool
+) -> tuple[list[Node], str, Lie | None, set[str]]:
+    """a's daily key update is refused, and then a's human removes c, which takes
+    the update's place. ``landed``: the relay lied, and the others have it. The
+    last is the ``msg_id`` of each commit that a sends."""
+    nodes, gid = await group(3)
+    a, b, c = nodes
+    epoch = a.epoch(gid)
+    commits: set[str] = set()
+
+    def note(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if env.get("kind") == "commit":
+            commits.add(env["msg_id"])
+        return [frame]
+
+    a.proxy.client_filters.append(note)
+    lie = Lie(a) if landed else None
+    if not landed:
+        a.proxy.fail_next("send", "bad_request", kind="commit")
+    # Long enough for the group's next message to begin with a key update.
+    await advance(8 * 24 * 3600)
+    await a.send(gid, {"text": "first"})
+    await a.wait(lambda: a.outbox_queued == 0)
+    # The update was the runtime's own: nobody is told that it was refused.
+    assert not events(a, gid, "commit_failed")
+    assert a.epoch(gid) == epoch
+    if landed:
+        await b.wait(lambda: b.epoch(gid) == c.epoch(gid) == epoch + 1)
+    await a.remove_member(gid, c.me)
+    return nodes, gid, lie, commits
+
+
+async def test_a_removal_in_place_of_a_refused_key_update_goes_through(
+    group: GroupFixture, advance: Advance
+) -> None:
+    (a, b, c), gid, _, commits = await update_refused_then_removal(group, advance, landed=False)
+    await c.wait(lambda: status(c, gid) == "removed")
+    await b.wait(lambda: c.me not in members(b, gid))
+    await a.wait(lambda: c.me not in members(a, gid))
+    await a.idle()
+    assert [e["data"]["identity"] for e in events(a, gid, "member_removed")] == [c.me]
+    assert not events(a, gid, "commit_failed")
+    assert not events(a, gid, "removal_failed")
+    assert len(commits) == 2
+
+
+async def test_a_removal_in_place_of_a_key_update_that_landed_is_told_as_failed(
+    group: GroupFixture, advance: Advance
+) -> None:
+    """The relay gave the refused update to the others: a gave its key up for the
+    removal, which comes an epoch too late, and a is out of sync. a's human hears
+    of both, and whom the removal was for."""
+    (a, b, c), gid, lie, commits = await update_refused_then_removal(group, advance, landed=True)
+    assert lie is not None
+    # Handed on before the removal is built, the update would be merged after all,
+    # and the removal would go through.
+    await a.wait(lambda: len(commits) == 2)
+    await lie.hand_on()
+    await advance_until(advance, 30, lambda: bool(events(a, gid, "removal_failed")))
+    await a.idle()
+    held = a.group_info(gid)
+    assert held is not None
+    assert held["out_of_sync_reason"] is not None
+    assert events(a, gid, "out_of_sync")
+    (failed,) = events(a, gid, "commit_failed")
+    (told,) = events(a, gid, "removal_failed")
+    assert told["data"]["commit_failed_event_id"] == failed["event_id"]
+    assert told["data"]["identity"] == c.me
+    # Out of sync, a can't tell who is in the group now.
+    assert told["data"]["outcome"] == "unknown"
+    assert "still_member" not in told["data"]
+    assert c.me in members(b, gid)
+    assert status(c, gid) == "active"
+    assert a.outbox_queued == 0
+
+
 async def test_a_commit_the_relay_took_and_forgot_is_finished_after_a_restart(
     group: GroupFixture,
 ) -> None:

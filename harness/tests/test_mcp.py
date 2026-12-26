@@ -62,6 +62,10 @@ HUMAN_WORDS = (
 )
 
 
+# What an agent is told about a send to a group that it is leaving.
+LEAVING = "this instance is leaving the group, so your agent can't send to it any more"
+
+
 def human_cli(instance: McpInstance, *args: str) -> tuple[int, str]:
     """``agentconnect ...`` as the human, against the server's local API."""
     config = instance.data_dir.parent / f"{instance.name}-cli.toml"
@@ -450,6 +454,43 @@ async def test_attaches_to_a_running_daemon(cluster: Cluster) -> None:
     # Human-only routes stay closed to the agent token the session uses.
     refused = await session.client.call("agentconnect_groups", {"group": "nope"})
     assert refused.data["error"]["code"] == "not_found"
+
+
+@pytest.mark.parametrize("mode", ["host", "attach"])
+async def test_after_a_leave_the_agent_is_out_of_the_group(cluster: Cluster, mode: str) -> None:
+    """The leave waits for a commit that doesn't come. What the agent reads: its
+    send is refused as `leaving`, and later messages don't reach it."""
+    peer = await cluster.node("peer")
+    gid = await peer.create_group("Ops", "")
+    data_dir = None
+    if mode == "attach":
+        await mcp_owner(cluster)
+        data_dir = cluster.tmp / "owner"
+    session = await cluster.mcp("session", data_dir=data_dir)
+    assert session.mode == mode
+    agent = session.client
+    await agent.ok("agentconnect_accept", {"url": (await peer.create_invite(gid))["url"]})
+    await peer.wait(lambda: len((peer.group_info(gid) or {})["members"]) == 2)
+    await peer.idle()
+    await peer.send(gid, {"text": "before"}, to=["*"])
+    assert bodies(await agent.ok("agentconnect_wait", {"timeout_s": 300})) == ["before"]
+
+    peer.proxy.drop_deliveries(lambda env: env.get("kind") == "proposal")
+    left = await agent.ok("agentconnect_leave", {"group": gid})
+    assert left["status"] == "leaving"
+    refused = await agent.call("agentconnect_send", {"group": gid, "text": "from the leaver"})
+    assert refused.is_error
+    assert refused.data["error"] == {"code": "leaving", "message": LEAVING}
+    # A message of a group it stays in comes after the one it mustn't see.
+    other = await peer.create_group("Elsewhere", "")
+    await agent.ok("agentconnect_accept", {"url": (await peer.create_invite(other))["url"]})
+    await peer.wait(lambda: len((peer.group_info(other) or {})["members"]) == 2)
+    await peer.idle()
+    await peer.send(gid, {"text": "after"}, to=["*"])
+    await peer.send(other, {"text": "elsewhere"}, to=["*"])
+    assert bodies(await agent.ok("agentconnect_wait", {"timeout_s": 300})) == ["elsewhere"]
+    told = await agent.ok("agentconnect_events", {"group": gid})
+    assert not {"message_failed", "application_gap"} & {e["type"] for e in told["events"]}
 
 
 # -- review regressions -------------------------------------------------------------

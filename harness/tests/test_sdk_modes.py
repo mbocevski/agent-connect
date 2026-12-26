@@ -108,3 +108,42 @@ async def test_the_same_script_runs_in_both_modes(  # noqa: PLR0915
         assert (await ac.accept(invite["url"], "agent-bot"))["status"]
         await node.wait(lambda: node.has_group(joined))
         assert await ac.group(joined).leave() in ("leaving", "left")
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_after_a_leave_the_agent_is_out_of_the_group(
+    cluster: Cluster, sockdir: Path, mode: str
+) -> None:
+    """The leave waits for a commit that doesn't come: a send and a reply raise
+    `leaving`, and the handler gets nothing more from the group."""
+    peer = await cluster.hosted("peer")
+    async with client(cluster, sockdir, mode) as (ac, node):
+        seen: list[Message] = []
+
+        @ac.on_message
+        async def handle(msg: Message, _group: Group) -> None:
+            seen.append(msg)
+
+        gids = [await peer.create_group(name, "") for name in ("Left", "Kept")]
+        for gid in gids:
+            await peer.idle()
+            await ac.accept((await peer.create_invite(gid))["url"])
+            await node.wait(lambda gid=gid: node.has_group(gid))
+        left, kept = gids
+        await peer.idle()
+        await peer.send(left, {"text": "before"})
+        await node.wait(lambda: [m.raw_text for m in seen] == ["before"])
+
+        peer.proxy.drop_deliveries(lambda env: env.get("kind") == "proposal")
+        group = ac.group(left)
+        assert await group.leave() == "leaving"
+        for answer in (group.send("from the leaver"), group.reply(seen[0], "too late")):
+            with pytest.raises(AgentConnectError) as e:
+                await answer
+            assert (e.value.code, e.value.status) == ("leaving", 409)
+            assert "this instance is leaving the group" in str(e.value)
+        await peer.send(left, {"text": "after"})
+        await peer.send(kept, {"text": "elsewhere"})
+        await node.wait(lambda: len(seen) > 1)
+        await node.idle()
+        assert [m.raw_text for m in seen] == ["before", "elsewhere"]
