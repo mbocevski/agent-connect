@@ -167,6 +167,9 @@ what it does not protect against.
     copy of its keys can use them until then. It draws the time at random once
     for each such commit and stores it: other members could predict one that is
     calculated from the group's state.
+    - Any instance, a plain member's too, SHOULD commit one Update in each group
+      where its leaf doesn't list `ac_resync` (§3.2), as after an upgrade, within
+      60 minutes and at a random time. The rules below hold for it too.
     - It starts none while it is behind its queue, another commit waits or is
       pending, it takes part in a SAS run, or it is leaving; none as an instance
       of the owner while `succession` is set (§9.2: each of its commits voids

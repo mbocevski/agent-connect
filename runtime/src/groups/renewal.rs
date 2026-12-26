@@ -129,7 +129,7 @@ impl Paused {
 impl View {
     /// Whether this instance is to renew its key by itself.
     fn renews(&self) -> bool {
-        !self.alone && !self.presence && self.in_charge
+        !self.alone && !self.presence && (self.in_charge || !self.lists_resync)
     }
 
     /// Why it doesn't, if there is a reason to name.

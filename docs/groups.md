@@ -1326,6 +1326,10 @@ once doesn't commit at once. The owner's instances leave it out while
 and raises no event. If the key hasn't been renewed for 72 hours, the log says
 so (`own_key_overdue`).
 
+After an upgrade, a daemon that has learned something the group's other members
+need to know of renews its key once in each group, within an hour. This holds
+for every member.
+
 A change that you make, or a leave, goes ahead of such a renewal. Only one that
 may already have been sent isn't dropped: your change then waits for the
 relay's answer to it.

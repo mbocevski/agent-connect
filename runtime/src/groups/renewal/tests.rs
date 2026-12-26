@@ -136,7 +136,7 @@ fn only_a_new_key_counts_as_a_renewal() {
 #[test]
 fn who_renews_its_key_by_itself() {
     type Case = (&'static str, fn(&mut View), bool, Option<Paused>);
-    let cases: [Case; 6] = [
+    let cases: [Case; 8] = [
         ("admin", |_| {}, true, None),
         ("plain member", |v| v.in_charge = false, false, None),
         ("alone", |v| v.alone = true, false, None),
@@ -152,6 +152,18 @@ fn who_renews_its_key_by_itself() {
             |v| v.kept_keys = 64,
             false,
             Some(Paused::KeptKeys),
+        ),
+        (
+            "plain member after an upgrade",
+            |v| (v.in_charge, v.lists_resync) = (false, false),
+            true,
+            None,
+        ),
+        (
+            "owner with succession after an upgrade",
+            |v| (v.presence, v.lists_resync) = (true, false),
+            false,
+            Some(Paused::Succession),
         ),
     ];
     for (name, change, renews, paused) in cases {
