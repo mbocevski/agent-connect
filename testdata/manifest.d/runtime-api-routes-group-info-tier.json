@@ -1,5 +1,5 @@
 {
-  "description": "What the Python's local API answers GET /v0/groups/{gid} when the fixture's group is a restricted tier's (ADR-007 Decision 6), on runtime-api-routes-group-info.json's setup with that group marked as the tier's: the tier's agent sees it, the main agent does not, the human does. Recorded from the Python runtime, but for own_key, which only the Rust one has; runtime/tests/api_routes_vectors.rs replays it through the router and writes the answer of a case that is new or changed (TESTING.md).",
+  "description": "What the Python's local API answers GET /v0/groups/{gid} when the fixture's group is a restricted tier's (ADR-007 Decision 6), on runtime-api-routes-group-info.json's setup with that group marked as the tier's: the tier's agent sees it, the main agent does not, the human does. Recorded from the Python runtime, but for own_key and changes_unseen, which only the Rust one has; runtime/tests/api_routes_vectors.rs replays it through the router and writes the answer of a case that is new or changed (TESTING.md).",
   "suites": ["rust"],
   "written_by": "runtime/tests/api_routes_vectors.rs"
 }
