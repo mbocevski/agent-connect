@@ -105,20 +105,15 @@ impl Expiring for Engine<'_> {
             .collect())
     }
 
-    fn expire_join(&self, invite_id: &str) -> Result<bool, Failure> {
-        self.call(format!("finish_join:{invite_id}:expired"))
-            .map(|()| true)
+    fn expire_join(&self, invite_id: &str) -> Result<(), Failure> {
+        self.call(format!("finish_join:{invite_id}:expired"))?;
+        self.call(format!("emit:join_failed:{invite_id}:expired"))
     }
 
     fn check_joins_at(&self, due: i64) {
         self.calls
             .borrow_mut()
             .push(format!("check_joins_at:{due}"));
-    }
-
-    fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
-        let result = self.call(format!("emit:join_failed:{invite_id}:expired"));
-        Box::pin(async move { result })
     }
 
     fn parked(&self) -> bool {

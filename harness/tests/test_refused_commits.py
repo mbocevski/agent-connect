@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from agentconnect_harness.cluster import Cluster, Node, advance_until, status
+from agentconnect_harness.crash import arm, cut_off
 from agentconnect_harness.proxy import Frame
 from agentconnect_harness.wire import new_msg_id
 
@@ -241,3 +242,69 @@ async def test_messages_that_waited_for_nothing_are_told_as_never_sent(
     (failed,) = events(a, gid, "send_failed")
     assert failed["data"]["sent"] is False
     assert b.adapter.texts(gid) == []
+
+
+@pytest.mark.parametrize("step", ["in_tx", "after_tx"])
+async def test_a_crash_as_a_removal_ends_loses_no_news(group: GroupFixture, step: str) -> None:
+    """The row ends and the human is told in one step: after a restart both
+    are there, or the removal is tried again."""
+    (a, _b, c), gid = await group(3)
+    a.proxy.fail_next("send", "bad_request", kind="commit", times=2)
+    arm(a, f"outbox_end.{step}")
+    await a.remove_member(gid, c.me)
+    await cut_off(a, f"outbox_end.{step}")
+    await a.wait(lambda: bool(events(a, gid, "removal_failed")))
+    await a.idle()
+    assert a.outbox_queued == 0
+    (failed,) = events(a, gid, "commit_failed")
+    (told,) = events(a, gid, "removal_failed")
+    assert told["data"]["commit_failed_event_id"] == failed["event_id"]
+
+
+async def test_a_commit_the_relay_took_and_forgot_is_finished_after_a_restart(
+    group: GroupFixture,
+) -> None:
+    """The relay takes a commit and its answer is lost. After a restart the
+    same commit goes out again, and the relay, which has forgotten it, refuses
+    it. The commit's own copy still finishes it."""
+    (a, b), gid = await group(2)
+    epoch = a.epoch(gid)
+    sent: list[str] = []
+    copies: list[Frame] = []
+    repeats: list[Frame] = []
+
+    def client(frame: Frame) -> list[Frame]:
+        env = frame.get("env") or {}
+        if frame.get("t") != "send" or env.get("kind") != "commit":
+            return [frame]
+        sent.append(env["msg_id"])
+        if len(sent) == 1:
+            return [frame]
+        repeats.append({"t": "error", "msg_id": env["msg_id"], "code": "epoch_conflict"})
+        repeats[-1] |= {"detail": "", "current_epoch": epoch + 1}
+        a.proxy._forged.append(repeats[-1])
+        return []
+
+    def server(frame: Frame) -> list[Frame]:
+        if frame.get("t") == "deliver" and frame["env"]["kind"] == "commit":
+            copies.append(frame)
+            return []
+        return [] if frame.get("t") == "accepted" and frame["msg_id"] in sent else [frame]
+
+    a.proxy.client_filters.append(client)
+    a.proxy.server_filters.append(server)
+    assert await a.change_policy(gid, {"max_agent_turns": 7}) == "committing"
+    await b.wait(lambda: b.epoch(gid) == epoch + 1)
+    await a.restart()
+    await a.wait(lambda: bool(repeats) and bool(copies))
+    assert a.epoch(gid) == epoch
+    a.proxy.server_filters.remove(server)
+    await a.proxy.inject(copies[0])
+    await a.wait(lambda: a.epoch(gid) == epoch + 1 and a.outbox_queued == 0)
+    assert len(set(sent)) == 1
+    held = a.group_info(gid)
+    assert held is not None
+    assert held["out_of_sync_reason"] is None
+    assert not events(a, gid, "commit_failed")
+    await a.send(gid, {"text": "in step"})
+    await b.wait(lambda: "in step" in b.adapter.texts(gid))

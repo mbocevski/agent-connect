@@ -422,8 +422,8 @@ impl<T: Transport + 'static, M: Timer + 'static> CheckJoinsHost for Housekeeper<
         self.tx(|tx| invites::join_status(tx, invite_id))
     }
 
-    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, Failure> {
-        self.tx(|tx| invites::end_pending_join(tx, invite_id, status))
+    fn fail_join(&self, invite_id: &str, status: &str, data: Json) -> Result<bool, Failure> {
+        self.end_join(invite_id, status, &data)
     }
 
     /// Not under the join secrets' lock: the relay answers this invite as
@@ -432,10 +432,20 @@ impl<T: Transport + 'static, M: Timer + 'static> CheckJoinsHost for Housekeeper<
     fn forget_secret(&self, name: &str) -> Result<(), Failure> {
         expire::forget_secret(self, name)
     }
+}
 
-    fn emit_join_failed(&self, data: Json) -> BoxFuture<'_, Result<(), Failure>> {
-        let told = self.0.emit_event(None, "join_failed", None, &data);
-        Box::pin(std::future::ready(told))
+impl<T: Transport + 'static, M: Timer + 'static> Housekeeper<'_, T, M> {
+    /// End a join that is still pending, and tell the human, in one
+    /// transaction. Whether it was pending.
+    fn end_join(&self, invite_id: &str, status: &str, data: &Json) -> Result<bool, Failure> {
+        self.0.transact(None, |t| {
+            let pending = t.stored(|tx| invites::end_pending_join(tx, invite_id, status))?;
+            if pending {
+                t.emit(None, "join_failed", None, data)?;
+            }
+            t.failpoints("join_end")?;
+            Ok(pending)
+        })
     }
 }
 
@@ -536,21 +546,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
             .collect())
     }
 
-    fn expire_join(&self, invite_id: &str) -> Result<bool, Failure> {
-        self.tx(|tx| invites::end_pending_join(tx, invite_id, "expired"))
-    }
-
-    fn check_joins_at(&self, due: i64) {
-        self.0.check_joins_at(Some(due));
-    }
-
-    fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>> {
+    fn expire_join(&self, invite_id: &str) -> Result<(), Failure> {
         let data = Json::Object(vec![
             ("invite_id".into(), Json::String(invite_id.to_owned())),
             ("reason".into(), Json::String("expired".into())),
         ]);
-        let told = self.0.emit_event(None, "join_failed", None, &data);
-        Box::pin(std::future::ready(told))
+        self.end_join(invite_id, "expired", &data).map(drop)
+    }
+
+    fn check_joins_at(&self, due: i64) {
+        self.0.check_joins_at(Some(due));
     }
 
     /// Whether frames are parked for a Welcome that may come.

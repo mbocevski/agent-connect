@@ -3727,4 +3727,65 @@ mod tests {
             );
         }
     }
+
+    /// The store fails once as the end of a row is told: the row is as
+    /// before, and its next run ends it and tells whoever waits, once.
+    #[tokio::test]
+    async fn a_row_doesnt_end_without_being_told() {
+        for (kind, told) in [
+            ("commit", &["commit_failed", "removal_failed"][..]),
+            ("app", &["send_failed"][..]),
+        ] {
+            for fails_at in told {
+                let (_dir, node, group, mut peer) = connected().await;
+                let other = super::super::group_timer::tests::core_peer(&node, &group);
+                let seq = if kind == "commit" {
+                    let intent = json!({"type": "remove", "identity": other}).to_string();
+                    queue_commit(&node, &group, &intent)
+                } else {
+                    super::super::outbox::tests::queue(&node, &group);
+                    match query(&node, "SELECT seq FROM outbox WHERE kind = 'app'")[0][0] {
+                        SqlValue::Integer(seq) => seq,
+                        ref other => panic!("{other:?}"),
+                    }
+                };
+                write(
+                    &node,
+                    &format!(
+                        "CREATE TRIGGER full BEFORE INSERT ON events WHEN NEW.type = '{fails_at}' \
+                         BEGIN SELECT RAISE(ABORT, 'full'); END"
+                    ),
+                );
+                assert!(refuse_all(&node, &mut peer).await.is_err(), "{fails_at}");
+                assert_eq!(state(&node, seq), SqlValue::Text("queued".into()));
+                let types = || {
+                    query(
+                        &node,
+                        "SELECT type FROM events WHERE type LIKE '%_failed' ORDER BY rowid",
+                    )
+                    .into_iter()
+                    .map(|r| r[0].clone())
+                    .collect::<Vec<_>>()
+                };
+                assert_eq!(types(), [], "none of them alone");
+                write(&node, "DROP TRIGGER full");
+                refuse_all(&node, &mut peer).await.unwrap();
+                assert_ne!(state(&node, seq), SqlValue::Text("queued".into()));
+                let want: Vec<_> = told.iter().map(|t| SqlValue::Text((*t).into())).collect();
+                assert_eq!(types(), want);
+            }
+        }
+    }
+
+    /// One turn of the outbox worker, with a relay that refuses for good.
+    async fn refuse_all(node: &Memory, peer: &mut Peer) -> Result<(), Stop> {
+        let run = super::super::outbox::tests::turn(node);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                ended = &mut run => return ended,
+                frame = next(peer) => say(peer, &refused("bad_request")(&frame)),
+            }
+        }
+    }
 }

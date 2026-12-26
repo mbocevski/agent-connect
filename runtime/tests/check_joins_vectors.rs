@@ -123,19 +123,15 @@ impl CheckJoinsHost for Host<'_> {
         }))
     }
 
-    fn end_join(&self, invite_id: &str, status: &str) -> Result<bool, Failure> {
+    fn fail_join(&self, invite_id: &str, status: &str, data: Json) -> Result<bool, Failure> {
         self.call(json!(["finish_join", invite_id, status, null]));
+        self.call(json!(["emit", null, "join_failed", Value::from(&data)]));
         Ok(true)
     }
 
     fn forget_secret(&self, name: &str) -> Result<(), Failure> {
         self.call(json!(["forget_secret", name]));
         Ok(())
-    }
-
-    fn emit_join_failed(&self, data: Json) -> BoxFuture<'_, Result<(), Failure>> {
-        self.call(json!(["emit", null, "join_failed", Value::from(&data)]));
-        Box::pin(async { Ok(()) })
     }
 }
 

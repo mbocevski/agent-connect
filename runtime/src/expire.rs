@@ -165,20 +165,19 @@ pub trait Expiring {
     /// The store's failure.
     fn pending_joins(&self) -> Result<Vec<PendingJoin>, Failure>;
 
-    /// Mark a join expired if it is still pending: whether it was (a
-    /// Welcome on another worker may have joined it since it was listed).
+    /// Mark a join expired if it is still pending (a Welcome on another
+    /// worker may have joined it since it was listed), and tell the human
+    /// (`join_failed`, `expired`): in one transaction, as a join that ended
+    /// is looked at no more.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn expire_join(&self, invite_id: &str) -> Result<bool, Failure>;
+    fn expire_join(&self, invite_id: &str) -> Result<(), Failure>;
 
     /// Check the pending joins at `due` too, once what waits at the relay
     /// is handled (`_check_joins_at`).
     fn check_joins_at(&self, due: i64);
-
-    /// Tell the human the join failed (`join_failed`, `expired`).
-    fn join_failed<'a>(&'a self, invite_id: &'a str) -> BoxFuture<'a, Result<(), Failure>>;
 
     /// Whether frames are parked for a Welcome.
     fn parked(&self) -> bool;
@@ -345,7 +344,7 @@ fn expire_invites<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failur
 /// grace are due at the joins' check, and those whose Welcome the relay
 /// can't hold any more fail, each on its own as an invite does; a stale
 /// waiting mark is cleared.
-async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
+fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Failure> {
     let waiting = welcome_waiting(host, now)?;
     let pending = host.pending_joins()?;
     let mut failed = None;
@@ -365,14 +364,8 @@ async fn expire_joins<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Fa
                 // Not under the join secrets' lock: past its expiry and the
                 // grace, the relay no longer answers the invite as open,
                 // so no accept of it again reaches the join's start.
-                let done = match forget_secret(host, &format!("join/{}", join.invite_id))
-                    .and_then(|()| host.expire_join(&join.invite_id))
-                {
-                    Ok(true) => host.join_failed(&join.invite_id).await,
-                    // Joined meanwhile: nothing failed to tell of.
-                    Ok(false) => Ok(()),
-                    Err(e) => Err(e),
-                };
+                let done = forget_secret(host, &format!("join/{}", join.invite_id))
+                    .and_then(|()| host.expire_join(&join.invite_id));
                 if let Err(e) = done {
                     failed.get_or_insert(e);
                 }
@@ -418,7 +411,7 @@ pub async fn expire<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<(), Fail
     }
     first.note("kept_secrets", forget_kept_secrets(host));
     first.note("invites", expire_invites(host, now));
-    first.note("joins", expire_joins(host, now).await);
+    first.note("joins", expire_joins(host, now));
     let parked = if host.parked() {
         host.may_join().map(|may| {
             if !may {
