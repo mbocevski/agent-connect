@@ -17,12 +17,14 @@ use crate::pyjson::Json;
 
 type Timed = Node<NativeTransport, ManualTimer>;
 
-/// A keystore that fails to change anything while it is `locked`, or keeps
-/// the secret and then says it failed.
+/// A keystore that fails to change anything while it is `locked`, or can't
+/// make it durable while `unwritten`, or keeps the secret and then says it
+/// failed.
 #[derive(Default)]
 struct Failing {
     keys: MemoryKeyStore,
     locked: AtomicBool,
+    unwritten: AtomicBool,
     kept_anyway: AtomicBool,
 }
 
@@ -47,6 +49,9 @@ impl KeyStore for Failing {
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
         if self.locked.load(Ordering::SeqCst) {
             return Err(locked());
+        }
+        if self.unwritten.load(Ordering::SeqCst) {
+            return Err(KeyStoreError::Unwritten);
         }
         self.keys.delete(name)
     }
@@ -171,15 +176,25 @@ async fn a_crash_before_the_join_leaves_no_secret_after_the_next_start() {
 /// The same with a keystore that fails at first: tried again after a pause.
 #[tokio::test]
 async fn a_keystore_that_fails_at_first_is_tried_again() {
+    is_tried_again(|keys| &keys.locked).await;
+}
+
+/// The same with one that can't yet say that the secret is gone for good.
+#[tokio::test]
+async fn a_deletion_that_isnt_durable_is_tried_again() {
+    is_tried_again(|keys| &keys.unwritten).await;
+}
+
+async fn is_tried_again(fails: fn(&Failing) -> &AtomicBool) {
     let w = World::new();
     w.crash_between();
     let w = w.restarted();
-    w.keys.locked.store(true, Ordering::SeqCst);
+    fails(&w.keys).store(true, Ordering::SeqCst);
     let _timer = w.run();
     settle().await;
     assert!(w.kept());
     assert_eq!(w.noted(), [w.invite.as_str()]);
-    w.keys.locked.store(false, Ordering::SeqCst);
+    fails(&w.keys).store(false, Ordering::SeqCst);
     settle().await;
     assert!(w.kept(), "not before the pause is over");
     w.timer.advance(Duration::from_secs(2));
