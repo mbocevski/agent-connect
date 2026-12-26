@@ -360,7 +360,10 @@ impl Client<crate::provider::SqliteStore> {
     pub fn reopen_if_broken(&mut self) -> Result<bool> {
         self.provider.store_mut().reopen_if_broken()
     }
+}
 
+#[cfg(feature = "sqlite")]
+impl Client<crate::provider::SqliteStore> {
     /// Writes to the store, and leaves nothing behind: whether it can be
     /// written again, which [`StoreFaults::trouble`] then tells. Needed only
     /// after a failure, as every step that is saved says the same.

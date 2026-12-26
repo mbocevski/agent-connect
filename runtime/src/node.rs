@@ -353,7 +353,9 @@ impl CoreClient {
     ///
     /// A poisoned lock, with its guard, as [`Mutex::lock`].
     pub fn lock<'a>(&'a self) -> LockResult<ClientGuard<'a>> {
-        let held = |mut guard: MutexGuard<'a, Client<SqliteStore>>| {
+        let held = |guard: MutexGuard<'a, Client<SqliteStore>>| {
+            #[cfg(feature = "native")]
+            let mut guard = guard;
             // No step is under way. If it can't be opened, the next one fails
             // on it and is an outage's, as this one would be.
             #[cfg(feature = "native")]

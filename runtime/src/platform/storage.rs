@@ -441,7 +441,7 @@ impl Sql {
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         Self::may_open()?;
-        let conn = match self.conn.try_lock() {
+        let mut conn = match self.conn.try_lock() {
             Ok(conn) => conn,
             // As `lock` takes a poisoned one: rolled back as it unwound.
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -449,7 +449,7 @@ impl Sql {
                 return Err(StorageError::Backend("the store is busy".into()));
             }
         };
-        self.run(&conn, f)
+        self.run(&mut conn, f)
     }
 
     /// Run `f` in one transaction on `conn`, the connection's lock held.
