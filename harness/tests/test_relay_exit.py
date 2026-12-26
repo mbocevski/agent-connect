@@ -11,8 +11,9 @@ import pytest
 from agentconnect_harness import relay
 
 STUBBORN = f"""#!{sys.executable}
-import signal
-signal.signal(signal.SIGTERM, lambda *_: print("asked to stop", flush=True))
+import os, signal
+# Not print(): the signal can come while the one below still flushes.
+signal.signal(signal.SIGTERM, lambda *_: os.write(1, b"asked to stop\\n"))
 print("relay listening", flush=True)
 while True:
     signal.pause()
