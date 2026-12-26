@@ -35,11 +35,11 @@ use crate::knock::{KNOCK_FUTURE_SECS, Knock, KnockExpectation, KnockSecret, Veri
 use crate::leaf_keys::{self, KeptKeys};
 use crate::ledger::{LEDGER_GRACE_SECS, ReplayLedger, remember_once};
 use crate::mls::{
-    CS, CommitAad, EXT_RESYNC, EXT_SEALED_VOTES, GroupContextInfo, InstanceSigner,
+    CS, CommitAad, EXT_BROWSER, EXT_RESYNC, EXT_SEALED_VOTES, GroupContextInfo, InstanceSigner,
     KEM_CIPHERTEXT_LEN, KEPT_CAPABILITIES, LeafInfo, MAX_PAST_EPOCHS, capabilities,
-    check_group_context, check_group_info_extensions, check_tree_keys, check_welcome_kem_outputs,
-    commit_aad, group_context_extensions, guard, instance_cert_bytes, join_config,
-    join_config_with_padding, leaf_extensions, leaf_mailbox, lists, parse_commit_aad,
+    capabilities_in_a_browser, check_group_context, check_group_info_extensions, check_tree_keys,
+    check_welcome_kem_outputs, commit_aad, group_context_extensions, guard, instance_cert_bytes,
+    join_config, join_config_with_padding, leaf_extensions, leaf_mailbox, lists, parse_commit_aad,
     parse_resync_aad, validate_key_package, validate_leaf,
 };
 use crate::padding::bucket_for;
@@ -438,6 +438,12 @@ impl<S: Store> Client<S> {
             #[cfg(any(test, feature = "test-hooks"))]
             resync_ends: None,
         })
+    }
+
+    /// This instance runs in a browser, and its leaves say so from now on
+    /// (`ac_browser`, SPEC §3.2). The host calls it before the first group.
+    pub fn runs_in_a_browser(&mut self) {
+        self.capabilities = capabilities_in_a_browser();
     }
 
     /// From now on this instance's leaves list what 0.2.0 lists.
@@ -3361,6 +3367,19 @@ impl Group {
     /// As [`Group::members`].
     pub fn members_without_sealed_votes(&self) -> Result<Vec<MemberInfo>> {
         self.without_capability(EXT_SEALED_VOTES)
+    }
+
+    /// Whether `identity` is a member, and each of its instances here says
+    /// that it runs in a browser. Such a member can't do what an owner has to
+    /// (ADR-011 §7). It is the member's own claim, and no commit is refused
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::members`].
+    pub fn only_in_browsers(&self, identity: &str) -> Result<bool> {
+        let its = |members: Vec<MemberInfo>| members.iter().any(|m| m.identity == identity);
+        Ok(its(self.members()?) && !its(self.without_capability(EXT_BROWSER)?))
     }
 
     /// `MLS-Exporter(label, group_id, 32)` of the current epoch.

@@ -52,6 +52,11 @@ pub const EXT_SEALED_VOTES: u16 = 0xF0A6;
 /// instance takes such a commit. None does yet.
 pub const EXT_RESYNC: u16 = 0xF0A5;
 
+/// `ac_browser` (SPEC §3.2): the instance runs in a browser. Only ever listed
+/// among a leaf's capabilities. It says what the member is, so it isn't one of
+/// [`KEPT_CAPABILITIES`], and no commit is judged by it.
+pub const EXT_BROWSER: u16 = 0xF0A7;
+
 /// What a leaf may list beside the required extensions. Once every leaf of a
 /// group lists one, no update may drop it (SPEC §9.2).
 pub(crate) const KEPT_CAPABILITIES: [u16; 1] = [EXT_SEALED_VOTES];
@@ -72,9 +77,20 @@ pub(crate) fn ac_extension_types() -> Vec<ExtensionType> {
 /// Leaf capabilities: the v0 suite only, the AgentConnect extensions with
 /// those of [`KEPT_CAPABILITIES`], and basic credentials.
 pub(crate) fn capabilities() -> Capabilities {
+    capabilities_with(own_types())
+}
+
+/// [`capabilities`] of an instance that runs in a browser.
+pub(crate) fn capabilities_in_a_browser() -> Capabilities {
+    let mut types = own_types();
+    types.push(ExtensionType::Unknown(EXT_BROWSER));
+    capabilities_with(types)
+}
+
+fn own_types() -> Vec<ExtensionType> {
     let mut types = ac_extension_types();
     types.extend(KEPT_CAPABILITIES.map(ExtensionType::Unknown));
-    capabilities_with(types)
+    types
 }
 
 /// [`capabilities`] with `ac_resync`, which no release lists yet.
