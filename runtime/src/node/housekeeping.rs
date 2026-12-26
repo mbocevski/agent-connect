@@ -286,6 +286,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// now, and for the time retention goes by ([`trusted`]). It writes only
     /// while there is something to count, and else once an hour. A failure is
     /// logged, and the time is counted by the next call.
+    ///
+    /// Never inside a store transaction: it opens its own, and another count may
+    /// be waiting for the store.
     pub(super) fn count_running(&self) {
         if let Some(databases) = self.databases() {
             self.count_running_in(databases.store());

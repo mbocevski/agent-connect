@@ -1855,8 +1855,7 @@ fn a_count_that_waits_for_the_store_blocks_nobody() {
     let World { dir, node, .. } = world();
     let node = Arc::new(node);
     let (done, finished) = std::sync::mpsc::channel();
-    // Not joined: with a wrong order it would never end.
-    std::thread::spawn({
+    let asks = std::thread::spawn({
         let node = Arc::clone(&node);
         move || {
             let databases = node.databases().unwrap();
@@ -1875,6 +1874,9 @@ fn a_count_that_waits_for_the_store_blocks_nobody() {
     });
     let answer = finished.recv_timeout(Duration::from_secs(8));
     assert!(answer.is_ok(), "each waits for the other");
+    // Only now: with a wrong order it never ends. It may be the last to have
+    // the node, and closes the databases then.
+    asks.join().unwrap();
     drop(dir);
 }
 
