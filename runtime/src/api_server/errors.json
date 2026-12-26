@@ -202,7 +202,7 @@
   {
     "status": 409,
     "code": "already_member",
-    "meaning": "Approve: the instance that asks is still listed as a member of the group. The request stays pending; if it can't use the group any more, remove the member, then approve again."
+    "meaning": "Approve: the instance that asks is still listed as a member of the group. The request stays pending; if it can't use the group any more, someone who may remove members has to remove it, then approve again. Only another instance of the owner can remove an instance of the owner."
   },
   {
     "status": 409,
