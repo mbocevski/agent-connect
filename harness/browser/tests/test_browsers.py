@@ -185,7 +185,7 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 ENGINES = ("chromium", "firefox", "webkit")
 
 
-@pytest.fixture(params=ENGINES)
+@pytest.fixture(params=[pytest.param(e, marks=pytest.mark.xdist_group(e)) for e in ENGINES])
 async def page(request: pytest.FixtureRequest, site: str, tmp_path: Path) -> AsyncIterator[Page]:
     """The page in each engine, in a fresh profile on disk: WebKit gives OPFS
     to a persistent context only. `AC_BROWSERS` (comma-separated) narrows the
