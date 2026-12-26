@@ -346,7 +346,9 @@ contract.
     is refused, never ignored.
     The host opens the node on its keystore and storage and starts it once
     its keys are durable (`BrowserHost::open_node`). A setting that a
-    browser member doesn't have is refused too. Section 7 says what the
+    browser member doesn't have is refused too, and so is one that waits for
+    the human: with `policy.require_approval` on, messages would be held and
+    dropped, and nobody would see it. Section 7 says what the
     page gets, and what it may not do. Also left out are publishing a
     listing, searching a directory and knocking: the runtime connects for
     them only to an address it has checked itself (`PinnedTransport`), so

@@ -67,8 +67,20 @@ fn config(settings: &Map<String, Value>) -> Result<Config, HostError> {
     }
     // The paths it derives name nothing here: the host opens the databases.
     let home = [("HOME".to_owned(), "/".to_owned())].into();
-    Config::from_tables(settings, false, Path::new("/config.toml"), &home)
-        .map_err(|e| HostError::Config(e.to_string()))
+    let config = Config::from_tables(settings, false, Path::new("/config.toml"), &home)
+        .map_err(|e| HostError::Config(e.to_string()))?;
+    // The parser ignores a key it doesn't know in `policy`: here a misspelt
+    // protection is told.
+    let known = |key: &str| {
+        key == "auto_approve"
+            || config.policy_knobs.contains_key(key)
+            || config.policy_limits.iter().any(|(name, _)| *name == key)
+    };
+    let policy = settings.get("policy").and_then(Value::as_object);
+    match policy.and_then(|given| given.keys().find(|key| !known(key))) {
+        Some(key) => Err(HostError::Setting(format!("policy.{key}"))),
+        None => Ok(config),
+    }
 }
 
 /// What an open node gives its application.

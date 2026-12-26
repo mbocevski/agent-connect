@@ -121,6 +121,7 @@ try {
   const relayed = { relay: { url: `ws://${address}` } };
 
   // -- what a browser member doesn't have is refused, not ignored ---------
+  let n = 0; // each a member of its own: some are refused with their keys made
   for (const [extra, setting] of [
     [{ isolation: { enabled: true } }, "isolation"],
     [{ a2a: { card_keys_file: "keys.json" } }, "a2a"],
@@ -130,15 +131,24 @@ try {
     [{ knock: {} }, "knock"],
     [{ daemon: { keystore: "file" } }, "daemon.keystore"],
     [{ policy: { auto_approve: true } }, "policy.auto_approve"],
+    // Nobody could approve what these hold: it would be lost, unseen.
+    [{ policy: { require_approval: "inbound" } }, "policy.require_approval"],
+    [{ policy: { require_approval: "outbound" } }, "policy.require_approval"],
+    [{ policy: { require_approval: "both" } }, "policy.require_approval"],
+    // A misspelt setting is told, not left at its default.
+    [{ policy: { files_allowed: false } }, "policy.files_allowed"],
   ]) {
-    await assert.rejects(member("refused", { ...relayed, ...extra }), (e) => {
+    await assert.rejects(member(`refused-${n++}`, { ...relayed, ...extra }), (e) => {
       assert.ok(e.message.startsWith(`\`${setting}\` isn't`), e.message);
       return true;
     });
   }
 
   const alice = await member("alice", relayed, { tester: true });
-  const bob = await member("bob", { ...relayed, daemon: { display_name: "bob" } }, { human: true });
+  // Bob gives the policy's settings that he has, one of each kind.
+  const policy = { require_approval: "off", auto_approve: false, allow_files: false, audit_retention_days: 7 };
+  const settings = { ...relayed, daemon: { display_name: "bob" }, policy };
+  const bob = await member("bob", settings, { human: true });
 
   // -- the handles ---------------------------------------------------------
   // The human's comes only when asked for, from the open, and once.

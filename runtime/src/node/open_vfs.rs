@@ -43,6 +43,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if config.auto_approve {
             return Err(NodeError::NativeOnly("policy.auto_approve"));
         }
+        // Nor hold a message for them: it would be dropped in the end, and
+        // only the human's events would say so.
+        let approval = config.policy_knobs.get("require_approval");
+        if approval.and_then(serde_json::Value::as_str) != Some("off") {
+            return Err(NodeError::NativeOnly("policy.require_approval"));
+        }
         let relay = (
             config.relay_ws().ok_or(NodeError::NoRelay)?,
             config.relay_http().ok_or(NodeError::NoRelay)?,
