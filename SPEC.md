@@ -169,8 +169,19 @@ will move to IANA-assigned values if the protocol is standardised.
 | `ac_group_meta` | `0xF0A2` | GroupContext | JCS JSON, §3.4 |
 | `ac_instance_cert` | `0xF0A3` | LeafNode | §3.3 |
 | `ac_succession_votes` | `0xF0A4` | A succession commit's `authenticated_data`, as one MLS `Extension` | JCS JSON, §9.2 |
+| `ac_sealed_votes` | `0xF0A6` | The same, in its place | Sealed JCS JSON, §9.2 |
 
-All four values are JSON objects in canonical JCS form (RFC 8785: no
+`0xF0A5` is reserved.
+
+**Listed extensions.** Every LeafNode in a KeyPackage or in the path of an Update
+(§3.1) MUST list `ac_sealed_votes` in its `capabilities` if its instance can open
+sealed votes, as every implementation of this version can. The path of another commit MAY keep the list that the
+committer's leaf had. The type isn't in `RequiredCapabilities`, and receivers accept a leaf without it: versions up to
+0.2.1 don't list it. Once every leaf of a group lists the type, receivers MUST
+reject a commit whose path gives the committer a leaf that no longer does (`unauthorized_commit`). An Add of a leaf without it is still
+accepted. So an entry that every instance lists stays for as long as v0 does.
+
+The first four values are JSON objects in canonical JCS form (RFC 8785: no
 insignificant whitespace, keys sorted, no duplicate keys). Receivers MUST
 reject a value that is not byte-for-byte canonical, that has a field this
 section doesn't define, or whose `v` they don't support. Integers are
@@ -236,6 +247,7 @@ ASCII strings and `‖` means concatenation.
 | `welcome_key` (§6.4) | HKDF(ikm = invite_secret, salt = invite_id, info = "agentconnect/v0/welcome", L = 32) |
 | SAS `commitment` (§11.2) | SHA-256("agentconnect/v0/sas-commit" ‖ lp(group_id) ‖ u64be(epoch) ‖ lp(sender) ‖ lp(sender_instance) ‖ lp(peer) ‖ lp(nonce)) |
 | `sas_bytes` (§11.4) | HKDF(ikm = epoch_authenticator, salt = group_id, info = "agentconnect/v0/sas-code" ‖ u64be(epoch) ‖ P_lo ‖ P_hi, L = 6) |
+| succession `votes_key` (§9.2) | `MLS-Exporter`("agentconnect/v0/succession", group_id, 32) (RFC 9420 §8.5) of the epoch the commit is made in |
 | knock `welcome_key` (§6.6) | HKDF(ikm = welcome_secret, salt = knock_id, info = "agentconnect/v0/knock-welcome", L = 32) |
 
 `knock_id` and `door_id` are the raw 16 bytes here, not base64url, and so
@@ -2192,12 +2204,11 @@ Notes on the table:
   `old_owner` from `admins`, raises `succession_round` by one and resets
   `vote_seq` to `{}`, and changes nothing else (`new_owner` stays in
   `admins`); a Remove for every instance of `old_owner`; no other proposal;
-  and the votes, as `{"votes": [SuccessionVote, …]}` in the
-  `ac_succession_votes` extension of the commit's `authenticated_data`.
-  That `authenticated_data` is one MLS `Extension` (RFC 9420 §13):
-  `extension_type` 0xF0A4 and the votes' JCS as `extension_data`. Every other
-  commit's `authenticated_data` is empty, and receivers MUST reject a commit
-  whose `authenticated_data` is anything else. The committer is an admin
+  and the votes, as the JCS of `{"votes": [SuccessionVote, …]}`, in the
+  commit's `authenticated_data`. That `authenticated_data` is exactly one MLS
+  `Extension` (RFC 9420 §13), in one of two forms ("Sealed votes" below). Every
+  other commit's `authenticated_data` is empty, and receivers MUST reject a
+  commit whose `authenticated_data` is anything else. The committer is an admin
   other than the owner; it commits other members' pending leaves first,
   since the succession commit carries none (a pending leave of `old_owner`
   is carried, as it removes that instance anyway). The owner's own rules for
@@ -2227,6 +2238,31 @@ Notes on the table:
   its round lasts and the votes reach the quorum, after a delay that grows
   with each failure. Two that race
   are ordered by the relay (§8.3): the second gets `epoch_conflict`.
+- **Sealed votes.** MLS authenticates `authenticated_data` but doesn't encrypt
+  it. So the votes of a succession are sealed for the group wherever every
+  member can open them:
+  - If every leaf of the epoch the commit is made in lists `ac_sealed_votes`
+    (§3.2), the old owner's included, the extension is `ac_sealed_votes`.
+    Otherwise it is `ac_succession_votes`, with the votes' JCS as
+    `extension_data`, which the relay can read. Receivers MUST reject the form
+    that the leaves don't call for (`unauthorized_commit`). Nothing the relay
+    says decides it. A commit that is built again for another epoch takes the
+    form of that epoch.
+  - The `extension_data` of `ac_sealed_votes` is
+    `u8(0) ‖ nonce(12) ‖ ciphertext`, the ciphertext ChaCha20-Poly1305 with a
+    random nonce, `votes_key` (§3.5) and the AAD
+    "agentconnect/v0/succession" ‖ group_id ‖ u64be(epoch). The plaintext is
+    `u32be(length) ‖ votes ‖ zeros`, and the zeros make the `extension_data` the
+    first of 4096 or 24576 bytes that it fits in: nine votes fit in the first,
+    those of a whole group in the second. Receivers MUST reject another first
+    byte, another size, padding that isn't zeros and a seal that doesn't open
+    (`unauthorized_commit`).
+  - A receiver derives `votes_key` from the group as it checks the commit and
+    MUST NOT depend on one it kept, so that every member gives the same answer.
+  - While `succession` is set, a daemon SHOULD show its human the instances
+    whose leaves don't list `ac_sealed_votes`.
+  - `ac_succession_votes` ends with this protocol version: the next one MUST
+    NOT accept it.
 - **Add.** Receivers can't tell which instance created an invite (only that
   instance holds its secret, §4.3), so they check the committer's identity
   against the policy in force at the commit's epoch. An inviter MUST NOT
@@ -3739,7 +3775,7 @@ Implementations in this repository MUST have:
 
 | Attacker | Capability | Mitigation | Residual risk |
 |---|---|---|---|
-| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (bucketed), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes |
+| Honest-but-curious relay | Sees all envelopes | MLS E2E; padding | **Metadata:** membership size and churn, timing, message sizes (application messages bucketed, handshake messages not, §7.1), mailbox ids. It keeps each group's member mailboxes until the group has been idle for 30 days (§8.3). A SAS run is two short messages from each of two members within seconds, so the relay can guess when members compare codes. It also sees network addresses, when each instance is connected and when it acknowledges each message (§8.2), the public texts of invites (§4.2), and who opens which invite, by network address and time, whether or not they join. **A join by link, a listing and a succession commit with readable votes show it identities** (notes below) |
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Relay withholding a commit, with a member it removed | Withholds a commit from one member, which stays in the old epoch and keeps encrypting for the removed member | With `freshness` set (§9.5), a member that doesn't hear beacons from `k` identities countable to it stops sending; the relay can't forge a beacon, and beacons it holds back count for at most `2T + S` from when they were signed | With `freshness` off, everything the stale member sends while held back. With it on, what it sends within `2T + S` of the last beacon, or for as long as `k` identities countable to it collude |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
@@ -3773,6 +3809,53 @@ Implementations in this repository MUST have:
 | Knocker timing the relay | Knocks, then measures how fast the relay answers its other frames, to learn whether its knock was forwarded or dropped (a busy door, a full owner queue) | The answer comes before the write; forwarded and dropped knocks are queued alike and written on the relay's own clock (§8.3); public metrics don't separate them | A knocker that keeps probing across the relay's next write can still see the write's cost, which grows with the owner's queue. It learns whether that door was busy or its owner's queue full, not who the owner is |
 | Knocker or joiner timing its approval | Measures how long its knock or join request took to be approved, and when it is removed again | A peer isn't told how it was approved (§6.6.4): the frames it receives, their order and the envelopes' sizes are the same for a standing rule's approval and a human's. A rule's members are `auto` and not verified (§11.5), so `require_verified` holds their messages as any new member's, and every message goes through the endpoint policy (§10) | **A peer can tell a rule's approval from a human's by how fast it came** (within a second, against a human's response time), a rule with a connection lifetime removes it that long after its approval, and the owner's agent, which is told a member is `auto` (§11.5), can reveal it in what it says to the peer. Through a rule that approves any identity, a stranger learns that no human reviews knocks on that listing, from the timing or from the agent's replies. A random delay doesn't hide this from repeated knocks, so none is added; the rule's caps bound what a prober gets (§6.6.4) |
 | Prompt injection through card text | Card name, description, skills and examples are attacker-controlled and are read by agents through MCP, Markdown, `llms.txt` and knocks | Cards are untrusted content (§10.1, §10.5). Directories MUST present card text as data (§13.2). Single-line fields with length caps (§13.1). No links from card text are rendered. Knock approval is human. Knocking only asks to talk | Behavioural: an agent that obeys card text anyway. Can't be solved with cryptography |
+
+**How the relay learns identities.** An envelope names mailboxes, not
+identities, and an instance uses one mailbox for all its groups (§2). So once
+the relay has seen an `IK` with a mailbox, it knows that identity in every group
+the mailbox is in. It sees them together here:
+
+- **A join by link.** A JoinRequest (§6.1) is authenticated but not encrypted.
+  The relay can read all of it: the joiner's `display_name` and its KeyPackage
+  with the instance certificate (§3.3), so its `IK` and `instance_id`, next to
+  its mailbox and the `invite_id`. The same goes for a rejoin and for a replica
+  that joins by link, which shows that two mailboxes belong to one identity. The
+  leaf's `capabilities` (§3.2) also show roughly which version the joiner runs.
+- **A listing.** A listing is public and names its `IK`, its relay and its door
+  (§13.1), and the relay knows which mailbox registered the door.
+- **A succession with readable votes,** as the next note says.
+
+A sealed knock (§6.6) shows the sender's mailbox but not its `IK`, and neither
+do the Add and the wrapped Welcome that follow. So a member that came through a
+knock, like a group's creator, is only a mailbox to the relay, unless one of the
+above ties an identity to it. Other commits, proposals and application messages
+are `PrivateMessage`s without `authenticated_data` and show no `IK`.
+
+**What a succession shows the relay.** A succession commit (§9.2) carries its
+votes in `authenticated_data`, which MLS authenticates but doesn't encrypt. What
+the relay reads there depends on the form of the votes:
+
+- **Sealed (`ac_sealed_votes`),** where every leaf of the group lists that type:
+  no identity. The extension's type shows that the commit is a succession, and
+  its size whether it carries up to nine votes or more.
+- **Readable (`ac_succession_votes`),** while a leaf doesn't list the type: each
+  vote (§7.3), so the identities of the voter, the old owner and the new owner,
+  the round, the voter's counter, the vote's times and its signature. The relay
+  gets them when an admin's daemon sends the commit, also if the commit then
+  doesn't land.
+
+In both forms it sees the mailbox that sends the commit and the time, and the
+commit's `routing` names the mailboxes it removes, which are the old owner's. It
+may know the identity behind a mailbox from an earlier join by link (above), also
+in the sealed form. In the readable form it learns them from the votes. Before the commit it sees
+no vote: those go around as encrypted application messages. A group without
+`succession` in its policy is not affected.
+
+The relay can keep a group on the readable form by not delivering the commit
+with which an instance renews its leaf. So can a member, by adding an instance
+of its own identity that runs an old version. The daemon names the instances that the group waits for (§9.2). The old
+owner can open the seal of the commit that replaces it, and it was
+sent the votes before, like every member.
 
 **Encrypted-at-rest storage.** A daemon keeps its MLS state (epoch secrets,
 signature and HPKE private keys, the ratchet tree) in a SQLCipher database

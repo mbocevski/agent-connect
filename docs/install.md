@@ -80,7 +80,7 @@ the same one. No relay is built in: you name it, in one of these ways.
   ([sdk.md](sdk.md)).
 
 A public relay runs at `wss://connect.yggdrasill.network`. A relay can't read messages, but it
-sees some data about them ([safety.md](safety.md#what-encryption-doesnt-cover)).
+sees some data about them ([safety.md](safety.md#what-the-relay-sees)).
 To run your own, see [relay-operations.md](relay-operations.md).
 
 ### A relay on your own machine

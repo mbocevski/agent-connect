@@ -26,6 +26,7 @@ use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::{groups, kv, members, membership};
 use crate::trust::identity_fingerprint;
+use agentconnect_core::group::MemberInfo;
 use std::time::Duration;
 
 /// How deep a stored policy, origin or instance list may nest.
@@ -223,6 +224,43 @@ fn policy_summary(policy: &Json) -> Json {
     ])
 }
 
+/// What the core says of an active group, under one lock.
+pub(in crate::node) struct CoreView {
+    /// The instances whose leave waits for a commit.
+    pub pending_leaves: Json,
+    /// With `succession` on, the instances because of which a succession
+    /// commit carries its votes readable for the relay (SPEC 9.2).
+    pub unsealed_by: Option<Json>,
+}
+
+/// `None` while the group's row is behind the core.
+pub(in crate::node) fn core_view<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<Option<CoreView>, Stop> {
+    let named = |instances: Vec<MemberInfo>| {
+        let shown = instances.into_iter().map(|m| {
+            let id = m.instance_id_hex();
+            Json::Object(vec![
+                ("identity".into(), Json::String(m.identity)),
+                ("instance_id".into(), Json::String(id)),
+            ])
+        });
+        Json::Array(shown.collect())
+    };
+    GroupsHost::new(t)
+        .active_or_applying(group_id, |g| {
+            Ok(CoreView {
+                pending_leaves: named(g.pending_leaves()?),
+                unsealed_by: match g.policy()?.succession {
+                    Some(_) => Some(named(g.members_without_sealed_votes()?)),
+                    None => None,
+                },
+            })
+        })
+        .map_err(|e| corrupt(&format!("{e:?}")))
+}
+
 /// Each member as the view shows it: its fingerprint, name (never taken as
 /// verified), role, trust and the anchor of the rule that connected it, its
 /// instances (this instance's marked), those that joined since the human
@@ -412,25 +450,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let cards = membership::cards(&**tx, group_id).map_err(stored)?;
         let peer = listed_peer(&**tx, group_id)?;
         drop(tx);
-        let pending = if active {
-            let Some(leaves) = GroupsHost::new(t)
-                .pending_leaves_or_applying(group_id)
-                .map_err(|e| corrupt(&format!("{e:?}")))?
-            else {
+        let core = if active {
+            let Some(core) = core_view(t, group_id)? else {
                 // The row is behind the core: read again once it caught up.
                 return Ok(None);
             };
-            leaves
-                .iter()
-                .map(|l| {
-                    Json::Object(vec![
-                        ("identity".into(), field(l, "identity")),
-                        ("instance_id".into(), field(l, "instance_id_hex")),
-                    ])
-                })
-                .collect()
+            core
         } else {
-            Vec::new()
+            CoreView {
+                pending_leaves: Json::Array(Vec::new()),
+                unsealed_by: None,
+            }
         };
         let floor = {
             let mut host = FloorHost::new(t);
@@ -466,10 +496,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("mismatch_leave".into(), mismatch_leave),
             ("policy_summary".into(), summary),
             ("floor".into(), floor),
-            ("pending_leaves".into(), Json::Array(pending)),
+            ("pending_leaves".into(), core.pending_leaves),
             ("members".into(), Json::Array(listed)),
             ("agent_cards".into(), card_views(cards)),
         ];
+        if let Some(instances) = core.unsealed_by {
+            info.push(("succession_unsealed_by".into(), instances));
+        }
         with_origin(&mut info, peer, origin);
         Ok(Some(Json::Object(info)))
     }

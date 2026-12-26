@@ -1164,8 +1164,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use agentconnect_core::Rng;
     use agentconnect_core::clock::FakeClock;
+    use agentconnect_core::{MemoryStore, Rng};
     use serde_json::json;
 
     use super::super::test_support::open_at;
@@ -2742,22 +2742,15 @@ mod tests {
         node.stop().await;
     }
 
-    /// A succession at its quorum, with this instance an admin and a
-    /// peer the owner: built from this instance's own vote, stored, sent
-    /// and merged, and the row is done; the core then has this instance as
-    /// the owner.
-    #[tokio::test]
-    async fn a_succession_at_its_quorum_is_built_and_sent() {
-        let (_dir, node, group, mut peer) = connected().await;
-        let gid = b64_decode(&group, "group_id").unwrap();
-        let policy = peer_owned(&node, &gid);
-        let gid16: [u8; 16] = gid.clone().try_into().unwrap();
+    /// This instance's own vote for itself, stored as one it received.
+    fn store_own_vote(node: &Memory, policy: &agentconnect_core::GroupPolicy, gid: &[u8]) {
+        let gid16: [u8; 16] = gid.try_into().unwrap();
         let now = u64::try_from(node.now_secs()).unwrap();
         let vote =
-            SuccessionVote::sign(&node.identity, &policy, &gid16, &node.me(), now, 3600).unwrap();
+            SuccessionVote::sign(&node.identity, policy, &gid16, &node.me(), now, 3600).unwrap();
         let int = |n: u64| i64::try_from(n).unwrap();
         let row = crate::store::succession::VoteRow {
-            group_id: group.clone(),
+            group_id: agentconnect_core::encoding::b64(gid),
             voter: vote.voter.clone(),
             old_owner: vote.old_owner.clone(),
             new_owner: vote.new_owner.clone(),
@@ -2772,6 +2765,161 @@ mod tests {
             .store()
             .transaction(|tx| crate::store::succession::put(tx, &row))
             .unwrap();
+    }
+
+    /// A client of its own identity; `old`: its leaves list what 0.2.0 lists.
+    fn member(name: &str, old: bool) -> agentconnect_core::group::Client<MemoryStore> {
+        use agentconnect_core::{Identity, Rng};
+        let rng = Rng::for_test(name);
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let instance = Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, clock.as_ref())
+            .unwrap();
+        let mut c = agentconnect_core::group::Client::new(MemoryStore::new(), rng, instance, clock)
+            .unwrap();
+        if old {
+            c.list_as_0_2_0_for_testing();
+        }
+        c
+    }
+
+    /// `joiner`'s Add, built by `by` in `group`: the commit, and the joiner's
+    /// group once that is confirmed.
+    fn add<S: agentconnect_core::Store>(
+        by: &agentconnect_core::group::Client<S>,
+        group: &mut agentconnect_core::Group,
+        joiner: &agentconnect_core::group::Client<MemoryStore>,
+    ) -> (Vec<u8>, agentconnect_core::Group) {
+        use agentconnect_core::invite::{Invite, InviteMeta};
+        let ttl = Duration::from_secs(60);
+        let invite = Invite::create(by.rng(), by.clock(), "relay.example.org", ttl).unwrap();
+        let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+        let verified = by
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let out = group.add_member(by, &verified, &invite, false).unwrap();
+        group.confirm_pending_commit(by, &out.msg_id).unwrap();
+        let meta = group.meta().unwrap();
+        let meta = InviteMeta::expected(invite.secret().id(), &meta.name, &meta.purpose);
+        let theirs = joiner
+            .join_from_wrapped_welcome(invite.secret(), &meta, out.welcome.as_ref().unwrap())
+            .unwrap();
+        (out.commit, theirs)
+    }
+
+    /// The type of the extension in a commit's `authenticated_data`, which the
+    /// relay can read.
+    fn aad_type(frame: &Value) -> [u8; 2] {
+        let ct = frame["env"]["ct"].as_str().unwrap();
+        let ct = b64_decode(ct, "ct").unwrap();
+        let known = [[0xF0, 0xA4], [0xF0, 0xA6]];
+        // MLSMessage: version(2), wire_format(2), group_id<V>(1 + 16),
+        // epoch(8), content_type(1), authenticated_data<V>.
+        let length = 1 << (ct[30] >> 6);
+        let found = ct[30 + length..32 + length].try_into().unwrap();
+        assert!(known.contains(&found), "{found:x?}");
+        found
+    }
+
+    /// A sealed succession loses its epoch to the Add of a member that can't
+    /// open the seal: it is built again and goes out readable, and the group's
+    /// view names that member.
+    #[tokio::test]
+    async fn a_succession_built_again_takes_the_form_of_its_new_epoch() {
+        use agentconnect_core::policy::{InvitePermission, Succession as Quorum};
+
+        let (_dir, node, group, mut peer) = connected().await;
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let (owner, m) = (member("seal-owner", false), member("seal-m", false));
+        let unsealed_by = || {
+            let shown = node.transact(None, |t| {
+                Ok(super::super::api::group_info::core_view(t, &group)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.unsealed_by))
+            });
+            shown
+                .unwrap()
+                .unwrap()
+                .map(|instances| Value::from(&instances))
+        };
+        assert_eq!(unsealed_by(), None, "succession is off");
+        let (policy, mut m_group) = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut g = client.load_group(&gid).unwrap().unwrap();
+            // The stored group is from an older version.
+            let out = g.update(&client).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            add(&client, &mut g, &owner);
+            let (_, mut m_group) = add(&client, &mut g, &m);
+            let mut policy = g.policy().unwrap();
+            policy.owner = owner.instance().identity().to_owned();
+            policy.admins = vec![node.me()];
+            policy.invite = InvitePermission::Members;
+            policy.succession = Some(Quorum { quorum: 1 });
+            let out = g.set_policy(&client, &policy).unwrap();
+            g.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            m_group.process(&m, &out.commit).unwrap();
+            (g.policy().unwrap(), m_group)
+        };
+        assert_eq!(unsealed_by(), Some(json!([])));
+        let store_epoch = |epoch: u64| {
+            let sql = format!("UPDATE groups SET epoch = {epoch}");
+            super::super::outbox::tests::write(&node, &sql);
+        };
+        store_epoch(m_group.epoch());
+        store_own_vote(&node, &policy, &gid);
+        let intent =
+            json!({"type": "succession", "old_owner": policy.owner, "new_owner": node.me()})
+                .to_string();
+        let seq = queue_commit(&node, &group, &intent);
+        let base = node.timer.waiting();
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let old = member("seal-old", true);
+        let winner = async {
+            waiting_for_the_winner(&node, &group, base).await;
+            let (commit, _) = add(&m, &mut m_group, &old);
+            Committer::new(&node)
+                .core(&group, |c, g| g.process(c, &commit))
+                .ok()
+                .unwrap();
+            store_epoch(m_group.epoch());
+            assert_eq!(
+                unsealed_by(),
+                Some(json!([{
+                "instance_id": old.instance().cert().instance_id_hex(),
+                "identity": old.instance().identity(),
+                }]))
+            );
+            node.frame_done();
+        };
+        let ((ran, sent), ()) = tokio::join!(
+            run_once(
+                &node,
+                &mut peer,
+                seq,
+                &group,
+                conflict_then_accepted(&sends)
+            ),
+            winner
+        );
+        assert_eq!(ran, Ok(Ran::Done));
+        let forms: Vec<_> = sent.iter().map(aad_type).collect();
+        assert_eq!(forms, [[0xF0, 0xA6], [0xF0, 0xA4]], "sealed, then readable");
+    }
+
+    /// A succession at its quorum, with this instance an admin and a
+    /// peer the owner: built from this instance's own vote, stored, sent
+    /// and merged, and the row is done; the core then has this instance as
+    /// the owner.
+    #[tokio::test]
+    async fn a_succession_at_its_quorum_is_built_and_sent() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let gid = b64_decode(&group, "group_id").unwrap();
+        let policy = peer_owned(&node, &gid);
+        store_own_vote(&node, &policy, &gid);
         let before = epoch(&node, &group);
         let intent =
             json!({"type": "succession", "old_owner": policy.owner, "new_owner": node.me()})

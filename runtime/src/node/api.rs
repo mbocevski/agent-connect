@@ -16,7 +16,7 @@ pub mod decisions;
 mod events;
 mod group_admin;
 mod group_create;
-mod group_info;
+pub(in crate::node) mod group_info;
 pub mod groups;
 pub mod held;
 pub(super) mod hosts;

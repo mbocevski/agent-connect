@@ -21,6 +21,17 @@ paths = [
     '''^testdata/(instance-cert|invite-kdf|invite-urls|padding-vectors|relay-auth|sas-commit-reveal|listings|listing-tokens|withdrawals|owner-files|knocks|introductions|identity-export|join-requests)\.json$''',
 ]
 
+# The sealed votes' vectors give the epoch's key, derived from the seed in the
+# file (core/src/vectors.rs): a test input, not a credential. Only that field,
+# in this file and for that rule.
+[[allowlists]]
+description = "sealed vote vectors: the epoch's key"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''^key": "[A-Za-z0-9_-]{43}"?$''']
+paths = ['''^testdata/sealed-votes\.json$''']
+
 # The listing drafts', steps', rounds', worker's and publish's vectors, and the
 # knocker's lookups, hold signed listing tokens, issued by a directory key and
 # with token ids from the seeds the files record

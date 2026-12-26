@@ -10,10 +10,10 @@ use openmls::group::{
 };
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, ContentType, CredentialWithKey, GroupEpoch, GroupId, KeyPackage,
-    LeafNodeIndex, MlsGroupStateError, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
-    PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessMessageError, ProcessedMessageContent, Proposal,
-    ProtocolMessage, Sender, ValidationError, WireFormat,
+    BasicCredential, Capabilities, ContentType, CredentialWithKey, GroupEpoch, GroupId, KeyPackage,
+    LeafNodeIndex, LeafNodeParameters, MlsGroupStateError, MlsMessageBodyIn, MlsMessageIn,
+    MlsMessageOut, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessMessageError,
+    ProcessedMessageContent, Proposal, ProtocolMessage, Sender, ValidationError, WireFormat,
 };
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::crypto::OpenMlsCrypto as _;
@@ -35,11 +35,11 @@ use crate::knock::{KNOCK_FUTURE_SECS, Knock, KnockExpectation, KnockSecret, Veri
 use crate::leaf_keys::{self, KeptKeys};
 use crate::ledger::{LEDGER_GRACE_SECS, ReplayLedger, remember_once};
 use crate::mls::{
-    CS, GroupContextInfo, InstanceSigner, KEM_CIPHERTEXT_LEN, LeafInfo, MAX_PAST_EPOCHS,
-    capabilities, check_group_context, check_group_info_extensions, check_tree_keys,
-    check_welcome_kem_outputs, group_context_extensions, guard, instance_cert_bytes, join_config,
-    join_config_with_padding, leaf_extensions, leaf_mailbox, parse_commit_aad, succession_aad,
-    validate_key_package, validate_leaf,
+    CS, CommitAad, EXT_SEALED_VOTES, GroupContextInfo, InstanceSigner, KEM_CIPHERTEXT_LEN,
+    KEPT_CAPABILITIES, LeafInfo, MAX_PAST_EPOCHS, capabilities, check_group_context,
+    check_group_info_extensions, check_tree_keys, check_welcome_kem_outputs, commit_aad,
+    group_context_extensions, guard, instance_cert_bytes, join_config, join_config_with_padding,
+    leaf_extensions, leaf_mailbox, lists, parse_commit_aad, validate_key_package, validate_leaf,
 };
 use crate::padding::bucket_for;
 use crate::policy::{
@@ -50,7 +50,8 @@ use crate::provider::{Provider, Store, StoreFaults};
 use crate::records::{self, OwnCommits, PendingRecord, PreviousMembers, wire_hash};
 use crate::rng::Rng;
 use crate::sas::{self, Participant, Sas, SasNonce};
-use crate::succession::{SuccessionVote, SuccessionVotes};
+use crate::sealed::EpochKey;
+use crate::succession::{SuccessionVote, SuccessionVotes, VOTES_LABEL, open_votes, seal_votes};
 
 /// Why an instance whose own leave is pending may not commit: the commit
 /// would carry its own removal.
@@ -72,6 +73,8 @@ pub struct Client<S: Store> {
     /// Whether old leaf keys are kept. Off, since nothing can use them before
     /// leaves list the capability to re-sync (ADR-014).
     keeps_leaf_keys: bool,
+    /// What this instance's leaves list.
+    capabilities: Capabilities,
 }
 
 impl<S: Store> fmt::Debug for Client<S> {
@@ -395,7 +398,24 @@ impl<S: Store> Client<S> {
             clock,
             failpoints: Failpoints::default(),
             keeps_leaf_keys: false,
+            capabilities: capabilities(),
         })
+    }
+
+    /// From now on this instance's leaves list what 0.2.0 lists.
+    /// **Tests only**: only with the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn list_as_0_2_0_for_testing(&mut self) {
+        self.capabilities = crate::mls::capabilities_of_0_2_0();
+    }
+
+    /// This instance's leaf with a new key. A leaf keeps what it lists, so one
+    /// from before an upgrade gets the current list here.
+    fn renewed_leaf(&self) -> LeafNodeParameters {
+        LeafNodeParameters::builder()
+            .with_capabilities(self.capabilities.clone())
+            .build()
     }
 
     /// Switches the keeping of old leaf keys. **Tests only.**
@@ -617,7 +637,7 @@ impl<S: Store> Client<S> {
             .with_wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
             .max_past_epochs(MAX_PAST_EPOCHS)
-            .with_capabilities(capabilities())
+            .with_capabilities(self.capabilities.clone())
             .with_leaf_node_extensions(leaf_extensions(self.instance.cert())?)
             .map_err(mls)?
             .with_group_context_extensions(extensions)
@@ -645,7 +665,7 @@ impl<S: Store> Client<S> {
     pub(crate) fn new_key_package(&self) -> Result<Vec<u8>> {
         let tx = Tx::begin(self.store())?;
         let bundle = KeyPackage::builder()
-            .leaf_node_capabilities(capabilities())
+            .leaf_node_capabilities(self.capabilities.clone())
             .leaf_node_extensions(leaf_extensions(self.instance.cert())?)
             .build(CS, &self.provider, &self.signer(), self.credential())
             .map_err(mls)?;
@@ -3109,14 +3129,88 @@ impl Group {
         if instance_cert_bytes(leaf) != instance_cert_bytes(current) {
             return Err(Error::Unauthorized(FIXED_CERT));
         }
+        // Otherwise one member could turn off for all what every one can do.
+        for ext in KEPT_CAPABILITIES {
+            if !lists(leaf, ext) && self.without_capability(ext)?.is_empty() {
+                return Err(Error::Unauthorized("an update drops a capability"));
+            }
+        }
         Ok(Some((committer.leaf_index, info)))
     }
 
+    /// The members whose leaves don't list the extension type `ext`.
+    fn without_capability(&self, ext: u16) -> Result<Vec<MemberInfo>> {
+        let tree = self.mls.public_group();
+        let mut members = self.members()?;
+        members.retain(|m| {
+            tree.leaf(LeafNodeIndex::new(m.leaf_index))
+                .is_none_or(|leaf| !lists(leaf, ext))
+        });
+        Ok(members)
+    }
+
+    /// The members that can't open sealed succession votes. While there is
+    /// one, a succession commit carries them readable, and the relay can read
+    /// them (SPEC §9.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::members`].
+    pub fn members_without_sealed_votes(&self) -> Result<Vec<MemberInfo>> {
+        self.without_capability(EXT_SEALED_VOTES)
+    }
+
+    /// `MLS-Exporter(label, group_id, 32)` of the current epoch.
+    fn epoch_key<S: Store>(&self, client: &Client<S>, label: &str) -> Result<EpochKey> {
+        let secret = self
+            .mls
+            .export_secret(client.provider.crypto(), label, self.group_id(), 32)
+            .map_err(mls)?;
+        let bytes = secret
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Internal("exported secret"))?;
+        Ok(EpochKey::new(bytes))
+    }
+
+    fn group_id_16(&self) -> Result<&[u8; 16]> {
+        self.group_id()
+            .try_into()
+            .map_err(|_| Error::Internal("group id"))
+    }
+
+    /// The `authenticated_data` of a succession commit made in this epoch:
+    /// `votes` sealed if every leaf lists that it can open them, else
+    /// readable.
+    fn votes_aad<S: Store>(&self, client: &Client<S>, votes: &[u8]) -> Result<Vec<u8>> {
+        if !self.members_without_sealed_votes()?.is_empty() {
+            return commit_aad(&CommitAad::Votes(votes.to_vec()));
+        }
+        let key = self.epoch_key(client, VOTES_LABEL)?;
+        let sealed = seal_votes(client.rng(), &key, self.group_id_16()?, self.epoch(), votes)?;
+        commit_aad(&CommitAad::SealedVotes(sealed))
+    }
+
     /// A commit's `authenticated_data`: empty, or a succession commit's
-    /// votes (SPEC §9.2).
-    fn succession_facts(&self, aad: &[u8]) -> Result<Option<SuccessionFacts>> {
-        let Some(json) = parse_commit_aad(aad)? else {
+    /// votes (SPEC §9.2). Which of the two forms they must have follows from
+    /// the leaves of the epoch the commit is made in, so every member decides
+    /// alike, and nobody can choose the readable one.
+    fn succession_facts<S: Store>(
+        &self,
+        client: &Client<S>,
+        aad: &[u8],
+    ) -> Result<Option<SuccessionFacts>> {
+        let Some(carried) = parse_commit_aad(aad)? else {
             return Ok(None);
+        };
+        let must_seal = self.members_without_sealed_votes()?.is_empty();
+        let json = match carried {
+            CommitAad::Votes(json) if !must_seal => Zeroizing::new(json),
+            CommitAad::SealedVotes(sealed) if must_seal => {
+                let key = self.epoch_key(client, VOTES_LABEL)?;
+                open_votes(&key, self.group_id_16()?, self.epoch(), &sealed)?
+            }
+            _ => return Err(Error::Unauthorized("form of the succession votes")),
         };
         let votes = SuccessionVotes::from_json(&json)
             .map_err(|_| Error::Unauthorized("succession votes"))?;
@@ -3134,7 +3228,7 @@ impl Group {
         aad: &[u8],
     ) -> Result<Inspection> {
         let current = check_group_context(self.mls.extensions())?;
-        let succession = self.succession_facts(aad)?;
+        let succession = self.succession_facts(client, aad)?;
         let committer = self.member_info(committer)?;
         let mut added = Vec::new();
         let mut added_refs = Vec::new();
@@ -3703,7 +3797,8 @@ impl Group {
         remove_leaves: &[u32],
         policy: Option<&[u8]>,
     ) -> Result<CommitOut> {
-        self.mls.set_aad(succession_aad(votes_json)?);
+        let aad = self.votes_aad(client, votes_json)?;
+        self.mls.set_aad(aad);
         let out = self.commit_unchecked(client, &[], remove_leaves, None, policy);
         self.mls.set_aad(Vec::new());
         out
@@ -3799,7 +3894,8 @@ impl Group {
     fn update_inner<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
         let gce = self.commit_gce(client, None)?;
         commit!(self, client, None, |b| with_gce!(
-            b.force_self_update(true),
+            b.force_self_update(true)
+                .leaf_node_parameters(client.renewed_leaf()),
             gce
         ))
     }
@@ -3923,7 +4019,8 @@ impl Group {
         let ctx = check_group_context(self.mls.extensions())?;
         let succeeded = policy.succeeded(&new_owner);
         let exts = group_context_extensions(&ctx.meta_bytes, &succeeded.to_json()?)?;
-        self.mls.set_aad(succession_aad(&set.to_json())?);
+        let aad = self.votes_aad(client, &set.to_json())?;
+        self.mls.set_aad(aad);
         commit!(self, client, None, |b| b
             .propose_group_context_extensions(exts)
             .map_err(mls)?

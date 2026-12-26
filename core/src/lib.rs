@@ -67,6 +67,7 @@ mod records;
 pub mod reopen;
 pub mod rng;
 pub mod sas;
+mod sealed;
 pub mod succession;
 #[cfg(test)]
 mod vectors;

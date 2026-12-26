@@ -43,6 +43,7 @@ internal = [
     "core/src/group/add_lifetime_tests.rs",
     "core/src/group/store_refusal_tests.rs",
     "core/src/succession/tests.rs",
+    "core/src/sealed/tests.rs",
     "core/src/journal.rs",
     "core/src/leaf_keys.rs",
     "core/src/mls.rs",
@@ -224,6 +225,7 @@ code = [
     "core/src/padding.rs",
     "core/src/policy.rs",
     "core/src/sas.rs",
+    "core/src/sealed.rs",
     "core/src/succession.rs",
 ]
 docs = ["SPEC.md"]

@@ -241,8 +241,8 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
         f(&mut group, &client)
     }
 
-    /// The group's pending leaves as the core holds them, read for a view
-    /// whose store row says the group is active. `None` for a group the
+    /// `f` over the core's state of the group, read for a view whose store row
+    /// says the group is active. `None` for a group the
     /// core no longer has this instance in (inactive, or gone) by a message
     /// the store hasn't recorded yet (its journal entry pending, between
     /// `process` and `finish`): the row is behind the core. Such a group
@@ -252,11 +252,12 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
     /// # Errors
     ///
     /// The core's.
-    pub(super) fn pending_leaves_or_applying(
+    pub(super) fn active_or_applying<R>(
         &self,
         group_id: &str,
-    ) -> Result<Option<Vec<Json>>, GroupError> {
-        let read = || -> agentconnect_core::Result<Option<Vec<Json>>> {
+        f: impl FnOnce(&Group) -> agentconnect_core::Result<R>,
+    ) -> Result<Option<R>, GroupError> {
+        let read = || -> agentconnect_core::Result<Option<R>> {
             let gid = b64_decode(group_id, "group_id")?;
             let databases = self
                 .t
@@ -271,7 +272,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
             // and writes its journal entry under it too.
             let group = client.load_group(&gid)?;
             if let Some(group) = group.as_ref().filter(|g| g.is_active()) {
-                return Ok(Some(group.pending_leaves()?.iter().map(leaf).collect()));
+                return f(group).map(Some);
             }
             if client
                 .journal_pending()?

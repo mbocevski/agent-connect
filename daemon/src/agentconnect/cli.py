@@ -1323,6 +1323,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
         typer.echo(f"Pending approvals  {view['pending_approvals']}")
         for leave in view["pending_leaves"]:
             typer.echo(f"Leaving   {leave['identity']} instance {leave['instance_id']}")
+        _echo_unsealed_succession(view)
         typer.echo("Members (names are claimed by each member, not verified):")
         for m in view["members"]:
             mark = "verified" if m["verified"] else ("you" if m["self"] else "not verified")
@@ -1990,6 +1991,16 @@ def _unconfirmed(gid: str, what: str, why: str) -> CliError:
         f"What went wrong: {why}"
     )
     return CliError("mismatch_unconfirmed", msg, EXIT_FAILED)
+
+
+def _echo_unsealed_succession(view: dict[str, Any]) -> None:
+    """The instances that keep a succession's votes readable for the relay."""
+    if not view["succession_unsealed_by"]:
+        return
+    typer.echo("Succession  the relay could read who votes in one, because of:")
+    for m in view["succession_unsealed_by"]:
+        typer.echo(f"  {m['identity']} instance {m['instance_id']}")
+    typer.echo("  This ends once each is upgraded and has renewed its key (docs/groups.md).")
 
 
 def _echo_own_leave(view: dict[str, Any]) -> None:

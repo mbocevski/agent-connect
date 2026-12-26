@@ -1,6 +1,7 @@
 //! Owner succession votes (ADR-008, SPEC §7.3 and §9.2): an admin's signed
 //! statement that the owner should be replaced, and the set of them a
-//! succession commit carries in its `ac_succession_votes` extension.
+//! succession commit carries, sealed (`ac_sealed_votes`) or readable
+//! (`ac_succession_votes`).
 //!
 //! A vote is signed with the voter's identity key `IK`, never an instance's
 //! `SK`: identities vote, not instances, and every instance of an identity
@@ -13,11 +14,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::encoding::{MAX_SAFE_INTEGER, b64, b64_decode_array, jcs, jcs_string};
 use crate::error::{Error, Result};
 use crate::identity::{Identity, parse_identity};
 use crate::policy::GroupPolicy;
+use crate::rng::Rng;
+use crate::sealed::{self, EpochKey, Place};
 
 const VOTE_LABEL: &[u8] = b"agentconnect/v0/succession-vote";
 
@@ -372,6 +376,46 @@ impl SuccessionVotes {
         }
         Ok((first.old_owner.clone(), first.new_owner.clone()))
     }
+}
+
+/// What a succession commit's votes are sealed under, and the label of the
+/// key: `MLS-Exporter(label, group_id, 32)` (SPEC §9.2).
+pub(crate) const VOTES_LABEL: &str = "agentconnect/v0/succession";
+/// The sizes of sealed votes: nine fit in the first, a whole group's in the
+/// second.
+const SEALED_SIZES: [usize; 2] = [4096, 24576];
+
+fn sealed_place(group_id: &[u8; 16], epoch: u64) -> Place<'_> {
+    Place {
+        label: VOTES_LABEL.as_bytes(),
+        group_id,
+        epoch,
+        sizes: &SEALED_SIZES,
+    }
+}
+
+/// The data of `ac_sealed_votes`: the votes' JCS, sealed for the commit made
+/// in `epoch`.
+pub(crate) fn seal_votes(
+    rng: &Rng,
+    key: &EpochKey,
+    group_id: &[u8; 16],
+    epoch: u64,
+    json: &[u8],
+) -> Result<Vec<u8>> {
+    sealed::seal(rng, key, &sealed_place(group_id, epoch), json)
+        .map_err(|e| e.or(Error::InvalidSuccessionVote("too many votes")))
+}
+
+/// Opens what [`seal_votes`] made.
+pub(crate) fn open_votes(
+    key: &EpochKey,
+    group_id: &[u8; 16],
+    epoch: u64,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    sealed::open(key, &sealed_place(group_id, epoch), sealed)
+        .map_err(|e| e.or(Error::Unauthorized("sealed succession votes")))
 }
 
 #[cfg(test)]
