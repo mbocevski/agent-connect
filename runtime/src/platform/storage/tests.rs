@@ -998,6 +998,45 @@ fn a_value_read_wrong_is_an_error() {
     assert!(failed.iter().all(|n| *n > 3), "several pages: {failed:?}");
 }
 
+/// The same if the node's other database ends both while this one is read.
+#[test]
+fn a_value_read_wrong_as_the_store_ends_is_an_error() {
+    const PAGE: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("ends meanwhile");
+    let path = dir.path().join("long.sqlite3");
+    let s = SqlCipherStorage::create(&path, &k).unwrap();
+    s.transaction(|tx| {
+        tx.execute("CREATE TABLE long (v)", &[])?;
+        let long = "INSERT INTO long VALUES (CAST(hex(zeroblob(9000)) AS BLOB))";
+        tx.execute(long, &[])
+    })
+    .unwrap();
+    let whole = read(&s, "long").unwrap();
+    drop(s);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut wrong = 0;
+    for page in 1..bytes.len() / PAGE {
+        std::fs::write(&path, &bytes).unwrap();
+        overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
+        let Ok(s) = OPENS[1](&path, &k) else {
+            continue;
+        };
+        let mut seen = false;
+        let got = s.transaction(|tx| {
+            let rows = tx.query("SELECT v FROM long", &[])?;
+            seen = rows != whole;
+            s.faults().end();
+            Ok(())
+        });
+        if seen {
+            wrong += 1;
+            assert!(matches!(got, Err(StorageError::Backend(_))), "page {page}");
+        }
+    }
+    assert!(wrong > 0, "a page is read wrong without an error");
+}
+
 /// A transaction that wrote, and then read wrong content: neither its commit
 /// nor its rollback lets the value out as if it were right, and nothing it
 /// wrote is kept.
