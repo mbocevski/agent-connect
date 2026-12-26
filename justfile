@@ -16,6 +16,12 @@ out := env("CARGO_TARGET_DIR", "target")
 # Coverage gates (see TESTING.md)
 cov_python := "85"
 
+# A coverage run of a build that `just cov-build` made (scripts/cov.sh): it
+# keeps the build and forgets the run data of the package before, where an
+# ordinary run has cargo-llvm-cov clear both and build again.
+cov_keep := if env("AC_COV_PREBUILT", "") == "1" { "--no-clean" } else { "" }
+cov_forget := if env("AC_COV_PREBUILT", "") == "1" { "cargo llvm-cov clean --profraw-only" } else { "true" }
+
 # The repository whose release workflow signs releases (`release-verify`):
 # never taken from `gh`, whose default may be a fork.
 release_repo := env("AC_RELEASE_REPO", "mbocevski/agent-connect")
@@ -305,16 +311,29 @@ cov-py: _cov-py-run
 cov-baseline: _cov-rust-run _cov-py-run
     uv run --no-project python scripts/cov_ratchet.py update core={{out}}/cov/core.lcov runtime={{out}}/cov/runtime.lcov relay={{out}}/cov/relay.lcov directory={{out}}/cov/directory.lcov python={{out}}/cov/python.json
 
+# Compile what `just cov` runs, and run no test: scripts/cov.sh does this before it takes the suite lock
+cov-build:
+    cargo llvm-cov clean --workspace
+    cargo llvm-cov nextest -p agentconnect-core --locked --no-report --no-tests=pass -E 'none()'
+    cargo llvm-cov nextest -p agentconnect-runtime --locked --no-report --no-tests=pass -E 'none()'
+    cargo llvm-cov nextest -p agentconnect-relay --locked --no-report --no-tests=pass -E 'none()'
+    cargo llvm-cov nextest -p agentconnect-directory --locked --no-report --no-tests=pass -E 'none()'
+    just build-relay-dev
+
 # Each crate's tests under coverage: llvm-cov's per-function summary (the old figure) and the lcov report the ratchet reads
 _cov-rust-run:
     mkdir -p {{out}}/cov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-core --locked --json --summary-only --output-path {{out}}/cov/core.json
+    {{ cov_forget }}
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-core --locked {{ cov_keep }} --json --summary-only --output-path {{out}}/cov/core.json
     scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-core --lcov --output-path {{out}}/cov/core.lcov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-runtime --locked --json --summary-only --output-path {{out}}/cov/runtime.json
+    {{ cov_forget }}
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-runtime --locked {{ cov_keep }} --json --summary-only --output-path {{out}}/cov/runtime.json
     scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-runtime --lcov --output-path {{out}}/cov/runtime.lcov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-relay --locked --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path {{out}}/cov/relay.json
+    {{ cov_forget }}
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-relay --locked {{ cov_keep }} --ignore-filename-regex 'main\.rs$' --json --summary-only --output-path {{out}}/cov/relay.json
     scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-relay --ignore-filename-regex 'main\.rs$' --lcov --output-path {{out}}/cov/relay.lcov
-    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-directory --locked --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path {{out}}/cov/directory.json
+    {{ cov_forget }}
+    scripts/ram-tmp.sh cargo llvm-cov nextest -p agentconnect-directory --locked {{ cov_keep }} --ignore-filename-regex '(main|postgres)\.rs$' --json --summary-only --output-path {{out}}/cov/directory.json
     scripts/ram-tmp.sh cargo llvm-cov report -p agentconnect-directory --ignore-filename-regex '(main|postgres)\.rs$' --lcov --output-path {{out}}/cov/directory.lcov
 
 # Debug relay and directory binaries for the multi-node harness (a no-op when up to date)
