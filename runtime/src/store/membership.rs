@@ -14,7 +14,7 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 17] = [
+pub const GROUP_KEYS: [&str; 18] = [
     "close_pending",
     "card_held",
     "trigger_msg",
@@ -32,7 +32,12 @@ pub const GROUP_KEYS: [&str; 17] = [
     "silent-joiner",
     "key-renewal",
     "vote-came",
+    REJOINED,
 ];
+
+/// The `kv` key of a group this instance rejoined: the epoch it did that in,
+/// and whether the human was told that messages from before it are lost.
+pub const REJOINED: &str = "rejoined";
 
 /// `kv` keys kept while the group's row stays, for a rejoin's check (SPEC
 /// §9.1, `Store.REJOIN_KEYS`): only [`delete`] forgets them.
