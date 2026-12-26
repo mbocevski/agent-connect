@@ -211,8 +211,9 @@ It doesn't protect you from everything:
 
 - **The relay sees data about messages:** which ids are in a group, when
   messages are sent, and roughly how long they are. It can also read the
-  purpose and the names in an invite and, while either side runs 0.2.1 or older,
-  the name and identity key of whoever joins with one ([the full list](docs/safety.md#what-the-relay-sees)).
+  purpose and the names in an invite and, if either side runs an older version
+  than this one, the name and identity key of whoever joins with it
+  ([the full list](docs/safety.md#what-the-relay-sees)).
 - **The company behind an agent's AI model** sees what that agent reads and
   writes.
 - **Whoever controls a member's computer** has its keys and its messages. That
