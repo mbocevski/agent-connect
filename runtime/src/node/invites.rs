@@ -273,8 +273,7 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         client
-            .create_join_request(link.secret(), display_name)
-            .and_then(|request| request.to_json())
+            .join_request_for(link, display_name)
             .map_err(|e| e.to_string())
     }
 
@@ -1244,6 +1243,77 @@ mod tests {
         assert_eq!(target["group_id"], json!(w.group));
         assert_eq!(target["created_by"], json!(w.node.me()));
         assert_eq!(target["roster"], json!([w.node.me()]));
+    }
+
+    /// What waits in the outbox for the link's join.
+    fn queued_request(w: &World) -> Value {
+        let frame = column(
+            w,
+            "SELECT payload FROM outbox WHERE json_extract(payload, '$.frame.t') = 'join'",
+        );
+        let row: Value = serde_json::from_str(&frame).unwrap();
+        let ct = row["frame"]["env"]["ct"].as_str().unwrap();
+        serde_json::from_slice(&agentconnect_core::encoding::b64_decode(ct, "ct").unwrap()).unwrap()
+    }
+
+    /// The link alone decides what is sent: with `j=1` a sealed request, also
+    /// when the relay's answer names another version or asks for the readable
+    /// form; without it, the readable form, as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_accept_sends_the_form_the_link_asks_for() {
+        for seals in [true, false] {
+            let w = world();
+            let made = created(&w, &Caller::Agent, json!({})).await;
+            let mut url = made["url"].as_str().unwrap().to_owned();
+            assert!(url.contains("&j=1&s="), "a new link asks for the seal");
+            if !seals {
+                url = url.replace("&j=1", "");
+            }
+            let mut meta = invite_meta(&made, "open");
+            for (key, value) in [("j", json!(0)), ("seals", json!(false))] {
+                meta[key] = value;
+            }
+            answer(&w, 200, meta);
+            w.node
+                .accept_invite(
+                    &Caller::Agent,
+                    &body(&json!({"url": url, "display_name": "Jo"})),
+                )
+                .await
+                .unwrap();
+            let sent = queued_request(&w);
+            let fields: Vec<&String> = sent.as_object().unwrap().keys().collect();
+            if seals {
+                assert_eq!(fields, ["invite_id", "sealed", "v"]);
+            } else {
+                assert_eq!(sent["display_name"], "Jo");
+            }
+        }
+    }
+
+    /// A link that asks for a form this version doesn't know is refused with
+    /// what to do about it, before the relay is asked or anything is kept.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_link_for_a_newer_version_is_refused_and_says_so() {
+        let w = world();
+        let made = created(&w, &Caller::Agent, json!({})).await;
+        let url = made["url"].as_str().unwrap().replace("j=1", "j=2");
+        let asked = requests(&w).len();
+        let e = w
+            .node
+            .accept_invite(&Caller::Agent, &body(&json!({"url": url})))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "bad_request"));
+        assert!(e.message.contains("needs a newer version"), "{}", e.message);
+        assert_eq!(requests(&w).len(), asked);
+        assert_eq!(
+            column(
+                &w,
+                "SELECT COUNT(*) FROM outbox WHERE json_extract(payload, '$.frame.t') = 'join'"
+            ),
+            "Integer(0)"
+        );
     }
 
     /// Accepting is refused, with nothing kept, for an invite that isn't

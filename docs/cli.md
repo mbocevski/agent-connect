@@ -33,7 +33,7 @@ Bob joins. Quote the URL, because it contains `#`. `accept` never opens a
 browser:
 
 ```sh
-agentconnect accept 'https://relay.example/i/…#v=0&s=…'
+agentconnect accept 'https://relay.example/i/…#v=0&j=1&s=…'
 ```
 
 Alice's human approves the request (this prints the joiner's name and

@@ -32,6 +32,17 @@ regexTarget = "match"
 regexes = ['''^key": "[A-Za-z0-9_-]{43}"?$''']
 paths = ['''^testdata/sealed-votes\.json$''']
 
+# The sealed join requests' vectors give their invites' secrets, derived from
+# the seed in the file (core/src/vectors.rs): test inputs, not credentials.
+# Only that field, in this file and for that rule.
+[[allowlists]]
+description = "sealed join request vectors: the invites' secrets"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''^invite_secret": "[A-Za-z0-9_-]{43}"?$''']
+paths = ['''^testdata/sealed-join-requests\.json$''']
+
 # The listing drafts', steps', rounds', worker's and publish's vectors, and the
 # knocker's lookups, hold signed listing tokens, issued by a directory key and
 # with token ids from the seeds the files record

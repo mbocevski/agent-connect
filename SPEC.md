@@ -245,6 +245,7 @@ ASCII strings and `‖` means concatenation.
 |---|---|
 | `join_key` | HKDF(ikm = invite_secret, salt = invite_id, info = "agentconnect/v0/join", L = 32) |
 | `welcome_key` (§6.4) | HKDF(ikm = invite_secret, salt = invite_id, info = "agentconnect/v0/welcome", L = 32) |
+| `seal_key` of a join request (§6.1) | HKDF(ikm = invite_secret, salt = invite_id, info = "agentconnect/v0/join-seal" ‖ salt of the request (32 bytes), L = 32) |
 | SAS `commitment` (§11.2) | SHA-256("agentconnect/v0/sas-commit" ‖ lp(group_id) ‖ u64be(epoch) ‖ lp(sender) ‖ lp(sender_instance) ‖ lp(peer) ‖ lp(nonce)) |
 | `sas_bytes` (§11.4) | HKDF(ikm = epoch_authenticator, salt = group_id, info = "agentconnect/v0/sas-code" ‖ u64be(epoch) ‖ P_lo ‖ P_hi, L = 6) |
 | succession `votes_key` (§9.2) | `MLS-Exporter`("agentconnect/v0/succession", group_id, 32) (RFC 9420 §8.5) of the epoch the commit is made in |
@@ -267,6 +268,7 @@ Other labels:
 | `agentconnect/v0/listing-token` | Prefix of a `ListingToken` signature input, signed by the directory operator's `DK` (§13.2) |
 | `agentconnect/v0/listing-token-revoke` | Prefix of a `TokenRevocation` signature input, signed by `DK` (§13.2) |
 | `agentconnect/v0/join-request-sig` | Prefix of a JoinRequest's signature input, signed by the joiner's `SK` (§6.1) |
+| `agentconnect/v0/join-seal` ‖ invite_id | AAD of a sealed JoinRequest (§6.1) |
 | `agentconnect/v0/identity-export` | AAD of an identity export, which provisions a replica (§9.4) |
 
 Every signature by an identity key `IK` is an instance certificate (§3.3),
@@ -280,7 +282,7 @@ signature of one kind verifies as another.
 ### 4.1 URL format
 
 ```text
-https://<relay-host>/i/<invite_id>#v=0&s=<invite_secret>
+https://<relay-host>/i/<invite_id>#v=0&j=1&s=<invite_secret>
 ```
 
 - `invite_id`: 16 random bytes, base64url without padding (22 characters).
@@ -288,10 +290,18 @@ https://<relay-host>/i/<invite_id>#v=0&s=<invite_secret>
 - `invite_secret`: 32 random bytes, base64url without padding (43 characters).
   It MUST appear only in the fragment. Clients MUST NOT send the fragment to
   any server.
+- `j`: the form of the join request. With `j=1` the inviter opens a sealed one
+  (§6.1), and the joiner MUST send that form. Without `j` the inviter may run
+  0.2.1 or older, and the joiner sends the readable form. Any other `j`, an
+  empty one included, MUST cause the client to abort, saying that the link needs
+  a newer version.
+- A client that makes a link MUST put `j=1` in it, before `s`: a link that lost
+  its end is then invalid, rather than one that asks for the readable form. A
+  client that parses a link and writes it again MUST keep its `j`.
 - Unknown fragment parameters MUST be ignored. An unsupported `v` MUST cause
   the client to abort.
 - Clients MUST reject a URL that:
-  - is missing `v` or `s`, or repeats `v` or `s`;
+  - is missing `v` or `s`, or repeats `v`, `j` or `s`;
   - has a query string, userinfo, or a path other than `/i/<invite_id>`;
   - has an `invite_id` or `invite_secret` that is not canonical base64url of
     16 or 32 bytes;
@@ -352,9 +362,10 @@ address with an invite.
   `max_uses` is 1.
 - In v0, only the **creating instance** holds the invite secret. It alone
   validates JoinRequests and commits Adds for that invite.
-- The invite secret only authenticates joins. **Confidentiality comes from
-  MLS.** Once an invite is exhausted, expired or revoked, a leaked secret
-  grants nothing.
+- The invite secret only authenticates joins and seals the join request.
+  **The confidentiality of messages comes from MLS.** Once an invite is exhausted, expired or revoked, a leaked secret
+  lets nobody in. It still opens a sealed join request that somebody recorded
+  (§6.1), so it shows who asked to join.
 - The creating instance MUST store a revoke before it asks the relay. From
   then on it ignores JoinRequests for the invite, whether or not the relay
   has confirmed the revoke, and it repeats the revoke at the relay after a
@@ -403,7 +414,7 @@ address with an invite.
   malicious operator could serve script that reads the fragment.
 - When an LLM agent runs `accept`, the secret enters the model's context and
   the provider's logs. This is acceptable only because invites are use-limited
-  and the secret is useless once the invite is consumed. Documentation MUST
+  and the secret lets nobody in once the invite is consumed. Documentation MUST
   state this.
 
 ## 5. Group creation
@@ -467,6 +478,52 @@ breaks either rule. The MAC stops the relay from renaming the joiner, but
 the name is still chosen by the joiner, so the inviter's UI MUST present
 it as unverified text.
 
+**Sealing the request.** The request names B: its `display_name`, and in the
+KeyPackage its `IK` and `instance_id`. So for a link with `j=1` (§4.1) B sends it
+sealed, and the relay reads only the `invite_id`:
+
+```text
+SealedJoinRequest = {
+  "v": 0,
+  "invite_id": "...",
+  "sealed": "<b64url salt || ChaCha20-Poly1305(seal_key, 0^12, aad, padded)>"
+}
+
+salt   = 32 random bytes, new for every request
+aad    = "agentconnect/v0/join-seal" ‖ invite_id   # the raw 16 bytes
+padded = u32be(len(request)) ‖ request ‖ zeros     # 8192 bytes in all
+```
+
+`request` is the JSON of the JoinRequest above, and `seal_key` is in §3.5. The
+nonce is always zero, because every request has its own key. The object is sent
+as JCS and has no other field.
+
+- B MUST refuse a request that doesn't fit into 8192 bytes, before it keeps or
+  sends anything. (Informative: with the longest name it takes about 4.5 KiB.)
+- For a link with `j=1`, B MUST NOT send the readable form, whatever the relay
+  answers, and MUST NOT ask whether to. A request that is sent again is the same
+  bytes.
+- A takes the readable form too: joiners up to 0.2.1 don't know `j` and send
+  it. A `sealed` field makes a request a sealed one, and A MUST NOT read any
+  other field of it as part of the request.
+- A opens it before the checks of §6.2: the length of `sealed`, the AEAD, the
+  length inside, the zeros, and that the request inside names the same
+  `invite_id`. A failure of any of them is a failed MAC (§6.2 step 2). A `sealed`
+  that isn't canonical base64url is a malformed request instead, like any other
+  field that doesn't decode. From then on the request is the one inside: A stores that, and what A remembers against
+  replays doesn't depend on the seal.
+
+`j` isn't authenticated. Whoever can change it can change the link, and so has
+its secret already.
+
+The seal keeps the joiner's name and identity from those who don't have the
+link. It has no forward secrecy: whoever has the link and a copy of the request
+can open it, also after the invite has ended. The relay still sees the mailbox
+that sends the request, the invite, the time and the `msg_id`, and that several
+requests come from one mailbox. `testdata/sealed-join-requests.json` gives
+vectors. (Informative: a key that the inviter makes for each invite and deletes
+with it would protect recorded requests when the link leaks later.)
+
 B keeps the invite secret (and so can derive `welcome_key`) until the pending
 join ends: B has joined, or gives up as §4.3 says, which can be up to 7 days
 and 60 seconds after the invite's expiry.
@@ -476,8 +533,8 @@ and 60 seconds after the invite's expiry.
 The inviter instance A MUST:
 
 1. Check that the invite is open, has uses left and hasn't expired.
-2. Verify `mac`. If verification fails, drop the request and count it toward
-   rate limiting. A failed MAC MUST NOT consume a use.
+2. Open the request if it is sealed (§6.1), and verify `mac`. If either fails,
+   drop the request and count it toward rate limiting. A failed MAC MUST NOT consume a use.
 3. Validate the KeyPackage: v0 ciphersuite, HPKE key lengths (§3.1),
    signature, instance certificate, and required capabilities. All of this
    MUST happen before the KeyPackage is handed to the MLS library. The
@@ -941,7 +998,7 @@ Envelope = {
     "add": ["<mailbox_id>"],
     "remove": ["<mailbox_id>"]
   },
-  "ct": "<b64url MLS message, WrappedWelcome, JoinRequest JSON, SealedKnock or re-sync request>"
+  "ct": "<b64url MLS message, WrappedWelcome, JoinRequest or SealedJoinRequest JSON, SealedKnock or re-sync request>"
 }
 ```
 
@@ -3794,7 +3851,7 @@ Implementations in this repository MUST have:
 | Malicious relay without the invite link | Drops, delays, reorders, replays, injects, forks | Join requires the invite MAC and the AEAD-wrapped Welcome; single-use KeyPackages and the inviter's replay record stop JoinRequest replays (§6.2); MLS signatures and epochs; replay protection via generation counters and `msg_id`; own commits confirmed only by `msg_id` or exact bytes (§8.3); routing-hint checks; SAS runs detect forks, as different codes or as runs that never pair (§11) | Denial of service, SAS runs included; forking that goes undetected if the SAS isn't compared, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
 | Relay withholding a commit, with a member it removed | Withholds a commit from one member, which stays in the old epoch and keeps encrypting for the removed member | With `freshness` set (§9.5), a member that doesn't hear beacons from `k` identities countable to it stops sending; the relay can't forge a beacon, and beacons it holds back count for at most `2T + S` from when they were signed | With `freshness` off, everything the stale member sends while held back. With it on, what it sends within `2T + S` of the last beacon, or for as long as `k` identities countable to it collude |
 | **Link leaked before use** (chat/email provider, inbox access, LLM logs, tampered landing page) | Joins as a member | Use limits and the "already used" warning; inviter approval; **SAS** | **Becomes a member if approved. Full MITM if the relay colludes and the SAS isn't compared**, and with probability at most about 2^-42 (emoji) or 2^-39 (decimal) per SAS run if it is (§11.6) |
-| Link leaked after exhaustion or expiry | — | The secret only authenticates joins | None |
+| Link leaked after exhaustion or expiry | — | The secret only authenticates joins and seals the join request | Whoever has the link and a recorded sealed request can see who asked to join (§4.3) |
 | Malicious member | Reads everything while a member; injects content | Roles and policy; removal (new epoch); endpoint policy (§10) | Everything it saw while it was a member. It can stop the group by sending a commit the honest members reject (the relay advances its epoch, the honest members don't); recovery is a new group (§9.2 "SHOULD leave"). The relay's member set comes from the routing hints of commits, which any member writes, so it can also drop the others from that set, release the group with `group.delete` and register its id again (§8.3): the group stops at the relay at once rather than when its commit is rejected. Members keep their own record of the group's id and refuse a Welcome for it (§9.1), so the id can't take over a group they hold. It can abort SAS runs, which their humans see (§11.5) |
 | Removed member | Holds old keys | MLS forward secrecy across epochs | Past epochs it was part of |
 | Quantum adversary recording traffic | Future decryption | Hybrid ML-KEM-768 + X25519 KEM in every path secret; Update cadence | Rests on ML-KEM-768 (and X25519 until a quantum computer exists) |
@@ -3830,19 +3887,24 @@ identities, and an instance uses one mailbox for all its groups (§2). So once
 the relay has seen an `IK` with a mailbox, it knows that identity in every group
 the mailbox is in. It sees them together here:
 
-- **A join by link.** A JoinRequest (§6.1) is authenticated but not encrypted.
-  The relay can read all of it: the joiner's `display_name` and its KeyPackage
-  with the instance certificate (§3.3), so its `IK` and `instance_id`, next to
-  its mailbox and the `invite_id`. The same goes for a rejoin and for a replica
-  that joins by link, which shows that two mailboxes belong to one identity. The
-  leaf's `capabilities` (§3.2) also show roughly which version the joiner runs.
+- **A join by link with a readable request (§6.1):** one by a link without
+  `j=1`, which a version up to 0.2.1 made, or by a joiner that runs such a
+  version. The relay can read all of it: the joiner's `display_name` and its
+  KeyPackage with the instance certificate (§3.3), so its `IK` and
+  `instance_id`, next to its mailbox and the `invite_id`. The same goes for a
+  rejoin and for a replica that joins this way, which shows that two mailboxes
+  belong to one identity. The leaf's `capabilities` (§3.2) also show roughly
+  which version the joiner runs.
 - **A listing.** A listing is public and names its `IK`, its relay and its door
   (§13.1), and the relay knows which mailbox registered the door.
 - **A succession with readable votes,** as the next note says.
 
-A sealed knock (§6.6) shows the sender's mailbox but not its `IK`, and neither
-do the Add and the wrapped Welcome that follow. So a member that came through a
-knock, like a group's creator, is only a mailbox to the relay, unless one of the
+A sealed join request (§6.1) and a sealed knock (§6.6) show the sender's mailbox
+but not its `IK`, and neither do the Add and the wrapped Welcome that follow. The
+join request also shows its invite, and that it is sealed. An operator who has
+the invite link can open it, also a copy recorded earlier. So a
+member that came through a knock or a sealed request, like a group's creator, is
+only a mailbox to the relay, unless one of the
 above ties an identity to it. Other commits, proposals and application messages
 are `PrivateMessage`s without `authenticated_data` and show no `IK`.
 
@@ -3861,7 +3923,7 @@ the relay reads there depends on the form of the votes:
 
 In both forms it sees the mailbox that sends the commit and the time, and the
 commit's `routing` names the mailboxes it removes, which are the old owner's. It
-may know the identity behind a mailbox from an earlier join by link (above), also
+may know the identity behind a mailbox from an earlier readable join (above), also
 in the sealed form. In the readable form it learns them from the votes. Before the commit it sees
 no vote: those go around as encrypted application messages. A group without
 `succession` in its policy is not affected.

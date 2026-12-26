@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use agentconnect_core::encoding::b64;
 use agentconnect_core::invite::{Invite, InviteSecret};
+use agentconnect_core::join::seal_request;
 use agentconnect_core::provider::MemoryStore;
 use agentconnect_core::{Client, Identity, Instance, Rng};
 use serde_json::{Value, json};
@@ -311,6 +312,104 @@ async fn a_replayed_request_is_dropped_silently() {
         ),
         [[text("drop"), text("join_replay")]]
     );
+    w.node.stop().await;
+}
+
+/// The joiner's request on `secret` as a link with `j=1` asks for it: its
+/// bytes, the request inside and the joiner's mailbox.
+fn sealed(w: &World, secret: &InviteSecret) -> (Vec<u8>, Vec<u8>, String) {
+    let (raw, mailbox) = request(&w.joiner, secret);
+    let sealed = seal_request(&w.rng, secret, &raw).unwrap();
+    (sealed, raw, mailbox)
+}
+
+/// A sealed request waits for the human like a readable one, and is kept as
+/// the request inside, which is what an approval verifies again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_request_waits_as_the_request_inside() {
+    let w = world("sealed", |_| {});
+    let secret = invite(&w, 1);
+    let (wire, raw, mailbox) = sealed(&w, &secret);
+    let env = envelope(&w, &mailbox, &wire);
+    w.node.route_env(&env).await.unwrap();
+    assert_eq!(
+        query(&w.node, "SELECT request, mailbox_id, status FROM approvals"),
+        [[text(&b64(&raw)), text(&mailbox), text("pending")]]
+    );
+    assert_eq!(
+        events(&w, "pending_approval")[0]["identity"],
+        w.joiner.instance().identity()
+    );
+    w.node.stop().await;
+}
+
+/// The seal is no part of what the ledger remembers: the same request sealed
+/// again, by whoever has the link, is a replay, and so is its readable form.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_sealed_again_is_a_replay() {
+    let w = world("sealed-again", |_| {});
+    let secret = invite(&w, 3);
+    let (wire, raw, mailbox) = sealed(&w, &secret);
+    let again = seal_request(&w.rng, &secret, &raw).unwrap();
+    assert_ne!(wire, again);
+    for bytes in [&wire, &again, &raw] {
+        w.node
+            .route_env(&envelope(&w, &mailbox, bytes))
+            .await
+            .unwrap();
+    }
+    assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 1);
+    assert_eq!(events(&w, "pending_approval").len(), 1);
+    assert_eq!(
+        query(
+            &w.node,
+            "SELECT reason FROM audit WHERE kind = 'join_request'"
+        ),
+        [[text("join_replay")], [text("join_replay")]]
+    );
+    w.node.stop().await;
+}
+
+/// A seal that doesn't open counts as a wrong MAC does, and leaves as little;
+/// one from another mailbox than the request inside names is forged, and a
+/// copy of one already taken is resent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_request_fails_as_a_readable_one_does() {
+    let w = world("sealed-wrong", |c| {
+        for (key, value) in &mut c.policy_limits {
+            if *key == "max_failed_joins_per_invite" {
+                *value = 1;
+            }
+        }
+    });
+    let secret = invite(&w, 2);
+    let (wire, raw, mailbox) = sealed(&w, &secret);
+    let wrong = InviteSecret::from_parts(
+        *secret.id(),
+        InviteSecret::generate(&w.rng).unwrap().secret(),
+    );
+    let elsewhere = joiner(&w.clock, "node-join-request/sealed-wrong/other")
+        .instance()
+        .mailbox_id();
+    let unopened = seal_request(&w.rng, &wrong, &raw).unwrap();
+    for (sender, bytes) in [(&mailbox, &unopened), (&elsewhere, &wire)] {
+        let env = envelope(&w, sender, bytes);
+        w.node.route_env(&env).await.unwrap();
+        assert_eq!(inbox_state(&w, &env).as_deref(), Some("done"));
+        nothing_kept(&w);
+    }
+    for sender in [&mailbox, &elsewhere] {
+        w.node
+            .route_env(&envelope(&w, sender, &wire))
+            .await
+            .unwrap();
+        assert_eq!(count(&w, "SELECT COUNT(*) FROM approvals"), 1);
+    }
+    let reasons: Vec<Value> = events(&w, "invite_flooded")
+        .into_iter()
+        .map(|e| e["reason"].clone())
+        .collect();
+    assert_eq!(reasons, ["join_failures", "join_forged", "join_resent"]);
     w.node.stop().await;
 }
 
@@ -2112,5 +2211,45 @@ async fn an_approval_that_names_a_device_takes_only_that_one() {
         mine.instance().cert().instance_id_hex()
     );
     assert_eq!(waiting["device_key"], key(&copy));
+    node.stop().await;
+}
+
+/// The seal hides the device key from the relay, not from the human: a sealed
+/// request is listed with its own key, and an approval that names the device
+/// takes it only by that key.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_request_shows_its_device_key_and_is_approved_by_it() {
+    let w = world("sealed-device", |_| {});
+    let mine = copy_of_own_key(&w, "node-join-request/sealed-device/mine");
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&mine, &secret);
+    let env = envelope(&w, &mailbox, &seal_request(&w.rng, &secret, &raw).unwrap());
+    let id = env["msg_id"].as_str().unwrap();
+    w.node.route_env(&env).await.unwrap();
+    waits(&w, &env);
+    let key = |c: &Client<MemoryStore>| crate::device_key::device_key(&c.instance().public_key());
+    assert_eq!(events(&w, "pending_approval")[0]["device_key"], key(&mine));
+
+    let other = key(&w.joiner);
+    let node = Arc::new(w.node);
+    node.start_knocks();
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let caller = crate::node::api::Caller::Human(digest.admit("t").unwrap());
+    let listed = Value::from(&node.approvals_list(&caller).unwrap());
+    let [waiting] = &listed["approvals"].as_array().unwrap()[..] else {
+        panic!("{listed}")
+    };
+    assert_eq!(
+        (&waiting["request_id"], &waiting["device_key"]),
+        (&json!(id), &json!(key(&mine)))
+    );
+
+    let human = digest.admit("t").unwrap();
+    let status = || query(&node, "SELECT status FROM approvals");
+    let refused = node.approve_device(&human, id, None, &other).unwrap_err();
+    assert_eq!(refused.code, "device_mismatch");
+    assert_eq!(status(), [[text("pending")]]);
+    node.approve_device(&human, id, None, &key(&mine)).unwrap();
+    assert_eq!(status(), [[text("approving")]]);
     node.stop().await;
 }

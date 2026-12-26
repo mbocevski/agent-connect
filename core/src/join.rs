@@ -4,11 +4,22 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use zeroize::Zeroizing;
+
 use crate::encoding::{b64, b64_decode, b64_decode_array};
 use crate::error::{Error, Result};
+use crate::invite::{InviteSecret, hkdf32};
+use crate::rng::Rng;
+use crate::sealed::{NONCE_LEN, SealError, TAG_LEN, aead_open, aead_seal, pad, unpad};
 
 const MAC_LABEL: &[u8] = b"agentconnect/v0/join-request";
 const SIG_LABEL: &[u8] = b"agentconnect/v0/join-request-sig";
+/// Label of a sealed request's key and associated data (SPEC §6.1).
+const SEAL_LABEL: &[u8] = b"agentconnect/v0/join-seal";
+const SALT_LEN: usize = 32;
+/// The length of every request before its seal, padded: a relay learns nothing
+/// from it.
+pub const SEALED_REQUEST_LEN: usize = 8192;
 /// Maximum `display_name` length in characters (SPEC §6.1).
 pub const MAX_DISPLAY_NAME_CHARS: usize = 80;
 
@@ -99,6 +110,95 @@ struct JoinRequestJson {
     mac: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sig: Option<String>,
+}
+
+/// A JoinRequest as a link with `j=1` asks for it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedRequestJson {
+    v: u32,
+    invite_id: String,
+    sealed: String,
+}
+
+/// The key of one sealed request: `salt` is new for each, so its nonce is
+/// fixed.
+fn seal_key(invite: &InviteSecret, salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; 32]> {
+    hkdf32(invite.secret(), invite.id(), &[SEAL_LABEL, salt].concat())
+}
+
+fn seal_aad(invite_id: &[u8; 16]) -> Vec<u8> {
+    [SEAL_LABEL, invite_id].concat()
+}
+
+const SEAL_NONCE: [u8; NONCE_LEN] = [0; NONCE_LEN];
+
+/// `request`, sealed for the holders of the invite's secret (SPEC §6.1): only
+/// the invite's id stays readable.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] for a request that is too long, never one that goes out
+/// readable; or the random source's failure.
+pub fn seal_request(rng: &Rng, invite: &InviteSecret, request: &[u8]) -> Result<Vec<u8>> {
+    let salt: [u8; SALT_LEN] = rng.array()?;
+    let padded = pad(request, 0, &[SEALED_REQUEST_LEN])
+        .map_err(|e| e.or(Error::Malformed("join request is too long")))?;
+    let ct = aead_seal(
+        &seal_key(invite, &salt),
+        &SEAL_NONCE,
+        &seal_aad(invite.id()),
+        &padded,
+    )?;
+    crate::encoding::jcs(&SealedRequestJson {
+        v: 0,
+        invite_id: invite.id_b64(),
+        // The nonce isn't sent: it is always zero.
+        sealed: b64(&[salt.as_slice(), &ct].concat()),
+    })
+}
+
+/// The request's own JSON, which is `raw` itself for the readable form that
+/// versions up to 0.2.1 send. Nothing of it is authenticated by that yet
+/// (`Client::verify_join_request`).
+///
+/// # Errors
+///
+/// [`Error::BadMac`] for a seal that doesn't open under this invite, whatever is
+/// wrong with it; [`Error::Malformed`] or [`Error::UnsupportedVersion`] for
+/// something that is no sealed request.
+pub fn open_request(invite: &InviteSecret, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let value: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| Error::Malformed("join request"))?;
+    if value.get("sealed").is_none() {
+        return Ok(Zeroizing::new(raw.to_vec()));
+    }
+    let outer: SealedRequestJson =
+        serde_json::from_slice(raw).map_err(|_| Error::Malformed("join request"))?;
+    if outer.v != 0 {
+        return Err(Error::UnsupportedVersion);
+    }
+    if outer.invite_id != invite.id_b64() {
+        return Err(Error::InviteMismatch);
+    }
+    let sealed = b64_decode(&outer.sealed, "sealed")?;
+    if sealed.len() != SALT_LEN + SEALED_REQUEST_LEN + TAG_LEN {
+        return Err(Error::BadMac);
+    }
+    let Some((salt, ct)) = sealed.split_first_chunk::<SALT_LEN>() else {
+        return Err(Error::BadMac);
+    };
+    let padded = aead_open(
+        &seal_key(invite, salt),
+        &seal_aad(invite.id()),
+        &[SEAL_NONCE.as_slice(), ct].concat(),
+    )?
+    .ok_or(Error::BadMac)?;
+    let request = unpad(&padded).map_err(|e: SealError| e.or(Error::BadMac))?;
+    if JoinRequest::from_json(request)?.invite_id != *invite.id() {
+        return Err(Error::BadMac);
+    }
+    Ok(Zeroizing::new(request.to_vec()))
 }
 
 impl JoinRequest {
@@ -276,6 +376,128 @@ mod tests {
         t.mailbox_id.pop();
         t.display_name = format!("A{}", t.display_name);
         assert!(!t.mac_ok(&key));
+    }
+
+    fn invite(name: &str) -> InviteSecret {
+        InviteSecret::generate(&Rng::for_test(name)).unwrap()
+    }
+
+    /// A request for `invite`, as its JSON.
+    fn json_for(invite: &InviteSecret) -> Vec<u8> {
+        let mut r = req();
+        r.invite_id = *invite.id();
+        r.to_json().unwrap()
+    }
+
+    #[test]
+    fn a_sealed_request_opens_only_with_its_invites_secret() {
+        let rng = Rng::for_test("join-seal");
+        let (ours, other) = (invite("join-seal ours"), invite("join-seal other"));
+        let json = json_for(&ours);
+        let sealed = seal_request(&rng, &ours, &json).unwrap();
+        assert_eq!(*open_request(&ours, &sealed).unwrap(), json);
+        assert_eq!(
+            open_request(&other, &sealed).unwrap_err(),
+            Error::InviteMismatch
+        );
+        // Another secret under the same id, and a request moved to another
+        // invite.
+        let forged = InviteSecret::from_parts(*ours.id(), other.secret());
+        assert_eq!(open_request(&forged, &sealed).unwrap_err(), Error::BadMac);
+        let text = String::from_utf8(sealed.clone()).unwrap();
+        let moved = text.replace(&ours.id_b64(), &other.id_b64());
+        assert_eq!(
+            open_request(&other, moved.as_bytes()).unwrap_err(),
+            Error::BadMac
+        );
+        // Sealed again, nothing of it is the same but the invite's id.
+        let again = seal_request(&rng, &ours, &json).unwrap();
+        let ct = |raw: &[u8]| {
+            let outer: SealedRequestJson = serde_json::from_slice(raw).unwrap();
+            b64_decode(&outer.sealed, "sealed").unwrap()
+        };
+        let (a, b) = (ct(&sealed), ct(&again));
+        assert_eq!(a.len(), b.len());
+        let same = a.windows(8).filter(|w| b.windows(8).any(|v| v == *w));
+        assert_eq!(same.count(), 0);
+        // The readable form of 0.2.1 is taken as it is.
+        assert_eq!(*open_request(&ours, &json).unwrap(), json);
+    }
+
+    #[test]
+    fn every_sealed_request_has_one_size_or_is_refused() {
+        let rng = Rng::for_test("join-seal-size");
+        let ours = invite("join-seal-size");
+        let len = |n: usize| seal_request(&rng, &ours, &vec![b'x'; n]).unwrap().len();
+        let most = SEALED_REQUEST_LEN - 4;
+        assert_eq!(len(0), len(most));
+        assert_eq!(
+            seal_request(&rng, &ours, &vec![b'x'; most + 1]).unwrap_err(),
+            Error::Malformed("join request is too long")
+        );
+    }
+
+    #[test]
+    fn a_seal_that_is_wrong_in_any_way_is_refused_alike() {
+        let rng = Rng::for_test("join-seal-wrong");
+        let (ours, other) = (invite("join-seal ours"), invite("join-seal other"));
+        let sealed = |padded: &[u8]| {
+            let salt: [u8; SALT_LEN] = rng.array().unwrap();
+            let (key, aad) = (seal_key(&ours, &salt), seal_aad(ours.id()));
+            let ct = aead_seal(&key, &SEAL_NONCE, &aad, padded).unwrap();
+            [salt.as_slice(), &ct].concat()
+        };
+        let padded = |text: &[u8]| pad(text, 0, &[SEALED_REQUEST_LEN]).unwrap().to_vec();
+        let open = |sealed: &[u8]| {
+            let raw = crate::encoding::jcs(&SealedRequestJson {
+                v: 0,
+                invite_id: ours.id_b64(),
+                sealed: b64(sealed),
+            });
+            open_request(&ours, &raw.unwrap()).map(drop)
+        };
+        let json = json_for(&ours);
+        let good = sealed(&padded(&json));
+        assert_eq!(open(&good), Ok(()));
+        for at in [0, SALT_LEN, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            assert_eq!(open(&bad), Err(Error::BadMac), "byte {at}");
+        }
+        assert_eq!(open(&good[..good.len() - 1]), Err(Error::BadMac));
+        assert_eq!(open(&[]), Err(Error::BadMac));
+        // Made with the right key, by someone who has the link.
+        let mut dirty = padded(&json);
+        *dirty.last_mut().unwrap() = 1;
+        let mut long = padded(&json);
+        long[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        for (bad, what) in [
+            (dirty, "padding"),
+            (long, "length"),
+            (json.clone(), "not padded"),
+            (padded(&json_for(&other)), "a request for another invite"),
+        ] {
+            assert_eq!(open(&sealed(&bad)), Err(Error::BadMac), "{what}");
+        }
+        assert_eq!(
+            open(&sealed(&padded(b"{}"))),
+            Err(Error::Malformed("join request"))
+        );
+        // The outer object has these three fields and no other.
+        let outer = |extra: &str, v: u32| {
+            format!(
+                r#"{{"invite_id":"{}","sealed":"{}","v":{v}{extra}}}"#,
+                ours.id_b64(),
+                b64(&good)
+            )
+        };
+        let raw = |text: String| open_request(&ours, text.as_bytes()).map(drop);
+        assert_eq!(raw(outer("", 0)), Ok(()));
+        assert_eq!(raw(outer("", 1)), Err(Error::UnsupportedVersion));
+        assert_eq!(
+            raw(outer(r#","display_name":"bob""#, 0)),
+            Err(Error::Malformed("join request"))
+        );
     }
 
     #[test]
