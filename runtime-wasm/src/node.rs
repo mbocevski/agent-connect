@@ -7,9 +7,8 @@
 //! the local API's routes as the agent. The human's ([`HumanHandle`]) exists
 //! only if the application asks for it when it opens the node, and only from
 //! there: neither handle leads to the other. **For now the human's refuses
-//! every call:** ADR-005 (decision 4) and SPEC §11.5 let the human act
-//! through the CLI and the local API only, so in a browser short codes
-//! aren't compared, and nothing is approved or removed.
+//! every call:** it is meant for comparing short codes and for nothing else
+//! (ADR-011, decision 7; SPEC §11.5), and that isn't built yet.
 //!
 //! The handles keep an agent, and an application's mistake, from acting as
 //! the human. They are no boundary against code that runs in the page's

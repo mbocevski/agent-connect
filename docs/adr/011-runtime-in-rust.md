@@ -437,16 +437,26 @@ calling:
 - The human's handle exists only if the application asks for it when it
   opens the node. It can't be had later, a second time, or from the agent's
   handle, and it is never stored.
-- **For now the human's handle refuses every call.** ADR-005 (decision 4)
-  and SPEC §11.5 let the human act through the CLI and the local API only.
-  So nobody compares short codes in a browser, and nothing is approved or
-  removed there: the other members read "not verified". Whether that opens,
-  and for what, is undecided; opening a route needs no other design.
+- **The human's handle is for comparing short codes, and for nothing else**
+  (decided 2026-12-26; amends ADR-005, decision 4, and SPEC §11.5). It opens a
+  run (start it, follow it, read its code, answer "same code", say that the
+  labels don't match or that the peer has started, cancel it) and "the codes
+  differ". Approvals, removals, roles, ownership, rules and settings stay
+  refused: an approval lets a new member read the group for everybody, while a
+  wrong "verified" counts only on that one instance.
+  - **Why it opens.** Keeping it closed doesn't stop a script in the page, but
+    takes away the person's only check against somebody in the middle.
+  - **The channel says who is calling,** never a field in a message: one port for
+    the agent and one for the human. A second tab gets the agent's handle only.
+  - **Events for the human** go to the human's handle only, and so does the code.
+    "Same code" names the run it was compared in, with the limits every host has.
+  - **Not built yet:** until it is, the human's handle refuses every call.
 - **The handles hold against an agent and against an application's mistake,
   not against a script in the page.** A script in the page's own origin can
   do whatever the page can: use the keys, open the databases, and write
-  there that a member is verified. The human's routes aren't closed as a
-  protection against that.
+  there that a member is verified. Such a script can also start a run
+  and confirm it. An origin of its own for the node and the code could keep it
+  out; that isn't decided.
 
 So an application on the browser host:
 
