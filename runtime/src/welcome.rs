@@ -466,6 +466,22 @@ pub trait JoinerHost {
     ///
     /// The failpoint's.
     fn failpoint(&self, name: &str) -> Result<(), FailpointError>;
+    /// The commits and proposals of the group `gid`, this instance's own
+    /// commits included, that the core processed before it joined by the
+    /// Welcome with the journal key `welcome`, and whose effects aren't
+    /// recorded yet: the sender and id of each. That join, recorded now,
+    /// replaces what they would change.
+    ///
+    /// # Errors
+    ///
+    /// The journal can't be read.
+    fn replaced_by_join(
+        &self,
+        _gid: &[u8],
+        _welcome: &str,
+    ) -> Result<Vec<(String, String)>, Failure> {
+        Ok(Vec::new())
+    }
     /// The core's journalled join of an invite's Welcome (`client.join`),
     /// guarded by the groups it knows and the group it rejoins: the joined
     /// group's id. One it refuses for them it leaves again, unless the group
@@ -987,6 +1003,16 @@ fn join_once<H: JoinerHost + ?Sized>(
             held = groups::get(tx, group_id)?.is_some();
             Ok(())
         })?;
+        if held {
+            // Recorded after this join, a removal of the old membership, say,
+            // would end the new one.
+            let replaced = host.replaced_by_join(gid, &envelope::journal_key(sender, msg_id))?;
+            t.stored(&mut |tx| {
+                replaced.iter().try_for_each(|(sender, id)| {
+                    inbox::record(tx, sender, id, Some(group_id), "dropped", now, None, None)
+                })
+            })?;
+        }
         let before = if held {
             Some(t.rejoined(group_id, &meta)?)
         } else {

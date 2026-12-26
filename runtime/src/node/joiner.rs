@@ -14,22 +14,25 @@
 use std::sync::{Arc, PoisonError};
 
 use agentconnect_core::Error as CoreError;
+use agentconnect_core::group::Event;
 use agentconnect_core::{InviteLink, InviteMeta, Rejoin};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::apply::run_to_end;
 use super::groups::GroupsHost;
+use super::inbound::storage;
 use super::storage::NodeStorage;
 use super::tx::InTx;
 use super::{Databases, Node};
 use crate::emit::Recording;
 use crate::emit::Scope;
+use crate::envelope;
 use crate::groups::GroupError;
 use crate::groups::rejoin::{self, Before};
 use crate::inbound::{Failure, Kind};
 use crate::joins::malformed::Unread;
-use crate::journal::{self, Step};
+use crate::journal::{self, Step, step};
 use crate::platform::{FailpointError, StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::Store;
@@ -137,6 +140,25 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     }
     fn wake_outbox(&self) {
         self.node.wake_outbox();
+    }
+    fn replaced_by_join(
+        &self,
+        gid: &[u8],
+        welcome: &str,
+    ) -> Result<Vec<(String, String)>, Failure> {
+        let pending = self.node.journal_pending().map_err(storage)?;
+        // The oldest is first: what comes after the join is of the new membership.
+        let join = pending.iter().position(|e| e.welcome && e.key == welcome);
+        let before = pending.iter().take(join.unwrap_or_default());
+        let of_group = before.filter(|e| !e.welcome && e.group_id == gid);
+        let changes = of_group.filter(|e| !matches!(e.event, Some(Event::Application(_))));
+        let envs = changes.filter_map(|e| match step(&e.key, &e.context, false) {
+            Step::Message { env, .. } => Some(Value::Object(env)),
+            _ => None,
+        });
+        Ok(envs
+            .map(|env| (envelope::inbox_sender(&env), envelope::msg_id(&env)))
+            .collect())
     }
     fn group_meta(&self, gid: &[u8]) -> Result<GroupMeta, CoreError> {
         let meta = self.group(gid)?.meta()?;

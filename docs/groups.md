@@ -712,7 +712,8 @@ tasks, short-code runs, held messages and a loop guard's pause are gone: an
 introduction from the earlier membership no longer satisfies an
 `introductions` rule. A send its agent queued for the earlier membership
 fails (`send_failed`, `code: "rejoined"`). A daemon that stops before it
-has recorded the rejoin finishes it at the next start. The group's adapter list stays,
+has recorded the rejoin finishes it at the next start. A removal of the
+old membership that it couldn't record before the rejoin doesn't end the new one. The group's adapter list stays,
 since you set it. You can accept an invite to rejoin a group only when the
 instance was removed from it, left it, or is out of sync with it. If you
 accepted two for the same group, the instance ends in the newer membership: a
