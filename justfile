@@ -270,6 +270,8 @@ nightly-outages minutes="10":
     #!/usr/bin/env bash
     set -euo pipefail
     seed=${AC_TEST_SEED:-$RANDOM$RANDOM}
+    # Built first: the minutes are for the runs, not for a cold build.
+    cargo nextest run -p agentconnect-runtime --lib --all-features --locked --no-run
     end=$((SECONDS + 60 * {{ minutes }}))
     while ((SECONDS < end)); do
         echo "nightly-outages: AC_TEST_SEED=$seed"
