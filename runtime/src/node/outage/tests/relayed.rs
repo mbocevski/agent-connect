@@ -789,6 +789,63 @@ async fn only_the_waiting_groups_own_rows_wait() {
     assert_eq!(next(&r), Some(waiting));
 }
 
+/// Damage in the core's file, found while one group's commit waits for the
+/// one that won over it: the winner waits for the page, and so does the
+/// group's own row, but not the other group, whose steps work on the database
+/// opened again. With the page right again the winner is handled.
+#[tokio::test]
+async fn a_damaged_page_under_the_winning_commit_holds_up_one_group() {
+    use std::os::unix::fs::FileExt as _;
+
+    const PAGE: usize = 4096;
+    let mut met = 0;
+    for page in 1_u64.. {
+        let at = page * PAGE as u64;
+        let mut r = Relayed::new();
+        let mut bad = r.w.another_group();
+        let (ours, healthy) = (b64(bad.group_id()), r.w.group());
+        let built = bad.epoch();
+        let winner = r.w.commit_in(&mut bad, "c-winner");
+        let message = r.w.message("m-1");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(r.w.dir.path().join("mls.sqlite3"))
+            .unwrap();
+        let mut right = [0; PAGE];
+        if file.read_exact_at(&mut right, at).is_err() {
+            break; // past the last page
+        }
+        let mut wrong = right;
+        wrong[100..164].fill(0x5a);
+        file.write_all_at(&wrong, at).unwrap();
+        r.send(winner);
+        r.send(message);
+        while r.deliver() {}
+        // Some pages both groups need, and some neither.
+        if r.w.node.group_waits(&ours) && !r.w.node.group_waits(&healthy) {
+            met += 1;
+            assert!(r.w.state("m-1").is_some(), "page {page}: handled");
+            let own = Committer::new(&r.w.node);
+            for (group, epoch, waits) in [
+                (&ours, built, Poll::Ready(Err(Stop::Transient))),
+                (&healthy, r.w.ann.group.epoch(), Poll::Pending),
+            ] {
+                let mut won = std::pin::pin!(own.await_epoch(group, epoch));
+                let mut waiting = Context::from_waker(Waker::noop());
+                assert_eq!(won.as_mut().poll(&mut waiting), waits, "page {page}");
+            }
+        }
+        file.write_all_at(&right, at).unwrap();
+        r.settle(400, &format!("page {page} right again"));
+        let own = Committer::new(&r.w.node);
+        assert_eq!(own.await_epoch(&ours, built).await, Ok(()), "page {page}");
+        r.is_up_to_date(&bad, &format!("page {page}"));
+        assert!(r.w.state("m-1").is_some(), "page {page}");
+    }
+    assert!(met > 0, "no page that only the one group needs");
+}
+
 /// What fails for good for the group that its human rejoins: its messages, or
 /// the rejoin's Welcome too.
 #[test]
