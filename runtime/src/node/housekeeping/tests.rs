@@ -1753,19 +1753,18 @@ async fn a_relay_on_this_computer_is_not_asked() {
     node.stop().await;
 }
 
-/// The relay's clock ends the wait if it agrees with ours twice, most of an hour
-/// of running apart, at the first start too, and what is due is deleted then.
+/// The relay's clock ends the wait if it agrees with ours twice, an hour of
+/// running apart, at the first start too, and what is due is deleted then.
 /// One that says something else, or nothing, leaves the wait as it is, a relay
 /// on this computer isn't asked, and a clock that is believed asks nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
-    // It answers the same at 2025-01-01 00:00 (START) and 50 minutes later.
+    // It answers the same at 2025-01-01 00:00 (START) and an hour later.
     for (date, ends) in [
         (Some("Wed, 01 Jan 2025 00:00:00 GMT"), true),
         (Some("Wed, 01 Jan 2025 01:00:00 GMT"), true),
-        (Some("Tue, 31 Dec 2024 23:50:00 GMT"), true),
         (Some("Wed, 01 Jan 2025 01:00:01 GMT"), false),
-        (Some("Tue, 31 Dec 2024 23:49:59 GMT"), false),
+        (Some("Tue, 31 Dec 2024 23:59:59 GMT"), false),
         (Some("Thu, 01 Jan 2026 00:00:00 GMT"), false),
         (Some("now"), false),
         (None, false),
@@ -1807,7 +1806,7 @@ async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
         let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
         node.on_connected().await;
         assert_eq!((old(), asked()), (1, 1), "{date:?}: one isn't enough");
-        idle(&timer, &mut relay, 3000).await;
+        idle(&timer, &mut relay, 3600).await;
         node.count_running();
         killed();
         node.on_connected().await;
@@ -1872,6 +1871,40 @@ async fn the_join_ledger_empties_after_the_wait() {
     w.node.housekeep().await;
     assert_eq!(held(), 0);
     w.node.stop().await;
+}
+
+/// The second question comes as soon as its answer can end the wait, not up to
+/// an hour later.
+#[tokio::test(flavor = "current_thread")]
+async fn the_second_question_comes_when_it_counts() {
+    let clock = Arc::new(FakeClock::new(START));
+    let (transport, mut incoming) = MemoryTransport::new(|_| {
+        Ok(crate::platform::HttpResponse {
+            status: 400,
+            headers: vec![("date".into(), "Wed, 01 Jan 2025 01:00:00 GMT".into())],
+            body: Vec::new(),
+        })
+    });
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let transport = Arc::new(transport.with_pings());
+    let (_dir, node, _group) = elsewhere(clock, Arc::clone(&timer), Arc::clone(&transport));
+    let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+    {
+        let mut worker = std::pin::pin!(node.online_worker());
+        assert!(runs(worker.as_mut()));
+        // It connects five minutes after the worker began.
+        idle(&timer, &mut relay, 300).await;
+        node.on_connected().await;
+        idle(&timer, &mut relay, 3300).await;
+        assert!(runs(worker.as_mut()));
+        assert_eq!(transport.requests().len(), 2, "the hourly one");
+        assert_ne!(node.retention_now(), node.now_secs());
+        idle(&timer, &mut relay, 300).await;
+        assert!(runs(worker.as_mut()));
+        assert_eq!(transport.requests().len(), 3);
+        assert_eq!(node.retention_now(), node.now_secs());
+    }
+    node.stop().await;
 }
 
 /// A jump while connected is asked about by the hourly count.

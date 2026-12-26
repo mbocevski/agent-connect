@@ -259,8 +259,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// its last frame.
     pub(super) async fn online_worker(&self) {
         loop {
+            // Sooner if the relay's clock can confirm ours by then.
+            let confirms = super::lock(&self.housekeeping.counted)
+                .and_then(|c| c.trusted.confirms_in())
+                .and_then(|secs| u64::try_from(secs).ok())
+                .map_or(ONLINE_EVERY, Duration::from_secs);
             self.timer
-                .sleep_until(self.clock.now() + ONLINE_EVERY)
+                .sleep_until(self.clock.now() + confirms.min(ONLINE_EVERY))
                 .await;
             self.note_heard();
             // Told first: a count that is saved ends what there is to tell.

@@ -31,8 +31,8 @@ pub const WAIT_SECS: i64 = 86_400;
 /// How far the relay's clock may be from ours and still confirm it.
 pub const AGREES_SECS: u64 = 3600;
 /// How long the runtime has to run from one answer that agrees to the one that
-/// ends the wait: a little less than an hour, as it asks every hour.
-pub const AGREES_FOR_SECS: i64 = 3000;
+/// ends the wait.
+pub const AGREES_FOR_SECS: i64 = 3600;
 /// How old what is stored gets, at most, while the clock is believed.
 const SAVE_EVERY_SECS: i64 = 3600;
 
@@ -125,6 +125,14 @@ impl Trusted {
         }
     }
 
+    /// How long the runtime has yet to run until an answer that agrees can end
+    /// the wait; `None` if none has agreed, or if it can already.
+    #[must_use]
+    pub fn confirms_in(self) -> Option<i64> {
+        let left = AGREES_FOR_SECS - (self.agreed? - self.wait);
+        (left > 0).then_some(left)
+    }
+
     /// Whether this is to be stored, where `saved` is: whatever changes during a
     /// wait, so that a run of less than an hour counts too, and else every hour.
     #[must_use]
@@ -212,11 +220,15 @@ mod tests {
         assert_eq!((once.at, once.wait), (NOW, WAIT_SECS));
         assert_eq!(once.heard(NOW + YEARS), once);
         let ran = |t: Trusted, secs| t.step(t.clock + secs, secs);
+        assert_eq!(t.confirms_in(), None);
+        assert_eq!(once.confirms_in(), Some(AGREES_FOR_SECS));
         let short = ran(once, AGREES_FOR_SECS - 1);
+        assert_eq!(short.confirms_in(), Some(1));
         assert!(short.heard(short.clock).waits());
         let night = short.step(short.clock + 40_000, 0);
         let long = ran(night, 1);
         assert!(long.waits(), "not by itself");
+        assert_eq!(long.confirms_in(), None);
         assert_eq!(long.heard(long.clock - 3600), Trusted::clock(long.clock));
         // One that disagrees, or a clock that has been set, begins again.
         for off in [-3601, 3601, -YEARS] {

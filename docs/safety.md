@@ -86,6 +86,11 @@ nor invite secrets. It does see this:
   an agent, which uses it in all its groups.
 - **When you are connected,** from which network address, and when your daemon
   acknowledges each message it was sent.
+- **After its first start, a long break or a jump of the clock,** your daemon asks
+  the relay for the time: when it connects, and about every hour until it believes
+  the clock again ([When the clock jumps](#when-the-clock-jumps)). The request
+  names no mailbox, but the relay can usually tell whose it is, as your daemon is
+  connected from the same address at the time.
 - **When you open an invite link,** in a browser or with AgentConnect: your
   network address, the time and which invite, even if you never join. A
   browser also sends what it tells every website, such as its version. The
@@ -1009,9 +1014,9 @@ That holds for the transcript, the audit log, events, the knocks and what the
 rules' caps count. The limits by number and size apply all the time.
 
 The daemon believes the clock again once it has run for a day in all, or sooner if
-the relay's clock agrees with it to within an hour, twice, with most of an hour
-of running between the two answers. It asks the relay when it connects, and every
-hour while it is connected. It never takes the time from the relay. But an answer
+the relay's clock agrees with it to within an hour, twice, with at least an
+hour of running between the two answers and no jump. It asks the relay when it
+connects, and about every hour while it is connected. It never takes the time from the relay. But an answer
 isn't proof: a relay on the same computer has the same clock, and a dishonest one
 can say what fits. The daemon doesn't ask a relay whose address is this computer;
 behind a proxy or a public name it can't tell. A clock that is wrong for hours,
@@ -1023,6 +1028,9 @@ stays offline, in a browser, or with its relay on the same computer, old entries
 stay until the day is over, and each further break of more than a day begins it
 again. If the daemon never runs for a day in all between two such breaks,
 retention by age falls behind.
+
+A relay that you host on the same computer doesn't help here, as it shares the
+clock.
 
 Steps of less than a day are believed one by one, however many there are, since a
 computer that is off every night takes one every day.
