@@ -50,6 +50,9 @@ SPARSE = {
     *("rules/human", "rules/after_commit", "rules/after_remove", "rule/human", "rule/domains"),
 }
 
+# Fields that a route's answer got after the vectors were recorded.
+LATER = {"_status": {"device_key"}}
+
 
 def test_every_answer_the_routes_recorded_has_its_declared_shape() -> None:
     """The answers in the route vectors, which the Rust routes repeat."""
@@ -67,6 +70,9 @@ def test_every_answer_the_routes_recorded_has_its_declared_shape() -> None:
                 r for r, p in patterns if r.method == case["method"] and p.fullmatch(target)
             )
             body = json.loads(answer["body"])
-            assert conforms(body, route.response), (path.name, case["name"])
+            later = LATER.get(route.handler, set())
+            assert not later & body.keys(), (path.name, case["name"])
+            shape = {k: v for k, v in route.response.items() if k not in later} if later else None
+            assert conforms(body, shape or route.response), (path.name, case["name"])
             checked.add(route.handler)
     assert "_rule_preview" in checked
