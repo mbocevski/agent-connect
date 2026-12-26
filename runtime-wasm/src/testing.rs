@@ -952,9 +952,11 @@ pub async fn storage_randomness(name: String, in_memory: bool) -> Result<String,
 }
 
 /// A step of an OPFS export, logged: the browser set prints a worker's log,
-/// so a call that stops shows where.
+/// so a call that stops shows where, and one that is slow shows how long each
+/// step took.
 fn step(export: &str, what: &str) {
-    web_sys::console::log_1(&format!("{export}: {what}").into());
+    let now = DateClock.unix_millis();
+    web_sys::console::log_1(&format!("{export}: {what} (at {now} ms)").into());
 }
 
 /// The marker written into both databases, as text and in a group's name.
@@ -1475,6 +1477,7 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
 
     let mut daemon = Outcomes::default();
     for nth in 1..=MOST_CALLS {
+        step("opfsFailedCommits", &format!("daemon, call {nth}"));
         let dir = host.data_dir(OPFS_VFS, files).await.map_err(js)?;
         let key = SqlValue::Text(format!("step-{nth}"));
         let said = dir.daemon.transaction(|tx| {
@@ -1522,6 +1525,7 @@ pub async fn opfs_failed_commits(name: String, mode: String) -> Result<String, J
     let few = matches!(mode.as_str(), "flush" | "full");
     let stride = if few { 1 } else { 5 };
     for nth in (1..=MOST_CALLS).step_by(stride) {
+        step("opfsFailedCommits", &format!("core, call {nth}"));
         let client = open().await?;
         let mut group = client.create_group("g", "p").map_err(js)?;
         let id = group.group_id().to_vec();
