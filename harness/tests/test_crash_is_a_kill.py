@@ -221,9 +221,11 @@ async def _a_leave_to_time_out(cluster: Cluster) -> tuple[RustNode, str]:
     a.proxy.drop_deliveries(lambda env: env.get("kind") == "proposal")
     await c.leave(gid)
     await c.idle()
+    # Counted while it runs, still under the default timeout.
+    await cluster.advance(LEAVE_TIMEOUT)
+    await c.idle()
     await _stopped(c)
     c.tables["groups"] = {**c.tables.get("groups", {}), "leave_timeout_secs": LEAVE_TIMEOUT}
-    await cluster.advance(LEAVE_TIMEOUT)
     return c, gid
 
 
