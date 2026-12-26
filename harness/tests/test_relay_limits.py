@@ -52,7 +52,7 @@ async def open_invites(node: Node) -> list[dict[str, Any]]:
 
 
 async def test_a_group_the_relay_no_longer_holds_goes_out_of_sync(
-    group: GroupFixture, malicious_relay: Proxy
+    cluster: Cluster, group: GroupFixture, malicious_relay: Proxy
 ) -> None:
     (a, b), gid = await group(2)
     proxy = malicious_relay(b)
@@ -77,6 +77,12 @@ async def test_a_group_the_relay_no_longer_holds_goes_out_of_sync(
     assert sent.count("send") == 1
     assert "group.create" not in sent
     assert "join" not in sent
+    # A message of b's in another group goes the same way, behind anything b
+    # sent in this one: once a has it, a late one would be there too.
+    other = await a.create_group("Other", "")
+    await cluster.invite(a, b, other)
+    await b.post(other, text="marker")
+    assert await a.wait_texts(other, 1) == ["marker"]
     assert a.adapter.texts(gid) == []
 
 
