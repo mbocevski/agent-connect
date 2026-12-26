@@ -1124,6 +1124,12 @@ fn start_run(
             "another instance of your identity is comparing codes with this member",
         ));
     }
+    // A warning that rolled back with its step counts here too.
+    for i in 0..runs.all.len() {
+        if runs.all[i].group_id == group_id && runs.all[i].peer == peer {
+            settle(h, runs, i)?;
+        }
+    }
     let (count, committers) = store::sas::warnings(h.tx(), group_id, peer)?;
     if count >= WARNING_STOP && !acknowledge && restart == 0 {
         let text_ = stop_text(h, group_id, peer, &committers)?;

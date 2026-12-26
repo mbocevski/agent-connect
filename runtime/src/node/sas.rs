@@ -1661,17 +1661,20 @@ pub(super) mod tests {
         rows.unwrap()
     }
 
-    /// The peer's bad reveal ends a run after its own reveal went out, and
-    /// the message's transaction rolls back: the end and its warning aren't
-    /// lost with it. A pass of the timer tells them, once, and one that fails
-    /// itself leaves them to the next.
-    #[tokio::test]
-    async fn an_end_that_rolled_back_is_told_later() {
-        let (_dir, node, group) = node();
-        with_peer(&node, &group);
-        let (run, ours, _) = with_a_queued_reveal(&node, &group);
-        seal_the_reveal(&node);
-        let (reveal, _) = queued(&node, "control.sas_reveal");
+    fn rolled_back() -> Failure {
+        Failure {
+            kind: Kind::Transient,
+            group_id: None,
+            reason: "test".into(),
+        }
+    }
+
+    /// A run whose end was lost: the peer's bad reveal ended it after its own
+    /// reveal went out, and the message's transaction rolled back. Its id.
+    fn with_a_lost_warning(node: &Native, group: &str) -> String {
+        let (run, ours, _) = with_a_queued_reveal(node, group);
+        seal_the_reveal(node);
+        let (reveal, _) = queued(node, "control.sas_reveal");
         node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
             .unwrap();
         let wrong = agentconnect_core::rng::Rng::for_test("node/sas wrong nonce")
@@ -1682,16 +1685,70 @@ pub(super) mod tests {
             "body": {"answers": ours, "epoch": 0, "nonce": b64(&wrong)}});
         let event = json!({"type": "application", "epoch": 0,
             "sender": {"identity": peer(), "instance_id_hex": "00000000000000aa"}});
-        let rolled_back = || Failure {
-            kind: Kind::Transient,
-            group_id: None,
-            reason: "test".into(),
-        };
         let got = node.transact(None, |t| {
-            node.sas_message(t, &group, &event, inner.as_object().unwrap())?;
+            node.sas_message(t, group, &event, inner.as_object().unwrap())?;
             Err::<(), _>(rolled_back())
         });
         assert!(got.is_err());
+        run
+    }
+
+    /// A start counts a warning that was lost with its step: the human reads
+    /// why the runs stopped first.
+    #[tokio::test]
+    async fn a_start_counts_a_warning_that_rolled_back() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        with_a_lost_warning(&node, &group);
+        let databases = node.databases().unwrap();
+        let one = |tx: &mut dyn Tx| store::sas::set_warnings(tx, &group, &peer(), 1, &[]);
+        databases.store().transaction(one).unwrap();
+        let start = |acknowledge| {
+            human_op(&node, &group, |human, h, runs| {
+                match run::start(human, h, runs, &group, &peer(), None, acknowledge) {
+                    Err(RunError::Refused(e)) => Ok(Json::String(e.code)),
+                    other => other,
+                }
+            })
+        };
+        assert_eq!(start(false), json!("sas_stopped"));
+        assert_eq!(start(true)["state"], "waiting");
+    }
+
+    /// The outbox drops the reveal of a run that a rolled-back step ended
+    /// before the timer looks at it: the end is told all the same. Nothing says
+    /// any more that the reveal was never sealed, so no cancel goes out.
+    #[tokio::test]
+    async fn an_end_that_rolled_back_is_told_after_its_reveal_was_dropped() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        with_a_queued_reveal(&node, &group);
+        let (reveal, _) = queued(&node, "control.sas_reveal");
+        let got = node.transact(None, |t| {
+            node.sas_send_failed(t, &reveal, "bad_request")?;
+            Err::<(), _>(rolled_back())
+        });
+        assert!(got.is_err());
+        assert!(node.sas_stale(&reveal, 0), "the outbox drops it");
+        let drops = "UPDATE outbox SET state = 'failed' \
+                     WHERE json_extract(payload, '$.sas.kind') = 'control.sas_reveal'";
+        let databases = node.databases().unwrap();
+        let dropped = databases.store().transaction(|tx| tx.execute(drops, &[]));
+        assert_eq!(dropped.unwrap().changes, 1);
+        node.sas_step().unwrap();
+        let told = [[SqlValue::Text("send_failed".into()), SqlValue::Integer(0)]];
+        assert_eq!(ends_told(&node), told);
+        assert_eq!(cancels(&node), 0);
+    }
+
+    /// An end and its warning aren't lost when their step rolls back. A pass of
+    /// the timer tells them, once, and one that fails itself leaves them to the
+    /// next.
+    #[tokio::test]
+    async fn an_end_that_rolled_back_is_told_later() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let run = with_a_lost_warning(&node, &group);
         assert_eq!(view_of(&node, &group, &run)["state"], "aborted");
         assert_eq!(ends_told(&node).len(), 0);
         let failed = node.transact(None, |t| {
