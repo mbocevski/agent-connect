@@ -8,8 +8,9 @@
 //! there, and writes behind: a change is durable once
 //! [`BrowserKeyStore::flush`] has returned, or [`KeyStore::durable`], which
 //! a running node waits for before it tells anyone of an invite or a join.
-//! A secret that is deleted leaves IndexedDB soon after. Until a flush the
-//! keystore has unflushed writes, and the browser host
+//! An invite's or a join's secret counts as deleted only once its record is
+//! gone: until then a deletion answers that it isn't written yet. Until a
+//! flush the keystore has unflushed writes, and the browser host
 //! ([`crate::host::BrowserHost`]) refuses to connect or open storage: a
 //! database key that never reached IndexedDB would make the database
 //! unreadable.
@@ -89,6 +90,12 @@ async fn call(target: &JsValue, method: &str, args: &[JsValue]) -> Result<JsValu
         .await
         .map_err(|e| js_failure(&e))
 }
+
+/// The secrets that end while the node runs. The runtime keeps the name of one
+/// that it can't delete on a list, and tries it again at each housekeeping and
+/// each start, so it hears "not yet" until the record is gone: a worker that
+/// ends before leaves no secret behind for good (SPEC §6.3).
+const ENDS: [&str; 2] = ["invite/", "join/"];
 
 /// The entries a browser member keeps: its agent identity, its instance and
 /// the database keys, and the secrets of its invites and joins. Never a
@@ -411,8 +418,14 @@ impl KeyStore for BrowserKeyStore {
         let had = state.secrets.remove(name).is_some();
         if had {
             Shared::change(&mut state, name);
-            // A failure leaves it to the next flush.
+        }
+        if state.dirty.contains_key(name) {
+            // Its record is there until then, and whether this works is known
+            // too late to say here.
             drop(self.shared.flush_soon());
+            if ENDS.iter().any(|kind| name.starts_with(kind)) {
+                return Err(backend("the deletion isn't written yet"));
+            }
         }
         Ok(had)
     }

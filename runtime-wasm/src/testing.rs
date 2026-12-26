@@ -561,6 +561,50 @@ pub async fn keystore_flush_race(name: String, in_memory: bool) -> Result<String
     .to_string())
 }
 
+/// An invite's secret deleted: the keystore answers that it is gone only once
+/// its record is, so the runtime keeps it on its list until then. `answers`
+/// is of a deletion, of one while the first is being written, and of one after
+/// it. `kept` says whether one that ended before the write still has it, and
+/// `other` what a name of another kind answers.
+#[wasm_bindgen(js_name = keystoreDeletes)]
+pub async fn keystore_deletes(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let open = || async { BrowserKeyStore::open_in(&name, in_memory).await.map_err(js) };
+    let said = |keys: &BrowserKeyStore, n: &str| match keys.delete(n) {
+        Ok(had) => json!(had),
+        Err(e) => json!(e.to_string()),
+    };
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).map_err(js)?;
+    let keys = open().await?;
+    for n in ["invite/a", "invite/b", "db_key_x"] {
+        keys.put(n, &secret).map_err(js)?;
+    }
+    keys.flush().await.map_err(js)?;
+    let mut answers = vec![said(&keys, "invite/a"), said(&keys, "invite/a")];
+    let hidden = keys.get("invite/a").map_err(js)?.is_none();
+    keys.durable().await.map_err(js)?;
+    answers.push(said(&keys, "invite/a"));
+    let other = said(&keys, "db_key_x");
+    drop(said(&keys, "invite/b"));
+    keys.close();
+    let again = open().await?;
+    let kept = again.get("invite/b").map_err(js)?.is_some();
+    let last = said(&again, "invite/b");
+    again.durable().await.map_err(js)?;
+    let gone = open().await?.get("invite/b").map_err(js)?.is_none();
+    Ok(json!({
+        "answers": answers,
+        "hidden": hidden,
+        "other": other,
+        "kept": kept,
+        "last": last,
+        "gone": gone,
+    })
+    .to_string())
+}
+
 /// A keystore closed while a flush of its own is writing: the flush fails,
 /// and every secret that was durable is still there. `{failed, kept}`.
 #[wasm_bindgen(js_name = keystoreCloseDuringFlush)]

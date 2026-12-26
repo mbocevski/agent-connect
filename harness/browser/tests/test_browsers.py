@@ -143,7 +143,8 @@ self.fileFaults = {
 // Where a member's worker stops for good, until the page ends it: before the
 // keystore writes a secret whose name starts so (`secret`), or before
 // anything of an invite or a join goes to the relay (`relay`). Or that write
-// fails (`fail`). What does go to the relay is said.
+// fails (`fail`). Or before the keystore deletes one (`deletion`). What does go
+// to the relay is said.
 let at = "";
 const stopped = (where) => {
   console.log(`crash: stopped at ${where}`);
@@ -156,6 +157,11 @@ IDBObjectStore.prototype.put = function (value, name) {
     if (at === "fail") throw new DOMException("put failed on request", "QuotaExceededError");
   }
   return put.call(this, value, name);
+};
+const remove = IDBObjectStore.prototype.delete;
+IDBObjectStore.prototype.delete = function (name) {
+  if (at === "deletion" && /^(invite|join)\//.test(name)) stopped(at);
+  return remove.call(this, name);
 };
 const goesOut = (what) => {
   if (at === "relay") stopped(at);
@@ -689,14 +695,19 @@ class Member:
         return {n for n in names if n.startswith(kind)}
 
 
-async def joined(owner: Member, group: str, joiner: Member) -> None:
-    """`owner` approves the one join that waits, and `joiner` is in `group`."""
+async def join_request(owner: Member) -> str:
+    """The id of the one join that waits for `owner`'s approval."""
     request = await owner.until(
         "GET",
         "/v0/approvals",
         lambda waiting: next((v[0] for v in waiting.values() if isinstance(v, list) and v), None),
     )
-    await owner.done("POST", f"/v0/approvals/{request['request_id']}/approve", {})
+    return str(request["request_id"])
+
+
+async def joined(owner: Member, group: str, joiner: Member) -> None:
+    """`owner` approves the one join that waits, and `joiner` is in `group`."""
+    await owner.done("POST", f"/v0/approvals/{await join_request(owner)}/approve", {})
     await joiner.until(
         "GET",
         "/v0/groups",
@@ -758,3 +769,24 @@ async def test_a_worker_ended_around_a_secrets_write_leaves_nobody_waiting(
             if kind == "invite/":
                 await joiner.done("POST", "/v0/invites/accept", {"url": said["url"]})
         await joined(owner, group, joiner)
+
+
+@pytest.mark.timeout(240)
+async def test_a_worker_ended_before_a_secrets_deletion_leaves_none_behind(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """An invite is used up, and the worker ends before its secret's record is
+    deleted: started again, the member deletes it, though the invite is over."""
+    main, other = Member(page, listed_relay, "main"), Member(page, listed_relay, "other")
+    await main.open()
+    await other.open()
+    group = (await main.done("POST", "/v0/groups", {"name": "Once"}))["group_id"]
+    url = (await main.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await other.done("POST", "/v0/invites/accept", {"url": url})
+    request = await join_request(main)
+    await main.ended_in("deletion", f"/v0/approvals/{request}/approve", {})
+    assert len(await main.secrets("invite/")) == 1, "its record is still there"
+    await main.open()
+    async with asyncio.timeout(30):
+        while await main.secrets("invite/"):  # noqa: ASYNC110
+            await asyncio.sleep(0.05)

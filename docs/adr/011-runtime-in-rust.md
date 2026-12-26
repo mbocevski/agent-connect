@@ -357,8 +357,11 @@ contract.
     a join's are durable before anyone hears of them: the node waits for the
     keystore (`KeyStore::durable`) before it registers the invite or sends
     the request, and if the write fails the call fails and nothing is sent.
-    A worker is ended at that write, and right after it, in the browser
-    tests. The module exports nothing that opens a node yet.
+    Such a secret counts as deleted only once its record is gone; until
+    then its name stays on the runtime's list of secrets to delete, which
+    each start goes through. A worker is ended at that write, right after
+    it and at the deletion in the browser tests. The module exports nothing
+    that opens a node yet.
   - **The rest, after phase 2:** the TypeScript package `sdk/web`, CORS,
     the push hook, and the `browser` host running the harness scenarios.
     It needs the engine, but not the cut-over, so it may overlap phase 3.

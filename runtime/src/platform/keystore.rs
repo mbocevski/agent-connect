@@ -87,7 +87,8 @@ pub trait KeyStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`KeyStoreError::Backend`].
+    /// [`KeyStoreError::Backend`], also of a keystore that writes behind while
+    /// an ended invite's or join's secret is still stored: it is asked again.
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError>;
 
     /// Wait until every change made before this call is durable. The runtime
