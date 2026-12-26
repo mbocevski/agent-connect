@@ -313,7 +313,9 @@ fn approved(
                 refuse("removal_pending", msg)
             } else {
                 let msg = "this instance is still listed as a member: if it can't use the \
-                           group any more, remove the member first, then approve again";
+                           group any more, someone who may remove members has to remove it \
+                           first (an instance of the owner: only another instance of the \
+                           owner), then approve again";
                 refuse(ALREADY_MEMBER, msg)
             }));
         }
