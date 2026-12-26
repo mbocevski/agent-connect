@@ -62,6 +62,8 @@ pub mod padding;
 pub mod panic;
 pub mod policy;
 pub mod provider;
+#[cfg(feature = "sqlite")]
+pub mod read_check;
 mod records;
 #[cfg(all(feature = "sqlite", unix))]
 pub mod reopen;

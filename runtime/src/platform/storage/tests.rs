@@ -720,7 +720,7 @@ fn only_a_vfs_store_marks_what_it_wrote() {
             .clone()
     };
     let s = SqlCipherStorage::open(&path, &k).unwrap();
-    assert!(!s.faults().asks());
+    assert!(!s.faults().lone());
     put(&s, "native").unwrap();
     assert_eq!(mark(&s), SqlValue::Integer(0));
     drop(s);
@@ -767,6 +767,60 @@ fn overwrite(path: &std::path::Path, at: usize, bytes: &[u8]) {
 
 fn read(s: &impl Storage, table: &str) -> Result<Vec<Vec<SqlValue>>, StorageError> {
     s.transaction(|tx| tx.query(&format!("SELECT v FROM {table} ORDER BY rowid"), &[]))
+}
+
+/// How a store opens an existing file.
+type Open = fn(&std::path::Path, &DbKey) -> Result<SqlCipherStorage, StorageError>;
+
+/// The native way, and the browser's: by name in a VFS, with a rollback
+/// journal.
+const OPENS: [Open; 2] = [SqlCipherStorage::open, |path, k| {
+    SqlCipherStorage::open_in("unix", path.to_str().unwrap(), k)
+}];
+
+/// A browser's store isn't opened again in place: once its connection has
+/// broken it takes no further transaction, and the host opens the node anew.
+/// So does this, for a look at what is there.
+fn after_a_failure(s: SqlCipherStorage, path: &std::path::Path, k: &DbKey) -> SqlCipherStorage {
+    if !s.faults().ended() {
+        return s;
+    }
+    assert!(s.faults().lone(), "only a browser's store ends");
+    assert!(matches!(read(&s, "good"), Err(StorageError::Stopped)));
+    drop(s);
+    OPENS[1](path, k).unwrap()
+}
+
+/// What a browser's store met ends it, and tells its host once; a full disk
+/// or a failing one doesn't.
+#[test]
+fn a_browsers_store_ends_with_its_connection() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("ends");
+    let (path, at) = two_tables(&dir, &k);
+    overwrite(&path, at + 100, &[0x5a; 64]);
+    let s = OPENS[1](&path, &k).unwrap();
+    let told = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&told);
+    s.faults().on_end(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    for code in [rusqlite::ffi::SQLITE_FULL, rusqlite::ffi::SQLITE_IOERR] {
+        s.faults().fail_some("execute", code, 0, 1);
+        s.transaction(|tx| tx.execute("INSERT INTO good VALUES ('no')", &[]))
+            .unwrap_err();
+        assert!(!s.faults().ended(), "{code}");
+    }
+    assert_eq!(read(&s, "good").unwrap().len(), 1);
+    read(&s, "bad").unwrap_err();
+    assert!(s.faults().ended());
+    for table in ["bad", "good"] {
+        assert!(matches!(read(&s, table), Err(StorageError::Stopped)));
+    }
+    assert_eq!(told.load(Ordering::SeqCst), 1);
 }
 
 /// SQLCipher answers nothing any more on a connection that has read a page it
@@ -896,13 +950,13 @@ fn a_value_read_wrong_is_an_error() {
     let whole = read(&s, "long").unwrap();
     drop(s);
     let bytes = std::fs::read(&path).unwrap();
-    let mut failed = 0;
+    let mut failed = [0; 2];
     let damages = [vec![0x5a; 64], vec![0; PAGE]];
-    for (page, damage) in (1..bytes.len() / PAGE).flat_map(|p| damages.iter().map(move |d| (p, d)))
-    {
+    let cases = (1..bytes.len() / PAGE).flat_map(|p| damages.iter().map(move |d| (p, d)));
+    for (way, (page, damage)) in cases.flat_map(|c| [(0, c), (1, c)]) {
         std::fs::write(&path, &bytes).unwrap();
         overwrite(&path, page * PAGE + (PAGE - damage.len()) / 2, damage);
-        let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+        let Ok(s) = OPENS[way](&path, &k) else {
             continue;
         };
         if read(&s, "good").is_err() {
@@ -912,13 +966,13 @@ fn a_value_read_wrong_is_an_error() {
         if let Ok(rows) = read(&s, "long") {
             assert!(rows == whole, "page {page} was read wrong");
         } else {
-            failed += 1;
+            failed[way] += 1;
             assert!(s.faults().outages() > before, "page {page}");
         }
+        let s = after_a_failure(s, &path, &k);
         assert_eq!(read(&s, "good").unwrap().len(), 1, "page {page}");
-        drop(s);
     }
-    assert!(failed > 3, "the value is on several pages: {failed}");
+    assert!(failed.iter().all(|n| *n > 3), "several pages: {failed:?}");
 }
 
 /// A transaction that wrote, and then read wrong content: neither its commit
@@ -942,11 +996,12 @@ fn a_value_read_wrong_after_a_write_is_an_error() {
     let whole = read(&s, "long").unwrap();
     drop(s);
     let bytes = std::fs::read(&path).unwrap();
-    let mut wrong = 0;
-    for (page, fails) in (1..bytes.len() / PAGE).flat_map(|p| [(p, false), (p, true)]) {
+    let mut wrong = [0; 2];
+    let cases = (1..bytes.len() / PAGE).flat_map(|p| [(p, false), (p, true)]);
+    for (way, (page, fails)) in cases.flat_map(|c| [(0, c), (1, c)]) {
         std::fs::write(&path, &bytes).unwrap();
         overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
-        let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+        let Ok(s) = OPENS[way](&path, &k) else {
             continue;
         };
         let before = s.faults().outages();
@@ -960,13 +1015,14 @@ fn a_value_read_wrong_after_a_write_is_an_error() {
             Ok(())
         });
         if seen {
-            wrong += 1;
+            wrong[way] += 1;
             assert!(matches!(done, Err(StorageError::Backend(_))), "{done:?}");
             assert!(s.faults().outages() > before, "page {page}");
+            let s = after_a_failure(s, &path, &k);
             assert_eq!(read(&s, "good").unwrap().len(), 1, "page {page}");
         }
     }
-    assert_eq!(wrong, 2, "one page is read wrong without an error");
+    assert_eq!(wrong, [2, 2], "one page is read wrong without an error");
 }
 
 /// The columns behind a long value can lie on its last page, too: a number
@@ -1018,17 +1074,17 @@ fn what_is_stored_behind_a_long_value_isnt_read_wrong() {
         drop(s);
         let bytes = std::fs::read(&path).unwrap();
         // How often the database itself answers with something else.
-        let mut wrong = [0; 2];
+        let mut wrong = [[0; 2]; 2];
         for page in 1..bytes.len() / PAGE {
-            for (n, sql) in asked.iter().enumerate() {
+            for (way, (n, sql)) in asked.iter().enumerate().flat_map(|a| [(0, a), (1, a)]) {
                 std::fs::write(&path, &bytes).unwrap();
                 overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
-                let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+                let Ok(s) = OPENS[way](&path, &k) else {
                     continue;
                 };
                 let answer = s.transaction(|tx| {
                     let rows = tx.query(sql, &[])?;
-                    wrong[n] += usize::from(rows != right[n]);
+                    wrong[way][n] += usize::from(rows != right[n]);
                     Ok(rows)
                 });
                 if let Ok(rows) = answer {
@@ -1038,7 +1094,7 @@ fn what_is_stored_behind_a_long_value_isnt_read_wrong() {
                 }
             }
         }
-        assert!(wrong.iter().all(|n| *n > 0), "{table}: {wrong:?}");
+        assert!(wrong.iter().flatten().all(|n| *n > 0), "{table}: {wrong:?}");
     }
 }
 
@@ -1065,12 +1121,12 @@ fn a_value_read_wrong_beside_an_unchanged_write_is_an_error() {
     let whole = s.transaction(|tx| tx.query(read, &[])).unwrap();
     drop(s);
     let bytes = std::fs::read(&path).unwrap();
-    let (mut wrong, mut let_out) = (0, Vec::new());
+    let (mut wrong, mut let_out) = ([0; 2], Vec::new());
     for page in 1..bytes.len() / PAGE {
-        for write_first in [true, false] {
+        for (way, write_first) in [(0, true), (0, false), (1, true), (1, false)] {
             std::fs::write(&path, &bytes).unwrap();
             overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
-            let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+            let Ok(s) = OPENS[way](&path, &k) else {
                 continue;
             };
             let mut seen = false;
@@ -1085,16 +1141,16 @@ fn a_value_read_wrong_beside_an_unchanged_write_is_an_error() {
                 }
                 Ok(())
             });
-            wrong += usize::from(seen);
+            wrong[way] += usize::from(seen);
             if seen && done.is_ok() {
-                let_out.push((page, write_first));
+                let_out.push((way, page, write_first));
             }
         }
     }
-    assert!(wrong > 0);
+    assert!(wrong.iter().all(|n| *n > 0));
     assert!(
         let_out.is_empty(),
-        "{wrong} read wrong, let out: {let_out:?}"
+        "{wrong:?} read wrong, let out: {let_out:?}"
     );
 }
 
@@ -1116,11 +1172,11 @@ fn what_is_refused_beside_a_wrong_read_isnt_saved() {
     .unwrap();
     drop(s);
     let bytes = std::fs::read(&path).unwrap();
-    let mut refused = 0;
-    for page in 1..bytes.len() / PAGE {
+    let mut refused = [0; 2];
+    for (way, page) in (1..bytes.len() / PAGE).flat_map(|p| [(0, p), (1, p)]) {
         std::fs::write(&path, &bytes).unwrap();
         overwrite(&path, page * PAGE + 100, &[0x5a; 64]);
-        let Ok(s) = SqlCipherStorage::open(&path, &k) else {
+        let Ok(s) = OPENS[way](&path, &k) else {
             continue;
         };
         let done = s.transaction(|tx| {
@@ -1129,12 +1185,12 @@ fn what_is_refused_beside_a_wrong_read_isnt_saved() {
         });
         drop(s);
         overwrite(&path, page * PAGE, &bytes[page * PAGE..(page + 1) * PAGE]);
-        let s = SqlCipherStorage::open(&path, &k).unwrap();
+        let s = OPENS[way](&path, &k).unwrap();
         let rows = s
             .transaction(|tx| tx.query("SELECT n FROM done", &[]))
             .unwrap();
         assert_eq!(rows.len(), usize::from(done.is_ok()), "page {page}");
-        refused += usize::from(done.is_err());
+        refused[way] += usize::from(done.is_err());
     }
-    assert!(refused > 0);
+    assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
 }

@@ -267,9 +267,9 @@ async fn a_listed_peers_owner_domain_that_doesnt_read_isnt_shown_as_none() {
 fn asking() -> (tempfile::TempDir, Arc<Native>, String) {
     let (dir, node, group) = node();
     let databases = node.databases().unwrap();
-    databases.store().faults().ask_after_commits();
+    databases.store().faults().set_lone();
     let core = databases.client().lock().unwrap().store_faults();
-    core.ask_after_commits();
+    core.set_lone();
     (dir, Arc::new(node), group)
 }
 
@@ -440,7 +440,7 @@ async fn a_native_node_goes_on_after_a_failed_commit() {
     let databases = node.databases().unwrap();
     let core = databases.client().lock().unwrap().store_faults();
     let store = databases.store().faults().clone();
-    assert!(!core.asks() && !store.asks());
+    assert!(!core.lone() && !store.lone());
     let send = || {
         let body = Json::from(&json!({"body": {"text": "hi"}}));
         node.send_message(&Caller::Agent, &group, &body)
