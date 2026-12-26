@@ -223,6 +223,36 @@ async fn a_group_with_a_silent_admin_seals_its_votes_after_the_renewal() {
     }
 }
 
+/// An upgraded admin that commits something every 12 hours, so that no renewal
+/// ever comes due: its first commit says what this version can do.
+#[tokio::test]
+async fn an_admin_that_commits_often_needs_no_renewal_after_an_upgrade() {
+    let mut w = World::upgraded().await;
+    let mut policy = w.theirs.policy().unwrap();
+    policy.admins = vec![w.node.me()];
+    policy.succession = Some(agentconnect_core::policy::Succession { quorum: 1 });
+    let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    write(&w.node, "DELETE FROM outbox");
+    check(&w);
+    assert_eq!(stored(&w).renewed_at, None);
+    for _ in 0..3 {
+        let seq = queue_commit(&w.node, &w.id, r#"{"type": "withdraw_votes"}"#);
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        ended(&w, seq);
+        let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+        w.theirs.process(&w.them, &commit).unwrap();
+        let without = w.theirs.members_without_sealed_votes().unwrap();
+        assert!(without.iter().all(|m| m.identity != w.node.me()));
+        check(&w);
+        assert_eq!(started(&w), None);
+        assert_eq!(stored(&w).renewed_at, Some(w.node.now_secs()));
+        w.node.timer.advance(Duration::from_hours(12));
+    }
+}
+
 /// What an update waits for, or isn't made for at all.
 #[tokio::test]
 async fn no_update_starts_while_something_is_in_the_way() {

@@ -902,8 +902,8 @@ only once every instance in the group runs a version later than 0.2.1 and has
 renewed its key since. Until then they go out readable, and the relay sees those
 identities. An instance that was upgraded [renews its key](#key-updates) by
 itself within hours of running, but the owner's instances don't while succession
-is on. One of those does it when it adds a member, or before it sends a message
-if its own last commit is a day old. While succession is on,
+is on. One of those does it with the next change that it makes to the group, or
+before it sends a message if its own last commit is a day old. While succession is on,
 `agentconnect groups show <group>` names the instances that the group still
 waits for (`succession_unsealed_by`).
 

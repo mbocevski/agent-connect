@@ -1993,7 +1993,8 @@ macro_rules! with_gce {
 
 /// Builds, stages and checks a commit; `$build` maps the commit builder.
 /// The commit carries every stored proposal (the pending leaves) but the
-/// owner leave [`Group::kept_owner_leaf`] leaves out.
+/// owner leave [`Group::kept_owner_leaf`] leaves out, and it renews this
+/// instance's leaf, which lists what this version lists from then on.
 macro_rules! commit {
     ($self:ident, $client:ident, $wrap:expr, |$b:ident| $build:expr) => {{
         $self.ready()?;
@@ -2005,6 +2006,8 @@ macro_rules! commit {
         let signer = $client.signer();
         let $b = $self.mls.commit_builder();
         let bundle = $build
+            .force_self_update(true)
+            .leaf_node_parameters($client.renewed_leaf())
             .load_psks($client.provider.storage())
             .map_err(mls)?
             .build(
@@ -3571,12 +3574,7 @@ impl Group {
         let key_package = request.key_package.clone();
         guard(|| {
             commit!(self, client, Some(WelcomeWrap::Invite(invite)), |b| {
-                with_gce!(
-                    b.propose_adds([key_package])
-                        .force_self_update(true)
-                        .leaf_node_parameters(client.renewed_leaf()),
-                    gce
-                )
+                with_gce!(b.propose_adds([key_package]), gce)
             })
         })
     }
@@ -3628,10 +3626,7 @@ impl Group {
                 self,
                 client,
                 Some(WelcomeWrap::Knock(knock.secret())),
-                |b| b
-                    .propose_adds([key_package])
-                    .force_self_update(true)
-                    .leaf_node_parameters(client.renewed_leaf())
+                |b| b.propose_adds([key_package])
             )
         })
     }
@@ -3949,11 +3944,7 @@ impl Group {
 
     fn update_inner<S: Store>(&mut self, client: &Client<S>) -> Result<CommitOut> {
         let gce = self.commit_gce(client, None)?;
-        commit!(self, client, None, |b| with_gce!(
-            b.force_self_update(true)
-                .leaf_node_parameters(client.renewed_leaf()),
-            gce
-        ))
+        commit!(self, client, None, |b| with_gce!(b, gce))
     }
 
     fn set_policy_inner<S: Store>(

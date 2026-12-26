@@ -5,6 +5,6 @@
   daemon does that by itself, in a group of up to 6 instances within an hour, in
   one of 50 within a good 8 hours; other changes to the group at that time can
   delay it. The owner's daemon doesn't, while succession is on: it renews
-  its key when it adds a member, or before a message if its own last commit is a
-  day old. `agentconnect groups show` names the instances the group still waits
+  its key with the next change that it makes to the group, or before a message if
+  its own last commit is a day old. `agentconnect groups show` names the instances the group still waits
   for (`succession_unsealed_by` in the API).
