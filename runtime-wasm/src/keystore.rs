@@ -424,7 +424,7 @@ impl KeyStore for BrowserKeyStore {
             // too late to say here.
             drop(self.shared.flush_soon());
             if ENDS.iter().any(|kind| name.starts_with(kind)) {
-                return Err(backend("the deletion isn't written yet"));
+                return Err(KeyStoreError::Unwritten);
             }
         }
         Ok(had)
