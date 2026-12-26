@@ -942,6 +942,67 @@ class Supervised(Member):
         )
 
 
+async def test_a_worker_script_serves_only_what_it_was_given(page: Page, site: str) -> None:
+    """A name that every object has isn't a call, an answer that can't be sent
+    is an error and not silence, and a page can't serve at all: there, other
+    sites could call."""
+    script = f"""
+        import {{ serve }} from "{site}worker.js";
+        serve({{
+          add: (a, b) => a + b,
+          unsendable: () => () => {{}},
+          badWhy: () => {{ throw Object.assign(new Error("no"), {{ why: () => {{}} }}); }},
+        }});
+    """
+    said = await page.evaluate(
+        """async (script) => {
+          const url = URL.createObjectURL(new Blob([script], { type: "text/javascript" }));
+          const worker = new Worker(url, { type: "module" });
+          const calls = ["constructor", "valueOf", "toString", "missing", "unsendable", "badWhy"];
+          const said = [];
+          const all = new Promise((done, fail) => {
+            worker.onerror = (e) => fail(new Error(e.message));
+            worker.onmessage = ({ data }) => {
+              // An error's third part, its `why`, is undefined here.
+              said.push(data.slice(0, 3));
+              if (data[0] === "ready") {
+                calls.forEach((name, i) => worker.postMessage([i, name, []]));
+                worker.postMessage([calls.length, "add", [1, 2]]);
+              }
+              if (said.length === calls.length + 2) done();
+            };
+          });
+          const late = new Promise((done) => setTimeout(done, 10000));
+          await Promise.race([all, late]);
+          worker.terminate();
+          return said.sort((a, b) => a[0] - b[0]);
+        }""",
+        script,
+    )
+    refused, unsent = "no such call", "the answer can't be sent"
+    assert [s for s in said if s != ["ready"]] == [
+        *([n, False, refused] for n in range(4)),
+        [4, False, unsent],
+        [5, False, unsent],
+        [6, True, 3],
+    ]
+    in_page = await page.evaluate(
+        """async () => {
+          const { serve } = await import("./worker.js");
+          let called = false, refused = null;
+          try { serve({ go: () => { called = true; } }); } catch (e) { refused = e.message; }
+          // Behind a call, in the order they were posted.
+          const seen = new Promise((done) =>
+            addEventListener("message", (e) => e.data === "last" && done()));
+          postMessage([1, "go", []]);
+          postMessage("last");
+          await seen;
+          return [refused, called];
+        }"""
+    )
+    assert in_page == ["serve() is for a worker of its own", False]
+
+
 async def in_a_group(page: Page, relay: RelayProcess) -> tuple[Supervised, Member, str]:
     """The supervised member and another, in one group."""
     main, other = Supervised(page, relay), Member(page, relay, "other")

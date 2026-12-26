@@ -8,6 +8,9 @@
 // Serves `exports`, the functions the page may call by name. Gives what the
 // module is to call when it ends by itself (its `onEnd`).
 export function serve(exports, scope = globalThis) {
+  // Only the page that made a dedicated worker can post to it. To a page's
+  // window, any site that has a reference to it can.
+  if (scope === globalThis.window) throw new Error("serve() is for a worker of its own");
   let over = false;
   const ended = (why, place) => {
     if (over) return;
@@ -31,13 +34,21 @@ export function serve(exports, scope = globalThis) {
     if (over) return;
     let said;
     try {
+      // Not what every object has, such as `constructor`.
+      if (!Object.hasOwn(exports, name)) throw new Error("no such call");
       said = [id, true, await exports[name](...args)];
     } catch (e) {
       if (trapped(e)) return ended("panicked");
       said = [id, false, String(e?.message ?? e), e?.why];
     }
     // An answer made while the module ended counts for nothing.
-    if (!over) scope.postMessage(said);
+    if (over) return;
+    try {
+      scope.postMessage(said);
+    } catch {
+      // It holds what no message can, such as a function.
+      scope.postMessage([id, false, "the answer can't be sent"]);
+    }
   });
   scope.postMessage(["ready"]);
   return ended;

@@ -244,6 +244,31 @@ assert.match(HELP.storage, /may be full, or the data may be damaged/);
   await ask(5, "add", [1, 2]);
   assert.deepEqual(said, [["ended", "panicked", undefined]], "said once, and nothing after it");
 }
+// Only what it was given can be called, and each call has an answer.
+{
+  const scope = new EventTarget(), said = [];
+  scope.postMessage = (m) => said.push(structuredClone(m));
+  serve({ unsendable: () => () => {}, add: (a, b) => a + b }, scope);
+  for (const name of ["constructor", "valueOf", "toString", "missing", "unsendable", "add"]) {
+    scope.dispatchEvent(new MessageEvent("message", { data: [name, name, [1, 2]] }));
+    await settled();
+  }
+  assert.deepEqual(said, [["ready"],
+    ...["constructor", "valueOf", "toString", "missing"].map((n) => [n, false, "no such call", undefined]),
+    ["unsendable", false, "the answer can't be sent"], ["add", true, 3]]);
+}
+// In a page, other sites could call.
+{
+  const scope = new EventTarget(), said = [];
+  scope.postMessage = (m) => said.push(m);
+  globalThis.window = scope;
+  try {
+    assert.throws(() => serve({}, scope), /for a worker of its own/);
+  } finally {
+    delete globalThis.window;
+  }
+  assert.deepEqual(said, []);
+}
 // A full stack or memory, by each engine's error for it, in a call and in a task.
 for (const [error, ends] of [
   [new WebAssembly.RuntimeError("unreachable"), true],
