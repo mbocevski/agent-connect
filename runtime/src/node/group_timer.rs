@@ -4,8 +4,9 @@
 //! the pending leaves' ([`crate::groups::check_leaves`]), this instance's
 //! own leave's timeout ([`crate::groups::leave_timeout`]), the
 //! succession's ([`crate::succession::check`]), the added instances that
-//! sent nothing ([`crate::silent`]) and this instance's own key
-//! ([`super::renewal`]).
+//! sent nothing ([`crate::silent`]), this instance's own key
+//! ([`super::renewal`]) and own changes nobody is seen to follow
+//! ([`super::unseen`]).
 //!
 //! The pass runs outside any transaction: each store call is its own short
 //! one, the keystore is asked outside them, and the relay's answer is never
@@ -36,9 +37,9 @@ use crate::store::{GroupRow, groups, kv, membership};
 /// relay that refused for now (`Backoff(base=1.0, cap=300.0)`).
 const BASE_SECS: f64 = 1.0;
 const CAP_SECS: f64 = 300.0;
-/// How long until a silent instance whose time is up is looked at again while
-/// the view isn't current.
-const SILENT_AGAIN_SECS: i64 = 60;
+/// How long until what may only be told on a current view (a silent instance,
+/// own changes nobody followed) is looked at again while the view isn't.
+pub(super) const AGAIN_SECS: i64 = 60;
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Wake the group timer once the transaction open on this thread
@@ -144,7 +145,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     let succession = self.transact(None, |t| super::succession::check(t, gid))?;
                     let silent = self.transact(None, |t| name_silent(t, gid))?;
                     let renewal = self.transact(None, |t| super::renewal::check(t, gid))?;
-                    Ok([leaves, timeout, succession, silent, renewal])
+                    let unseen = self.transact(None, |t| super::unseen::tell(t, gid))?;
+                    Ok([leaves, timeout, succession, silent, renewal, unseen])
                 });
             match checked {
                 Ok(due) => times.extend(due.into_iter().flatten().map(|at| at as f64)),
@@ -225,7 +227,7 @@ fn name_silent<T: Transport + 'static, M: Timer + 'static>(
     let now = t.now_secs();
     if !super::groups::GroupsHost::new(t).caught_up() {
         let next = t.stored(|tx| silent::next(tx, group_id))?;
-        return Ok(next.map(|at| at.max(now + SILENT_AGAIN_SECS)));
+        return Ok(next.map(|at| at.max(now + AGAIN_SECS)));
     }
     let (notices, next) = t.stored(|tx| silent::due(tx, group_id, now))?;
     for notice in notices {
@@ -549,7 +551,7 @@ pub(super) mod tests {
     }
 
     /// [`core_instance`]: its own client, and the group as it joined it.
-    fn core_member<T: Transport + 'static, M: Timer + 'static>(
+    pub(in crate::node) fn core_member<T: Transport + 'static, M: Timer + 'static>(
         node: &Node<T, M>,
         group: &str,
         id: &agentconnect_core::Identity,
@@ -742,7 +744,7 @@ pub(super) mod tests {
             .map_or_else(String::new, |g| g.status)
     }
 
-    fn told<T: Transport + 'static, M: Timer + 'static>(
+    pub(in crate::node) fn told<T: Transport + 'static, M: Timer + 'static>(
         node: &Node<T, M>,
         kind: &str,
     ) -> Vec<Vec<SqlValue>> {
@@ -945,7 +947,7 @@ pub(super) mod tests {
         assert_eq!(told(&node, silent::EVENT).len(), 0, "not caught up yet");
         // Its time isn't lost: overdue, it is looked at again soon.
         let again = node.transact(None, |t| name_silent(t, &group)).unwrap();
-        assert_eq!(again, Some(node.now_secs() + SILENT_AGAIN_SECS));
+        assert_eq!(again, Some(node.now_secs() + AGAIN_SECS));
         crate::receive::Dispatching::caught_up(&node, node.link.connections());
         for _ in 0..2 {
             node.group_timer_step(&mut revoke).await.unwrap();
@@ -1009,7 +1011,7 @@ pub(super) mod tests {
         assert_eq!(node.journal_pending().unwrap().len(), 1);
 
         let next = node.transact(None, |t| name_silent(t, &group)).unwrap();
-        assert_eq!(next, Some(now + SILENT_AGAIN_SECS), "looked at again");
+        assert_eq!(next, Some(now + AGAIN_SECS), "looked at again");
         assert_eq!(told(&node, silent::EVENT).len(), 0);
         crate::receive::Dispatching::replay_journal(&node)
             .await

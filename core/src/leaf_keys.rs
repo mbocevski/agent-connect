@@ -33,10 +33,30 @@ use crate::provider::{Provider, Store};
 
 /// How many leaves a request to come back may name: every one there is a key
 /// for, the current one included.
-pub(crate) const MAX_LEAVES: usize = 256;
+pub const MAX_LEAVES: usize = 256;
 
 /// How many old keys are kept at most, beside the current leaf's.
 const MAX_KEPT: usize = MAX_LEAVES - 1;
+
+/// This instance's own changes that the other members haven't been seen to
+/// follow ([`crate::Group::changes_unseen`]).
+///
+/// It says what isn't known, not that something is wrong: members that send
+/// nothing look the same as members that don't get the changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangesUnseen {
+    /// How many: own commits that the relay accepted and that gave this
+    /// instance a new leaf key. With [`MAX_LEAVES`] keys, at least so many.
+    pub count: usize,
+    /// When the first of them was merged here (unix seconds, by this
+    /// instance's clock).
+    pub since: u64,
+    /// The epoch that one made. It stays while the first stays unseen.
+    pub first_epoch: u64,
+    /// How many leaf keys this instance has for the group, the current one
+    /// and those of refused commits included.
+    pub leaf_keys: usize,
+}
 
 /// The first byte of the stored form.
 const FORM: u8 = 1;
@@ -178,9 +198,10 @@ struct Kept {
     /// The first epoch of this instance's view without the leaf: a member
     /// heard there or later isn't on a branch that has it.
     until: u64,
-    /// Whether the leaf was this instance's in its own view, not only the
-    /// new one of a commit that was dropped.
-    held: bool,
+    /// When this instance merged the own commit that replaced the leaf (unix
+    /// seconds, its own clock). `None` if the leaf never was this instance's
+    /// in its own view: the new one of a commit that was dropped.
+    replaced: Option<u64>,
 }
 
 /// The latest epoch in which one other instance sealed something.
@@ -204,13 +225,17 @@ impl KeptKeys {
     /// With more than [`MAX_KEPT`], the oldest leaf this instance held stays,
     /// since it is the last one the group was seen to have, and of the others
     /// the newest.
-    pub fn keep(&mut self, key: LeafKey, until: u64, held: bool) {
+    pub fn keep(&mut self, key: LeafKey, until: u64, replaced: Option<u64>) {
         if self.keys.iter().any(|k| k.key.hash == key.hash) {
             return;
         }
-        self.keys.push(Kept { key, until, held });
+        self.keys.push(Kept {
+            key,
+            until,
+            replaced,
+        });
         if self.keys.len() > MAX_KEPT {
-            let seen = self.keys.iter().position(|k| k.held);
+            let seen = self.keys.iter().position(|k| k.replaced.is_some());
             self.keys.remove(usize::from(seen == Some(0)));
         }
     }
@@ -281,6 +306,22 @@ impl KeptKeys {
         });
     }
 
+    /// The own commits that were merged here and that the group isn't seen to
+    /// have followed. One the relay refused isn't among them.
+    pub fn unseen(&self) -> Option<ChangesUnseen> {
+        let mut merged = self
+            .keys
+            .iter()
+            .filter_map(|k| Some((k.until, k.replaced?)));
+        let (first_epoch, since) = merged.next()?;
+        Some(ChangesUnseen {
+            count: 1 + merged.count(),
+            since,
+            first_epoch,
+            leaf_keys: self.keys.len() + 1,
+        })
+    }
+
     /// Whether nothing is kept.
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
@@ -299,7 +340,10 @@ impl KeptKeys {
             + self
                 .keys
                 .iter()
-                .map(|k| 32 + 8 + 1 + 4 + k.key.private.len())
+                .map(|k| {
+                    let replaced = k.replaced.map_or(0, |_| 8);
+                    32 + 8 + 1 + replaced + 4 + k.key.private.len()
+                })
                 .sum::<usize>()
             + self
                 .heard
@@ -321,7 +365,10 @@ impl KeptKeys {
         for k in &self.keys {
             out.extend(k.key.hash);
             out.extend(k.until.to_be_bytes());
-            out.push(u8::from(k.held));
+            out.push(u8::from(k.replaced.is_some()));
+            if let Some(at) = k.replaced {
+                out.extend(at.to_be_bytes());
+            }
             part(&mut out, &k.key.private)?;
         }
         out.extend(
@@ -347,16 +394,16 @@ impl KeptKeys {
         for _ in 0..r.u32()? {
             let hash = r.array()?;
             let until = r.u64()?;
-            let held = match r.array::<1>()? {
-                [0] => false,
-                [1] => true,
+            let replaced = match r.array::<1>()? {
+                [0] => None,
+                [1] => Some(r.u64()?),
                 _ => return Err(corrupt()),
             };
             let private = r.part()?.into();
             out.keys.push(Kept {
                 key: LeafKey { hash, private },
                 until,
-                held,
+                replaced,
             });
         }
         for _ in 0..r.u32()? {
@@ -439,7 +486,8 @@ mod tests {
         let held = first
             .iter()
             .copied()
-            .chain(std::iter::repeat_n(true, MAX_KEPT));
+            .chain(std::iter::repeat_n(true, MAX_KEPT))
+            .map(|held| held.then_some(7));
         for (n, held) in held.enumerate() {
             kept.keep(key(n), 1, held);
             assert_eq!(kept.keys.len(), (n + 1).min(MAX_KEPT));
@@ -464,8 +512,8 @@ mod tests {
     #[test]
     fn a_key_is_kept_once() {
         let mut kept = KeptKeys::default();
-        kept.keep(key(1), 3, true);
-        kept.keep(key(1), 9, false);
+        kept.keep(key(1), 3, Some(7));
+        kept.keep(key(1), 9, None);
         assert_eq!((kept.keys.len(), kept.keys[0].until), (1, 3));
     }
 
@@ -474,7 +522,7 @@ mod tests {
         let b = member(1, "b");
         let mut kept = KeptKeys::default();
         assert!(!kept.hear(&b, 9), "nothing is kept");
-        kept.keep(key(1), 3, true);
+        kept.keep(key(1), 3, Some(7));
         assert!(!kept.hear(&b, 2));
         assert!(kept.hear(&b, 3));
         assert!(!kept.hear(&b, 3));
@@ -493,7 +541,7 @@ mod tests {
             member(3, "d"),
         ];
         let mut kept = KeptKeys::default();
-        kept.keep(key(1), 3, true);
+        kept.keep(key(1), 3, Some(7));
         kept.hear(&members[1], 3);
         kept.erase_followed(&members[0], &members, 2);
         assert_eq!((kept.keys.len(), kept.heard.len()), (1, 1));
@@ -504,10 +552,42 @@ mod tests {
         assert_eq!((kept.keys.len(), kept.heard.len()), (1, 0));
     }
 
+    #[test]
+    fn only_own_merged_changes_are_counted_and_dated() {
+        let unseen = |kept: &KeptKeys| {
+            let u = kept.unseen()?;
+            Some((u.count, u.since, u.first_epoch, u.leaf_keys))
+        };
+        let mut kept = KeptKeys::default();
+        assert_eq!(unseen(&kept), None);
+        kept.keep(key(1), 3, None);
+        assert_eq!(unseen(&kept), None, "a refused commit is none");
+        kept.keep(key(2), 4, Some(50));
+        kept.keep(key(3), 5, None);
+        kept.keep(key(4), 6, Some(70));
+        assert_eq!(unseen(&kept), Some((2, 50, 4, 5)));
+        // The first is followed: the date is the next one's.
+        let members = [member(0, "a"), member(1, "b")];
+        kept.hear(&members[1], 5);
+        kept.erase_followed(&members[0], &members, 2);
+        assert_eq!(unseen(&kept), Some((1, 70, 6, 2)));
+    }
+
+    #[test]
+    fn at_the_limit_the_first_change_keeps_its_date() {
+        let mut kept = KeptKeys::default();
+        for n in 0..MAX_KEPT + 5 {
+            kept.keep(key(n), n as u64 + 1, Some(n as u64 + 100));
+        }
+        let unseen = kept.unseen().unwrap();
+        assert_eq!((unseen.since, unseen.first_epoch), (100, 1));
+        assert_eq!((unseen.count, unseen.leaf_keys), (MAX_KEPT, MAX_LEAVES));
+    }
+
     fn sample() -> KeptKeys {
         let mut kept = KeptKeys::default();
-        kept.keep(key(1), 3, true);
-        kept.keep(key(2), 4, false);
+        kept.keep(key(1), 3, Some(1_700_000_000));
+        kept.keep(key(2), 4, None);
         kept.hear(&member(1, "b"), 3);
         kept.hear(&member(2, "identity-c"), 5);
         kept
@@ -519,7 +599,7 @@ mod tests {
         assert_eq!(raw.len(), raw.capacity());
         let read = KeptKeys::from_bytes(&raw).unwrap();
         assert_eq!(*read.to_bytes().unwrap(), *raw);
-        let of = |k: &Kept| (k.key.hash, k.key.private.to_vec(), k.until, k.held);
+        let of = |k: &Kept| (k.key.hash, k.key.private.to_vec(), k.until, k.replaced);
         assert_eq!(
             read.keys.iter().map(of).collect::<Vec<_>>(),
             sample().keys.iter().map(of).collect::<Vec<_>>()
@@ -556,7 +636,7 @@ mod tests {
             bytes
         };
         fails(&changed(0, FORM + 1));
-        // The first key's `held`, after the form, the count, hash and epoch.
+        // Whether the first leaf was held, after the form, the count, hash and epoch.
         fails(&changed(1 + 4 + 32 + 8, 2));
         // The last byte is the end of an identity: no longer UTF-8.
         fails(&changed(raw.len() - 1, 0xff));

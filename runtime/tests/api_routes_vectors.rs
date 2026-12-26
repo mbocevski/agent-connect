@@ -340,6 +340,21 @@ fn unkey(payload: &mut Json) {
     }
 }
 
+/// `changes_unseen` is newer than the recorded views of a group: it is
+/// checked here, and taken out before the comparison. These nodes keep no old
+/// leaf keys, so nothing is counted.
+fn without_unseen(payload: &mut Json, case: &Value, label: &str) {
+    let viewed = case["name"].as_str().unwrap().starts_with("group_info/");
+    if let Json::Object(fields) = payload
+        && viewed
+        && fields.iter().any(|(k, _)| k == "group_id")
+    {
+        let at = fields.iter().position(|(k, _)| k == "changes_unseen");
+        let (_, unseen) = fields.remove(at.unwrap_or_else(|| panic!("{label}")));
+        assert_eq!(unseen, Json::Null, "{label}");
+    }
+}
+
 /// Every case of every file, against the node.
 #[tokio::test]
 async fn the_node_answers_each_bound_route_as_the_python_does() {
@@ -353,6 +368,7 @@ async fn the_node_answers_each_bound_route_as_the_python_does() {
             let mut got = answer(&router, case, &head_text(case, &tokens)).await;
             undraw(&mut got.payload, case, &label);
             unkey(&mut got.payload);
+            without_unseen(&mut got.payload, case, &label);
             let body = pyjson::dumps(&got.payload);
             match case["kind"].as_str().unwrap() {
                 "same" => {

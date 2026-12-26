@@ -26,6 +26,7 @@ use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
 use crate::store::{groups, kv, members, membership};
 use crate::trust::identity_fingerprint;
+use agentconnect_core::ChangesUnseen;
 use agentconnect_core::group::MemberInfo;
 use std::time::Duration;
 
@@ -231,6 +232,8 @@ pub(in crate::node) struct CoreView {
     /// With `succession` on, the instances because of which a succession
     /// commit carries its votes readable for the relay (SPEC 9.2).
     pub unsealed_by: Option<Json>,
+    /// The own changes the others haven't been seen to follow.
+    pub unseen: Option<ChangesUnseen>,
 }
 
 /// `None` while the group's row is behind the core.
@@ -249,13 +252,14 @@ pub(in crate::node) fn core_view<T: Transport + 'static, M: Timer + 'static>(
         Json::Array(shown.collect())
     };
     GroupsHost::new(t)
-        .active_or_applying(group_id, |g, _| {
+        .active_or_applying(group_id, |g, client| {
             Ok(CoreView {
                 pending_leaves: named(g.pending_leaves()?),
                 unsealed_by: match g.policy()?.succession {
                     Some(_) => Some(named(g.members_without_sealed_votes()?)),
                     None => None,
                 },
+                unseen: g.changes_unseen(client)?,
             })
         })
         .map_err(|e| corrupt(&format!("{e:?}")))
@@ -460,6 +464,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             CoreView {
                 pending_leaves: Json::Array(Vec::new()),
                 unsealed_by: None,
+                unseen: None,
             }
         };
         let own_key = crate::node::renewal::details(t, group_id).map_err(|f| corrupt(&f.reason))?;
@@ -500,6 +505,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("leaving".into(), leaving),
             ("mismatch_leave".into(), mismatch_leave),
             ("own_key".into(), own_key),
+            (
+                "changes_unseen".into(),
+                crate::node::unseen::view(core.unseen),
+            ),
             ("policy_summary".into(), summary),
             ("floor".into(), floor),
             ("pending_leaves".into(), core.pending_leaves),

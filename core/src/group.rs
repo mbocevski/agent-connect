@@ -32,7 +32,7 @@ use crate::journal::{
     self, JournalEntry, Journaled, Refusal, RefusedJoin, Stored, Tx, WELCOME_SCOPE, keeps_state,
 };
 use crate::knock::{KNOCK_FUTURE_SECS, Knock, KnockExpectation, KnockSecret, VerifiedKnock};
-use crate::leaf_keys::{self, KeptKeys};
+use crate::leaf_keys::{self, ChangesUnseen, KeptKeys};
 use crate::ledger::{LEDGER_GRACE_SECS, ReplayLedger, remember_once};
 use crate::mls::{
     CS, CommitAad, EXT_SEALED_VOTES, GroupContextInfo, InstanceSigner, KEM_CIPHERTEXT_LEN,
@@ -434,9 +434,10 @@ impl<S: Store> Client<S> {
             .build()
     }
 
-    /// Switches the keeping of old leaf keys. **Tests only.**
-    #[cfg(test)]
-    pub(crate) fn keep_leaf_keys_for_testing(&mut self, on: bool) {
+    /// Switches the keeping of old leaf keys. **Tests only**: only with the
+    /// `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn keep_leaf_keys_for_testing(&mut self, on: bool) {
         self.keeps_leaf_keys = on;
     }
 
@@ -2857,6 +2858,18 @@ impl Group {
         Ok(self.leaf_keys(client)?.map(|k| k.hash).collect())
     }
 
+    /// This instance's own changes that the others haven't been seen to
+    /// follow: too few of them have sent anything since. `None` if there is
+    /// none, and also while this client keeps no old leaf keys, which it
+    /// counts them by.
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn changes_unseen<S: Store>(&self, client: &Client<S>) -> Result<Option<ChangesUnseen>> {
+        Ok(self.kept_leaf_keys(client)?.and_then(|k| k.unseen()))
+    }
+
     /// Opens an HPKE box sealed to one of the leaves of
     /// [`Group::leaf_key_hashes`], whichever it is.
     ///
@@ -2915,7 +2928,7 @@ impl Group {
     fn keep_pending_leaf_key(&self, kept: &mut KeptKeys) -> Result<()> {
         let staged = self.mls.pending_commit().ok_or(Error::NoPendingCommit)?;
         if let Some(key) = leaf_keys::of_commit(staged)? {
-            kept.keep(key, self.epoch() + 1, false);
+            kept.keep(key, self.epoch() + 1, None);
         }
         Ok(())
     }
@@ -4206,7 +4219,7 @@ impl Group {
         self.after_merge(client, &previous, &inspection)?;
         let mut kept = self.kept_leaf_keys(client)?;
         if let (Some(kept), Some(key)) = (&mut kept, replaced) {
-            kept.keep(key, self.epoch(), true);
+            kept.keep(key, self.epoch(), Some(client.now()));
         }
         self.settle_leaf_keys(client, kept)?;
         OwnCommits {

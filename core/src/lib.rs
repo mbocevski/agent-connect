@@ -83,6 +83,7 @@ pub use identity::{Identity, Instance, InstanceCert};
 pub use invite::{Invite, InviteLink, InviteMeta, InviteSecret};
 pub use join::JoinRequest;
 pub use journal::{JournalEntry, Journaled, RefusedJoin};
+pub use leaf_keys::{ChangesUnseen, MAX_LEAVES};
 pub use mls::{EXT_GROUP_META, EXT_GROUP_POLICY, EXT_INSTANCE_CERT, HPKE_PUBLIC_KEY_LEN};
 pub use policy::{GroupMeta, GroupPolicy};
 pub use provider::{DbKey, MemoryStore, Store};
