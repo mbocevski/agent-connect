@@ -81,25 +81,40 @@ def _required(shape: Any) -> Any:
     return {k: _filled(s) for k, s in (shape or {}).items() if not k.endswith("?")}
 
 
+@pytest.mark.parametrize("fields", ["every field", "the required fields"])
 async def test_no_route_of_a_started_node_finds_its_port_empty(
-    data: Path, rng: random.Random
+    data: Path, rng: random.Random, fields: str
 ) -> None:
+    body_of = _filled if fields == "every field" else _required
     node = _open(data, rng)
     node.start(deliveries=True)
     node.serve()
     empty: dict[str, Any] = {}
+
+    async def new_group() -> str:
+        _, made = await _ask(data, "POST", "/v0/groups", {"name": "g"})
+        return str(made["group_id"])
+
     try:
+        # Making a group is what takes the time here, so one is used until a
+        # call that succeeds may have left or changed it.
+        gid = await new_group()
+        used = False
         for route in _routes():
-            for body in (_filled(route["request"] or {}), _required(route["request"])):
-                # A group of its own for each call: one may leave it.
-                _, made = await _ask(data, "POST", "/v0/groups", {"name": "g"})
-                path = route["path"].replace("{gid}", made["group_id"])
-                path = path.replace("{identity}", node.me)
-                path = re.sub(r"\{\w+\}", "x", path)
-                sent = None if route["method"] == "GET" else body
-                status, answer = await _ask(data, route["method"], path, sent)
-                if status == 501 or answer.get("code") == "not_ported":
-                    empty[f"{route['method']} {route['path']}"] = answer
+            path = route["path"]
+            takes_group = "{gid}" in path
+            if takes_group:
+                if used:
+                    gid, used = await new_group(), False
+                path = path.replace("{gid}", gid)
+            path = path.replace("{identity}", node.me)
+            path = re.sub(r"\{\w+\}", "x", path)
+            sent = None if route["method"] == "GET" else body_of(route["request"] or {})
+            status, answer = await _ask(data, route["method"], path, sent)
+            if takes_group and route["method"] != "GET" and status < 300:
+                used = True
+            if status == 501 or answer.get("code") == "not_ported":
+                empty[f"{route['method']} {route['path']}"] = answer
     finally:
         await node.stop()
     assert empty == {}

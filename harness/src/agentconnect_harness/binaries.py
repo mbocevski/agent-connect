@@ -98,13 +98,20 @@ def build(*packages: str) -> None:
 
 
 def binary(name: str) -> Path:
-    """The binary ``name``, built first if it is missing or older than its
-    sources."""
+    """The binary ``name``, which must be built and not older than its sources.
+
+    Tests ask for it, so it is not built here: a cargo build runs far past a
+    test's time limit, and the test would end saying nothing about why."""
     path = target_dir() / "debug" / name
     sources = [REPO / d / "src" for d in BINARIES[name]]
-    if not path.exists() or _built_at(path) < _newest(sources):
-        build(name)
-    return path
+    if not path.exists():
+        problem = "is missing"
+    elif _built_at(path) < _newest(sources):
+        problem = "is older than its sources"
+    else:
+        return path
+    msg = f"{path} {problem}: run `just build-relay-dev`, then the tests again"
+    raise RuntimeError(msg)
 
 
 def main() -> int:

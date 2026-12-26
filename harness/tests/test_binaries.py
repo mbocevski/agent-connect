@@ -97,8 +97,9 @@ def test_a_checkouts_own_target_is_used_as_it_is(tmp_path: Path) -> None:
 def test_binaries_are_built_where_they_are_looked_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``binary`` builds into ``target_dir`` when the binary is missing or
-    older than its sources, and returns the path it built."""
+    """``build`` builds into ``target_dir``; ``binary`` returns the path there,
+    and never builds: a missing or outdated one is an error that says what to
+    run."""
     monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "shared"))
     built: list[dict[str, Any]] = []
 
@@ -109,20 +110,21 @@ def test_binaries_are_built_where_they_are_looked_for(
         path.write_text("")
 
     monkeypatch.setattr(binaries.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="is missing: run `just build-relay-dev`"):
+        binaries.binary("agentconnect-relay")
+    assert built == []
+    binaries.build("agentconnect-relay")
     path = binaries.binary("agentconnect-relay")
     assert path == binaries.target_dir() / "debug" / "agentconnect-relay"
     assert built[0]["args"][-2:] == ["-p", "agentconnect-relay"]
     assert built[0]["env"]["CARGO_TARGET_DIR"] == str(binaries.target_dir())
     assert built[0]["cwd"] == binaries.REPO
-    # Newer than its sources: not built again.
-    os.utime(path, (2**31, 2**31))
-    binaries.binary("agentconnect-relay")
-    assert len(built) == 1
-    # Older than them, and so is the note of the last build: built again.
+    # Older than its sources, and so is the note of the last build.
     os.utime(path, (0, 0))
     os.utime(path.with_name(f"{path.name}.built"), (0, 0))
-    binaries.binary("agentconnect-relay")
-    assert len(built) == 2
+    with pytest.raises(RuntimeError, match="older than its sources: run `just build-relay-dev`"):
+        binaries.binary("agentconnect-relay")
+    assert len(built) == 1
     assert binaries.main() == 0
     assert str(binaries.target_dir() / "debug") in capsys.readouterr().out
     assert built[-1]["args"][-4:] == [
@@ -159,28 +161,32 @@ def _source_and_fake_cargo(
     return source, built
 
 
-def test_a_newer_source_cargo_has_nothing_to_build_for_is_asked_about_once(
+def test_a_newer_source_cargo_has_nothing_to_build_for_is_settled_by_a_build(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     source, built = _source_and_fake_cargo(monkeypatch, tmp_path)
+    binaries.build("agentconnect-relay")
     path = binaries.binary("agentconnect-relay")
     # As after a switch of branches: a source newer than the last build.
     stamp = path.with_name(f"{path.name}.built")
     os.utime(stamp, (1_100_000_000, 1_100_000_000))
     os.utime(source, (1_200_000_000, 1_200_000_000))
-    for _ in range(3):
+    with pytest.raises(RuntimeError, match="older than its sources"):
         binaries.binary("agentconnect-relay")
+    # Cargo leaves the binary as it is, but the build is noted.
+    binaries.build("agentconnect-relay")
+    assert binaries.binary("agentconnect-relay") == path
     assert len(built) == 2
-    # A change made after that build still rebuilds.
+    # A change made after that build is still seen.
     os.utime(source, (2**31, 2**31))
-    binaries.binary("agentconnect-relay")
-    assert len(built) == 3
+    with pytest.raises(RuntimeError, match="older than its sources"):
+        binaries.binary("agentconnect-relay")
 
 
 def test_a_change_made_while_cargo_builds_is_not_missed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    source, built = _source_and_fake_cargo(monkeypatch, tmp_path)
+    source, _ = _source_and_fake_cargo(monkeypatch, tmp_path)
     cargo = binaries.subprocess.run
 
     def edited_meanwhile(args: list[str], **kwargs: Any) -> None:
@@ -191,9 +197,9 @@ def test_a_change_made_while_cargo_builds_is_not_missed(
         os.utime(source, (later, later))
 
     monkeypatch.setattr(binaries.subprocess, "run", edited_meanwhile)
-    binaries.binary("agentconnect-relay")
-    binaries.binary("agentconnect-relay")
-    assert len(built) == 2
+    binaries.build("agentconnect-relay")
+    with pytest.raises(RuntimeError, match="older than its sources"):
+        binaries.binary("agentconnect-relay")
 
 
 def test_a_failed_build_leaves_no_note_of_it(
@@ -206,5 +212,5 @@ def test_a_failed_build_leaves_no_note_of_it(
 
     monkeypatch.setattr(binaries.subprocess, "run", fails)
     with pytest.raises(subprocess.CalledProcessError):
-        binaries.binary("agentconnect-relay")
+        binaries.build("agentconnect-relay")
     assert list((tmp_path / "target" / "debug").iterdir()) == []

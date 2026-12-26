@@ -566,9 +566,9 @@ scenarios are in `harness/tests/`.
 
 - **Real relay, in-process daemons.** The relay is the real binary,
   built once per session (`just build-relay-dev`, which `test-py` and the
-  coverage run invoke first; the fixture rebuilds only if the binary is
-  missing or older than `relay/src` and `core/src`; `AC_RELAY_BIN` points at
-  a prebuilt one). With a cargo target directory shared between checkouts
+  coverage run invoke first; the fixtures never build it, and fail with that
+  command if the binary is missing or older than `relay/src` and `core/src`;
+  `AC_RELAY_BIN` points at a prebuilt one). With a cargo target directory shared between checkouts
   (`CARGO_TARGET_DIR`), the relay and the directory are built in this
   checkout's own directory under it, `harness/<checkout>`: cargo names the
   workspace's artifacts without the checkout's path and reuses one whose
