@@ -342,6 +342,13 @@ impl<S: Storage> Attempts for Store<S> {
 /// the processing journal holds (`REPLAY_JOURNAL`).
 pub const REPLAY_JOURNAL: &str = "_replay_journal";
 
+/// A frame of the node's own: finish what the journal holds of one group, whose
+/// entries were set aside for a database that failed.
+pub(crate) const REPLAY_GROUP: &str = "_replay_group";
+
+/// The same for the joins the core refused.
+pub(crate) const REPLAY_REFUSED: &str = "_replay_refused";
+
 /// What failing a frame's message alone needs from the runtime: the calls
 /// `Engine._fail_frame` makes.
 pub trait FrameFailing: Sync {

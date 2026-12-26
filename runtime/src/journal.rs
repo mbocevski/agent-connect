@@ -227,6 +227,13 @@ pub trait Journal {
     /// it went (`_fail_entry`).
     fn fail_entry<'a>(&'a self, entry: &'a Self::Entry, cause: Cause) -> BoxFuture<'a, bool>;
 
+    /// `entry` failed with `failure` and stays. Whether the replay goes on
+    /// without it, instead of stopping there.
+    fn set_aside(&self, entry: &Self::Entry, failure: &Failure) -> bool;
+
+    /// Whether `entry` is passed over, for one before it that was set aside.
+    fn passes_over(&self, entry: &Self::Entry) -> bool;
+
     /// The last resort when even that can't be recorded: the entry is
     /// settled bare ([`fail_entry_bare`]); whether it went.
     fn fail_entry_bare<'a>(&'a self, entry: &'a Self::Entry) -> BoxFuture<'a, bool>;
@@ -239,6 +246,8 @@ pub trait Journal {
 /// gives back the handling it counted, as the worker does for a live
 /// frame: such an entry, a Welcome waiting for its port, never runs out of
 /// handlings however many times it is replayed, whoever calls the replay.
+/// The runtime may set such an entry aside instead ([`Journal::set_aside`]),
+/// and the replay goes on with the others.
 ///
 /// # Errors
 ///
@@ -249,6 +258,9 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
 ) -> Result<(), (Failure, Option<J::Entry>)> {
     let entries = journal.pending().map_err(|f| (f, None))?;
     for entry in entries {
+        if journal.passes_over(&entry) {
+            continue;
+        }
         let key = journal.key(&entry);
         if counter.count(Some(&key)) > MAX_ENTRY_ATTEMPTS {
             // Its handlings never finished: it fails alone, unreplayed;
@@ -276,6 +288,9 @@ pub async fn replay<J: Journal, A: Attempts, C: Clock>(
                 // entry is never counted.
                 if matches!(failure.kind, Kind::WaitsUnbounded | Kind::NotServed) {
                     counter.uncount(Some(&key));
+                }
+                if journal.set_aside(&entry, &failure) {
+                    continue;
                 }
                 let failure = if welcome && failure.kind == Kind::Fails {
                     Failure {

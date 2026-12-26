@@ -1207,7 +1207,10 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
                 link.draining = false;
                 return Route::Engine(json!({"t": CAUGHT_UP, "connection": link.connections}));
             }
-            Some(CAUGHT_UP) => return Route::Dropped, // never the relay's
+            // Never the relay's.
+            Some(CAUGHT_UP | crate::inbound::REPLAY_GROUP | crate::inbound::REPLAY_REFUSED) => {
+                return Route::Dropped;
+            }
             Some("accepted" | "error") => {
                 let msg_id = frame
                     .get("msg_id")

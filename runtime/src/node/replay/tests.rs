@@ -2,7 +2,7 @@ use agentconnect_core::{ApplicationMessage, Event, MemberInfo};
 use serde_json::json;
 
 use super::*;
-use crate::inbound::{Cause, FrameFailing};
+use crate::inbound::FrameFailing;
 use crate::node::test_support::node;
 
 fn application(group_id: &[u8]) -> JournalEntry {
@@ -76,7 +76,7 @@ async fn a_knocks_welcome_entry_waits_for_the_knocker() {
         knock_id: "k".into(),
         sender: "s".into(),
     };
-    let waits = Journal::finish(&node, &entry, step).await.unwrap_err();
+    let waits = node.finish_entry(&entry, step).await.unwrap_err();
     assert_eq!(waits.kind, Kind::NotServed);
     assert_eq!(waits.reason, "unstarted:knocker");
     let step = Step::Welcome {
@@ -84,7 +84,7 @@ async fn a_knocks_welcome_entry_waits_for_the_knocker() {
         invite_id: "inv".into(),
         sender: "s".into(),
     };
-    Journal::finish(&node, &entry, step).await.unwrap();
+    node.finish_entry(&entry, step).await.unwrap();
 }
 
 /// A replayed join as the knocker is given it: the envelope, the knock,
@@ -185,7 +185,7 @@ async fn a_knocks_welcome_entry_is_finished_by_the_knocker() {
         knock_id: "k-1".into(),
         sender: "OwnerMailbox".into(),
     };
-    Journal::finish(&node, &entry, step).await.unwrap();
+    node.finish_entry(&entry, step).await.unwrap();
     assert_eq!(
         *knocker.0.lock().unwrap(),
         [(env, "k-1".to_owned(), gid, "OwnerMailbox".to_owned())]
@@ -301,7 +301,7 @@ async fn the_replays_failures_are_the_workers() {
         group_id: None,
         reason: "ValueError".into(),
     };
-    assert!(Journal::fail_entry(&node, &entry, Cause::Failed(failed)).await);
+    assert!(node.fail_entry(&entry, &failed));
     let state =
         crate::node::test_support::query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-f'");
     assert_eq!(state, [[crate::platform::SqlValue::Text("failed".into())]]);
@@ -313,7 +313,7 @@ async fn the_replays_failures_are_the_workers() {
         .into_bytes(),
         ..entry.clone()
     };
-    assert!(Journal::fail_entry_bare(&node, &other).await);
+    assert!(journal::fail_entry_bare(&node, &other).await);
     let state =
         crate::node::test_support::query(&node, "SELECT state FROM inbox WHERE msg_id = 'm-g'");
     assert_eq!(state, [[crate::platform::SqlValue::Text("failed".into())]]);

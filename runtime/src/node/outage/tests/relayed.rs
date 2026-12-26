@@ -132,6 +132,13 @@ impl Relayed {
         let to = |(id, _): &&(String, String)| is_welcome(frame) && id == msg_id_of(frame);
         let to = self.welcomes.iter().find(to);
         let group = to.map(|(_, group)| group.as_str()).or(named);
+        // The replay takes the entries of every group in one frame.
+        *crate::node::lock(&self.w.node.outage.damaged_entries) = self
+            .damaged
+            .iter()
+            .map(|id| (id.clone(), true))
+            .chain(self.unreadable.clone())
+            .collect();
         let databases = self.w.node.databases().unwrap();
         if let Some(after) = self.one_read.take() {
             let faults = databases.store().faults();
@@ -1435,6 +1442,191 @@ fn a_message_the_replay_finishes_waits_no_longer() {
     assert_eq!(r.told("application_gap"), 0);
 }
 
+/// The node stopped between the core's part of a step and its own, in two
+/// groups, and the database fails for the rows of the first one after it
+/// starts again. The other group's step is finished at once and its messages go
+/// on. Nothing of the first one is acked meanwhile, and once its rows can be
+/// read everything is there, in order.
+#[test]
+fn a_step_that_fails_after_a_restart_holds_up_only_its_group() {
+    let mut r = Relayed::new();
+    let (mut bad, mut good) = (r.w.another_group(), r.w.another_group());
+    let (b1, g1) = (
+        r.w.message_in(&mut bad, "b-1"),
+        r.w.message_in(&mut good, "g-1"),
+    );
+    let (b2, g2) = (
+        r.w.message_in(&mut bad, "b-2"),
+        r.w.message_in(&mut good, "g-2"),
+    );
+    let (theirs, ours) = (ids(&[&b1, &b2]), ids(&[&g1, &g2]));
+    // The core opened both, and the node couldn't record them.
+    r.fails = Fails::Writes;
+    r.send(b1);
+    r.send(g1);
+    while r.deliver() {}
+    assert!(r.recorded(&good).is_empty(), "not recorded yet");
+    r.fails = Fails::Nothing;
+    r.damaged.insert(b64(bad.group_id()));
+    let before = r.w.timer.now();
+    r.restart();
+    assert!(
+        r.w.timer.now() < before + Duration::from_secs(1),
+        "the start waits for nothing"
+    );
+    r.has_all(&good, &ours[..1], "at once");
+    r.send(b2);
+    r.send(g2);
+    r.settle_for(20);
+    r.has_all(&good, &ours, "while the other one fails");
+    assert_eq!(r.recorded(&bad), [""; 0]);
+    assert_eq!(r.queued.len(), 2, "neither is acked");
+    assert!(!r.is_caught_up());
+    r.damaged.clear();
+    r.settle(120, "healed");
+    r.has_all(&bad, &theirs, "in order");
+    assert!(r.is_caught_up());
+}
+
+/// A message that the core opened can't be recorded for good, and the human
+/// rejoins the group: the Welcome passes it after enough tries. Nothing is lost
+/// by that, so nothing is told; what the group sends after it waits, and all is
+/// recorded in order once the database works.
+#[test]
+fn a_rejoin_passes_a_step_that_fails_for_good() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    let removal = r.removal(&mut group, "c-0");
+    let welcome = r.joins(&mut group, "w-1", true);
+    let new = r.w.message_in(&mut group, "m-new");
+    let sent = ids(&[&old, &new]);
+    r.fails = Fails::Writes;
+    r.send(old);
+    while r.deliver() {}
+    r.fails = Fails::Nothing;
+    r.unreadable = Some((b64(group.group_id()), false));
+    r.restart();
+    for frame in [removal, welcome, new] {
+        r.send(frame);
+    }
+    r.settle_for(900);
+    assert_eq!(r.status(&group).as_deref(), Some("active"));
+    let recorded = r.recorded(&group);
+    assert!(!sent.iter().any(|id| recorded.contains(id)), "{recorded:?}");
+    r.unreadable = None;
+    r.settle(600, "healed");
+    r.has_all(&group, &sent, "healed");
+    assert_eq!(r.told("application_gap"), 0);
+    r.is_up_to_date(&group, "healed");
+}
+
+/// Two steps of one group are left, and one read fails in the replay, whichever
+/// it is: the second step is never finished before the first.
+#[test]
+fn the_steps_of_a_group_keep_their_order() {
+    let mut failed = 0;
+    for after in 0..40 {
+        let what = format!("after {after} reads");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        let frames = ["m-1", "m-2"].map(|id| r.w.message_in(&mut group, id));
+        let sent = ids(&[&frames[0], &frames[1]]);
+        for frame in frames {
+            r.fails = Fails::Writes;
+            r.send(frame);
+            while r.deliver() {}
+            // Nothing keeps the second from the core.
+            *r.w.node.outage.state() = State::default();
+        }
+        assert_eq!(r.w.node.journal_pending().unwrap().len(), 2, "{what}");
+        r.fails = Fails::Nothing;
+        r.one_read = Some(after);
+        r.restart();
+        let recorded = r.recorded(&group);
+        assert!(sent.starts_with(&recorded), "{what}: {recorded:?}");
+        failed += u32::from(recorded.len() < 2);
+        r.settle(300, &what);
+        r.has_all(&group, &sent, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+    }
+    assert!((1..40).contains(&failed), "{failed}");
+}
+
+/// The relay has no copy left of a message whose step is unfinished, and one
+/// read fails in the replay, whichever it is: what the group sends next isn't
+/// recorded, or acked, before it.
+#[test]
+fn a_new_message_waits_for_an_unfinished_step() {
+    let mut failed = 0;
+    for after in 0..20 {
+        let what = format!("after {after} reads");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        let frames = ["m-1", "m-2"].map(|id| r.w.message_in(&mut group, id));
+        let sent = ids(&[&frames[0], &frames[1]]);
+        let [old, new] = frames;
+        r.fails = Fails::Writes;
+        r.send(old);
+        while r.deliver() {}
+        r.queued.clear();
+        r.fails = Fails::Nothing;
+        r.one_read = Some(after);
+        r.restart();
+        let waits = r.recorded(&group).is_empty();
+        failed += u32::from(waits);
+        r.send(new);
+        while r.deliver() {}
+        assert_eq!(r.queued.len(), usize::from(waits), "{what}: acked");
+        r.settle(300, &what);
+        r.has_all(&group, &sent, &what);
+    }
+    assert!((1..20).contains(&failed), "{failed}");
+}
+
+/// A Welcome that only the node still has waits behind a message. That one
+/// gets as far as the core, and the node reconnects: its replay fails, and
+/// still goes before the Welcome.
+#[test]
+fn the_replay_goes_before_a_welcome_that_waits() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    let sent = ids(&[&old, &welcome]);
+    r.fails = Fails::Core;
+    r.send(old);
+    r.send(welcome);
+    while r.deliver() {}
+    r.fails = Fails::Writes;
+    (0..5).for_each(|_| r.second());
+    assert_eq!(r.w.node.journal_pending().unwrap().len(), 1);
+    r.queued.clear();
+    r.fails = Fails::Nothing;
+    r.unreadable = Some((b64(group.group_id()), true));
+    r.connect();
+    r.settle_for(5);
+    r.unreadable = Some((b64(group.group_id()), false));
+    r.settle_for(5);
+    assert_eq!(r.recorded(&group), [""; 0], "the Welcome waits");
+    r.unreadable = None;
+    r.settle(120, "healed");
+    assert_eq!(r.recorded(&group), sent);
+}
+
+/// The replay's own frames are the node's alone: the relay can't send one.
+#[test]
+fn the_relay_cant_ask_for_a_groups_replay() {
+    let r = Relayed::new();
+    for t in [crate::inbound::REPLAY_GROUP, crate::inbound::REPLAY_REFUSED] {
+        let raw = json!({"t": t, "group_id": r.w.group()}).to_string();
+        assert_eq!(r.w.node.link.receives_for_test(&raw), None, "{t}");
+    }
+}
+
 /// A message of the group failed many times, and could be handled now. The
 /// Welcome that comes then doesn't pass it on account of its last failure.
 #[test]
@@ -1735,6 +1927,39 @@ fn a_message_without_room_that_is_passed_is_told_of() {
     r.has_all(&group, &[], "joined");
     assert!(!r.recorded(&group).contains(&lost[0]), "it is lost");
     assert_eq!(r.told("application_gap"), 1);
+}
+
+/// A Welcome passed a message, and the join it made is finished only by a
+/// replay that failed first and so took the message's place in the line. The
+/// message is lost and told of all the same: the group doesn't wait for it any
+/// more, however long it would still fail.
+#[test]
+fn a_join_finished_by_a_later_replay_forgets_the_message_it_passed() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.stuck = Some("m-1");
+    r.fails = Fails::Writes;
+    r.send(old);
+    r.send(welcome);
+    r.settle_for(200);
+    assert_eq!(r.w.node.journal_pending().unwrap().len(), 1, "it joined");
+    r.fails = Fails::Nothing;
+    r.unreadable = Some((b64(group.group_id()), true));
+    r.connect();
+    r.send(new);
+    r.settle_for(3);
+    assert_eq!(r.recorded(&group), [""; 0], "the join isn't recorded");
+    r.unreadable = None;
+    r.settle(200, "the join is finished");
+    r.has_all(&group, &sent, "after the join");
+    assert_eq!(r.told("application_gap"), 1);
+    assert!(r.is_caught_up());
 }
 
 /// What the random test knows of one group.

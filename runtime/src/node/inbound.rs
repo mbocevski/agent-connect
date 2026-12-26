@@ -670,7 +670,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
                 return Err(failure);
             }
             let dispatched = match self.loss_can_be_told(frame) {
-                Ok(()) => receive::dispatch_frame(self, frame).await,
+                Ok(()) => match frame.get("t").and_then(Value::as_str) {
+                    // Only the node itself makes these: the link passes on no
+                    // frame of the relay's with such a name.
+                    Some(crate::inbound::REPLAY_GROUP) => {
+                        let group = frame["group_id"].as_str().unwrap_or_default();
+                        self.replay_group(group).await
+                    }
+                    Some(crate::inbound::REPLAY_REFUSED) => self.finish_refused_joins(),
+                    _ => receive::dispatch_frame(self, frame).await,
+                },
                 Err(failure) => Err(failure),
             };
             let dispatched = dispatched.map_err(|failure| self.judged(outages, failure));

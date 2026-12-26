@@ -81,6 +81,14 @@ impl Journal for FakeJournal {
         Box::pin(async move { goes })
     }
 
+    fn set_aside(&self, _: &Entry, _: &Failure) -> bool {
+        false
+    }
+
+    fn passes_over(&self, _: &Entry) -> bool {
+        false
+    }
+
     fn fail_entry_bare<'a>(&'a self, entry: &'a Entry) -> BoxFuture<'a, bool> {
         self.bare.lock().unwrap().push(entry.key);
         let goes = self.bare_goes;

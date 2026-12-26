@@ -147,11 +147,11 @@ database works. It never fails alone for that, and it doesn't put its group
 out of sync. Later messages of the same group wait at the relay until it is
 handled, so they stay in order; the daemon then reconnects to get them. Other
 groups go on meanwhile, in both directions, as long as the database works for
-them. There are two exceptions. A damaged page, or a disk that failed for a
-while, can leave the open database unusable for every group until the daemon
-is restarted. And a step the daemon had begun and not finished is completed
-first on a start or a reconnect: while the database fails for that, all groups
-wait, up to about a minute and a half each time. The daemon sets aside up to 64
+them. A step the daemon had begun and not finished is completed first on a
+start or a reconnect; while the database fails for that, only the step's own
+group waits. One exception: a damaged page, or a disk that failed for a while,
+can leave the open database unusable for every group until the daemon is
+restarted. The daemon sets aside up to 64
 messages, 16 MiB in all, in memory only. It leaves any more, and all of them
 after a restart, to the relay, which delivers them again.
 
