@@ -661,6 +661,39 @@ fn a_copy_isnt_kept_longer_than_the_relay_keeps_a_message() {
     }
 }
 
+/// A clock that is ahead gives no copy up while the database fails: only what
+/// has run counts, until the clock is believed.
+#[test]
+fn a_clock_ahead_gives_no_copy_up() {
+    let ttl = u64::try_from(crate::retention::MAILBOX_TTL_SECS).unwrap();
+    let mut r = Relayed::new();
+    r.w.node.count_running();
+    r.w.node.believe_clock();
+    let mut group = r.w.another_group();
+    let lost = r.w.message_in(&mut group, "m-1");
+    r.damaged.insert(b64(group.group_id()));
+    r.send(lost);
+    while r.deliver() {}
+    r.queued.clear();
+    r.delivered = 0;
+    let gaps = |r: &Relayed| {
+        let sql = "SELECT 1 FROM events WHERE type = 'application_gap'";
+        r.w.rows(sql).len()
+    };
+    r.w.timer
+        .set_clock(r.w.timer.now() + Duration::from_secs(ttl + 86_400));
+    for _ in 0..3 {
+        r.w.timer.advance(Duration::from_secs(100));
+        r.second();
+    }
+    assert_eq!((r.w.node.outage.state().kept.len(), gaps(&r)), (1, 0));
+    r.w.timer.advance(Duration::from_secs(ttl));
+    for _ in 0..3 {
+        r.second();
+    }
+    assert_eq!(gaps(&r), 1, "its time has run");
+}
+
 /// The machine slept for longer than a copy is kept: it is tried once more
 /// before it is given up.
 #[test]
@@ -766,7 +799,7 @@ fn a_panic_drops_only_the_frame_that_was_tried() {
     let later = now + Duration::from_secs(5);
     let frame = json!({});
     outage.begin(Some("k"), Some(1), None);
-    outage.keep((Some("g"), "k"), &frame, 1, now, 1);
+    outage.keep((Some("g"), "k"), &frame, 1, Moment::of(now), 1);
     assert!(outage.due(later, 1).is_some());
     outage.begin(Some("other"), Some(1), None);
     outage.panicked(1);

@@ -177,16 +177,42 @@ struct Kept {
     /// The line it stands in, if it is a Welcome.
     line: Option<Line>,
     /// When it came first.
-    received: SystemTime,
+    received: Moment,
     /// When it was tried last, if it was.
-    last_try: Option<SystemTime>,
+    last_try: Option<Moment>,
+}
+
+/// A time by the clock, and by the seconds that have really run
+/// ([`Timer::running`]).
+#[derive(Clone, Copy, Debug)]
+struct Moment {
+    at: SystemTime,
+    ran: Duration,
+}
+
+impl Moment {
+    fn now(timer: &impl Timer) -> Self {
+        Self {
+            at: timer.now(),
+            ran: timer.running(),
+        }
+    }
+
+    /// `at`, the clock never having been set.
+    #[cfg(test)]
+    fn of(at: SystemTime) -> Self {
+        let ran = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        Self { at, ran }
+    }
 }
 
 impl Kept {
-    /// Whether it has been kept for `time` at `now`.
-    fn kept_for(&self, time: Duration, now: SystemTime) -> bool {
-        now.duration_since(self.received)
-            .is_ok_and(|age| age >= time)
+    /// Whether it has been kept for `time` at `now`: by what has run, and by
+    /// the clock only if that is believed.
+    fn kept_for(&self, time: Duration, now: Moment, believed: bool) -> bool {
+        let told = now.at.duration_since(self.received.at);
+        now.ran.saturating_sub(self.received.ran) >= time
+            || (believed && told.is_ok_and(|age| age >= time))
     }
 
     fn came(&self) -> Came {
@@ -538,14 +564,14 @@ impl Outage {
         (group, key): (Option<&str>, &str),
         frame: &Value,
         connection: u64,
-        now: SystemTime,
+        now: Moment,
         now_tried: u32,
     ) -> Option<u32> {
         let mut state = self.state();
         let state = &mut *state;
         state.trying = None;
         if now_tried > 0 {
-            state.resting = Some(now + BETWEEN_TRIES);
+            state.resting = Some(now.at + BETWEEN_TRIES);
             state.failed = Some(key.to_owned());
         }
         if let Some(group) = group {
@@ -596,7 +622,7 @@ impl Outage {
             size,
             key: key.to_owned(),
             tries,
-            due: now + pause,
+            due: now.at + pause,
             turn,
             connection,
             arrival: state.in_hand.arrival,
@@ -677,12 +703,13 @@ impl Outage {
     /// old the frame is: the machine may have slept, and a database works
     /// again at the first try after it was opened anew. Not a frame that tells
     /// of lost messages: it isn't a message.
-    fn overdue(&self) -> Option<Value> {
+    fn overdue(&self, believed: bool) -> Option<Value> {
         let state = self.state();
         let mut kept = state.kept.iter();
         let overdue = kept.find(|k| {
             text(&k.frame, "t") == Some("deliver")
-                && k.last_try.is_some_and(|at| k.kept_for(KEPT_FOR, at))
+                && k.last_try
+                    .is_some_and(|at| k.kept_for(KEPT_FOR, at, believed))
         });
         overdue.map(|k| k.frame.clone())
     }
@@ -1263,7 +1290,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 return Ok(());
             }
             let on = marked.unwrap_or(connections);
-            let now = self.timer.now();
+            let now = Moment::now(&self.timer);
             self.outage.keep((None, &key), frame, on, now, 0);
             self.note_welcome_waiting();
             return Err(behind(None));
@@ -1484,7 +1511,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             (group, &key),
             &frame,
             marked.unwrap_or(connections),
-            self.timer.now(),
+            Moment::now(&self.timer),
             1,
         );
         self.not_caught_up();
@@ -1576,7 +1603,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// proposal, which changes nothing any more.
     fn give_up_overdue(&self) {
         let now = self.timer.now();
-        while let Some(frame) = self.outage.overdue() {
+        let believed = self.believes_clock();
+        while let Some(frame) = self.outage.overdue(believed) {
             let Some((group, key)) = subject(&frame) else {
                 return;
             };

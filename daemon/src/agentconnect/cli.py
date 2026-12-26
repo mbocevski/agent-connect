@@ -1477,7 +1477,16 @@ def _print_held(m: dict[str, Any], *, as_json: bool = False) -> None:
     )
     _say(f"  {way}  {clean(m['sender'])}", as_json=as_json)
     _say(f"  group        {clean(m['group_id'])}", as_json=as_json)
+    _say(f"  held         {_when(int(m['created_at']))}", as_json=as_json)
     _say(f"  expires      {_when(int(m['expires_at']))}", as_json=as_json)
+    if m.get("clock_unsure"):
+        _say(
+            "  Can't be approved now: nobody can tell whether its time has passed. This "
+            "computer's clock may be wrong, or was when the message was held, or the computer "
+            "was off for over a day. If the clock is wrong, set it right and try again; else "
+            "reject the message and have it sent again.",
+            as_json=as_json,
+        )
 
 
 @approvals_app.command("list")

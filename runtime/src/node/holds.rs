@@ -26,11 +26,15 @@ use super::inbound::{Stored, storage};
 use super::tx::InTx;
 use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
-use crate::platform::{StorageError, Timer, Transport};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::held::{self as table, HeldPartial, HeldRow};
 use crate::store::policy::{AuditRow, audit_add};
-use crate::store::{self, groups, inbox, outbox, tasks};
+use crate::store::{self, groups, held_times, inbox, outbox, tasks};
+
+/// How often, at most, the running time is stored for the held messages while
+/// their age goes by it.
+const COUNT_EVERY_SECS: i64 = 60;
 
 /// The held messages' host over one of the node's transactions.
 pub(super) struct NodeHolds<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -48,6 +52,60 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
         f: impl FnOnce(&mut dyn crate::platform::Tx) -> Result<R, StorageError>,
     ) -> Result<R, Failure> {
         self.t.stored(f)
+    }
+
+    /// `rows` with the end of each window by the clock as it is now
+    /// ([`held_times::end`]). Every held row is read through here, so that what is
+    /// shown, approved and dropped agrees.
+    fn ending(&self, rows: Vec<HeldRow>) -> Result<Vec<HeldRow>, Failure> {
+        self.stored(|tx| self.t.node.held_ending(&*tx, self.t.now_secs(), rows))
+    }
+
+    /// Whether nobody knows if the window of `hold_id` has passed
+    /// ([`held_times::unsure`]).
+    fn is_unsure(&self, hold_id: &str) -> Result<bool, Failure> {
+        let now = self.t.now_secs();
+        self.stored(|tx| {
+            let times = self.t.node.held_times(&*tx, now)?;
+            match table::held(tx, hold_id)? {
+                Some(row) => held_times::unsure(&*tx, &row, &times),
+                None => Ok(false),
+            }
+        })
+    }
+
+    /// The human's list or view of held messages, `shown`, with
+    /// `clock_unsure: true` on each that can't be approved for now
+    /// ([`held_times::unsure`]).
+    pub(super) fn marked(&self, shown: &mut [Json]) -> Result<(), Failure> {
+        for item in shown {
+            let Json::Object(fields) = item else { continue };
+            let Some((_, Json::String(id))) = fields.iter().find(|(k, _)| k == "hold_id") else {
+                continue;
+            };
+            if self.stored(|tx| table::held_status(tx, id))?.as_deref() == Some("pending")
+                && self.is_unsure(id)?
+            {
+                fields.push(("clock_unsure".into(), Json::Bool(true)));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// `rows`, pending ones, with the end of each window by the clock at `now`.
+    pub(super) fn held_ending(
+        &self,
+        tx: &dyn Tx,
+        now: i64,
+        mut rows: Vec<HeldRow>,
+    ) -> Result<Vec<HeldRow>, StorageError> {
+        let times = self.held_times(tx, now)?;
+        for item in &mut rows {
+            item.expires_at = held_times::end(tx, item, &times)?;
+        }
+        Ok(rows)
     }
 }
 
@@ -75,16 +133,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
     }
 
     fn held_items(&self) -> Result<Vec<Held>, Failure> {
-        let rows = self.stored(|tx| table::held_items(tx, "pending"))?;
-        Ok(rows.iter().map(held::held_of).collect())
+        Ok(self.held_rows()?.iter().map(held::held_of).collect())
     }
 
     fn held_read(&self) -> Result<(Vec<Held>, Vec<HeldPartial>), Failure> {
         let read = self.stored(|tx| table::held_read(tx, "pending"))?;
-        Ok((
-            read.rows.iter().map(held::held_of).collect(),
-            read.unreadable,
-        ))
+        let rows = self.ending(read.rows)?;
+        Ok((rows.iter().map(held::held_of).collect(), read.unreadable))
     }
 
     fn set_held_status(&self, hold_id: &str, status: &str) -> Result<bool, Failure> {
@@ -164,11 +219,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Holding for NodeHolds<'_, '_, T
 
 impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_, T, M> {
     fn held_row(&self, hold_id: &str) -> Result<Option<HeldRow>, Failure> {
-        self.stored(|tx| table::held(tx, hold_id))
+        let row = self.stored(|tx| table::held(tx, hold_id))?;
+        Ok(self.ending(row.into_iter().collect())?.pop())
     }
 
     fn held_rows(&self) -> Result<Vec<HeldRow>, Failure> {
-        self.stored(|tx| table::held_items(tx, "pending"))
+        let rows = self.stored(|tx| table::held_items(tx, "pending"))?;
+        self.ending(rows)
     }
 
     fn held_status(&self, hold_id: &str) -> Result<Option<String>, Failure> {
@@ -180,7 +237,26 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
     }
 
     fn add_held(&self, item: &HeldRow) -> Result<(), Failure> {
-        self.stored(|tx| table::add_held(tx, item))
+        let now = self.t.now_secs();
+        self.stored(|tx| {
+            table::add_held(tx, item)?;
+            let ran = self.t.node.held_times(&*tx, now)?.ran;
+            held_times::note(tx, &item.hold_id, ran, now)
+        })
+    }
+
+    /// Asked before an approval: a lost note is made again first
+    /// ([`held_times::renote`]).
+    fn unsure(&self, hold_id: &str) -> Result<bool, Failure> {
+        let now = self.t.now_secs();
+        self.stored(|tx| {
+            let times = self.t.node.held_times(&*tx, now)?;
+            match table::held(tx, hold_id)? {
+                Some(row) => held_times::renote(tx, &row, &times),
+                None => Ok(()),
+            }
+        })?;
+        self.is_unsure(hold_id)
     }
 
     /// The group's safety settings' `approval_ttl_secs`.
@@ -327,9 +403,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// As [`Node::expire_held`].
     pub fn held_step(&self) -> Result<Option<i64>, Failure> {
+        self.count_running();
         self.expire_held()?;
-        let items = self.transact(None, |t| NodeHolds::new(t).held_items())?;
-        Ok(items.iter().map(|i| i.expires_at).min())
+        let items = self.transact(None, |t| NodeHolds::new(t).held_rows())?;
+        let due = items.iter().map(|i| i.expires_at).min();
+        // Sooner while only the count says how old an item is: what has run is
+        // lost if the runtime is killed before it is stored.
+        let now = self.now_secs();
+        let counts = !self.believes_clock() || items.iter().any(|i| i.created_at > now);
+        Ok(due.map(|due| {
+            if counts {
+                due.min(now.saturating_add(COUNT_EVERY_SECS))
+            } else {
+                due
+            }
+        }))
     }
 
     /// The held-items timer (`_held_timer`): a pass when an item is due or
@@ -763,6 +851,7 @@ mod tests {
             Arc::clone(&clock),
             Arc::new(crate::platform::TokioTimer),
         );
+        node.believe_clock();
         hold_one(&node, &group, "m-1");
         clock.advance(Duration::from_mins(30));
         hold_one(&node, &group, "m-2");
@@ -819,6 +908,7 @@ mod tests {
             Arc::clone(&clock),
             Arc::new(crate::platform::TokioTimer),
         );
+        node.believe_clock();
         hold_one(&node, &group, "m-1");
         hold_one(&node, &group, "m-2");
         clock.advance(Duration::from_hours(2));
@@ -858,6 +948,692 @@ mod tests {
         assert_eq!(status(&first), SqlValue::Text("expired".into()));
     }
 
+    /// A node with a clock that a test sets, and what has run.
+    struct Held {
+        _dir: tempfile::TempDir,
+        node: Node<crate::platform::NativeTransport, Arc<crate::platform::ManualTimer>>,
+        group: String,
+        timer: Arc<crate::platform::ManualTimer>,
+    }
+
+    const HOUR: i64 = 3600;
+    const DAY: i64 = 86_400;
+
+    impl Held {
+        /// The clock is believed.
+        fn new() -> Self {
+            use crate::platform::{FakeClock, ManualTimer};
+            let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+            let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+            let (dir, node, group) =
+                crate::node::test_support::node_on(clock, Arc::new(Arc::clone(&timer)));
+            node.count_running();
+            node.believe_clock();
+            let w = Self {
+                _dir: dir,
+                node,
+                group,
+                timer,
+            };
+            // Stored within the hour.
+            w.run(HOUR);
+            w.node.count_running();
+            w
+        }
+
+        fn run(&self, secs: i64) {
+            self.timer
+                .advance(Duration::from_secs(u64::try_from(secs).unwrap()));
+        }
+
+        /// Set the clock by `secs`; nothing has run.
+        fn set(&self, secs: i64) {
+            let by = Duration::from_secs(secs.unsigned_abs());
+            let now = self.timer.now();
+            self.timer
+                .set_clock(if secs < 0 { now - by } else { now + by });
+        }
+
+        /// The runtime is killed, off for `secs`, and started.
+        fn off(&self, secs: i64) {
+            self.set(secs);
+            self.node.forget_count();
+            self.node.count_running();
+        }
+
+        /// Hold a peer's message and a send of the agent's, for an hour each.
+        fn hold(&self) {
+            hold_one(&self.node, &self.group, "m-in");
+            self.node
+                .transact(None, |t| self.hold_in(&NodeHolds::new(t)))
+                .unwrap();
+        }
+
+        /// Hold a send of the agent's for an hour, in a transaction.
+        fn hold_in<M: Timer + 'static>(
+            &self,
+            host: &NodeHolds<'_, '_, crate::platform::NativeTransport, M>,
+        ) -> Result<(), Failure> {
+            let now = host.now();
+            host.add_held(&HeldRow {
+                hold_id: "h-out".into(),
+                group_id: self.group.clone(),
+                direction: "out".into(),
+                sender: "ac:v0:me".into(),
+                instance: String::new(),
+                msg_id: "m-out".into(),
+                kind: "a2a.message".into(),
+                size: 1,
+                task_id: None,
+                inbox_seq: None,
+                payload: Some(Json::Object(Vec::new())),
+                created_at: now,
+                expires_at: now + HOUR,
+                status: "pending".into(),
+            })
+        }
+
+        /// How many wait after a pass of the timer.
+        fn waiting(&self) -> i64 {
+            self.node.held_step().unwrap();
+            let sql = "SELECT COUNT(*) FROM held WHERE status = 'pending'";
+            let SqlValue::Integer(n) = count(&self.node, sql) else {
+                panic!("a count")
+            };
+            n
+        }
+
+        fn execute(&self, sql: &str) {
+            let databases = self.node.databases().unwrap();
+            databases
+                .store()
+                .transaction(|tx| tx.execute(sql, &[]).map(drop))
+                .unwrap();
+        }
+
+        /// What each reader says of the waiting messages, with no count before:
+        /// how many the list and the status show, whether the view, an approval
+        /// (undone again) and the release of a task let one through, and whether
+        /// the pass would leave them.
+        fn readers(&self) -> (usize, i64, bool, bool, bool) {
+            let digest = crate::tokens::HumanDigest::for_tests("human token");
+            let human = digest.admit("human token").unwrap();
+            let mut said = None;
+            let undone = self.node.transact(None, |t| {
+                let host = NodeHolds::new(t);
+                let listed = held::held_messages(&host, &human, None)
+                    .map_err(|_| "list".failure())?
+                    .len();
+                let view = held::held_message(&host, &human, "h-out").is_ok();
+                let left = host.held_items()?.iter().all(|i| host.now() < i.expires_at);
+                let approved = held::approve_message(&host, &human, "h-out").is_ok();
+                said = Some((listed, view, approved, left));
+                Err::<(), _>("undone".failure())
+            });
+            assert!(undone.is_err());
+            let (listed, view, approved, left) = said.unwrap();
+            let status = self
+                .node
+                .status(&crate::node::api::Caller::Human(human))
+                .unwrap();
+            let shown = Value::from(&status)["held_messages"].as_i64().unwrap();
+            (listed, shown, view, approved, left)
+        }
+    }
+
+    /// A clock that is ahead for one pass ends no held message, in either
+    /// direction. Each still ends once its window has run.
+    #[tokio::test]
+    async fn a_clock_ahead_for_a_pass_ends_no_held_message() {
+        let w = Held::new();
+        w.hold();
+        w.run(10 * 60);
+        w.set(8 * DAY);
+        assert_eq!(w.waiting(), 2, "ahead");
+        w.run(10 * 60);
+        assert_eq!(w.waiting(), 2, "still ahead");
+        w.set(-8 * DAY);
+        assert_eq!(w.waiting(), 2, "right again");
+        w.run(40 * 60 - 1);
+        assert_eq!(w.waiting(), 2, "a second is left");
+        w.run(1);
+        assert_eq!(w.waiting(), 0, "its hour has run");
+        let told = "SELECT group_concat(type) FROM (SELECT type FROM events WHERE type IN \
+                    ('held_expired', 'send_failed') ORDER BY type)";
+        let told = count(&w.node, told);
+        assert_eq!(
+            told,
+            SqlValue::Text("held_expired,held_expired,send_failed".into())
+        );
+    }
+
+    /// A clock that stays ahead: the window ends once it has run.
+    #[tokio::test]
+    async fn a_window_ends_by_what_has_run_while_the_clock_is_ahead() {
+        for ahead in [8 * DAY, 400 * DAY] {
+            let w = Held::new();
+            w.hold();
+            w.set(ahead);
+            w.run(HOUR - 1);
+            assert_eq!(w.waiting(), 2, "{ahead}");
+            w.run(1);
+            assert_eq!(w.waiting(), 0, "{ahead}");
+        }
+    }
+
+    /// A message held while the clock was ahead gets no longer window once it
+    /// is right: by a jump that is believed, and by one that isn't.
+    #[tokio::test]
+    async fn a_message_held_by_a_clock_that_was_ahead_ends_on_time() {
+        for ahead in [30 * 60, 20 * HOUR, 8 * DAY] {
+            let w = Held::new();
+            w.set(ahead);
+            w.node.count_running();
+            w.hold();
+            w.run(10 * 60);
+            w.set(-ahead);
+            assert_eq!(w.waiting(), 2, "{ahead}");
+            w.run(50 * 60 - 1);
+            assert_eq!(w.waiting(), 2, "{ahead}");
+            w.run(1);
+            assert_eq!(w.waiting(), 0, "{ahead}");
+        }
+    }
+
+    /// After a break of more than a day a message has what was left of its
+    /// window, and one held then has its own, not until the clock is believed.
+    /// A shorter break counts, as before.
+    #[tokio::test]
+    async fn a_break_leaves_what_was_left_of_a_window() {
+        let w = Held::new();
+        w.hold();
+        w.run(20 * 60);
+        w.node.count_running();
+        w.off(3 * DAY);
+        assert_eq!(w.waiting(), 2);
+        w.run(40 * 60 - 1);
+        assert_eq!(w.waiting(), 2);
+        w.run(1);
+        assert_eq!(w.waiting(), 0);
+        w.execute("DELETE FROM held");
+        w.node.count_running();
+        w.hold();
+        w.run(HOUR - 1);
+        assert_eq!(w.waiting(), 2, "held while the clock isn't believed");
+        w.run(1);
+        assert_eq!(w.waiting(), 0);
+
+        let w = Held::new();
+        w.hold();
+        w.off(2 * HOUR);
+        assert_eq!(w.waiting(), 0, "a break that is believed");
+    }
+
+    /// What can't be approved while the clock isn't believed: only what has
+    /// passed by it. It is shown as such, it can be rejected, and approved once the
+    /// clock is right.
+    #[tokio::test]
+    async fn an_unsure_window_lets_a_message_be_rejected_only() {
+        let digest = crate::tokens::HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        let w = Held::new();
+        w.hold();
+        let unsure = |w: &Held| {
+            let listed = Value::from(&w.node.held_messages(&human, None).unwrap());
+            let marked = |m: &Value| m.get("clock_unsure") == Some(&json!(true));
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| marked(m))
+                .count()
+        };
+        assert_eq!(unsure(&w), 0);
+        w.set(8 * DAY);
+        assert_eq!(unsure(&w), 2);
+        let refused = w.node.approve_message(&human, "h-out").unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (409, "clock_unsure")
+        );
+        let SqlValue::Text(inbound) =
+            count(&w.node, "SELECT hold_id FROM held WHERE direction = 'in'")
+        else {
+            panic!("a hold id")
+        };
+        w.node.reject_message(&human, &inbound).unwrap();
+        w.set(-8 * DAY);
+        assert_eq!(unsure(&w), 0);
+        w.node.approve_message(&human, "h-out").unwrap();
+    }
+
+    /// A message held while the clock was ahead, which was put right: each night
+    /// that the computer is off counts, as the clock is believed.
+    #[tokio::test]
+    async fn nights_count_for_a_message_from_the_future() {
+        for killed in [true, false] {
+            let w = Held::new();
+            w.set(20 * HOUR);
+            w.node.count_running();
+            w.hold();
+            w.run(10 * 60);
+            w.set(-20 * HOUR);
+            assert_eq!(w.waiting(), 2);
+            if killed {
+                w.off(49 * 60);
+            } else {
+                w.set(49 * 60);
+            }
+            assert_eq!(w.waiting(), 2, "a minute is left; killed: {killed}");
+            w.run(60);
+            assert_eq!(w.waiting(), 0, "killed: {killed}");
+        }
+    }
+
+    /// A restart in the middle of a window goes on counting.
+    #[tokio::test]
+    async fn a_restart_goes_on_with_a_window() {
+        let w = Held::new();
+        w.set(8 * DAY);
+        w.node.count_running();
+        w.hold();
+        for _ in 0..5 {
+            w.run(10 * 60);
+            assert_eq!(w.waiting(), 2);
+            w.off(8 * DAY);
+        }
+        w.run(10 * 60 - 1);
+        assert_eq!(w.waiting(), 2);
+        w.run(1);
+        assert_eq!(w.waiting(), 0);
+    }
+
+    /// Everyone who reads the end of a window agrees, to the second and with no
+    /// count in between: with a clock that is right, ahead, and put right.
+    #[tokio::test]
+    async fn every_reader_agrees_on_the_end_of_a_window() {
+        let sets: [(i64, i64); 4] = [(0, 0), (0, 8 * DAY), (8 * DAY, -8 * DAY), (0, -30 * 60)];
+        for (before, after) in sets {
+            // Ahead by more than a day since the hold: kept, and not approved.
+            let sure = after <= DAY;
+            let w = Held::new();
+            w.set(before);
+            w.node.count_running();
+            w.hold();
+            w.set(after);
+            w.run(HOUR - 1);
+            assert_eq!(w.readers(), (2, 2, true, sure, true), "{before} {after}");
+            w.run(1);
+            let ended = (0, 0, false, false, false);
+            assert_eq!(w.readers(), ended, "{before} {after}");
+        }
+    }
+
+    /// A message held while the clock was ahead, the clock put right, then off for
+    /// longer than its window, or often. The clock can't tell its age, so it is kept,
+    /// and rejected only, until its window has run.
+    #[tokio::test]
+    async fn a_break_after_the_clock_was_put_right_leaves_no_approval() {
+        let unsure = (2, 2, true, false, true);
+        for (ahead, off, times) in [
+            (8 * DAY, 10 * HOUR, 1),
+            (8 * DAY, 7 * DAY, 1),
+            (30 * DAY, 25 * DAY, 1),
+            (30 * DAY, 3 * DAY, 8),
+            (30 * DAY, 20 * 60, 3),
+            // The clock has passed the time of the hold meanwhile.
+            (8 * DAY, 8 * DAY + 30 * 60, 1),
+        ] {
+            let case = format!("{ahead} {off} {times}");
+            let w = Held::new();
+            w.set(ahead);
+            w.node.count_running();
+            w.hold();
+            w.set(-ahead);
+            assert_eq!(w.waiting(), 2, "{case}");
+            assert_eq!(w.readers(), (2, 2, true, true, true), "{case}");
+            for _ in 0..times {
+                w.off(off);
+                w.run(60);
+                assert_eq!(w.waiting(), 2, "{case}");
+            }
+            assert_eq!(w.readers(), unsure, "{case}");
+            w.run(HOUR - 60 * times);
+            assert_eq!(w.waiting(), 0, "{case}");
+        }
+    }
+
+    /// A lost note of a message from the future says so again: made by a count, or
+    /// by an approval if the count failed. Else the message would look fresh once
+    /// the clock has passed its time in a break.
+    #[tokio::test]
+    async fn a_note_made_again_keeps_that_the_clock_was_ahead() {
+        for by_approval in [false, true] {
+            let w = Held::new();
+            w.set(8 * DAY);
+            w.node.count_running();
+            w.hold();
+            w.set(-8 * DAY);
+            w.node.count_running();
+            w.execute("DELETE FROM kv WHERE key LIKE 'held-from:%'");
+            if by_approval {
+                w.node
+                    .transact(None, |t| {
+                        let host = NodeHolds::new(t);
+                        for item in host.held_rows()? {
+                            assert!(!host.unsure(&item.hold_id)?);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            } else {
+                w.node.count_running();
+            }
+            w.off(8 * DAY + 30 * 60);
+            assert_eq!(w.waiting(), 2, "{by_approval}");
+            assert_eq!(
+                w.readers(),
+                (2, 2, true, false, true),
+                "{by_approval}: off for 8 days"
+            );
+        }
+    }
+
+    /// The clock is put right while the runtime is off, or right before it is
+    /// killed: how long it was off can't be told, so a message from the future can
+    /// only be rejected until its window has run.
+    #[tokio::test]
+    async fn a_clock_right_again_at_a_start_leaves_no_approval() {
+        for (ahead, off) in [
+            (8 * DAY, 60),
+            (8 * DAY, 10 * HOUR),
+            (8 * DAY, 5 * DAY),
+            (30 * DAY, 25 * DAY),
+            (20 * HOUR, 10 * HOUR),
+        ] {
+            for put_right_first in [false, true] {
+                let case = format!("{ahead} {off} {put_right_first}");
+                let w = Held::new();
+                w.set(ahead);
+                w.node.count_running();
+                w.hold();
+                w.run(60);
+                w.node.count_running();
+                if put_right_first {
+                    w.set(-ahead);
+                    w.off(off);
+                } else {
+                    w.off(off - ahead);
+                }
+                assert_eq!(w.waiting(), 2, "{case}");
+                assert_eq!(w.readers(), (2, 2, true, false, true), "{case}");
+                w.run(HOUR);
+                assert_eq!(w.waiting(), 0, "{case}");
+            }
+        }
+    }
+
+    /// Such a start leaves a message alone that was held by the right clock, and
+    /// one that is held after it.
+    #[tokio::test]
+    async fn a_clock_right_again_at_a_start_leaves_other_messages_approvable() {
+        let approvable = (2, 2, true, true, true);
+        let w = Held::new();
+        w.hold();
+        w.set(8 * DAY);
+        w.node.count_running();
+        w.off(-8 * DAY + 60);
+        assert_eq!(w.waiting(), 2);
+        assert_eq!(w.readers(), approvable, "held before");
+
+        let w = Held::new();
+        w.set(8 * DAY);
+        w.node.count_running();
+        w.off(-8 * DAY + 60);
+        w.hold();
+        w.run(10 * 60);
+        assert_eq!(w.waiting(), 2);
+        assert_eq!(w.readers(), approvable, "held after");
+    }
+
+    /// A small correction of the clock after a hold isn't a clock that was ahead.
+    #[tokio::test]
+    async fn a_small_correction_keeps_a_message_approvable() {
+        let w = Held::new();
+        w.hold();
+        w.set(-60);
+        w.node.count_running();
+        w.set(8 * DAY);
+        w.node.count_running();
+        w.set(-8 * DAY + 60);
+        assert_eq!(w.waiting(), 2);
+        assert_eq!(w.readers(), (2, 2, true, true, true));
+    }
+
+    /// The clock put right is stored with the count although nothing has run
+    /// since: a runtime killed at once still counts the time off.
+    #[tokio::test]
+    async fn time_off_counts_after_a_kill_right_after_the_clock_was_set() {
+        let w = Held::new();
+        w.set(20 * HOUR);
+        w.node.count_running();
+        w.hold();
+        w.run(60);
+        w.node.count_running();
+        w.set(-20 * HOUR);
+        w.node.count_running();
+        w.off(10 * HOUR);
+        assert_eq!(w.waiting(), 0);
+    }
+
+    /// A count or note that can't be read deletes nothing. With a clock that is
+    /// believed it isn't needed; else the window starts again, once.
+    #[tokio::test]
+    async fn an_unreadable_count_starts_a_window_again() {
+        let damage = [
+            "UPDATE kv SET value = 'x' WHERE key LIKE 'held-from:%'",
+            "UPDATE kv SET value = x'00ff' WHERE key LIKE 'held-from:%'",
+            "DELETE FROM kv WHERE key LIKE 'held-from:%'",
+            "UPDATE kv SET value = '999999999/999999999' WHERE key LIKE 'held-from:%'",
+            "UPDATE kv SET value = 'x' WHERE key = 'held-ran'",
+        ];
+        for sql in damage {
+            let w = Held::new();
+            w.hold();
+            w.run(10 * 60);
+            w.execute(sql);
+            w.off(0);
+            assert_eq!(w.waiting(), 2, "{sql}");
+            w.run(50 * 60);
+            assert_eq!(w.waiting(), 0, "believed: {sql}");
+
+            let w = Held::new();
+            w.set(8 * DAY);
+            w.node.count_running();
+            w.hold();
+            w.run(10 * 60);
+            w.execute(sql);
+            w.off(0);
+            assert_eq!(w.waiting(), 2, "{sql}");
+            assert_eq!(w.readers(), (2, 2, true, true, true), "{sql}");
+            w.run(HOUR);
+            assert_eq!(w.waiting(), 0, "not believed: {sql}");
+        }
+    }
+
+    /// A message is held while a count waits for the store, and the human lists and
+    /// approves: nobody waits for the other.
+    #[test]
+    fn a_message_held_beside_a_count_has_its_whole_window() {
+        let w = Held::new();
+        let (done, finished) = std::sync::mpsc::channel();
+        let both = std::thread::spawn(move || {
+            std::thread::scope(|s| {
+                w.node
+                    .transact(None, |t| {
+                        let count = s.spawn(|| w.node.count_running());
+                        while !w.node.is_counting() {
+                            std::thread::yield_now();
+                        }
+                        w.run(10 * 60);
+                        w.hold_in(&NodeHolds::new(t))?;
+                        Ok(count)
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            });
+            w.set(8 * DAY);
+            w.set(-8 * DAY);
+            // Of its hour, 10 minutes passed before its transaction ended.
+            w.run(50 * 60 - 1);
+            assert_eq!(w.readers(), (1, 1, true, true, true));
+            assert_eq!(w.waiting(), 1);
+            w.run(1);
+            assert_eq!(w.waiting(), 0);
+            done.send(()).unwrap();
+        });
+        let answer = finished.recv_timeout(Duration::from_secs(20));
+        // With a wrong order of the locks the thread never ends. Else it is waited
+        // for: the process may not exit while it closes the databases.
+        assert!(
+            answer.is_ok(),
+            "each waits for the other, or it ended early"
+        );
+        both.join().unwrap();
+    }
+
+    /// The human approves while the timer counts and passes on another thread, many
+    /// times: a count inside a route's own transaction would wait for ever.
+    #[test]
+    fn approvals_and_passes_at_the_same_time_all_end() {
+        const ROUNDS: usize = 200;
+        let w = Held::new();
+        let (done, finished) = std::sync::mpsc::channel();
+        let both = std::thread::spawn(move || {
+            let digest = crate::tokens::HumanDigest::for_tests("human token");
+            let human = digest.admit("human token").unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    for _ in 0..ROUNDS {
+                        w.node.count_running();
+                        w.node.held_step().unwrap();
+                    }
+                });
+                start.wait();
+                for round in 0..ROUNDS {
+                    w.execute("DELETE FROM held");
+                    w.node
+                        .transact(None, |t| w.hold_in(&NodeHolds::new(t)))
+                        .unwrap();
+                    let approved = w.node.approve_message(&human, "h-out");
+                    assert!(approved.is_ok(), "round {round}: {approved:?}");
+                }
+            });
+            drop(w);
+            done.send(()).unwrap();
+        });
+        let answer = finished.recv_timeout(Duration::from_secs(60));
+        assert!(
+            !matches!(answer, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "each waits for the other"
+        );
+        both.join().unwrap();
+    }
+
+    /// A lost note that can't be made again: no approval, which would else find a
+    /// new window at every look. The list answers, and once the note can be made,
+    /// the message can be approved.
+    #[tokio::test]
+    async fn no_approval_without_a_note() {
+        let digest = crate::tokens::HumanDigest::for_tests("human token");
+        let human = digest.admit("human token").unwrap();
+        let w = Held::new();
+        w.set(20 * HOUR);
+        w.node.count_running();
+        w.hold();
+        w.set(-20 * HOUR);
+        w.execute("DELETE FROM kv WHERE key LIKE 'held-from:%'");
+        w.execute(
+            "CREATE TRIGGER refuse BEFORE INSERT ON kv WHEN NEW.key LIKE 'held-from:%' \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        );
+        assert_eq!(
+            w.node.approve_message(&human, "h-out").unwrap_err().status,
+            500
+        );
+        assert!(w.node.held_messages(&human, None).is_ok());
+        assert_eq!(w.waiting(), 2);
+        w.execute("DROP TRIGGER refuse");
+        w.node.approve_message(&human, "h-out").unwrap();
+    }
+
+    /// What is noted of a message goes with it.
+    #[tokio::test]
+    async fn no_note_outlives_its_message() {
+        let w = Held::new();
+        w.hold();
+        let notes = |w: &Held| {
+            count(
+                &w.node,
+                "SELECT COUNT(*) FROM kv WHERE key LIKE 'held-from:%'",
+            )
+        };
+        assert_eq!(notes(&w), SqlValue::Integer(2));
+        w.run(HOUR);
+        assert_eq!(w.waiting(), 0);
+        w.node.count_running();
+        assert_eq!(notes(&w), SqlValue::Integer(0));
+    }
+
+    /// The timer asleep until an item is due wakes once its window has run, also
+    /// if the clock is set meanwhile.
+    #[tokio::test]
+    async fn the_timer_wakes_on_time_after_the_clock_was_set() {
+        for set in [8 * DAY, 2 * DAY, -30 * 60, -8 * DAY] {
+            let w = Held::new();
+            w.hold();
+            let node = Arc::new(w.node);
+            let worker = tokio::spawn({
+                let node = Arc::clone(&node);
+                async move { node.held_worker().await }
+            });
+            let asleep = async || {
+                for _ in 0..10_000 {
+                    if w.timer.waiting() == 1 {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                panic!("not asleep");
+            };
+            let pending = || {
+                let sql = "SELECT COUNT(*) FROM held WHERE status = 'pending'";
+                count(&*node, sql)
+            };
+            asleep().await;
+            let now = w.timer.now();
+            let by = Duration::from_secs(set.unsigned_abs());
+            w.timer.set_clock(if set < 0 { now - by } else { now + by });
+            for _ in 0..59 {
+                w.timer.advance(Duration::from_mins(1));
+                asleep().await;
+            }
+            assert_eq!(pending(), SqlValue::Integer(2), "{set}");
+            w.timer.advance(Duration::from_mins(1));
+            for _ in 0..10_000 {
+                if pending() == SqlValue::Integer(0) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(pending(), SqlValue::Integer(0), "{set}");
+            worker.abort();
+        }
+    }
+
     /// The human's listing, and the code `hold_id`'s view is refused with.
     fn listing_and_view<M: Timer + 'static>(
         node: &Node<crate::platform::NativeTransport, M>,
@@ -892,6 +1668,7 @@ mod tests {
             Arc::clone(&clock),
             Arc::new(crate::platform::TokioTimer),
         );
+        node.believe_clock();
         for msg_id in ["m-1", "m-2", "m-3", "m-4"] {
             hold_one(&node, &group, msg_id);
         }
