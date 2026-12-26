@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -40,6 +41,8 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <script type="module">
 import init, * as wasm from "./agentconnect_runtime_wasm.js";
+import { HELP, Supervisor } from "./supervisor.js";
+window.HELP = HELP;
 await init();
 window.call = async (name, ...args) => {
   const out = await wasm[name](...args);
@@ -53,7 +56,7 @@ window.call = async (name, ...args) => {
 window.workers = {};
 const workerNamed = (key) => {
   window.workers[key] ??= new Promise((ready, fail) => {
-    const w = new Worker("./worker.js", { type: "module" });
+    const w = new Worker("./tests.js", { type: "module" });
     w.addEventListener("message", (e) => e.data === "ready" && ready(w), { once: true });
     w.addEventListener("error", (e) => fail(new Error(`the worker failed: ${e.message ?? e}`)));
   });
@@ -106,11 +109,26 @@ window.scanOpfs = async (marker) => {
   await walk(await navigator.storage.getDirectory());
   return { bytes, found };
 };
+// The member `main`, kept running by the shipped supervisor. `told` is all it
+// said, with its delays cut short so that a test needn't wait for them.
+window.supervise = (settings) => {
+  window.told = [];
+  window.member = new Supervisor({
+    start: () => new Worker("./member.js", { type: "module" }),
+    open: (call) => call("memberOpen", "main", settings, false),
+    tell: (state) => window.told.push(state),
+    time: { after: (ms, f) => setTimeout(f, 20) },
+  });
+};
+window.supervised = (name, ...args) => window.member.call(name, ...args).then(
+  (said) => { try { return [true, JSON.parse(said)]; } catch { return [true, said]; } },
+  (e) => [false, e.code ?? String(e)],
+);
 window.ready = true;
 </script>
 """
 
-WORKER = r"""console.log("worker: loading the module");
+FAULTS = r"""console.log("worker: loading the module");
 // OPFS's own file calls, made to fail on request: the nth flush from `arm`
 // on (`flush`), the nth call that changes a file (`any`), that one and
 // every later call, reads too (`stuck`), or the nth and every later call that
@@ -178,6 +196,53 @@ WebSocket.prototype.send = function (frame) {
   return send.call(this, frame);
 };
 self.stopAt = (where) => { at = where; };
+// Page `page` of the database `name` in OPFS's SAH pool, which no worker may
+// hold: overwritten in part (`wrong` null; gives what was there and what is
+// now), or put back as it was if it is still what the damage left. Behind each
+// file's 4 KiB of the pool's own come the database's pages.
+self.opfsPage = async (name, page, right, wrong) => {
+  const text = (bytes) => btoa(String.fromCharCode(...bytes));
+  const files = [];
+  const walk = async (dir) => {
+    for await (const [, entry] of dir.entries()) {
+      if (entry.kind === "directory") await walk(entry); else files.push(entry);
+    }
+  };
+  await walk(await navigator.storage.getDirectory());
+  for (const file of files) {
+    const handle = await file.createSyncAccessHandle();
+    try {
+      const head = new Uint8Array(512);
+      handle.read(head, { at: 0 });
+      const path = new TextDecoder().decode(head.subarray(0, head.indexOf(0)));
+      if (path.replace(/^\//, "") !== name) continue;
+      const pages = handle.getSize() / 4096 - 1;
+      const at = 4096 * (page + 1), now = new Uint8Array(4096);
+      if (page >= pages) return JSON.stringify({ pages });
+      handle.read(now, { at });
+      if (wrong) {
+        if (text(now) === wrong) {
+          handle.write(Uint8Array.from(atob(right), (c) => c.charCodeAt(0)), { at });
+          handle.flush();
+        }
+        return JSON.stringify({ pages });
+      }
+      const was = text(now);
+      now.fill(0x5a, 100, 164);
+      handle.write(now, { at });
+      handle.flush();
+      return JSON.stringify({ pages, right: was, wrong: text(now) });
+    } finally {
+      handle.close();
+    }
+  }
+  throw new Error(`${name} isn't in the pool`);
+};
+"""
+
+WORKER = (
+    FAULTS
+    + r"""
 const wasm = await import("./agentconnect_runtime_wasm.js");
 await wasm.default();
 console.log("worker: the module is ready");
@@ -190,6 +255,18 @@ self.onmessage = async ({ data: [id, name, args] }) => {
 };
 postMessage("ready");
 """
+)
+
+# The supervised member's: the shipped worker script, over the test's exports.
+MEMBER = (
+    FAULTS
+    + r"""
+const { serve } = await import("./worker.js");
+const wasm = await import("./agentconnect_runtime_wasm.js");
+await wasm.default();
+wasm.moduleOnEnd(serve({ ...wasm }));
+"""
+)
 
 
 class _Quiet(SimpleHTTPRequestHandler):
@@ -211,7 +288,10 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     root = tmp_path_factory.mktemp("site")
     shutil.copytree(bindings, root, dirs_exist_ok=True)
     (root / "index.html").write_text(PAGE)
-    (root / "worker.js").write_text(WORKER)
+    (root / "tests.js").write_text(WORKER)
+    (root / "member.js").write_text(MEMBER)
+    for script in ("supervisor.js", "worker.js"):
+        shutil.copy(REPO / "runtime-wasm" / "js" / script, root)
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -790,3 +870,256 @@ async def test_a_worker_ended_before_a_secrets_deletion_leaves_none_behind(
     async with asyncio.timeout(30):
         while await main.secrets("invite/"):  # noqa: ASYNC110
             await asyncio.sleep(0.05)
+
+
+# -- a module that ended is replaced -----------------------------------------
+
+
+class Supervised(Member):
+    """The member `main`, whose worker the shipped supervisor replaces."""
+
+    def __init__(self, page: Page, relay: RelayProcess) -> None:
+        super().__init__(page, relay, "main")
+        self.starts = 0
+
+    async def said(self, call: str, *args: object) -> tuple[bool, Any]:
+        """The call's answer, or why there is none."""
+        done, said = await self.page.evaluate(
+            "([name, args]) => window.supervised(name, ...args)", [call, list(args)]
+        )
+        return done, said
+
+    async def worker(self, call: str, *args: object) -> Any:
+        done, said = await self.said(call, *args)
+        assert done, said
+        return said
+
+    async def open(self) -> None:
+        await self.page.evaluate("(settings) => window.supervise(settings)", self.settings)
+        await self.running()
+
+    async def running(self) -> None:
+        """The node is open, once more than the last time."""
+        self.starts += 1
+        await self.page.wait_for_function(
+            "(n) => window.told.filter((t) => t.state === 'running').length === n", arg=self.starts
+        )
+        await self.until("GET", "/v0/status", lambda s: s["relay"]["connected"])
+
+    async def ends(self) -> list[str]:
+        """Why each worker that ended did."""
+        return await self.page.evaluate(
+            "() => window.told.filter((t) => t.state === 'restarting').map((t) => t.why)"
+        )
+
+
+async def in_a_group(page: Page, relay: RelayProcess) -> tuple[Supervised, Member, str]:
+    """The supervised member and another, in one group."""
+    main, other = Supervised(page, relay), Member(page, relay, "other")
+    await main.open()
+    await other.open()
+    group = (await main.done("POST", "/v0/groups", {"name": "Kept"}))["group_id"]
+    url = (await main.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await other.done("POST", "/v0/invites/accept", {"url": url})
+    await joined(main, group, other)
+    return main, other, group
+
+
+async def texts(member: Member, count: int) -> list[str]:
+    """The texts of the next `count` messages for `member`'s agent, in order."""
+    got: list[str] = []
+    while len(got) < count:
+        batch = await member.until("GET", "/v0/deliveries", lambda b: b["deliveries"] and b)
+        got += [t for d in batch["deliveries"] for t in re.findall(r"text \d+", json.dumps(d))]
+        ids = [d["delivery_id"] for d in batch["deliveries"]]
+        await member.done("POST", "/v0/deliveries/ack", {"lease": batch["lease"], "ids": ids})
+    return got
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("in_transaction", [False, True], ids=["outside", "inside"])
+@pytest.mark.parametrize("in_task", [False, True], ids=["call", "task"])
+async def test_a_module_that_panicked_is_replaced(
+    page: Page, listed_relay: RelayProcess, in_transaction: bool, in_task: bool
+) -> None:
+    """After a panic, the member goes on from what was committed, in a new
+    worker: nothing of an open transaction is there, the call it was in has no
+    known outcome, and what the panic said is shown nowhere."""
+    out: list[str] = []
+    page.on("console", lambda m: out.append(m.text))
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}/messages"
+    await main.done("POST", path, {"text": "text 1"})
+    assert await texts(other, 1) == ["text 1"]
+
+    assert await main.said("memberPanic", in_task, in_transaction) == (False, "interrupted")
+    await main.running()
+    assert await main.ends() == ["panicked"]
+    assert await main.worker("memberStored", "uncommitted/") == {"rows": 0, "sound": "ok"}
+    # Both ways, in the epoch and with the keys it had.
+    await main.done("POST", path, {"text": "text 2"})
+    await other.done("POST", path, {"text": "text 3"})
+    assert await texts(other, 1) == ["text 2"]
+    assert await texts(main, 1) == ["text 3"]
+    assert any(re.search(r"panicked at .*restarted\.rs:\d+", line) for line in out), out
+    assert not any("SECRET" in line for line in out)
+
+
+@pytest.mark.timeout(240)
+async def test_a_step_of_unknown_outcome_is_neither_repeated_nor_lost(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """The member's files fail for good while it sends, at one call after
+    another. If nobody can tell what was saved the node ends; if nothing was,
+    it stays, and the person asks for another. Opened again, it has the
+    message or hasn't: what it said was sent arrives, nothing arrives twice,
+    and the next one arrives too."""
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}/messages"
+    answers = set()
+    # Before anything is written, in the commit, and after it. At most two
+    # messages each: a member takes 30 a minute from one sender.
+    for n in range(8, 125, 10):
+        await main.worker("memberFilesFail", n, "stuck")
+        done, said = await main.said(
+            "memberCall", "POST", path, json.dumps({"text": f"text {2 * n}"})
+        )
+        sent = done and said["status"] < 300
+        answers.add("sent" if sent else "no answer" if not done else said["body"]["code"])
+        # Unless another one runs already.
+        await page.evaluate(
+            "(n) => window.told.filter((t) => t.state === 'running').length > n"
+            " || window.member.restart()",
+            main.starts,
+        )
+        await main.running()
+        await main.done("POST", path, {"text": f"text {2 * n + 1}"})
+        this, following = f"text {2 * n}", f"text {2 * n + 1}"
+        got: list[str] = []
+        while following not in got:
+            got += await texts(other, 1)
+        assert got == [this, following] or (got == [following] and not sent), f"call {n}: {got}"
+    assert answers == {"database_unusable", "no answer", "sent"}
+    assert set(await main.ends()) == {"storage"}
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("database", ["daemon.sqlite3", "mls.sqlite3"])
+async def test_a_damaged_page_loses_no_message_and_gives_no_wrong_one(
+    page: Page, listed_relay: RelayProcess, database: str
+) -> None:
+    """Pages all over a database are damaged, one at a time. Whatever the
+    member does then, no agent gets anything that wasn't sent, and once the
+    page is right again every message arrives, once and in order."""
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}/messages"
+
+    async def spoil(n: int, *undo: str) -> dict[str, Any]:
+        await page.evaluate("() => window.member.stop()")
+        args = [database, n, *(undo or (None, None))]
+        out = await page.evaluate("(args) => window.callIn('spoil', 'opfsPage', ...args)", args)
+        await page.evaluate("() => window.endWorker('spoil')")
+        return out
+
+    pages = (await spoil(1_000_000))["pages"]
+    assert pages > 20
+    ended = 0
+    text = 0
+    for n in range(1, pages, max(1, pages // 9)):
+        damage = await spoil(n)
+        await page.evaluate("(settings) => window.supervise(settings)", main.settings)
+        main.starts = 0
+        text += 1
+        await other.done("POST", path, {"text": f"text {text}"})
+        # Until it has what was sent, or gave up, or this page isn't needed.
+        early: list[str] = []
+        async with asyncio.timeout(40):
+            while not early:
+                told = await page.evaluate("() => window.told.at(-1)?.state")
+                if told == "gave_up":
+                    break
+                if told == "running":
+                    done, said = await main.said("memberCall", "GET", "/v0/deliveries", "")
+                    if done and said["status"] == 200 and said["body"]["deliveries"]:
+                        early = re.findall(r"text \d+", json.dumps(said["body"]["deliveries"]))
+                await asyncio.sleep(0.1)
+        assert set(early) <= {f"text {text}"}, f"page {n}"
+        ended += len(await main.ends()) > 0
+
+        await spoil(n, damage["right"], damage["wrong"])
+        await main.open()
+        text += 1
+        await other.done("POST", path, {"text": f"text {text}"})
+        # What wasn't acknowledged is given again.
+        got = await texts(main, 2)
+        assert got == [f"text {text - 1}", f"text {text}"], f"page {n}"
+    assert ended > 0, "no page was needed"
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("told", [True, False], ids=["told", "silent"])
+async def test_a_worker_that_hangs_is_gone_before_the_next_one_opens(
+    page: Page, listed_relay: RelayProcess, told: bool
+) -> None:
+    """The old worker is in an endless loop with the databases open. Whether it
+    said that it ended or the person asks for another one, the browser ends it,
+    and the next one gets the files, with everything in them, at its first
+    start: it isn't told that someone else has them."""
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}/messages"
+    await page.evaluate("(told) => { window.hung = window.supervised('memberHang', told); }", told)
+    if not told:
+        await page.wait_for_timeout(500)
+        await page.evaluate("() => window.member.restart()")
+    assert await page.evaluate("() => window.hung") == [False, "interrupted"]
+    await main.running()
+    assert await main.ends() == (["panicked"] if told else [])
+    await main.done("POST", path, {"text": "text 1"})
+    assert await texts(other, 1) == ["text 1"]
+
+
+@pytest.mark.timeout(240)
+async def test_a_second_tab_waits_its_turn_and_starts_on_request(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """One tab runs the member. Another gets nothing of it, says what helps,
+    and changes nothing for the first. While the first's worker hangs and is
+    replaced, both ask for the databases and one has them. Once the first tab
+    has let go, the second starts when the person asks, without a reload."""
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}/messages"
+    words = await other.worker("endWords")
+    # `worker` is the page's own: the script didn't load.
+    known = await page.evaluate("() => Object.keys(window.HELP)")
+    assert sorted([*words, "worker"]) == sorted(known)
+
+    tab = await page.context.new_page()
+    await tab.goto(page.url)
+    await tab.wait_for_function("() => window.ready")
+    gave_up = "() => window.told.at(-1)?.state === 'gave_up'"
+    await tab.evaluate("(settings) => window.supervise(settings)", main.settings)
+    await tab.wait_for_function(gave_up, timeout=60_000)
+    last = await tab.evaluate("() => window.told.at(-1)")
+    assert last["why"] == "held"
+    assert "Another tab" in last["help"]
+    await main.done("POST", path, {"text": "text 1"})
+    assert await texts(other, 1) == ["text 1"]
+
+    # Both want them now.
+    await page.evaluate("() => { window.hung = window.supervised('memberHang', true); }")
+    assert await page.evaluate("() => window.hung") == [False, "interrupted"]
+    # What it said before doesn't count.
+    await tab.evaluate("() => { window.told.length = 0; window.member.restart(); }")
+    settled = "() => ['running', 'gave_up'].includes(window.told.at(-1)?.state)"
+    states = []
+    for one in (page, tab):
+        await one.wait_for_function(settled, timeout=60_000)
+        states.append(await one.evaluate("() => window.told.at(-1).state"))
+    assert sorted(states) == ["gave_up", "running"]
+
+    await page.evaluate("() => window.member.stop()")
+    await tab.evaluate("() => window.member.restart()")
+    await tab.wait_for_function("() => window.told.at(-1)?.state === 'running'")
+    second = Supervised(tab, listed_relay)
+    await second.done("POST", path, {"text": "text 2"})
+    assert await texts(other, 1) == ["text 2"]

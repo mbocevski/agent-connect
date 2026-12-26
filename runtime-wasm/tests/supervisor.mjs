@@ -1,0 +1,195 @@
+// The page's side of a member's worker (js/supervisor.js) and the worker's own
+// (js/worker.js), with made-up workers and a made-up time.
+import assert from "node:assert/strict";
+
+import { CallError, DELAYS_MS, HELP, SOUND_MS, Supervisor } from "../js/supervisor.js";
+import { serve } from "../js/worker.js";
+
+const settled = () => new Promise((done) => setImmediate(done));
+
+function made({ open = async () => {} } = {}) {
+  const workers = [], told = [], timers = [];
+  const time = { at: 0 };
+  const supervisor = new Supervisor({
+    start() {
+      const worker = new EventTarget();
+      Object.assign(worker, {
+        sent: [],
+        ended: false,
+        postMessage: (m) => worker.sent.push(m),
+        terminate: () => (worker.ended = true),
+        say: async (...data) => {
+          worker.dispatchEvent(new MessageEvent("message", { data }));
+          await settled();
+        },
+      });
+      workers.push(worker);
+      return worker;
+    },
+    open,
+    tell: (state) => told.push(state),
+    time: {
+      now: () => time.at,
+      after: (ms, f) => timers.push({ ms, f }),
+      cancel: () => timers.pop(),
+    },
+  });
+  const next = async () => {
+    const { ms, f } = timers.shift();
+    time.at += ms;
+    f();
+    await settled();
+  };
+  return { supervisor, workers, told, timers, time, next };
+}
+
+const refused = (call, code) =>
+  assert.rejects(call, (e) => e instanceof CallError && e.code === code);
+
+// A call's way there and back, and none before the node is open.
+{
+  const { supervisor, workers: [w], told } = made();
+  await refused(supervisor.call("early"), "not_running");
+  assert.deepEqual(w.sent, []);
+  await w.say("ready");
+  assert.deepEqual(told, [{ state: "running" }]);
+  const good = supervisor.call("a", 1);
+  const bad = assert.rejects(supervisor.call("b"), /^Error: no$/);
+  const [[one, ...first], [two]] = w.sent;
+  assert.deepEqual(first, ["a", [1]]);
+  await w.say(two, false, "no");
+  await w.say(one, true, "yes");
+  assert.equal(await good, "yes");
+  await bad;
+}
+
+// A module that ended: its worker goes, a call under way is told that nobody
+// knows, none is made twice, and what the old worker still says is ignored.
+{
+  const { supervisor, workers, told, next } = made();
+  await workers[0].say("ready");
+  const open = refused(supervisor.call("send"), "interrupted");
+  await workers[0].say("ended", "panicked");
+  await open;
+  assert.ok(workers[0].ended);
+  assert.deepEqual(told.at(-1), { state: "restarting", why: "panicked", inMs: DELAYS_MS[0] });
+  await refused(supervisor.call("send"), "not_running");
+  await workers[0].say("ended", "panicked");
+  assert.equal(told.length, 2);
+  assert.equal(workers.length, 1);
+  await next();
+  await workers[1].say("ready");
+  assert.deepEqual(told.at(-1), { state: "running" });
+  assert.deepEqual(workers[1].sent, [], "nothing is sent again");
+}
+
+// A fault that comes back at every start: later each time, then no more, until
+// someone asks. A node that doesn't open and a script that fails count too.
+{
+  let opens = 0;
+  const { supervisor, workers, told, timers, next } = made({
+    open: async () => { if (++opens === 2) throw Object.assign(new Error("no"), { why: "held" }); },
+  });
+  const faults = ["damaged", "held", "worker"];
+  for (let n = 0; n <= DELAYS_MS.length; n++) {
+    const why = faults[n] ?? "panicked";
+    const w = workers.at(-1);
+    if (why === "worker") w.dispatchEvent(new Event("error"));
+    else await w.say("ready");
+    if (why !== "worker" && why !== "held") await w.say("ended", why);
+    assert.ok(w.ended);
+    const inMs = DELAYS_MS[n];
+    assert.deepEqual(told.at(-1), inMs ? { state: "restarting", why, inMs } : { state: "gave_up", why, help: HELP[why] });
+    if (inMs) await next();
+  }
+  assert.deepEqual(timers, []);
+  await refused(supervisor.call("a"), "not_running");
+  const before = workers.length;
+  supervisor.restart();
+  assert.equal(workers.length, before + 1);
+  await workers.at(-1).say("ready");
+  assert.deepEqual(told.at(-1), { state: "running" });
+}
+
+// What no other try changes is told at once, and a word nobody knows is
+// "other". A person can still ask.
+{
+  for (const [why, state, as] of [["lost", "gave_up", "lost"], ["version", "gave_up", "version"],
+    ["settings", "gave_up", "settings"], ["toString", "restarting", "other"], [undefined, "restarting", "other"]]) {
+    const { supervisor, workers, told } = made({ open: async () => { throw Object.assign(new Error("no"), { why }); } });
+    await workers[0].say("ready");
+    assert.deepEqual([told.length, told[0].state, told[0].why], [1, state, as]);
+    supervisor.restart();
+    assert.equal(workers.length, 2);
+  }
+}
+
+// A worker that answers nothing and says nothing: the person asks for another,
+// also while one is waited for, and there is never more than one.
+{
+  const { supervisor, workers, told, timers } = made();
+  await workers[0].say("ready");
+  const open = refused(supervisor.call("hang"), "interrupted");
+  supervisor.restart();
+  assert.deepEqual(told.at(-1), { state: "starting" });
+  await open;
+  assert.ok(workers[0].ended);
+  await workers[1].say("ended", "panicked");
+  assert.equal(timers.length, 1);
+  supervisor.restart();
+  assert.deepEqual(timers, []);
+  assert.deepEqual(workers.map((w) => w.ended), [true, true, false]);
+  await workers[2].say("ready");
+  assert.deepEqual(told.at(-1), { state: "running" });
+}
+
+// One that ran for long starts the row anew. One that was stopped stays so.
+{
+  const { supervisor, workers, told, timers, time, next } = made();
+  await workers[0].say("ended", "panicked");
+  await next();
+  time.at += SOUND_MS;
+  await workers[1].say("ended", "panicked");
+  assert.equal(told.at(-1).inMs, DELAYS_MS[0]);
+  supervisor.stop();
+  assert.deepEqual(timers, []);
+  supervisor.restart();
+  assert.equal(workers.length, 2);
+}
+
+// Whoever reads of storage or of damage isn't led to delete the member.
+for (const [why, help] of Object.entries(HELP)) {
+  const risky = /stor(ed|age)|damage|room|space/i.test(help) && why !== "version";
+  assert.equal(/Don't clear this site's data/.test(help), risky, why);
+}
+assert.match(HELP.storage, /may be full, or the data may be damaged/);
+
+// The worker's side.
+{
+  const scope = new EventTarget(), said = [];
+  scope.postMessage = (m) => said.push(m);
+  let answer;
+  const ended = serve({
+    add: async (a, b) => a + b,
+    fail: () => { throw Object.assign(new Error("refused"), { why: "held" }); },
+    slow: () => new Promise((done) => (answer = done)),
+    trap: async () => { throw new WebAssembly.RuntimeError("unreachable"); },
+  }, scope);
+  const ask = async (...data) => {
+    scope.dispatchEvent(new MessageEvent("message", { data }));
+    await settled();
+  };
+  await ask(1, "add", [1, 2]);
+  await ask(2, "fail", []);
+  await ask(3, "slow", []);
+  assert.deepEqual(said.splice(0), [["ready"], [1, true, 3], [2, false, "refused", "held"]]);
+  // Not the module's: an error of the page's own script ends nothing.
+  scope.dispatchEvent(Object.assign(new Event("error"), { error: new TypeError("x") }));
+  assert.deepEqual(said, []);
+  await ask(4, "trap", []);
+  answer("late");
+  ended("damaged");
+  await ask(5, "add", [1, 2]);
+  assert.deepEqual(said, [["ended", "panicked", undefined]], "said once, and nothing after it");
+}
+console.log("supervisor: a worker that ended is replaced, later each time, and no call is made twice");

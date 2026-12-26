@@ -115,7 +115,7 @@ fn forget(id: u64) {
 /// [`forget`] from inside one of the socket's own handlers: once it has
 /// returned, since forgetting drops the handlers.
 fn forget_later(id: u64) {
-    wasm_bindgen_futures::spawn_local(async move { forget(id) });
+    crate::end::spawn(async move { forget(id) });
 }
 
 fn why(value: &JsValue) -> String {
@@ -351,7 +351,7 @@ impl Transport for BrowserTransport {
             Err(e) => {
                 let _ = tx.send(Err(TransportError::Request(e.to_string())));
             }
-            Ok(()) => wasm_bindgen_futures::spawn_local(async move {
+            Ok(()) => crate::end::spawn(async move {
                 let _ = tx.send(fetch(request).await.map_err(TransportError::Request));
             }),
         }
@@ -487,6 +487,6 @@ pub struct BrowserSpawn;
 
 impl Spawn for BrowserSpawn {
     fn spawn(&self, task: Task) {
-        wasm_bindgen_futures::spawn_local(task);
+        crate::end::spawn(task);
     }
 }

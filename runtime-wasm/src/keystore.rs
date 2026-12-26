@@ -237,7 +237,7 @@ impl Shared {
     fn flush_soon(&self) -> oneshot::Receiver<Result<(), KeyStoreError>> {
         let (tx, rx) = oneshot::channel();
         let shared = self.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        crate::end::spawn(async move {
             let _ = tx.send(shared.flush().await);
         });
         rx

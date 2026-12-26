@@ -288,7 +288,7 @@ impl TestMember {
         settings: String,
         human: bool,
         test_human: bool,
-    ) -> Result<TestMember, JsError> {
+    ) -> Result<TestMember, JsValue> {
         let keys = BrowserKeyStore::open_in(&name, true).await.map_err(js)?;
         let vfs = crate::storage::MEMORY_VFS;
         Self::open_on(keys, vfs, &Empty, &settings, human, test_human).await
@@ -394,7 +394,7 @@ impl TestMember {
         settings: &str,
         human: bool,
         test_human: bool,
-    ) -> Result<TestMember, JsError> {
+    ) -> Result<TestMember, JsValue> {
         use agentconnect_runtime::api_server::router::Router;
         use agentconnect_runtime::node::Options;
         use agentconnect_runtime::tokens::Presented;
@@ -410,8 +410,7 @@ impl TestMember {
         };
         let opened = host
             .open_node_with(vfs, files, &settings, human, options)
-            .await
-            .map_err(js)?;
+            .await?;
         let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
         Ok(Self {
             host,
