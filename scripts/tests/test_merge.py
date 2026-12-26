@@ -170,6 +170,16 @@ def test_verified_commits_pass_the_signature_gate(tmp_path: Path) -> None:
     assert "not a Conventional Commit" in result.stderr
 
 
+def test_a_frozen_environment_adds_no_warning_before_a_refusal(tmp_path: Path) -> None:
+    """CI sets UV_FROZEN, which uv warns about beside --no-project; the warning
+    would stand before whatever the script has to say."""
+    pr = _pr(title="build(deps): bump x", body=FLAGGED)
+    result = _run(tmp_path, pr, _sigs(("aaa1111", GOOD)), UV_FROZEN="1")
+    assert result.returncode != 0
+    assert "title/body contains" in result.stderr
+    assert "warning:" not in result.stderr
+
+
 FLAGGED = "Merge pull request #1 from someone/cl" + "aude/branch"
 
 
