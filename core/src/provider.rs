@@ -1564,6 +1564,99 @@ fn mls_group_tables(conn: &Connection) -> Result<Vec<String>> {
         .map_err(storage)
 }
 
+/// The finished schema of a new store: what OpenMLS's migrations leave in an
+/// empty database, and [`RECORDS_SCHEMA`].
+#[cfg(feature = "sqlite")]
+struct NewStore {
+    /// The statements that make its tables, then its indexes.
+    schema: Vec<String>,
+    /// The migrations' history: version, name, time and checksum.
+    migrations: Vec<(i64, String, String, String)>,
+}
+
+/// The migrations' history (its name is OpenMLS's).
+#[cfg(feature = "sqlite")]
+const MIGRATIONS_TABLE: &str = "openmls_sqlite_storage_migrations";
+
+#[cfg(feature = "sqlite")]
+impl NewStore {
+    /// Runs the migrations once in memory, as OpenMLS doesn't expose them.
+    fn get() -> Result<&'static Self> {
+        static NEW: std::sync::OnceLock<NewStore> = std::sync::OnceLock::new();
+        if let Some(new) = NEW.get() {
+            return Ok(new);
+        }
+        let mut conn = crate::db::open_memory().map_err(storage)?;
+        migrate(&mut conn)?;
+        let new = Self::read(&conn).map_err(storage)?;
+        Ok(NEW.get_or_init(|| new))
+    }
+
+    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        let schema = conn
+            .prepare(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL \
+                 AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY type = 'table' DESC, rowid",
+            )?
+            .query_map((), |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let migrations = conn
+            .prepare(&format!(
+                "SELECT version, name, applied_on, checksum FROM {MIGRATIONS_TABLE} \
+                 ORDER BY version"
+            ))?
+            .query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self { schema, migrations })
+    }
+
+    /// Makes the empty database of `store` such a store, in one transaction: a
+    /// cut-off leaves it empty, and it costs one synced commit where the
+    /// migrations cost one each. `after` is called after each statement.
+    fn write(&self, store: &SqliteStore, after: impl FnMut() -> Result<()>) -> Result<()> {
+        let tx = crate::journal::Tx::begin(store)?;
+        self.run(store.conn(), after)?;
+        tx.commit()
+    }
+
+    fn run(&self, conn: &Connection, mut after: impl FnMut() -> Result<()>) -> Result<()> {
+        for sql in &self.schema {
+            conn.execute(sql, ()).map_err(storage)?;
+            after()?;
+        }
+        for (version, name, applied_on, checksum) in &self.migrations {
+            conn.execute(
+                &format!(
+                    "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum) \
+                     VALUES (?, ?, ?, ?)"
+                ),
+                (version, name, applied_on, checksum),
+            )
+            .map_err(storage)?;
+            after()?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs OpenMLS's migrations and makes our own tables.
+#[cfg(feature = "sqlite")]
+fn migrate(conn: &mut Connection) -> Result<()> {
+    SqliteStorageProvider::<JsonCodec, &mut Connection>::new(conn)
+        .run_migrations()
+        .map_err(storage)?;
+    conn.execute_batch(RECORDS_SCHEMA).map_err(storage)
+}
+
+/// Whether nothing was ever made in the database.
+#[cfg(feature = "sqlite")]
+fn is_empty(conn: &Connection) -> Result<bool> {
+    conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)", (), |r| {
+        r.get(0)
+    })
+    .map_err(storage)
+}
+
 /// Deletes the HPKE key pairs of groups that have no state left: what
 /// deleting a group left behind before SR-61 was fixed. A group's state is
 /// always written with its key pairs, so these belong to no group.
@@ -1814,7 +1907,8 @@ impl SqliteStore {
     ///   key, or a file that isn't an encrypted store).
     /// - [`Error::Storage`] on any other SQLite or migration error.
     ///
-    /// Opening runs OpenMLS's migrations. An existing file with a migration
+    /// Opening runs OpenMLS's migrations; an empty file is made with their
+    /// result in one transaction. An existing file with a migration
     /// pending is copied first and put back if they fail, or if the process
     /// dies during them (the next open finds the copy `<file>.premigration`):
     /// openmls#2322.
@@ -1957,26 +2051,35 @@ impl SqliteStore {
         // Durable commits (a crash never loses a committed journal entry)
         // and removed rows (consumed plaintext) overwritten in the file.
         conn.execute_batch(CONNECTION_PRAGMAS).map_err(storage)?;
-        SqliteStorageProvider::<JsonCodec, &mut Connection>::new(&mut conn)
-            .run_migrations()
-            .map_err(storage)?;
-        conn.execute_batch(RECORDS_SCHEMA).map_err(storage)?;
-        sweep_orphan_epoch_keys(&conn)?;
-        let group_tables = mls_group_tables(&conn)?;
-        Ok(Self {
+        let new = is_empty(&conn)?;
+        if !new {
+            migrate(&mut conn)?;
+        }
+        let mut store = Self::around(conn);
+        if new {
+            NewStore::get()?.write(&store, || Ok(()))?;
+        }
+        sweep_orphan_epoch_keys(store.conn())?;
+        store.group_tables = mls_group_tables(store.conn())?;
+        Ok(store)
+    }
+
+    /// A store on `conn`, whose tables may not be there yet.
+    fn around(conn: Connection) -> Self {
+        Self {
             mls: SqliteMls {
                 conn,
                 faults: StoreFaults::default(),
                 checks: false,
             },
-            group_tables,
+            group_tables: Vec::new(),
             depth: std::cell::Cell::new(0),
             undo_all: std::cell::Cell::new(false),
             rolled_back: std::cell::Cell::new(false),
             changes: std::cell::Cell::new(0),
             #[cfg(unix)]
             reopen: None,
-        })
+        }
     }
 
     /// Opens the database again if its connection has broken
@@ -2871,6 +2974,160 @@ mod tests {
             .unwrap()
             .query_row("SELECT count(*) FROM openmls_group_data", [], |r| r.get(0))
             .unwrap()
+    }
+
+    /// All a new store holds but the times of its migrations.
+    fn new_store_content(conn: &Connection) -> Vec<String> {
+        let mut read = Vec::new();
+        for sql in [
+            "SELECT type || name || tbl_name || coalesce(sql, '') FROM sqlite_master \
+             ORDER BY type, name",
+            "SELECT version || name || checksum FROM openmls_sqlite_storage_migrations \
+             ORDER BY version",
+        ] {
+            let mut rows = conn.prepare(sql).unwrap();
+            let rows = rows.query_map((), |r| r.get(0)).unwrap();
+            read.extend(rows.map(Result::unwrap));
+        }
+        read
+    }
+
+    /// A store made at once is the one the migrations make, and holds no
+    /// other row.
+    #[test]
+    fn a_new_store_is_what_the_migrations_make() {
+        let mut migrated = crate::db::open_memory().unwrap();
+        migrate(&mut migrated).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&db(&dir), &key("new")).unwrap();
+        assert_eq!(
+            new_store_content(store.conn()),
+            new_store_content(&migrated)
+        );
+        for conn in [store.conn(), &migrated] {
+            let tables: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .unwrap()
+                .query_map((), |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for table in tables {
+                let rows: i64 = conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), (), |r| r.get(0))
+                    .unwrap();
+                assert_eq!(rows > 0, table == MIGRATIONS_TABLE, "{table}");
+            }
+        }
+    }
+
+    /// A process that dies while it makes a new store leaves an empty one,
+    /// with a journal to roll back; the next open makes it. The copies taken
+    /// after each statement are what such a kill leaves.
+    #[test]
+    fn a_new_store_cut_off_at_any_statement_is_made_by_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key("cut");
+        let path = db(&dir);
+        let conn = open_keyed(&path, &k, OpenFlags::default()).unwrap();
+        // So small a cache that pages reach the file before the commit.
+        conn.execute_batch("PRAGMA cache_size = 2").unwrap();
+        let store = SqliteStore::around(conn);
+        let copies = tempfile::tempdir().unwrap();
+        let copy = |n: usize| copies.path().join(format!("{n}.sqlite3"));
+        let journal = |of: &Path| with_suffix(of, "-journal");
+        let mut n = 0;
+        let mut spilled = 0;
+        NewStore::get()
+            .unwrap()
+            .write(&store, || {
+                std::fs::copy(&path, copy(n)).unwrap();
+                std::fs::copy(journal(&path), journal(&copy(n))).unwrap();
+                for file in [copy(n), journal(&copy(n))] {
+                    let bytes = std::fs::read(file).unwrap();
+                    for plain in [&b"SQLite format 3"[..], b"openmls", b"CREATE"] {
+                        assert!(!bytes.windows(plain.len()).any(|w| w == plain));
+                    }
+                }
+                spilled += usize::from(std::fs::metadata(copy(n)).unwrap().len() > 0);
+                n += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(n > 20 && spilled > 0, "{n} statements, {spilled} spilled");
+        let made = new_store_content(store.conn());
+        for n in 0..n {
+            let conn = open_keyed(&copy(n), &k, OpenFlags::default()).unwrap();
+            assert!(is_empty(&conn).unwrap(), "statement {n}");
+            drop(conn);
+            let store = SqliteStore::open(&copy(n), &k).unwrap();
+            assert_eq!(new_store_content(store.conn()), made, "statement {n}");
+        }
+    }
+
+    /// A disk that fills up at any page leaves an empty store too, and the
+    /// next open makes it.
+    #[test]
+    fn a_new_store_on_a_full_disk_stays_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key("full");
+        let path = db(&dir);
+        let mut full = 0;
+        loop {
+            let conn = open_keyed(&path, &k, OpenFlags::default()).unwrap();
+            conn.execute_batch(&format!("PRAGMA max_page_count = {}", full + 1))
+                .unwrap();
+            let store = SqliteStore::around(conn);
+            let Err(e) = NewStore::get().unwrap().write(&store, || Ok(())) else {
+                break;
+            };
+            assert!(e.to_string().contains("is full"), "{full} pages: {e}");
+            assert!(is_empty(store.conn()).unwrap(), "{full} pages");
+            full += 1;
+        }
+        assert!(full > 10, "{full}");
+        SqliteStore::open(&path, &k).unwrap();
+    }
+
+    /// One that fails partway leaves an empty store too.
+    #[test]
+    fn a_new_store_that_fails_partway_stays_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_keyed(&db(&dir), &key("fails"), OpenFlags::default()).unwrap();
+        let store = SqliteStore::around(conn);
+        let mut left = 5;
+        let failed = NewStore::get().unwrap().write(&store, || {
+            left -= 1;
+            if left == 0 {
+                return Err(storage("cut off"));
+            }
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(is_empty(store.conn()).unwrap());
+    }
+
+    /// An earlier version ran the migrations on a new file one by one: one
+    /// it was cut off in has some of them, and is migrated from there.
+    #[test]
+    fn a_store_cut_off_between_two_migrations_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key("between");
+        let path = db(&dir);
+        let new = NewStore::get().unwrap();
+        // The first step of the migrations: their history, still empty.
+        let history = new.schema.iter().find(|s| s.contains(MIGRATIONS_TABLE));
+        open_keyed(&path, &k, OpenFlags::default())
+            .unwrap()
+            .execute(history.unwrap(), ())
+            .unwrap();
+        let store = SqliteStore::open(&path, &k).unwrap();
+        let mut migrated = crate::db::open_memory().unwrap();
+        migrate(&mut migrated).unwrap();
+        assert_eq!(
+            new_store_content(store.conn()),
+            new_store_content(&migrated)
+        );
     }
 
     /// A store an older build made is migrated when it is opened, and keeps

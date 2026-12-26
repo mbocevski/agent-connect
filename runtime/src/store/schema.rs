@@ -9,10 +9,11 @@
 //! "Daemon database schema"). A file at a newer version than
 //! [`SCHEMA_VERSION`] is refused before anything is written to it.
 //!
-//! It runs over any [`Storage`], native or the browser's: one statement at
-//! a time, each in a transaction of its own (as the Python store's
-//! `executescript` commits each). How the file is kept on disk (WAL, its
-//! sync, its permissions) is the storage's own business, set when it opens.
+//! It runs over any [`Storage`], native or the browser's, in one
+//! transaction: a start cut off anywhere leaves the file as it was, and a
+//! new file costs one synced commit, not one for each statement. How the file
+//! is kept on disk (WAL, its sync, its permissions) is the storage's own
+//! business, set when it opens.
 
 use crate::platform::{SqlValue, Storage, StorageError, Tx};
 
@@ -81,7 +82,11 @@ pub fn statements() -> impl Iterator<Item = &'static str> {
 ///
 /// The database's failure.
 pub fn version<S: Storage>(db: &S) -> Result<i64, StorageError> {
-    let rows = db.transaction(|tx| tx.query("PRAGMA user_version", &[]))?;
+    db.transaction(|tx| version_in(tx))
+}
+
+fn version_in(tx: &dyn Tx) -> Result<i64, StorageError> {
+    let rows = tx.query("PRAGMA user_version", &[])?;
     match rows.first().and_then(|r| r.first()) {
         Some(SqlValue::Integer(n)) => Ok(*n),
         _ => Err(StorageError::Backend("no user_version".into())),
@@ -112,7 +117,11 @@ pub fn refuse_retired<S: Storage>(db: &S) -> Result<(), StorageError> {
 /// [`StorageError::UnknownSchema`] for a file at a newer version (left as it
 /// was), or the database's failure.
 pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
-    let found = version(db)?;
+    db.transaction(prepare_in)
+}
+
+fn prepare_in(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    let found = version_in(tx)?;
     if found > SCHEMA_VERSION {
         return Err(StorageError::UnknownSchema {
             found,
@@ -121,15 +130,15 @@ pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
     }
     // Before version 4 the A2A context didn't say which adapter kept it. Its
     // rows don't outlive a node's start: the table is made again.
-    let context = columns(db, "a2a_context")?;
+    let context = columns(tx, "a2a_context")?;
     if !context.is_empty() && !context.iter().any(|c| c == "adapter") {
-        run(db, "DROP TABLE a2a_context")?;
+        run(tx, "DROP TABLE a2a_context")?;
     }
     for statement in statements() {
-        run(db, statement)?;
+        run(tx, statement)?;
     }
     add_columns(
-        db,
+        tx,
         "events",
         &[
             ("event_id", "TEXT"),
@@ -138,11 +147,11 @@ pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
             ("restricted_seq", "INTEGER"),
         ],
     )?;
-    migrate_delivery(db)?;
-    add_columns(db, "members", &[("verified_epoch", "INTEGER")])?;
-    migrate_knock_requests(db)?;
+    migrate_delivery(tx)?;
+    add_columns(tx, "members", &[("verified_epoch", "INTEGER")])?;
+    migrate_knock_requests(tx)?;
     add_columns(
-        db,
+        tx,
         "invites",
         &[
             ("replica", "INTEGER NOT NULL DEFAULT 0"),
@@ -152,60 +161,55 @@ pub fn prepare<S: Storage>(db: &S) -> Result<(), StorageError> {
             ("or_introduced", "INTEGER NOT NULL DEFAULT 0"),
         ],
     )?;
-    add_columns(db, "approvals", &[("instance_id", "TEXT")])?;
-    add_columns(db, "feed", &[("at", "INTEGER NOT NULL DEFAULT 0")])?;
-    add_columns(db, "sas_held", &[("names", "INTEGER NOT NULL DEFAULT 0")])?;
+    add_columns(tx, "approvals", &[("instance_id", "TEXT")])?;
+    add_columns(tx, "feed", &[("at", "INTEGER NOT NULL DEFAULT 0")])?;
+    add_columns(tx, "sas_held", &[("names", "INTEGER NOT NULL DEFAULT 0")])?;
     // Handled-id keys were bare ids before they were namespaced: an old
     // row can't be migrated and, being peer-chosen, could equal a new key
     // and hide a delivery; so old rows are cleared, once.
-    if kv_get(db, "schema/handled_keys")?.as_deref() != Some("namespaced") {
-        db.transaction(|tx| {
-            tx.execute("DELETE FROM handled WHERE key NOT LIKE '[%'", &[])?;
-            kv_set(tx, "schema/handled_keys", "namespaced")
-        })?;
+    if kv_get(tx, "schema/handled_keys")?.as_deref() != Some("namespaced") {
+        tx.execute("DELETE FROM handled WHERE key NOT LIKE '[%'", &[])?;
+        kv_set(tx, "schema/handled_keys", "namespaced")?;
     }
-    reset_verified_once(db)?;
-    drop_vouches_once(db)?;
-    mark_owner_states_once(db)?;
-    let event_columns = columns(db, "adapter_events")?;
+    reset_verified_once(tx)?;
+    drop_vouches_once(tx)?;
+    mark_owner_states_once(tx)?;
+    let event_columns = columns(tx, "adapter_events")?;
     if !event_columns.iter().any(|c| c == "group_id") {
-        run(db, "ALTER TABLE adapter_events ADD COLUMN group_id TEXT")?;
+        run(tx, "ALTER TABLE adapter_events ADD COLUMN group_id TEXT")?;
         run(
-            db,
+            tx,
             "UPDATE adapter_events SET group_id = json_extract(payload, '$.group.id')",
         )?;
     }
     if !event_columns.iter().any(|c| c == "addressed") {
         run(
-            db,
+            tx,
             "ALTER TABLE adapter_events ADD COLUMN addressed INTEGER NOT NULL DEFAULT 0",
         )?;
         run(
-            db,
+            tx,
             "UPDATE adapter_events SET addressed = 1 \
              WHERE json_extract(payload, '$.addressed_to_me') = 1",
         )?;
     }
     for index in INDEXES {
-        run(db, index)?;
+        run(tx, index)?;
     }
-    run(db, &format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+    run(tx, &format!("PRAGMA user_version = {SCHEMA_VERSION}"))
 }
 
-/// One statement, committed on its own (the Python store's `execute`
-/// outside a transaction).
-fn run<S: Storage>(db: &S, sql: &str) -> Result<(), StorageError> {
-    db.transaction(|tx| tx.execute(sql, &[]).map(drop))
+/// One statement.
+fn run(tx: &mut dyn Tx, sql: &str) -> Result<(), StorageError> {
+    tx.execute(sql, &[]).map(drop)
 }
 
 /// The table's column names (`pragma_table_info`).
-fn columns<S: Storage>(db: &S, table: &str) -> Result<Vec<String>, StorageError> {
-    let rows = db.transaction(|tx| {
-        tx.query(
-            "SELECT name FROM pragma_table_info(?)",
-            &[SqlValue::Text(table.into())],
-        )
-    })?;
+fn columns(tx: &dyn Tx, table: &str) -> Result<Vec<String>, StorageError> {
+    let rows = tx.query(
+        "SELECT name FROM pragma_table_info(?)",
+        &[SqlValue::Text(table.into())],
+    )?;
     Ok(rows
         .into_iter()
         .filter_map(|r| match r.into_iter().next() {
@@ -216,16 +220,12 @@ fn columns<S: Storage>(db: &S, table: &str) -> Result<Vec<String>, StorageError>
 }
 
 /// Add each of `added` (name, declaration) the table lacks, in order.
-fn add_columns<S: Storage>(
-    db: &S,
-    table: &str,
-    added: &[(&str, &str)],
-) -> Result<(), StorageError> {
-    let have = columns(db, table)?;
+fn add_columns(tx: &mut dyn Tx, table: &str, added: &[(&str, &str)]) -> Result<(), StorageError> {
+    let have = columns(tx, table)?;
     for (column, decl) in added {
         if !have.iter().any(|c| c == column) {
             run(
-                db,
+                tx,
                 &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
             )?;
         }
@@ -233,13 +233,11 @@ fn add_columns<S: Storage>(
     Ok(())
 }
 
-fn kv_get<S: Storage>(db: &S, key: &str) -> Result<Option<String>, StorageError> {
-    let rows = db.transaction(|tx| {
-        tx.query(
-            "SELECT value FROM kv WHERE key = ?",
-            &[SqlValue::Text(key.into())],
-        )
-    })?;
+fn kv_get(tx: &dyn Tx, key: &str) -> Result<Option<String>, StorageError> {
+    let rows = tx.query(
+        "SELECT value FROM kv WHERE key = ?",
+        &[SqlValue::Text(key.into())],
+    )?;
     Ok(rows
         .into_iter()
         .next()
@@ -261,8 +259,8 @@ fn kv_set(tx: &mut dyn Tx, key: &str, value: &str) -> Result<(), StorageError> {
 
 /// Columns and totals group mode and per-adapter delivery added
 /// (`_migrate_delivery`).
-fn migrate_delivery<S: Storage>(db: &S) -> Result<(), StorageError> {
-    let have = columns(db, "groups")?;
+fn migrate_delivery(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    let have = columns(tx, "groups")?;
     for (column, decl) in [
         ("hidden", "INTEGER NOT NULL DEFAULT 0"),
         ("origin", "TEXT"),
@@ -271,36 +269,34 @@ fn migrate_delivery<S: Storage>(db: &S) -> Result<(), StorageError> {
     ] {
         if !have.iter().any(|c| c == column) {
             run(
-                db,
+                tx,
                 &format!("ALTER TABLE groups ADD COLUMN {column} {decl}"),
             )?;
             if column == "adapters" {
-                db.transaction(|tx| kv_set(tx, GROUP_ADAPTERS_KEY, "pending"))?;
+                kv_set(tx, GROUP_ADAPTERS_KEY, "pending")?;
             }
         }
     }
-    add_columns(db, "inbox", &[("unacked", "INTEGER NOT NULL DEFAULT 0")])?;
-    add_columns(db, "asked_requests", &[("sender", "TEXT")])?;
-    if kv_get(db, "schema/inbox_pending_bytes")?.as_deref() != Some("1") {
-        db.transaction(|tx| {
-            tx.execute("DELETE FROM inbox_pending_bytes", &[])?;
-            tx.execute(
-                "INSERT INTO inbox_pending_bytes (group_id, bytes) SELECT group_id, \
+    add_columns(tx, "inbox", &[("unacked", "INTEGER NOT NULL DEFAULT 0")])?;
+    add_columns(tx, "asked_requests", &[("sender", "TEXT")])?;
+    if kv_get(tx, "schema/inbox_pending_bytes")?.as_deref() != Some("1") {
+        tx.execute("DELETE FROM inbox_pending_bytes", &[])?;
+        tx.execute(
+            "INSERT INTO inbox_pending_bytes (group_id, bytes) SELECT group_id, \
                  SUM(LENGTH(CAST(delivery AS BLOB))) FROM inbox WHERE state = 'pending' \
                  AND group_id IS NOT NULL AND delivery IS NOT NULL GROUP BY group_id",
-                &[],
-            )?;
-            kv_set(tx, "schema/inbox_pending_bytes", "1")
-        })?;
+            &[],
+        )?;
+        kv_set(tx, "schema/inbox_pending_bytes", "1")?;
     }
     Ok(())
 }
 
 /// The rule that approved a knock, and its anchor (ADR-007), and what the
 /// human's list of automatic approvals shows (`_migrate_knock_requests`).
-fn migrate_knock_requests<S: Storage>(db: &S) -> Result<(), StorageError> {
+fn migrate_knock_requests(tx: &mut dyn Tx) -> Result<(), StorageError> {
     add_columns(
-        db,
+        tx,
         "knock_requests",
         &[
             ("rule", "TEXT"),
@@ -312,7 +308,7 @@ fn migrate_knock_requests<S: Storage>(db: &S) -> Result<(), StorageError> {
         ],
     )?;
     add_columns(
-        db,
+        tx,
         "auto_connections",
         &[
             ("expires_at", "INTEGER"),
@@ -333,57 +329,51 @@ fn migrate_knock_requests<S: Storage>(db: &S) -> Result<(), StorageError> {
 
 /// SPEC §11.8: reset every verified flag once, in one transaction with its
 /// marker, before anything is delivered (`_reset_verified_once`).
-fn reset_verified_once<S: Storage>(db: &S) -> Result<(), StorageError> {
-    if kv_get(db, SAS_RUN_MARKER.0)?.as_deref() == Some(SAS_RUN_MARKER.1) {
+fn reset_verified_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    if kv_get(tx, SAS_RUN_MARKER.0)?.as_deref() == Some(SAS_RUN_MARKER.1) {
         return Ok(());
     }
-    db.transaction(|tx| {
-        let reset = tx.execute(
-            "UPDATE members SET verified = 0, verified_epoch = NULL WHERE verified = 1",
-            &[],
-        )?;
-        if reset.changes > 0 {
-            kv_set(tx, SAS_RESET_NOTICE, &reset.changes.to_string())?;
-        }
-        kv_set(tx, SAS_RUN_MARKER.0, SAS_RUN_MARKER.1)
-    })
+    let reset = tx.execute(
+        "UPDATE members SET verified = 0, verified_epoch = NULL WHERE verified = 1",
+        &[],
+    )?;
+    if reset.changes > 0 {
+        kv_set(tx, SAS_RESET_NOTICE, &reset.changes.to_string())?;
+    }
+    kv_set(tx, SAS_RUN_MARKER.0, SAS_RUN_MARKER.1)
 }
 
 /// Before its marker, a listing's owner checks were kept when it named
 /// another domain or passed to another key, and a row doesn't say whose they
 /// are: drop what could show a listing as verified, once. A negative result
 /// stays (SPEC §13.2.4: only a later vouch clears it).
-fn drop_vouches_once<S: Storage>(db: &S) -> Result<(), StorageError> {
-    if kv_get(db, OWNER_CHECKS_MARKER.0)?.as_deref() == Some(OWNER_CHECKS_MARKER.1) {
+fn drop_vouches_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    if kv_get(tx, OWNER_CHECKS_MARKER.0)?.as_deref() == Some(OWNER_CHECKS_MARKER.1) {
         return Ok(());
     }
-    db.transaction(|tx| {
-        tx.execute(
-            "UPDATE listings_seen SET last_vouched_at = NULL, latest_at = NULL, latest = NULL",
-            &[],
-        )?;
-        kv_set(tx, OWNER_CHECKS_MARKER.0, OWNER_CHECKS_MARKER.1)
-    })
+    tx.execute(
+        "UPDATE listings_seen SET last_vouched_at = NULL, latest_at = NULL, latest = NULL",
+        &[],
+    )?;
+    kv_set(tx, OWNER_CHECKS_MARKER.0, OWNER_CHECKS_MARKER.1)
 }
 
 /// The same for the copies of an owner state that a knock and a peer met
 /// through one keep: none that claims a vouch counts until the domain is
 /// checked again, once. The others stay.
-fn mark_owner_states_once<S: Storage>(db: &S) -> Result<(), StorageError> {
-    if kv_get(db, OWNER_STATES_MARKER.0)?.as_deref() == Some(OWNER_STATES_MARKER.1) {
+fn mark_owner_states_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    if kv_get(tx, OWNER_STATES_MARKER.0)?.as_deref() == Some(OWNER_STATES_MARKER.1) {
         return Ok(());
     }
-    db.transaction(|tx| {
-        for table in ["knocks", "listed_peers"] {
-            tx.execute(
-                &format!(
-                    "UPDATE {table} SET owner_state = ? WHERE owner_state IN ('verified', 'stale')"
-                ),
-                &[SqlValue::Text(super::sent::UNCHECKED_SINCE_UPDATE.into())],
-            )?;
-        }
-        kv_set(tx, OWNER_STATES_MARKER.0, OWNER_STATES_MARKER.1)
-    })
+    for table in ["knocks", "listed_peers"] {
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET owner_state = ? WHERE owner_state IN ('verified', 'stale')"
+            ),
+            &[SqlValue::Text(super::sent::UNCHECKED_SINCE_UPDATE.into())],
+        )?;
+    }
+    kv_set(tx, OWNER_STATES_MARKER.0, OWNER_STATES_MARKER.1)
 }
 
 #[cfg(test)]
@@ -391,10 +381,8 @@ mod tests {
     use super::*;
     use crate::platform::{Executed, Rows};
 
-    /// A storage whose every query answers the same rows.
+    /// A storage, and its transaction, whose every query answers the same rows.
     struct Canned(Rows);
-
-    struct CannedTx(Rows);
 
     thread_local! {
         /// The statements this thread's canned transactions ran.
@@ -405,7 +393,7 @@ mod tests {
         WRITES.with(|w| w.borrow_mut().drain(..).collect())
     }
 
-    impl Tx for CannedTx {
+    impl Tx for Canned {
         fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Rows, StorageError> {
             Ok(self.0.clone())
         }
@@ -426,7 +414,7 @@ mod tests {
             &self,
             f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
         ) -> Result<R, StorageError> {
-            f(&mut CannedTx(self.0.clone()))
+            f(&mut Canned(self.0.clone()))
         }
     }
 
@@ -445,8 +433,8 @@ mod tests {
     #[test]
     fn only_a_missing_column_is_added() {
         writes();
-        let have = Canned(vec![vec![SqlValue::Text("id".into())]]);
-        add_columns(&have, "t", &[("id", "TEXT"), ("at", "INTEGER")]).unwrap();
+        let mut have = Canned(vec![vec![SqlValue::Text("id".into())]]);
+        add_columns(&mut have, "t", &[("id", "TEXT"), ("at", "INTEGER")]).unwrap();
         assert_eq!(writes(), ["ALTER TABLE t ADD COLUMN at INTEGER"]);
     }
 
@@ -456,9 +444,9 @@ mod tests {
     #[test]
     fn the_sas_reset_runs_once() {
         writes();
-        reset_verified_once(&one(SqlValue::Text(SAS_RUN_MARKER.1.into()))).unwrap();
+        reset_verified_once(&mut one(SqlValue::Text(SAS_RUN_MARKER.1.into()))).unwrap();
         assert_eq!(writes(), Vec::<String>::new(), "already marked");
-        reset_verified_once(&Canned(vec![])).unwrap();
+        reset_verified_once(&mut Canned(vec![])).unwrap();
         let ran = writes();
         assert_eq!(ran.len(), 2, "{ran:?}");
         assert!(
