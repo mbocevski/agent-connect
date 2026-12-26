@@ -434,7 +434,9 @@ hasn't been checked since, so take the owner as not verified. The runtime
 doesn't check by itself. The next check of the same listing, with the same
 domain and key, replaces it once the domain answers: start `agentconnect knock`
 on the listing again and agree to the check, and you can still say no to the
-knock itself. States that didn't claim a vouch stay as they are.
+knock itself. States that didn't claim a vouch stay as they are. The event
+history from before the update may still show the old state: the current one is
+in the peer's details (`listed_as`).
 
 ## Approving knocks
 
