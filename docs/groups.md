@@ -683,7 +683,9 @@ default, the relay's message lifetime), the leaver deletes its state and
 reports `left` with `confirmed: false`. Only the time in which the daemon has been
 running counts, so a clock that jumps ahead ends no leave early. On a computer
 that is on for 8 hours a day, the 7 days take three weeks. Any other member that
-is online, and isn't leaving itself, completes the leave sooner. The other members still list its
+is online, and isn't leaving itself, completes the leave sooner. If your daemon only
+ever runs for a short time, say a minute a day, and no other member comes
+online, the leave in practice never ends: it stays in `groups show` as `Leaving`. The other members still list its
 leaf until one of them removes it.
 
 However a group ends, if its state can't be deleted at once (a full disk, for

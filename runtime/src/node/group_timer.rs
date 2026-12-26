@@ -890,6 +890,13 @@ pub(super) mod tests {
             node.count_running();
             assert_eq!(ran(&since), 60, "{spoil}");
         }
+        // A beginning that can't be read isn't counted, and holds up no count.
+        let spoilt = "INSERT OR REPLACE INTO kv (key, value) \
+                      VALUES ('leaving/g2', '1'), ('leaving_since/g2', x'ff')";
+        node.stored(|tx| tx.execute(spoilt, &[])).unwrap();
+        node.timer.advance(Duration::from_secs(60));
+        node.count_running();
+        assert_eq!(ran(&since), 120);
         node.stored(|tx| kv::set(tx, &format!("leaving_since/{group}"), "5"))
             .unwrap();
         node.count_running();

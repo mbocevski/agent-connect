@@ -49,7 +49,9 @@ fn save(tx: &mut dyn Tx, counted: &Counted) -> Result<(), StorageError> {
 }
 
 /// Count the `ran` seconds that the runtime has been running since the last
-/// pass for each leave under way. What was counted goes with its leave.
+/// pass for each leave under way. What was counted goes with its leave. One whose
+/// beginning isn't text (a damaged database) is left out, so that it holds up no
+/// other count.
 ///
 /// # Errors
 ///
@@ -60,7 +62,8 @@ pub fn pass(tx: &mut dyn Tx, ran: i64) -> Result<(), StorageError> {
     for r in tx.query(
         "SELECT substr(l.key, 9), s.value FROM kv l \
          JOIN kv s ON s.key = 'leaving_since/' || substr(l.key, 9) \
-         WHERE l.key LIKE 'leaving/%' AND l.value = '1' AND s.value <> ''",
+         WHERE l.key LIKE 'leaving/%' AND l.value = '1' AND s.value <> '' \
+         AND typeof(l.key) = 'text' AND typeof(s.value) = 'text'",
         &[],
     )? {
         let (group_id, since) = (text(&r[0], "kv.leaving")?, text(&r[1], "kv.leaving_since")?);
