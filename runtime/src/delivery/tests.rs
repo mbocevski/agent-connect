@@ -801,7 +801,7 @@ async fn the_stand_in_answers_as_its_docs_say() {
     assert_eq!(host.unavailable("g").unwrap(), None);
     assert!(!host.gated("g").unwrap() && !host.restricted("g").unwrap());
     assert!(!host.ending("g", "p", "").unwrap());
-    assert_eq!(host.member("g", "p").unwrap(), None);
+    assert_eq!(host.member("g", "p", "i").unwrap(), None);
     assert_eq!(
         host.trust_of("g", "p", false).unwrap(),
         ("unverified".into(), None)

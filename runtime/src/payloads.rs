@@ -148,6 +148,7 @@ pub fn message_payload(view: &Json, delivery: &Json) -> Json {
                     "verified",
                     "trust",
                     "anchor",
+                    "new_since_verified",
                 ]
                 .iter()
                 .map(|k| ((*k).to_owned(), field(sender, k).clone()))

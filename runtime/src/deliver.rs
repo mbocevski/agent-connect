@@ -90,13 +90,16 @@ crate::redact::redacting_debug!(Row {
 pub struct Member {
     /// Whether a human verified it.
     pub verified: bool,
+    /// Whether the instance asked about joined after that (`None`: unknown).
+    /// `false` for a member that isn't verified.
+    pub new_since_verified: Option<bool>,
     /// Its display name, if known.
     pub display_name: Option<String>,
 }
 
 // A member's display name is what the peer calls itself.
 crate::redact::redacting_debug!(Member {
-    shown: [verified],
+    shown: [verified, new_since_verified],
     hidden: [display_name],
 });
 
@@ -338,12 +341,18 @@ pub trait Host: Sync {
     /// The store's failure.
     fn view(&self, group: &str) -> Result<Option<Json>, Failure>;
 
-    /// `identity` as a member of the group, if it is one.
+    /// `identity` as a member of the group, if it is one, with what is known
+    /// of its `instance`: one reading, so the two never contradict each other.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn member(&self, group: &str, identity: &str) -> Result<Option<Member>, Failure>;
+    fn member(
+        &self,
+        group: &str,
+        identity: &str,
+        instance: &str,
+    ) -> Result<Option<Member>, Failure>;
 
     /// A member's trust state and the anchor of the rule that connected
     /// it (`groups.trust_of`, ADR-007 Decision 2).
@@ -487,6 +496,7 @@ struct Stored {
     verified: bool,
     trust: String,
     anchor: Option<String>,
+    new_since_verified: Option<bool>,
     to: Vec<Json>,
     addressed_to_me: bool,
     scope: String,
@@ -510,6 +520,7 @@ crate::redact::redacting_debug!(Stored {
         verified,
         trust,
         anchor,
+        new_since_verified,
         to,
         addressed_to_me,
         scope,
@@ -532,6 +543,12 @@ impl Stored {
             None => if verified { "verified" } else { "unverified" }.to_owned(),
             t => string(t, "sender.trust")?,
         };
+        // A row from before the field: nothing is known of the instance.
+        let new_since_verified = match sender.get("new_since_verified") {
+            None => (!verified).then_some(false),
+            Some(Json::Null) => None,
+            b => Some(boolean(b, None, "sender.new_since_verified")?),
+        };
         let to = match d.get("to") {
             Some(Json::Array(to)) if to.iter().all(|x| matches!(x, Json::String(_))) => to.clone(),
             _ => return Err(malformed("to")),
@@ -552,6 +569,7 @@ impl Stored {
             verified,
             trust,
             anchor: opt_string(sender.get("anchor"), "sender.anchor")?,
+            new_since_verified,
             to,
             addressed_to_me: boolean(d.get("addressed_to_me"), None, "addressed_to_me")?,
             scope: string(d.get("scope"), "scope")?,
@@ -582,6 +600,10 @@ impl Stored {
                     ("verified".into(), Json::Bool(self.verified)),
                     ("trust".into(), s(&self.trust)),
                     ("anchor".into(), opt(self.anchor.as_ref())),
+                    (
+                        "new_since_verified".into(),
+                        self.new_since_verified.map_or(Json::Null, Json::Bool),
+                    ),
                 ]),
             ),
             ("to".into(), Json::Array(self.to.clone())),
@@ -697,13 +719,14 @@ fn drop_if_ending(host: &dyn Host, row: &Row, stored: &Stored) -> Result<bool, F
 /// The stored delivery as `adapter` gets it now (`_framed`).
 fn framed(host: &dyn Host, stored: &Stored, adapter: &str) -> Result<Stored, Failure> {
     let group = &stored.group_id;
-    let known = host.member(group, &stored.identity)?;
+    let known = host.member(group, &stored.identity, &stored.instance_id)?;
     let verified = known.as_ref().is_some_and(|m| m.verified);
     let (trust, anchor) = host.trust_of(group, &stored.identity, verified)?;
     let mut delivery = stored.clone();
     delivery.verified = verified;
     delivery.trust = trust;
     delivery.anchor = anchor;
+    delivery.new_since_verified = known.as_ref().map_or(Some(false), |m| m.new_since_verified);
     if let Some(known) = known {
         delivery.display_name = known.display_name;
     }
@@ -1176,6 +1199,7 @@ mod debug_tests {
             verified: false,
             trust: "unverified".into(),
             anchor: None,
+            new_since_verified: Some(false),
             to: vec![],
             addressed_to_me: true,
             scope: "group".into(),

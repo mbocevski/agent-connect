@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,29 @@ def test_message_payload_parses(make_payload: Payload) -> None:
     assert msg.reply_to == ("m0",)
     assert msg.raw_text == "hello"
     assert msg.data == []
+
+
+def test_the_sender_says_whether_its_instance_is_new(make_payload: Payload) -> None:
+    """Every case of the shared file, read as the runtime sends it."""
+    path = Path(__file__).resolve().parents[3] / "testdata" / "runtime-instance-mark.json"
+    cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+    assert {c["sender"]["new_since_verified"] for c in cases} == {True, False, None}
+    for case in cases:
+        msg = parse_payload(make_payload(sender=case["sender"]))
+        assert isinstance(msg, Message)
+        assert asdict(msg.sender) == case["sender"], case["name"]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("sent", [{}, {"new_since_verified": "no"}])
+def test_an_instance_mark_that_isnt_there_is_unknown(
+    make_payload: Payload, sent: dict[str, Any], verified: bool
+) -> None:
+    """A daemon from before the field sends none."""
+    sender = {"identity": "i", "instance_id": "1", "verified": verified, **sent}
+    msg = parse_payload(make_payload(sender=sender))
+    assert isinstance(msg, Message)
+    assert msg.sender.new_since_verified is (None if verified else False)
 
 
 def test_text_comes_from_parts_or_a_plain_body(make_payload: Payload) -> None:

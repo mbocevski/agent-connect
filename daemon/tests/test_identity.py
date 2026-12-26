@@ -22,7 +22,9 @@ def test_delivery_round_trips_and_frames_text(rng: random.Random) -> None:
         msg_id="m",
         kind="a2a.message",
         body={"text": "hi"},
-        sender=Sender("ac:v0:x", f"{rng.getrandbits(64):016x}", None, False),
+        sender=Sender(
+            "ac:v0:x", f"{rng.getrandbits(64):016x}", None, False, new_since_verified=False
+        ),
         to=["*"],
         addressed_to_me=True,
         scope="Plan",

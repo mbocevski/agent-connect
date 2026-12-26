@@ -587,6 +587,7 @@ class A2AAdapter:
                 "verified": d.sender.verified,
                 "trust": d.sender.trust,
                 "anchor": d.sender.anchor,
+                "new_since_verified": d.sender.new_since_verified,
             },
             "to": list(d.to),
             "addressed_to_me": d.addressed_to_me,

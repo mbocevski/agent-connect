@@ -726,6 +726,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         })
     }
 
+    fn new_since_verified(&self, identity: &str, instance: &str) -> Option<bool> {
+        self.or_strict(None, |tx| {
+            Ok(Self::member(tx, self.group_id_(), identity)?
+                .map_or(Some(false), |m| m.instance_new(instance)))
+        })
+    }
+
     fn display_name(&self, identity: &str) -> Option<String> {
         self.or_strict(None, |tx| {
             Ok(Self::member(tx, self.group_id_(), identity)?.and_then(|m| m.display_name))
@@ -935,6 +942,42 @@ mod tests {
         let polled =
             std::pin::pin!(ack).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         assert!(polled.is_ready());
+    }
+
+    /// The recorded delivery says whether the sending instance joined after
+    /// the human verified its identity: true, false, or unknown (`null`).
+    #[tokio::test]
+    async fn a_recorded_message_says_whether_its_instance_is_new() {
+        let (_dir, node, group) = node();
+        write(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, verified, instances) VALUES \
+                 ('{group}', '{PEER}', 0, '[{{\"instance_id\": \"00\", \"joined_epoch\": 5}}]')"
+            ),
+        );
+        let cases = [
+            ("verified = 1, verified_epoch = 4", json!([true, true])),
+            ("verified = 1, verified_epoch = 5", json!([true, false])),
+            ("verified = 1, verified_epoch = NULL", json!([true, null])),
+            ("verified = 0", json!([false, false])),
+        ];
+        for (n, (set, want)) in cases.iter().enumerate() {
+            write(
+                &node,
+                &format!("UPDATE members SET {set} WHERE identity = '{PEER}'"),
+            );
+            let msg_id = format!("m-{n}");
+            receive(&node, &group, &msg_id, &event_of(&message(), false), true)
+                .await
+                .unwrap();
+            let sender = &delivery_of(&node, &msg_id)["sender"];
+            assert_eq!(
+                json!([sender["verified"], sender["new_since_verified"]]),
+                *want,
+                "{set}"
+            );
+        }
     }
 
     /// The kind an audit row names: a kind the protocol defines, else

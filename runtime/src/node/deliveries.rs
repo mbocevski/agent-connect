@@ -442,13 +442,19 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         self.tx(|tx| view(tx, group))
     }
 
-    fn member(&self, group: &str, identity: &str) -> Result<Option<Member>, Failure> {
+    fn member(
+        &self,
+        group: &str,
+        identity: &str,
+        instance: &str,
+    ) -> Result<Option<Member>, Failure> {
         let found = self.tx(|tx| members::of(tx, group))?;
         Ok(found
             .into_iter()
             .find(|m| m.identity == identity)
             .map(|m| Member {
                 verified: m.verified,
+                new_since_verified: m.instance_new(instance),
                 display_name: m.display_name,
             }))
     }

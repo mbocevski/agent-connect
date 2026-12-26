@@ -660,7 +660,7 @@ fn py_int(value: &Json) -> Option<i64> {
 }
 
 /// Python's `int()` of a stored instance's value, where it has one.
-fn py_int_value(value: &serde_json::Value) -> Option<i64> {
+pub(crate) fn py_int_value(value: &serde_json::Value) -> Option<i64> {
     use serde_json::Value;
     match value {
         Value::Bool(b) => Some(i64::from(*b)),

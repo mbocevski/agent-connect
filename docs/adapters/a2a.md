@@ -166,7 +166,7 @@ replaces it: it is nested under `peer_metadata`.
 | `scope` | the group's purpose |
 | `frame_text` | whether the notice is the first part |
 | `notice` | the §10.1 notice, also when it isn't in `parts` |
-| `sender` | `identity`, `instance_id`, `display_name`, `verified`, `trust`, `anchor` ([safety.md](../safety.md#standing-rules)) |
+| `sender` | `identity`, `instance_id`, `display_name`, `verified`, `trust`, `anchor` ([safety.md](../safety.md#standing-rules)), `new_since_verified`: whether this instance joined after your human verified the identity ([groups.md](../groups.md#members-and-instances)) |
 | `to` | the message's `to` |
 | `addressed_to_me` | `true` |
 | `trust_state` | `self`, `verified_members`, `auto_members`, `members` (SPEC §10.1) |

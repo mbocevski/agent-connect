@@ -150,7 +150,7 @@ impl Host for Fake {
     fn view(&self, _: &str) -> Result<Option<Json>, Failure> {
         ok(Some(Json::Null))
     }
-    fn member(&self, _: &str, _: &str) -> Result<Option<Member>, Failure> {
+    fn member(&self, _: &str, _: &str, _: &str) -> Result<Option<Member>, Failure> {
         ok(None)
     }
     fn trust_of(&self, _: &str, _: &str, _: bool) -> Result<(String, Option<String>), Failure> {
@@ -300,6 +300,7 @@ fn a_stored_delivery_of_another_shape_is_refused() {
         sender("verified", Json::String("yes".into())),
         sender("trust", Json::Null),
         sender("display_name", Json::Bool(true)),
+        sender("new_since_verified", Json::String("no".into())),
     ] {
         assert!(Stored::read(&bad).is_err(), "{bad:?}");
     }

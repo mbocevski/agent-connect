@@ -1,0 +1,7 @@
+{
+  "description": "Whether a message's sending instance joined after the human verified its identity (sender.new_since_verified: true, false, or null for not known), for each state of the member in the store. Written by hand. The Rust runtime delivers a message from each (runtime/src/node/deliveries/tests.rs); the daemon's webhook payload, MCP view and A2A metadata and the SDK's parser give the same sender (daemon/tests/test_instance_mark.py, sdk/python/tests/test_models.py).",
+  "suites": [
+    "rust",
+    "python"
+  ]
+}

@@ -143,6 +143,12 @@ fn DEFAULTS(method: &str) -> Value {
     }
 }
 
+/// A delivery's text as recorded, from before its sender had
+/// `new_since_verified`.
+fn recorded(delivery: &Json) -> String {
+    pyjson::dumps(delivery).replacen(", \"new_since_verified\": false", "", 1)
+}
+
 impl Host for Fake<'_> {
     fn now(&self) -> i64 {
         START
@@ -292,7 +298,7 @@ impl Host for Fake<'_> {
         Ok(Some(got).filter(|g| *g != Json::Null))
     }
 
-    fn member(&self, group: &str, identity: &str) -> Result<Option<Member>, Failure> {
+    fn member(&self, group: &str, identity: &str, _: &str) -> Result<Option<Member>, Failure> {
         let got = self.ask(format!("members:{group}"), "members")?;
         Ok(got
             .as_array()
@@ -301,6 +307,7 @@ impl Host for Fake<'_> {
             .rfind(|m| m["identity"] == identity)
             .map(|m| Member {
                 verified: m["verified"].as_bool().unwrap(),
+                new_since_verified: Some(false),
                 display_name: m["display_name"].as_str().map(Into::into),
             }))
     }
@@ -331,7 +338,7 @@ impl Host for Fake<'_> {
     }
 
     fn triggered_adapter(&self, group: &str, delivery: &Json) -> Result<Option<String>, Failure> {
-        let line = format!("triggered:{group}:{}", pyjson::dumps(delivery));
+        let line = format!("triggered:{group}:{}", recorded(delivery));
         Ok(self.ask(line, "triggered")?.as_str().map(Into::into))
     }
 
@@ -345,7 +352,7 @@ impl Host for Fake<'_> {
             let line = format!(
                 "deliver:{adapter}:{}:{}",
                 pyjson::dumps(view),
-                pyjson::dumps(delivery)
+                recorded(delivery)
             );
             self.calls.lock().unwrap().push(line);
             match self.answer("deliver").as_str().unwrap() {

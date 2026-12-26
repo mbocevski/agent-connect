@@ -177,6 +177,9 @@ impl Making for Runtime<'_> {
         // The Python's stand-in lists one member, `ac:v0:p`.
         identity == "ac:v0:p" && self.a["verified"].as_bool().unwrap()
     }
+    fn new_since_verified(&self, _: &str, _: &str) -> Option<bool> {
+        Some(false)
+    }
     fn display_name(&self, _: &str) -> Option<String> {
         self.a["display_name"].as_str().map(Into::into)
     }
@@ -240,8 +243,11 @@ fn messages_are_made_into_the_pythons_deliveries() {
         assert_eq!(kind, want["kind"].as_str().unwrap(), "{case}");
         assert_eq!(hop, want["hop"].as_u64(), "{case}");
         // The delivery's text, byte for byte: a reshaped body's keys come in
-        // the order the Python schema lays them out, not sorted.
-        let text = delivery.as_ref().map(pyjson::dumps);
+        // the order the Python schema lays them out, not sorted. The sender's
+        // `new_since_verified` is newer than the recording.
+        let text = delivery
+            .as_ref()
+            .map(|d| pyjson::dumps(d).replacen(", \"new_since_verified\": false", "", 1));
         assert_eq!(text.as_deref(), want["delivery"].as_str(), "{case}");
     }
     log_hygiene::check(&v, &["message_dropped"]);

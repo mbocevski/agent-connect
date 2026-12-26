@@ -179,6 +179,26 @@ pub(crate) fn open_at_keys<
     )
 }
 
+/// What a node made now, as the recordings from before a sender had
+/// `new_since_verified` have it: without that member, which is `null` for a
+/// recorded delivery, also in a payload's text.
+pub(crate) fn without_instance_mark(made: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match made {
+        Value::String(s) => Value::String(
+            s.replace(", \"new_since_verified\": null", "")
+                .replace("\"new_since_verified\":null,", ""),
+        ),
+        Value::Array(items) => items.into_iter().map(without_instance_mark).collect(),
+        Value::Object(members) => members
+            .into_iter()
+            .filter(|(key, value)| key != "new_since_verified" || !value.is_null())
+            .map(|(key, value)| (key, without_instance_mark(value)))
+            .collect(),
+        other => other,
+    }
+}
+
 pub(crate) fn query(node: &Native, sql: &str) -> Vec<Vec<SqlValue>> {
     node.databases()
         .unwrap()

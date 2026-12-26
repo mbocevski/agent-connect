@@ -121,6 +121,7 @@ impl MemRow {
                     ("verified", Json::Bool(false)),
                     ("trust", s("unverified")),
                     ("anchor", Json::Null),
+                    ("new_since_verified", Json::Bool(false)),
                 ]),
             ),
             ("to", Json::Array(Vec::new())),
@@ -472,7 +473,7 @@ where
         ok(Some(json_object! {"group_id": group}))
     }
 
-    fn member(&self, _: &str, _: &str) -> Result<Option<Member>, Failure> {
+    fn member(&self, _: &str, _: &str, _: &str) -> Result<Option<Member>, Failure> {
         ok(None)
     }
 
