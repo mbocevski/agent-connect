@@ -218,6 +218,15 @@ impl Renewal {
         self.spread = true;
     }
 
+    /// The clock was ahead when this was stored, and is right now: its times
+    /// would hold the Update back, and the word that it is overdue, for as
+    /// long as it was ahead.
+    fn clock_was_ahead(&mut self, now: i64, draw: Draw<'_>) {
+        self.renewed_at = self.renewed_at.map(|at| at.min(now));
+        self.seen_at = self.seen_at.min(now);
+        self.delay(now, draw);
+    }
+
     /// Whether the leaf of an instance that is to renew it, or would if it
     /// weren't paused, has been the same for too long.
     #[must_use]
@@ -233,7 +242,8 @@ impl Renewal {
             return Hold::Free;
         };
         let since = match &self.refused {
-            Some((commit, since)) if *commit == refused.commit => *since,
+            // Not in the future: the clock may have been ahead.
+            Some((commit, since)) if *commit == refused.commit => (*since).min(now),
             _ => now,
         };
         self.refused = Some((refused.commit.clone(), since));
@@ -255,6 +265,9 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, draw: Draw<'_>) -> S
         Some(r) if r.leaf == view.leaf => r,
         before => Renewal::new(before.as_ref(), view, now, draw),
     };
+    if r.due - now > RENEW_AFTER_SECS.1 {
+        r.clock_was_ahead(now, draw);
+    }
     // Whatever else is in the way: its time runs from the refusal.
     let hold = r.hold(view.refused.as_ref(), now);
     if !view.watched() {

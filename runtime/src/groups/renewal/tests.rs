@@ -343,3 +343,54 @@ fn a_key_that_is_never_renewed_is_told_once() {
     assert_eq!(next, Some(T0 + OVERDUE_SECS));
     assert!(one.step(T0 + OVERDUE_SECS).overdue);
 }
+
+/// The clock was a year ahead when the key came, or when a commit was refused.
+/// Once it is right, the next Update is an hour away at most, and an old key
+/// is told.
+#[test]
+fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
+    let ahead = T0 + 365 * 24 * HOUR;
+    for lists_resync in [true, false] {
+        let mut one = One::new(admin(), "renewal clock ahead");
+        // Without the capability it is one from before an upgrade, whose key has no
+        // known age.
+        one.view.lists_resync = lists_resync;
+        one.view.last_own_commit_at = ahead;
+        one.view.busy = true;
+        one.step(ahead);
+        let step = one.step(T0);
+        assert!(!step.start);
+        assert!((T0..=T0 + SPREAD_SECS).contains(&one.due()));
+        let due = one.due();
+        one.step(T0 + 1);
+        assert_eq!(one.due(), due, "drawn once");
+        assert!(!one.step(T0 + OVERDUE_SECS - 1).overdue);
+        assert!(one.step(T0 + OVERDUE_SECS).overdue);
+        one.view.busy = false;
+        let from = T0 + OVERDUE_SECS + 1;
+        assert!(one.runs(from, from + SPREAD_SECS).is_some());
+    }
+
+    let mut one = One::new(admin(), "renewal refused ahead");
+    one.view.refused = Some(Refused {
+        commit: "x".into(),
+        key_kept: true,
+    });
+    one.step(ahead);
+    one.step(T0);
+    let end = T0 + REFUSED_HOLDS_SECS + SPREAD_SECS;
+    let started = one.runs(T0, end).unwrap();
+    assert!(started >= T0 + REFUSED_HOLDS_SECS);
+}
+
+/// The latest time that a right clock can draw is left as it is.
+#[test]
+fn the_latest_due_time_is_no_wrong_clock() {
+    let mut latest = |_: i64, high: i64| high;
+    let first = step(None, &admin(), T0, &mut latest).renewal;
+    assert_eq!(first.due, T0 + 22 * HOUR);
+    let again = step(Some(first.clone()), &admin(), T0, &mut latest);
+    assert_eq!(again.renewal, first);
+    let before = step(Some(first.clone()), &admin(), T0 - 1, &mut latest);
+    assert_eq!(before.renewal.due, T0 - 1 + SPREAD_SECS);
+}

@@ -370,3 +370,15 @@ async fn the_details_show_the_age_of_the_key() {
     write(&w.node, "UPDATE groups SET status = 'left'");
     assert_eq!(details(&w), Value::Null);
 }
+
+/// What is stored of the key goes with the group's data.
+#[tokio::test]
+async fn nothing_of_the_key_outlives_the_groups_data() {
+    let w = admin().await;
+    let of_keys = "SELECT key FROM kv WHERE key LIKE 'key-renewal/%'";
+    assert_eq!(query(&w.node, of_keys).len(), 1);
+    w.node
+        .outbox_stored(|tx| crate::store::membership::delete_data(tx, &w.id))
+        .unwrap();
+    assert_eq!(query(&w.node, of_keys).len(), 0);
+}
