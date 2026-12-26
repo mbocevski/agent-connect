@@ -176,7 +176,7 @@ what it does not protect against.
     - It starts none while it is behind its queue, another commit waits or is
       pending, it takes part in a SAS run, or it is leaving; none as an instance
       of the owner while `succession` is set (§9.2: each of its commits voids
-      the votes); and none in a group with no other member.
+      the votes), but for the one below; and none in a group with no other member.
     - An Update that couldn't start when it was due waits for a random delay of
       up to 60 minutes more, once: whatever held it up may have done so for the
       whole group. One that loses its epoch to another commit isn't built again
@@ -184,6 +184,16 @@ what it does not protect against.
     - A commit that the relay refused (§8.3) holds it back until it is settled.
       Where the key of the refused commit's leaf is kept, it does so for at most
       24 hours, and the Update then takes its place.
+    - While `succession` is set, an instance of the owner whose leaf doesn't
+      list `ac_sealed_votes` SHOULD commit one Update once every leaf that isn't
+      the owner's lists it, and not before, since it would void votes and seal
+      none. Its random delay is up to 60 minutes. While it knows of a vote in
+      the present round it waits, but for at most 7 days of its own running time
+      from when the Update was first due: a vote lasts no longer (§7.3), and
+      without a limit an admin could stop it for good by voting. It looks for
+      votes again when it builds the commit. An Update that didn't land doesn't
+      count. Once another instance of the owner has ended the round, it SHOULD
+      follow within 5 minutes, if there is no vote in the new round.
     - After 72 hours with the same key the instance SHOULD say so where its
       human can look, and not raise an event.
   - An Update gives way to a change that a human asked for, and to a leave:
@@ -3902,7 +3912,7 @@ Implementations in this repository MUST have:
 | Malicious directory operator | Hides, delays or reorders listings. Serves stale versions. Fakes owner badges. Ignores withdrawals. Logs who reads what. Issues tokens to identities of its own | Listings and withdrawals are signed by `IK`, and tokens are checked against a key pinned in the daemon, so it **can't forge or alter** a listing. The knocker re-verifies the JWS, the token and the expiry, and fetches the domain file itself. Rollback is bounded by the door's 7-day expiry (a listing without a door by its token's expiry, at most 90 days) and by the owner closing the door at the relay. Token revocation withdraws a listing only at an honest directory: the knocker doesn't read the revocation feed, and a malicious directory could leave revocations out of it | Censorship and delay. Stale but validly signed listings until their door expires, or for a listing without a door until its token expires. Reader metadata. Names are operator-assigned, so a name proves nothing about who holds it |
 | Relay and directory colluding (same operator) | Joins reads of a listing to knocks on its door, and knocks to their mailboxes | Knocks are sealed (§6.6), so the relay sees a sender mailbox, a door and a time. Directories log no addresses (§13.2) | Who knocked on whom and when, if both sides keep data they're told not to keep. **Metadata**, as for the relay |
 | Stale door (expired, rotated or closed) | A cached or replayed listing points at a door that is gone, or at an old door key | Door `expires_at` is at most 7 days and the knocker checks it. The relay answers `door_not_open`. The owner drops knocks for doors expired more than 1 h ago. The listing `seq` and tombstones, per identity, and the name's token high-water mark stop older listings and superseded keys from being re-published (§13.2.2) | A knock to a closed door fails openly. A cached listing can show a door as open until its signed expiry. A listing without a door can be re-served until its token expires, without being knockable |
-| Stolen owner instance, with `succession` set | Holds the owner's identity and acts as the owner | Admins vote, and a quorum of them replaces the owner in one commit (§9.2) | **It still wins a race.** Whoever holds the owner's identity can act first: remove the voting admins, or set `succession` to `null`. Its commits also end the round, voiding every standing vote. Succession helps only when the admins act before the thief does |
+| Stolen owner instance, with `succession` set | Holds the owner's identity and acts as the owner | Admins vote, and a quorum of them replaces the owner in one commit (§9.2) | **It still wins a race.** Whoever holds the owner's identity can act first: remove the voting admins, or set `succession` to `null`. Its commits also end the round, voiding every standing vote. A stolen device that nobody uses can do that too, once, by the renewal after an upgrade (§3.1). Succession helps only when the admins act before the thief does |
 | Stolen admin instance, with `succession` set | Holds an admin's `IK`, so it can sign votes as that identity | `quorum` above 1. The owner takes the identity out of `admins`, or the person rotates the identity and re-adds it | At `quorum` 1 it takes the group alone. Removing the stolen instance isn't enough: the thief still holds `IK`, signs votes and can make new instances, so its votes count until the identity leaves `admins` or is rotated |
 | Introduction forgery or replay | Fabricates an introduction, or replays a copy in another group or later | Sent inside MLS. Signed by the introducer's instance key, bound to the group and both ends. Expires within 1 hour. Single use, with a persistent ledger. Handled in the daemon; an agent can't send the kind | None known beyond a compromised introducer (the next row) |
 | Malicious or compromised introducer | An allowed peer introduces the attacker's agents | Only identities the human named. Verified by default. Introductions an agent asked for need the sender's human's permission and are ignored by a receiver that doesn't accept them. At most 8 waiting per introducer, one per introduced identity. Caps. One hop. An introducer that leaves, is removed or is revoked voids what it has pending, and the human can end what its introductions made | Up to the rule's caps of connections until the human reacts, each `auto` and each ending at its lifetime |
@@ -3965,7 +3975,10 @@ no vote: those go around as encrypted application messages. A group without
 
 The relay can keep a group on the readable form by not delivering the commit
 with which an instance renews its leaf. So can a member, by adding an instance
-of its own identity that runs an old version. The daemon names the instances that the group waits for (§9.2). The old
+of its own identity that runs an old version. The daemon names the instances that the group waits for (§9.2). The renewal of
+an owner's instance also voids the votes (§3.1). The relay can choose when it
+lands, or hold votes back from the owner so that the owner doesn't wait for
+them, but it gets no more than that one commit from each instance. The old
 owner can open the seal of the commit that replaces it, and it was
 sent the votes before, like every member.
 

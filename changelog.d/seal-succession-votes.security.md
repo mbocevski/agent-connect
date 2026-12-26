@@ -4,7 +4,7 @@
   runs this version and has renewed its key since. After its upgrade a connected
   daemon does that by itself, in a group of up to 6 instances within an hour, in
   one of 50 within a good 8 hours; other changes to the group at that time can
-  delay it. The owner's daemon doesn't, while succession is on: it renews
-  its key with the next change that it makes to the group, or before a message if
-  its own last commit is a day old. `agentconnect groups show` names the instances the group still waits
-  for (`succession_unsealed_by` in the API).
+  delay it. While succession is on, the owner's daemon follows after the others,
+  within an hour, or up to 7 days later if somebody has voted.
+  `agentconnect groups show` names the instances the group still waits for
+  (`succession_unsealed_by` in the API).

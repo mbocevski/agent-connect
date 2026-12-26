@@ -531,6 +531,33 @@ fn cause(group_id: &str, vote: &SuccessionVote) -> String {
     )
 }
 
+fn voted_key(group_id: &str) -> String {
+    format!("vote-came/{group_id}")
+}
+
+/// The last round that a vote was kept for here. Unlike the vote it stays
+/// when the vote is withdrawn or expires.
+///
+/// # Errors
+///
+/// The store's.
+pub fn voted_round(tx: &dyn Tx, group_id: &str) -> Result<Option<i64>, StorageError> {
+    let key = voted_key(group_id);
+    kv::get(tx, &key)?
+        .map(|round| {
+            let corrupt = |_| StorageError::Corrupt(format!("kv.{key}"));
+            round.parse().map_err(corrupt)
+        })
+        .transpose()
+}
+
+fn note_voted(tx: &mut dyn Tx, group_id: &str, round: i64) -> Result<(), StorageError> {
+    if voted_round(tx, group_id)?.is_some_and(|known| known >= round) {
+        return Ok(());
+    }
+    kv::set(tx, &voted_key(group_id), &round.to_string())
+}
+
 /// Store a checked vote (replacing the voter's earlier one about the same
 /// owner) and tell the human (`_keep`).
 fn keep(
@@ -556,6 +583,7 @@ fn keep(
             received_at: h.now(),
         },
     )?;
+    note_voted(tx, group_id, n(vote.round)?)?;
     let cause = cause(group_id, vote);
     let data = object(vec![
         ("voter", text(&vote.voter)),
@@ -881,6 +909,10 @@ pub fn commit_failed(
 ///
 /// The store's.
 pub fn recover(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    // Those kept by a version that didn't note their round.
+    for (group_id, round) in store::rounds(tx)? {
+        note_voted(tx, &group_id, round)?;
+    }
     store::forget_unqueued(tx)
 }
 

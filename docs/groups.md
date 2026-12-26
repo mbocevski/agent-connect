@@ -902,9 +902,10 @@ relay may know the identity behind its mailbox from then.
 only once every instance in the group runs a version later than 0.2.1 and has
 renewed its key since. Until then they go out readable, and the relay sees those
 identities. An instance that was upgraded [renews its key](#key-updates) by
-itself within hours of running, but the owner's instances don't while succession
-is on. One of those does it with the next change that it makes to the group, or
-before it sends a message if its own last commit is a day old. While succession is on,
+itself within hours of running. The owner's instances go last, because their
+renewal ends every open vote: within an hour after everyone else is ready, or up
+to 7 days of running time later if somebody has voted meanwhile. Any change that
+the owner makes to the group does it as well. While succession is on,
 `agentconnect groups show <group>` names the instances that the group still
 waits for (`succession_unsealed_by`).
 
@@ -1324,7 +1325,8 @@ instance was offline at that time, or something else was in the way, the
 renewal follows up to an hour later, so that a whole group that comes back at
 once doesn't commit at once. The owner's instances leave it out while
 `succession` is set, because each of their commits voids the votes
-([Owner succession](#owner-succession)). A renewal that fails is tried again
+([Owner succession](#owner-succession)); only the one renewal after an upgrade
+(below) they make. A renewal that fails is tried again
 and raises no event. If the key hasn't been renewed for 72 hours, the log says
 so (`own_key_overdue`), and `agentconnect groups show` marks the key as overdue.
 It also names a reason that keeps the renewals from being made.
@@ -1334,6 +1336,14 @@ need to know of renews its key once in each group. This holds for every member.
 It takes up to an hour in a group of up to 6 instances, and about 10 minutes
 more for each further one (a good 8 hours with 50), so that these renewals don't
 get in the way of what people change meanwhile.
+
+While `succession` is set, an instance of the owner makes that renewal only when
+all the others have made theirs, since it ends the open votes and seals none
+before that. If somebody has voted in the present round, it waits until the owner
+has changed something in the group, or until it has run for 7 days since the
+renewal was due. A withdrawn vote counts as well. After the 7 days it renews all the
+same, and whoever voted is told (`succession_vote_void`) and can vote again. It
+happens once for each of the owner's instances.
 
 A change that you make, or a leave, goes ahead of such a renewal. Only one that
 may already have been sent isn't dropped: your change then waits for the

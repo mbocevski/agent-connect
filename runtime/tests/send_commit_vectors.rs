@@ -176,6 +176,10 @@ impl CommitHost for Host<'_> {
         Ok(false)
     }
 
+    fn renewal_held(&self, _: &str) -> Result<bool, Stop> {
+        unreachable!()
+    }
+
     /// No recorded row is one.
     fn renewal_lost(&self, _: &str) -> Result<bool, Stop> {
         unreachable!()

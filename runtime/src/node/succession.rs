@@ -1110,4 +1110,34 @@ mod tests {
         assert_eq!(settled(Ok(()), None), Ok(()));
         assert_eq!(settled(failed(), None).unwrap_err().kind, Kind::Transient);
     }
+
+    /// Runs no worker.
+    struct NoWorkers;
+
+    impl crate::platform::Spawn for NoWorkers {
+        fn spawn(&self, _worker: crate::platform::Task) {}
+    }
+
+    /// The start notes the round of a vote that a version without the note
+    /// kept, before any worker can purge it: a clock that is ahead at the
+    /// first start after an upgrade doesn't hide the vote.
+    #[tokio::test]
+    async fn a_start_notes_the_votes_before_any_worker_runs() {
+        let (_dir, node, group) = node();
+        let other = Identity::generate(&Rng::for_test("voted-before-the-start")).unwrap();
+        let policy = with_admin(&node, &group, &other.id());
+        // By the clock, it expired an hour ago.
+        keep_vote(&node, &group, &other, &policy, 7200, 3600);
+        let node = std::sync::Arc::new(node);
+        let key = format!("vote-came/{group}");
+        let noted = || node.tx(|tx| crate::store::kv::get(tx, &key)).unwrap();
+        assert_eq!(noted(), None);
+        node.start(&NoWorkers);
+        let round = noted();
+        assert!(round.is_some());
+        node.tx(|tx| crate::succession::purge(tx, i64::MAX))
+            .unwrap();
+        let votes = count(&node, "SELECT COUNT(*) FROM succession_votes");
+        assert_eq!((votes, noted()), (SqlValue::Integer(0), round));
+    }
 }

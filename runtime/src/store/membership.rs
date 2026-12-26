@@ -14,7 +14,7 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 16] = [
+pub const GROUP_KEYS: [&str; 17] = [
     "close_pending",
     "card_held",
     "trigger_msg",
@@ -31,6 +31,7 @@ pub const GROUP_KEYS: [&str; 16] = [
     "own-commit-confirmed",
     "silent-joiner",
     "key-renewal",
+    "vote-came",
 ];
 
 /// `kv` keys kept while the group's row stays, for a rejoin's check (SPEC

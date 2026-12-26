@@ -29,13 +29,32 @@ fn admin() -> View {
         leaf: "a".into(),
         is_current: true,
         in_charge: true,
-        presence: false,
+        presence: None,
         members: 50,
         last_own_commit_at: T0,
         busy: false,
         kept_keys: 0,
         refused: None,
     }
+}
+
+fn presence(seals: bool) -> Presence {
+    Presence {
+        seals,
+        round: 1,
+        voted: false,
+    }
+}
+
+/// An owner's instance whose update seals the votes, with a vote if `voted`.
+fn owner(voted: bool, label: &str) -> One {
+    let mut view = admin();
+    view.is_current = false;
+    view.presence = Some(Presence {
+        voted,
+        ..presence(true)
+    });
+    One::new(view, label)
 }
 
 /// One instance: its view, what it stored, and its draws. It runs all the time:
@@ -67,6 +86,9 @@ impl One {
         self.last = now;
         if let Some(r) = &self.stored {
             let refused = r.refused.as_ref().map(|(_, since)| *since);
+            if let Some(at) = r.sealing.as_ref().and_then(|s| s.due_since) {
+                self.noted.entry((Time::Votes, at)).or_insert(self.ran);
+            }
             let times = [(Time::Key, r.key_from()), (Time::Wait, r.from)];
             for (time, at) in times
                 .into_iter()
@@ -80,6 +102,9 @@ impl One {
         let (noted, ran) = (&self.noted, self.ran);
         let age = |time, at| {
             let counted = noted.get(&(time, at)).map_or(0, |from| ran - from);
+            if time == Time::Votes {
+                return counted;
+            }
             (now - at).max(counted).max(0)
         };
         let drawn = &mut self.drawn;
@@ -164,13 +189,13 @@ fn only_a_new_key_counts_as_a_renewal() {
 #[test]
 fn who_renews_its_key_by_itself() {
     type Case = (&'static str, fn(&mut View), bool, Option<&'static str>);
-    let cases: [Case; 8] = [
+    let cases: [Case; 10] = [
         ("admin", |_| {}, true, None),
         ("plain member", |v| v.in_charge = false, false, None),
         ("alone", |v| v.members = 1, false, None),
         (
             "owner with succession",
-            |v| v.presence = true,
+            |v| v.presence = Some(presence(false)),
             false,
             Some("succession"),
         ),
@@ -183,8 +208,20 @@ fn who_renews_its_key_by_itself() {
             None,
         ),
         (
+            "owner whose update seals the votes",
+            |v| (v.presence, v.is_current) = (Some(presence(true)), false),
+            true,
+            None,
+        ),
+        (
+            "owner whose update would seal the votes, alone",
+            |v| (v.presence, v.members) = (Some(presence(true)), 1),
+            false,
+            None,
+        ),
+        (
             "owner with succession after an upgrade",
-            |v| (v.presence, v.is_current) = (true, false),
+            |v| (v.presence, v.is_current) = (Some(presence(false)), false),
             false,
             Some("succession"),
         ),
@@ -466,4 +503,126 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
     let end = T0 + REFUSED_HOLDS_SECS + 2 * SPREAD_SECS;
     let started = one.runs(T0, end).unwrap();
     assert!(started >= T0 + REFUSED_HOLDS_SECS);
+}
+
+/// The owner's instance goes last: its update is due within the hour once the
+/// others' leaves are ready, and once in all.
+#[test]
+fn the_owner_seals_the_votes_once_the_others_are_ready() {
+    let mut one = owner(false, "last");
+    one.view.presence = Some(presence(false));
+    assert_eq!(one.runs(T0, T0 + 30 * HOUR), None);
+    let ready = T0 + 30 * HOUR;
+    one.view.presence = Some(presence(true));
+    let ran = one.runs(ready, ready + HOUR).expect("within the hour");
+    assert!(ran > ready, "after a delay of its own");
+    // It landed.
+    one.view.leaf = "b".into();
+    one.view.is_current = true;
+    one.view.presence = Some(Presence {
+        round: 2,
+        ..presence(false)
+    });
+    assert_eq!(one.runs(ran, ran + 1000 * HOUR), None);
+    assert_eq!(one.view.paused(), Some(Paused::Succession));
+}
+
+/// A vote holds it back for seven days that the instance runs. Those don't
+/// start again for other votes, nor for another round.
+#[test]
+fn votes_hold_the_owners_update_back_for_a_limited_time() {
+    for round in [1, 2] {
+        let mut one = owner(true, "votes");
+        let due = {
+            one.step(T0);
+            one.due()
+        };
+        assert_eq!(one.runs(T0, due + 3 * 24 * HOUR), None);
+        one.view.presence = Some(Presence {
+            seals: true,
+            round,
+            voted: true,
+        });
+        let ran = one.runs(due + 3 * 24 * HOUR, due + 9 * 24 * HOUR).unwrap();
+        let held = ran - due;
+        assert!((VOTES_HOLD_SECS..=VOTES_HOLD_SECS + 2 * HOUR).contains(&held));
+        // One that lost its epoch voided nothing: it comes again, soon.
+        one.lose(ran);
+        assert!(one.runs(ran, ran + HOUR).is_some());
+    }
+}
+
+/// Neither a clock that jumps nor weeks offline end the wait for a vote.
+#[test]
+fn only_the_time_it_runs_counts_for_a_vote() {
+    let mut one = owner(true, "clock");
+    one.step(T0);
+    let due = one.due();
+    one.step(due);
+    let later = due + 21 * 24 * HOUR;
+    // The clock went on, and the instance didn't run.
+    one.last = later;
+    assert_eq!(one.runs(later, later + 6 * 24 * HOUR), None);
+    assert!(one.runs(later, later + 8 * 24 * HOUR).is_some());
+}
+
+/// Once a commit of the owner's has ended the round, an instance that is still
+/// to renew comes soon, unless there is a vote in the new round.
+#[test]
+fn it_follows_another_of_the_owners_instances() {
+    for voted in [false, true] {
+        let mut one = owner(true, "follows");
+        one.step(T0);
+        let at = one.due() + HOUR;
+        assert_eq!(one.runs(T0, at), None);
+        one.view.presence = Some(Presence {
+            seals: true,
+            round: 2,
+            voted,
+        });
+        let ran = one.runs(at, at + FOLLOW_SECS);
+        assert_eq!(ran.is_some(), !voted, "{voted}");
+    }
+    // It never puts one off.
+    let mut one = owner(false, "sooner");
+    one.step(T0);
+    let due = one.due();
+    one.view.presence = Some(Presence {
+        round: 2,
+        ..presence(true)
+    });
+    one.step(due - 1);
+    assert_eq!(one.due(), due);
+}
+
+/// What was queued isn't built once a vote came, once the others' leaves
+/// aren't ready any more, or once `succession` was set.
+#[test]
+fn a_queued_update_is_held_back_by_what_came_since() {
+    let mut one = owner(false, "queued");
+    one.step(T0);
+    let due = one.due();
+    assert!(one.step(due).start);
+    let stored = one.stored.clone().unwrap();
+    let age = |_: Time, _: i64| 0;
+    assert!(!stored.holds(&one.view, &age));
+    for (seals, voted, holds) in [
+        (true, true, true),
+        (false, false, true),
+        (true, false, false),
+    ] {
+        one.view.presence = Some(Presence {
+            seals,
+            round: 1,
+            voted,
+        });
+        assert_eq!(stored.holds(&one.view, &age), holds);
+    }
+    assert!(!stored.holds(&one.view, &|_, _| VOTES_HOLD_SECS));
+    one.view.presence = Some(Presence {
+        voted: true,
+        ..presence(true)
+    });
+    assert!(!stored.holds(&one.view, &|_, _| VOTES_HOLD_SECS));
+    assert!(!stored.holds(&admin(), &age));
 }

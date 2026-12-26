@@ -6,10 +6,11 @@
 use agentconnect_core::Rng;
 use agentconnect_core::policy::Role;
 
+use super::Node;
 use super::groups::GroupsHost;
 use super::tx::InTx;
 use crate::commit::RENEWAL;
-use crate::groups::renewal::{Refused, Renewal, Time, View, key, step};
+use crate::groups::renewal::{Presence, Refused, Renewal, Time, View, key, step};
 use crate::groups::{GroupError, PolicyHost as _, leaving};
 use crate::inbound::Failure;
 use crate::json_object;
@@ -53,18 +54,24 @@ impl Ages {
     ) -> Result<Self, StorageError> {
         let times = stored.into_iter().flat_map(|r| {
             let refused = r.refused.as_ref().map(|(_, since)| *since);
+            let votes = r.sealing.as_ref().and_then(|s| s.due_since);
             let key = Some(r.renewed_at.unwrap_or(r.seen_at));
             [
                 (Time::Key, key),
                 (Time::Wait, Some(r.from)),
                 (Time::Refused, refused),
+                (Time::Votes, votes),
             ]
         });
         let known = times
             .filter_map(|(time, at)| Some((time, at?)))
             .map(|(time, at)| {
                 let name = running::renewal(group_id, time.name());
-                Ok((time, at, running::age(tx, &name, at, now)?))
+                let age = match time {
+                    Time::Votes => running::counted(tx, &name, at)?,
+                    _ => running::age(tx, &name, at, now)?,
+                };
+                Ok((time, at, age))
             })
             .collect::<Result<_, StorageError>>()?;
         Ok(Self { now, known })
@@ -104,22 +111,34 @@ fn refused_commit(tx: &dyn Tx, group_id: &str) -> Result<String, StorageError> {
 }
 
 /// What the core says of the group: [`View::busy`] is only its part of it, and
-/// the refused commit has no name yet. `None` while the group's row is behind the
-/// core ([`GroupsHost::active_or_applying`]).
+/// the refused commit has no name yet; nor are the votes looked up. `None` while
+/// the group's row is behind the core ([`GroupsHost::active_or_applying`]).
 fn look<T: Transport + 'static, M: Timer + 'static>(
     host: &GroupsHost<'_, '_, T, M>,
-    me: &str,
+    node: &Node<T, M>,
     group: &GroupRow,
 ) -> Result<Option<View>, GroupError> {
+    let (me, instance) = (node.me(), node.instance().cert().instance_id_hex());
     host.active_or_applying(&group.group_id, |g, c| {
         let (leaf, policy) = (g.own_leaf(c)?, g.policy()?);
-        let role = policy.role_of(me);
+        let role = policy.role_of(&me);
         let refused = g.pending_refused(c)?;
+        let presence = (role == Role::Owner && policy.succession.is_some())
+            .then(|| -> agentconnect_core::Result<Presence> {
+                let unready = g.members_without_sealed_votes()?;
+                Ok(Presence {
+                    seals: unready.iter().any(|m| m.instance_id_hex() == instance)
+                        && unready.iter().all(|m| m.identity == me),
+                    round: i64::try_from(policy.succession_round).unwrap_or(i64::MAX),
+                    voted: false,
+                })
+            })
+            .transpose()?;
         Ok(View {
             leaf: agentconnect_core::encoding::hex(&leaf.key),
             is_current: leaf.is_current,
             in_charge: role != Role::Member,
-            presence: role == Role::Owner && policy.succession.is_some(),
+            presence,
             members: g.members()?.len(),
             last_own_commit_at: group.last_own_commit_at,
             busy: g.has_pending_proposals() || (g.has_pending_commit() && !refused),
@@ -130,6 +149,19 @@ fn look<T: Transport + 'static, M: Timer + 'static>(
             }),
         })
     })
+}
+
+/// Looks up [`Presence::voted`].
+fn voted<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    view: &mut View,
+) -> Result<(), Failure> {
+    if let Some(presence) = &mut view.presence {
+        let round = t.stored(|tx| crate::succession::voted_round(tx, group_id))?;
+        presence.voted = round == Some(presence.round);
+    }
+    Ok(())
 }
 
 /// The group, unless it isn't active any more or is out of sync.
@@ -156,9 +188,10 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
     };
     let host = GroupsHost::new(t);
     let failed = |e: GroupError| host.failure(group_id, e);
-    let Some(mut view) = look(&host, &t.node.me(), &group).map_err(failed)? else {
+    let Some(mut view) = look(&host, t.node, &group).map_err(failed)? else {
         return Ok(None); // left or removed
     };
+    voted(t, group_id, &mut view)?;
     if let Some(refused) = &mut view.refused {
         refused.commit = t.stored(|tx| refused_commit(tx, group_id))?;
     }
@@ -189,7 +222,7 @@ pub(super) fn details<T: Transport + 'static, M: Timer + 'static>(
         return Ok(Some(Json::Null));
     };
     let host = GroupsHost::new(t);
-    let view = look(&host, &t.node.me(), &group).map_err(|e| host.failure(group_id, e))?;
+    let view = look(&host, t.node, &group).map_err(|e| host.failure(group_id, e))?;
     let Some(view) = view else {
         return Ok(None);
     };
@@ -245,6 +278,32 @@ pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
             .map_err(|e| host.failure(group_id, e))?;
     }
     Ok(step.next)
+}
+
+/// Whether an update of [`check`]'s that is queued isn't to be built now
+/// ([`Renewal::holds`]); nor is one of an owner's instance before the relay's
+/// queue is read, since a vote may be in there.
+///
+/// # Errors
+///
+/// The store's, or the core's.
+pub(super) fn held<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<bool, Failure> {
+    let stored = t.stored(|tx| load(tx, group_id))?;
+    let ages = t.stored(|tx| Ages::load(tx, group_id, stored.as_ref(), t.now_secs()))?;
+    let (Some(stored), Some(group)) = (stored, current(t, group_id)?) else {
+        return Ok(false);
+    };
+    let host = GroupsHost::new(t);
+    let view = look(&host, t.node, &group).map_err(|e| host.failure(group_id, e))?;
+    let Some(mut view) = view else {
+        return Ok(true); // left or removed: there is nothing to build on
+    };
+    voted(t, group_id, &mut view)?;
+    let unread = view.presence.is_some() && !t.node.link_drained();
+    Ok(unread || stored.holds(&view, &|time, at| ages.of(time, at)))
 }
 
 /// An update of [`check`]'s lost its epoch to another commit. Whether it is

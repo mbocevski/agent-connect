@@ -169,6 +169,20 @@ pub fn forget_unqueued(tx: &mut dyn Tx) -> Result<(), StorageError> {
     .map(drop)
 }
 
+/// The last round of the votes kept for each group.
+///
+/// # Errors
+///
+/// [`StorageError`].
+pub fn rounds(tx: &dyn Tx) -> Result<Vec<(String, i64)>, StorageError> {
+    let what = "succession_votes";
+    let sql = "SELECT group_id, MAX(round) FROM succession_votes GROUP BY group_id";
+    let rows = tx.query(sql, &[])?;
+    rows.iter()
+        .map(|r| Ok((text(&r[0], what)?, int(&r[1], what)?)))
+        .collect()
+}
+
 /// When the next kept vote expires (`next_succession_expiry`).
 ///
 /// # Errors
