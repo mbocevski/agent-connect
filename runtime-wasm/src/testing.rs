@@ -23,6 +23,7 @@ use crate::keystore::BrowserKeyStore;
 use crate::transport::{BrowserSpawn, BrowserTimer, BrowserTransport};
 
 mod crash;
+mod restarted;
 
 fn js(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
@@ -281,50 +282,16 @@ pub struct TestMember {
 #[wasm_bindgen]
 impl TestMember {
     /// Open member `name` with `settings`, asking for the human's handle or
-    /// not, with a test's human or without, and with a keystore that takes
-    /// invites' and joins' secrets (`joins`) or the shipped one's rule.
+    /// not, and with a test's human or without.
     pub async fn open(
         name: String,
         settings: String,
         human: bool,
         test_human: bool,
-        joins: bool,
     ) -> Result<TestMember, JsError> {
-        use agentconnect_runtime::api_server::router::Router;
-        use agentconnect_runtime::node::Options;
-        use agentconnect_runtime::tokens::Presented;
-
-        let keys = Arc::new(BrowserKeyStore::open_in(&name, true).await.map_err(js)?);
-        if joins {
-            keys.allow_joins();
-        }
-        let host = BrowserHost::new(keys);
-        let settings: Map<String, Value> = serde_json::from_str(&settings).map_err(js)?;
-        let token = test_human
-            .then(|| Rng::os().map_err(js).and_then(|rng| id16(&rng)))
-            .transpose()?;
-        let options = Options {
-            testing_human: token.clone().map(Presented::new),
-            ..Options::default()
-        };
-        let opened = host
-            .open_node_with(
-                crate::storage::MEMORY_VFS,
-                &Empty,
-                &settings,
-                human,
-                options,
-            )
-            .await
-            .map_err(js)?;
-        let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
-        Ok(Self {
-            host,
-            node: Some(opened.node),
-            agent: Some(opened.agent),
-            human: opened.human,
-            test_human,
-        })
+        let keys = BrowserKeyStore::open_in(&name, true).await.map_err(js)?;
+        let vfs = crate::storage::MEMORY_VFS;
+        Self::open_on(keys, vfs, &Empty, &settings, human, test_human).await
     }
 
     #[wasm_bindgen(js_name = takeAgent)]
@@ -415,6 +382,44 @@ impl TestMember {
     pub async fn stop(&mut self) -> Result<(), JsError> {
         let node = self.node.take().ok_or_else(|| JsError::new("stopped"))?;
         node.stop().await.map_err(js)
+    }
+}
+
+impl TestMember {
+    /// As [`TestMember::open`], on these keys and files.
+    async fn open_on(
+        keys: BrowserKeyStore,
+        vfs: &str,
+        files: &dyn agentconnect_core::VfsFiles,
+        settings: &str,
+        human: bool,
+        test_human: bool,
+    ) -> Result<TestMember, JsError> {
+        use agentconnect_runtime::api_server::router::Router;
+        use agentconnect_runtime::node::Options;
+        use agentconnect_runtime::tokens::Presented;
+
+        let host = BrowserHost::new(Arc::new(keys));
+        let settings: Map<String, Value> = serde_json::from_str(settings).map_err(js)?;
+        let token = test_human
+            .then(|| Rng::os().map_err(js).and_then(|rng| id16(&rng)))
+            .transpose()?;
+        let options = Options {
+            testing_human: token.clone().map(Presented::new),
+            ..Options::default()
+        };
+        let opened = host
+            .open_node_with(vfs, files, &settings, human, options)
+            .await
+            .map_err(js)?;
+        let test_human = token.map(|t| (Router::new(Arc::clone(opened.node.inner())), t));
+        Ok(Self {
+            host,
+            node: Some(opened.node),
+            agent: Some(opened.agent),
+            human: opened.human,
+            test_human,
+        })
     }
 }
 
@@ -554,6 +559,88 @@ pub async fn keystore_flush_race(name: String, in_memory: bool) -> Result<String
         "kept_newer": kept_newer,
     })
     .to_string())
+}
+
+/// An invite's secret deleted: the keystore answers that it is gone only once
+/// its record is, so the runtime keeps it on its list until then. `answers`
+/// is of a deletion, of one while the first is being written, and of one after
+/// it. `kept` says whether one that ended before the write still has it, and
+/// `other` what a name of another kind answers.
+#[wasm_bindgen(js_name = keystoreDeletes)]
+pub async fn keystore_deletes(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let open = || async { BrowserKeyStore::open_in(&name, in_memory).await.map_err(js) };
+    let said = |keys: &BrowserKeyStore, n: &str| match keys.delete(n) {
+        Ok(had) => json!(had),
+        Err(e) => json!(e.to_string()),
+    };
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).map_err(js)?;
+    let keys = open().await?;
+    for n in ["invite/a", "invite/b", "db_key_x"] {
+        keys.put(n, &secret).map_err(js)?;
+    }
+    keys.flush().await.map_err(js)?;
+    let mut answers = vec![said(&keys, "invite/a"), said(&keys, "invite/a")];
+    let hidden = keys.get("invite/a").map_err(js)?.is_none();
+    keys.durable().await.map_err(js)?;
+    answers.push(said(&keys, "invite/a"));
+    let other = said(&keys, "db_key_x");
+    drop(said(&keys, "invite/b"));
+    keys.close();
+    let again = open().await?;
+    let kept = again.get("invite/b").map_err(js)?.is_some();
+    let last = said(&again, "invite/b");
+    again.durable().await.map_err(js)?;
+    let gone = open().await?.get("invite/b").map_err(js)?.is_none();
+    Ok(json!({
+        "answers": answers,
+        "hidden": hidden,
+        "other": other,
+        "kept": kept,
+        "last": last,
+        "gone": gone,
+    })
+    .to_string())
+}
+
+/// A keystore closed while a flush of its own is writing: the flush fails,
+/// and every secret that was durable is still there. `{failed, kept}`.
+#[wasm_bindgen(js_name = keystoreCloseDuringFlush)]
+pub async fn keystore_close_during_flush(name: String, in_memory: bool) -> Result<String, JsError> {
+    use agentconnect_runtime::platform::KeyStore as _;
+
+    let names = ["db_key_first", "db_key_second", "identity", "invite/a"];
+    let keys = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let mut secret = [0u8; 32];
+    for _ in 0..2 {
+        // Made durable, then all changed again.
+        keys.flush().await.map_err(js)?;
+        getrandom::fill(&mut secret).map_err(js)?;
+        for n in names {
+            keys.put(n, &secret).map_err(js)?;
+        }
+    }
+    let durable = keys.durable();
+    // It runs until it waits on WebCrypto for the first secret.
+    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&JsValue::NULL))
+        .await
+        .map_err(|_| JsError::new("a resolved promise"))?;
+    keys.close();
+    let failed = durable.await.is_err();
+    let again = BrowserKeyStore::open_in(&name, in_memory)
+        .await
+        .map_err(js)?;
+    let mut kept = Vec::new();
+    for n in names {
+        if again.get(n).map_err(js)?.is_some() {
+            kept.push(n);
+        }
+    }
+    Ok(json!({"failed": failed, "kept": kept}).to_string())
 }
 
 /// The host refuses to connect while the keystore has unflushed writes, and

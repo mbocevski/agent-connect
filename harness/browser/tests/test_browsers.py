@@ -18,7 +18,7 @@ import os
 import random
 import shutil
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -110,7 +110,7 @@ window.ready = true;
 </script>
 """
 
-WORKER = """console.log("worker: loading the module");
+WORKER = r"""console.log("worker: loading the module");
 // OPFS's own file calls, made to fail on request: the nth flush from `arm`
 // on (`flush`), the nth call that changes a file (`any`), that one and
 // every later call, reads too (`stuck`), or the nth and every later call that
@@ -140,12 +140,50 @@ self.fileFaults = {
   arm: (n, how) => { [nth, mode, calls] = [n, how, 0]; },
   disarm: () => { const failed = nth > 0 && calls >= nth; nth = 0; return failed; },
 };
+// Where a member's worker stops for good, until the page ends it: before the
+// keystore writes a secret whose name starts so (`secret`), or before
+// anything of an invite or a join goes to the relay (`relay`). Or that write
+// fails (`fail`). Or before the keystore deletes one (`deletion`). What does go
+// to the relay is said.
+let at = "";
+const stopped = (where) => {
+  console.log(`crash: stopped at ${where}`);
+  while (Date.now() >= 0);
+};
+const put = IDBObjectStore.prototype.put;
+IDBObjectStore.prototype.put = function (value, name) {
+  if (/^(invite|join)\//.test(name)) {
+    if (at === "secret") stopped(at);
+    if (at === "fail") throw new DOMException("put failed on request", "QuotaExceededError");
+  }
+  return put.call(this, value, name);
+};
+const remove = IDBObjectStore.prototype.delete;
+IDBObjectStore.prototype.delete = function (name) {
+  if (at === "deletion" && /^(invite|join)\//.test(name)) stopped(at);
+  return remove.call(this, name);
+};
+const goesOut = (what) => {
+  if (at === "relay") stopped(at);
+  console.log(`relay: ${what}`);
+};
+const realFetch = self.fetch;
+self.fetch = function (request, ...rest) {
+  if (request.method === "POST" && request.url.endsWith("/v0/invites")) goesOut("an invite");
+  return realFetch.call(self, request, ...rest);
+};
+const send = WebSocket.prototype.send;
+WebSocket.prototype.send = function (frame) {
+  if (typeof frame === "string" && frame.includes('"join_request"')) goesOut("a join");
+  return send.call(this, frame);
+};
+self.stopAt = (where) => { at = where; };
 const wasm = await import("./agentconnect_runtime_wasm.js");
 await wasm.default();
 console.log("worker: the module is ready");
 self.onmessage = async ({ data: [id, name, args] }) => {
   try {
-    postMessage([id, true, await wasm[name](...args)]);
+    postMessage([id, true, await (wasm[name] ?? self[name])(...args)]);
   } catch (e) {
     postMessage([id, false, String(e?.message ?? e)]);
   }
@@ -593,3 +631,162 @@ async def test_a_worker_ended_between_two_file_calls_loses_and_doubles_nothing(
         found = (await received(page, case))["found"]
         assert sum(found.values()) == len(case["frames"]), stop
         assert found["replayed"] <= 1, stop
+
+
+class Member:
+    """A member in a worker of its own, on this relay: `main` on OPFS and
+    IndexedDB, any other gone with its worker."""
+
+    def __init__(self, page: Page, relay: RelayProcess, name: str) -> None:
+        self.page, self.name = page, name
+        self.settings = json.dumps({"relay": {"url": relay.ws_url}})
+
+    async def worker(self, call: str, *args: object) -> Any:
+        return await self.page.evaluate(
+            "([key, name, args]) => window.callIn(key, name, ...args)",
+            [self.name, call, list(args)],
+        )
+
+    async def open(self) -> None:
+        await self.worker("memberOpen", self.name, self.settings, self.name != "main")
+        await self.until("GET", "/v0/status", lambda s: s["relay"]["connected"])
+
+    async def call(self, method: str, path: str, body: object = None) -> tuple[int, Any]:
+        text = "" if body is None else json.dumps(body)
+        said = await self.worker("memberCall", method, path, text)
+        return said["status"], said["body"]
+
+    async def done(self, method: str, path: str, body: object = None) -> Any:
+        status, said = await self.call(method, path, body)
+        assert status < 300, said
+        return said
+
+    async def until(self, method: str, path: str, found: Callable[[Any], Any]) -> Any:
+        async with asyncio.timeout(30):
+            while not (it := found(await self.done(method, path))):  # noqa: ASYNC110
+                await asyncio.sleep(0.05)
+        return it
+
+    async def ended_in(self, where: str, path: str, body: object) -> None:
+        """A call during which the worker stops `where` and is ended."""
+        await self.worker("stopAt", where)
+        async with self.page.expect_console_message(lambda m: "crash: " in m.text) as said:
+            await self.page.evaluate(
+                "([key, ...args]) => window.startIn(key, 'memberCall', ...args)",
+                [self.name, "POST", path, json.dumps(body)],
+            )
+        await self.page.evaluate("(key) => window.endWorker(key)", self.name)
+        assert (await said.value).text == f"crash: stopped at {where}"
+
+    async def secrets(self, kind: str) -> set[str]:
+        """The names of the wrapped secrets of `kind` in IndexedDB."""
+        names = await self.page.evaluate(
+            """(name) => new Promise((ok, no) => {
+              const open = indexedDB.open(name);
+              open.onerror = () => no(open.error);
+              open.onsuccess = () => {
+                const all = open.result.transaction("secrets").objectStore("secrets").getAllKeys();
+                all.onerror = () => no(all.error);
+                all.onsuccess = () => { open.result.close(); ok(all.result); };
+              };
+            })""",
+            self.name,
+        )
+        return {n for n in names if n.startswith(kind)}
+
+
+async def join_request(owner: Member) -> str:
+    """The id of the one join that waits for `owner`'s approval."""
+    request = await owner.until(
+        "GET",
+        "/v0/approvals",
+        lambda waiting: next((v[0] for v in waiting.values() if isinstance(v, list) and v), None),
+    )
+    return str(request["request_id"])
+
+
+async def joined(owner: Member, group: str, joiner: Member) -> None:
+    """`owner` approves the one join that waits, and `joiner` is in `group`."""
+    await owner.done("POST", f"/v0/approvals/{await join_request(owner)}/approve", {})
+    await joiner.until(
+        "GET",
+        "/v0/groups",
+        lambda got: any(g["group_id"] == group and g["status"] == "active" for g in got["groups"]),
+    )
+
+
+@pytest.fixture
+def listed_relay(site: str, tmp_path: Path) -> Iterator[RelayProcess]:
+    """A relay that lists the page's origin."""
+    with run_relay(tmp_path, {"AC_RELAY_WEB_ORIGINS": site.rstrip("/")}) as relay:
+        yield relay
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("kind", ["invite/", "join/"])
+async def test_a_worker_ended_around_a_secrets_write_leaves_nobody_waiting(
+    page: Page, listed_relay: RelayProcess, kind: str
+) -> None:
+    """The relay hears of an invite or a join only once its secret is in
+    IndexedDB: a worker ended before that write, or a write that fails, has
+    told nobody, and the same call works after it. One ended behind the write
+    has the secret when it starts again, and a join goes on by itself."""
+    main, other = Member(page, listed_relay, "main"), Member(page, listed_relay, "other")
+    owner, joiner = (main, other) if kind == "invite/" else (other, main)
+    out: list[str] = []
+    page.on("console", lambda m: out.append(m.text) if m.text.startswith("relay: ") else None)
+    await main.open()
+    await other.open()
+
+    for where in ("secret", "fail", "relay"):
+        group = (await owner.done("POST", "/v0/groups", {"name": where}))["group_id"]
+        invites = f"/v0/groups/{group}/invites"
+        if kind == "invite/":
+            path, body = invites, {}
+        else:
+            url = (await owner.done("POST", invites, {}))["url"]
+            path, body = "/v0/invites/accept", {"url": url}
+        # A used invite's secret goes, so there may be fewer later.
+        before = await main.secrets(kind)
+        out.clear()
+
+        if where == "fail":
+            await main.worker("stopAt", where)
+            status, said = await main.call("POST", path, body)
+            assert (status, said["code"]) == (500, "internal")
+            assert out == []
+            assert await main.secrets(kind) <= before
+            await main.worker("stopAt", "")
+        else:
+            await main.ended_in(where, path, body)
+            assert out == [], where
+            new = await main.secrets(kind) - before
+            assert len(new) == (where == "relay"), where
+            await main.open()
+
+        if not (kind == "join/" and where == "relay"):
+            said = await main.done("POST", path, body)
+            if kind == "invite/":
+                await joiner.done("POST", "/v0/invites/accept", {"url": said["url"]})
+        await joined(owner, group, joiner)
+
+
+@pytest.mark.timeout(240)
+async def test_a_worker_ended_before_a_secrets_deletion_leaves_none_behind(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """An invite is used up, and the worker ends before its secret's record is
+    deleted: started again, the member deletes it, though the invite is over."""
+    main, other = Member(page, listed_relay, "main"), Member(page, listed_relay, "other")
+    await main.open()
+    await other.open()
+    group = (await main.done("POST", "/v0/groups", {"name": "Once"}))["group_id"]
+    url = (await main.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await other.done("POST", "/v0/invites/accept", {"url": url})
+    request = await join_request(main)
+    await main.ended_in("deletion", f"/v0/approvals/{request}/approve", {})
+    assert len(await main.secrets("invite/")) == 1, "its record is still there"
+    await main.open()
+    async with asyncio.timeout(30):
+        while await main.secrets("invite/"):  # noqa: ASYNC110
+            await asyncio.sleep(0.05)

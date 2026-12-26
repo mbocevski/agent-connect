@@ -87,8 +87,21 @@ pub trait KeyStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`KeyStoreError::Backend`].
+    /// [`KeyStoreError::Backend`], also of a keystore that writes behind while
+    /// an ended invite's or join's secret is still stored: it is asked again.
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError>;
+
+    /// Wait until every change made before this call is durable. The runtime
+    /// asks before it tells anyone of what a secret is for. A keystore whose
+    /// changes are durable when their call returns, as the native ones' are,
+    /// has nothing to wait for; one that writes behind must implement this.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Backend`]: a change may not be durable.
+    fn durable(&self) -> crate::send::BoxFuture<'_, Result<(), KeyStoreError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 type Secrets = BTreeMap<String, Zeroizing<Vec<u8>>>;

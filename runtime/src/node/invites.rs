@@ -204,6 +204,13 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
             .map_err(|_| GroupError::Failed("KeyStoreError".into()))
     }
 
+    fn secrets_durable(&self) -> crate::send::BoxFuture<'_, Result<(), GroupError>> {
+        Box::pin(async {
+            let kept = self.node.keys().durable().await;
+            kept.map_err(|_| GroupError::Failed("KeyStoreError".into()))
+        })
+    }
+
     fn set_registering(&self, invite_id: &str, registering: bool) {
         let mut set = super::lock(&self.node.invites.registering);
         if registering {
@@ -615,6 +622,137 @@ mod tests {
         assert_eq!(calls[1].0, "DELETE");
         assert_eq!(status(&w, &id), None);
         assert!(!secret_kept(&w, &id));
+    }
+
+    /// A keystore that writes behind: what it took is durable once `written`
+    /// has a permit, or never if that is closed.
+    struct Behind {
+        keys: MemoryKeyStore,
+        written: tokio::sync::Semaphore,
+    }
+
+    impl crate::platform::KeyStore for Behind {
+        fn get(
+            &self,
+            name: &str,
+        ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, crate::platform::KeyStoreError> {
+            self.keys.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), crate::platform::KeyStoreError> {
+            self.keys.put(name, secret)
+        }
+        fn put_new(
+            &self,
+            name: &str,
+            secret: &[u8],
+        ) -> Result<bool, crate::platform::KeyStoreError> {
+            self.keys.put_new(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<bool, crate::platform::KeyStoreError> {
+            self.keys.delete(name)
+        }
+        fn durable(
+            &self,
+        ) -> crate::send::BoxFuture<'_, Result<(), crate::platform::KeyStoreError>> {
+            Box::pin(async {
+                let written = self.written.acquire().await;
+                written
+                    .map(tokio::sync::SemaphorePermit::forget)
+                    .map_err(|_| crate::platform::KeyStoreError::Backend("the write failed".into()))
+            })
+        }
+    }
+
+    /// With a keystore that writes behind, the relay hears of an invite, and
+    /// the caller gets its link, only once the secret is durable; so it is
+    /// for a join and its request. If the write fails, the call fails and
+    /// nothing is sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nothing_is_sent_before_its_secret_is_durable() {
+        for (join, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+            let meta = Arc::new(Mutex::new(json!({})));
+            let answers = Arc::clone(&meta);
+            let (relay, _links) = MemoryTransport::new(move |r: &HttpRequest| {
+                let open = r.method == "GET";
+                let body = if open {
+                    answers.lock().unwrap().clone()
+                } else {
+                    json!({})
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.to_string().into_bytes(),
+                })
+            });
+            let relay = Arc::new(relay);
+            let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+            let keys = Arc::new(Behind {
+                keys: MemoryKeyStore::new(),
+                written: tokio::sync::Semaphore::new(0),
+            });
+            let (_dir, node, group) = node_over(
+                Arc::clone(&clock),
+                Arc::new(ManualTimer::new(clock)),
+                Arc::clone(&keys) as Arc<dyn crate::platform::KeyStore>,
+                Arc::clone(&relay),
+            );
+            let mut options = json!({});
+            let mut invite_id = None;
+            if join {
+                // This member's own invite, which it then accepts.
+                keys.written.add_permits(1);
+                let own = body(&options);
+                let made = node.create_invite(&Caller::Agent, &group, &own).await;
+                let made = Value::from(&made.unwrap());
+                *meta.lock().unwrap() = invite_meta(&made, "open");
+                options = json!({"url": made["url"]});
+                invite_id = Some(made["invite_id"].as_str().unwrap().to_owned());
+            }
+            // What the relay is told: a request that changes something, and
+            // the frames queued for it.
+            let told = || {
+                let posts = relay
+                    .requests()
+                    .iter()
+                    .filter(|r| r.method == "POST")
+                    .count();
+                let queued = node
+                    .stored(|tx| tx.query("SELECT seq FROM outbox", &[]))
+                    .unwrap();
+                (posts, queued.len())
+            };
+            let before = told();
+            let options = body(&options);
+            let mut call: crate::send::BoxFuture<'_, _> = if join {
+                Box::pin(node.accept_invite(&Caller::Agent, &options))
+            } else {
+                Box::pin(node.create_invite(&Caller::Agent, &group, &options))
+            };
+            assert!(futures_util::poll!(&mut call).is_pending(), "join {join}");
+            let kept = if let Some(id) = invite_id {
+                keys.get(&format!("join/{id}"))
+            } else {
+                let newest = "SELECT invite_id FROM invites ORDER BY rowid DESC LIMIT 1";
+                let mut row = node.stored(|tx| tx.query(newest, &[])).unwrap().remove(0);
+                let SqlValue::Text(id) = row.remove(0) else {
+                    panic!("an invite id");
+                };
+                keys.get(&format!("invite/{id}"))
+            };
+            assert!(kept.unwrap().is_some(), "it waits on the write");
+            assert_eq!(told(), before, "join {join}: before the secret is durable");
+            if fails {
+                keys.written.close();
+                let e = call.await.unwrap_err();
+                assert_eq!((e.status, e.code.as_str()), (500, "internal"));
+                assert_eq!(told(), before, "join {join}: the write failed");
+            } else {
+                keys.written.add_permits(1);
+                call.await.unwrap();
+                assert_ne!(told(), before, "join {join}: durable now");
+            }
+        }
     }
 
     /// The relay takes an invite's registration, and answers it only once
