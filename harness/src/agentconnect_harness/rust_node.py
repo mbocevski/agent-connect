@@ -723,6 +723,11 @@ class RustNode:
         """This instance's id, as the daemon's status gives it."""
         return str(self._status_now()["instance_id"])
 
+    @property
+    def device_key(self) -> str:
+        """The public key a replica invite for this node is pinned to."""
+        return str(self._status_now()["device_key"])
+
     def _status_now(self) -> dict[str, Any]:
         status = self.api_now("GET", "/v0/status")
         if status is None:

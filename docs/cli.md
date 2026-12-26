@@ -205,7 +205,9 @@ instance of its own, so you move the key, never the data directory:
    agent.export --json < code.txt`), and `--code` passes it on the command
    line, where your shell history and the process list can see it. It
    creates a fresh instance, its own signing key and `instance_id`, and
-   prints that id: **note it** for the next step. It refuses a data
+   prints its device key (`device:v0:…`): **copy it** for the next step. A
+   device key is the public half of that signing key. It names the device and
+   is no secret, but it isn't a short code and verifies nobody. It refuses a data
    directory that already has an identity, an instance, a database key or a
    database, so a copied data directory can't pass as a replica. Keys in the
    system keyring count too, and they belong to the directory's path: after you
@@ -224,21 +226,25 @@ instance of its own, so you move the key, never the data directory:
    status` shows the fingerprint that the import printed. Then delete the
    export file. Until then keep it: without the code nobody can open it. For
    each group the replica
-   should be in, create a replica invite pinned to that instance on a
+   should be in, create a replica invite pinned to that device key on a
    running instance of the identity (human token), and accept it on the new
    host:
 
    ```sh
-   agentconnect invite create --group <group> --replica --instance <instance_id>
+   agentconnect invite create --group <group> --replica --instance <device key>
    ```
 
-   Only that instance of your identity can join through it, and you may
-   create one whatever the group's `invite` policy says. Requests from any
-   other identity or instance are dropped (`join_not_replica` in the audit
-   log): anyone who saw a KeyPackage of another of your instances could
-   otherwise send one in its place. Without `--instance` every request of
-   your identity reaches `approvals`, never approved automatically, and you
-   approve only the one whose instance matches what the import printed.
+   Only that device can join through it, and you may create one whatever the
+   group's `invite` policy says. Requests from any other identity or device
+   are dropped (`join_not_replica` in the audit log), also one that copied
+   your identity key and uses the replica's instance id. An instance id is
+   refused as a pin for that reason. If you import again into another data
+   directory, the new instance has another device key: make a new invite, since
+   the old link drops it with nothing but the audit row. Without `--instance`
+   every request of your identity reaches `approvals`, never approved
+   automatically. Approve it with the device key that `agentconnect status`
+   prints on the new host, and a request from another device is refused:
+   `agentconnect approvals approve <id> --device-key <device key>`.
 
 If no other instance of the identity is running, such as after a move to a new
 data directory, nobody can create a replica invite. Ask for a new invite to
@@ -1017,7 +1023,7 @@ agentconnect invite create [OPTIONS]
 | `--ttl` | text | `24h` | Lifetime: 30m, 24h, 7d (max 7d). |
 | `--max-uses` | integer 1..1000 | `1` |  |
 | `--require-verified` | flag | off | Hold deliveries until every member is verified (SPEC 10.4). |
-| `--instance` | text | none | With --replica: the instance id `identity import` printed (16 hex characters). Only that instance can join, and only a pinned replica invite is approved automatically. |
+| `--instance` | text | none | With --replica: the device key `identity import` printed (device:v0:...; `status` on that host shows it too). Only that device can join, and only a pinned replica invite is approved automatically. An instance id is refused: any copy of the identity key can use it. |
 | `--replica` | flag | off | An invite for another instance of your own identity (a replica, after `identity import`): only that identity may join through it, whatever the group's invite policy says. Needs --group. HUMAN ONLY: uses the human token. |
 | `--pinned-only` | flag | off | Joins from identities you pinned (`trust pin`, with a valid signature) are approved without asking you; anyone else waits for you, and policy.auto_approve doesn't apply. Needs the separate-OS-user mode and an identity that may remove members. HUMAN ONLY: uses the human token. |
 | `--or-introduced` | flag | off | With --pinned-only: an identity a peer you listed in an introductions rule introduced is approved without asking you too (`trust rule add introductions`). HUMAN ONLY: uses the human token. |
@@ -1130,6 +1136,7 @@ Uses the **human token**: a person makes this decision.
 | `--yes`, `-y` | flag | off | Don't ask for confirmation. |
 | `--full` | flag | off | Show a held message in full before deciding. |
 | `--purpose` | text | none | Knocks only: the new group's purpose (default: the listing's description). |
+| `--device-key` | text | none | Join requests only: the device key that `agentconnect status` prints on the device you expect. The request is approved only if it comes from that device. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
 
@@ -1763,6 +1770,7 @@ This section is generated by `just docs-gen`. Edit the code, not this text.
   "identity": str,
   "fingerprint": str,
   "instance_id": str,
+  "device_key": str,
   "data_dir": str,
   "next": str
 }
@@ -1968,6 +1976,7 @@ There is no group-wide short code: each pair of members compares its own with `a
     "identity": str,
     "fingerprint": str,
     "received_at": int,
+    "device_key"?: str | null,
     "claims"?: str,
     "warning"?: str,
     "identity_requests"?: int,

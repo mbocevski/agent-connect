@@ -13,7 +13,8 @@ use agentconnect_core::encoding::b64;
 
 use super::receive::{Verified, flood_event};
 use super::{JOIN_IDENTITY_FULL, MAX_PENDING_PER_IDENTITY};
-use crate::approvals::{APPROVAL_TIMEOUT_SECS, ApproveHost, own_identity_warning};
+use crate::approvals::{APPROVAL_TIMEOUT_SECS, ApproveHost, own_identity_fields, pinned_to_key};
+use crate::device_key::Pin;
 use crate::evaluation::Decision;
 use crate::groups::{GroupError, may_remove};
 use crate::platform::Tx;
@@ -398,10 +399,9 @@ fn body<H: RecordHost + ?Sized>(
     // it first, if it lost the group.
     let listed = host.listed(tx, group_id, &verified.mailbox_id)?;
     // Another device of this runtime's own identity would count as this one:
-    // the human decides, unless they made the invite for one (`early_drop`
-    // refused any other instance than the pinned one).
+    // the human decides, unless they made the invite for its key (`early_drop`
+    // refused any other).
     let own = verified.identity == host.me();
-    let pinned_replica = invite.replica && invite.instance.is_some();
     let ruled = if listed || own {
         None
     } else {
@@ -451,13 +451,14 @@ fn body<H: RecordHost + ?Sized>(
         ("identity_requests".into(), int(waiting)),
     ];
     if own {
-        told.extend(own_identity_warning());
+        let key = Some(&verified.sig_key);
+        told.extend(own_identity_fields(key, pinned_to_key(invite)));
     }
     host.emit(tx, Some(group_id), "pending_approval", Json::Object(told))?;
     if !rule_approves(host, tx, r, ruled, capped)?
         && host.auto_approve()
         && !listed
-        && (!own || pinned_replica)
+        && (!own || pinned_to_key(invite))
         // Only the pinned rule decides on a --pinned-only invite.
         && !invite.pinned_only
     {
@@ -510,7 +511,7 @@ fn flooded<H: RecordHost + ?Sized>(
 }
 
 /// Why a request is dropped before the ledger (`_early_drop`): a replica
-/// invite refuses another identity, or another instance than its pinned
+/// invite refuses another identity, or another device than its pinned
 /// one (SPEC 9.4); then the invite's share of the ledger.
 fn early_drop<H: RecordHost + ?Sized>(
     host: &H,
@@ -521,10 +522,9 @@ fn early_drop<H: RecordHost + ?Sized>(
 ) -> Result<Option<&'static str>, GroupError> {
     if invite.replica
         && (verified.identity != host.me()
-            || invite
-                .instance
-                .as_ref()
-                .is_some_and(|pinned| *pinned != verified.instance_id))
+            || invite.instance.as_deref().is_some_and(|pinned| {
+                !Pin::stored(pinned).admits(&verified.sig_key, &verified.instance_id)
+            }))
     {
         return Ok(Some("join_not_replica"));
     }

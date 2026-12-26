@@ -40,6 +40,10 @@
 //! }
 //! ```
 
+use agentconnect_core::JoinRequest;
+use agentconnect_core::encoding::b64_decode;
+
+use crate::device_key::{self, Pin, device_key};
 use crate::envelope::inbox_sender;
 use crate::errors::{ApiError, status_for};
 use crate::evaluation::still_approves;
@@ -125,6 +129,56 @@ fn step<R>(
     f: impl FnOnce(&mut dyn Tx) -> Result<Result<R, GroupError>, Failed>,
 ) -> Result<R, GroupError> {
     savepoint(tx, f).map_err(|Failed(e)| e)?
+}
+
+/// Whether the human made this invite for one device, by its key: their word
+/// for that device. A pin by instance id, from 0.2.1 or earlier, isn't: any
+/// copy of the identity key can use the id.
+pub(crate) fn pinned_to_key(invite: &InviteRow) -> bool {
+    invite.replica
+        && invite
+            .instance
+            .as_deref()
+            .is_some_and(|pinned| matches!(Pin::stored(pinned), Pin::Key(_)))
+}
+
+/// The signing key of a stored request's joiner, which was verified when it
+/// came. `None` for one that can't be read: it is shown without a device key
+/// and never matches one.
+fn stored_key(request: &str) -> Option<[u8; 32]> {
+    let raw = b64_decode(request, "approvals.request").ok()?;
+    JoinRequest::from_json(&raw).ok()?.signing_key().ok()
+}
+
+/// The human named the device they expect: the pending request `request_id`
+/// must come from the one with that device key (SPEC §6.2 step 4). For the
+/// transaction that approves it, before [`approve`].
+///
+/// # Errors
+///
+/// `bad_request` for text that is no device key, which the refusal doesn't
+/// repeat; `not_found`; `device_mismatch`, and the request stays pending; the
+/// store's.
+pub fn expect_device(tx: &dyn Tx, request_id: &str, expected: &str) -> Result<(), GroupError> {
+    let Some(expected) = device_key::parse(expected) else {
+        return Err(refuse(
+            "bad_request",
+            "device_key must be a device key (device:v0: and 43 characters), as `agentconnect \
+             status` prints it on that device",
+        ));
+    };
+    let approval = invites::approval(tx, request_id).map_err(|e| failed(&e))?;
+    let Some(approval) = approval.filter(|a| a.status == "pending") else {
+        return Err(refuse("not_found", "no such pending request"));
+    };
+    if stored_key(&approval.request) != Some(expected) {
+        return Err(refuse(
+            "device_mismatch",
+            "this request comes from another device than the one you named: reject it unless \
+             you know why. It stays pending",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `invite` takes no more joins: not open, expired, or every use
@@ -305,24 +359,35 @@ pub(crate) fn listed(tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bo
 }
 
 /// The fields that tell the human of a request under this runtime's own
-/// identity, from a device that isn't known (SPEC 6.2 step 4): what it claims
-/// and what to do. Only the human lets such a device in.
+/// identity (SPEC 6.2 step 4): its device key, and, unless they pinned the
+/// invite to that key (`named`), what it claims and what to do. Only the
+/// human lets a device in that they didn't name.
 #[must_use]
-pub fn own_identity_warning() -> [(String, Json); 2] {
-    [
-        ("claims".into(), Json::String("own_identity".into())),
-        (
-            "warning".into(),
-            Json::String(
-                "This comes from a device that claims to be you: it uses your agent's own \
-                 identity. Approve it only if you are adding this device yourself, and compare \
-                 its instance id with the one that device shows. If you aren't, reject it: \
-                 someone may have a copy of your identity key. To add your own devices without \
-                 this question, use a replica invite pinned to each."
-                    .into(),
+pub fn own_identity_fields(sig_key: Option<&[u8; 32]>, named: bool) -> Vec<(String, Json)> {
+    let mut fields = vec![(
+        "device_key".into(),
+        sig_key.map_or(Json::Null, |key| Json::String(device_key(key))),
+    )];
+    if !named {
+        fields.extend([
+            ("claims".into(), Json::String("own_identity".into())),
+            (
+                "warning".into(),
+                Json::String(
+                    "This comes from a device that claims to be you: it uses your agent's own \
+                 identity. Approve it only if you are adding this device yourself, and only if \
+                 its device key is the one that `agentconnect status` prints on that device. \
+                 If that device prints none, update AgentConnect there first: don't go by the \
+                 instance id, which any copy of your identity key can use. If you aren't \
+                 adding a device, reject it: someone may have a copy of your identity key. To \
+                 add your own devices without this question, use a replica invite pinned to \
+                 the device key of each."
+                        .into(),
+                ),
             ),
-        ),
-    ]
+        ]);
+    }
+    fields
 }
 
 /// End the open join requests to the group from the instances with these
@@ -575,7 +640,7 @@ pub(crate) fn expire_lapsed(tx: &mut dyn Tx, now: i64) -> Result<(), StorageErro
 /// first; one waiting past the hour expires instead. Each with how many
 /// requests on its invite claim its identity: more than one means someone
 /// else may hold one of its KeyPackages (docs/groups.md). With a warning if
-/// it claims `me`, this runtime's identity ([`own_identity_warning`]).
+/// it claims `me`, this runtime's identity ([`own_identity_fields`]).
 ///
 /// # Errors
 ///
@@ -596,6 +661,7 @@ pub fn join_approvals(
             let since = now.saturating_sub(APPROVAL_TIMEOUT_SECS);
             let claims = invites::pending_approvals_of(&*tx, &a.invite_id, &a.identity, since)?;
             let own = a.identity == me;
+            let key = if own { stored_key(&a.request) } else { None };
             let mut fields = vec![
                 ("request_id".into(), Json::String(a.request_id)),
                 ("group_id".into(), Json::String(a.group_id)),
@@ -613,7 +679,9 @@ pub fn join_approvals(
                 ("identity_requests".into(), Json::Number(claims.into())),
             ];
             if own {
-                fields.extend(own_identity_warning());
+                let invite = invites::invite(&*tx, &a.invite_id)?;
+                let named = invite.as_ref().is_some_and(pinned_to_key);
+                fields.extend(own_identity_fields(key.as_ref(), named));
             }
             out.push(Json::Object(fields));
         }

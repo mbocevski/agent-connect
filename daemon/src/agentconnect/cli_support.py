@@ -106,8 +106,9 @@ SHARE_REMINDER = (
 REPLICA_REMINDER = (
     "Accept it on the replica's host only (`agentconnect accept <url>` there): only an "
     "instance of your own identity can join through it, and with --instance only that one. "
-    "Without --instance, approve only the request whose instance is the one `identity "
-    "import` printed. The other members will see a new instance of yours join."
+    "Without --instance, approve only the request of the device you expect: `agentconnect "
+    "approvals approve <id> --device-key <the one it prints>`. The other members will see a "
+    "new instance of yours join."
 )
 COMPARE_REMINDER = (
     "Compare the short code with each other member over a different channel (a call "

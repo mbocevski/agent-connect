@@ -82,6 +82,8 @@ def test_an_export_imports_as_the_same_identity_with_a_fresh_instance(
     assert instance.identity == original.id
     assert instance.instance_id_hex == imported["instance_id"]
     assert instance.instance_id_hex != theirs.instance_id_hex
+    key = base64.urlsafe_b64encode(instance.public_key).decode().rstrip("=")
+    assert imported["device_key"] == instance.device_key == f"device:v0:{key}"
     assert instance.public_key != theirs.public_key
     assert store.get("db_key") is None  # the runtime makes its own on first start
 

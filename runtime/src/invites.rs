@@ -14,6 +14,7 @@ use agentconnect_core::listing::is_one_line_text;
 use agentconnect_core::policy::{MAX_NAME_CHARS, MAX_PURPOSE_CHARS};
 use zeroize::Zeroizing;
 
+use crate::device_key;
 use crate::errors::{ApiError, status_for};
 use crate::groups::{GroupError, InviteRevokeHost, RELAY_RETRY, may_invite, may_remove};
 use crate::ledger::join_quota;
@@ -67,8 +68,8 @@ pub trait InviteApiHost: InviteRevokeHost {
     /// This instance's identity (`me`).
     fn me(&self) -> String;
 
-    /// This instance's id, as 16 lowercase hex characters.
-    fn instance_id_hex(&self) -> String;
+    /// This instance's public signing key.
+    fn signing_key(&self) -> [u8; 32];
 
     /// This instance's mailbox id.
     fn mailbox(&self) -> String;
@@ -286,7 +287,7 @@ pub struct CreateInvite {
     pub inviter_name: Option<String>,
     /// For another instance of this identity (**human-only**).
     pub replica: bool,
-    /// The one instance a replica invite is for.
+    /// The device key of the one instance a replica invite is for.
     pub instance: Option<String>,
     /// Only the `pinned` rule approves its joins (**human-only**).
     pub pinned_only: bool,
@@ -315,12 +316,9 @@ impl std::fmt::Debug for Created {
     }
 }
 
-fn is_instance_id(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// A replica invite's instance pin (`_check_instance_pin`): only on a
-/// replica invite, an instance id, and not this instance's.
+/// A replica invite's pin (`_check_instance_pin`): only on a replica
+/// invite, a device key ([`crate::device_key`]), and not this instance's.
+/// No refusal repeats what was passed.
 ///
 /// # Errors
 ///
@@ -339,16 +337,14 @@ pub fn check_instance_pin<H: InviteApiHost + ?Sized>(
             "an instance pin needs a replica invite (--replica)",
         ));
     }
-    if !is_instance_id(instance) {
+    let Some(key) = device_key::parse(instance) else {
+        return Err(refused("bad_request", device_key::EXPECTED));
+    };
+    if key == host.signing_key() {
         return Err(refused(
             "bad_request",
-            "instance must be 16 lowercase hex characters",
-        ));
-    }
-    if instance == host.instance_id_hex() {
-        return Err(refused(
-            "bad_request",
-            "that is this instance: pin the replica's, which `identity import` printed",
+            "that is this host's device key: pin the replica's, which `identity import` \
+             printed on its host",
         ));
     }
     Ok(())
@@ -1186,15 +1182,6 @@ mod tests {
         assert!(!same_relay("relay.example.org", "relay.example.net"));
         assert!(!same_relay("relay.example.org", ""));
         assert!(!same_relay("", "relay.example.org"));
-    }
-
-    #[test]
-    fn an_instance_id_is_sixteen_lowercase_hex_characters() {
-        assert!(is_instance_id("0123456789abcdef"));
-        assert!(!is_instance_id("0123456789ABCDEF"));
-        assert!(!is_instance_id("0123456789abcde"));
-        assert!(!is_instance_id("0123456789abcdefa"));
-        assert!(!is_instance_id("0123456789abcdeg"));
     }
 
     #[test]

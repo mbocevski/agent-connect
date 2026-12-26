@@ -327,9 +327,9 @@ pub(crate) fn precheck_key_package(bytes: &[u8]) -> Result<()> {
 
 /// The leaf `signature_key` of a serialised KeyPackage, read from the raw
 /// bytes after [`precheck_key_package`]. It validates nothing else (no
-/// signature, certificate or lifetime): only for checks that come after
-/// [`validate_key_package`], or for test vectors whose KeyPackages expire.
-#[cfg(test)]
+/// signature, certificate or lifetime): only for a KeyPackage that passed
+/// [`validate_key_package`] before, or for test vectors whose KeyPackages
+/// expire.
 pub(crate) fn key_package_signature_key(bytes: &[u8]) -> Result<[u8; 32]> {
     precheck_key_package(bytes)?;
     // version(2) ‖ suite(2) ‖ init_key<V> ‖ encryption_key<V> ‖ signature_key<V>

@@ -204,6 +204,8 @@ pub struct Verified {
     pub mailbox_id: String,
     /// Its instance id, as 16 hex characters.
     pub instance_id: String,
+    /// Its public signing key, which signed the request.
+    pub sig_key: [u8; 32],
     /// Its KeyPackage's reference.
     pub key_package_ref: Vec<u8>,
     /// When the replay ledger may forget it.
@@ -216,6 +218,7 @@ crate::redact::redacting_debug!(Verified {
         identity,
         mailbox_id,
         instance_id,
+        sig_key,
         key_package_ref,
         forget_after
     ],

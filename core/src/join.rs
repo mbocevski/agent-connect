@@ -140,6 +140,27 @@ impl JoinRequest {
         .map_err(|_| Error::BadJoinSignature)
     }
 
+    /// The joiner's signing key, read from the KeyPackage: the one that
+    /// `mailbox_id` is derived from. For a request that
+    /// `Client::verify_join_request` accepted before and that was stored
+    /// since: this checks neither its MAC nor its signature, nor whether the
+    /// KeyPackage is still good.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidKeyPackage`] or another error for bytes that aren't a
+    /// KeyPackage; [`Error::CredentialMismatch`] if its key isn't the
+    /// mailbox's.
+    pub fn signing_key(&self) -> Result<[u8; 32]> {
+        let key = crate::mls::key_package_signature_key(&self.key_package)?;
+        if crate::identity::mailbox_id(&key) != self.mailbox_id {
+            return Err(Error::CredentialMismatch(
+                "mailbox_id != key package signature key",
+            ));
+        }
+        Ok(key)
+    }
+
     /// Verifies the MAC in constant time.
     pub(crate) fn mac_ok(&self, join_key: &[u8; 32]) -> bool {
         mac(join_key, &self.mac_input())

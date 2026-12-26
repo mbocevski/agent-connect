@@ -143,6 +143,34 @@ fn admin_removing_the_owner_is_rejected() {
     );
 }
 
+/// The joiner's signing key, as verified and as read again from a request that
+/// was stored: the key of the instance that made it. One put under another
+/// mailbox, or that holds no KeyPackage, names no key.
+#[test]
+fn a_join_request_names_its_signing_key() {
+    let clock = Arc::new(FakeClock::default());
+    let (a, b, other) = (client(94, &clock), client(95, &clock), client(96, &clock));
+    let inv = Invite::create(a.rng(), a.clock(), "r.example", Duration::from_secs(60)).unwrap();
+    let req = b.create_join_request(inv.secret(), "b").unwrap();
+    let key = b.instance().public_key();
+    let v = a.verify_join_request(&req, &inv, &req.mailbox_id).unwrap();
+    assert_eq!(v.signing_key(), key);
+    let stored = JoinRequest::from_json(&req.to_json().unwrap()).unwrap();
+    assert_eq!(stored.signing_key().unwrap(), key);
+
+    let mut moved = stored.clone();
+    moved.mailbox_id = other.instance().mailbox_id();
+    assert!(matches!(
+        moved.signing_key(),
+        Err(Error::CredentialMismatch(_))
+    ));
+    for cut in [0, 3, stored.key_package.len() / 2] {
+        let mut broken = stored.clone();
+        broken.key_package.truncate(cut);
+        assert!(broken.signing_key().is_err(), "{cut}");
+    }
+}
+
 #[test]
 fn member_adding_without_invite_permission_is_rejected() {
     let (cs, mut gs) = trio();

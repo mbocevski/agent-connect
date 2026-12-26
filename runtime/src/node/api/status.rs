@@ -58,6 +58,8 @@ pub struct Facts<'a> {
     pub fingerprint: &'a str,
     /// This instance's id, in hex.
     pub instance_id: &'a str,
+    /// This instance's device key ([`crate::device_key`]).
+    pub device_key: &'a str,
     /// This instance's mailbox.
     pub mailbox_id: &'a str,
     /// The relay's origin: its configured URL's scheme and host, or a
@@ -146,6 +148,7 @@ pub fn status(tx: &dyn Tx, facts: &Facts<'_>, scope: Scope) -> Result<Json, Stor
         ("identity".into(), s(facts.identity)),
         ("fingerprint".into(), s(facts.fingerprint)),
         ("instance_id".into(), s(facts.instance_id)),
+        ("device_key".into(), s(facts.device_key)),
         ("mailbox_id".into(), s(facts.mailbox_id)),
         (
             "relay".into(),

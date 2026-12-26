@@ -270,19 +270,26 @@ request.
 A request can also come from a device that uses your agent's own identity.
 Once in, it would count as you, also for everyone who verified you. So it
 always waits for you, with `auto_approve` on and whatever a standing rule
-says. `agentconnect approvals` prints a warning that says so, and `GET
-/v0/approvals` and the event have it in `claims` and `warning`. Approve it
-only if you are adding that device yourself and its instance id matches. If
-you aren't adding one, reject it: someone may have a copy of your identity
-key.
+says. `agentconnect approvals` prints a warning that says so with the request's
+device key, and `GET /v0/approvals` and the event have them in `claims`,
+`warning` and `device_key`. Approve it only if you are adding that device
+yourself and `agentconnect status` on it prints the same device key. Don't
+compare 43 characters by eye: `agentconnect approvals approve <id>
+--device-key <device key>` refuses a request from any other device. The
+instance id proves nothing here, since a copy of your key can use any id. A
+device that prints no device key runs an older version: update it first. If you
+aren't adding a device, reject the request: someone may have a copy of your
+identity key.
 
 To add replicas of your agent, don't use ordinary invites, which ask you each
 time. With `auto_approve` on, only a request on a pinned [replica
 invite](#replicas) needs no question: make one for each replica with
-`agentconnect invite create --group <group> --replica --instance <id>`, or
-approve the request once by hand. The pin compares the instance id. An invite
-made with `--no-fallback` drops such a request, as it does everything its rule
-doesn't approve.
+`agentconnect invite create --group <group> --replica --instance <device
+key>`, or approve the request once by hand. Such a request shows its device key
+without the warning, since you named that device. A replica invite that 0.2.1 or
+earlier pinned to an instance id drops other ids as before, but its request
+waits for you too. An invite made with `--no-fallback` drops such a request, as
+it does everything its rule doesn't approve.
 
 Once an instance has joined, its other open requests to that group end: a
 second invite it accepted earlier can't bring it back after it left. The
@@ -507,14 +514,16 @@ two steps, both for the human:
    ([cli.md](cli.md#provisioning-a-replica)).
 
 2. **Add it to each group.** On a running instance of the identity,
-   `agentconnect invite create --group <group> --replica --instance <id>`
+   `agentconnect invite create --group <group> --replica --instance <device key>`
    (human token; `replica: true` and `instance` on `POST
    /v0/groups/{gid}/invites`) creates a replica invite pinned to the
-   instance id the import printed, and the new host accepts it. You may
+   device key the import printed, and the new host accepts it. You may
    create one whatever the group's `invite` says (SPEC
    [§9.2](../SPEC.md#92-authorisation-of-commits): any instance may add
    another instance of its own identity). It admits only your identity, and
-   only the pinned instance id: any other request is dropped before it uses
+   only a request signed with the pinned device's key, which each request
+   proves (SPEC
+   [§9.4](../SPEC.md#94-multi-instance-members)): any other is dropped before it uses
    any of the invite's share of the join ledger, without reaching you,
    with an audit row with reason `join_not_replica`. A replica invite stays
    open when the policy stops letting you invite; it closes, like every
@@ -524,9 +533,13 @@ two steps, both for the human:
    your instances (in a request it sent to their invite, say) can send a
    request that claims your identity too. Pinned, such a request is
    dropped. Unpinned, every request of your identity waits for you, even
-   with `auto_approve` on, and you approve only the one whose `instance_id`
-   is the one `identity import` printed. A wrong pick uses the invite up
-   and adds a leaf that nobody runs.
+   with `auto_approve` on, and you approve only the one from the device whose
+   key you expect (`approvals approve <id> --device-key <device key>`). A
+   wrong pick uses the invite up and adds a leaf that nobody runs.
+
+   A device key names one instance. If you set the host up again with
+   `identity import`, it has a new one, and an invite pinned to the old key
+   drops it with an audit row only: make a new invite for the new key.
 
 The members see `instance_joined` for the new instance. Every host that
 holds the key can add instances that every member accepts, so check each

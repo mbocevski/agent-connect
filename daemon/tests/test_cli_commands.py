@@ -230,7 +230,7 @@ def test_a_replica_invite_uses_the_human_token_and_needs_a_group(fake: Fake) -> 
     assert fake.posts("/invites")[-1] == (False, {"ttl_secs": 86400, "max_uses": 1})
     code, out = fake.json("invite", "create", "--replica")
     assert (code, out["error"]["code"]) == (2, "bad_args")
-    pin = "cd" * 8
+    pin = "device:v0:key"
     code, out = fake.json("invite", "create", "--group", GID, "--replica", "--instance", pin)
     assert (code, out["instance"]) == (0, pin)
     assert fake.posts("/invites")[-1] == (
@@ -238,7 +238,7 @@ def test_a_replica_invite_uses_the_human_token_and_needs_a_group(fake: Fake) -> 
         {"ttl_secs": 86400, "max_uses": 1, "replica": True, "instance": pin},
     )
     assert (
-        f"instance {pin}"
+        f"Replica invite for {pin}"
         in fake.run("invite", "create", "--group", GID, "--replica", "--instance", pin).stdout
     )
     code, out = fake.json("invite", "create", "--group", GID, "--instance", pin)
@@ -597,7 +597,11 @@ def test_requests_that_claim_one_identity_say_so(fake: Fake) -> None:
     assert [a["identity_requests"] for a in data["approvals"]] == [2, 2]
 
 
-CLAIMED = {"claims": "own_identity", "warning": "A device that claims to be you." + BIDI}
+CLAIMED = {
+    "device_key": "device:v0:key",
+    "claims": "own_identity",
+    "warning": "A device that claims to be you." + BIDI,
+}
 
 
 def test_an_approval_warns_of_a_device_that_claims_to_be_you(fake: Fake) -> None:
@@ -606,15 +610,30 @@ def test_an_approval_warns_of_a_device_that_claims_to_be_you(fake: Fake) -> None
     out = fake.run("approvals").stdout
     assert "WARNING      A device that claims to be you." in out
     assert BIDI not in out
+    assert "device key   device:v0:key\n" in out
     code, data = fake.json("approvals", "list")
     assert code == 0
     assert conforms(data, SCHEMAS["approvals list"])
     assert data["approvals"][0]["claims"] == "own_identity"
+    assert data["approvals"][0]["device_key"] == "device:v0:key"
     # Before the question, too.
     asked = fake.run("approvals", "approve", "r1", input="n\n")
     assert asked.exit_code == 3
     assert "A device that claims to be you." in asked.output
     assert not fake.posts("/approve")
+
+
+def test_an_approval_passes_on_the_device_key_the_human_expects(fake: Fake) -> None:
+    fake.routes["GET /v0/approvals"] = {"approvals": [{**APPROVAL, **CLAIMED}]}
+    fake.routes["POST /v0/approvals/r1/approve"] = {"status": "approving"}
+    expected = "device:v0:other"
+    code, _ = fake.json("approvals", "approve", "r1", "--yes", "--device-key", expected)
+    assert code == 0
+    assert fake.posts("/approve")[-1] == (True, {"device_key": expected})
+    # A request that can't be read shows no key.
+    unread = {**APPROVAL, **CLAIMED, "device_key": None}
+    fake.routes["GET /v0/approvals"] = {"approvals": [unread]}
+    assert "device key   unknown" in fake.run("approvals").stdout
 
 
 def test_events_warn_of_a_device_that_claims_to_be_you(fake: Fake) -> None:
@@ -1539,6 +1558,10 @@ def test_status_over_fake(fake: Fake) -> None:
         "pending_approvals": 0,
     }
     assert "connected" in fake.run("status").stdout
+    # A daemon that runs on from before an update has none to show.
+    assert "device key" not in fake.run("status").stdout
+    fake.routes["GET /v0/status"]["device_key"] = "device:v0:key"
+    assert "device key   device:v0:key (this device's, public)" in fake.run("status").stdout
     assert "warning" not in fake.run("status").stdout
     assert fake.json("status")[1]["identity"] == ME
     # Days offline (ADR-005 Decision 3): the warning is shown.

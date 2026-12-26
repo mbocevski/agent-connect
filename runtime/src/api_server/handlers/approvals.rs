@@ -40,7 +40,8 @@ fn human<'a>(req: &'a Request<'a>) -> Option<&'a Human<'a>> {
     }
 }
 
-/// `POST /v0/approvals/{rid}/approve`: `purpose`, if given, must be text.
+/// `POST /v0/approvals/{rid}/approve`: `purpose` and `device_key`, if given,
+/// must be text.
 fn approve<'a, T: Transport + 'static, M: Timer + 'static>(
     node: &'a Node<T, M>,
     req: &'a Request<'a>,
@@ -52,7 +53,15 @@ fn approve<'a, T: Transport + 'static, M: Timer + 'static>(
         Ok(purpose) => purpose,
         Err(e) => return ready(Err(e)),
     };
-    ready(node.approve(human, req.params.path("rid"), purpose.as_deref()))
+    let device_key = match opt_str(&req.body, "device_key") {
+        Ok(device_key) => device_key,
+        Err(e) => return ready(Err(e)),
+    };
+    let rid = req.params.path("rid");
+    ready(match device_key {
+        Some(device_key) => node.approve_device(human, rid, purpose.as_deref(), &device_key),
+        None => node.approve(human, rid, purpose.as_deref()),
+    })
 }
 
 /// `POST /v0/approvals/{rid}/reject`.

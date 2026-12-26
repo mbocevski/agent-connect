@@ -182,6 +182,7 @@ APPROVAL: dict[str, Any] = {
     "known?": {"groups": "int", "verified_in": ["str"]},
     "owner_domain?": "str",
     "owner_domain_check?": Opt("str"),
+    "device_key?": Opt("str"),
     "claims?": "str",
     "warning?": "str",
 }
@@ -298,6 +299,7 @@ SCHEMAS: dict[str, Any] = {
         "identity": "str",
         "fingerprint": "str",
         "instance_id": "str",
+        "device_key": "str",
         "data_dir": "str",
         "next": "str",
     },
@@ -342,6 +344,7 @@ SCHEMAS: dict[str, Any] = {
                 "identity": "str",
                 "fingerprint": "str",
                 "received_at": "int",
+                "device_key?": Opt("str"),
                 "claims?": "str",
                 "warning?": "str",
                 "identity_requests?": "int",

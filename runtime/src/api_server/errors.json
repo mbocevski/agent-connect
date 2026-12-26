@@ -191,6 +191,11 @@
   },
   {
     "status": 409,
+    "code": "device_mismatch",
+    "meaning": "Approve: the request comes from another device than the one `device_key` names. It stays pending: reject it, unless you know why."
+  },
+  {
+    "status": 409,
     "code": "already_member",
     "meaning": "Approve: the instance that asks is still listed as a member of the group. The request stays pending; if it can't use the group any more, remove the member, then approve again."
   },

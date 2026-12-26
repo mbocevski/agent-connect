@@ -317,6 +317,7 @@ impl<T: Transport + 'static, M: Timer + 'static> ReceiveHost for NodeJoins<'_, T
             display_name: verified.display_name().to_owned(),
             mailbox_id: verified.mailbox_id().to_owned(),
             instance_id: format!("{:016x}", verified.instance_id()),
+            sig_key: verified.signing_key(),
             key_package_ref: verified.key_package_ref().to_vec(),
             forget_after: i64::try_from(verified.forget_after()).unwrap_or(i64::MAX),
         };

@@ -670,9 +670,9 @@ async def lifecycle(  # noqa: PLR0915
     c2 = await member(cluster, await cluster.node("c2", data_dir=replica_dir))
     assert (c2.me, c2.instance) == (c.me, imported["instance_id"])
     replica = await c.cli(
-        "invite", "create", "--group", gid, "--replica", "--instance", c2.instance
+        "invite", "create", "--group", gid, "--replica", "--instance", imported["device_key"]
     )
-    assert (replica["replica"], replica["instance"]) == (True, c2.instance)
+    assert (replica["replica"], replica["instance"]) == (True, imported["device_key"])
     async with c2.sdk() as sdk:
         assert (await sdk.accept(replica["url"]))["status"] == "pending"
     everyone = [*founders, c2]

@@ -501,8 +501,8 @@ The inviter instance A MUST:
    standing rule for that invite (§6.6.4). A request under A's own identity
    MUST wait for the human, who MUST be told that it claims to be theirs: the
    new instance would count as A wherever A is verified (§11.5). The only
-   exception is a request on a replica invite pinned to an `instance_id`
-   (§9.4). Approval MUST time out after 1 hour by default, and a timeout
+   exception is a request on a replica invite pinned to the signing key that
+   the request is signed with (§9.4). Approval MUST time out after 1 hour by default, and a timeout
    rejects the join. The rejection is silent: nothing is sent to the joiner
    (a rejection message would tell a link thief its request was seen), whose
    pending join lapses with its invite (§6.1).
@@ -2613,6 +2613,17 @@ secret gives `identity`, refuses any other `v`, and creates a fresh
 instance. Export and import are human operations: an agent that could run
 them could hand its identity to any host (§12). The vectors are in
 `testdata/identity-export.json`.
+
+**Pinned replica invites.** A replica invite admits only requests under the
+inviter's own identity. The human MAY pin one to a single instance. The pin
+MUST be that instance's public signing key `SK.pub`, and the inviter MUST
+silently drop a request signed with any other key, before it uses any of the
+invite's share of the join ledger (§6.2). An `instance_id` MUST NOT stand in
+for the key: a host picks its own, so a copy of `IK` can make an instance with
+any id. People carry the key from one host to the other as a **device key**,
+`"device:v0:" ‖ b64url(SK.pub)`. It is public, and it isn't a short code
+(§11): it says which device a request comes from, and verifies nobody. The
+pin stays with the inviter; the link and the request don't change.
 
 ### 9.5 Freshness
 

@@ -418,5 +418,8 @@ fn a_request_under_the_own_identity_is_listed_with_a_warning() {
         assert_eq!(listed["identity"], who);
         assert_eq!(listed["claims"].as_str(), claims);
         assert_eq!(listed["warning"].is_string(), claims.is_some());
+        // This request's stored bytes are no JoinRequest: no key to show.
+        let key = listed.get("device_key");
+        assert_eq!(key, claims.is_some().then_some(&serde_json::Value::Null));
     }
 }

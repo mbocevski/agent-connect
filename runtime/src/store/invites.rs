@@ -40,7 +40,8 @@ pub struct InviteRow {
     pub status: String,
     /// A replica invite: it adds an instance of this identity.
     pub replica: bool,
-    /// The instance a replica invite is for, if named.
+    /// The device key of the instance a replica invite is for, if named; an
+    /// instance id if 0.2.1 or earlier made the invite.
     pub instance: Option<String>,
     /// Only the `pinned` rule approves a join on it (ADR-007 Decision 4).
     pub pinned_only: bool,
@@ -75,7 +76,7 @@ pub struct NewInvite<'a> {
     pub status: &'a str,
     /// A replica invite.
     pub replica: bool,
-    /// The instance a replica invite is for.
+    /// The device key of the instance a replica invite is for.
     pub instance: Option<&'a str>,
     /// Only the `pinned` rule approves a join on it.
     pub pinned_only: bool,

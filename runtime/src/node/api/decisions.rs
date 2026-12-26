@@ -47,7 +47,29 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Some(done) = self.knock_approve(human, request_id, purpose)? {
             return Ok(done);
         }
-        self.route(|t| super::super::joins::human_approve(t, human, request_id, purpose))?
+        self.route(|t| super::super::joins::human_approve(t, human, request_id, purpose, None))?
+    }
+
+    /// The same for a join request whose joiner's device key the human knows
+    /// from that device: it is approved only if it comes from the one named
+    /// by `device_key`, and stays pending otherwise.
+    ///
+    /// # Errors
+    ///
+    /// `bad_request` for text that is no device key, `device_mismatch`,
+    /// `not_found` (a knock too: it isn't a device's), or as
+    /// [`Node::approve`].
+    pub fn approve_device(
+        &self,
+        human: &Human<'_>,
+        request_id: &str,
+        purpose: Option<&str>,
+        device_key: &str,
+    ) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let expected = Some(device_key);
+            super::super::joins::human_approve(t, human, request_id, purpose, expected)
+        })?
     }
 
     /// `POST /v0/approvals/{rid}/reject` (`Engine.reject`): a knock is
