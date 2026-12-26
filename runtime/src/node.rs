@@ -125,6 +125,8 @@ mod mismatch_leave;
 mod notify;
 #[cfg(feature = "native")]
 mod open;
+#[cfg(all(test, feature = "native", target_os = "linux"))]
+mod open_failure_tests;
 #[cfg(not(feature = "native"))]
 mod open_vfs;
 mod outage;
@@ -513,9 +515,45 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 }
 
 fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, NodeError> {
+    #[cfg(test)]
+    rng_fault::take(label)?;
     match testing {
         Some(seeded) => Ok(Rng::from_u64(seeded.derive(label))),
         None => Rng::os().map_err(|e| NodeError::Rng(e.to_string())),
+    }
+}
+
+/// Makes one of the calls of [`rng`] on this thread fail.
+#[cfg(test)]
+mod rng_fault {
+    use std::cell::Cell;
+
+    use super::NodeError;
+
+    thread_local! {
+        /// The calls so far, and the one that fails (0: none).
+        static CALLS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Count from here, and fail the `n`th call.
+    #[cfg(target_os = "linux")]
+    pub(super) fn fail(n: usize) {
+        CALLS.set((0, n));
+    }
+
+    /// The calls since [`fail`].
+    #[cfg(target_os = "linux")]
+    pub(super) fn drawn() -> usize {
+        CALLS.get().0
+    }
+
+    pub(super) fn take(label: &str) -> Result<(), NodeError> {
+        let (calls, fail) = CALLS.get();
+        CALLS.set((calls + 1, fail));
+        if calls + 1 == fail {
+            return Err(NodeError::Rng(format!("{label} failed on request")));
+        }
+        Ok(())
     }
 }
 
