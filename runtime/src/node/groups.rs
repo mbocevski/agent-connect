@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::{Group, MemberInfo};
-use agentconnect_core::{ChangesUnseen, Client, SqliteStore};
+use agentconnect_core::{Client, SqliteStore};
 
 use super::Node;
 use super::api::hosts::ApiHost;
@@ -239,18 +239,6 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
             .load_group(&gid)?
             .ok_or(agentconnect_core::Error::Malformed("unknown group id"))?;
         f(&mut group, &client)
-    }
-
-    /// The own changes the others haven't been seen to follow.
-    ///
-    /// # Errors
-    ///
-    /// The core's.
-    pub(super) fn changes_unseen(
-        &self,
-        group_id: &str,
-    ) -> Result<Option<ChangesUnseen>, GroupError> {
-        self.with_group(group_id, Group::changes_unseen)
     }
 
     /// `f` over the core's state of the group, read for a view whose store row
