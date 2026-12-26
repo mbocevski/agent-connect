@@ -135,15 +135,20 @@ async def _held(name: str) -> AsyncGenerator[Held]:
 
 
 class Daemon:
-    """The daemon's process, and its human's calls."""
+    """The daemon's process, and its human's calls. Its files are in ``at``,
+    pytest's, which ``just test`` keeps in memory: a first start writes about
+    200 times through to the disk, which takes many seconds on a busy one. Only
+    its ``socket`` is elsewhere, on a short path."""
 
-    def __init__(self, at: Path, relay: RelayProcess, adapter: str, more: str = "") -> None:
+    def __init__(
+        self, at: Path, socket: Path, relay: RelayProcess, adapter: str, more: str = ""
+    ) -> None:
         at.mkdir()
         self.config = at / "config.toml"
         self.config.write_text(
             f'[relay]\nurl = "{relay.ws_url}"\nhost = "{relay.host}"\n'
             f'[daemon]\ndata_dir = "{at / "data"}"\nkeystore = "file"\nadapters = ["{adapter}"]\n'
-            f'[policy]\nauto_approve = true\n[api]\nsocket = "{at / "api.sock"}"\n{more}',
+            f'[policy]\nauto_approve = true\n[api]\nsocket = "{socket}"\n{more}',
             encoding="utf-8",
         )
         self.proc: asyncio.subprocess.Process | None = None
@@ -161,9 +166,13 @@ class Daemon:
         assert self.proc.stderr is not None
         reading = asyncio.ensure_future(self._read(self.proc.stderr))
         self._reading = reading
-        await _until(
-            lambda: reading.done() or any('"api_listening"' in line for line in self.logged)
-        )
+        try:
+            await _until(
+                lambda: reading.done() or any('"api_listening"' in line for line in self.logged)
+            )
+        except TimeoutError as e:
+            msg = f"not listening after {WAIT} s; logged: {self.logged}"
+            raise TimeoutError(msg) from e
         assert not reading.done(), self.logged
 
     async def _read(self, stderr: asyncio.StreamReader) -> None:
@@ -218,14 +227,14 @@ def short_dir() -> Iterator[Path]:
     ("agent", "sig"), [("webhook", signal.SIGTERM), ("a2a", signal.SIGINT)], ids=["webhook", "a2a"]
 )
 async def test_a_daemon_interrupted_twice_as_its_agent_works_exits_cleanly_and_asks_again(
-    relay: RelayProcess, short_dir: Path, agent: str, sig: signal.Signals
+    relay: RelayProcess, tmp_path: Path, short_dir: Path, agent: str, sig: signal.Signals
 ) -> None:
     """The agent never answers in time, so the stop cuts the delivery off. A
     second signal doesn't cut off the stop: the daemon ends with 0 and logs
     no traceback. Started again at once, it hands the same message over."""
     async with _held(agent) as held:
-        me = Daemon(short_dir / "me", relay, agent, held.config)
-        peer = Daemon(short_dir / "peer", relay, "sse")
+        me = Daemon(tmp_path / "me", short_dir / "me.sock", relay, agent, held.config)
+        peer = Daemon(tmp_path / "peer", short_dir / "peer.sock", relay, "sse")
         try:
             await asyncio.gather(me.start(), peer.start())
             gid = (await me.call("POST", "/v0/groups", {"name": "Trip"}))["group_id"]
