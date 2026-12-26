@@ -586,6 +586,7 @@ fn whoever_joins_later_says_nothing_about_the_others() {
     let x = w.cs[3].instance().identity().to_owned();
     let out = w.gs[0].remove(&w.cs[0], &x).unwrap();
     w.accept_alone(0, &out);
+    let removed = w.gs[0].epoch();
     // The commits that add them reach only those who are in A's view.
     let mut behind = World {
         cs: w.cs.split_off(1),
@@ -597,9 +598,11 @@ fn whoever_joins_later_says_nothing_about_the_others() {
     for from in 1..4 {
         w.hear(0, from);
     }
-    assert_eq!(w.kept(0), 1);
+    // Each Add is a change as well. B and C were there for all four and are
+    // silent. Only the last Add has two others who were: D and E.
+    assert_eq!(w.kept(0), 3);
     let unseen = w.gs[0].changes_unseen(&w.cs[0]).unwrap().unwrap();
-    assert_eq!(unseen.count, 1);
+    assert_eq!((unseen.count, unseen.first_epoch), (3, removed));
     // B is still where X reads along, and A has the key of its leaf there.
     let ct = behind.sealed(0);
     assert!(behind.gs[2].process(&behind.cs[2], &ct).is_ok());
@@ -610,10 +613,10 @@ fn whoever_joins_later_says_nothing_about_the_others() {
     // D and E were there for the next change, so they are signs for that one.
     let out = w.update(0);
     w.accept(0, &out);
-    assert_eq!(w.kept(0), 2);
+    assert_eq!(w.kept(0), 4);
     w.hear(0, 1);
     w.hear(0, 2);
-    assert_eq!(w.kept(0), 1);
+    assert_eq!(w.kept(0), 3);
 }
 
 /// A second instance of the only other member joins: it says nothing about
@@ -630,7 +633,8 @@ fn a_new_replica_doesnt_speak_for_the_instance_that_was_there() {
     w.accept(0, &out);
     w.join(open(&b, "b2", mem(), &clock));
     w.hear(0, 2);
-    assert_eq!(w.kept(0), 1);
+    // The update, and the Add of the second instance.
+    assert_eq!(w.kept(0), 2);
     w.hear(0, 1);
     assert_eq!(w.kept(0), 0);
 }

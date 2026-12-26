@@ -1188,7 +1188,8 @@ groups show <group>`, say how many of your changes that hasn't been seen for
 yet, and `since` when. Right after a change it is normal to see it there. It is
 also normal in a group where nobody has had anything to send. It means that
 your daemon doesn't know, not that the others don't follow. The key updates that
-your daemon makes by itself are counted too. A change the relay refused isn't.
+your daemon makes by itself are counted too, and so is each member it lets in.
+A change the relay refused isn't.
 
 It matters after a removal. Until the others follow, they go on sending in the
 old state of the group, and the member you removed may still be able to read
