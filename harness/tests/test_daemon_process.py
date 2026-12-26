@@ -137,18 +137,24 @@ async def _held(name: str) -> AsyncGenerator[Held]:
 class Daemon:
     """The daemon's process, and its human's calls. Its files are in ``at``,
     pytest's, which ``just test`` keeps in memory: a first start writes about
-    200 times through to the disk, which takes many seconds on a busy one. Only
-    its ``socket`` is elsewhere, on a short path."""
+    200 times through to the disk, which takes many seconds on a busy one. Then
+    its ``socket`` has to be elsewhere, on a short path."""
 
     def __init__(
-        self, at: Path, socket: Path, relay: RelayProcess, adapter: str, more: str = ""
+        self,
+        at: Path,
+        relay: RelayProcess,
+        adapter: str,
+        more: str = "",
+        *,
+        socket: Path | None = None,
     ) -> None:
         at.mkdir()
         self.config = at / "config.toml"
         self.config.write_text(
             f'[relay]\nurl = "{relay.ws_url}"\nhost = "{relay.host}"\n'
             f'[daemon]\ndata_dir = "{at / "data"}"\nkeystore = "file"\nadapters = ["{adapter}"]\n'
-            f'[policy]\nauto_approve = true\n[api]\nsocket = "{socket}"\n{more}',
+            f'[policy]\nauto_approve = true\n[api]\nsocket = "{socket or at / "api.sock"}"\n{more}',
             encoding="utf-8",
         )
         self.proc: asyncio.subprocess.Process | None = None
@@ -233,8 +239,8 @@ async def test_a_daemon_interrupted_twice_as_its_agent_works_exits_cleanly_and_a
     second signal doesn't cut off the stop: the daemon ends with 0 and logs
     no traceback. Started again at once, it hands the same message over."""
     async with _held(agent) as held:
-        me = Daemon(tmp_path / "me", short_dir / "me.sock", relay, agent, held.config)
-        peer = Daemon(tmp_path / "peer", short_dir / "peer.sock", relay, "sse")
+        me = Daemon(tmp_path / "me", relay, agent, held.config, socket=short_dir / "me.sock")
+        peer = Daemon(tmp_path / "peer", relay, "sse", socket=short_dir / "peer.sock")
         try:
             await asyncio.gather(me.start(), peer.start())
             gid = (await me.call("POST", "/v0/groups", {"name": "Trip"}))["group_id"]
