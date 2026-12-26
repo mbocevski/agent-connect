@@ -2045,6 +2045,17 @@ pub const OWNER_LEAVE_WARNING: &str = "No member committed this instance's leave
      the owner's last one. Hand ownership over, or remove this instance from another instance of \
      the owner.";
 
+/// What a browser member that owns the group, with no instance elsewhere,
+/// tells its application (`owner_in_browser`) …
+pub const OWNER_IN_BROWSER: &str = "This member owns the group and is only in browsers, where \
+     nobody can do what an owner has to: change the policy or hand the group on. Add an instance \
+     of it that isn't in a browser.";
+/// … and where the group's policy has succession on.
+pub const OWNER_IN_BROWSER_SUCCESSION: &str = "This member owns the group and is only in \
+     browsers, where nobody can do what an owner has to: change the policy or hand the group on. \
+     Add an instance of it that isn't in a browser, or let the group's admins vote for another \
+     owner.";
+
 /// A future a [`FollowupHost`] answers with.
 pub type Followup<'a> = crate::send::BoxFuture<'a, Result<(), GroupError>>;
 

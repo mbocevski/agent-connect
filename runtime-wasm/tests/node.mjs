@@ -238,6 +238,14 @@ try {
   await done(bob.agent("POST", `/v0/groups/${group}/messages`, { text: "hello alice" }));
   assert.match(await alice.next(), /hello alice/);
 
+  // -- a browser member is made nobody's owner -------------------------------
+  // Bob's node says in its leaf that it runs in a browser, so alice's refuses.
+  const [{ identity: toBob }] = (await alice.agent("GET", `/v0/groups/${group}`)).members.filter((x) => !x.self);
+  const kept = await alice.tester("POST", `/v0/groups/${group}/owner`, { identity: toBob });
+  assert.equal(kept.http, 409);
+  assert.equal(kept.code, "owner_in_browser");
+  assert.match(kept.message, /isn't in a browser, or choose another member/);
+
   // -- comparing codes in a browser -----------------------------------------
   const others = async (m) => (await m.agent("GET", `/v0/groups/${group}`)).members.filter((x) => !x.self);
   const [[bobs], [alices]] = [await others(alice), await others(bob)];

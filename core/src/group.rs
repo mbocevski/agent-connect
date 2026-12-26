@@ -481,6 +481,15 @@ impl<S: Store> Client<S> {
         self.capabilities = capabilities();
     }
 
+    /// From now on this instance's leaves say that it runs in a browser.
+    /// **Tests only**: a client says it when it is made
+    /// ([`Client::in_a_browser`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn move_to_a_browser_for_testing(&mut self) {
+        self.capabilities = capabilities_in_a_browser();
+    }
+
     /// This instance's leaf with a new key. A leaf keeps what it lists, so one
     /// from before an upgrade gets the current list here.
     fn renewed_leaf(&self) -> LeafNodeParameters {

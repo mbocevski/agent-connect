@@ -353,14 +353,15 @@ pub(in crate::node) fn let_in<
 }
 
 /// An instance of `id` joins the group `gid` in `node`'s core, by a commit of
-/// this one; one in a browser says so. `label` names its randomness.
+/// this one; one in a browser says so. `label` names its randomness. Its
+/// mailbox id.
 pub(crate) fn join_core(
     node: &Native,
     gid: &str,
     id: &agentconnect_core::Identity,
     label: &str,
     browser: bool,
-) {
+) -> String {
     use agentconnect_core::{Client, Invite, MemoryStore, Rng};
 
     let gid = agentconnect_core::encoding::b64_decode(gid, "group_id").unwrap();
@@ -390,5 +391,31 @@ pub(crate) fn join_core(
         .unwrap();
     let mut group = client.load_group(&gid).unwrap().unwrap();
     let out = group.add_member(&client, &verified, &invite, true).unwrap();
+    group.confirm_pending_commit(&client, &out.msg_id).unwrap();
+    joiner.instance().mailbox_id()
+}
+
+/// The instance with the mailbox `mailbox_id` leaves the group `gid` in
+/// `node`'s core, by a commit of this one.
+pub(crate) fn leave_core(node: &Native, gid: &str, mailbox_id: &str) {
+    let gid = agentconnect_core::encoding::b64_decode(gid, "group_id").unwrap();
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let mut group = client.load_group(&gid).unwrap().unwrap();
+    let members = group.members().unwrap();
+    let leaf = members.iter().find(|m| m.mailbox_id == mailbox_id).unwrap();
+    let out = group.remove_instances(&client, &[leaf.leaf_index]).unwrap();
+    group.confirm_pending_commit(&client, &out.msg_id).unwrap();
+}
+
+/// `node`'s own leaf in the group `gid` says from now on that it runs in a
+/// browser.
+pub(crate) fn core_in_a_browser(node: &Native, gid: &str) {
+    let gid = agentconnect_core::encoding::b64_decode(gid, "group_id").unwrap();
+    let databases = node.databases().unwrap();
+    let mut client = databases.client().lock().unwrap();
+    client.move_to_a_browser_for_testing();
+    let mut group = client.load_group(&gid).unwrap().unwrap();
+    let out = group.update(&client).unwrap();
     group.confirm_pending_commit(&client, &out.msg_id).unwrap();
 }
