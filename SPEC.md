@@ -3177,6 +3177,9 @@ these steps:
   starts again. X keeps its commitments that are not revealed yet in its
   encrypted store, and on a restart cancels each one sent in its current
   epoch less than 600 s ago, also one whose reveal was waiting to be sealed.
+- A run also ends if X's store fails at the moment X's nonce is used up, since
+  X keeps no copy of it. X records that end once its store works again: it
+  cancels its commitment, or, if its reveal was sealed, the end is a warning.
 
 **Commitments before the run.** Y's human may start first. A commitment
 addressed to X (§11.2) that X receives while it has no run with Y is
@@ -3215,7 +3218,8 @@ and its run waits until it ends (`timed_out`), without a warning.
 - **A cancel that crosses the reveal.** Y starts, which names X's
   commitment, and gives the run up before X's reveal reaches it. X has
   revealed its nonce by then, so its run ends as a warning, and it must: an
-  attacker that learns the nonce and gives up looks exactly the same.
+  attacker that learns the nonce and gives up looks exactly the same. If Y's
+  daemon restarts at that moment instead, the effect on X is the same.
 - **A start while offline.** If X restarts after its commitment reached Y
   but before it hears that the relay took it, Y's reveal waits at the relay.
   A run that X's human starts before X is connected again pairs with the

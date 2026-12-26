@@ -363,13 +363,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Drop for SasSettling<'_, T, M> 
     }
 }
 
-/// Runs a rolled-back step had spent the nonce of end, failed: by count only.
-fn failed_on_rollback(failed: &[String]) {
-    if !failed.is_empty() {
-        tracing::warn!(runs = failed.len(), "sas_runs_failed_on_rollback");
-    }
-}
-
 /// A run's failure as the node reports it: the store's as every store
 /// failure is read ([`Failure::of_storage`]: tried again, unless no retry
 /// passes); the core's and an unreadable run's fail the message alone.
@@ -434,7 +427,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             (Err(f), _) | (Ok(_), Some(f)) => Err(f),
         };
         if out.is_err() {
-            failed_on_rollback(&runs.back_to(mark));
+            self.failed_on_rollback(&runs.back_to(mark));
         }
         out
     }
@@ -456,7 +449,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Put the runs back to `mark` ([`Runs::back_to`]).
     pub(super) fn sas_back_to(&self, mark: Mark) {
         let mut runs = self.sas.lock().unwrap_or_else(PoisonError::into_inner);
-        failed_on_rollback(&runs.back_to(mark));
+        self.failed_on_rollback(&runs.back_to(mark));
+    }
+
+    /// Runs a rolled-back step had spent the nonce of end, failed: by count
+    /// only. The timer tells the human ([`run::step`]).
+    fn failed_on_rollback(&self, failed: &[String]) {
+        if !failed.is_empty() {
+            tracing::warn!(runs = failed.len(), "sas_runs_failed_on_rollback");
+            self.sas_state.wake.notify_one();
+        }
     }
 
     /// A received ceremony message, in the message's transaction
@@ -619,6 +621,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 }
 
 #[cfg(test)]
+mod walks;
+
+#[cfg(test)]
 pub(super) mod tests {
     use serde_json::json;
 
@@ -644,7 +649,7 @@ pub(super) mod tests {
     }
 
     /// The store's member `identity`, its one instance `instance` (hex).
-    fn with_member<T: Transport + 'static, M: Timer + 'static>(
+    pub(super) fn with_member<T: Transport + 'static, M: Timer + 'static>(
         node: &Node<T, M>,
         group: &str,
         identity: &str,
@@ -1646,10 +1651,74 @@ pub(super) mod tests {
         assert!(node.sas_runs().lock().unwrap().is_empty());
     }
 
+    /// How the human was told that runs ended: each one's reason, and
+    /// whether it was a warning.
+    fn ends_told(node: &Native) -> Vec<Vec<SqlValue>> {
+        let databases = node.databases().unwrap();
+        let sql = "SELECT json_extract(data, '$.reason'), json_extract(data, '$.warning') \
+                   FROM events WHERE type = 'sas_aborted'";
+        let rows = databases.store().transaction(|tx| tx.query(sql, &[]));
+        rows.unwrap()
+    }
+
+    /// The peer's bad reveal ends a run after its own reveal went out, and
+    /// the message's transaction rolls back: the end and its warning aren't
+    /// lost with it. A pass of the timer tells them, once, and one that fails
+    /// itself leaves them to the next.
+    #[tokio::test]
+    async fn an_end_that_rolled_back_is_told_later() {
+        let (_dir, node, group) = node();
+        with_peer(&node, &group);
+        let (run, ours, _) = with_a_queued_reveal(&node, &group);
+        seal_the_reveal(&node);
+        let (reveal, _) = queued(&node, "control.sas_reveal");
+        node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
+            .unwrap();
+        let wrong = agentconnect_core::rng::Rng::for_test("node/sas wrong nonce")
+            .array::<32>()
+            .unwrap();
+        let inner = json!({"v": 0, "seq": 1, "sender": peer(), "instance_id": "00000000000000aa",
+            "to": [node.me()], "hop": 0, "origin": "human", "kind": "control.sas_reveal",
+            "body": {"answers": ours, "epoch": 0, "nonce": b64(&wrong)}});
+        let event = json!({"type": "application", "epoch": 0,
+            "sender": {"identity": peer(), "instance_id_hex": "00000000000000aa"}});
+        let rolled_back = || Failure {
+            kind: Kind::Transient,
+            group_id: None,
+            reason: "test".into(),
+        };
+        let got = node.transact(None, |t| {
+            node.sas_message(t, &group, &event, inner.as_object().unwrap())?;
+            Err::<(), _>(rolled_back())
+        });
+        assert!(got.is_err());
+        assert_eq!(view_of(&node, &group, &run)["state"], "aborted");
+        assert_eq!(ends_told(&node).len(), 0);
+        let failed = node.transact(None, |t| {
+            node.with_runs(t, None, run::step)?;
+            Err::<(), _>(rolled_back())
+        });
+        assert!(failed.is_err());
+        assert_eq!(ends_told(&node).len(), 0);
+        for _ in 0..2 {
+            node.sas_step().unwrap();
+            let warned = [[SqlValue::Text("bad_reveal".into()), SqlValue::Integer(1)]];
+            assert_eq!(ends_told(&node), warned);
+        }
+        let view = view_of(&node, &group, &run);
+        assert_eq!(
+            (&view["reason"], &view["warning"]),
+            (&json!("bad_reveal"), &json!(true)),
+            "{view}"
+        );
+        assert_eq!(cancels(&node), 0, "its nonce is out");
+    }
+
     /// A step that spends a run's nonce (its send failed, so it ends) and
     /// then rolls back with its transaction can't give the nonce back: the
-    /// run ends, failed and no warning. Two calls in one transaction share
-    /// its first mark.
+    /// run ends, failed. Nothing was revealed, so the next pass of the timer
+    /// cancels its commitment and tells the end without a warning. Two calls
+    /// in one transaction share its first mark.
     #[tokio::test]
     async fn a_rolled_back_step_that_spent_a_nonce_fails_its_run() {
         let (_dir, node, group) = node();
@@ -1672,6 +1741,11 @@ pub(super) mod tests {
             (&json!("aborted"), &json!("failed"), &json!(false)),
             "{view}"
         );
+        assert_eq!(cancels(&node), 0);
+        node.sas_step().unwrap();
+        let told = [[SqlValue::Text("send_failed".into()), SqlValue::Integer(0)]];
+        assert_eq!(ends_told(&node), told);
+        assert_eq!(cancels(&node), 1);
     }
 
     /// A whole exchange with a peer that is a member of the core's group:
@@ -1778,7 +1852,10 @@ pub(super) mod tests {
 
     /// A peer joined into the node's group through an invite of the
     /// node's, in the core: its identity and instance id.
-    fn joined_member(node: &Native, gid: &[u8]) -> (String, u64) {
+    pub(super) fn joined_member<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        gid: &[u8],
+    ) -> (String, u64) {
         use std::sync::Arc;
 
         use agentconnect_core::clock::FakeClock;

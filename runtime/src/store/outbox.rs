@@ -539,7 +539,8 @@ pub enum Reveal {
 }
 
 /// Fail what the outbox still has of the ended run `run` and isn't sealed: its
-/// reveal, whose nonce stays unspent, and its naming of the peer's commitment.
+/// reveal, whose nonce then stays unspent, and its naming of the peer's
+/// commitment. A reveal that the relay refused was sealed before, and counts so.
 ///
 /// # Errors
 ///

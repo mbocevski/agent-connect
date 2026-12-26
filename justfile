@@ -265,7 +265,7 @@ nightly-crashes minutes="30": build-relay-dev
         seed=$((seed + 1))
     done
 
-# Random orders of messages, joins and database failures, for `minutes`: each run has a seed of its own, which it prints
+# Random orders of messages, joins, code comparisons and database failures, for `minutes`: each run has a seed of its own, which it prints
 nightly-outages minutes="10":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -276,7 +276,7 @@ nightly-outages minutes="10":
     while ((SECONDS < end)); do
         echo "nightly-outages: AC_TEST_SEED=$seed"
         AC_TEST_SEED=$seed scripts/ram-tmp.sh cargo nextest run -p agentconnect-runtime --lib \
-            --all-features --locked --status-level fail -E 'test(nothing_is_lost_in_any_order)'
+            --all-features --locked --status-level fail -E 'test(nothing_is_lost_in_any_order) + test(always_has_an_end)'
         seed=$((seed + 1))
     done
 

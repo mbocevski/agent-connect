@@ -298,6 +298,10 @@ struct Run {
     /// ([`MAX_STEP_TRIES`]).
     begin_tries: u32,
     code_tries: u32,
+    /// A step that rolled back ended the run ([`Runs::back_to`]): the reason
+    /// and the committer it ended with. What that step stored and told went
+    /// back with it, so a later one does it again ([`settle`]).
+    unsettled: Option<(String, Option<String>)>,
 }
 
 crate::redact::redacting_debug!(Run {
@@ -330,7 +334,8 @@ crate::redact::redacting_debug!(Run {
         next,
         acknowledged,
         begin_tries,
-        code_tries
+        code_tries,
+        unsettled
     ],
     hidden: [peer_nonce],
 });
@@ -385,6 +390,7 @@ impl Run {
             acknowledged: self.acknowledged,
             begin_tries: self.begin_tries,
             code_tries: self.code_tries,
+            unsettled: self.unsettled.clone(),
         }
     }
 }
@@ -453,6 +459,12 @@ impl Runs {
         );
     }
 
+    /// **Tests only**: the id of the run started last.
+    #[cfg(test)]
+    pub(crate) fn last_id_for_tests(&self) -> Option<String> {
+        self.all.last().map(|r| r.id.clone())
+    }
+
     /// How many runs there are, ended ones included.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -491,8 +503,10 @@ impl Runs {
     /// - a run that had no nonce then has none now (a start rolled back
     ///   keeps no nonce), and is as it was;
     /// - a run whose nonce was spent since (ended, or its code derived) is
-    ///   as it was but ended (`failed`, no warning): it can't go on without
-    ///   the nonce, and no copy of one is kept. Its ids are returned;
+    ///   as it was but ended (`failed`): it can't go on without the nonce,
+    ///   and no copy of one is kept. Its ids are returned, and the timer's
+    ///   next pass ([`step`]) stores its end, and tells the human, with a
+    ///   warning if its reveal was sealed;
     /// - the rest is as it was.
     pub fn back_to(&mut self, mark: Mark) -> Vec<String> {
         let mut failed = Vec::new();
@@ -500,7 +514,15 @@ impl Runs {
         let mut now: BTreeMap<String, Run> =
             self.all.drain(..).map(|r| (r.id.clone(), r)).collect();
         for (then, had_nonce) in mark.runs {
-            let nonce = now.remove(&then.id).and_then(|mut r| r.nonce.take());
+            let (mut nonce, mut end) = (None, None);
+            if let Some(mut r) = now.remove(&then.id) {
+                nonce = r.nonce.take();
+                // The end it met, or `failed` for one that had its code.
+                end = r.unsettled.take().or_else(|| {
+                    let reason = r.reason.take().filter(|_| r.state == "aborted")?;
+                    Some((reason, r.committer.take()))
+                });
+            }
             let spent = had_nonce && nonce.is_none();
             let mut run = Run {
                 nonce: if had_nonce { nonce } else { None },
@@ -509,6 +531,7 @@ impl Runs {
             if spent {
                 run.state = "aborted";
                 run.reason = Some("failed".into());
+                run.unsettled = end.or_else(|| Some(("failed".into(), None)));
                 failed.push(run.id.clone());
             }
             self.all.push(run);
@@ -784,6 +807,22 @@ fn abort(
         ("committer".to_owned(), opt_text(told)),
     ];
     event(h, runs, i, "sas_aborted", data)
+}
+
+/// Do what the end of a run asks for, once a step that ended it rolled back:
+/// its peer hears that its commitment is over, or, once its reveal is sealed,
+/// the human gets the warning. A run ends once, so this does nothing for any
+/// other.
+fn settle(h: &mut dyn Host, runs: &mut Runs, i: usize) -> Result<(), Error> {
+    let Some((reason, committer)) = runs.all[i].unsettled.take() else {
+        return Ok(());
+    };
+    let reveal = withdraw(h, runs, i)?;
+    let group_id = runs.all[i].group_id.clone();
+    if h.group_status(&group_id)?.as_deref() == Some("active") {
+        send_cancel(h, runs, i, reveal)?;
+    }
+    abort(h, runs, i, &reason, committer.as_deref())
 }
 
 fn pairable(
@@ -1129,6 +1168,7 @@ fn start_run(
         acknowledged: acknowledge,
         begin_tries: 0,
         code_tries: 0,
+        unsettled: None,
     });
     let i = runs.all.len() - 1;
     runs.active.insert(key, run_id);
@@ -1943,13 +1983,15 @@ pub fn on_sealed(h: &mut dyn Host, runs: &mut Runs, meta: Option<&Value>) -> Res
     let (Some(i), Some(SAS_REVEAL)) = meta_run(runs, meta) else {
         return Ok(());
     };
-    // Heard once: a run that already heard its seal, or one that ended
-    // (a rolled-back step that spent its nonce ends it), is left as it is
-    // when its row goes out again from the stored envelope.
-    if runs.all[i].revealed || !runs.all[i].under_way() {
+    // Heard once: a run that already heard its seal is left as it is when
+    // its row goes out again from the stored envelope.
+    if runs.all[i].revealed {
         return Ok(());
     }
+    // Also of a run that a rolled-back step ended: its reveal goes out now,
+    // so its end is a warning.
     runs.all[i].revealed = true;
+    settle(h, runs, i)?;
     maybe_done(h, runs, i)
 }
 
@@ -1982,8 +2024,9 @@ pub fn on_send_failed(
 
 /// Whether a queued ceremony message is dropped instead of sealed in
 /// `epoch`: one of an earlier epoch, never sealed in a new one, and a
-/// reveal or a naming of a run that ended before it was sealed: a reveal's nonce
-/// stays unspent, and an ended run names no commitment.
+/// reveal or a naming of a run that ended before it was sealed. A reveal that
+/// was never sealed leaves its nonce unspent; one that the relay refused went
+/// out, so its nonce is spent all the same.
 #[must_use]
 pub fn stale(runs: &Runs, meta: &Value, epoch: u64) -> bool {
     if meta.get("epoch").and_then(Value::as_u64) != Some(epoch) {
@@ -2093,6 +2136,9 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
 pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     let now = h.now();
     let mut due = Vec::new();
+    for i in 0..runs.all.len() {
+        settle(h, runs, i)?;
+    }
     for (group_id, committer) in runs.epoch_due.clone() {
         on_epoch_changed(h, runs, &group_id, committer.as_deref())?;
         if runs.epoch_due.contains_key(&group_id) {
@@ -2294,6 +2340,7 @@ pub(crate) mod tests {
             acknowledged: false,
             begin_tries: 0,
             code_tries: 0,
+            unsettled: None,
         }
     }
 
@@ -2400,7 +2447,7 @@ pub(crate) mod tests {
     }
 
     /// A run whose nonce a rolled-back step spent can't go on: it ends,
-    /// failed and no warning, and is under way with no one.
+    /// failed, and is under way with no one. Its end is told later.
     #[test]
     fn a_run_whose_nonce_was_spent_ends_failed() {
         let mut runs = two();
