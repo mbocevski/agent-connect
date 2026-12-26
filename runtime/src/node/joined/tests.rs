@@ -601,3 +601,32 @@ fn a_group_isnt_kept_without_the_policy_a_database_couldnt_give() {
     refresh(&group).unwrap();
     refresh("AAAAAAAAAAAAAAAAAAAAAA").unwrap();
 }
+
+/// The other rejoins of a group joined that way take only newer Welcomes. A
+/// database that can't say the epoch now refuses none of them for good.
+#[test]
+fn a_core_that_cant_be_read_refuses_no_other_rejoin() {
+    let (_dir, node, group) = node();
+    pending_join(&node, "inv-2");
+    let key = format!("{}/inv-2", crate::invites::REJOIN_KEY);
+    let target = json!({"group_id": group});
+    exec(
+        &node,
+        "INSERT INTO kv (key, value) VALUES (?, ?)",
+        &[text(&key), text(&target.to_string())],
+    );
+    let kept = || {
+        let value = rows(&node, &format!("SELECT value FROM kv WHERE key = '{key}'"));
+        parsed(&value[0][0])
+    };
+    let joined = (group.clone(), None);
+    let fail = || node.fail_message(&welcome("m-jw"), &failure(), None, Some(&joined), true);
+    let databases = node.databases().unwrap();
+    databases.core_faults().fail("", 11);
+    fail().unwrap_err();
+    assert_eq!(kept(), target);
+    databases.core_faults().heal();
+    fail().unwrap();
+    let epoch = rows(&node, "SELECT epoch FROM groups")[0][0].clone();
+    assert_eq!(kept(), json!({"group_id": group, "joined_at": epoch}));
+}
