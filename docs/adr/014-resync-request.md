@@ -707,7 +707,7 @@ The last line is what remains. The commits are gone once the real instance
 acked them, or after 7 days. To keep the window short, an instance of the owner
 or an admin commits an Update [about once a day](#the-daily-update) while it is
 connected, also when it sends nothing. So a copy is of use for about a day while the
-instance is connected. Up to an hour is added after a reconnect, and up to an hour
+instance is connected. Up to an hour is added if the Update couldn't start on time, and up to an hour
 for each of at most three lost tries. It is longer if the instance was offline or
 out of sync, if its Updates were held back, or if they have paused after 64 days in
 a silent group. The group's details show how old the instance's own key is.
@@ -755,9 +755,12 @@ about every day:
    calculate one that comes from the group, the epoch and the instance, and a dishonest
    admin could commit right before it. Drawn again in every epoch, one Update would set
    off others.
-2. **After a reconnect.** Only once the queue is read, and then after a random delay
-   of up to 60 minutes. The time is stored, and stays when the connection drops
-   again. Otherwise an instance with a bad connection might never get to it.
+2. **When it couldn't start on time,** because the instance was offline or rule 4 or 5
+   held it back. Only once the queue is read and nothing holds it back any more, and
+   then after a random delay of up to 60 minutes. What held it back often did so for
+   many instances at once, and they would all start together. The delay is drawn once
+   for each due time and stored, and stays when the connection drops again. Otherwise
+   an instance with a bad connection might never get to it.
 3. **When it loses its epoch,** it isn't built again at once. It is due again after a
    new random delay of up to 60 minutes, which is stored too. After three lost
    tries in a row it is built again at once, as any commit is.
