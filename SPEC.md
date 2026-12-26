@@ -169,8 +169,19 @@ will move to IANA-assigned values if the protocol is standardised.
 | `ac_group_meta` | `0xF0A2` | GroupContext | JCS JSON, §3.4 |
 | `ac_instance_cert` | `0xF0A3` | LeafNode | §3.3 |
 | `ac_succession_votes` | `0xF0A4` | A succession commit's `authenticated_data`, as one MLS `Extension` | JCS JSON, §9.2 |
+| `ac_sealed_votes` | `0xF0A6` | The same, in its place | Sealed JCS JSON, §9.2 |
 
-All four values are JSON objects in canonical JCS form (RFC 8785: no
+`0xF0A5` is reserved.
+
+**Listed extensions.** Every LeafNode, in a KeyPackage or a commit's path, MUST
+list `ac_sealed_votes` in its `capabilities` if its instance can open
+sealed votes, as every implementation of this version can. It isn't in
+`RequiredCapabilities`, and receivers accept a leaf without it: versions up to
+0.2.1 don't list it. Once every leaf of a group lists the type, receivers MUST
+reject a commit whose path gives the committer a leaf that no longer does (`unauthorized_commit`). An Add of a leaf without it is still
+accepted. So an entry that every instance lists stays for as long as v0 does.
+
+The first four values are JSON objects in canonical JCS form (RFC 8785: no
 insignificant whitespace, keys sorted, no duplicate keys). Receivers MUST
 reject a value that is not byte-for-byte canonical, that has a field this
 section doesn't define, or whose `v` they don't support. Integers are
@@ -236,6 +247,7 @@ ASCII strings and `‖` means concatenation.
 | `welcome_key` (§6.4) | HKDF(ikm = invite_secret, salt = invite_id, info = "agentconnect/v0/welcome", L = 32) |
 | SAS `commitment` (§11.2) | SHA-256("agentconnect/v0/sas-commit" ‖ lp(group_id) ‖ u64be(epoch) ‖ lp(sender) ‖ lp(sender_instance) ‖ lp(peer) ‖ lp(nonce)) |
 | `sas_bytes` (§11.4) | HKDF(ikm = epoch_authenticator, salt = group_id, info = "agentconnect/v0/sas-code" ‖ u64be(epoch) ‖ P_lo ‖ P_hi, L = 6) |
+| succession `votes_key` (§9.2) | `MLS-Exporter`("agentconnect/v0/succession", group_id, 32) (RFC 9420 §8.5) of the epoch the commit is made in |
 | knock `welcome_key` (§6.6) | HKDF(ikm = welcome_secret, salt = knock_id, info = "agentconnect/v0/knock-welcome", L = 32) |
 
 `knock_id` and `door_id` are the raw 16 bytes here, not base64url, and so
@@ -2192,12 +2204,11 @@ Notes on the table:
   `old_owner` from `admins`, raises `succession_round` by one and resets
   `vote_seq` to `{}`, and changes nothing else (`new_owner` stays in
   `admins`); a Remove for every instance of `old_owner`; no other proposal;
-  and the votes, as `{"votes": [SuccessionVote, …]}` in the
-  `ac_succession_votes` extension of the commit's `authenticated_data`.
-  That `authenticated_data` is one MLS `Extension` (RFC 9420 §13):
-  `extension_type` 0xF0A4 and the votes' JCS as `extension_data`. Every other
-  commit's `authenticated_data` is empty, and receivers MUST reject a commit
-  whose `authenticated_data` is anything else. The committer is an admin
+  and the votes, as the JCS of `{"votes": [SuccessionVote, …]}`, in the
+  commit's `authenticated_data`. That `authenticated_data` is exactly one MLS
+  `Extension` (RFC 9420 §13), in one of two forms ("Sealed votes" below). Every
+  other commit's `authenticated_data` is empty, and receivers MUST reject a
+  commit whose `authenticated_data` is anything else. The committer is an admin
   other than the owner; it commits other members' pending leaves first,
   since the succession commit carries none (a pending leave of `old_owner`
   is carried, as it removes that instance anyway). The owner's own rules for
@@ -2227,6 +2238,31 @@ Notes on the table:
   its round lasts and the votes reach the quorum, after a delay that grows
   with each failure. Two that race
   are ordered by the relay (§8.3): the second gets `epoch_conflict`.
+- **Sealed votes.** MLS authenticates `authenticated_data` but doesn't encrypt
+  it. So the votes of a succession are sealed for the group wherever every
+  member can open them:
+  - If every leaf of the epoch the commit is made in lists `ac_sealed_votes`
+    (§3.2), the old owner's included, the extension is `ac_sealed_votes`.
+    Otherwise it is `ac_succession_votes`, with the votes' JCS as
+    `extension_data`, which the relay can read. Receivers MUST reject the form
+    that the leaves don't call for (`unauthorized_commit`). Nothing the relay
+    says decides it. A commit that is built again for another epoch takes the
+    form of that epoch.
+  - The `extension_data` of `ac_sealed_votes` is
+    `u8(0) ‖ nonce(12) ‖ ciphertext`, the ciphertext ChaCha20-Poly1305 with a
+    random nonce, `votes_key` (§3.5) and the AAD
+    "agentconnect/v0/succession" ‖ group_id ‖ u64be(epoch). The plaintext is
+    `u32be(length) ‖ votes ‖ zeros`, and the zeros make the `extension_data` the
+    first of 4096 or 24576 bytes that it fits in: nine votes fit in the first,
+    those of a whole group in the second. Receivers MUST reject another first
+    byte, another size, padding that isn't zeros and a seal that doesn't open
+    (`unauthorized_commit`).
+  - A receiver derives `votes_key` from the group as it checks the commit and
+    MUST NOT depend on one it kept, so that every member gives the same answer.
+  - While `succession` is set, a daemon SHOULD show its human the instances
+    whose leaves don't list `ac_sealed_votes`.
+  - `ac_succession_votes` ends with this protocol version: the next one MUST
+    NOT accept it.
 - **Add.** Receivers can't tell which instance created an invite (only that
   instance holds its secret, §4.3), so they check the committer's identity
   against the policy in force at the commit's epoch. An inviter MUST NOT

@@ -223,6 +223,34 @@ fn policy_summary(policy: &Json) -> Json {
     ])
 }
 
+/// With `succession` on, the instances because of which a succession commit
+/// carries its votes readable for the relay (SPEC 9.2); `None` with it off.
+pub(in crate::node) fn unsealed_by<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<Option<Json>, Stop> {
+    let instances = GroupsHost::new(t)
+        .with_group(group_id, |g, _| {
+            if g.policy()?.succession.is_none() {
+                return Ok(None);
+            }
+            g.members_without_sealed_votes().map(Some)
+        })
+        .map_err(|e| corrupt(&format!("{e:?}")))?;
+    Ok(instances.map(|instances| {
+        let shown = instances.into_iter().map(|m| {
+            Json::Object(vec![
+                (
+                    "instance_id".into(),
+                    Json::String(format!("{:016x}", m.instance_id)),
+                ),
+                ("identity".into(), Json::String(m.identity)),
+            ])
+        });
+        Json::Array(shown.collect())
+    }))
+}
+
 /// Each member as the view shows it: its fingerprint, name (never taken as
 /// verified), role, trust and the anchor of the rule that connected it, its
 /// instances (this instance's marked), those that joined since the human
@@ -432,6 +460,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         } else {
             Vec::new()
         };
+        let unsealed_by = if active {
+            unsealed_by(t, group_id)?
+        } else {
+            None
+        };
         let floor = {
             let mut host = FloorHost::new(t);
             register::view(&mut host, group_id, &policy, active)
@@ -470,6 +503,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ("members".into(), Json::Array(listed)),
             ("agent_cards".into(), card_views(cards)),
         ];
+        if let Some(instances) = unsealed_by {
+            info.push(("succession_unsealed_by".into(), instances));
+        }
         with_origin(&mut info, peer, origin);
         Ok(Some(Json::Object(info)))
     }

@@ -200,7 +200,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> GroupsHost<'b, 'a, T, M
 
     /// `f` over the core's state of `group_id`; a group the core doesn't
     /// hold fails, as core-py's lookup raises.
-    fn with_group<R>(
+    pub(super) fn with_group<R>(
         &self,
         group_id: &str,
         f: impl FnOnce(&Group, &Client<SqliteStore>) -> agentconnect_core::Result<R>,

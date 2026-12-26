@@ -491,6 +491,22 @@ def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
     ]
 
 
+def test_groups_show_names_who_keeps_succession_votes_readable(fake: Fake) -> None:
+    """Only while succession is on and an instance can't open sealed votes."""
+    text = "the relay could read who votes"
+    _, view = fake.json("groups", "show", GID)
+    assert view["succession_unsealed_by"] is None, "succession is off"
+    assert text not in fake.run("groups", "show", GID).stdout
+    for named in ([], [{"identity": BOB, "instance_id": "1" * 16}]):
+        fake.routes[f"GET /v0/groups/{GID}"] = group_info() | {"succession_unsealed_by": named}
+        _, view = fake.json("groups", "show", GID)
+        assert conforms(view, SCHEMAS["groups show"])
+        assert view["succession_unsealed_by"] == named
+        out = fake.run("groups", "show", GID).stdout
+        assert (text in out) == bool(named)
+        assert (f"  {BOB} instance {'1' * 16}\n" in out) == bool(named)
+
+
 def test_groups_show_flags_new_instances_pending_leaves_and_the_floor(fake: Fake) -> None:
     info = group_info(verified=True)
     bob = info["members"][1]

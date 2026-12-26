@@ -494,6 +494,7 @@ def group_view(api: ApiClient, group_id: str) -> dict[str, Any]:
         "policy_summary": info["policy_summary"],
         "floor": info["floor"],
         "pending_leaves": info["pending_leaves"],
+        "succession_unsealed_by": info.get("succession_unsealed_by"),
         "members": [
             {
                 "identity": m["identity"],

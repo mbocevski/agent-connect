@@ -876,6 +876,31 @@ lost, and the agent can neither vote nor see a vote.
   that admin until the owner takes the identity out of the admins, or the
   person rotates it: removing the device's instance isn't enough.
 
+### What the relay sees of a succession
+
+A succession's commit carries the votes it relies on, and those name the old
+owner, the new owner and the admins who voted. The commit seals them with a key
+of the group, so the relay can't read them. It still sees that a succession
+happens, when, which mailbox sends the commit, which mailboxes it removes, and
+from the size whether it has up to nine votes or more.
+
+There is one exception. An instance that runs 0.2.1 or older can't open sealed
+votes, so while the group has one, the votes go out readable and the relay sees
+those identities. While succession is on, `agentconnect groups show <group>`
+names the instances that cause this (`succession_unsealed_by`). An upgraded
+instance stays in that list until it next renews its key, which it does by
+itself.
+
+The list can fill up again, or stay filled:
+
+- A new member that runs an old version brings the readable form back until it
+  upgrades or leaves. Any member can add such an instance of its own identity.
+- A relay that holds back an instance's key renewal keeps that instance in the
+  list, and the votes readable.
+
+The removed owner can open the seal of the commit that replaces it. It learns
+who voted, which it was entitled to know before: votes go to every member.
+
 ## Membership events
 
 Both tokens see these events (`GET /v0/events`, the adapters' `on_event`).

@@ -48,6 +48,7 @@ GROUP_VIEW: dict[str, Any] = {
         "holder": Opt("str"),
     },
     "pending_leaves": [{"identity": "str", "instance_id": "str"}],
+    "succession_unsealed_by": Opt([{"identity": "str", "instance_id": "str"}]),
     "members": [
         {
             "identity": "str",
