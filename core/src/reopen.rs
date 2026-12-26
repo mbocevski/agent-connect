@@ -570,4 +570,30 @@ mod tests {
         again.replace(&mut conn, &faults).unwrap_err();
         assert_eq!(faults.trouble(), Some(Trouble::Moved));
     }
+
+    /// Another connection's lock is no failure of this one: the check lets it
+    /// pass and notes nothing. Nothing of the key shows in what opens it again.
+    #[test]
+    fn a_lock_of_another_connection_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.sqlite3");
+        let open = || {
+            let conn = Connection::open(&path).unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            conn
+        };
+        let (conn, other) = (open(), open());
+        conn.execute_batch("CREATE TABLE t (x)").unwrap();
+        let faults = StoreFaults::default();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let locked = conn.query_row("SELECT count(*) FROM t", [], |_| Ok(()));
+        assert!(locked.is_err(), "it is locked out");
+        check(&conn, &faults).unwrap();
+        assert_eq!((faults.trouble(), faults.broken()), (None, false));
+        other.execute_batch("COMMIT").unwrap();
+        check(&conn, &faults).unwrap();
+
+        let reopen = Reopen::new(&path, &key("lock"), false, |_| Ok(())).unwrap();
+        assert_eq!(format!("{reopen:?}"), "Reopen");
+    }
 }
