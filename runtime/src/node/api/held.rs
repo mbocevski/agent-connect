@@ -39,6 +39,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         &self,
         held_route: impl FnOnce(&NodeHolds<'_, '_, T, M>) -> Result<R, RouteError>,
     ) -> Result<R, ApiError> {
+        // A lost note of how old an item is, is made again and kept.
+        self.count_running();
         if let Err(failure) = self.expire_held() {
             // The kind only: a store failure's reason may carry its text.
             tracing::warn!(kind = ?failure.kind, "held_expiry_failed");
@@ -62,8 +64,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         human: &Human<'_>,
         direction: Option<&str>,
     ) -> Result<Json, ApiError> {
-        self.held_route(|h| held::held_messages(h, human, direction))
-            .map(Json::Array)
+        self.held_route(|h| {
+            let mut shown = held::held_messages(h, human, direction)?;
+            h.marked(&mut shown)?;
+            Ok(shown)
+        })
+        .map(Json::Array)
     }
 
     /// `GET /v0/approvals/messages/{hid}` (`held_message`): one held
@@ -73,7 +79,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// `404 not_found`, `409 expired`, or `500 internal`.
     pub fn held_message(&self, human: &Human<'_>, hold_id: &str) -> Result<Json, ApiError> {
-        self.held_route(|h| held::held_message(h, human, hold_id))
+        self.held_route(|h| {
+            let mut shown = [held::held_message(h, human, hold_id)?];
+            h.marked(&mut shown)?;
+            let [shown] = shown;
+            Ok(shown)
+        })
     }
 
     /// `POST /v0/approvals/messages/{hid}/approve` (`approve_message`): an
@@ -140,6 +151,7 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Native, String, Arc<FakeClock>) {
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let (dir, node, group) = node_on(Arc::clone(&clock), Arc::new(TokioTimer));
+        node.believe_clock();
         let overrides = json!({"transcript": true});
         node.databases()
             .unwrap()

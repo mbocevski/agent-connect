@@ -141,6 +141,11 @@
   },
   {
     "status": 409,
+    "code": "clock_unsure",
+    "meaning": "The held message's approval window has passed by the computer's clock, which may be wrong. It is kept: approve it once the clock is right, or reject it."
+  },
+  {
+    "status": 409,
     "code": "expired",
     "meaning": "The invite or request has expired (a knock lapses an hour after it was sent)."
   },

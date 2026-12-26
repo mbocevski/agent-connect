@@ -599,6 +599,7 @@
           },
           "created_at": "int",
           "expires_at": "int",
+          "clock_unsure?": "bool",
           "approvable?": "bool"
         }
       ],
@@ -642,7 +643,7 @@
     "method": "GET",
     "path": "/v0/approvals/messages/{hid}",
     "handler": "_held_message",
-    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`.",
+    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`. `clock_unsure: true`, here and in the list, says that it can't be approved for now: its window has passed by the computer's clock, which may be wrong.",
     "request": null,
     "response": {
       "hold_id": "str",
@@ -658,6 +659,7 @@
       },
       "created_at": "int",
       "expires_at": "int",
+      "clock_unsure?": "bool",
       "untrusted": "bool",
       "to": {
         "$opt": [
