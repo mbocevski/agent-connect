@@ -163,6 +163,11 @@ impl PolicyHost for Host<'_> {
         Ok(strings(&self.case["present"]))
     }
 
+    // Not in the recorded calls: nobody in the cases is in a browser.
+    fn only_in_browsers(&self, _: &str, _: &str) -> Result<bool, GroupError> {
+        Ok(false)
+    }
+
     fn check_policy_change(&self, group_id: &str, policy: &[u8]) -> Result<(), CoreRefusal> {
         self.call(format!(
             "check:{group_id}:{}",

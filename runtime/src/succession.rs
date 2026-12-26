@@ -97,6 +97,14 @@ pub trait SuccessionHost {
     /// The group's, as the core's.
     fn policy(&self, group_id: &str) -> Result<Vec<u8>, StorageError>;
 
+    /// Whether each instance of `identity` in the group says that it runs in
+    /// a browser (`ac_browser`, SPEC §3.2).
+    ///
+    /// # Errors
+    ///
+    /// The group's, as the core's.
+    fn only_in_browsers(&self, group_id: &str, identity: &str) -> Result<bool, StorageError>;
+
     /// An audit row (`SafetyPolicy.audit`): group `group_id`, direction
     /// `in`, sender `sender`, no message id, kind [`KIND`], size 0, and
     /// `decision` and `reason`.
@@ -634,6 +642,8 @@ pub type Pair = (String, String);
 /// Every owner replacement whose valid votes reach the quorum, with those
 /// votes, in the order each pair's first vote was kept. Votes for different
 /// new owners count separately, each by its distinct voters (`quorums`).
+/// Those for a member that is only in browsers count once it has an instance
+/// elsewhere: this one makes nobody the owner who can't act as one.
 ///
 /// # Errors
 ///
@@ -660,7 +670,13 @@ pub fn quorums(
         let voters: BTreeSet<&str> = votes.iter().map(|v| v.voter.as_str()).collect();
         i64::try_from(voters.len()).unwrap_or(i64::MAX) >= needed
     });
-    Ok(by_pair)
+    let mut reached = Vec::new();
+    for (pair, votes) in by_pair {
+        if !h.only_in_browsers(group_id, &pair.1)? {
+            reached.push((pair, votes));
+        }
+    }
+    Ok(reached)
 }
 
 fn is(pair: &Pair, (old, new): (&str, &str)) -> bool {
@@ -1118,6 +1134,9 @@ pub fn vote(
         && !matches!(policy.get("owner"), Some(Json::String(o)) if o == old)
     {
         return Err(refuse(409, "that identity is not the owner"));
+    }
+    if h.only_in_browsers(group_id, new_owner)? {
+        return Err(crate::groups::owner_in_browser().into());
     }
     let now = seconds(h.now())?;
     // Made later than the vote it replaces, even within the same second, so

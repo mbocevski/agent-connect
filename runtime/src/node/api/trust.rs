@@ -999,6 +999,33 @@ mod tests {
         assert_eq!(kept.len(), 1, "the vote is kept");
     }
 
+    /// Nobody votes for a member that is only in browsers: it couldn't act as
+    /// the owner. Nothing is kept or sent, and the human hears what to do.
+    #[tokio::test]
+    async fn a_vote_for_a_browser_is_refused() {
+        let human = HumanDigest::for_tests(TOKEN);
+        let human = human.admit(TOKEN).unwrap();
+        let (_dir, node, group) = node();
+        let rng = agentconnect_core::Rng::for_test("vote-for-a-browser");
+        let peer = agentconnect_core::Identity::generate(&rng).unwrap();
+        crate::node::test_support::join_core(&node, &group, &peer, "vote-for-a-browser-1", true);
+        let owner = succession_quorum(&node, &group, true, 1);
+        let queued = outbox(&node, 0).len();
+        let refused = node
+            .succession_vote(&human, &group, &peer.id(), Some(&owner))
+            .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (409, "owner_in_browser")
+        );
+        assert!(
+            refused.message.contains("choose another member"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(outbox(&node, queued), []);
+    }
+
     /// The human's vote that completes its own pair's quorum queues the
     /// succession commit at once, with the app message (`_on_quorum_change`):
     /// the delay is the old owner's window, and this human's vote is for

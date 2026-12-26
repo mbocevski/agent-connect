@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 
 use super::*;
-use crate::node::test_support::{node, query};
+use crate::node::test_support::{join_core, node, query};
 use crate::platform::SqlValue;
 use crate::tokens::HumanDigest;
 
@@ -224,6 +224,32 @@ async fn a_role_and_the_ownership_are_changed_by_queued_commits() {
             json!({"type": "owner", "identity": peer, "keep_admin": false}),
         ]
     );
+}
+
+/// A member in a browser can't do what an owner has to, so the ownership isn't
+/// handed to one: the human hears what to do instead. With a native instance
+/// of the same identity it is.
+#[tokio::test]
+async fn the_ownership_isnt_handed_to_a_browser() {
+    let (_dir, node, group) = node();
+    let rng = agentconnect_core::Rng::for_test("owner-in-a-browser");
+    let peer = agentconnect_core::Identity::generate(&rng).unwrap();
+    join_core(&node, &group, &peer, "owner-in-a-browser-1", true);
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = proof.admit(TOKEN).unwrap();
+    let hand_over =
+        || node.transfer_ownership(&human, &group, &body(&json!({"identity": peer.id()})));
+    let refused = hand_over().unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (409, "owner_in_browser")
+    );
+    for help in ["isn't in a browser", "choose another member"] {
+        assert!(refused.message.contains(help), "{}", refused.message);
+    }
+    assert_eq!(outbox_commits(&node), 0);
+    join_core(&node, &group, &peer, "owner-in-a-browser-2", false);
+    assert_eq!(status(&hand_over().unwrap()), "committing");
 }
 
 /// The human's change of an anchored freshness that can't hold the group

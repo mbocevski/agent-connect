@@ -2561,9 +2561,7 @@ fn without_succession_an_owner_commit_is_unchanged() {
 
 /// A client that says it runs in a browser.
 fn browser(label: &str, clock: &Arc<FakeClock>) -> C {
-    let mut c = client(label, clock);
-    c.runs_in_a_browser();
-    c
+    client(label, clock).in_a_browser()
 }
 
 /// Every member that is in the group says the same of member `who`.
@@ -2637,7 +2635,7 @@ fn no_commit_is_refused_for_a_browser() {
 
     let label = "succ-browser";
     let mut m = succession_group(label, &clock);
-    m.cs[3].runs_in_a_browser();
+    m.cs[3].capabilities = capabilities_in_a_browser();
     update(&mut m, 3);
     assert!(only_in_browsers(&m, 3));
     succeed(&mut m, label);

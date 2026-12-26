@@ -85,6 +85,14 @@ impl<T: Transport + 'static, M: Timer + 'static> SuccessionHost for SuccessionNo
         core_policy(self.t.node.databases(), &gid)
     }
 
+    fn only_in_browsers(&self, group_id: &str, identity: &str) -> Result<bool, StorageError> {
+        let gid = b64_decode(group_id, "group_id")
+            .map_err(|_| StorageError::Backend("policy: group id".into()))?;
+        in_core(self.t.node.databases(), &gid, |group| {
+            group.only_in_browsers(identity)
+        })
+    }
+
     /// The vote's audit row (`SafetyPolicy.audit`), with its trims, in the
     /// message's transaction.
     fn audit(
@@ -195,6 +203,17 @@ impl<T: Transport + 'static, M: Timer + 'static> SuccessionHost for SuccessionNo
 /// The core's policy of group `gid` as its JCS, from the node's
 /// databases (none once it stopped).
 fn core_policy(databases: Option<Arc<Databases>>, gid: &[u8]) -> Result<Vec<u8>, StorageError> {
+    in_core(databases, gid, |group| {
+        group.policy().and_then(|p| p.to_json())
+    })
+}
+
+/// `f` on the core's group `gid`.
+fn in_core<R>(
+    databases: Option<Arc<Databases>>,
+    gid: &[u8],
+    f: impl FnOnce(&agentconnect_core::Group) -> agentconnect_core::Result<R>,
+) -> Result<R, StorageError> {
     let databases = databases.ok_or_else(|| StorageError::Backend("stopped".into()))?;
     let client = databases
         .client()
@@ -204,10 +223,7 @@ fn core_policy(databases: Option<Arc<Databases>>, gid: &[u8]) -> Result<Vec<u8>,
         .load_group(gid)
         .map_err(core_failure)?
         .ok_or_else(|| StorageError::Backend("policy: no such group".into()))?;
-    group
-        .policy()
-        .and_then(|p| p.to_json())
-        .map_err(core_failure)
+    f(&group).map_err(core_failure)
 }
 
 /// A core failure reading the policy, by its kind only, never its text.
@@ -712,6 +728,61 @@ mod tests {
             Ok(None),
             "another pair's"
         );
+    }
+
+    /// Votes for a member that is only in browsers, as an older version lets
+    /// an admin give, make no commit, and nothing is queued again and again
+    /// for them. They count once that member has a native instance.
+    #[tokio::test]
+    async fn votes_for_a_browser_make_no_commit() {
+        let (_dir, node, group) = node();
+        let a = Identity::generate(&Rng::for_test("node-succession-browser")).unwrap();
+        crate::node::test_support::join_core(&node, &group, &a, "succession-browser-1", true);
+        let mut policy = with_admin(&node, &group, &a.id());
+        let gid = b64_decode(&group, "group_id").unwrap();
+        {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            let mut core = client.load_group(&gid).unwrap().unwrap();
+            policy.succession = Some(Quorum { quorum: 1 });
+            let out = core.set_policy(&client, &policy).unwrap();
+            core.confirm_pending_commit(&client, &out.msg_id).unwrap();
+            policy = core.policy().unwrap();
+        }
+        keep_vote(&node, &group, &a, &policy, 0, 3600);
+        let reached = || {
+            node.transact(None, |t| {
+                let h = SuccessionNode::new(t);
+                let mut tx = t.lend();
+                Ok(crate::succession::quorums(&h, &mut **tx, &group)
+                    .unwrap()
+                    .len())
+            })
+            .unwrap()
+        };
+        assert_eq!(reached(), 0);
+        assert_eq!(
+            query(&node, "SELECT COUNT(*) FROM succession_votes"),
+            [vec![SqlValue::Integer(1)]],
+            "the vote stays"
+        );
+        crate::node::test_support::join_core(&node, &group, &a, "succession-browser-2", false);
+        // This owner's commit ended the round: the vote is given again.
+        let policy = {
+            let databases = node.databases().unwrap();
+            let client = databases.client().lock().unwrap();
+            client.load_group(&gid).unwrap().unwrap().policy().unwrap()
+        };
+        let vote = keep_vote(&node, &group, &a, &policy, 0, 3600);
+        assert_eq!(reached(), 1);
+        let intent = crate::pyjson::loads(
+            json!({"type": "succession", "old_owner": policy.owner, "new_owner": a.id()})
+                .to_string()
+                .as_bytes(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(commit_votes(&node, &group, &intent), Ok(Some(vec![vote])));
     }
 
     /// A vote that has lapsed when the commit is built doesn't count: it

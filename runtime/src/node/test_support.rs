@@ -351,3 +351,44 @@ pub(in crate::node) fn let_in<
         })
         .unwrap();
 }
+
+/// An instance of `id` joins the group `gid` in `node`'s core, by a commit of
+/// this one; one in a browser says so. `label` names its randomness.
+pub(crate) fn join_core(
+    node: &Native,
+    gid: &str,
+    id: &agentconnect_core::Identity,
+    label: &str,
+    browser: bool,
+) {
+    use agentconnect_core::{Client, Invite, MemoryStore, Rng};
+
+    let gid = agentconnect_core::encoding::b64_decode(gid, "group_id").unwrap();
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let instance = id
+        .create_instance(&Rng::for_test(label), client.clock())
+        .unwrap();
+    let clock = Arc::new(agentconnect_core::clock::FakeClock::new(
+        std::time::Duration::from_hours(482_136),
+    ));
+    let rng = Rng::for_test(&format!("{label}-client"));
+    let mut joiner = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+    if browser {
+        joiner = joiner.in_a_browser();
+    }
+    let invite = Invite::create(
+        client.rng(),
+        client.clock(),
+        "relay.example.org",
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let request = joiner.create_join_request(invite.secret(), "j").unwrap();
+    let verified = client
+        .verify_join_request(&request, &invite, &request.mailbox_id)
+        .unwrap();
+    let mut group = client.load_group(&gid).unwrap().unwrap();
+    let out = group.add_member(&client, &verified, &invite, true).unwrap();
+    group.confirm_pending_commit(&client, &out.msg_id).unwrap();
+}

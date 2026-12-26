@@ -672,6 +672,31 @@ impl<'h, 'b, 'a, T: Transport + 'static, M: Timer + 'static> SuccessionNode<'h, 
     }
 }
 
+impl<T: Transport + 'static, M: Timer + 'static> SuccessionNode<'_, '_, '_, T, M> {
+    /// `f` on the group as the core holds it.
+    fn in_core<R>(
+        &self,
+        group_id: &str,
+        f: impl FnOnce(&agentconnect_core::Group) -> agentconnect_core::Result<R>,
+    ) -> Result<R, StorageError> {
+        let raw = agentconnect_core::encoding::b64_decode(group_id, "group_id")
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let client = self
+            .host
+            .t
+            .databases()
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let core = |e: agentconnect_core::Error| StorageError::Backend(e.to_string());
+        let group = client
+            .load_group(&raw)
+            .map_err(core)?
+            .ok_or_else(|| core(agentconnect_core::Error::Malformed("unknown group id")))?;
+        f(&group).map_err(core)
+    }
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHost
     for SuccessionNode<'_, '_, '_, T, M>
 {
@@ -688,21 +713,11 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
     }
 
     fn policy(&self, group_id: &str) -> Result<Vec<u8>, StorageError> {
-        let raw = agentconnect_core::encoding::b64_decode(group_id, "group_id")
-            .map_err(|e| StorageError::Backend(e.to_string()))?;
-        let client = self
-            .host
-            .t
-            .databases()
-            .client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let core = |e: agentconnect_core::Error| StorageError::Backend(e.to_string());
-        let group = client
-            .load_group(&raw)
-            .map_err(core)?
-            .ok_or_else(|| core(agentconnect_core::Error::Malformed("unknown group id")))?;
-        group.policy().and_then(|p| p.to_json()).map_err(core)
+        self.in_core(group_id, |group| group.policy().and_then(|p| p.to_json()))
+    }
+
+    fn only_in_browsers(&self, group_id: &str, identity: &str) -> Result<bool, StorageError> {
+        self.in_core(group_id, |group| group.only_in_browsers(identity))
     }
 
     fn audit(

@@ -475,6 +475,14 @@ pub trait PolicyHost {
     /// The core's.
     fn identities(&self, group_id: &str) -> Result<Vec<String>, GroupError>;
 
+    /// Whether each instance of `identity` in the group says that it runs in
+    /// a browser (`ac_browser`, SPEC §3.2).
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn only_in_browsers(&self, group_id: &str, identity: &str) -> Result<bool, GroupError>;
+
     /// The core's dry run of a change to `policy` (canonical JSON), as it
     /// would be made now (`check_policy_change`).
     ///
@@ -557,12 +565,41 @@ pub fn change_policy<H: PolicyHost + ?Sized>(
     if py_eq(&new, &current) {
         return Ok(UNCHANGED);
     }
+    no_owner_in_a_browser(host, &group.group_id, intent)?;
     dry_run(host, &group.group_id, &new)?;
     host.enqueue_commit(
         &group.group_id,
         &Json::Object(vec![("intent".into(), intent.clone())]),
     )?;
     Ok("committing")
+}
+
+/// Why a member that is only in browsers isn't made the owner, and what to do
+/// (ADR-011 §7).
+pub(crate) fn owner_in_browser() -> ApiError {
+    refused(
+        "owner_in_browser",
+        "that member is only in browsers, where nobody can do what an owner has to: change \
+         the policy or hand the group on. Add an instance of it that isn't in a browser, or \
+         choose another member",
+    )
+}
+
+/// Refuses the intent of an ownership transfer to a member that is only in
+/// browsers. Only the one who hands over asks this: every member takes the
+/// commit all the same, or the group would split.
+fn no_owner_in_a_browser<H: PolicyHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    intent: &Json,
+) -> Result<(), GroupError> {
+    if let (true, Some(Json::String(new))) =
+        (is(intent.get("type"), "owner"), intent.get("identity"))
+        && host.only_in_browsers(group_id, new)?
+    {
+        return Err(owner_in_browser().into());
+    }
+    Ok(())
 }
 
 fn dry_run<H: PolicyHost + ?Sized>(
@@ -613,6 +650,8 @@ pub fn build_policy_commit<H: PolicyHost + ?Sized>(
     if py_eq(&new, &current) {
         return Err(refused(UNCHANGED, "the policy already says so").into());
     }
+    // Asked again: its native instance may have left since it was queued.
+    no_owner_in_a_browser(host, group_id, intent)?;
     Ok(canonical(&new))
 }
 

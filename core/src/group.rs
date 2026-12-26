@@ -440,10 +440,13 @@ impl<S: Store> Client<S> {
         })
     }
 
-    /// This instance runs in a browser, and its leaves say so from now on
-    /// (`ac_browser`, SPEC §3.2). The host calls it before the first group.
-    pub fn runs_in_a_browser(&mut self) {
+    /// The same client for an instance that runs in a browser: its leaves say
+    /// so (`ac_browser`, SPEC §3.2). Part of making it, so that no key package
+    /// or group of its goes out without.
+    #[must_use]
+    pub fn in_a_browser(mut self) -> Self {
         self.capabilities = capabilities_in_a_browser();
+        self
     }
 
     /// From now on this instance's leaves list what 0.2.0 lists.

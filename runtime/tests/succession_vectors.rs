@@ -172,6 +172,11 @@ impl SuccessionHost for Replay {
             .to_vec())
     }
 
+    // Not in the recorded calls: nobody in the cases is in a browser.
+    fn only_in_browsers(&self, _: &str, _: &str) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     fn audit(
         &self,
         _: &mut dyn Tx,

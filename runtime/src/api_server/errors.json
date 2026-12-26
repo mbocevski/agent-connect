@@ -206,6 +206,11 @@
   },
   {
     "status": 409,
+    "code": "owner_in_browser",
+    "meaning": "Ownership or a succession vote: each instance of that member in the group runs in a browser, which can't do what an owner has to. Add an instance of it that isn't in a browser, or choose another member. Nothing was sent."
+  },
+  {
+    "status": 409,
     "code": "group_full",
     "meaning": "Approve: the Add would take the group past its policy's `max_members`. The request stays pending; remove a member first."
   },
