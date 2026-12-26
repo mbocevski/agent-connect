@@ -456,7 +456,7 @@ fn a_bad_key_package_is_refused() {
     let empty = s.resigned(|r| r.key_package.clear());
     for request in [truncated, tampered, longer, empty] {
         let e = s.check(&request).unwrap_err();
-        assert!(matches!(e, Error::InvalidKeyPackage(_)), "{e:?}");
+        assert!(matches!(e, Error::InvalidKeyPackage(_)));
     }
 }
 
