@@ -1029,9 +1029,6 @@ stay until the day is over, and each further break of more than a day begins it
 again. If the daemon never runs for a day in all between two such breaks,
 retention by age falls behind.
 
-A relay that you host on the same computer doesn't help here, as it shares the
-clock.
-
 Steps of less than a day are believed one by one, however many there are, since a
 computer that is off every night takes one every day.
 

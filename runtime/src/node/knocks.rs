@@ -737,11 +737,11 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
                 .map_err(crate::emit::stored),
         )
     }
-    /// The node's; none once it is gone (stopping).
     fn retention_now(&self) -> i64 {
         let node = self.node.get();
         node.map_or(0, |n| n.retention_now())
     }
+    /// The node's; none once it is gone (stopping).
     fn audit_retention_days(&self) -> Option<i64> {
         self.node.get().map(|n| n.audit_retention_days())
     }
@@ -2425,13 +2425,20 @@ mod tests {
         };
         let owner = OwnerKnocks::new(NodeKnockHost::new(&node).unwrap()).unwrap();
         node.believe_clock();
+        let due = now + crate::introductions::LEDGER_GRACE_SECS + 1;
+        assert_eq!(owner.next_due().unwrap(), Some(due));
         let day = std::time::Duration::from_hours(24);
         node.timer.set_clock(node.timer.now() + day * 9);
         node.count_running();
         owner.purge().unwrap();
         assert_eq!(left(), [vec![SqlValue::Integer(1); 3]]);
+        // The introduction's purge is past by the clock: the timer looks again
+        // in an hour, not at once.
+        let now = node.now_secs();
+        assert_eq!(owner.next_due().unwrap(), Some(now + 3600));
         // Nine days that have really passed.
         node.timer.advance(day * 9);
+        assert!(owner.next_due().unwrap().unwrap() <= node.now_secs());
         owner.purge().unwrap();
         assert_eq!(left(), [vec![SqlValue::Integer(0); 3]]);
     }

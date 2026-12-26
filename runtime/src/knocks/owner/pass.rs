@@ -37,6 +37,9 @@ pub enum Settled {
     Pending,
 }
 
+/// How soon a purge is looked at again that waits for the clock to be believed.
+const HELD_BACK_SECS: i64 = 3600;
+
 impl Settled {
     /// As the Python names it.
     #[must_use]
@@ -240,7 +243,11 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
                 .collect();
             times.extend(owner_domains_due(host, tx)?);
             if let Some(purge) = crate::store::introductions::next_purge(tx)? {
-                times.push(purge + 1);
+                let due = purge + 1;
+                // Past by the clock, but not by the time that the purge goes by:
+                // nothing tells when the two agree again, so it looks at times.
+                let held = due <= now && due > host.retention_now();
+                times.push(if held { now + HELD_BACK_SECS } else { due });
             }
             times.extend(
                 knocks::in_states(tx, &["approving"])?

@@ -311,12 +311,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The time that retention deletes by: the clock's, unless that has just
-    /// gone far ahead ([`trusted`]). Before anything was counted there is none
-    /// to compare with: the clock's.
+    /// gone far ahead ([`trusted`]). Before anything was counted nothing is known
+    /// of the clock: a time by which nothing is old.
     pub(super) fn retention_now(&self) -> i64 {
         let now = self.now_secs();
         let counted = *super::lock(&self.housekeeping.counted);
-        counted.map_or(now, |c| {
+        counted.map_or(0, |c| {
             let ran = self.timer.running().saturating_sub(c.since).as_secs();
             c.trusted
                 .step(now, i64::try_from(ran).unwrap_or(i64::MAX))

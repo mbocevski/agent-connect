@@ -1848,6 +1848,31 @@ async fn a_relay_with_the_same_wrong_clock_deletes_nothing() {
     w.node.stop().await;
 }
 
+/// A stored state that can't be read counts as nothing known of the clock: the
+/// wait begins, and it is replaced. Before any count nothing is old either.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_state_begins_the_wait() {
+    let all = ["transcript", "audit", "inbox", "hops"];
+    for bad in ["'{}'", "''", "x'ff00'", "7"] {
+        let w = world();
+        let now = w.node.now_secs();
+        history(&w, now - 10);
+        w.execute(
+            &format!("INSERT INTO kv (key, value) VALUES ('trusted-time', {bad})"),
+            &[],
+        );
+        w.jump(now + 400 * 86_400);
+        assert_eq!(w.node.retention_now(), 0, "{bad}: before any count");
+        w.node.housekeep().await;
+        assert_eq!(left(&w), all, "{bad}");
+        *crate::node::lock(&w.node.housekeeping.counted) = None;
+        w.node.count_running();
+        let counted = *crate::node::lock(&w.node.housekeeping.counted);
+        assert!(counted.unwrap().trusted.waits(), "{bad}: replaced");
+        w.node.stop().await;
+    }
+}
+
 /// The join ledger keeps its entries for the wait, and lets them go after it.
 #[tokio::test(flavor = "current_thread")]
 async fn the_join_ledger_empties_after_the_wait() {

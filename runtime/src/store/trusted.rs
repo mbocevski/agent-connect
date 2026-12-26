@@ -143,16 +143,24 @@ impl Trusted {
     }
 }
 
-/// What is stored; `None` before the first [`save`].
+/// What is stored; `None` before the first [`save`], and for one that can't be
+/// read, which then counts as nothing known and is replaced.
 ///
 /// # Errors
 ///
-/// The store's, also for one that can't be read.
+/// The store's.
 pub fn load(tx: &dyn Tx) -> Result<Option<Trusted>, StorageError> {
     let read = |s: String| {
-        serde_json::from_str(&s).map_err(|_| StorageError::Corrupt(format!("kv.{TRUSTED}")))
+        serde_json::from_str(&s)
+            .map_err(|_| tracing::warn!("trusted_time_unreadable"))
+            .ok()
     };
-    kv::get(tx, TRUSTED)?.map(read).transpose()
+    match kv::get(tx, TRUSTED) {
+        Ok(kept) => Ok(kept.and_then(read)),
+        // Not even text.
+        Err(StorageError::Corrupt(_)) => Ok(None),
+        Err(failure) => Err(failure),
+    }
 }
 
 /// Store it.
