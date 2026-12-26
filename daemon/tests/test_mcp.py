@@ -20,6 +20,7 @@ from typing import Any, cast, override
 
 import httpx
 import pytest
+from mcp import types
 from typer.testing import CliRunner
 
 import agentconnect.mcp as mcp_package
@@ -44,6 +45,7 @@ from agentconnect.mcp.server import (
     ANSWER_SECS,
     LineReader,
     McpServer,
+    Requests,
     call_tool,
     mcp_tools,
 )
@@ -931,6 +933,44 @@ async def test_a_signal_ends_the_wait_for_the_answers(owned: Path) -> None:
     client.server.stop()
     await client.running
     client.close()
+
+
+async def test_after_a_signal_an_open_wait_gets_no_result(owned: Path) -> None:
+    """At most the protocol's own error, as every other open call does."""
+    client = Client(owned, "/v0/deliveries")
+    client.say(tool(1, "wait", timeout_s=30))
+    await client.asked.wait()
+    await client.greeted()
+    client.server.stop()
+    await client.running
+    answers = client.answers()
+    client.close()
+    assert "result" in answers[0]
+    assert "result" not in answers.get(1, {})
+
+
+async def test_a_signal_leaves_the_open_calls_to_the_end_of_the_session() -> None:
+    """A signal closes the input too, so :meth:`Requests.finish` still runs:
+    after :meth:`Requests.stop` it gives no call an answer."""
+    requests = Requests(FakeClock())
+    begun = asyncio.Event()
+
+    async def never() -> types.CallToolResult:
+        begun.set()
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    requests.read(tool(1, "wait", timeout_s=30).decode())
+    call = asyncio.ensure_future(requests.call("agentconnect_wait", {"timeout_s": 30}, never()))
+    await begun.wait()
+    requests.stop()
+    await requests.finish()
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert not call.done()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
 
 
 #: Their answers are more than a pipe holds.

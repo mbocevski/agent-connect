@@ -314,7 +314,10 @@ class Requests:
         return _result({"error": {"code": code, "message": message}}, error=True)
 
     async def finish(self) -> None:
-        """The input has ended: until every request is answered, or the limit."""
+        """The input has ended: until every request is answered, or the limit.
+        After :meth:`stop` it ends none: the SDK does, with the session."""
+        if self._over:
+            return
         self._finishing = True
         self._end_calls(waits_only=True)
         if not await self._answered(ANSWER_SECS):
@@ -657,8 +660,8 @@ class McpServer:
         )
 
     def stop(self) -> None:
-        """Stop now, without the answers to open calls (signal handlers call
-        this)."""
+        """Stop now, without the results of open calls (signal handlers call
+        this): the SDK ends each with "Connection closed", if it is written."""
         self._stopping = True
         self._output.hurry(WRITE_SECS)
         self._output_closed()
