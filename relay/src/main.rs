@@ -178,7 +178,8 @@ async fn main() -> std::io::Result<()> {
         Arc::clone(&relay),
         config.links.clone(),
         config.server.clone(),
-    );
+    )
+    .with_web_origins(config.web_origins.clone());
     let signal_relay = Arc::clone(&relay);
     tokio::spawn(async move {
         stop.await;

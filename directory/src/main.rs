@@ -134,6 +134,7 @@ async fn serve<S: Store>(
         home: config.home.clone(),
         notice: config.notice.clone(),
         links: config.links.clone(),
+        web_origins: config.web_origins.clone(),
     };
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
     let stop = stop_signal();

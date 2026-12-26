@@ -1327,6 +1327,14 @@ MLS commits (§9).
 There is no `GET` for doors (`405`): everything a knocker needs is in the
 signed listing (§13.1).
 
+**Web origins.** An operator MAY name web origins whose pages can call the
+invite and door routes from a browser (CORS). A relay MUST answer CORS only
+for an origin on the operator's list, compared exactly, and MUST NOT send
+`Access-Control-Allow-Credentials` or a wildcard origin. With no list it
+answers no CORS at all. The origin authorizes nothing: a signed request
+(§8.1.1) is verified the same whatever its origin. The same holds for a
+directory (§13.2) and its read routes.
+
 REST errors are JSON `{"code": "<§8.4 code>", "detail": "..."}` with the HTTP
 status 400 (`bad_request`), 401 (`auth_failed`), 404 (`invite_not_open`,
 `door_not_open`), 413 (`too_large`), 429 (`rate_limited`, `quota_exceeded`)

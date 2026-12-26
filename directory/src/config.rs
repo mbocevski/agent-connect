@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentconnect_core::identity::canonical_relay_host;
-use agentconnect_core::operator::{OperatorLinks, web_url};
+use agentconnect_core::operator::{OperatorLinks, WebOrigins, web_url};
 
 use crate::ratelimit::Limits as RateLimits;
 
@@ -221,6 +221,9 @@ pub struct Config {
     /// `AC_DIRECTORY_TERMS` and `AC_DIRECTORY_ABUSE`: the operator's terms
     /// page and abuse contact, shown in every page's footer.
     pub links: OperatorLinks,
+    /// `AC_DIRECTORY_WEB_ORIGINS`: the web origins whose pages may read the
+    /// API from a browser (CORS); none by default.
+    pub web_origins: WebOrigins,
     /// `AC_DIRECTORY_SHUTDOWN_GRACE_SECS`: how long connections still open
     /// after SIGTERM or SIGINT may hold the exit up.
     pub shutdown_grace: Duration,
@@ -476,6 +479,7 @@ impl Config {
             home,
             notice,
             links,
+            web_origins: WebOrigins::from_lookup("AC_DIRECTORY", &get)?,
             shutdown_grace: shutdown_grace(get("AC_DIRECTORY_SHUTDOWN_GRACE_SECS"))?,
             connections: ConnectionConfig::from_lookup(&get)?,
         })
@@ -925,6 +929,15 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn web_origins_are_exact_or_refused_by_the_settings_name() {
+        assert!(with(&[]).unwrap().web_origins.is_empty());
+        let c = with(&[("AC_DIRECTORY_WEB_ORIGINS", "https://app.example.org")]).unwrap();
+        assert!(c.web_origins.contains(b"https://app.example.org"));
+        let e = with(&[("AC_DIRECTORY_WEB_ORIGINS", "*")]).unwrap_err();
+        assert!(e.starts_with("AC_DIRECTORY_WEB_ORIGINS"), "{e}");
     }
 
     #[test]

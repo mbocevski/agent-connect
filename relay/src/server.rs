@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentconnect_core::operator::OperatorLinks;
+use agentconnect_core::operator::{OperatorLinks, WebOrigins};
 use axum::Router;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
@@ -161,6 +161,14 @@ impl<S: Store> Server<S> {
             limits,
             phase: Fair::new(),
         }
+    }
+
+    /// This server, also answering CORS on the REST routes for pages on
+    /// `origins` ([`crate::cors`]); unchanged if there are none.
+    #[must_use]
+    pub fn with_web_origins(mut self, origins: WebOrigins) -> Self {
+        self.router = crate::cors::with_web_origins(self.router, origins);
+        self
     }
 
     /// Serve one connection from an unknown source until it closes or

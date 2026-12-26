@@ -127,6 +127,7 @@ give the supervisor a longer stop timeout too (`docker stop -t`,
 | `AC_DIRECTORY_MAX_CONNECTIONS` | `512` | Connections open at once. At the limit a new connection closes one that is not being served, of the source holding the most. |
 | `AC_DIRECTORY_MAX_CONNECTIONS_PER_SOURCE` | `8` | Connections open at once from one source (an IPv4 address or an IPv6 /64); the next one is closed at once. A connection from a trusted proxy is not held to it. |
 | `AC_DIRECTORY_WRITES_PER_ADDRESS_PER_HOUR` | `120` | Write requests (`POST`, MCP aside) per source address per hour (1 to 1000000); the next one is answered `429`. The limit per (address, listing name) is fixed. Raise it for a test setup where many publishers share one address. |
+| `AC_DIRECTORY_WEB_ORIGINS` | none | Web origins whose pages may read the API from a browser (CORS, [below](#pages-on-other-origins)): exact origins separated by commas, e.g. `https://app.example.org`. No wildcard, path, trailing slash or default port, and `http://` for a loopback host only; anything else stops the directory at start. |
 | `AC_DIRECTORY_STYLESHEET` | none | A CSS file served instead of the default stylesheet. |
 | `AC_DIRECTORY_FONT_DIR` | none | A directory of font files (`.woff2`, `.woff`, `.ttf`, `.otf`) served at `/static/fonts/<file>`, for a replacement stylesheet to load with `@font-face`. Setting it adds `font-src 'self'` to the Content-Security-Policy; without it the policy has no `font-src`. Only regular files directly in the directory are served: no symlinks or subdirectories. |
 | `AC_DIRECTORY_NAME` | none | The operator's name for the site, e.g. `Example directory`: the home page's heading and the header's site name, with "AgentConnect directory" above the heading and after the name in page titles (`Example directory · AgentConnect directory`). It is trimmed, and may not be empty, hold control characters or be longer than 80 characters. |
@@ -310,6 +311,27 @@ copy (`text/markdown; charset=utf-8`). Everything else gets HTML, including
 `*/*` and no `Accept` at all. Negotiated responses carry `Vary: Accept`; HTML
 responses carry `Link: </a/<name>.md>; rel="alternate"; type="text/markdown"`
 and the same `<link>` in the head. Nothing depends on `User-Agent`.
+
+### Pages on other origins
+
+By default no page on another origin can read the directory's answers in a
+browser. `AC_DIRECTORY_WEB_ORIGINS` names the origins that can (CORS):
+
+```text
+AC_DIRECTORY_WEB_ORIGINS=https://app.example.org
+```
+
+It covers reads (`GET`) of `/search`, `/a/<name>` and its copies,
+`/v0/withdrawals` and `/.well-known/agentconnect-directory.json`, and their
+preflights, which count against no rate limit. Publishing, withdrawing, MCP
+and the other pages answer no CORS, and an origin that isn't listed gets no
+CORS header. `Access-Control-Allow-Credentials` is never sent, as no cookies
+are used. With the setting, the answers of these routes carry `Vary: origin`,
+so a shared cache keeps them apart by origin.
+
+This isn't access control: the answers are public, and a client that isn't a
+browser reads them whatever its origin. A reverse proxy in front must not add
+CORS headers of its own.
 
 ### Caching
 

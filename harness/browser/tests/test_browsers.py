@@ -4,9 +4,9 @@ the module for the web (`AC_WASM_WEB` names the directory) and installs the
 browser; it needs the `browser` dependency group, so `just test` never
 collects these (they are outside its test paths).
 
-The relay answers no CORS preflight yet (phase 4g), so a page can't make the
-relay's signed REST calls: here the link runs over the browser's WebSocket,
-and REST over `fetch` is checked in Node (runtime-wasm/tests/transport.mjs).
+The relay link runs over the browser's WebSocket, and the relay's signed REST
+calls over its `fetch`, from a page whose origin the relay lists and from one
+it doesn't.
 """
 
 from __future__ import annotations
@@ -24,10 +24,11 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from playwright.async_api import Page, async_playwright
+from playwright.async_api import Error, Page, async_playwright
 
+from agentconnect_harness.directory import run_directory
 from agentconnect_harness.limits import SCHEMA_VERSION
-from agentconnect_harness.relay import RelayProcess
+from agentconnect_harness.relay import RelayProcess, run_relay
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -240,6 +241,57 @@ async def test_the_relay_link_runs_over_the_browsers_websocket(
 ) -> None:
     seen = await call(page, "relayRoundTrip", f"{relay.ws_url}/v0/ws", None, relay.host)
     assert seen == {"caught_up": "_caught_up", "accepted": "accepted", "refused": "unknown_group"}
+
+
+async def test_a_page_calls_a_relay_that_lists_its_origin(
+    page: Page, site: str, tmp_path: Path
+) -> None:
+    """A signed registration and a read, each after the browser's own
+    preflight, and an error the page can read."""
+    with run_relay(tmp_path, {"AC_RELAY_WEB_ORIGINS": site.rstrip("/")}) as relay:
+        seen = await call(
+            page, "relayRoundTrip", f"{relay.ws_url}/v0/ws", relay.http_url, relay.host
+        )
+    assert seen["rest"] == {
+        "invite_status": "open",
+        "uses_left": 2,
+        "missing": "invite_not_open",
+    }
+
+
+@pytest.mark.parametrize("listed", [None, "https://app.example.org"])
+async def test_a_page_cant_call_a_relay_that_doesnt_list_its_origin(
+    page: Page, tmp_path: Path, listed: str | None
+) -> None:
+    extra = {} if listed is None else {"AC_RELAY_WEB_ORIGINS": listed}
+    with (
+        run_relay(tmp_path, extra) as relay,
+        pytest.raises(Error, match="the relay can't be reached"),
+    ):
+        await call(page, "relayRoundTrip", f"{relay.ws_url}/v0/ws", relay.http_url, relay.host)
+
+
+READ = """async (url) => {
+  try {
+    const answer = await fetch(url);
+    return [answer.status, await answer.json()];
+  } catch (e) {
+    return String(e?.name);
+  }
+}"""
+
+
+async def test_a_page_reads_a_directory_only_if_it_lists_its_origin(
+    page: Page, site: str, relay: RelayProcess, session_seed: int
+) -> None:
+    listing = {"AC_DIRECTORY_WEB_ORIGINS": site.rstrip("/")}
+    with run_directory(relay.host, session_seed, listing) as directory:
+        status, found = await page.evaluate(READ, f"{directory.url}/search?q=x")
+        assert (status, found["results"]) == (200, [])
+        # A page, not one of the API's reads.
+        assert await page.evaluate(READ, f"{directory.url}/llms.txt") == "TypeError"
+    with run_directory(relay.host, session_seed) as directory:
+        assert await page.evaluate(READ, f"{directory.url}/search?q=x") == "TypeError"
 
 
 async def test_plain_ws_off_this_machine_is_refused_in_the_browser(page: Page) -> None:
