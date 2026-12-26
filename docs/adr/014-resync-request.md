@@ -743,21 +743,23 @@ count, for every change that a person makes: for the first 10 minutes, a try doe
 count if another member's commit ended its epoch, as for messages today. Only
 a commit that this instance checked and merged shows that, never the relay's
 `epoch_conflict` alone. Otherwise a relay could keep a removal going without an end.
-After that the person is told that the member is still in the group.
+After those minutes each lost try counts. If all 8 are used up, the person is told
+that the member is still in the group.
 
 The daily Updates also stay out of the way, since they would bring such a moment
 about every day:
 
 1. **When it is due.** 18 to 22 hours after the last own commit that was merged and
    renewed the leaf, or after the join. An Add without an Update doesn't count. The
-   time is drawn once for each such commit, from a hash of the group, the epoch that
-   commit led to, and the instance. Drawn again in every epoch, one Update would set
+   time is drawn at random once for each such commit, and stored. Every member could
+   calculate one that comes from the group, the epoch and the instance, and a dishonest
+   admin could commit right before it. Drawn again in every epoch, one Update would set
    off others.
-2. **After a reconnect.** Only once the queue is read, and then after a drawn delay
-   of up to 60 minutes. The time drawn is stored, and stays when the connection drops
+2. **After a reconnect.** Only once the queue is read, and then after a random delay
+   of up to 60 minutes. The time is stored, and stays when the connection drops
    again. Otherwise an instance with a bad connection might never get to it.
 3. **When it loses its epoch,** it isn't built again at once. It is due again after a
-   newly drawn delay of up to 60 minutes, which is stored too. After three lost
+   new random delay of up to 60 minutes, which is stored too. After three lost
    tries in a row it is built again at once, as any commit is.
 4. **What holds it back.** None starts while another commit of the group waits or is
    open, a leave is pending, a refused commit is kept, or 64 old leaf keys are kept.
@@ -778,7 +780,8 @@ about every day:
    now", is no refusal. The person hears how the change ended, `outcome: unknown`
    included, also if the instance turns out to be out of sync.
 6. **When it never succeeds.** After 72 hours without an own commit that renewed the
-   leaf, the group's status and the log say so. No event goes to the human.
+   leaf, the group's status and the log say so. If the Updates pause for a known reason,
+   such as `succession` or 64 kept keys, the status names it. No event goes to the human.
 
 Rules 2 to 4 hold for the Update after an upgrade too, as a whole group may upgrade
 together. With 49 Updates spread over 60 minutes, a removal lost one epoch in 2.7%
