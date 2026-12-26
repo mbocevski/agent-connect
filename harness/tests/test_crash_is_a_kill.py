@@ -42,6 +42,12 @@ def _left_behind(data_dir: Path, group: bytes) -> dict[str, object]:
     for (table,) in db.query("SELECT name FROM sqlite_master WHERE type = 'table'"):
         rows = db.query(f'SELECT * FROM "{table}"')  # noqa: S608 - a name the store gave
         held[table] = sorted(rows, key=repr)
+    # Nor the time counted for a leave that is over: the next count drops it.
+    leaving = f"leaving/{base64.urlsafe_b64encode(group).decode().rstrip('=')}"
+    kv = held["kv"]
+    assert isinstance(kv, list)
+    if (leaving, "1") not in kv:
+        held["kv"] = [row for row in kv if row[0] != "leaves-ran"]
     db.close()
     core = ac.Client(str(data_dir / "mls.sqlite3"), instance, db_key)
     held["core journal"] = core.journal_pending()
