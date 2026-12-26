@@ -353,7 +353,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::node::groups::GroupsHost;
-    use crate::node::test_support::{node, node_on_keys};
+    use crate::node::test_support::{node, node_on, node_on_keys, open_at};
     use crate::platform::{
         KeyStore, KeyStoreError, ManualTimer, MemoryKeyStore, NativeTransport, SqlValue,
     };
@@ -774,17 +774,26 @@ pub(super) mod tests {
     }
 
     /// Only the running time ends a leave, whatever the clock does: ahead, back,
-    /// or ahead already when the leave began.
+    /// or ahead already when the leave began. One from before anything was
+    /// counted, overdue by the clock, begins at zero.
     #[tokio::test(flavor = "current_thread")]
     async fn a_leave_ends_by_the_running_time_alone() {
         const DAY: i64 = 86_400;
-        for (began, jump) in [(0, 400 * DAY), (0, -400 * DAY), (400 * DAY, 0)] {
+        for (began, jump) in [
+            (0, 400 * DAY),
+            (0, -400 * DAY),
+            (400 * DAY, 0),
+            (-400 * DAY, 0),
+        ] {
             let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
             crate::receive::Dispatching::caught_up(&node, node.link.connections());
             leaving_overdue(&node, &group, false);
             let since = node.now_secs() + began;
-            node.stored(|tx| kv::set(tx, &format!("leaving_since/{group}"), &since.to_string()))
-                .unwrap();
+            node.stored(|tx| {
+                kv::delete(tx, "leaves-ran")?;
+                kv::set(tx, &format!("leaving_since/{group}"), &since.to_string())
+            })
+            .unwrap();
             let mut revoke = node.timer_backoff();
             let mut step = async || node.group_timer_step(&mut revoke).await.unwrap();
             #[allow(clippy::cast_precision_loss)]
@@ -825,8 +834,38 @@ pub(super) mod tests {
         })
     }
 
-    /// What is counted is kept over a restart, begins again with a leave that
-    /// does, and also if it can't be read, which holds up no other count.
+    /// What is counted is kept over a restart, and the time in between, in which
+    /// the runtime was off, isn't counted.
+    #[test]
+    fn what_a_leave_ran_is_kept_over_a_restart() {
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let (dir, node, group) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+        let since = node.now_secs().to_string();
+        node.stored(|tx| {
+            kv::set(tx, &format!("leaving/{group}"), "1")?;
+            kv::set(tx, &format!("leaving_since/{group}"), &since)
+        })
+        .unwrap();
+        node.count_running();
+        timer.advance(Duration::from_secs(600));
+        node.count_running();
+        drop(node);
+        timer.advance(Duration::from_hours(24 * 30));
+        let node = open_at(dir.path(), clock, Arc::clone(&timer)).unwrap();
+        let ran = || {
+            node.stored(|tx| crate::store::leaves::ran(tx, &group, &since))
+                .unwrap()
+        };
+        node.count_running();
+        assert_eq!(ran(), 600);
+        timer.advance(Duration::from_secs(60));
+        node.count_running();
+        assert_eq!(ran(), 660);
+    }
+
+    /// What is counted begins again with a leave that does, and also if it can't
+    /// be read, which holds up no other count.
     #[tokio::test(flavor = "current_thread")]
     async fn what_a_leave_ran_is_its_own() {
         let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
