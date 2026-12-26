@@ -701,7 +701,8 @@ included. Approving it lets the task's later inbound updates
 through without a hold, for `task_approval_window_secs` (600 seconds, at
 most 3600, apart from how long a hold may wait) or until the task ends,
 whichever comes first; after that, the next update is held again as
-a new first update. Rejecting it, or letting it expire, drops the task's
+a new first update. So is the next one after an approval stored while this
+computer's clock was ahead, once the clock is right. Rejecting it, or letting it expire, drops the task's
 updates (`task_rejected`) for as long. None of these count as violations.
 
 The approval covers only what the peer sends on that task. It never covers
@@ -1029,7 +1030,11 @@ happens when a domain stops vouching: `remove` (the default) or `leave`.
   `result`, `on_revoke`). A fetch that fails has no effect until no fetch has
   vouched for 7 days; then `on_revoke` applies too. It never undoes a
   revocation, or a file that stopped vouching: that stays decisive, through any
-  number of failed fetches, until a fetch vouches again. `remove` ends the
+  number of failed fetches, until a fetch vouches again. If this computer's
+  clock was ahead at a fetch and is then put right, the domain is read again at
+  once, and that fetch's vouch no longer counts: a knock waits for the new
+  fetch, and if that one fails, `on_revoke` applies without the 7 days.
+  `remove` ends the
   connection as a revoked one ends (`auto_connection_ended`, reason
   `owner_domain_revoked`), a verified member's included. `leave` keeps it. A failed fetch raises
   `owner_domain_check_failed` (`domain`, `reason`), at most once a day per
@@ -1102,7 +1107,9 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
 Every rule has four caps: new connections per hour and per day, connections
 open at once, and a connection lifetime. The hour and day windows roll over the
 stored approvals, so a restart doesn't reset them, and an approval stored after
-the current time counts as now, so a clock put back can't reopen a window. Every
+the current time counts as now, so a clock put back can't reopen a window. A
+connection's lifetime follows the same rule: one made while the clock was ahead
+lasts its lifetime from when the clock was put right. Every
 approval counts, whether or not its connection was made. A rule removed and made
 again under its name starts its own hour and day afresh, while the 80 a day
 across rules still counts the approvals it made before.
@@ -1161,7 +1168,11 @@ profile until the daemon has a restricted tier to connect into.
   `tier: "restricted"`, whatever the group's `allow_files` and
   `frame_text` say.
 - The daily budgets are kept in the encrypted database, so a restart doesn't
-  reset them, and the reconnect drain doesn't pass them. A day is a UTC day.
+  reset them, and the reconnect drain doesn't pass them. A day is a UTC day by
+  this computer's clock. If the clock goes ahead to a later day, that day's
+  budget is there to use; once the clock is put back, what was used of it
+  counts for the current day. So each time the clock goes ahead and back, a
+  connection can get at most one day's budget extra.
 - A message past a budget is dropped. Nothing tells the sender, it isn't a
   violation of its, and the human hears `tier_budget_exhausted` (`data`:
   `rule`) once per rule and day.

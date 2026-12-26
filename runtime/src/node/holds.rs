@@ -683,6 +683,48 @@ mod tests {
         );
     }
 
+    /// An approval stored while the clock was ahead has ended once it is
+    /// right again: the human is asked, and the window counts from then. One
+    /// stored in the past still holds for its window.
+    #[tokio::test]
+    async fn a_task_approved_in_the_future_is_held_again() {
+        use crate::policy::{HoldRequest, Settings};
+        let (_dir, node, group) = node();
+        let settings = Settings::default();
+        let inner = json!({"kind": "a2a.task_status",
+            "body": {"taskId": "t-1", "status": {"state": "w"}}});
+        let update = |approved_after: i64| {
+            node.transact(None, |t| {
+                let now = t.now_secs();
+                t.stored(|tx| {
+                    let at = now + approved_after;
+                    tasks::set_task_state(tx, &group, "ac:v0:peer", "t-1", "approved", at)?;
+                    let request = HoldRequest {
+                        group_id: &group,
+                        sender: "ac:v0:peer",
+                        instance: "00000000000000aa",
+                        inner: inner.as_object().unwrap(),
+                        size: 10,
+                        settings: &settings,
+                        trigger: false,
+                        direction: "in",
+                    };
+                    let held = held::hold_for_approval(tx, now, &request)?.map(|d| d.reason);
+                    let (state, at) =
+                        tasks::task_decision(&*tx, &group, "ac:v0:peer", "t-1")?.unwrap();
+                    Ok((held, state, at - now))
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(update(0), (None, "approved".into(), 0));
+        assert_eq!(update(-599), (None, "approved".into(), -599));
+        let asked = (Some("require_approval".into()), "pending".into(), 0);
+        for ahead in [1, 600, 86_400] {
+            assert_eq!(update(ahead), asked, "{ahead} s ahead");
+        }
+    }
+
     /// Hold `msg_id` from the peer in `group`, as a received message is:
     /// its inbox row recorded held, then the hold.
     fn hold_one<M: Timer + 'static>(

@@ -795,13 +795,15 @@ pub fn next_end(h: &dyn ConnectionsHost) -> Result<Option<i64>, StorageError> {
 /// (`end_due`): the removal tells both sides what any removal tells them. A
 /// member's connection ends as a revoked one does; a knock not added yet has
 /// its approval withdrawn; a join not added yet is withdrawn
-/// ([`withdraw_join`]).
+/// ([`withdraw_join`]). One stored while the clock was ahead starts now
+/// ([`store::start_autos_by`]).
 ///
 /// # Errors
 ///
 /// The store's.
 pub fn end_due(h: &dyn ConnectionsHost) -> Result<(), StorageError> {
     let now = h.now();
+    h.transaction(&mut |tx| store::start_autos_by(tx, now))?;
     for c in in_tx(h, |tx| store::open_autos(tx))? {
         let ends = in_tx(h, |tx| ends_at(h, tx, &c))?;
         if ends.is_none_or(|e| now < e) || c.ending.is_some() {

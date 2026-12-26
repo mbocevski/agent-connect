@@ -17,6 +17,11 @@
 //! [`next_due`], [`fetch_due`]). The rules, the open connections and the
 //! waiting knocks are read by their own modules and passed in ([`Rule`],
 //! [`OpenAuto`]).
+//!
+//! A fetch or a vouch stored in the future, while the clock was ahead, never
+//! counts for an identity: the domain is due at once, and the vouch is
+//! forgotten by the next fetch, whatever that says. What such a fetch held
+//! against an identity stays.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -95,6 +100,22 @@ pub fn history(tx: &dyn Tx, key: Key<'_>) -> Result<OwnerDomainHistory, StorageE
     Ok(table::history(tx, key)?.unwrap_or_default())
 }
 
+/// `history` without what was stored in the future, while the clock was
+/// ahead, for a fetch at `fetched_at` to be folded in at `now`: a vouch from
+/// then is forgotten, or a failed fetch would keep it alive, and the rest
+/// happened by that fetch.
+fn without_future(
+    mut history: OwnerDomainHistory,
+    fetched_at: i64,
+    now: i64,
+) -> OwnerDomainHistory {
+    let past = |at: i64| if at > now { fetched_at } else { at };
+    history.last_vouched_at = history.last_vouched_at.filter(|v| *v <= now);
+    history.last_negative_at = history.last_negative_at.map(past);
+    history.latest_at = history.latest_at.map(past);
+    history
+}
+
 /// What `fetch` says about `identity` in the listing `name` at
 /// `directory` (`vouches`, `does_not_vouch`, `revoked` or `failed`), folded
 /// into that listing's history unless this fetch already was.
@@ -109,6 +130,7 @@ pub fn judge(
     identity: &str,
     directory: &str,
     name: &str,
+    now: i64,
 ) -> Result<&'static str, StorageError> {
     let result = match &fetch.data {
         None => "failed",
@@ -117,6 +139,7 @@ pub fn judge(
     let key = (fetch.domain.as_str(), identity, directory, name);
     let seen = history(tx, key)?;
     if seen.latest_at != Some(fetch.fetched_at) {
+        let seen = without_future(seen, fetch.fetched_at, now);
         let negative = match (seen.last_negative_at, &seen.last_negative) {
             (None, _) => None,
             (Some(at), Some(verdict)) => {
@@ -162,7 +185,8 @@ pub fn judge(
 
 /// What a fresh fetch of `domain`'s file says about `identity` in the
 /// listing knocked on, folded into that listing's history; `None` when no
-/// fetch is fresh yet (none, or one [`CHECK_TTL_SECS`] old or more).
+/// fetch is fresh yet (none, one [`CHECK_TTL_SECS`] old or more, or one from
+/// the future).
 ///
 /// # Errors
 ///
@@ -176,8 +200,8 @@ pub fn check(
     now: i64,
 ) -> Result<Option<&'static str>, StorageError> {
     match table::fetch(tx, domain)? {
-        Some(fetch) if now - fetch.fetched_at < CHECK_TTL_SECS => {
-            judge(tx, &fetch, identity, directory, name).map(Some)
+        Some(fetch) if fetch.fetched_at <= now && now - fetch.fetched_at < CHECK_TTL_SECS => {
+            judge(tx, &fetch, identity, directory, name, now).map(Some)
         }
         _ => Ok(None),
     }
@@ -187,7 +211,8 @@ pub fn check(
 /// re-checks of a decision not yet carried out, so a revocation seen since
 /// stops it. A negative verdict stays decisive through failed fetches until
 /// a later one vouches; otherwise a failed fetch doesn't stop it within the
-/// grace after the last one that vouched.
+/// grace after the last one that vouched. A fetch from the future only
+/// counts if it is negative: `None` otherwise, as before any fetch.
 ///
 /// # Errors
 ///
@@ -203,14 +228,17 @@ pub fn standing(
     let Some(fetch) = table::fetch(tx, domain)? else {
         return Ok(None);
     };
-    let result = judge(tx, &fetch, identity, directory, name)?;
-    if result != "failed" {
+    let result = judge(tx, &fetch, identity, directory, name, now)?;
+    if result != "failed" && fetch.fetched_at <= now {
         return Ok(Some(result.to_owned()));
     }
     let key = (domain, identity, directory, name);
     let seen = history(tx, key)?;
     if let Some(negative) = negative(&seen) {
         return Ok(Some(negative));
+    }
+    if fetch.fetched_at > now {
+        return Ok(None);
     }
     let lapsed = seen.last_vouched_at.is_none() || revoked(tx, key, now)?;
     Ok(Some(if lapsed { "failed" } else { "vouches" }.to_owned()))
@@ -242,7 +270,8 @@ pub fn mark_told(tx: &mut dyn Tx, key: Key<'_>, at: Option<i64>) -> Result<(), S
 
 /// After a fetch: whether a connection made on this listing lost its
 /// anchor: the history stands on a negative verdict, or the latest fetch
-/// failed and none has vouched for [`FAILURE_GRACE_SECS`].
+/// failed and none has vouched for [`FAILURE_GRACE_SECS`] (a vouch from the
+/// future is none).
 ///
 /// # Errors
 ///
@@ -261,7 +290,7 @@ pub fn revoked(tx: &dyn Tx, key: Key<'_>, now: i64) -> Result<bool, StorageError
     }
     let lapsed = seen
         .last_vouched_at
-        .is_none_or(|vouched| now - vouched >= FAILURE_GRACE_SECS);
+        .is_none_or(|vouched| vouched > now || now - vouched >= FAILURE_GRACE_SECS);
     Ok(seen.latest.as_deref() == Some("failed") && lapsed)
 }
 
@@ -336,9 +365,11 @@ pub fn connected_domains(rules: &[Rule], autos: &[OpenAuto]) -> BTreeSet<String>
 }
 
 /// When `domain` is next due: `every` after its last fetch, or at once
-/// (`_due_at`).
-fn due_at(fetched_at: &impl Fn(&str) -> Option<i64>, domain: &str, every: i64) -> i64 {
-    fetched_at(domain).map_or(0, |at| at + every)
+/// (`_due_at`), also when that fetch is from the future.
+fn due_at(fetched_at: &impl Fn(&str) -> Option<i64>, domain: &str, every: i64, now: i64) -> i64 {
+    fetched_at(domain)
+        .filter(|at| *at <= now)
+        .map_or(0, |at| at + every)
 }
 
 /// When the next fetch is due, for the knock timer (`next_due`).
@@ -348,13 +379,14 @@ pub fn next_due(
     waiting: &BTreeSet<String>,
     connected: &BTreeSet<String>,
     fetched_at: impl Fn(&str) -> Option<i64>,
+    now: i64,
 ) -> Option<i64> {
     let waits = waiting
         .iter()
-        .map(|d| due_at(&fetched_at, d, CHECK_TTL_SECS));
+        .map(|d| due_at(&fetched_at, d, CHECK_TTL_SECS, now));
     let rests = connected
         .iter()
-        .map(|d| due_at(&fetched_at, d, RECHECK_SECS));
+        .map(|d| due_at(&fetched_at, d, RECHECK_SECS, now));
     waits.chain(rests).min()
 }
 
@@ -373,10 +405,10 @@ pub fn due(
 ) -> Vec<String> {
     let waits = waiting
         .iter()
-        .filter(|d| due_at(&fetched_at, d, CHECK_TTL_SECS) <= now);
+        .filter(|d| due_at(&fetched_at, d, CHECK_TTL_SECS, now) <= now);
     let rests: BTreeSet<&String> = connected
         .iter()
-        .filter(|d| due_at(&fetched_at, d, RECHECK_SECS) <= now)
+        .filter(|d| due_at(&fetched_at, d, RECHECK_SECS, now) <= now)
         .collect();
     let all: BTreeSet<&String> = waits.chain(rests.iter().copied()).collect();
     all.into_iter()

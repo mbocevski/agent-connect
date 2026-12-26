@@ -242,6 +242,29 @@ fn the_vectors_reach_the_boundary_and_the_rollover() {
     assert!(steps.iter().any(|s| s["advance_ms"] == 86_400_000));
 }
 
+/// Uses stored while the clock was ahead count on the day it is put right:
+/// they neither give that day a fresh budget nor stay for the day they were
+/// stored with, whether the message fits or not.
+#[test]
+fn uses_stored_for_a_future_day_count_today() {
+    let (_dir, store) = open();
+    let item = |key: &str, limit: i64| Item {
+        key: key.into(),
+        amount: 1,
+        limit,
+    };
+    let took = |items: &[Item], day: i64| store.transaction(|tx| budgets::take(tx, items, day));
+    let both = |limit: i64| [item("a", limit), item("b", 9)];
+    assert_eq!(took(&both(2), 40), Ok(true));
+    assert_eq!(took(&both(2), 10), Ok(true), "one was left");
+    assert_eq!(tables(&store).0, json!([["a", 10, 2], ["b", 10, 2]]));
+    // A refused message moves them as well, all of its budgets.
+    assert_eq!(took(&both(3), 40), Ok(true), "a day ahead is a new one");
+    assert_eq!(took(&both(1), 11), Ok(false), "used up today");
+    assert_eq!(tables(&store).0, json!([["a", 11, 1], ["b", 11, 1]]));
+    assert_eq!(took(&both(1), 12), Ok(true), "and starts again tomorrow");
+}
+
 #[test]
 fn a_budget_last_used_before_a_day_is_forgotten() {
     let (_dir, store) = open();

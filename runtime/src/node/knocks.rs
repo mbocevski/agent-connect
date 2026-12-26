@@ -1368,8 +1368,8 @@ mod tests {
         SqlValue::Text(s.to_owned())
     }
 
-    fn execute<M: Timer + 'static>(
-        node: &Node<NativeTransport, M>,
+    fn execute<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
         sql: &str,
         params: &[SqlValue],
     ) {
@@ -1380,8 +1380,8 @@ mod tests {
             .unwrap();
     }
 
-    fn query<M: Timer + 'static>(
-        node: &Node<NativeTransport, M>,
+    fn query<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
         sql: &str,
         params: &[SqlValue],
     ) -> Vec<Vec<SqlValue>> {
@@ -2386,6 +2386,71 @@ mod tests {
             .transaction(|tx| tx.query("SELECT COUNT(*) FROM auto_connections", &[]))
             .unwrap();
         assert_eq!(left, [[SqlValue::Integer(1)]]);
+    }
+
+    /// A rule's connection made while the clock was ahead ends its lifetime
+    /// after the clock was put right, not after the time it was stored with;
+    /// one made in the past keeps its times.
+    #[tokio::test]
+    async fn a_connection_made_in_the_future_ends_after_its_lifetime() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let now = node.now_secs();
+        let made = |identity: &str, at: i64, expires_at: SqlValue| {
+            execute(
+                &node,
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                 request_id, rule_hash, approved_at, expires_at, mailbox_id) VALUES (?, ?, \
+                 'gone', 'pinned', 'join', ?, 'h', ?, ?, 'mb-k')",
+                &[
+                    text(&group),
+                    text(identity),
+                    text(identity),
+                    SqlValue::Integer(at),
+                    expires_at,
+                ],
+            );
+        };
+        let times = || {
+            query(
+                &node,
+                "SELECT approved_at, expires_at, ended_at IS NULL FROM auto_connections \
+                 ORDER BY identity",
+                &[],
+            )
+        };
+        let (day, ahead) = (86_400, 30 * 86_400);
+        made("ac:v0:a", now + ahead, SqlValue::Integer(now + ahead + day));
+        made("ac:v0:b", now + ahead, SqlValue::Null);
+        made("ac:v0:c", now - 10, SqlValue::Integer(now - 10 + day));
+        let row = |at: i64, end: Option<i64>, open: i64| {
+            vec![
+                SqlValue::Integer(at),
+                end.map_or(SqlValue::Null, SqlValue::Integer),
+                SqlValue::Integer(open),
+            ]
+        };
+        let host = NodeKnockHost::new(&node).unwrap();
+        host.end_due().unwrap();
+        let b = row(now, None, 1);
+        assert_eq!(
+            times(),
+            [
+                row(now, Some(now + day), 1),
+                b.clone(),
+                row(now - 10, Some(now - 10 + day), 1)
+            ]
+        );
+        assert_eq!(host.next_end().unwrap(), Some(now - 10 + day));
+        node.timer.advance(std::time::Duration::from_hours(24));
+        host.end_due().unwrap();
+        assert_eq!(
+            times(),
+            [
+                row(now, Some(now + day), 0),
+                b,
+                row(now - 10, Some(now - 10 + day), 0)
+            ]
+        );
     }
 
     /// A rule's connection past its end whose knocker is a member ends

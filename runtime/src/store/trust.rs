@@ -385,6 +385,27 @@ pub fn open_autos(tx: &dyn Tx) -> Result<Vec<AutoConnection>, StorageError> {
     .collect()
 }
 
+/// A live connection approved after `now` was made while the clock was
+/// ahead: its approval counts as now, and its end stays as long after it.
+/// Otherwise it would live on for as long as the clock was ahead.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn start_autos_by(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
+    // Both sides read the row as it was.
+    tx.execute(
+        "UPDATE auto_connections SET expires_at = expires_at - (approved_at - ?), \
+         approved_at = ? WHERE ended_at IS NULL AND approved_at > ?",
+        &[
+            SqlValue::Integer(now),
+            SqlValue::Integer(now),
+            SqlValue::Integer(now),
+        ],
+    )
+    .map(drop)
+}
+
 /// Put a live connection under another rule (`trust pin`, ADR-007 Decision
 /// 4): its anchor, rule hash and lifetime change, and a domain that vouched
 /// for it no longer governs it.

@@ -317,10 +317,15 @@ fn owner_domains_due<H: KnockOwnerHost + ?Sized>(
             table::fetch(tx, domain)?.map(|f| f.fetched_at),
         ));
     }
-    Ok(owner_domains::next_due(&waiting, &connected, |d| {
-        fetched_at
-            .iter()
-            .find(|(k, _)| k == d)
-            .and_then(|(_, at)| *at)
-    }))
+    Ok(owner_domains::next_due(
+        &waiting,
+        &connected,
+        |d| {
+            fetched_at
+                .iter()
+                .find(|(k, _)| k == d)
+                .and_then(|(_, at)| *at)
+        },
+        host.now(),
+    ))
 }
