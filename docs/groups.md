@@ -1315,6 +1315,10 @@ drawn per instance and per epoch between 900 and 1000, so the members of a
 busy group, which all count the same messages, don't all commit an update
 at once and conflict.
 
+A change that you make, or a leave, goes ahead of such a renewal. Only one that
+may already have been sent isn't dropped: your change then waits for the
+relay's answer to it.
+
 ## Freshness
 
 A relay can't read or forge a message, but it can hold one back. If it

@@ -54,6 +54,10 @@ pub const NO_WINNER_LIMIT: u32 = 3;
 /// The "not now" a build that may pass counts toward the row's tries as.
 const TRANSIENT_BUILD: &str = "transient";
 
+/// In the row of a key update whose commit was built and certainly not sent:
+/// it still gives way to a change of a human's.
+const UNSENT: &str = "unsent";
+
 /// In a row set aside: what the relay refused its commit with.
 const REFUSED_CODE: &str = "refused_code";
 /// How long epochs lost to other members' commits don't count: as for a message
@@ -80,7 +84,9 @@ const OUTRUN_TRIES: &str = "outrun_tries";
 /// the relay refused.
 pub const MAX_REPLACED: u32 = 3;
 
-/// The changes the runtime makes by itself.
+/// The changes the runtime makes by itself: they may not take the place of a
+/// refused commit without end ([`CommitHost::make_room`]), and a key update
+/// gives way to every other.
 pub(crate) const OWN_INTENTS: [&str; 4] = ["update", "proposals", "present", "drop_roles"];
 
 /// How long a commit refused as out of date waits for the commit that won
@@ -358,11 +364,21 @@ pub trait CommitHost: Sync {
     /// The store's.
     fn invite_revoked(&self, invite_id: &str) -> Result<bool, Stop>;
 
+    /// Whether something waits in the group that a key update gives way to:
+    /// a change that the runtime doesn't make by itself, or a leave.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn gives_way(&self, group_id: &str) -> Result<bool, Stop>;
+
     /// Before `row`'s commit is built: what becomes of one the relay refused
     /// in this epoch and that is still pending. It is discarded, and its row
     /// ends, unless it makes the same change or the runtime has replaced one
     /// [`MAX_REPLACED`] times in the epoch: a relay must not be able to have
-    /// it build commits without end. A change the human made always goes.
+    /// it build commits without end. A change the human made always goes. None
+    /// is discarded before the relay's queue is read, since its own copy may be
+    /// in there.
     ///
     /// # Errors
     ///
@@ -1076,6 +1092,9 @@ fn build_commit<H: CommitHost + ?Sized>(
         ),
     ]);
     set(payload, "env", env);
+    if kind(&intent) == "update" {
+        set(payload, UNSENT, Json::Bool(true));
+    }
     if let Some(welcome) = out.welcome {
         set(
             payload,
@@ -1216,6 +1235,17 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
             fail_intent(host, &intent, &reason)?;
             return Ok(Ran::Failed("out_of_sync".into()));
         }
+        if kind(&intent) == "update"
+            && (!has(&payload, "env") || truthy(payload.get(UNSENT)))
+            && host.gives_way(&group.group_id)?
+        {
+            if has(&payload, "env") {
+                host.discard_pending_commit(&group.group_id);
+                pop(&mut payload, "env");
+                host.store_payload(row.seq, &payload)?;
+            }
+            return Ok(Ran::Failed(BENIGN.into()));
+        }
         if !has(&payload, "env") {
             match host.make_room(row, group)? {
                 Room::Free => {}
@@ -1247,6 +1277,10 @@ pub async fn run_commit<H: CommitHost + ?Sized>(
                     ("t".into(), Json::String("send".into())),
                     ("env".into(), env.clone()),
                 ]);
+                if truthy(payload.get(UNSENT)) {
+                    pop(&mut payload, UNSENT);
+                    host.store_payload(row.seq, &payload)?;
+                }
                 host.answer_open(&group.group_id, &py_str(env.get("msg_id")))
                     .map_err(core_stop)?;
                 let answer = host.request(frame, &py_str(env.get("msg_id"))).await?;

@@ -529,6 +529,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         Ok(invite.is_none_or(|i| i.revoked()))
     }
 
+    fn gives_way(&self, group_id: &str) -> Result<bool, Stop> {
+        self.stored(|tx| outbox::asked_change(tx, group_id))
+    }
+
     fn make_room(&self, row: &OutboxRow, group: &GroupRow) -> Result<Room, Stop> {
         let group_id = &group.group_id;
         let Some(old) = self.stored(|tx| outbox::refused(tx, group_id))? else {
@@ -551,6 +555,10 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                 outbox::update(tx, old.seq, None, Some("failed"))
             })?;
             return Ok(Room::Same(env, part("welcome")));
+        }
+        if !self.node.link_drained() {
+            // The outbox is woken once it is.
+            return Err(Stop::Transient);
         }
         let kind = intent.and_then(|i| text(i, "type")).unwrap_or_default();
         // The removal of a joiner whose join was undone isn't one of them:
@@ -1997,6 +2005,11 @@ mod tests {
         }
     }
 
+    /// The relay's queue is read.
+    fn queue_read(node: &Memory) {
+        receive::Dispatching::caught_up(node, node.link.connections());
+    }
+
     /// A commit row that ran and was refused for good, ended as the worker
     /// ends it; its envelope.
     async fn refused_row(
@@ -2005,6 +2018,7 @@ mod tests {
         group: &str,
         intent: &str,
     ) -> (i64, Value) {
+        queue_read(node);
         let seq = queue_commit(node, group, intent);
         let (ran, sent) = run_once(node, peer, seq, group, refused("bad_request")).await;
         assert_eq!(ran, Ok(Ran::Refused("bad_request".into())));
@@ -2080,6 +2094,98 @@ mod tests {
         assert_eq!(text_state(&node, second), "failed");
     }
 
+    /// The own copy of a refused commit may still be in the relay's queue: it
+    /// isn't discarded for another change before that is read.
+    #[tokio::test]
+    async fn a_refused_commit_makes_room_only_once_the_queue_is_read() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let other = super::super::group_timer::tests::core_peer(&node, &group);
+        let remove = json!({"type": "remove", "identity": other}).to_string();
+        let (first, _) = refused_row(&node, &mut peer, &group, r#"{"type": "update"}"#).await;
+        receive::Dispatching::caught_up(&node, 0);
+        let seq = queue_commit(&node, &group, &remove);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!((ran, sent), (Err(Stop::Transient), vec![]));
+        assert_eq!(text_state(&node, first), "refused");
+        assert_eq!(Committer::new(&node).has_pending_commit(&group), Ok(true));
+        queue_read(&node);
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+    }
+
+    /// While a human's change or a leave waits, no key update goes out: none is
+    /// built, and one that is built but was never sent is dropped, also after a
+    /// restart. What may have been sent goes on. A change of the runtime's own
+    /// holds none up.
+    #[tokio::test]
+    async fn a_key_update_gives_way_to_a_change_of_the_humans() {
+        let dropped = || (Ok(Ran::Failed(crate::commit::BENIGN.into())), vec![]);
+        let update = r#"{"type": "update"}"#;
+        for (kind, payload, gives_way) in [
+            (
+                "commit",
+                r#"{"intent": {"type": "policy", "changes": {}}}"#,
+                true,
+            ),
+            (
+                "commit",
+                r#"{"intent": {"type": "remove", "identity": "x"}}"#,
+                true,
+            ),
+            ("proposal", "{}", true),
+            ("commit", r#"{"intent": {"type": "drop_roles"}}"#, false),
+        ] {
+            for (built, sent_before) in [(false, false), (true, false), (true, true)] {
+                let (_dir, node, group, mut peer) = connected().await;
+                let seq = queue_commit(&node, &group, update);
+                let c = Committer::new(&node);
+                if built {
+                    // As a crash right after the build leaves it.
+                    let (row, _) = row_and_group(&node, seq, &group);
+                    let built = c.build(&group, row.payload.get("intent").unwrap()).unwrap();
+                    let mut stored = json!({
+                        "intent": {"type": "update"},
+                        "env": {
+                            "v": 0, "kind": "commit", "group_id": group, "epoch": built.epoch,
+                            "msg_id": built.msg_id, "sender": node.mailbox(), "routing": {},
+                            "ct": agentconnect_core::encoding::b64(&built.commit),
+                        },
+                    });
+                    if !sent_before {
+                        stored["unsent"] = true.into();
+                    }
+                    c.store_payload(seq, &Json::from(&stored)).unwrap();
+                }
+                let payload = pyjson::loads(payload.as_bytes(), 16).unwrap();
+                node.stored(|tx| outbox::enqueue(tx, kind, Some(&group), &payload, 0))
+                    .unwrap();
+                let ran = run_once(&node, &mut peer, seq, &group, accepted).await;
+                let case = format!("{payload:?} {built} {sent_before}");
+                if gives_way && !sent_before {
+                    assert_eq!(ran, dropped(), "{case}");
+                } else {
+                    assert_eq!((ran.0, ran.1.len()), (Ok(Ran::Done), 1), "{case}");
+                }
+                assert_eq!(c.has_pending_commit(&group), Ok(false), "{case}");
+            }
+        }
+    }
+
+    /// A key update that the relay didn't answer may have been sent.
+    #[tokio::test]
+    async fn a_key_update_that_was_sent_no_longer_gives_way() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let seq = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        let (ran, first) = run_once(&node, &mut peer, seq, &group, refused("internal")).await;
+        assert_eq!(ran, Err(Stop::Transient));
+        queue_commit(&node, &group, r#"{"type": "remove", "identity": "x"}"#);
+        let (ran, again) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert_eq!(
+            (ran, again[0]["env"].clone()),
+            (Ok(Ran::Done), first[0]["env"].clone())
+        );
+    }
+
     /// A relay that refuses everything gets a limited number of commits out
     /// of the runtime in one epoch. What a human asks for always goes.
     #[tokio::test]
@@ -2113,6 +2219,10 @@ mod tests {
             .unwrap();
         let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
         assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        write(
+            &node,
+            &format!("UPDATE outbox SET state = 'done' WHERE seq = {seq}"),
+        );
         // A new epoch counts from the start.
         let rng = agentconnect_core::Rng::for_test("node/a second peer");
         let second = agentconnect_core::Identity::generate(&rng).unwrap();

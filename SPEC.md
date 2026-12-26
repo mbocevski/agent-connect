@@ -161,6 +161,9 @@ what it does not protect against.
   Update, but for at most 600 s in total (§11.3). An instance that is leaving
   after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
   triggers none.
+  - An Update gives way to a change that a human asked for, and to a leave:
+    while one waits, the instance SHOULD start none, and drop one that is
+    built and certainly not sent. One that may have been sent goes on (§8.3).
 
 ### 3.2 Extension codepoints
 
@@ -1618,7 +1621,8 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
     replaces it: merging that one discards the pending commit, and the daemon
     builds its change again if it is still needed.
   - The instance MAY discard it to commit another change in the same epoch,
-    or to leave. It gives up the refused commit with that: if the group did
+    or to leave, once it has read its queue, where the commit's own copy may
+    be. It gives up the refused commit with that: if the group did
     get it, the instance is out of sync. A daemon MUST limit how often it
     does so for changes of its own, since a relay could otherwise have it
     build commits without end. The reference daemon does it three times an
