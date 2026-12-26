@@ -143,6 +143,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             tracing::warn!(error = kind, "abandon_unregistered_failed");
         }
+        // Last: nothing waits for its answer.
+        self.ask_relay_time().await;
     }
 
     /// Check the pending joins at the relay ([`check_joins`]), and set when
@@ -264,6 +266,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             // Told first: a count that is saved ends what there is to tell.
             self.tell_unusable();
             self.count_running();
+            self.ask_relay_time().await;
         }
     }
 
@@ -276,6 +279,30 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Some(databases) = self.databases() {
             self.count_running_in(databases.store());
         }
+    }
+
+    /// While the clock isn't believed, ask the relay for its own; if the two
+    /// agree, the clock is believed and what is due is deleted ([`trusted`]).
+    async fn ask_relay_time(&self) {
+        let waits = || super::lock(&self.housekeeping.counted).is_some_and(|c| c.trusted.waits());
+        if !waits() || !self.link_connected() {
+            return;
+        }
+        let Some(relay) = self.rest.time().await else {
+            return;
+        };
+        {
+            let mut counted = super::lock(&self.housekeeping.counted);
+            let now = self.now_secs();
+            let agrees = relay.abs_diff(now) <= trusted::AGREES_SECS;
+            tracing::info!(agrees, "relay_time");
+            let Some(counted) = counted.as_mut().filter(|_| agrees) else {
+                return;
+            };
+            // Stored by the next count, as the end of a wait.
+            counted.trusted = Trusted::clock(now);
+        }
+        self.housekeep().await;
     }
 
     /// The time that retention deletes by: the clock's, unless that has just
@@ -320,7 +347,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 None => trusted::load(&*tx)?.map(|t| (t, t)),
             };
             let Some((before, saved)) = stored else {
-                let trusted = Trusted::clock(now);
+                let trusted = Trusted::unknown(now);
                 trusted::save(tx, trusted)?;
                 return Ok((trusted, trusted));
             };
@@ -690,6 +717,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
     /// At most once a minute (`SafetyPolicy.purge`).
     fn purge_safety(&self) -> Result<(), Failure> {
         let now = self.0.now_secs();
+        // Also what "a minute ago" is measured by: a wait that ends is due.
+        let kept_from = self.0.retention_now();
         let days = self.0.kept.audit_retention_days;
         // The counters' lock is never held across a store transaction: a
         // message's transaction takes it inside its own (store, then lock).
@@ -699,7 +728,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
         let counters = self.0.violations();
         let groups = {
             let mut held = counters.lock().unwrap_or_else(PoisonError::into_inner);
-            if !held.purge_due(now) {
+            if !held.purge_due(kept_from) {
                 return Ok(());
             }
             held.groups()
@@ -717,7 +746,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
             .prune(now, &|group| {
                 windows.get(group).copied().unwrap_or(DEFAULT_WINDOW)
             });
-        violations::purge_stored(self.0.retention_now(), days, self)
+        violations::purge_stored(kept_from, days, self)
     }
 
     /// At most once a minute (`_trim_tables`).

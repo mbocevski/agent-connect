@@ -2575,3 +2575,25 @@ async fn a_stuck_write_holds_up_neither_a_kick_nor_a_stop() {
     // The connection is let go: its end of the channel closes.
     assert_eq!(second.from_runtime.recv().await, None);
 }
+
+#[test]
+fn http_dates_are_read() {
+    for (date, secs) in [
+        ("Sun, 06 Nov 1994 08:49:37 GMT", Some(784_111_777)),
+        ("Thu, 01 Jan 1970 00:00:00 GMT", Some(0)),
+        ("Tue, 29 Feb 2000 23:59:59 GMT", Some(951_868_799)),
+        ("Wed, 01 Mar 2000 00:00:00 GMT", Some(951_868_800)),
+        ("Sat, 26 Dec 2026 12:00:00 GMT", Some(1_798_286_400)),
+        ("Sun, 06 Nov 1994 08:49:37 UTC", None),
+        ("Sun, 06 Nov 1994 24:49:37 GMT", None),
+        ("Sun, 06 Nov 1994 08:49 GMT", None),
+        ("Sun, +6 Nov 1994 08:49:37 GMT", None),
+        ("Sun, 6 Nov 1994 08:49:37 GMT", None),
+        ("Sun, 06 nov 1994 08:49:37 GMT", None),
+        ("Sunday, 06-Nov-94 08:49:37 GMT", None),
+        ("784111777", None),
+        ("", None),
+    ] {
+        assert_eq!(super::http_date(date), secs, "{date}");
+    }
+}

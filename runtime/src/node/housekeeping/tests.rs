@@ -1667,6 +1667,7 @@ async fn a_clock_that_jumps_ahead_deletes_no_history() {
     for ahead in [31 * 86_400, 40 * 365 * 86_400] {
         let w = world();
         let now = w.node.now_secs();
+        w.node.believe_clock();
         history(&w, now - 10);
         w.node.housekeep().await;
         w.jump(now + ahead);
@@ -1685,7 +1686,7 @@ async fn a_clock_that_jumps_ahead_deletes_no_history() {
 async fn a_clock_that_was_behind_deletes_no_history_at_once() {
     let w = world();
     let now = w.node.now_secs();
-    w.jump(now - 1_000_000_000);
+    w.at(now - 1_000_000_000);
     w.node.housekeep().await;
     history(&w, now - 1_000_000_000);
     w.jump(now);
@@ -1700,7 +1701,7 @@ async fn a_clock_that_was_behind_deletes_no_history_at_once() {
 async fn after_a_day_of_running_retention_goes_by_the_clock() {
     let (dir, node, timer, _relay) = online(true).await;
     let now = node.now_secs();
-
+    node.believe_clock();
     node.housekeep().await;
     node.timer
         .set_clock(UNIX_EPOCH + START + Duration::from_hours(24 * 400) + Duration::from_secs(5));
@@ -1718,4 +1719,89 @@ async fn after_a_day_of_running_retention_goes_by_the_clock() {
     assert_eq!(node.retention_now(), node.now_secs());
     node.stop().await;
     drop(dir);
+}
+
+/// The relay's clock ends the wait if it agrees with ours, at the first start
+/// too, and what is due is deleted at once. One that says something else, or
+/// nothing, leaves the wait as it is, and a clock that is believed asks nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
+    // START, 2025-01-01, in the forms the relay could send, and whether it ends.
+    for (date, ends) in [
+        (Some("Wed, 01 Jan 2025 00:00:00 GMT"), true),
+        (Some("Wed, 01 Jan 2025 01:00:00 GMT"), true),
+        (Some("Tue, 31 Dec 2024 23:00:00 GMT"), true),
+        (Some("Wed, 01 Jan 2025 01:00:01 GMT"), false),
+        (Some("Tue, 31 Dec 2024 22:59:59 GMT"), false),
+        (Some("Thu, 01 Jan 2026 00:00:00 GMT"), false),
+        (Some("now"), false),
+        (None, false),
+    ] {
+        let clock = Arc::new(FakeClock::new(START));
+        let (transport, mut incoming) = MemoryTransport::new(move |_| {
+            Ok(crate::platform::HttpResponse {
+                status: 400,
+                headers: date
+                    .map(|d| ("date".into(), d.into()))
+                    .into_iter()
+                    .collect(),
+                body: Vec::new(),
+            })
+        });
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let transport = Arc::new(transport.with_pings());
+        let (_dir, node, group) = node_with(clock, timer, Arc::clone(&transport));
+        let now = node.now_secs();
+        node.tx(|tx| {
+            tx.execute(
+                "INSERT INTO transcript (group_id, at, direction, sender, msg_id, kind, inner) \
+                 VALUES (?, ?, 'in', 's', 'old', 'text', '{}')",
+                &[SqlValue::Text(group), SqlValue::Integer(now - 40 * 86_400)],
+            )
+        })
+        .unwrap();
+        let old = || {
+            node.tx(|tx| tx.query("SELECT 1 FROM transcript WHERE msg_id = 'old'", &[]))
+                .unwrap()
+                .len()
+        };
+        let asked = || transport.requests().len();
+        // Not connected: nobody to ask.
+        node.on_connected().await;
+        assert_eq!((old(), asked()), (1, 0), "{date:?}");
+        let _peer = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+        node.on_connected().await;
+        assert_eq!((old(), asked()), (usize::from(!ends), 1), "{date:?}");
+        assert_eq!(node.retention_now(), if ends { now } else { 0 }, "{date:?}");
+        // As after a kill: only the store is left of it.
+        *crate::node::lock(&node.housekeeping.counted) = None;
+        node.on_connected().await;
+        assert_eq!(asked(), if ends { 1 } else { 2 }, "{date:?}");
+        node.stop().await;
+    }
+}
+
+/// A jump while connected is asked about by the hourly count.
+#[tokio::test(flavor = "current_thread")]
+async fn a_jump_while_connected_is_asked_about() {
+    let clock = Arc::new(FakeClock::new(START));
+    let (transport, mut incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let transport = Arc::new(transport.with_pings());
+    let (_dir, node, _group) = node_with(clock, Arc::clone(&timer), Arc::clone(&transport));
+    let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+    node.believe_clock();
+    {
+        let mut worker = std::pin::pin!(node.online_worker());
+        assert!(runs(worker.as_mut()));
+        idle(&timer, &mut relay, 3600).await;
+        assert!(runs(worker.as_mut()));
+        assert_eq!(transport.requests().len(), 0);
+        timer.set_clock(UNIX_EPOCH + START + Duration::from_hours(24 * 400));
+        timer.advance(Duration::ZERO);
+        assert!(runs(worker.as_mut()));
+        assert_eq!(transport.requests().len(), 1);
+    }
+    node.stop().await;
 }

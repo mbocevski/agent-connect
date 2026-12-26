@@ -4,8 +4,13 @@
 //! that has gone ahead by more than the runtime has been running isn't
 //! believed at once: until the runtime has run for [`WAIT_SECS`] since, the
 //! time is the one from before, plus what has run. A long time switched off
-//! looks the same, and then what is old is only deleted that much later. The
-//! limits by number and size need no time and go on.
+//! looks the same, and so does the first start; then what is old is only deleted
+//! that much later. The limits by number and size need no time and go on.
+//!
+//! The relay can end the wait, as a second witness: if its clock agrees with
+//! ours ([`AGREES_SECS`]), ours is believed. It can do no more than that. It
+//! never sets the time, so a relay that lies can only confirm a clock that is
+//! wrong already, or leave the wait as it is.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +22,8 @@ use crate::platform::{StorageError, Tx};
 pub const STEP_SECS: i64 = 86_400;
 /// How long the runtime has to run before it believes one that went further.
 pub const WAIT_SECS: i64 = 86_400;
+/// How far the relay's clock may be from ours and still confirm it.
+pub const AGREES_SECS: u64 = 3600;
 /// How old what is stored gets, at most, while the runtime runs.
 const SAVE_EVERY_SECS: i64 = 3600;
 
@@ -42,6 +49,23 @@ impl Trusted {
             clock: now,
             wait: 0,
         }
+    }
+
+    /// Before anything is known to compare the clock with: it waits, and by age
+    /// nothing is deleted.
+    #[must_use]
+    pub const fn unknown(now: i64) -> Self {
+        Self {
+            at: 0,
+            clock: now,
+            wait: WAIT_SECS,
+        }
+    }
+
+    /// Whether the clock isn't believed yet.
+    #[must_use]
+    pub const fn waits(self) -> bool {
+        self.wait > 0
     }
 
     /// With the clock at `now`, after the runtime has been running for `ran`
