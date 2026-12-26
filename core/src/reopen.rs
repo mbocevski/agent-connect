@@ -439,6 +439,79 @@ mod tests {
         assert!(wrong > 0);
     }
 
+    /// A page is damaged, the transaction that read it can't be undone, and the
+    /// database can't be opened again: what is still cached of it is never
+    /// given out. An unfinished step would look damaged, and be told as lost.
+    /// Once the file opens again, the steps are all there.
+    #[test]
+    fn a_connection_known_to_be_broken_gives_nothing_out() {
+        const PAGE: usize = 4096;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, k) = (dir.path().join("mls.sqlite3"), key("cached"));
+        let away = dir.path().join("away.sqlite3");
+        // Each long enough for pages of its own, with no zero byte.
+        let row = |n: usize| JournalRow {
+            scope: b"scope".to_vec(),
+            key: format!("m{n}"),
+            group_id: b"g".to_vec(),
+            hash: "h".into(),
+            at: 1,
+            result: Some(vec![b'r'; 3000 * n]),
+            context: Some(vec![b'c'; 2500 * n]),
+        };
+        let steps = |store: &SqliteStore| -> Result<Vec<_>> {
+            let rows = store.journal_pending()?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.key, r.result, r.context))
+                .collect())
+        };
+        let store = SqliteStore::open(&path, &k).unwrap();
+        for n in 1..=3 {
+            store.journal_put(&row(n)).unwrap();
+        }
+        let whole = steps(&store).unwrap();
+        assert_eq!(whole.len(), 3);
+        drop(store);
+        let bytes = std::fs::read(&path).unwrap();
+        let (mut known, mut unknown, mut refused) = (0, 0, 0);
+        let cases = (1..bytes.len() / PAGE).flat_map(|page| [(page, true), (page, false)]);
+        for (page, noticed) in cases {
+            std::fs::write(&path, &bytes).unwrap();
+            let mut store = SqliteStore::open(&path, &k).unwrap();
+            let faults = store.faults().unwrap().clone();
+            drop_cached(&store);
+            let at = (page * PAGE + 100) as u64;
+            store.begin().unwrap();
+            overwrite(&path, at, &[0x5a; 64]);
+            let _ = steps(&store);
+            if noticed {
+                let _ = store.put_record(b"k", Some(&[b'v'; 9000]));
+            }
+            faults.fail(crate::provider::UNDO, rusqlite::ffi::SQLITE_IOERR);
+            store.rollback().unwrap_err();
+            std::fs::rename(&path, &away).unwrap();
+            let broken = faults.broken();
+            assert_eq!(store.reopen_if_broken().is_err(), broken, "page {page}");
+            match steps(&store) {
+                Ok(read) if read == whole => (),
+                Ok(_) if broken => known += 1,
+                Ok(_) => unknown += 1,
+                Err(_) => refused += 1,
+            }
+
+            faults.heal();
+            std::fs::rename(&away, &path).unwrap();
+            overwrite(&path, at, &bytes[page * PAGE + 100..page * PAGE + 164]);
+            if broken {
+                assert_eq!(store.reopen_if_broken(), Ok(true), "page {page}");
+                assert_eq!(steps(&store).unwrap(), whole, "page {page}");
+            }
+        }
+        assert_eq!((known, unknown), (0, 0), "read wrong; {refused} refused");
+        assert!(refused > 0);
+    }
+
     /// Whatever page is damaged, or lost and read as zeros: each read of the
     /// store's own gives what was written, or an error that counts as an
     /// outage. In a transaction, the error may come only at its end, before

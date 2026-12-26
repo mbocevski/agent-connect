@@ -171,6 +171,9 @@ pub(crate) mod sealed {
         /// database that can be opened again.
         #[cfg_attr(not(unix), allow(dead_code))]
         pub(crate) checks: bool,
+        /// How many transactions are open, one inside the other. After an undo
+        /// that failed there is none, though the connection still has one.
+        pub(crate) depth: std::cell::Cell<usize>,
     }
 
     /// The OpenMLS storage behind a [`super::Store`], plus `core`'s own
@@ -754,8 +757,6 @@ pub struct SqliteStore {
     /// changes the schema, and a transaction with an inner rollback mustn't
     /// read it.
     group_tables: Vec<String>,
-    /// How many transactions are open, one inside the other.
-    depth: std::cell::Cell<usize>,
     /// An inner one couldn't be rolled back: the outermost won't commit.
     undo_all: std::cell::Cell<bool>,
     /// `total_changes` when the outermost transaction began.
@@ -833,14 +834,25 @@ impl SqliteMls {
         out
     }
 
-    /// Fails if the connection has broken without a call having said so.
-    /// Nothing is looked at in a transaction, or if it is known.
+    /// Fails if the connection has broken, whether a call has said so or not.
+    /// Nothing is looked at in a transaction.
     #[cfg_attr(not(unix), allow(clippy::unused_self, clippy::unnecessary_wraps))]
     fn check(&self) -> rusqlite::Result<()> {
         #[cfg(unix)]
-        if self.checks && !self.faults.broken() && self.conn.is_autocommit() && !self.conn.is_busy()
-        {
-            crate::reopen::check(&self.conn, &self.faults)?;
+        if self.checks && self.depth.get() == 0 {
+            if self.faults.broken() {
+                // What is cached of a damaged page may be read without an
+                // error, until the database is opened again.
+                self.faults.unusable(None);
+                let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+                let why = "the connection has broken".to_owned();
+                return Err(rusqlite::Error::SqliteFailure(code, Some(why)));
+            }
+            // Also in a transaction that couldn't be undone: nothing else looks
+            // at what is read in that.
+            if !self.conn.is_busy() {
+                crate::reopen::check(&self.conn, &self.faults)?;
+            }
         }
         Ok(())
     }
@@ -1968,9 +1980,9 @@ impl SqliteStore {
                 conn,
                 faults: StoreFaults::default(),
                 checks: false,
+                depth: std::cell::Cell::new(0),
             },
             group_tables,
-            depth: std::cell::Cell::new(0),
             undo_all: std::cell::Cell::new(false),
             rolled_back: std::cell::Cell::new(false),
             changes: std::cell::Cell::new(0),
@@ -1991,7 +2003,7 @@ impl SqliteStore {
         let Some(reopen) = self.reopen.as_ref().filter(|_| self.mls.faults.broken()) else {
             return Ok(false);
         };
-        if self.depth.get() > 0 {
+        if self.mls.depth.get() > 0 {
             return Err(Error::Internal("reopened in a transaction"));
         }
         reopen.replace(&mut self.mls.conn, &self.mls.faults)?;
@@ -2119,7 +2131,7 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn begin(&self) -> Result<()> {
-        if self.depth.get() == 0 {
+        if self.mls.depth.get() == 0 {
             if self.mls.faults.ended() {
                 return Err(Error::OutcomeUnknown);
             }
@@ -2131,12 +2143,12 @@ impl sealed::Backend for SqliteStore {
         self.conn()
             .execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))
             .map_err(|e| self.failed(e))?;
-        self.depth.set(self.depth.get() + 1);
+        self.mls.depth.set(self.mls.depth.get() + 1);
         Ok(())
     }
 
     fn commit(&self) -> Result<()> {
-        if self.depth.get() == 1 && self.undo_all.get() {
+        if self.mls.depth.get() == 1 && self.undo_all.get() {
             return Err(storage("a step in the transaction couldn't be undone"));
         }
         let release = || self.conn().execute_batch(&format!("RELEASE {SAVEPOINT}"));
@@ -2146,7 +2158,7 @@ impl sealed::Backend for SqliteStore {
         // damaged.
         #[cfg(unix)]
         let look_first = changed && !self.rolled_back.get();
-        if self.depth.get() == 1 {
+        if self.mls.depth.get() == 1 {
             #[cfg(unix)]
             if self.reopen.is_some() && look_first {
                 crate::reopen::check(self.conn(), &self.mls.faults).map_err(storage)?;
@@ -2168,23 +2180,23 @@ impl sealed::Backend for SqliteStore {
         } else {
             release().map_err(|e| self.failed(e))?;
         }
-        self.depth.set(self.depth.get().saturating_sub(1));
+        self.mls.depth.set(self.mls.depth.get().saturating_sub(1));
         // Committed, whatever becomes of the cache: a failure here isn't the
         // commit's, and the next transaction's end tries again.
         let _ = self.drop_rolled_back_pages();
         // One that only read says what it read, which may be wrong. One that
         // changed something was looked at above, while it could be undone.
-        if self.depth.get() == 0 && !changed {
+        if self.mls.depth.get() == 0 && !changed {
             self.mls.check().map_err(storage)?;
         }
         Ok(())
     }
 
     fn rollback(&self) -> Result<()> {
-        let Some(outer) = self.depth.get().checked_sub(1) else {
+        let Some(outer) = self.mls.depth.get().checked_sub(1) else {
             return Err(Error::Internal("rollback without a transaction"));
         };
-        self.depth.set(outer);
+        self.mls.depth.set(outer);
         self.rolled_back.set(true);
         let undone = self
             .mls

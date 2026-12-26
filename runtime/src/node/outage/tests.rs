@@ -1154,3 +1154,98 @@ fn a_replayed_long_message_outlasts_each_damaged_page_of_the_core(
     outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
 }
 shared_out!(a_replayed_long_message_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed by 3);
+
+/// A page of a journalled message is damaged, a transaction can't be undone,
+/// and the database can't be opened again, all at once. What is cached of the
+/// page doesn't pass for the entry, which would be told as lost: it waits,
+/// and is finished once the file is right again.
+#[test]
+fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again() {
+    use std::os::unix::fs::FileExt as _;
+
+    const PAGE: usize = 4096;
+    let mut w = world();
+    let frame = w.long_message("m-1");
+    let points = w.node.failpoints_for_tests();
+    let fails = crate::platform::Action::Error;
+    points.arm("receive.after_core", fails, 100).unwrap();
+    w.take(&frame);
+    // Closed, so that the files are whole. Each case starts from them.
+    let World {
+        dir,
+        clock,
+        timer,
+        node,
+        ann,
+        cat,
+    } = w;
+    drop(node);
+    let files = ["mls.sqlite3", "daemon.sqlite3"].map(|name| {
+        let path = dir.path().join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let (path, bytes) = &files[0];
+    let away = dir.path().join("away.sqlite3");
+    let mut peers = (dir, ann, cat);
+    let mut stuck = 0;
+    for page in 1..bytes.len() / PAGE {
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let right = &bytes[page * PAGE..(page + 1) * PAGE];
+        let put = |bytes: &[u8]| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.write_all_at(bytes, (page * PAGE) as u64).unwrap();
+        };
+        let mut wrong = right.to_vec();
+        wrong[100..164].fill(0x5a);
+        put(&wrong);
+        let opened = open_at(peers.0.path(), Arc::clone(&clock), Arc::clone(&timer));
+        let Ok(node) = opened else {
+            continue; // read at the start: it says so there
+        };
+        let (dir, ann, cat) = peers;
+        let w = World {
+            dir,
+            clock: Arc::clone(&clock),
+            timer: Arc::clone(&timer),
+            node: Arc::new(node),
+            ann,
+            cat,
+        };
+        let replay = || {
+            let mut replay = Box::pin(w.node.replay());
+            let mut context = Context::from_waker(Waker::noop());
+            while replay.as_mut().poll(&mut context).is_pending() {
+                w.timer.advance(Duration::from_secs(20));
+            }
+        };
+        let databases = w.node.databases().unwrap();
+        let faults = databases.core_faults().clone();
+        faults.fail(UNDO, IOERR);
+        std::fs::rename(path, &away).unwrap();
+        let core = databases.client().lock().unwrap();
+        // There is no such entry, so its transaction ends with an undo.
+        let _ = core.journal_consume(None, "none");
+        drop(core);
+        for _ in 0..3 {
+            replay();
+        }
+        let at = format!("page {page}");
+        let lost = "SELECT 1 FROM events WHERE type = 'message_failed'";
+        assert_eq!(w.rows(lost).len(), 0, "{at}: told as lost");
+        stuck += usize::from(faults.broken());
+
+        w.heal();
+        std::fs::rename(&away, path).unwrap();
+        put(right);
+        w.clock.advance(Duration::from_mins(5));
+        replay();
+        take_with(&w, &frame, &|| ());
+        assert!(w.node.acks_sent() > 0, "{at}");
+        handled_once(&w, &at);
+        peers = (w.dir, w.ann, w.cat);
+    }
+    assert!(stuck > 0, "no database stayed broken");
+}
