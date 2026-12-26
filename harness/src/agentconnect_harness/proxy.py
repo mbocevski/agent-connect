@@ -64,6 +64,8 @@ class RelayProxy:
         self.forked: list[Frame] = []  # the daemon's commits withheld by fork_own_commits
         self._forged: list[Frame] = []  # replies forged to the daemon
         self._sessions: set[_Session] = set()
+        #: Each connection's request: its ``path`` and ``headers``.
+        self.handshakes: list[Frame] = []
         #: The daemon's pings, each answered as it is counted.
         self.pings = 0
         self._gone = asyncio.Event()
@@ -365,6 +367,9 @@ class RelayProxy:
         if self.partitioned:
             await client.close()
             return
+        if client.request is not None:
+            headers = [f"{k}: {v}" for k, v in client.request.headers.raw_items()]
+            self.handshakes.append({"path": client.request.path, "headers": headers})
         session = _Session(client)
         self._sessions.add(session)
         try:
@@ -443,14 +448,14 @@ class RefusingRest:
         writer.close()
 
 
-class UnrevokableRest:
-    """The relay's REST side as it is, but for revoking invites: while
-    ``down``, that gets no answer (``Cluster.rest_url``)."""
+class RestProxy:
+    """The relay's REST side as it is, keeping what it is asked
+    (``Cluster.rest_url``)."""
 
     def __init__(self, port: int) -> None:
-        self.down = True
-        #: The invites it was asked to revoke.
-        self.revokes: list[str] = []
+        #: Each request: its ``method``, its ``path``, its ``headers`` (whole
+        #: lines) and its ``body``, as text.
+        self.requests: list[Frame] = []
         self._relay_port = port
         self._port = 0
         self._server: asyncio.Server | None = None
@@ -466,6 +471,10 @@ class UnrevokableRest:
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
+
+    def _answers(self, method: str, path: str) -> bool:
+        """Whether this request reaches the relay; without, no answer comes."""
+        return bool(method and path)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """One request a connection: the relay closes it after its answer."""
@@ -485,10 +494,10 @@ class UnrevokableRest:
             )
             body = await reader.readexactly(int(length))
             method, path = lines[0].split()[:2]
-            revoke = method == "DELETE" and path.startswith("/v0/invites/")
-            if revoke:
-                self.revokes.append(path.removeprefix("/v0/invites/"))
-            if not (self.down and revoke):
+            self.requests.append(
+                {"method": method, "path": path, "headers": lines[1:], "body": body.decode()}
+            )
+            if self._answers(method, path):
                 answer, relay = await asyncio.open_connection("127.0.0.1", self._relay_port)
                 relay.write(
                     "\r\n".join([*lines, "Connection: close", "", ""]).encode("latin-1") + body
@@ -498,3 +507,21 @@ class UnrevokableRest:
         for w in (relay, writer):
             if w is not None:
                 w.close()
+
+
+class UnrevokableRest(RestProxy):
+    """The relay's REST side as it is, but for revoking invites: while
+    ``down``, that gets no answer."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__(port)
+        self.down = True
+        #: The invites it was asked to revoke.
+        self.revokes: list[str] = []
+
+    @override
+    def _answers(self, method: str, path: str) -> bool:
+        revoke = method == "DELETE" and path.startswith("/v0/invites/")
+        if revoke:
+            self.revokes.append(path.removeprefix("/v0/invites/"))
+        return not (self.down and revoke)

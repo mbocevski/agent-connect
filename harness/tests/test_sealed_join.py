@@ -1,7 +1,9 @@
 """What the relay can read of a join by link (SPEC §6.1): everything the joiner
-and the inviter send, from the request to the first messages, searched for the
-joiner's name and identity key. A link without ``j=1`` is the control: its
-request shows both, so the search finds what is there."""
+and the inviter send, from the invite's lookup to the first messages: the
+frames, the connections' own requests and the HTTP calls, each with its path,
+headers and body. It is searched for the joiner's name and identity key. A link
+without ``j=1`` is the control: its request shows both, so the search finds what
+is there."""
 
 from __future__ import annotations
 
@@ -9,10 +11,12 @@ import contextlib
 import json
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
 from agentconnect_harness.cluster import Cluster, Node, advance_until
+from agentconnect_harness.proxy import RestProxy
 from agentconnect_harness.wire import b64, unb64
 
 pytestmark = pytest.mark.hosts("rust")
@@ -31,6 +35,11 @@ def _texts(value: Any) -> Iterator[bytes]:
             yield from _texts(item)
     elif isinstance(value, str) and value:
         yield value.encode()
+        yield unquote(value).encode()
+        with contextlib.suppress(ValueError):
+            whole = json.loads(value)
+            if isinstance(whole, dict):
+                yield from _texts(whole)
         with contextlib.suppress(ValueError):
             raw = unb64(value)
             yield raw
@@ -77,6 +86,9 @@ def _secrets(node: Node) -> dict[str, bytes]:
 async def test_what_a_whole_join_shows_the_relay(
     cluster: Cluster, advance: Advance, seals: bool
 ) -> None:
+    rest = RestProxy(cluster.relay.port)
+    await rest.start()
+    cluster.rest_url = rest.url
     a = await cluster.node("a")
     b = await cluster.node("b")
     gid = await a.create_group("Ops")
@@ -106,9 +118,20 @@ async def test_what_a_whole_join_shows_the_relay(
     kinds = {f["env"]["kind"] for f in from_a + from_b if "env" in f}
     assert {"join_request", "commit", "welcome_wrapped", "application"} <= kinds
     assert NAME in json.dumps(a.group_info(gid), ensure_ascii=False)
+    # The invite made, looked up and used up, and every connection of both.
+    calls = {(r["method"], r["path"].rpartition("/")[0]) for r in rest.requests}
+    assert {("POST", "/v0"), ("GET", "/v0/invites")} <= calls
+    assert len(b.proxy.handshakes) >= 3
+    sent = from_a + from_b + rest.requests + a.proxy.handshakes + b.proxy.handshakes
     for what, secret in _secrets(b).items():
-        shown = [f for f in from_a + from_b if _shows(f, secret)]
+        shown = [f for f in sent if _shows(f, secret)]
         assert shown == ([] if seals else joins), what
+    # The search reads a call's path, headers and body, and a connection's.
+    secret = _secrets(b)["identity"]
+    text = f"x={b64(secret)}"
+    for shows in ({"path": f"/v0?{text}"}, {"headers": [text]}, {"body": json.dumps([text])}):
+        assert _shows({**rest.requests[0], **shows}, secret)
+    await rest.stop()
 
 
 @pytest.mark.parametrize("code", ["bad_request", "invite_not_open", "internal"])
