@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+from base64 import b64encode, urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import pytest
 
@@ -49,10 +50,12 @@ def _texts(value: Any) -> Iterator[bytes]:
 
 
 def _shows(value: Any, secret: bytes) -> bool:
-    """Whether ``value`` shows ``secret``: as it is, or as base64url at any
-    offset."""
-    parts = [secret[skip:] for skip in range(3)]
-    needles = [secret, *(b64(p[: len(p) // 3 * 3]).encode() for p in parts)]
+    """Whether ``value`` shows ``secret``: as it is, as hex, or as base64 of
+    either alphabet at any offset."""
+    needles = [secret, secret.hex().encode(), secret.hex().upper().encode()]
+    for skip in range(3):
+        part = secret[skip:][: (len(secret) - skip) // 3 * 3]
+        needles += [b64encode(part), urlsafe_b64encode(part)]
     return any(needle in text for text in _texts(value) for needle in needles)
 
 
@@ -126,11 +129,13 @@ async def test_what_a_whole_join_shows_the_relay(
     for what, secret in _secrets(b).items():
         shown = [f for f in sent if _shows(f, secret)]
         assert shown == ([] if seals else joins), what
-    # The search reads a call's path, headers and body, and a connection's.
+    # The search reads a call's path, headers and body, in each encoding.
     secret = _secrets(b)["identity"]
-    text = f"x={b64(secret)}"
-    for shows in ({"path": f"/v0?{text}"}, {"headers": [text]}, {"body": json.dumps([text])}):
-        assert _shows({**rest.requests[0], **shows}, secret)
+    plain = b64encode(b"x" + secret).decode()
+    for text in (b64(secret), plain, secret.hex(), secret.hex().upper()):
+        for shows in ({"path": f"/v0?x={quote(text, safe='')}"}, {"headers": [text]}):
+            assert _shows({**rest.requests[0], **shows}, secret)
+        assert _shows({**rest.requests[0], "body": json.dumps({"x": [text]})}, secret)
     await rest.stop()
 
 
