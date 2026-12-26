@@ -66,6 +66,8 @@ def notice(event: Mapping[str, Any]) -> list[str]:
             lines = _removal(data)
         case "member_silent":
             lines = _silent(event, data)
+        case "succession_vote_void":
+            lines = _void(event, data)
         case kind:
             lines = _unanswered(kind, data)
     return lines
@@ -96,6 +98,17 @@ def _silent(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
         "offline, the relay may hold back what it sends, or its software may not have taken",
         "the group up. Ask whoever runs it: if the group isn't there, remove that instance",
         f"(`agentconnect remove {group} {whom} --instance {instance}`) and send a new invite.",
+    ]
+
+
+def _void(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
+    group, whom = clean(event.get("group_id")), clean(data.get("new_owner"))
+    return [
+        f"Your vote for {whom} as the new owner no longer counts: the owner's software",
+        "has made a change to the group, which ends every vote. It may have done so by",
+        "itself. If the owner's device is lost all the same, and you are still an admin",
+        "and succession is still on, vote again:",
+        f"`agentconnect group succession vote {group} --new {whom}`.",
     ]
 
 

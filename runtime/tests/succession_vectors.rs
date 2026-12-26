@@ -119,6 +119,9 @@ struct Replay {
     instance: String,
     now: Mutex<i64>,
     calls: Mutex<VecDeque<Value>>,
+    /// The votes whose voter was told that they no longer count, which the
+    /// Python never told: by the step they ended in.
+    voided: Mutex<Vec<Value>>,
 }
 
 impl Replay {
@@ -189,6 +192,10 @@ impl SuccessionHost for Replay {
         cause: &str,
         data: &Json,
     ) -> Result<Option<Json>, StorageError> {
+        if kind == succession::VOID {
+            self.voided.lock().unwrap().push(Value::from(data));
+            return Ok(None);
+        }
         let event = self.call("told", json!([group_id, kind, cause, Value::from(data)]));
         Ok((!event.is_null()).then(|| Json::from(&event)))
     }
@@ -416,10 +423,12 @@ fn the_succession_is_the_pythons_step_by_step() {
         instance: v["instance"].as_str().unwrap().to_owned(),
         now: Mutex::new(v["start"].as_i64().unwrap()),
         calls: Mutex::new(VecDeque::new()),
+        voided: Mutex::new(Vec::new()),
     };
     let token = b64(&Rng::for_test("succession/human").array::<32>().unwrap());
     let human = HumanDigest::for_tests(&token).admit(&token).unwrap();
     let mut s = Succession::new();
+    let (mut told, mut later, mut rounds) = (Vec::new(), Vec::new(), json!({}));
     let steps = v["steps"].as_array().unwrap();
     assert!(steps.len() > 200);
     for (i, st) in steps.iter().enumerate() {
@@ -441,17 +450,48 @@ fn the_succession_is_the_pythons_step_by_step() {
             (Err(Failed::Other(_)), Some(e)) if e != "ApiError" && e != "DaemonError" => {}
             (got, want) => panic!("step {i}: {got:?}, the Python: {want:?}: {st}"),
         }
+        for vote in host.voided.lock().unwrap().drain(..) {
+            let previous = st["args"][1]["previous_policy"].as_str().unwrap();
+            let previous: Value = serde_json::from_str(previous).unwrap();
+            assert_eq!(vote["old_owner"], previous["owner"]);
+            told.push(i);
+        }
         let left: Vec<Value> = host.calls.lock().unwrap().drain(..).collect();
         assert!(
             left.is_empty(),
             "step {i}: calls the Rust didn't make: {left:?}"
         );
-        let rows = host.store.transaction(|tx| Ok(tables(tx))).unwrap();
+        if st["op"] == "world" {
+            rounds = st["args"][1].clone();
+        }
+        let mut rows = host.store.transaction(|tx| Ok(tables(tx))).unwrap();
+        if digest(&rows) != st["digest"] {
+            // This identity's votes whose round ended go once the commit's
+            // follow-up told the human, not at the next look as the Python's.
+            for (group, policy) in rounds.as_object().unwrap() {
+                let ended = [
+                    SqlValue::Text(group.clone()),
+                    SqlValue::Text(host.me.clone()),
+                    SqlValue::Integer(policy["succession_round"].as_i64().unwrap_or(0)),
+                ];
+                let sql = "DELETE FROM succession_votes \
+                           WHERE group_id = ? AND voter = ? AND round < ?";
+                host.store
+                    .transaction(|tx| tx.execute(sql, &ended))
+                    .unwrap();
+            }
+            rows = host.store.transaction(|tx| Ok(tables(tx))).unwrap();
+            later.push(i);
+        }
         assert_eq!(digest(&rows), st["digest"], "step {i}: the tables' digest");
         if let Some(expected) = st.get("tables") {
             assert_eq!(&rows, expected, "step {i}: tables");
         }
     }
+    // The owner's commit, and the owner's that hands the group over. Not the
+    // successions, nor the round that a new world begins without a commit.
+    assert_eq!(told, [161, 191]);
+    assert_eq!(later, [230]);
 }
 
 /// A clock before 1970 is an error, as the Python's binding raises on it:
@@ -470,6 +510,7 @@ fn a_clock_before_1970_is_an_error_not_an_unexpired_vote() {
         instance: v["instance"].as_str().unwrap().to_owned(),
         now: Mutex::new(v["start"].as_i64().unwrap()),
         calls: Mutex::new(VecDeque::new()),
+        voided: Mutex::new(Vec::new()),
     };
     let token = b64(&Rng::for_test("succession/human").array::<32>().unwrap());
     let human = HumanDigest::for_tests(&token).admit(&token).unwrap();

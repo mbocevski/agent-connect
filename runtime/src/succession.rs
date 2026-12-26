@@ -45,6 +45,9 @@ use crate::trust::canonical;
 
 /// The inner message kind.
 pub const KIND: &str = "control.succession_vote";
+/// The event that a vote of this identity's no longer counts, because the
+/// owner committed.
+pub const VOID: &str = "succession_vote_void";
 /// A vote this daemon signs is valid this long (the longest SPEC §7.3
 /// allows).
 #[allow(clippy::cast_possible_wrap)] // far below i64::MAX
@@ -520,6 +523,14 @@ fn kept(
         .transpose()
 }
 
+/// What names `vote` as the cause of an event.
+fn cause(group_id: &str, vote: &SuccessionVote) -> String {
+    format!(
+        "succession={group_id}/{}/{}/{}/{}",
+        vote.voter, vote.round, vote.seq, vote.issued_at
+    )
+}
+
 /// Store a checked vote (replacing the voter's earlier one about the same
 /// owner) and tell the human (`_keep`).
 fn keep(
@@ -545,10 +556,7 @@ fn keep(
             received_at: h.now(),
         },
     )?;
-    let cause = format!(
-        "succession={group_id}/{}/{}/{}/{}",
-        vote.voter, vote.round, vote.seq, vote.issued_at
-    );
+    let cause = cause(group_id, vote);
     let data = object(vec![
         ("voter", text(&vote.voter)),
         ("old_owner", text(&vote.old_owner)),
@@ -562,7 +570,8 @@ fn keep(
 
 /// The kept votes that still pass every check, with the clock: one whose
 /// round ended, whose voter withdrew or is no longer an admin, or that
-/// expired goes here (`valid_votes`).
+/// expired goes here (`valid_votes`). Only this identity's own whose round
+/// ended stays until [`after_commit`] has told its human.
 ///
 /// # Errors
 ///
@@ -573,10 +582,14 @@ pub fn valid_votes(
     group_id: &str,
 ) -> Result<Vec<VoteRow>, StorageError> {
     let group = gid(group_id)?;
-    let (raw, _) = policy(h, group_id)?;
+    let (raw, policy) = policy(h, group_id)?;
+    let round = round_of(&policy)?;
     let now = h.now();
     let mut out = Vec::new();
     for row in store::votes(tx, group_id)? {
+        if row.round < round && row.voter == h.me() {
+            continue; // `after_commit` says whose commit ended it
+        }
         if verify(&raw, &group, &row.vote, seconds(now)?).is_err() {
             store::delete(tx, group_id, &row.voter, &row.old_owner)?;
             continue;
@@ -942,6 +955,7 @@ pub fn after_commit(
 ) -> Result<(), StorageError> {
     let policy_text = |k: &str| summary.get(k).and_then(Value::as_str);
     let changed = summary.get("policy_changed").and_then(Value::as_bool) == Some(true);
+    let mut ended = None;
     if let (true, Some(previous), Some(now)) = (
         changed,
         policy_text("previous_policy"),
@@ -958,6 +972,7 @@ pub fn after_commit(
         let succeeded = old != new
             && old != committer
             && round_of(&policy)? == round_of(&previous)?.saturating_add(1);
+        ended = Some((round_of(&policy)?, succeeded));
         if succeeded {
             let mut voters: BTreeSet<String> = summary
                 .get("voters")
@@ -999,11 +1014,43 @@ pub fn after_commit(
         }
     }
     h.transaction(&mut |tx| {
+        if let Some((round, succeeded)) = ended {
+            end_own(h, tx, group_id, round, succeeded)?;
+        }
         valid_votes(h, tx, group_id)?;
         kv_delete(tx, &due_key(group_id))?;
         kv_delete(tx, &queued_key(group_id))?;
         kv_delete(tx, &failed_key(group_id))
     })
+}
+
+/// Forget this identity's votes from before `round`, and tell the human of
+/// each unless a succession ended it: an owner's commit did, and nobody else
+/// tells them that the vote no longer counts.
+fn end_own(
+    h: &dyn SuccessionHost,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    round: i64,
+    succeeded: bool,
+) -> Result<(), StorageError> {
+    let me = h.me();
+    for row in store::votes(tx, group_id)? {
+        if row.voter != me || row.round >= round {
+            continue;
+        }
+        if !succeeded {
+            let vote = SuccessionVote::from_json(&row.vote)
+                .map_err(|_| StorageError::Corrupt("succession_votes.vote".into()))?;
+            let data = object(vec![
+                ("old_owner", text(&row.old_owner)),
+                ("new_owner", text(&row.new_owner)),
+            ]);
+            h.told(tx, group_id, VOID, &cause(group_id, &vote), &data)?;
+        }
+        store::delete(tx, group_id, &me, &row.old_owner)?;
+    }
+    Ok(())
 }
 
 fn refuse(status: u16, message: &str) -> SuccessionError {

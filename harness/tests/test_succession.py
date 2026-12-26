@@ -217,6 +217,12 @@ async def test_the_owners_present_commit_voids_votes(cluster: Cluster) -> None:
     await converged([o, a, b, c], gid)
     assert kept(c, gid) == []
     assert policy(c, gid)["succession_round"] == 2  # on (1), then the present commit
+    # The voter's human hears of it, and nobody else does.
+    void = {"old_owner": o.me, "new_owner": c.me}
+    await a.wait(lambda: human(a, gid, "succession_vote_void") == [void])
+    assert agent(a, "succession_vote_void") == []
+    for x in (o, b, c):
+        assert human(x, gid, "succession_vote_void") == []
 
 
 async def test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected(
@@ -231,6 +237,7 @@ async def test_a_withdrawn_vote_is_void_and_a_commit_carrying_it_is_rejected(
     await converged([o, a, b, c], gid)
     assert policy(c, gid)["vote_seq"] == {a.me: 1}
     assert kept(c, gid) == []
+    assert human(a, gid, "succession_vote_void") == []
     # b's vote alone is no quorum, so nothing commits.
     await b.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])

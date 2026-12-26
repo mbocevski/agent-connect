@@ -1017,6 +1017,64 @@ mod tests {
         );
     }
 
+    /// The human hears once that a vote of this identity's no longer counts
+    /// if the owner's commit ended its round, whichever change it made, and
+    /// whatever looks at the votes before the commit's follow-up. Of nobody
+    /// else's vote, and not if a succession ended the round.
+    #[tokio::test]
+    async fn the_human_is_told_that_the_owner_voided_their_vote() {
+        let round = |owner: &str, n: u32| {
+            format!(
+                r#"{{"owner": "{owner}", "succession": {{"quorum": 2}}, "succession_round": {n}}}"#
+            )
+        };
+        for (name, new_owner, by, told) in [
+            ("the owner's commit", "ac:v0:old", "ac:v0:old", 1),
+            (
+                "the owner hands the group over",
+                "ac:v0:new",
+                "ac:v0:old",
+                1,
+            ),
+            ("a succession", "ac:v0:new", "ac:v0:admin", 0),
+        ] {
+            let (_dir, node, group) = node();
+            let other = Identity::generate(&Rng::for_test("node-succession-void")).unwrap();
+            let policy = with_admin(&node, &group, &other.id());
+            keep_vote(&node, &group, &other, &policy, 0, 3600);
+            let mine = "UPDATE succession_votes SET voter = ?";
+            node.tx(|tx| tx.execute(mine, &[SqlValue::Text(node.me())]))
+                .unwrap();
+            keep_vote(&node, &group, &other, &policy, 0, 3600);
+            // The next round, in the core before the commit's follow-up runs.
+            with_admin(&node, &group, &other.id());
+            node.transact(None, |t| check(t, &group)).unwrap();
+            let events = || {
+                query(
+                    &node,
+                    "SELECT json_extract(data, '$.new_owner') FROM events \
+                     WHERE type = 'succession_vote_void'",
+                )
+            };
+            assert!(events().is_empty(), "{name}");
+            let (before, after) = (round("ac:v0:old", 1), round(new_owner, 2));
+            for _ in 0..2 {
+                node.transact(None, |t| {
+                    after_commit_on(t, &group, &summary(Some((&before, &after)), by)).unwrap();
+                    Ok::<(), Failure>(())
+                })
+                .unwrap();
+            }
+            assert_eq!(
+                events(),
+                vec![vec![SqlValue::Text(other.id())]; told],
+                "{name}"
+            );
+            let kept = "SELECT COUNT(*) FROM succession_votes";
+            assert_eq!(count(&node, kept), SqlValue::Integer(0), "{name}");
+        }
+    }
+
     /// The store's failure is the store's; a seam stops it whatever it
     /// answered.
     #[tokio::test]

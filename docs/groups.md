@@ -879,8 +879,9 @@ lost, and the agent can neither vote nor see a vote.
   only. Voting again commits at once, and you hear of it if that fails too.
 - **Votes end** when the owner commits anything: an owner that is still
   there runs `group succession present`, which changes nothing but the
-  round. An admin withdraws its own votes with `withdraw`. Commits by other
-  members leave votes alone.
+  round. Whoever voted gets a `succession_vote_void` event, and can vote again
+  if they are still an admin and succession is still on. An admin withdraws its
+  own votes with `withdraw`. Commits by other members leave votes alone.
 - **The limit.** Whoever holds the owner's identity can still act first:
   remove the voting admins, or turn succession off. Succession helps when
   the admins act before a thief does. A stolen admin device signs votes as
@@ -952,6 +953,7 @@ These events go to the human token only, never to the agent:
 | `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id`, `still_member` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). `still_member: true` says that the member, or at least one of `instances`, is in the group now, as this instance sees it. |
 | `member_silent` | `identity`, `instance_id`, `mailbox_id`, `added_at` | An instance this daemon added a day ago or more has sent nothing yet ([A member that has sent nothing](#a-member-that-has-sent-nothing)). |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
+| `succession_vote_void` | `old_owner`, `new_owner` | A vote of yours no longer counts, because the owner committed something ([Owner succession](#owner-succession)). You can vote again if you are still an admin and succession is still on. It doesn't come for a vote that expired, that you withdrew, or that a succession ended. |
 | `mismatch_leave` | `outcome` | The leave after a mismatch you reported ended: `through`, `timed_out`, `cannot_follow` or `no_owner` ([After a short-code mismatch](#after-a-short-code-mismatch)). |
 | `owner_succeeded` | `old_owner`, `new_owner`, `by`, `voters`, `epoch` | A quorum of admins replaced the owner; `voters` are those whose votes the commit carried. The same commit raises `policy_changed`, `role_changed` and `member_removed`. |
 
