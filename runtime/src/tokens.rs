@@ -146,8 +146,8 @@ impl fmt::Debug for AgentDigest {
 /// only for the call that admits it, zeroized when dropped, and never shown
 /// (its `Debug` is redacted, and no error carries it).
 #[cfg_attr(
-    not(feature = "native"),
-    allow(dead_code, reason = "only the native node admits callers yet")
+    not(feature = "sqlite"),
+    allow(dead_code, reason = "only the node admits callers")
 )]
 pub struct Presented(Zeroizing<String>);
 
@@ -161,8 +161,8 @@ impl Presented {
 
     /// The token, for the digests' comparisons only.
     #[cfg_attr(
-        not(feature = "native"),
-        allow(dead_code, reason = "only the native node admits callers yet")
+        not(feature = "sqlite"),
+        allow(dead_code, reason = "only the node admits callers")
     )]
     pub(crate) fn as_str(&self) -> &str {
         &self.0
@@ -181,13 +181,28 @@ impl fmt::Debug for Presented {
 /// The digests of the three tokens a node admits callers with: the human's,
 /// the agent's and the restricted tier's. Only their SHA-256s are kept.
 #[cfg_attr(
-    not(feature = "native"),
-    allow(dead_code, reason = "only the native node admits callers yet")
+    not(feature = "sqlite"),
+    allow(dead_code, reason = "only the node admits callers")
 )]
 pub struct Tokens {
-    pub(crate) human: HumanDigest,
+    /// `None` where nobody can prove to be the human: no token is taken for
+    /// theirs.
+    pub(crate) human: Option<HumanDigest>,
     pub(crate) agent: AgentDigest,
-    pub(crate) restricted: AgentDigest,
+    /// `None` where there is no restricted tier.
+    pub(crate) restricted: Option<AgentDigest>,
+}
+
+#[cfg(all(feature = "sqlite", any(test, not(feature = "native"))))]
+impl Tokens {
+    /// The agent's token alone: every caller is the agent or nobody.
+    pub(crate) fn agent_only(agent: &Presented) -> Self {
+        Self {
+            human: None,
+            agent: AgentDigest::new(agent.as_str()),
+            restricted: None,
+        }
+    }
 }
 
 impl fmt::Debug for Tokens {
@@ -230,9 +245,9 @@ impl Tokens {
         let agent = load_token(&dir.join(API_TOKEN_FILE), me, os_bytes)?;
         let restricted = load_token(&dir.join(RESTRICTED_TOKEN_FILE), me, os_bytes)?;
         Ok(Self {
-            human: HumanDigest::new(&human),
+            human: Some(HumanDigest::new(&human)),
             agent: AgentDigest::new(&agent),
-            restricted: AgentDigest::new(&restricted),
+            restricted: Some(AgentDigest::new(&restricted)),
         })
     }
 }
@@ -397,9 +412,9 @@ mod tests {
     fn the_tokens_digests_are_never_shown() {
         let t = token("tokens/debug");
         let tokens = Tokens {
-            human: HumanDigest::new(&t),
+            human: Some(HumanDigest::new(&t)),
             agent: AgentDigest::new(&t),
-            restricted: AgentDigest::new(&t),
+            restricted: Some(AgentDigest::new(&t)),
         };
         assert_eq!(format!("{tokens:?}"), "Tokens(<redacted>)");
     }

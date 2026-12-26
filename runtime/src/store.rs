@@ -208,7 +208,7 @@ pub fn lent_savepoint<C: ?Sized, R, E: From<StorageError>>(
 ///
 /// What `f` returned, or the savepoint's [`StorageError`]
 /// ([`StorageError::Aborted`] when the transaction is poisoned).
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub(crate) fn borrowed_savepoint<R, E: From<StorageError>>(
     mut on_tx: impl FnMut(&mut dyn FnMut(&mut dyn Tx)),
     f: impl FnOnce() -> Result<R, E>,

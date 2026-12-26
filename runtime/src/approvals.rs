@@ -208,7 +208,7 @@ pub fn reject(tx: &mut dyn Tx, request_id: &str, _human: &Human<'_>) -> Result<J
 /// `not_found`, `expired`, `invite_not_open`, `already_member`,
 /// `removal_pending` or `group_full`, or a failure.
 #[cfg_attr(
-    not(feature = "native"),
+    not(feature = "sqlite"),
     allow(dead_code, reason = "only the native node takes join requests yet")
 )]
 pub(crate) fn approve_join(
@@ -316,7 +316,7 @@ pub(crate) fn listed(tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bo
 ///
 /// The store's.
 #[cfg_attr(
-    not(feature = "native"),
+    not(feature = "sqlite"),
     allow(dead_code, reason = "only the native node takes join requests yet")
 )]
 pub(crate) fn end_requests_of(
@@ -471,7 +471,7 @@ pub(crate) fn rule_still_approves(
 /// # Errors
 ///
 /// The store's.
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub(crate) fn join_withdrawn(
     h: &dyn ApproveHost,
     tx: &dyn Tx,

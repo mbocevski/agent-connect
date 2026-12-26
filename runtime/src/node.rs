@@ -36,6 +36,7 @@
 //! may be held across an await or a relay call.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(feature = "native")]
 use std::path::PathBuf;
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
@@ -46,10 +47,13 @@ use agentconnect_core::{Client, Identity, Instance, Rng};
 use tokio::sync::watch;
 
 use crate::backoff::Backoff;
+#[cfg(feature = "native")]
 use crate::card_keys::{CardKeys, KeysError};
 use crate::config::Config;
+#[cfg(feature = "native")]
 use crate::data_dir::{DataDirLock, Holder, LockError};
 use crate::identity::{IdentityError, Seeded};
+#[cfg(feature = "native")]
 use crate::isolation::{IsolationError, PeerGate};
 use crate::platform::{
     Clock, CoreHeld, KeyStore, Spawn, SqlCipherStorage, Storage as _, StorageError, Task, Timer,
@@ -119,7 +123,10 @@ mod listing;
 mod mismatch;
 mod mismatch_leave;
 mod notify;
+#[cfg(feature = "native")]
 mod open;
+#[cfg(not(feature = "native"))]
+mod open_vfs;
 mod outage;
 mod outbox;
 mod proposals;
@@ -158,6 +165,7 @@ pub struct Options {
     /// client randomness on every run (`Options.testing`).
     pub testing: Option<Seeded>,
     /// Who holds the data directory's lock, as its note names it.
+    #[cfg(feature = "native")]
     pub holder: Holder,
     /// The keystore's kind, as the start is logged (`keystore.kind`).
     pub keystore_kind: &'static str,
@@ -170,6 +178,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             testing: None,
+            #[cfg(feature = "native")]
             holder: Holder::Daemon,
             keystore_kind: "file",
             backoff_rng: None,
@@ -181,9 +190,11 @@ impl Default for Options {
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     /// Another runtime holds the data directory.
+    #[cfg(feature = "native")]
     #[error(transparent)]
     Lock(#[from] LockError),
     /// The separate-OS-user setup isn't safe ([`PeerGate::from_config`]).
+    #[cfg(feature = "native")]
     #[error(transparent)]
     Isolation(#[from] IsolationError),
     /// The config names no relay (`Config.require_relay`).
@@ -209,6 +220,7 @@ pub enum NodeError {
     Tokens(#[from] TokenError),
     /// The pinned Agent Card keys file (`a2a.card_keys_file`) can't be used,
     /// or pins no usable key: no card's signature would be checked.
+    #[cfg(feature = "native")]
     #[error("the card keys file {} didn't load: {reason}", path.display())]
     CardKeys {
         /// The file.
@@ -216,6 +228,10 @@ pub enum NodeError {
         /// What is wrong with it.
         reason: KeysError,
     },
+    /// The config asks for what only a native host has: the setting.
+    #[cfg(not(feature = "native"))]
+    #[error("`{0}` isn't supported here: remove the setting")]
+    NativeOnly(&'static str),
     /// The keystore the config names can't be opened
     /// ([`crate::platform::open_keystore`]): its kind, never a key.
     #[error(transparent)]
@@ -232,6 +248,8 @@ pub struct Databases {
     store: Option<SqlCipherStorage>,
     /// The failures of the core's store, read without the client's lock.
     core_faults: StoreFaults,
+    /// A native host's. Elsewhere the storage's owner holds one of its own.
+    #[cfg(feature = "native")]
     lock: DataDirLock,
 }
 
@@ -239,6 +257,7 @@ impl Drop for Databases {
     fn drop(&mut self) {
         drop(self.client.take());
         drop(self.store.take());
+        #[cfg(feature = "native")]
         self.lock.release();
     }
 }
@@ -410,9 +429,11 @@ pub struct Node<T: Transport, M: Timer> {
     succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
     /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
+    #[cfg(feature = "native")]
     card_keys: CardKeys,
     /// The separate-OS-user mode's gate, as the open's check made it; `None`
     /// with the mode off. The rules and the server both go by this one.
+    #[cfg(feature = "native")]
     gate: Option<PeerGate>,
     /// What a test says the check found, in place of `gate`'s.
     #[cfg(any(test, feature = "testing"))]
@@ -508,8 +529,11 @@ struct Opened {
     mls: SqliteStore,
     daemon: SqlCipherStorage,
     tokens: Tokens,
+    #[cfg(feature = "native")]
     card_keys: CardKeys,
+    #[cfg(feature = "native")]
     gate: Option<PeerGate>,
+    #[cfg(feature = "native")]
     lock: DataDirLock,
 }
 
@@ -588,6 +612,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // The lock first: what is bound last is dropped first, and an error
         // below must close the databases before the lock is let go.
         let Opened {
+            #[cfg(feature = "native")]
             lock,
             relay: (url, rest_base),
             identity,
@@ -595,7 +620,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             mls,
             daemon,
             tokens,
+            #[cfg(feature = "native")]
             card_keys,
+            #[cfg(feature = "native")]
             gate,
         } = opened;
         // The client gets its own copy of the instance, from its secret, as
@@ -635,6 +662,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             core_faults: client.store_faults(),
             client: Some(CoreClient(Mutex::new(client))),
             store: Some(daemon),
+            #[cfg(feature = "native")]
             lock,
         });
         let stop = watch::Sender::new(false);
@@ -693,7 +721,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             erasing: Arc::default(),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
+            #[cfg(feature = "native")]
             card_keys,
+            #[cfg(feature = "native")]
             gate,
             #[cfg(any(test, feature = "testing"))]
             isolation: std::sync::OnceLock::new(),
@@ -769,6 +799,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// The pinned Agent Card signing keys.
+    #[cfg(feature = "native")]
     pub(crate) fn card_keys(&self) -> &CardKeys {
         &self.card_keys
     }

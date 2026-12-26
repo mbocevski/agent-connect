@@ -50,7 +50,6 @@ native = [
     "dep:aws-lc-rs",
     "dep:base64",
     "dep:ed25519-dalek",
-    "dep:futures-util",
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-rustls",
@@ -75,7 +74,7 @@ native = [
 # The SQLCipher storage over rusqlite (SqlCipherStorage, MemoryStorage):
 # native hosts, and the browser (runtime-wasm), whose SQLite and SQLCipher
 # are sqlite-wasm-rs's (ADR-011 phase 4a).
-sqlite = ["agentconnect-core/sqlite", "dep:rusqlite"]
+sqlite = ["agentconnect-core/sqlite", "dep:futures-util", "dep:rusqlite"]
 # Seeded keys (identity::Seeded): test builds only, never production.
 testing = []
 # The adapter boundary's stand-in engine (delivery::memory), for core-py

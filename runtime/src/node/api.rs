@@ -36,6 +36,7 @@ use std::cell::Cell;
 
 use crate::errors::ApiError;
 use crate::inbound::{Failure, Kind};
+#[cfg(feature = "native")]
 use crate::isolation::PeerGate;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::tokens::{Human, Presented};
@@ -56,6 +57,7 @@ pub struct Isolation {
 
 impl Isolation {
     /// What `gate`, the checked one, says; neither with none.
+    #[cfg(feature = "native")]
     #[must_use]
     pub fn found(gate: Option<&PeerGate>) -> Self {
         gate.map_or_else(Self::default, |gate| Self {
@@ -309,16 +311,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// What the open's check found.
+    #[cfg_attr(
+        not(feature = "native"),
+        allow(clippy::unused_self, reason = "only a native node has a gate")
+    )]
     pub(crate) fn isolation(&self) -> Isolation {
         #[cfg(any(test, feature = "testing"))]
         if let Some(said) = self.isolation.get() {
             return *said;
         }
-        Isolation::found(self.gate.as_ref())
+        #[cfg(feature = "native")]
+        return Isolation::found(self.gate.as_ref());
+        // The separate-OS-user mode is a native host's.
+        #[cfg(not(feature = "native"))]
+        Isolation::default()
     }
 
     /// The gate the local API's server asks: the one the open's check made,
     /// or the open one with the separate-OS-user mode off.
+    #[cfg(feature = "native")]
     #[must_use]
     pub fn gate(&self) -> std::sync::Arc<dyn crate::api_server::gate::Gate> {
         crate::isolation::served(self.gate.as_ref())
@@ -346,9 +357,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(token) = token.filter(|t| !t.as_str().is_empty()) else {
             return Err(refuse(401, "auth_failed", "missing bearer token"));
         };
-        let human = self.tokens.human.admit(token.as_str());
+        let human = self
+            .tokens
+            .human
+            .as_ref()
+            .and_then(|human| human.admit(token.as_str()));
         let agent = self.tokens.agent.matches(token.as_str());
-        let restricted = self.tokens.restricted.matches(token.as_str());
+        let restricted = self
+            .tokens
+            .restricted
+            .as_ref()
+            .is_some_and(|restricted| restricted.matches(token.as_str()));
         if human.is_none() && !agent && !restricted {
             return Err(refuse(401, "auth_failed", "invalid token"));
         }
@@ -656,6 +675,41 @@ mod tests {
         .unwrap();
         node.announce_inert();
         assert_eq!(inert(&node), Vec::<Vec<SqlValue>>::new());
+    }
+
+    /// A node opened without a human's token (as the browser host opens it)
+    /// takes nobody for the human, whatever the connection allows: the
+    /// agent's token is refused on a human route, and any other everywhere.
+    #[tokio::test]
+    async fn without_a_human_token_nobody_is_the_human() {
+        let (_dir, mut node, _group) = node();
+        let (agent, other) = (
+            Presented::new("the agent's token".into()),
+            Presented::new("another token".into()),
+        );
+        node.tokens = crate::tokens::Tokens::agent_only(&agent);
+        for restricted_socket in [false, true] {
+            let peer = Peer {
+                restricted_socket,
+                human_allowed: true,
+                restricted_allowed: true,
+            };
+            for human in [false, true] {
+                let access = Access {
+                    human,
+                    restricted: true,
+                };
+                let ask = |t| node.admit(t, access, peer).map_err(|e| e.code);
+                let said = ask(Some(&agent));
+                match (restricted_socket, human) {
+                    (false, false) => assert!(matches!(said, Ok(Caller::Agent))),
+                    (false, true) => assert_eq!(said.unwrap_err(), "human_only"),
+                    (true, _) => assert_eq!(said.unwrap_err(), "peer_refused"),
+                }
+                assert_eq!(ask(Some(&other)).unwrap_err(), "auth_failed");
+                assert_eq!(ask(None).unwrap_err(), "auth_failed");
+            }
+        }
     }
 
     /// With the mode off, the local API's gate takes its main socket's

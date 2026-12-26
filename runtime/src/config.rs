@@ -544,6 +544,13 @@ fn py_path(s: &str) -> PathBuf {
     out
 }
 
+/// Whether `path` starts at the root, as `os.path.isabs` says. The same as
+/// [`Path::is_absolute`] on Unix; on a target without file paths (the
+/// browser's) that is false for every path.
+fn is_absolute(path: &Path) -> bool {
+    path.has_root()
+}
+
 /// `os.path.abspath`: absolute (from the working directory) and normalized,
 /// `..` included.
 fn abspath(path: &Path) -> Result<PathBuf> {
@@ -554,7 +561,7 @@ fn abspath(path: &Path) -> Result<PathBuf> {
 /// it can't be read is an error, as `os.getcwd()` raises: never left
 /// relative, to be taken from wherever the process is later.
 fn abspath_in(path: &Path, cwd: impl FnOnce() -> std::io::Result<PathBuf>) -> Result<PathBuf> {
-    let path = if path.is_absolute() {
+    let path = if is_absolute(path) {
         path.to_path_buf()
     } else {
         match cwd() {
@@ -706,7 +713,7 @@ impl Load<'_> {
         }
         let path = expanduser(&raw, self.environ, key)?;
         match &self.base {
-            None if !path.is_absolute() => refuse(format!(
+            None if !is_absolute(&path) => refuse(format!(
                 "{key}: a root-owned config.toml takes absolute paths only"
             )),
             None => Ok(Some(path)),

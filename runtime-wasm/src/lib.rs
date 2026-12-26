@@ -12,7 +12,9 @@
 //! and the browser's keystore and the host's gate on it (`keystore`,
 //! `host`, checked by `tests/keystore.mjs`); and the browser's storage,
 //! both databases as SQLCipher files on OPFS (`storage`, checked by
-//! `tests/storage.mjs` and, on OPFS, by the headless-browser set).
+//! `tests/storage.mjs` and, on OPFS, by the headless-browser set). The node
+//! compiles in it, but nothing exported opens one: only the test exports do
+//! (`tests/node.mjs`).
 //!
 //! On any other target this crate is empty, so the native workspace builds
 //! it without its browser dependencies.

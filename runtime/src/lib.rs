@@ -57,7 +57,7 @@
 
 pub mod after_commit;
 pub mod agent_card;
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub mod api_server;
 pub mod approvals;
 pub mod backoff;
@@ -71,7 +71,7 @@ pub mod config;
 pub mod data_dir;
 pub mod deliver;
 pub mod delivery;
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub mod delivery_queue;
 pub mod directory;
 pub mod effects;
@@ -105,7 +105,7 @@ pub mod limits;
 pub mod listing;
 pub mod log;
 pub mod make;
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub mod node;
 pub mod notify;
 pub mod outbox;
@@ -127,7 +127,7 @@ pub mod schemas;
 pub mod send;
 pub mod settle;
 pub mod silent;
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub mod sse;
 pub mod store;
 pub mod succession;

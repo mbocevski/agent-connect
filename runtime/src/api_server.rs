@@ -37,9 +37,13 @@ pub mod pending;
 pub mod reply;
 pub mod router;
 pub mod routes;
+#[cfg(feature = "native")]
 mod server;
+#[cfg(feature = "native")]
 pub mod socket;
+#[cfg(feature = "native")]
 pub mod tcp;
+#[cfg(feature = "native")]
 pub mod tls;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,6 +51,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{oneshot, watch};
 
 use self::head::Head;
+#[cfg(feature = "native")]
 pub use self::server::Server;
 use crate::pyjson::Json;
 use crate::send::BoxFuture;
@@ -153,6 +158,10 @@ cache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n";
 /// A stream a route handed its connection to, and what lives as long as
 /// it does.
 pub struct Streamed {
+    #[cfg_attr(
+        not(feature = "native"),
+        allow(dead_code, reason = "only the server writes a stream")
+    )]
     frames: Box<dyn Frames>,
     kept: Vec<Box<dyn std::any::Any + Send>>,
 }

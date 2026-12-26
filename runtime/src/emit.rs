@@ -37,9 +37,9 @@ use crate::inbound::{Failure, Kind};
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
 
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 mod causing;
-#[cfg(feature = "native")]
+#[cfg(feature = "sqlite")]
 pub(crate) use causing::{causing, causing_in, with_causes};
 
 /// The events only the human sees, never an adapter (`HUMAN_EVENTS`): the
