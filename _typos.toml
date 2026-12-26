@@ -19,6 +19,7 @@ extend-exclude = [
     "testdata/knocks.json",
     "testdata/introductions.json",
     "testdata/succession-votes.json",
+    "testdata/sealed-votes.json",
     "testdata/group-policy.json",
     # The runtime's recorded vectors: random
     # identities, bodies and JSON fragments.

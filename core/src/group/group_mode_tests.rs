@@ -1704,9 +1704,11 @@ fn vote_of(m: &Members, label: &str, voter: usize, new_owner: usize) -> Successi
     SuccessionVote::sign(&ik, &m.policy(), &gid, &m.id(new_owner), now, 3600).unwrap()
 }
 
-/// `votes` as a commit's `authenticated_data`.
-fn votes_aad(votes: Vec<SuccessionVote>) -> Vec<u8> {
-    succession_aad(&SuccessionVotes { votes }.to_json()).unwrap()
+/// `votes` as the `authenticated_data` of member `by`'s commit, sealed or
+/// readable as the group needs it.
+fn votes_aad(m: &Members, by: usize, votes: Vec<SuccessionVote>) -> Vec<u8> {
+    let json = SuccessionVotes { votes }.to_json();
+    m.gs[by].votes_aad(&m.cs[by], &json).unwrap()
 }
 
 #[test]
@@ -1805,7 +1807,8 @@ fn rejected_succession(label: &str, make: impl Fn(&Members, &str) -> BadCommit, 
     let clock = Arc::new(FakeClock::default());
     let mut m = succession_group(label, &clock);
     let (votes, removes, policy) = make(&m, label);
-    m.gs[1].mls.set_aad(votes_aad(votes));
+    let aad = votes_aad(&m, 1, votes);
+    m.gs[1].mls.set_aad(aad);
     m.rejected(1, &[], &removes, None, Some(&policy), err);
 }
 
@@ -1902,7 +1905,8 @@ fn every_member_rejects_a_succession_commit_with_an_add() {
     let mut m = succession_group(label, &clock);
     let (votes, removes, policy) = honest(&m, label);
     let joiner = key_package(&client("succ-add-j", &clock));
-    m.gs[1].mls.set_aad(votes_aad(votes));
+    let aad = votes_aad(&m, 1, votes);
+    m.gs[1].mls.set_aad(aad);
     m.rejected(
         1,
         &[joiner],
@@ -1920,7 +1924,8 @@ fn only_an_admin_commits_a_succession_and_other_aad_is_refused() {
     let mut m = succession_group(label, &clock);
     // The plain member commits honest votes: refused.
     let (votes, removes, policy) = honest(&m, label);
-    m.gs[4].mls.set_aad(votes_aad(votes));
+    let aad = votes_aad(&m, 4, votes);
+    m.gs[4].mls.set_aad(aad);
     m.rejected(
         4,
         &[],
@@ -1930,7 +1935,8 @@ fn only_an_admin_commits_a_succession_and_other_aad_is_refused() {
         &Error::Unauthorized("only an admin commits a succession"),
     );
     // The right extension, but no votes in it: refused.
-    m.gs[1].mls.set_aad(succession_aad(b"{}").unwrap());
+    let aad = m.gs[1].votes_aad(&m.cs[1], b"{}").unwrap();
+    m.gs[1].mls.set_aad(aad);
     m.rejected(
         1,
         &[],
@@ -1949,6 +1955,273 @@ fn only_an_admin_commits_a_succession_and_other_aad_is_refused() {
         None,
         &Error::Unauthorized("authenticated_data"),
     );
+}
+
+/// A client whose leaves list what 0.2.0 lists.
+fn old_client(label: &str, clock: &Arc<FakeClock>) -> C {
+    let mut c = client(label, clock);
+    c.list_as_0_2_0_for_testing();
+    c
+}
+
+/// [`succession_group`] of clients whose leaves list what 0.2.0 lists. The
+/// clients `now` have been upgraded since, but made no update yet.
+fn old_succession_group(label: &str, clock: &Arc<FakeClock>, now: &[usize]) -> Members {
+    let words = ["o", "a", "b", "c", "m"];
+    let mut m = Members::new(old_client(&format!("{label}-o"), clock), None);
+    for w in &words[1..] {
+        m.join(0, old_client(&format!("{label}-{w}"), clock));
+    }
+    let policy = GroupPolicy {
+        admins: vec![m.id(1), m.id(2), m.id(3)],
+        succession: Some(crate::policy::Succession { quorum: 2 }),
+        succession_round: 1,
+        ..m.policy()
+    };
+    m.set_policy(0, &policy);
+    for i in now {
+        m.cs[*i].capabilities = capabilities();
+    }
+    m
+}
+
+fn update(m: &mut Members, by: usize) {
+    let out = m.gs[by].update(&m.cs[by]).unwrap();
+    m.apply(by, &out);
+}
+
+/// Every member names `expected` as those that can't open sealed votes.
+fn cannot_open(m: &Members, expected: &[usize]) {
+    let expected: Vec<String> = expected.iter().map(|i| m.id(*i)).collect();
+    for g in m.gs.iter().filter(|g| g.is_active()) {
+        let named = g.members_without_sealed_votes().unwrap();
+        let named: Vec<String> = named.into_iter().map(|n| n.identity).collect();
+        assert_eq!(named, expected);
+    }
+}
+
+/// What the relay reads in the `authenticated_data` of `commit`.
+fn readable_aad(commit: &[u8]) -> Vec<u8> {
+    match MlsMessageIn::tls_deserialize_exact(commit)
+        .unwrap()
+        .extract()
+    {
+        MlsMessageBodyIn::PrivateMessage(p) => {
+            // group_id<V> ‖ epoch(8) ‖ content_type(1) ‖ authenticated_data<V>
+            let bytes = p.tls_serialize_detached().unwrap();
+            let mut rest = bytes.as_slice();
+            openmls::prelude::tls_codec::VLBytes::tls_deserialize(&mut rest).unwrap();
+            rest = &rest[9..];
+            openmls::prelude::tls_codec::VLBytes::tls_deserialize(&mut rest)
+                .unwrap()
+                .as_slice()
+                .to_vec()
+        }
+        _ => panic!("not a private message"),
+    }
+}
+
+/// Admins 1 and 2 replace the owner by 3; whether the relay can read who.
+fn succeed(m: &mut Members, label: &str) -> bool {
+    let votes = [vote_of(m, label, 1, 3), vote_of(m, label, 2, 3)];
+    let out = m.gs[1].succession_commit(&m.cs[1], &votes).unwrap();
+    let aad = readable_aad(&out.commit);
+    let text = String::from_utf8_lossy(&aad).into_owned();
+    let named = (0..4).filter(|i| text.contains(&m.id(*i))).count();
+    assert!(named == 0 || named == 4, "{named} named");
+    if named == 0 {
+        assert_eq!((&aad[..2], aad.len()), (&[0xF0, 0xA6][..], 2 + 2 + 4096));
+    }
+    m.apply(1, &out);
+    assert_eq!(m.gs[1].policy().unwrap().owner, m.id(3));
+    named > 0
+}
+
+#[test]
+fn the_relay_reads_no_identity_in_a_succession_commit() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = succession_group("seal-ok", &clock);
+    cannot_open(&m, &[]);
+    assert!(!succeed(&mut m, "seal-ok"));
+}
+
+#[test]
+fn a_member_that_cannot_open_the_seal_keeps_the_votes_readable() {
+    let clock = Arc::new(FakeClock::default());
+    // Any one of them does: the old owner too, whose instance has to read why
+    // it is removed.
+    for old in 0..5 {
+        let label = format!("seal-old-{old}");
+        let now: Vec<usize> = (0..5).filter(|i| *i != old).collect();
+        let mut m = old_succession_group(&label, &clock, &now);
+        for i in now {
+            update(&mut m, i);
+        }
+        cannot_open(&m, &[old]);
+        assert!(succeed(&mut m, &label), "{old}");
+    }
+}
+
+#[test]
+fn updates_after_an_upgrade_bring_the_seal() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "seal-upgrade";
+    let mut m = old_succession_group(label, &clock, &[0, 1, 2, 3, 4]);
+    cannot_open(&m, &[0, 1, 2, 3, 4]);
+    // Another commit of an upgraded member doesn't say it can.
+    let policy = GroupPolicy {
+        floor_pinned: true,
+        succession_round: 2,
+        ..m.policy()
+    };
+    m.set_policy(0, &policy);
+    cannot_open(&m, &[0, 1, 2, 3, 4]);
+    for i in 0..5 {
+        update(&mut m, i);
+        cannot_open(&m, &(i + 1..5).collect::<Vec<_>>());
+    }
+    assert!(!succeed(&mut m, label));
+}
+
+#[test]
+fn an_old_member_added_later_brings_the_readable_form_until_it_leaves() {
+    let clock = Arc::new(FakeClock::default());
+    let label = "seal-late";
+    let mut m = succession_group(label, &clock);
+    m.join(0, old_client("seal-late-x", &clock));
+    cannot_open(&m, &[5]);
+    assert!(succeed(&mut m, label));
+
+    // The same with a second instance of a member, which is removed again.
+    let label = "seal-replica";
+    let mut m = succession_group(label, &clock);
+    let mut replica = instance_of(&identity("seal-replica-m"), "seal-replica-m2", &clock);
+    replica.list_as_0_2_0_for_testing();
+    m.join(4, replica);
+    cannot_open(&m, &[4]);
+    let leaf = m.gs[5].own_leaf_index();
+    let out = m.gs[4].remove_instances(&m.cs[4], &[leaf]).unwrap();
+    m.apply(4, &out);
+    cannot_open(&m, &[]);
+    assert!(!succeed(&mut m, label));
+}
+
+#[test]
+fn every_member_refuses_the_form_the_group_does_not_need() {
+    let clock = Arc::new(FakeClock::default());
+    let form = Error::Unauthorized("form of the succession votes");
+    // Every leaf lists that it opens the seal: readable votes are refused.
+    let label = "seal-readable";
+    let mut m = succession_group(label, &clock);
+    let (votes, removes, policy) = honest(&m, label);
+    let json = SuccessionVotes { votes }.to_json();
+    m.gs[1]
+        .mls
+        .set_aad(commit_aad(&CommitAad::Votes(json)).unwrap());
+    m.rejected(1, &[], &removes, None, Some(&policy), &form);
+
+    // One leaf doesn't: sealed votes are refused, or that member alone would.
+    let label = "seal-early";
+    let mut m = old_succession_group(label, &clock, &[0, 1, 2, 3]);
+    for i in 0..4 {
+        update(&mut m, i);
+    }
+    let (votes, removes, policy) = honest(&m, label);
+    let json = SuccessionVotes { votes }.to_json();
+    let g = &m.gs[1];
+    let key = g.epoch_key(&m.cs[1], VOTES_LABEL).unwrap();
+    let gid = g.group_id_16().unwrap();
+    let sealed = seal_votes(m.cs[1].rng(), &key, gid, g.epoch(), &json).unwrap();
+    m.gs[1]
+        .mls
+        .set_aad(commit_aad(&CommitAad::SealedVotes(sealed)).unwrap());
+    m.rejected(1, &[], &removes, None, Some(&policy), &form);
+}
+
+#[test]
+fn every_member_refuses_votes_sealed_for_another_place() {
+    let clock = Arc::new(FakeClock::default());
+    let err = Error::Unauthorized("sealed succession votes");
+    for case in ["epoch", "earlier-key", "group", "byte", "outside", "empty"] {
+        let label = format!("seal-{case}");
+        let mut m = succession_group(&label, &clock);
+        let earlier = m.gs[1].epoch_key(&m.cs[1], VOTES_LABEL).unwrap();
+        update(&mut m, 2);
+        let (votes, removes, policy) = honest(&m, &label);
+        let json = SuccessionVotes { votes }.to_json();
+        let rng = m.cs[1].rng();
+        let epoch = m.gs[1].epoch();
+        let key = m.gs[1].epoch_key(&m.cs[1], VOTES_LABEL).unwrap();
+        let gid = *m.gs[1].group_id_16().unwrap();
+        let sealed = match case {
+            "epoch" => seal_votes(rng, &key, &gid, epoch - 1, &json),
+            "earlier-key" => seal_votes(rng, &earlier, &gid, epoch, &json),
+            "group" => seal_votes(rng, &key, &rng.array().unwrap(), epoch, &json),
+            "outside" => {
+                let guess = EpochKey::new(&rng.array().unwrap());
+                seal_votes(rng, &guess, &gid, epoch, &json)
+            }
+            "byte" => seal_votes(rng, &key, &gid, epoch, &json).map(|mut s| {
+                *s.last_mut().unwrap() ^= 1;
+                s
+            }),
+            _ => Ok(Vec::new()),
+        }
+        .unwrap();
+        m.gs[1]
+            .mls
+            .set_aad(commit_aad(&CommitAad::SealedVotes(sealed)).unwrap());
+        m.rejected(1, &[], &removes, None, Some(&policy), &err);
+    }
+}
+
+#[test]
+fn no_update_drops_what_every_leaf_lists() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = succession_group("seal-drop", &clock);
+    let old = crate::mls::capabilities_of_0_2_0;
+    let err = Error::Unauthorized("an update drops a capability");
+    // The builder refuses it on its own side, and so does every receiver.
+    let kept = std::mem::replace(&mut m.cs[2].capabilities, old());
+    assert_eq!(m.gs[2].update(&m.cs[2]).map(|_| ()).as_ref(), Err(&err));
+    let c = &m.cs[2];
+    let bundle = m.gs[2]
+        .mls
+        .commit_builder()
+        .force_self_update(true)
+        .leaf_node_parameters(c.renewed_leaf())
+        .load_psks(c.provider.storage())
+        .unwrap()
+        .build(c.provider.rand(), c.provider.crypto(), &c.signer(), |_| {
+            true
+        })
+        .unwrap()
+        .stage_commit(&c.provider)
+        .unwrap();
+    let commit = wire(bundle.commit()).unwrap();
+    m.gs[2]
+        .mls
+        .clear_pending_commit(c.provider.storage())
+        .unwrap();
+    for i in [0, 1, 3, 4] {
+        assert_eq!(
+            m.gs[i].process(&m.cs[i], &commit).as_ref(),
+            Err(&err),
+            "{i}"
+        );
+    }
+    m.converged();
+    m.cs[2].capabilities = kept;
+    update(&mut m, 2);
+
+    // Until every leaf lists it, one may.
+    let mut m = old_succession_group("seal-may-drop", &clock, &[1, 2]);
+    update(&mut m, 1);
+    update(&mut m, 2);
+    cannot_open(&m, &[0, 3, 4]);
+    m.cs[2].capabilities = old();
+    update(&mut m, 2);
+    cannot_open(&m, &[0, 2, 3, 4]);
 }
 
 #[test]
@@ -2116,7 +2389,8 @@ fn a_present_commit_voids_every_standing_vote() {
         Err(Error::InvalidSuccessionVote("stale round"))
     );
     // Nor does any receiver take them.
-    m.gs[1].mls.set_aad(votes_aad(votes.to_vec()));
+    let aad = votes_aad(&m, 1, votes.to_vec());
+    m.gs[1].mls.set_aad(aad);
     let succeeded = m.policy().succeeded(&m.id(3));
     let owner_leaf = m.gs[0].own_leaf_index();
     m.rejected(

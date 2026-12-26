@@ -3213,6 +3213,111 @@ fn introduction_vectors() {
     check_or_write(name, &out);
 }
 
+/// `sealed-votes.json` (SPEC §9.2): the votes of `succession-votes.json`'s
+/// form as a commit's `authenticated_data`, readable and sealed, and what is
+/// refused.
+#[test]
+fn sealed_vote_vectors() {
+    use crate::mls::{CommitAad, commit_aad, parse_commit_aad};
+    use crate::sealed::{EpochKey, NONCE_LEN, TAG_LEN, aead_seal};
+    use crate::succession::{VOTES_LABEL, open_votes, seal_votes};
+
+    let name = "sealed-votes.json";
+    let (seed, rng) = vector_rng(name);
+    let group_id: [u8; 16] = rng.array().unwrap();
+    let other_group: [u8; 16] = rng.array().unwrap();
+    let (raw, other_key): ([u8; 32], [u8; 32]) = (rng.array().unwrap(), rng.array().unwrap());
+    let key = EpochKey::new(&raw);
+    let epoch = 41;
+    // The seal doesn't read what it holds, so these stand for votes of a
+    // small and of a large group.
+    let few = json!({"votes": ["a", "b"]}).to_string();
+    let many = json!({"votes": vec!["v".repeat(390); 49]}).to_string();
+    let seal = |text: &str| seal_votes(&rng, &key, &group_id, epoch, text.as_bytes()).unwrap();
+    let sealed = seal(&few);
+    let mut out = header(
+        "The succession votes in a commit's authenticated_data, SPEC section 9.2: one MLS Extension (type, then data<V>). `readable` is type 0xF0A4 with the votes' JCS. Each `sealed` case is type 0xF0A6 with version(0) || nonce(12) || ChaCha20-Poly1305(key, nonce, 'agentconnect/v0/succession' || group_id(16) || epoch(8, big-endian), length(4, big-endian) || votes || zeros), 4096 or 24576 bytes long; `key` is MLS-Exporter('agentconnect/v0/succession', group_id, 32) of the epoch the commit is made in. Each `invalid_seal` is refused with `error` under its own key, group and epoch, and each `invalid_aad` for its form. The votes here are placeholders: succession-votes.json has real ones.",
+        &seed,
+    );
+    out["group_id"] = json!(b64(&group_id));
+    out["epoch"] = json!(epoch);
+    out["key"] = json!(b64(&raw));
+    let readable = commit_aad(&CommitAad::Votes(few.clone().into_bytes())).unwrap();
+    out["readable"] = json!({"votes": few, "aad": b64(&readable)});
+    out["sealed"] = [
+        ("two votes", &few, sealed.clone()),
+        ("49 votes", &many, seal(&many)),
+    ]
+    .into_iter()
+    .map(|(case, votes, sealed)| {
+        assert_eq!(
+            *open_votes(&key, &group_id, epoch, &sealed).unwrap(),
+            votes.as_bytes()
+        );
+        let aad = commit_aad(&CommitAad::SealedVotes(sealed)).unwrap();
+        json!({"name": case, "votes": votes, "aad": b64(&aad)})
+    })
+    .collect();
+
+    // A seal whose padding is `padded`, under the right key.
+    let raw_seal = |padded: &[u8]| {
+        let nonce: [u8; NONCE_LEN] = rng.array().unwrap();
+        let aad = [VOTES_LABEL.as_bytes(), &group_id, &41u64.to_be_bytes()].concat();
+        let ct = aead_seal(&raw, &nonce, &aad, padded).unwrap();
+        [&[0], nonce.as_slice(), &ct].concat()
+    };
+    let padded = |len: u32, last: u8| {
+        let mut p = len.to_be_bytes().to_vec();
+        p.resize(4096 - 1 - NONCE_LEN - TAG_LEN, 0);
+        *p.last_mut().unwrap() = last;
+        raw_seal(&p)
+    };
+    let edit = |at: usize, to: u8| {
+        let mut s = sealed.clone();
+        s[at] ^= to;
+        s
+    };
+    out["invalid_seal"] = [
+        ("another epoch", sealed.clone(), raw, group_id, 42),
+        ("another epoch's key", sealed.clone(), other_key, group_id, epoch),
+        ("another group", sealed.clone(), raw, other_group, epoch),
+        ("a changed nonce", edit(1, 1), raw, group_id, epoch),
+        ("a changed ciphertext", edit(100, 1), raw, group_id, epoch),
+        ("a changed tag", edit(4095, 1), raw, group_id, epoch),
+        ("another version", edit(0, 1), raw, group_id, epoch),
+        ("a byte short", sealed[..4095].to_vec(), raw, group_id, epoch),
+        ("empty", vec![], raw, group_id, epoch),
+        ("padding that isn't zeros", padded(2, 1), raw, group_id, epoch),
+        ("a length over the end", padded(5000, 0), raw, group_id, epoch),
+    ]
+    .into_iter()
+    .map(|(case, sealed, key, group_id, epoch)| {
+        let e = open_votes(&EpochKey::new(&key), &group_id, epoch, &sealed).expect_err(case);
+        json!({"name": case, "sealed": b64(&sealed), "key": b64(&key), "group_id": b64(&group_id), "epoch": epoch, "error": e.to_string(), "kind": e.kind().as_str()})
+    })
+    .collect();
+
+    let mut unknown = readable.clone();
+    unknown[1] = 0xA5;
+    out["invalid_aad"] = [
+        (
+            "two extensions",
+            [readable.clone(), readable.clone()].concat(),
+        ),
+        ("another type", unknown),
+        ("a byte short", readable[..readable.len() - 1].to_vec()),
+        ("a byte more", [readable.clone(), vec![0]].concat()),
+        ("no extension", vec![0xF0]),
+    ]
+    .into_iter()
+    .map(|(case, aad)| {
+        let e = parse_commit_aad(&aad).expect_err(case);
+        json!({"name": case, "aad": b64(&aad), "error": e.to_string(), "kind": e.kind().as_str()})
+    })
+    .collect();
+    check_or_write(name, &out);
+}
+
 /// `succession-votes.json` (ADR-008): a group's policy with succession
 /// on, valid votes and a valid commit set under it, and a case for each way
 /// a vote or a set fails. `where` says which check refuses it: `parse`

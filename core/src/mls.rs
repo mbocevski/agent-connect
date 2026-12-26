@@ -41,6 +41,14 @@ pub const EXT_GROUP_META: u16 = 0xF0A2;
 pub const EXT_INSTANCE_CERT: u16 = 0xF0A3;
 /// `ac_succession_votes` (SPEC §3.2), in a commit's `authenticated_data`.
 pub const EXT_SUCCESSION_VOTES: u16 = 0xF0A4;
+/// `ac_sealed_votes` (SPEC §3.2): the votes sealed, in a commit's
+/// `authenticated_data`. A leaf lists it if its instance can open them.
+/// 0xF0A5 is reserved for the re-sync request (ADR-014).
+pub const EXT_SEALED_VOTES: u16 = 0xF0A6;
+
+/// What a leaf may list beside the required extensions. Once every leaf of a
+/// group lists one, no update may drop it (SPEC §9.2).
+pub(crate) const KEPT_CAPABILITIES: [u16; 1] = [EXT_SEALED_VOTES];
 
 /// How many past epochs keep their application secrets, matching the
 /// relay's one-epoch grace window for application messages (SPEC §8.3).
@@ -54,14 +62,33 @@ pub(crate) fn ac_extension_types() -> Vec<ExtensionType> {
     ]
 }
 
-/// Leaf capabilities: the v0 suite only, the AgentConnect extensions, and
-/// basic credentials.
+/// Leaf capabilities: the v0 suite only, the AgentConnect extensions with
+/// those of [`KEPT_CAPABILITIES`], and basic credentials.
 pub(crate) fn capabilities() -> Capabilities {
+    let mut types = ac_extension_types();
+    types.extend(KEPT_CAPABILITIES.map(ExtensionType::Unknown));
+    capabilities_with(types)
+}
+
+/// [`capabilities`] as 0.2.0 has them.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn capabilities_of_0_2_0() -> Capabilities {
+    capabilities_with(ac_extension_types())
+}
+
+fn capabilities_with(extensions: Vec<ExtensionType>) -> Capabilities {
     Capabilities::builder()
         .ciphersuites(vec![CS])
-        .extensions(ac_extension_types())
+        .extensions(extensions)
         .credentials(vec![CredentialType::Basic])
         .build()
+}
+
+/// Whether the leaf's capabilities list the extension type `ext`.
+pub(crate) fn lists(leaf: &LeafNode, ext: u16) -> bool {
+    leaf.capabilities()
+        .extensions()
+        .contains(&ExtensionType::Unknown(ext))
 }
 
 pub(crate) fn required_capabilities() -> RequiredCapabilitiesExtension {
@@ -91,40 +118,54 @@ pub(crate) fn leaf_extensions(cert: &InstanceCert) -> Result<Extensions<LeafNode
     .map_err(|_| Error::Internal("leaf extensions"))
 }
 
-/// A succession commit's `authenticated_data` (SPEC §9.2): one MLS
-/// `Extension` (RFC 9420 §13), `ac_succession_votes` with the votes' JCS
-/// as its data.
-pub(crate) fn succession_aad(votes_json: &[u8]) -> Result<Vec<u8>> {
+/// What a commit's `authenticated_data` holds (SPEC §9.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CommitAad {
+    /// `ac_succession_votes`: the votes' JCS, readable.
+    Votes(Vec<u8>),
+    /// `ac_sealed_votes`: the votes' JCS, sealed for the commit's epoch.
+    SealedVotes(Vec<u8>),
+}
+
+/// A commit's `authenticated_data` (SPEC §9.2): one MLS `Extension`
+/// (RFC 9420 §13).
+pub(crate) fn commit_aad(aad: &CommitAad) -> Result<Vec<u8>> {
     use openmls::prelude::tls_codec::Serialize as _;
-    let mut out = EXT_SUCCESSION_VOTES.to_be_bytes().to_vec();
+    let (ext, data) = match aad {
+        CommitAad::Votes(data) => (EXT_SUCCESSION_VOTES, data),
+        CommitAad::SealedVotes(data) => (EXT_SEALED_VOTES, data),
+    };
+    let mut out = ext.to_be_bytes().to_vec();
     out.extend(
-        VLBytes::new(votes_json.to_vec())
+        VLBytes::new(data.clone())
             .tls_serialize_detached()
-            .map_err(|_| Error::Internal("succession aad"))?,
+            .map_err(|_| Error::Internal("commit aad"))?,
     );
     Ok(out)
 }
 
-/// A commit's `authenticated_data`: `None` when empty, the votes' JCS
-/// when it is exactly one `ac_succession_votes` extension.
+/// Reads a commit's `authenticated_data`: `None` when empty, else exactly
+/// one extension of a type known here. No commit carries two.
 ///
 /// # Errors
 ///
 /// [`Error::Unauthorized`] for anything else on a commit.
-pub(crate) fn parse_commit_aad(aad: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn parse_commit_aad(aad: &[u8]) -> Result<Option<CommitAad>> {
     let refused = || Error::Unauthorized("authenticated_data");
     if aad.is_empty() {
         return Ok(None);
     }
-    let rest = aad
-        .strip_prefix(&EXT_SUCCESSION_VOTES.to_be_bytes()[..])
-        .ok_or_else(refused)?;
-    let mut cursor = rest;
+    let (ext, mut cursor) = aad.split_first_chunk().ok_or_else(refused)?;
+    let of: fn(Vec<u8>) -> CommitAad = match u16::from_be_bytes(*ext) {
+        EXT_SUCCESSION_VOTES => CommitAad::Votes,
+        EXT_SEALED_VOTES => CommitAad::SealedVotes,
+        _ => return Err(refused()),
+    };
     let data = VLBytes::tls_deserialize(&mut cursor).map_err(|_| refused())?;
     if !cursor.is_empty() {
         return Err(refused());
     }
-    Ok(Some(data.as_slice().to_vec()))
+    Ok(Some(of(data.as_slice().to_vec())))
 }
 
 pub(crate) fn join_config() -> MlsGroupJoinConfig {
@@ -590,20 +631,33 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_aad_is_empty_or_one_succession_votes_extension() {
-        let votes = br#"{"votes":[]}"#;
-        let aad = succession_aad(votes).unwrap();
-        assert_eq!(&aad[..2], &[0xF0, 0xA4]);
-        assert_eq!(parse_commit_aad(&aad).unwrap().as_deref(), Some(&votes[..]));
+    fn a_commit_aad_is_empty_or_one_known_extension() {
+        let votes = CommitAad::Votes(br#"{"votes":[]}"#.to_vec());
+        let sealed = CommitAad::SealedVotes(vec![7; 300]);
         assert_eq!(parse_commit_aad(&[]).unwrap(), None);
+        assert_eq!(&commit_aad(&votes).unwrap()[..2], &[0xF0, 0xA4]);
+        assert_eq!(&commit_aad(&sealed).unwrap()[..2], &[0xF0, 0xA6]);
         let refused = Err(Error::Unauthorized("authenticated_data"));
-        // Another extension type, a byte too many, a length that runs over.
-        let mut other = aad.clone();
-        other[1] = 0xA1;
-        assert_eq!(parse_commit_aad(&other), refused);
-        let mut longer = aad.clone();
-        longer.push(0);
-        assert_eq!(parse_commit_aad(&longer), refused);
-        assert_eq!(parse_commit_aad(&aad[..aad.len() - 1]), refused);
+        for one in [&votes, &sealed] {
+            let aad = commit_aad(one).unwrap();
+            assert_eq!(parse_commit_aad(&aad).unwrap().as_ref(), Some(one));
+            // Another extension type, the re-sync request's among them, a
+            // byte too many, a length that runs over, half a type.
+            for ext in [0xA1, 0xA5, 0xA7] {
+                let mut other = aad.clone();
+                other[1] = ext;
+                assert_eq!(parse_commit_aad(&other), refused);
+            }
+            let mut longer = aad.clone();
+            longer.push(0);
+            assert_eq!(parse_commit_aad(&longer), refused);
+            assert_eq!(parse_commit_aad(&aad[..aad.len() - 1]), refused);
+            assert_eq!(parse_commit_aad(&aad[..1]), refused);
+            // Two of them, one after the other.
+            for two in [&votes, &sealed] {
+                let both = [aad.clone(), commit_aad(two).unwrap()].concat();
+                assert_eq!(parse_commit_aad(&both), refused);
+            }
+        }
     }
 }
