@@ -472,6 +472,43 @@ async fn the_details_show_the_age_of_the_key() {
     assert_eq!(details(&w), Value::Null);
 }
 
+/// A group that this instance has left since the timer listed it: nothing is
+/// queued or stored, and an update of it that lost its epoch isn't built again.
+#[tokio::test]
+async fn a_group_left_meanwhile_gets_no_update() {
+    let w = admin().await;
+    due(&w);
+    write(&w.node, "UPDATE groups SET status = 'left'");
+    let before = stored(&w);
+    assert_eq!((check(&w), started(&w)), (None, None));
+    assert_eq!(stored(&w), before);
+
+    write(&w.node, "DELETE FROM kv WHERE key LIKE 'key-renewal/%'");
+    let (now, rng) = (w.node.now_secs(), &w.node.backoff_rng);
+    let again = (w.node).outbox_stored(|tx| renewal::lost(tx, &w.id, now, rng));
+    assert_eq!(again, Ok(false));
+    let left = w.node.outbox_stored(|tx| renewal::load(tx, &w.id));
+    assert_eq!(left, Ok(None));
+}
+
+/// What a damaged database holds of the key is reported, not taken for a key
+/// that was never looked at, and stays as it is.
+#[tokio::test]
+async fn a_damaged_value_is_an_error() {
+    let w = admin().await;
+    write(
+        &w.node,
+        "UPDATE kv SET value = '{' WHERE key LIKE 'key-renewal/%'",
+    );
+    let details = w.node.transact(None, |t| renewal::details(t, &w.id));
+    assert!(details.is_err());
+    let checked = w.node.transact(None, |t| renewal::check(t, &w.id));
+    assert!(checked.is_err());
+    assert_eq!(started(&w), None);
+    let kept = "SELECT value FROM kv WHERE key LIKE 'key-renewal/%'";
+    assert_eq!(query(&w.node, kept), [[SqlValue::Text("{".into())]]);
+}
+
 /// What is stored of the key goes with the group's data.
 #[tokio::test]
 async fn nothing_of_the_key_outlives_the_groups_data() {

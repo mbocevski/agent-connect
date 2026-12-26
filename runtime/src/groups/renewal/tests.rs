@@ -163,7 +163,7 @@ fn only_a_new_key_counts_as_a_renewal() {
 
 #[test]
 fn who_renews_its_key_by_itself() {
-    type Case = (&'static str, fn(&mut View), bool, Option<Paused>);
+    type Case = (&'static str, fn(&mut View), bool, Option<&'static str>);
     let cases: [Case; 8] = [
         ("admin", |_| {}, true, None),
         ("plain member", |v| v.in_charge = false, false, None),
@@ -172,15 +172,10 @@ fn who_renews_its_key_by_itself() {
             "owner with succession",
             |v| v.presence = true,
             false,
-            Some(Paused::Succession),
+            Some("succession"),
         ),
         ("63 keys", |v| v.kept_keys = 63, true, None),
-        (
-            "64 keys",
-            |v| v.kept_keys = 64,
-            false,
-            Some(Paused::KeptKeys),
-        ),
+        ("64 keys", |v| v.kept_keys = 64, false, Some("kept_keys")),
         (
             "plain member after an upgrade",
             |v| (v.in_charge, v.is_current) = (false, false),
@@ -191,13 +186,13 @@ fn who_renews_its_key_by_itself() {
             "owner with succession after an upgrade",
             |v| (v.presence, v.is_current) = (true, false),
             false,
-            Some(Paused::Succession),
+            Some("succession"),
         ),
     ];
     for (name, change, renews, paused) in cases {
         let mut one = One::new(admin(), name);
         change(&mut one.view);
-        assert_eq!(one.view.paused(), paused, "{name}");
+        assert_eq!(one.view.paused().map(Paused::name), paused, "{name}");
         let ran = one.runs(T0, T0 + 24 * HOUR);
         assert_eq!(ran.is_some(), renews, "{name}");
     }
