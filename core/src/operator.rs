@@ -287,6 +287,11 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_web_origin_is_not_none() {
+        assert!(!origins("https://a.example.org").unwrap().is_empty());
+    }
+
+    #[test]
     fn web_origins_match_by_their_exact_bytes() {
         let o = origins("https://app.example.org, http://127.0.0.1:5173,http://[::1]:80800")
             .unwrap_err();
