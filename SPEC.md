@@ -4345,7 +4345,7 @@ the mailbox is in. It sees them together here:
   `instance_id`, next to its mailbox and the `invite_id`. The same goes for a
   rejoin and for a replica that joins this way, which shows that two mailboxes
   belong to one identity. The leaf's `capabilities` (§3.2) also show roughly
-  which version the joiner runs.
+  which version the joiner runs, and whether it runs in a browser.
 - **A listing.** A listing is public and names its `IK`, its relay and its door
   (§13.1), and the relay knows which mailbox registered the door.
 - **A succession with readable votes,** as the next note says.
