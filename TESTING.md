@@ -462,6 +462,11 @@ Tests keep the sources honest:
 The Rust floors and tolerances are in `scripts/cov_ratchet.py` (`FLOORS` and
 `TOLERANCES`), Python's floor is pytest's `--cov-fail-under` in the `justfile`.
 
+By hand, run coverage as `scripts/cov.sh` (all of `just cov`; `scripts/cov.sh
+cov-rust`, `cov-py` or `cov-baseline` for a part). It compiles the instrumented
+build first, then holds the machine's suite lock for the tests only. CI runs the
+recipes themselves.
+
 **Rust coverage counts each source line once.** `cargo llvm-cov report --lcov`
 writes one `DA` record per line and instantiation of the code on it, and
 `scripts/cov_ratchet.py` takes a line as covered when any record ran it, so a

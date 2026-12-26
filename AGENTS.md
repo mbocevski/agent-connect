@@ -190,8 +190,9 @@ Python. Don't use `pip install` or global venvs.
   train goes ahead of every waiting push but the one next in line. So don't wrap `just pr`,
   `just update-branch`, `git push` or `just merge-train` in `flock`: that would
   hold the lock through the push and the calls to GitHub as well. For a heavy
-  run you start by hand, such as `just test`, `just cov` or `just ci`, use
-  `scripts/suite-lock.sh just cov`. Push with `just pr` or
+  run you start by hand, such as `just test` or `just ci`, use
+  `scripts/suite-lock.sh just test`; for coverage use `scripts/cov.sh`, which
+  compiles first and holds the lock for the tests only. Push with `just pr` or
   `just update-branch`, not a bare `git push`. Git opens its connection to
   GitHub before the pre-push hook runs, so a hook that waits its turn for the
   lock holds an open connection, and a push that waited a quarter of an hour

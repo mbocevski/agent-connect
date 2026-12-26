@@ -603,5 +603,17 @@ def test_no_recipe_or_script_wraps_a_push_in_the_lock() -> None:
             ]
             assert not any("suite-lock" in line or "push" in line for line in code)
             continue
+        if path.name == "cov.sh":
+            # Coverage by hand: its build in a build slot, its tests in the
+            # lock, and nothing else in either. It pushes nothing.
+            code = [line.strip() for line in text.splitlines() if not line.lstrip().startswith("#")]
+            assert [line for line in code if "flock" in line or "suite-lock" in line] == [
+                "if command -v flock >/dev/null 2>&1; then",
+                'if flock -n "$base-$n" true 2>/dev/null; then',
+                "nice scripts/suite-lock.sh just cov-build",
+                'AC_COV_PREBUILT=1 exec scripts/suite-lock.sh just "$recipe"',
+            ]
+            assert not any("push" in line for line in code)
+            continue
         assert "flock" not in text, path.name
         assert "suite-lock" not in text, path.name
