@@ -31,7 +31,7 @@ FILES = {
     "delivery_queue.rs": ["LEASE_SECS"],
     "store/schema.rs": ["SCHEMA_VERSION"],
     "invites.rs": ["INVITE_WARNING"],
-    "relay.rs": ["RELAY_CODES"],
+    "relay.rs": ["RELAY_CODES", "REQUEST_TIMEOUT"],
     "limits.rs": ["MAX_DEPTH", "MAX_RECIPIENTS"],
     "schemas.rs": ["MAX_SIGNATURES"],
     "api_server/router.rs": ["MAX_AGENT_REQUESTS", "MAX_POLLS"],
@@ -60,6 +60,7 @@ def constant(path: Path, name: str) -> int | float | str | tuple[str, ...]:
     text = path.read_text(encoding="utf-8")
     (value,) = re.findall(rf"^pub const {name}: [^=]+=\s([^;]+);", text, re.MULTILINE)
     value = re.sub(r"\\\n\s*", "", value)  # a text goes on on the next line
+    value = re.sub(r"^Duration::from_secs\((.+)\)$", r"\1", value)
     if value.startswith("["):
         return tuple(str(text) for text in re.findall(r'"([^"]*)"', value))
     if value.startswith('"'):

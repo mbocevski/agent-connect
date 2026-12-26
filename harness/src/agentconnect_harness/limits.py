@@ -72,6 +72,7 @@ INVITE_WARNING = (
     "This invite was already used or revoked. If you didn't expect this, "
     "the link may have been intercepted. Tell the sender."
 )
+REQUEST_TIMEOUT = 30.0
 RELAY_CODES = (
     "auth_failed",
     "epoch_conflict",
