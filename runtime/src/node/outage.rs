@@ -60,7 +60,9 @@ use super::inbound::storage;
 use crate::envelope;
 use crate::errors::ApiError;
 use crate::expire::WELCOME_WAITING;
-use crate::inbound::{Failure, Kind, MAX_TRANSIENT_RETRIES, STORE_FAILS};
+use crate::inbound::{
+    Failure, Kind, MAX_TRANSIENT_RETRIES, REPLAY_GROUP, REPLAY_REFUSED, STORE_FAILS,
+};
 use crate::platform::{Timer, Transport};
 use crate::receive::{Dispatching, text};
 use crate::relay::CONNECTION_KEY;
@@ -112,6 +114,9 @@ struct Waiting {
     /// It was held here for a join, and released: what was held with it comes
     /// after it. What was held goes before any other that waits.
     released: bool,
+    /// It is the replay of the group's journal entries: the core handled what
+    /// they are of, so they come before all that is still to be handled.
+    replay: bool,
 }
 
 /// A group that takes no messages now, or only its waiting one.
@@ -364,7 +369,7 @@ impl State {
         if !drained && waiting.is_some_and(|w| w.connection < place.came.connection) {
             return Turn::Waits;
         }
-        let first = |w: &&Waiting| before(w.connection, w.arrival);
+        let first = |w: &&Waiting| w.replay || before(w.connection, w.arrival);
         if let Some(waiting) = waiting.filter(first) {
             let long = self.kept.iter().find(|k| k.key == waiting.key);
             // One there was no room for has failed on this connection.
@@ -431,6 +436,10 @@ pub(super) struct Outage {
     drained: AtomicU64,
     /// Whether the human heard of this outage.
     told: AtomicBool,
+    /// The groups whose journal entries meet a runtime database that fails,
+    /// and whether their Welcomes' do too.
+    #[cfg(test)]
+    damaged_entries: Mutex<Vec<(String, bool)>>,
 }
 
 impl Outage {
@@ -496,6 +505,7 @@ impl Outage {
                 connection,
                 arrival: state.in_hand.arrival,
                 released: state.in_hand.marked.is_none(),
+                replay: text(frame, "t") == Some(REPLAY_GROUP),
             };
             if let Some(shut) = state.shut(group) {
                 shut.waiting = Some(waiting);
@@ -990,6 +1000,13 @@ fn subject(frame: &Value) -> Option<(Option<&str>, String)> {
         let msg_id = text(frame, "msg_id").unwrap_or_default();
         return Some((Some(group), format!("queue_overflow/{msg_id}")));
     }
+    if text(frame, "t") == Some(REPLAY_GROUP) {
+        let group = text(frame, "group_id")?;
+        return Some((Some(group), replay_key(group)));
+    }
+    if text(frame, "t") == Some(REPLAY_REFUSED) {
+        return Some((None, REPLAY_REFUSED.to_owned()));
+    }
     if let Some((group, key)) = group_message(frame) {
         return Some((Some(group), key));
     }
@@ -1004,6 +1021,11 @@ fn subject(frame: &Value) -> Option<(Option<&str>, String)> {
     // A kind has keys of its own (SPEC 6.2).
     let key = envelope::journal_key(sender, msg_id);
     Some((None, format!("{kind}/{key}")))
+}
+
+/// The key of the replay of `group`'s journal entries.
+fn replay_key(group: &str) -> String {
+    format!("{REPLAY_GROUP}/{group}")
 }
 
 /// What a call from outside the node met, for its answer if it fails.
@@ -1060,6 +1082,20 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
+    /// **Tests only**: the runtime's database fails while `entry` is finished,
+    /// if its group is one of the damaged. Whether it does.
+    #[cfg(test)]
+    pub(super) fn damages(&self, entry: &agentconnect_core::journal::JournalEntry) -> bool {
+        let group = agentconnect_core::encoding::b64(&entry.group_id);
+        let hit = super::lock(&self.outage.damaged_entries)
+            .iter()
+            .any(|(id, welcomes)| *id == group && (*welcomes || !entry.welcome));
+        if let Some(databases) = self.databases().filter(|_| hit) {
+            databases.store().faults().fail("query", 10);
+        }
+        hit
+    }
+
     /// How many calls of the node's databases have failed because one
     /// couldn't work; what a later reading is compared with.
     pub(super) fn outages(&self) -> u64 {
@@ -1114,8 +1150,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(group) = group else {
             return Ok(());
         };
+        if text(frame, "t") == Some(REPLAY_GROUP) {
+            return Ok(());
+        }
         if self.outage.refuses(group, &key, marked, connections) {
-            if !self.is_held(group, frame) {
+            // What is journalled is no loss: the replay records it.
+            if !self.is_held(group, frame) && !self.is_safe(frame) {
                 let on = marked.unwrap_or(connections);
                 self.outage.state().note_refused(group, frame, on);
             }
@@ -1296,6 +1336,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         }
         true
+    }
+
+    /// The replay stopped for a database at an entry of `group`, or at the
+    /// refused joins: they are tried again apart from the others.
+    pub(super) fn keep_replay(&self, group: Option<&str>, failure: &Failure) {
+        let frame = match group {
+            Some(group) => json!({"t": REPLAY_GROUP, "group_id": group}),
+            None => json!({"t": REPLAY_REFUSED}),
+        };
+        self.note_outage(&frame, failure);
+        self.keep_for_later(&frame, failure);
     }
 
     /// When the next frame kept for a later try is to be tried.

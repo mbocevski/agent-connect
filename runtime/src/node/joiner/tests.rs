@@ -2986,6 +2986,29 @@ async fn a_kept_leave_that_cant_be_recorded_doesnt_stop_the_start() {
     assert_eq!(frames(&w.node).len(), 1);
 }
 
+/// The database fails while a start records a refused join: that is of no
+/// group, so the replay goes on, and the join is recorded at a later try.
+#[tokio::test]
+async fn a_refused_join_that_waits_for_the_database_doesnt_stop_the_start() {
+    let w = world();
+    let (mut ann, _again, env) = refused(&w).await;
+    w.node
+        .failpoints_for_tests()
+        .arm("welcome.after_core", crate::platform::Action::Error, 1)
+        .unwrap();
+    w.node.route_env(&env).await.unwrap_err();
+    let databases = w.node.databases().unwrap();
+    databases.store().faults().fail_some("query", 10, 0, 1);
+    drop(databases);
+    w.node.replay().await.unwrap();
+    assert_eq!(kept_leaves(&w.node).len(), 1);
+    assert!(w.node.outage_waits(), "to be tried again");
+    take(&w, &json!({"t": crate::inbound::REPLAY_REFUSED}));
+    assert_eq!(kept_leaves(&w.node).len(), 0);
+    leaves_once(&w, &mut ann);
+    assert!(!w.node.outage_waits());
+}
+
 /// A kept leave whose context this runtime didn't write is dropped, and
 /// doesn't stop the start.
 #[tokio::test]

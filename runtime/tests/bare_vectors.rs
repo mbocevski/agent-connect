@@ -132,6 +132,14 @@ impl Journal for Replay<'_> {
         Box::pin(async move { goes })
     }
 
+    fn set_aside(&self, _: &String, _: &Failure) -> bool {
+        false
+    }
+
+    fn passes_over(&self, _: &String) -> bool {
+        false
+    }
+
     fn fail_entry_bare<'a>(&'a self, entry: &'a String) -> BoxFuture<'a, bool> {
         self.call(json!(["fail_entry_bare", entry]));
         let goes = self.entry(entry)["bare_goes"].as_bool().unwrap();
