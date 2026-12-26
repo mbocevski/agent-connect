@@ -2479,10 +2479,11 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn record_keys(&self, first: &[u8], last: &[u8]) -> Result<Vec<Vec<u8>>> {
-        self.conn()
-            .prepare_cached("SELECT key FROM agentconnect_records WHERE key BETWEEN ?1 AND ?2")
-            .and_then(|mut stmt| stmt.query_map((first, last), |r| r.get(0))?.collect())
-            .map_err(|e| self.failed(e))
+        self.read(|| {
+            self.conn()
+                .prepare_cached("SELECT key FROM agentconnect_records WHERE key BETWEEN ?1 AND ?2")
+                .and_then(|mut stmt| stmt.query_map((first, last), |r| r.get(0))?.collect())
+        })
     }
 }
 
@@ -4758,8 +4759,11 @@ mod tests {
             result: Some(b"r".to_vec()),
             context: None,
         };
-        let uses: [(&str, Uses); 8] = [
+        let uses: [(&str, Uses); 9] = [
             ("get_record", |s| Ok(s.get_record(b"undone")?.is_some())),
+            ("record_keys", |s| {
+                Ok(!s.record_keys(b"undone", b"undone")?.is_empty())
+            }),
             ("journal_get", |s| {
                 Ok(s.journal_get(b"s", "undone")?.is_some())
             }),
