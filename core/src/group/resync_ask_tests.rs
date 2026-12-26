@@ -870,7 +870,7 @@ fn a_full_list_of_leaves_makes_no_room_for_itself() {
     for _ in 0..MAX_LEAVES - 2 {
         let private = rng.array::<32>().unwrap().to_vec().into();
         let hash = rng.array().unwrap();
-        kept.keep(leaf_keys::LeafKey { hash, private }, epoch + 9, true);
+        kept.keep(leaf_keys::LeafKey { hash, private }, epoch + 9, Some(7));
     }
     assert_eq!(kept.hashes().count(), MAX_LEAVES - 2);
     records::save_kept_leaf_keys(w.cs[1].store(), &gid, &kept).unwrap();

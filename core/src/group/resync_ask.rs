@@ -253,7 +253,7 @@ impl<S: Store> Client<S> {
                 held.keep_pending_leaf_key(&mut kept)?;
             }
             let now = leaf_keys::current(&self.provider, &held.mls)?;
-            kept.keep(now, held.epoch(), true);
+            kept.keep(now, held.epoch(), Some(self.now()));
             held.policy()?
         } else {
             view.policy.clone()
@@ -622,7 +622,7 @@ impl Group {
         if let Some(mut kept) = kept {
             let now = leaf_keys::current(&client.provider, &self.mls)?;
             // The return sets the epoch it was replaced in.
-            kept.keep(now, epoch, true);
+            kept.keep(now, epoch, Some(client.now()));
             records::save_kept_leaf_keys(client.provider.records(), self.group_id(), &kept)?;
         }
         // The committer was in this epoch.

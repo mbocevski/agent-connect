@@ -205,7 +205,7 @@ impl World {
                 hash: rng.array().unwrap(),
                 private: rng.array::<32>().unwrap().to_vec().into(),
             };
-            kept.keep(key, g.epoch(), true);
+            kept.keep(key, g.epoch(), Some(7));
         }
         records::save_kept_leaf_keys(c.provider.records(), g.group_id(), &kept).unwrap();
     }
@@ -817,6 +817,47 @@ fn keys_kept_before_go_with_the_membership() {
     w.accept(0, &out);
     assert!(!w.gs[1].is_active());
     assert_eq!(w.cs[1].store().holders_for_testing(&keys[1]), NOWHERE);
+}
+
+/// What the human is shown: only what the relay accepted, from the first one
+/// on, until the others are seen to follow; also after a restart, as it is
+/// read from the store.
+#[test]
+fn own_changes_are_unseen_until_the_others_follow() {
+    let clock = Arc::new(FakeClock::default());
+    let mut w = World::new(client("a", &clock), None);
+    w.join(client("b", &clock));
+    w.join(client("c", &clock));
+    w.all_heard();
+    let unseen = |w: &World| {
+        let u = w.gs[0].changes_unseen(&w.cs[0]).unwrap()?;
+        Some((u.count, u.since, u.first_epoch, u.leaf_keys))
+    };
+    assert_eq!(unseen(&w), None);
+    w.update(0);
+    w.discard(0);
+    assert_eq!(unseen(&w), None, "the relay refused it");
+
+    let first = clock.unix_millis() / 1000;
+    let out = w.update(0);
+    w.accept(0, &out);
+    let epoch = w.gs[0].epoch();
+    clock.advance(Duration::from_hours(24));
+    let c = w.cs[2].instance().identity().to_owned();
+    let out = w.gs[0].remove(&w.cs[0], &c).unwrap();
+    w.accept(0, &out);
+    assert_eq!(unseen(&w), Some((2, first, epoch, 4)));
+    let again = w.cs[0].load_group(w.gs[0].group_id()).unwrap().unwrap();
+    let read = again.changes_unseen(&w.cs[0]).unwrap().unwrap();
+    assert_eq!((read.count, read.since), (2, first));
+
+    // A client that keeps no keys can't tell.
+    w.cs[0].keep_leaf_keys_for_testing(false);
+    assert_eq!(unseen(&w), None);
+    w.cs[0].keep_leaf_keys_for_testing(true);
+
+    w.hear(0, 1);
+    assert_eq!(unseen(&w), None);
 }
 
 /// A request to come back names every leaf there is a key for, and may name
