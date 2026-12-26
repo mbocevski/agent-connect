@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use agentconnect_core::commit_check::{COMMIT, COMMIT_SAVED, COMMIT_UNREADABLE};
+use agentconnect_core::read_check::READ_CHECK;
 use agentconnect_core::{EncryptedDb, Rng};
 
 use super::*;
@@ -705,6 +706,28 @@ fn a_vfs_store_that_cant_say_takes_no_further_transaction() {
         .unwrap();
     assert_eq!(rows, [[text("a")]]);
     put(&s, "b").unwrap();
+}
+
+/// So it does if the look at what was read fails as well, as it must when the
+/// files give nothing any more: "it failed" would be taken for "undone".
+#[test]
+fn a_store_that_cant_say_isnt_taken_for_one_that_undid() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key("cant-say-or-read");
+    let path = made(&dir, &k);
+    let open = || SqlCipherStorage::open_in("unix", path.to_str().unwrap(), &k).unwrap();
+    let s = open();
+    let faults = s.faults().clone();
+    s.faults()
+        .on_end(move || faults.fail(READ_CHECK, rusqlite::ffi::SQLITE_IOERR));
+    s.faults()
+        .fail(COMMIT_UNREADABLE, rusqlite::ffi::SQLITE_IOERR);
+    assert_eq!(put(&s, "a"), Err(StorageError::OutcomeUnknown));
+    drop(s);
+    let rows = open()
+        .transaction(|tx| tx.query("SELECT k FROM t", &[]))
+        .unwrap();
+    assert_eq!(rows, [[text("a")]], "it was saved");
 }
 
 /// Only a transaction that wrote, in the browser's store, is marked: one

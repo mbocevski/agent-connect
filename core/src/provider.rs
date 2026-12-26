@@ -3264,6 +3264,23 @@ mod tests {
         store.commit().unwrap();
     }
 
+    /// So it is if the look at what was read fails as well.
+    #[test]
+    fn a_store_that_cant_say_isnt_taken_for_one_that_undid() {
+        use super::sealed::Backend as _;
+        use crate::commit_check::COMMIT_UNREADABLE;
+        use crate::read_check::READ_CHECK;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (k, path, files) = (key("cant-say-or-read"), db(&dir), DiskFiles::default());
+        let store = SqliteStore::open_in("unix", name(&path), &k, &files).unwrap();
+        let faults = store.faults().unwrap().clone();
+        let armed = faults.clone();
+        faults.on_end(move || armed.fail(READ_CHECK, rusqlite::ffi::SQLITE_IOERR));
+        let unknown = put_with(&store, COMMIT_UNREADABLE, b"1");
+        assert_eq!(unknown, Err(Error::OutcomeUnknown));
+    }
+
     /// Whoever asked is told once that the store ended, and not before.
     #[test]
     fn the_end_of_a_store_is_told_once() {
