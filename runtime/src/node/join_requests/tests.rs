@@ -2213,3 +2213,43 @@ async fn an_approval_that_names_a_device_takes_only_that_one() {
     assert_eq!(waiting["device_key"], key(&copy));
     node.stop().await;
 }
+
+/// The seal hides the device key from the relay, not from the human: a sealed
+/// request is listed with its own key, and an approval that names the device
+/// takes it only by that key.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_request_shows_its_device_key_and_is_approved_by_it() {
+    let w = world("sealed-device", |_| {});
+    let mine = copy_of_own_key(&w, "node-join-request/sealed-device/mine");
+    let secret = invite(&w, 1);
+    let (raw, mailbox) = request(&mine, &secret);
+    let env = envelope(&w, &mailbox, &seal_request(&w.rng, &secret, &raw).unwrap());
+    let id = env["msg_id"].as_str().unwrap();
+    w.node.route_env(&env).await.unwrap();
+    waits(&w, &env);
+    let key = |c: &Client<MemoryStore>| crate::device_key::device_key(&c.instance().public_key());
+    assert_eq!(events(&w, "pending_approval")[0]["device_key"], key(&mine));
+
+    let other = key(&w.joiner);
+    let node = Arc::new(w.node);
+    node.start_knocks();
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let caller = crate::node::api::Caller::Human(digest.admit("t").unwrap());
+    let listed = Value::from(&node.approvals_list(&caller).unwrap());
+    let [waiting] = &listed["approvals"].as_array().unwrap()[..] else {
+        panic!("{listed}")
+    };
+    assert_eq!(
+        (&waiting["request_id"], &waiting["device_key"]),
+        (&json!(id), &json!(key(&mine)))
+    );
+
+    let human = digest.admit("t").unwrap();
+    let status = || query(&node, "SELECT status FROM approvals");
+    let refused = node.approve_device(&human, id, None, &other).unwrap_err();
+    assert_eq!(refused.code, "device_mismatch");
+    assert_eq!(status(), [[text("pending")]]);
+    node.approve_device(&human, id, None, &key(&mine)).unwrap();
+    assert_eq!(status(), [[text("approving")]]);
+    node.stop().await;
+}
