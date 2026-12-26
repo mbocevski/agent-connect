@@ -235,8 +235,36 @@ def pytest_configure_node(node: Any) -> None:
     node.workerinput[SEED_ENV] = node.config.stash[_SEED_KEY]
 
 
-def pytest_report_header(config: pytest.Config) -> str:
-    return f"{SEED_ENV}={config.stash[_SEED_KEY]}"
+ON_DISK_NOTE = (
+    "test data is on disk: daemon tests may run into their time limits under load; "
+    "use scripts/ram-tmp.sh"
+)
+
+
+def disk_note(
+    base: Path, environ: Mapping[str, str], mounts: Path = Path("/proc/self/mounts")
+) -> str | None:
+    """``ON_DISK_NOTE`` if ``base``, where the tests put their data, isn't in
+    memory. Nothing in CI, or where there is no table of mounts (macOS)."""
+    if environ.get("CI", "") != "" or not mounts.is_file():
+        return None
+    base = base.resolve()
+    lines = mounts.read_text(encoding="utf-8", errors="replace").splitlines()
+    holding = [
+        (len(point), n, kind)
+        for n, (_, point, kind, *_) in enumerate(line.split() for line in lines)
+        if base.is_relative_to(point)
+    ]
+    # The longest mount point holds it; of two at one point, the later one.
+    if not holding or max(holding)[2] in ("tmpfs", "ramfs"):
+        return None
+    return ON_DISK_NOTE
+
+
+def pytest_report_header(config: pytest.Config) -> list[str]:
+    base = Path(config.getoption("basetemp") or tempfile.gettempdir())
+    note = disk_note(base, os.environ)
+    return [f"{SEED_ENV}={config.stash[_SEED_KEY]}", *([] if note is None else [note])]
 
 
 def pytest_terminal_summary(

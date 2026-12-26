@@ -432,3 +432,52 @@ def test_git_variables_of_a_hook_do_not_reach_the_tests(
         capture_output=True,
     )
     assert refs.stdout == b""
+
+
+# -- test data on disk --------------------------------------------------------------------
+
+MOUNTS = """\
+/dev/root / btrfs rw 0 0
+shm /memory tmpfs rw 0 0
+tmpfs /scratch tmpfs rw 0 0
+/dev/sdb /scratch ext4 rw 0 0
+"""
+
+
+@pytest.mark.parametrize(
+    ("base", "environ", "said"),
+    [
+        ("/memory/run", {}, False),
+        ("/home/someone/tmp", {}, True),
+        ("/memoryless", {}, True),
+        # Mounted over: the later mount is the one that holds it.
+        ("/scratch/run", {}, True),
+        ("/home/someone/tmp", {"CI": "true"}, False),
+    ],
+)
+def test_data_on_disk_is_said(
+    tmp_path: Path, base: str, environ: dict[str, str], said: bool
+) -> None:
+    conftest = _root_conftest()
+    mounts = tmp_path / "mounts"
+    mounts.write_text(MOUNTS)
+    note = conftest.disk_note(Path(base), environ, mounts)
+    assert note == (conftest.ON_DISK_NOTE if said else None)
+
+
+def test_nothing_is_said_without_a_table_of_mounts(tmp_path: Path) -> None:
+    conftest = _root_conftest()
+    assert conftest.disk_note(Path("/home"), {}, tmp_path / "absent") is None
+
+
+def test_the_header_says_what_disk_note_says(
+    project: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CI", raising=False)
+    project.makepyfile("def test_ok(): pass")
+    # The run's data goes here, whatever the machine's temporary directory is.
+    base = project.path / "base"
+    result = project.runpytest_subprocess(f"--basetemp={base}")
+    conftest = _root_conftest()
+    note = conftest.disk_note(base, {})
+    assert (conftest.ON_DISK_NOTE in result.stdout.lines) == (note is not None)
