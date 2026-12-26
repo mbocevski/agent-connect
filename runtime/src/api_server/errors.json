@@ -182,7 +182,7 @@
   {
     "status": 409,
     "code": "leaving",
-    "meaning": "Send, floor grant or introduce, with the agent token: this instance is leaving the group, so the agent has nothing more to do with it. A leave that is blocked (`leave_blocked`) doesn't count."
+    "meaning": "Send, floor grant or introduce, with the agent token: this instance is leaving the group, so the agent has nothing more to do with it. That holds too while the leave is blocked (`leave_blocked`)."
   },
   {
     "status": 409,

@@ -1038,8 +1038,8 @@ mod tests {
     }
 
     /// While this instance is leaving the group the agent's messages and floor
-    /// grants are refused; a person's go, and so do the runtime's own. If the
-    /// leave is blocked, the agent's go too.
+    /// grants are refused; a person's go, and so do the runtime's own. That
+    /// holds while the leave is blocked too.
     #[tokio::test]
     async fn an_agents_message_to_a_group_it_is_leaving_is_refused() {
         let (_dir, node, group) = node();
@@ -1054,16 +1054,18 @@ mod tests {
         };
         let agents_text = agents(&group, "a2a.message", &text());
         let queued = || query(&node, "SELECT seq FROM outbox").len();
-        leave("");
         let before = queued();
         let grant = Message {
             floor_grant: true,
             ..agents(&group, "control.floor", &json!({"holder": node.me()}))
         };
-        for message in [&agents_text, &grant] {
-            match node.queue_message(message).unwrap() {
-                Queued::Refused(e) => assert_eq!((e.status, e.code.as_str()), (409, "leaving")),
-                Queued::Done(..) => panic!("sent"),
+        for blocked in ["", "blocked", "timeout"] {
+            leave(blocked);
+            for message in [&agents_text, &grant] {
+                match node.queue_message(message).unwrap() {
+                    Queued::Refused(e) => assert_eq!((e.status, e.code.as_str()), (409, "leaving")),
+                    Queued::Done(..) => panic!("sent: {blocked}"),
+                }
             }
         }
         assert_eq!(queued(), before);
@@ -1074,11 +1076,7 @@ mod tests {
         done(node.queue_message(&persons).unwrap());
         let own = control(&group, "control.leave", &json!({}));
         done(node.queue_message(&own).unwrap());
-        for blocked in ["blocked", "timeout"] {
-            leave(blocked);
-            done(node.queue_message(&agents_text).unwrap());
-        }
-        assert_eq!(queued(), before + 4);
+        assert_eq!(queued(), before + 2);
     }
 
     /// The agent's message takes its hop from the last message that

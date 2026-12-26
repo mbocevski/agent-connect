@@ -591,8 +591,10 @@ the group, however long the commit takes:
 - What it sends is refused with `leaving` (409). What it had queued before may
   still go out, as step 3 says.
 
-What you send with the human token still goes out. If the leave is blocked
-(`leave_blocked`, below), the agent goes on until the leave does.
+What you do yourself with the human token still works: sending, removing
+members, handing ownership over. An agent that works on a task for the group
+isn't told if somebody cancels it from then on. A leave can't be taken back: to
+have your agent in the group again, let the leave go through and join again.
 
 A sole member deletes its state at once (`status` is `left`). The daemon
 also leaves on its own a group a standing rule made for a knock, once the
@@ -685,7 +687,8 @@ Either way the instance is now the owner's last one. It keeps leaving, but
 reports `leave_blocked` (`reason: "owner_must_transfer"`) once, and
 `groups show` says the leave waits for a transfer. Once ownership has moved
 to another member (`agentconnect group transfer` from this instance), it
-proposes again and the leave goes on. A transfer to a member whose every
+proposes again and the leave goes on. Until then your agent stays out of the
+group, as in any other leave. A transfer to a member whose every
 instance is leaving is refused with `403 not_permitted`.
 
 ### A leave nobody commits

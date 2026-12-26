@@ -2298,8 +2298,9 @@ Notes on the table:
   proposal; membership changes only with the commit. However long the commit
   takes, its agent SHOULD NOT get what arrives in the group from then on, or
   send to it (the reference daemon drops the one and refuses the other with
-  `leaving`), unless the leave can't go on until the member has handed over
-  ownership. What had arrived for the agent before MAY still be given to it, and
+  `leaving`). That holds too while the leave can't go on until the member has
+  handed over ownership: otherwise the owner could bring the agent back in by
+  handing ownership to a member that is leaving. What had arrived for the agent before MAY still be given to it, and
   what it had queued before MAY still go out.
 - **The owner transfers ownership before it leaves.** Otherwise the group
   would be left with no owner, and no policy change could ever pass again.

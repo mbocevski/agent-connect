@@ -666,10 +666,10 @@ impl<T: Transport + 'static, M: Timer + 'static> MismatchHost for GroupsHost<'_,
     }
 }
 
-/// What a `leave_blocked` event says about the agent, which goes on
+/// What a `leave_blocked` event says about the agent
 /// ([`crate::store::leaves::agent_is_out`]).
 const LEAVE_BLOCKED_NOTE: &str =
-    "Until the leave goes on, your agent still gets this group's messages and can send to it.";
+    "Your agent gets nothing new of this group and can't send to it, also while the leave waits.";
 
 impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_, '_, T, M> {
     fn emit<'r>(

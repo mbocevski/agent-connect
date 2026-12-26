@@ -2034,7 +2034,7 @@ def _echo_own_leave(view: dict[str, Any]) -> None:
         if view["leaving"]["blocked"]:
             typer.echo("  This is the owner's last instance: hand ownership over to another")
             typer.echo("  member first (`agentconnect group transfer`), and the leave goes on.")
-            typer.echo("  Until then your agent still gets the group's messages and can send.")
+            typer.echo("  Your agent gets and sends nothing new in the group meanwhile.")
     if view["mismatch_leave"] is not None:
         typer.echo(f"Mismatch  {_mismatch_leave(view['mismatch_leave'])}")
 
