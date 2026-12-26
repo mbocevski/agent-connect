@@ -1544,6 +1544,28 @@ mod tests {
         assert_eq!(requests(&w), Vec::<(String, String)>::new());
     }
 
+    /// With the separate-OS-user mode's rules in force, the human's
+    /// `--pinned-only` invite is made, not refused as without them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_isolated_node_makes_a_pinned_only_invite() {
+        let w = world();
+        w.node
+            .set_isolation(crate::node::api::Isolation {
+                rules_active: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        let made = w
+            .node
+            .create_invite(&human, &w.group, &body(&json!({"pinned_only": true})))
+            .await
+            .unwrap();
+        let made = Value::from(&made);
+        assert!(made["url"].is_string(), "{made}");
+    }
+
     /// The host's parts answer from the node: a join request is the core's
     /// JSON, a join is started pending, a frame row is queued and the outbox
     /// woken.
