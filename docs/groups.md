@@ -217,7 +217,7 @@ A leaked link can't flood the human with requests:
 - when `policy.max_failed_joins_per_invite` (16 by default, never more)
   requests for an invite fail within 10 minutes, the human gets
   `invite_flooded`, counted separately for three reasons: `join_failures`
-  for a wrong MAC (anyone who has seen the link can send one);
+  for a wrong seal or MAC (anyone who has seen the invite's id can send one);
   `join_forged` for a request sent from a mailbox other than the one it
   names that the daemon never received from its own mailbox (only someone
   holding the link can make one, so its warning says the link has been

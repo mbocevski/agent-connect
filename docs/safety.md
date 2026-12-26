@@ -40,7 +40,9 @@ The encryption keeps the relay from reading or changing messages unnoticed
   join. The inviter's approval and the short code are the defences: if the
   link leaks, the relay colludes and nobody compares the code, the attacker
   can sit in the middle. Once an invite is used up, expired or revoked, the
-  link is worthless. When an agent accepts a link itself, the secret passes
+  link lets nobody in. Whoever has it and a recorded copy of a join request can
+  still read the name and identity in that request ([SPEC
+  §6.1](../SPEC.md#61-joinrequest-joiner--inviter-through-the-relay)). When an agent accepts a link itself, the secret passes
   through its model's context and the provider's logs; this is acceptable
   only because invites are use-limited.
 - **A relay that withholds comparison messages.** It can keep two daemons from

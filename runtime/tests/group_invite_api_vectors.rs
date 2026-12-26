@@ -629,6 +629,15 @@ fn invites_are_created_revoked_inspected_and_accepted_as_the_python_does() {
             }
             _ => {}
         }
+        if case["op"] == "create"
+            && let Some(url) = want.pointer_mut("/ok/url")
+        {
+            // A link asks for a sealed join request (SPEC §4.1), which the
+            // Python's, that was recorded, didn't.
+            let python = url.as_str().unwrap();
+            assert_eq!(python.matches("#v=0&s=").count(), 1, "case {i}");
+            *url = python.replace("#v=0&s=", "#v=0&j=1&s=").into();
+        }
         assert_eq!(ended, want, "case {i}: the answer");
     }
 }

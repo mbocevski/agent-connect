@@ -3318,6 +3318,176 @@ fn sealed_vote_vectors() {
     check_or_write(name, &out);
 }
 
+/// `sealed-join-requests.json`: the join request as a link with `j=1` asks for
+/// it, and the links that do. The seal doesn't depend on what the KeyPackage
+/// is, so placeholder bytes stand for it.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sealed_join_request_vectors() {
+    use crate::join::{JoinRequest, SEALED_REQUEST_LEN, open_request, seal_request};
+
+    let name = "sealed-join-requests.json";
+    let (seed, rng) = vector_rng(name);
+    let invite = InviteSecret::from_parts(rng.array().unwrap(), &rng.array().unwrap());
+    let other = InviteSecret::from_parts(rng.array().unwrap(), &rng.array().unwrap());
+    let json_for = |invite: &InviteSecret, display_name: &str| {
+        let mut r = JoinRequest {
+            invite_id: *invite.id(),
+            display_name: display_name.to_owned(),
+            key_package: rng.array::<64>().unwrap().to_vec(),
+            mailbox_id: mailbox_id(&rng.array::<32>().unwrap()),
+            mac: [0; 32],
+            sig: Some(rng.array().unwrap()),
+        };
+        r.mac = join_request_mac(&invite.join_key(), &r.mac_input());
+        r.to_json().unwrap()
+    };
+    let mut out = header(
+        "SPEC 6.1 sealed JoinRequests. `wire` is the JCS of {invite_id, sealed, v: 0}. sealed = salt(32) || ChaCha20-Poly1305(key, nonce 0^12, 'agentconnect/v0/join-seal' || invite_id, u32be(length) || request || zeros), the padded text 8192 bytes long, key = HKDF-SHA256(ikm = invite_secret, salt = invite_id, info = 'agentconnect/v0/join-seal' || salt, L = 32). Each `invalid` one is refused with `error` under its own `invite_id` and `invite_secret`. `links`: `seals` is whether the link asks for the sealed form, and `url` is also what formatting it again gives. The KeyPackages are placeholders.",
+        &seed,
+    );
+    let secret_of = |s: &InviteSecret| (s.id_b64(), b64(s.secret()));
+    let (id, secret) = secret_of(&invite);
+    out["invite_id"] = json!(id);
+    out["invite_secret"] = json!(secret);
+    let bob = json_for(&invite, "Bob's agent");
+    let good = seal_request(&rng, &invite, &bob).unwrap();
+    let longest = json_for(&invite, &"\u{1D11E}".repeat(80));
+    out["sealed"] = [
+        ("a short name", bob.clone(), good.clone()),
+        (
+            "the longest name",
+            longest.clone(),
+            seal_request(&rng, &invite, &longest).unwrap(),
+        ),
+    ]
+    .into_iter()
+    .map(|(case, request, wire)| {
+        assert_eq!(*open_request(&invite, &wire).unwrap(), request);
+        json!({"name": case, "request": s(&request), "wire": s(&wire)})
+    })
+    .collect();
+
+    // Changes to the sealed bytes, and padded texts under the right key.
+    let outer: Value = serde_json::from_slice(&good).unwrap();
+    let sealed = crate::encoding::b64_decode(outer["sealed"].as_str().unwrap(), "sealed").unwrap();
+    let wire = |id: &str, sealed: &[u8]| {
+        s(
+            &crate::encoding::jcs(&json!({"v": 0, "invite_id": id, "sealed": b64(sealed)}))
+                .unwrap(),
+        )
+    };
+    let edit = |at: usize| {
+        let mut bytes = sealed.clone();
+        bytes[at] ^= 1;
+        wire(&id, &bytes)
+    };
+    let raw_seal = |padded: &[u8]| {
+        let label = b"agentconnect/v0/join-seal";
+        let salt: [u8; 32] = rng.array().unwrap();
+        let info = [label.as_slice(), &salt].concat();
+        let key = crate::invite::hkdf32(invite.secret(), invite.id(), &info);
+        let aad = [label.as_slice(), invite.id()].concat();
+        let ct = crate::sealed::aead_seal(&key, &[0; 12], &aad, padded).unwrap();
+        wire(&id, &[salt.as_slice(), &ct].concat())
+    };
+    let padded = |request: &[u8], len: usize, last: u8| {
+        let mut p = u32::try_from(len).unwrap().to_be_bytes().to_vec();
+        p.extend(request);
+        p.resize(SEALED_REQUEST_LEN, 0);
+        *p.last_mut().unwrap() = last;
+        raw_seal(&p)
+    };
+    let (other_id, other_secret) = secret_of(&other);
+    let for_other = json_for(&other, "Bob's agent");
+    out["invalid"] = [
+        ("another secret", s(&good), &id, &other_secret),
+        (
+            "moved to another invite",
+            wire(&other_id, &sealed),
+            &other_id,
+            &other_secret,
+        ),
+        ("another invite's", s(&good), &other_id, &other_secret),
+        ("a changed salt", edit(0), &id, &secret),
+        ("a changed ciphertext", edit(100), &id, &secret),
+        ("a changed tag", edit(sealed.len() - 1), &id, &secret),
+        (
+            "a byte short",
+            wire(&id, &sealed[..sealed.len() - 1]),
+            &id,
+            &secret,
+        ),
+        ("empty", wire(&id, &[]), &id, &secret),
+        (
+            "padding that isn't zeros",
+            padded(&bob, bob.len(), 1),
+            &id,
+            &secret,
+        ),
+        (
+            "a length over the end",
+            padded(&bob, SEALED_REQUEST_LEN, 0),
+            &id,
+            &secret,
+        ),
+        ("not padded", raw_seal(&bob), &id, &secret),
+        (
+            "a request for another invite inside",
+            padded(&for_other, for_other.len(), 0),
+            &id,
+            &secret,
+        ),
+        (
+            "a readable name beside the seal",
+            s(&good).replace("\"v\":0", "\"display_name\":\"bob\",\"v\":0"),
+            &id,
+            &secret,
+        ),
+        (
+            "another version",
+            s(&good).replace("\"v\":0", "\"v\":1"),
+            &id,
+            &secret,
+        ),
+    ]
+    .into_iter()
+    .map(|(case, wire, id, secret)| {
+        let id_bytes = crate::encoding::b64_decode_array(id, "id").unwrap();
+        let secret_bytes = crate::encoding::b64_decode_array(secret, "secret").unwrap();
+        let under = InviteSecret::from_parts(id_bytes, &secret_bytes);
+        let e = open_request(&under, wire.as_bytes()).expect_err(case);
+        json!({"name": case, "wire": wire, "invite_id": id, "invite_secret": secret, "error": e.to_string(), "kind": e.kind().as_str()})
+    })
+    .collect();
+
+    let base = format!("https://relay.example/i/{id}#v=0");
+    out["links"] = [
+        format!("{base}&j=1&s={secret}"),
+        format!("{base}&s={secret}"),
+    ]
+    .into_iter()
+    .map(|url| {
+        let link = InviteLink::parse(&url).unwrap();
+        assert_eq!(link.url(), url);
+        json!({"url": url, "seals": link.seals()})
+    })
+    .collect();
+    out["invalid_links"] = [
+        format!("{base}&j=2&s={secret}"),
+        format!("{base}&j=&s={secret}"),
+        format!("{base}&j=1&j=1&s={secret}"),
+        format!("{base}&j=1"),
+    ]
+    .into_iter()
+    .map(|url| {
+        let e = InviteLink::parse(&url).expect_err(&url);
+        json!({"url": url, "error": e.to_string(), "kind": e.kind().as_str()})
+    })
+    .collect();
+    check_or_write(name, &out);
+}
+
 /// `succession-votes.json` (ADR-008): a group's policy with succession
 /// on, valid votes and a valid commit set under it, and a case for each way
 /// a vote or a set fails. `where` says which check refuses it: `parse`

@@ -5,6 +5,7 @@
 #![no_main]
 
 use agentconnect_core::export::{identity_export_identity, unwrap_identity_export};
+use agentconnect_core::join::open_request;
 use agentconnect_core::{
     GroupMeta, GroupPolicy, InstanceCert, InviteLink, InviteMeta, InviteSecret, JoinRequest,
 };
@@ -23,6 +24,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(link) = InviteLink::parse(text) {
             let again = InviteLink::parse(&link.url()).unwrap();
             assert_eq!(again.url(), link.url());
+            assert_eq!(again.seals(), link.seals());
         }
         if let Ok(code) = std::str::from_utf8(&data[..data.len().min(43)]) {
             let _ = unwrap_identity_export(data, code);
@@ -51,5 +53,6 @@ fuzz_target!(|data: &[u8]| {
         let secret: [u8; 32] = secret.try_into().unwrap();
         let invite = InviteSecret::from_parts(id, &secret);
         let _ = invite.unwrap_welcome(&data[48..]);
+        let _ = open_request(&invite, &data[48..]);
     }
 });

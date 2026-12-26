@@ -392,6 +392,58 @@ fn replayed_join_request_cannot_re_add_a_departed_member() {
     assert!(!ga.has_pending_commit());
 }
 
+/// Whether `raw` shows `secret`: as it is, or in base64url at any offset.
+fn shows(raw: &[u8], secret: &[u8]) -> bool {
+    let has = |needle: &[u8]| raw.windows(needle.len()).any(|w| w == needle);
+    let encoded = (0..3).any(|skip| {
+        let whole = &secret[skip..skip + (secret.len() - skip) / 3 * 3];
+        has(agentconnect_core::encoding::b64(whole).as_bytes())
+    });
+    has(secret) || encoded
+}
+
+/// SPEC §6.1: a link with `j=1` gets a request that shows the relay neither the
+/// name nor the identity, however long the name is; the inviter reads both. A
+/// link without it still gets the readable form.
+#[test]
+fn a_link_that_asks_for_it_gets_a_sealed_request() {
+    use agentconnect_core::encoding::b64_decode;
+    use agentconnect_core::join::{JoinRequest, open_request};
+
+    let clock = clock();
+    let (a, b) = (peer(1, &clock), peer(2, &clock));
+    let inv = invite(&a);
+    let sealing = InviteLink::parse(&inv.url()).unwrap();
+    let old = InviteLink::parse(&inv.url().replace("&j=1", "")).unwrap();
+    assert!(sealing.seals() && !old.seals());
+    let identity = b.client.instance().identity().to_owned();
+    let key = b64_decode(identity.strip_prefix("ac:v0:").unwrap(), "ik").unwrap();
+    let mut sizes = Vec::new();
+    for name in ["Bob's agent".to_owned(), "\u{1D11E}".repeat(80)] {
+        let mut shown = Vec::new();
+        for link in [&old, &sealing] {
+            let raw = b.client.join_request_for(link, &name).unwrap();
+            let outer: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            let sealed = outer.get("sealed").and_then(|s| s.as_str());
+            let sealed = b64_decode(sealed.unwrap_or_default(), "sealed").unwrap();
+            shown.push([name.as_bytes(), &key].map(|s| shows(&raw, s) || shows(&sealed, s)));
+            sizes.push(raw.len());
+            let json = open_request(inv.secret(), &raw).unwrap();
+            // Far below the 8192 bytes that a sealed one is padded to.
+            assert!(json.len() < 5 * 1024, "{}", json.len());
+            let request = JoinRequest::from_json(&json).unwrap();
+            let v = a
+                .client
+                .verify_join_request(&request, &inv, &request.mailbox_id)
+                .unwrap();
+            assert_eq!((v.display_name(), v.identity()), (&*name, &*identity));
+        }
+        assert_eq!(shown[1], [false, false], "sealed");
+        assert!(shown[0][0], "readable: the search finds what is there");
+    }
+    assert_eq!(sizes[1], sizes[3], "the size tells nothing of the name");
+}
+
 /// Review F8: a failed `add_member` must not use up the verified request.
 #[test]
 fn verified_join_request_survives_a_failed_add() {

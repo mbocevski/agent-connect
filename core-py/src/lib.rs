@@ -502,6 +502,12 @@ impl InviteLink {
         guarded(|| Ok(self.0.relay_host().to_owned()))
     }
 
+    /// Whether the link asks for a sealed join request (`j=1`, SPEC §6.1).
+    #[getter]
+    fn seals(&self) -> bool {
+        self.0.seals()
+    }
+
     #[getter]
     fn invite_id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         guarded(|| Ok(PyBytes::new(py, self.0.secret().id())))
@@ -1120,11 +1126,8 @@ impl Client {
         link: &InviteLink,
         display_name: &str,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let json = py.detach(|| {
-            with_client!(self, |c, _g| c
-                .create_join_request(link.0.secret(), display_name)?
-                .to_json())
-        })?;
+        let json =
+            py.detach(|| with_client!(self, |c, _g| c.join_request_for(&link.0, display_name)))?;
         Ok(PyBytes::new(py, &json))
     }
 
@@ -1140,7 +1143,8 @@ impl Client {
     ) -> PyResult<VerifiedJoinRequest> {
         let v = py.detach(|| {
             with_client!(self, |c, _g| {
-                let req = core::JoinRequest::from_json(request)?;
+                let request = core::join::open_request(invite.0.secret(), request)?;
+                let req = core::JoinRequest::from_json(&request)?;
                 c.verify_join_request(&req, &invite.0, sender)
             })
         })?;

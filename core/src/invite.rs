@@ -259,10 +259,10 @@ impl Invite {
         clock.unix_millis() / 1000 >= self.expires_at
     }
 
-    /// The invite URL (SPEC §4.1).
+    /// The invite URL (SPEC §4.1). It asks for a sealed join request.
     #[must_use]
     pub fn url(&self) -> String {
-        format_url(&self.relay_host, &self.secret)
+        format_url(&self.relay_host, &self.secret, true)
     }
 }
 
@@ -271,21 +271,25 @@ impl Invite {
 pub struct InviteLink {
     relay_host: String,
     secret: InviteSecret,
+    seals: bool,
 }
 
 impl InviteLink {
-    /// Parses `https://<relay-host>/i/<invite_id>#v=0&s=<invite_secret>`.
+    /// Parses `https://<relay-host>/i/<invite_id>#v=0&j=1&s=<invite_secret>`.
     ///
     /// Rules (SPEC §4.1, plus conservative choices):
     /// - scheme `https`; `http` only for loopback hosts (local development);
     /// - no userinfo, query string or extra path segments;
     /// - `v` is required and must be `0`, otherwise [`Error::UnsupportedVersion`];
     /// - `s` is required; unknown fragment parameters are ignored;
-    ///   duplicated parameters are rejected.
+    ///   duplicated parameters are rejected;
+    /// - `j` is absent (a link of 0.2.1 or older) or `1`, otherwise
+    ///   [`Error::InviteLinkTooNew`].
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidInviteUrl`] or [`Error::UnsupportedVersion`].
+    /// [`Error::InvalidInviteUrl`], [`Error::UnsupportedVersion`] or
+    /// [`Error::InviteLinkTooNew`].
     pub fn parse(url: &str) -> Result<Self> {
         let (scheme, rest) = url
             .split_once("://")
@@ -313,11 +317,13 @@ impl InviteLink {
 
         let mut version = None;
         let mut secret = None;
+        let mut join_form = None;
         for param in fragment.split('&') {
             let (k, v) = param.split_once('=').unwrap_or((param, ""));
             let slot = match k {
                 "v" => &mut version,
                 "s" => &mut secret,
+                "j" => &mut join_form,
                 _ => continue,
             };
             if slot.replace(v).is_some() {
@@ -329,13 +335,27 @@ impl InviteLink {
             Some(_) => return Err(Error::UnsupportedVersion),
             None => return Err(Error::InvalidInviteUrl("missing v")),
         }
+        // Never read as the readable form: a joiner that can't do what the
+        // link asks for sends nothing.
+        let seals = match join_form {
+            None => false,
+            Some("1") => true,
+            Some(_) => return Err(Error::InviteLinkTooNew),
+        };
         let secret_b64 = secret.ok_or(Error::InvalidInviteUrl("missing s"))?;
         let secret = b64_decode_secret::<32>(secret_b64, "invite_secret")
             .map_err(|_| Error::InvalidInviteUrl("invite_secret"))?;
         Ok(Self {
             relay_host: host.to_owned(),
             secret: InviteSecret { id, secret },
+            seals,
         })
+    }
+
+    /// Whether the link asks for a sealed join request (`j=1`, SPEC §6.1).
+    #[must_use]
+    pub fn seals(&self) -> bool {
+        self.seals
     }
 
     /// The relay host.
@@ -350,17 +370,20 @@ impl InviteLink {
         &self.secret
     }
 
-    /// Formats the URL again.
+    /// Formats the URL again, asking for the same form of join request.
     #[must_use]
     pub fn url(&self) -> String {
-        format_url(&self.relay_host, &self.secret)
+        format_url(&self.relay_host, &self.secret, self.seals)
     }
 }
 
-fn format_url(host: &str, secret: &InviteSecret) -> String {
+fn format_url(host: &str, secret: &InviteSecret, seals: bool) -> String {
     let scheme = if is_loopback(host) { "http" } else { "https" };
+    // Before the secret: a link that lost its end isn't valid, rather than one
+    // that asks for the readable form.
+    let join_form = if seals { "&j=1" } else { "" };
     format!(
-        "{scheme}://{host}/i/{}#v=0&s={}",
+        "{scheme}://{host}/i/{}#v=0{join_form}&s={}",
         secret.id_b64(),
         b64(secret.secret())
     )
@@ -550,6 +573,41 @@ mod tests {
         assert_eq!(inv.relay_host(), "relay.example");
     }
 
+    /// A link that is parsed and formatted again asks for the same form: one
+    /// that lost its mark would have the joiner show the relay who it is.
+    #[test]
+    fn a_link_keeps_the_form_it_asks_for() {
+        let s = link();
+        for seals in [false, true] {
+            let url = format_url("relay.example", &s, seals);
+            assert_eq!(url.contains("j=1"), seals, "{url}");
+            let parsed = InviteLink::parse(&url).unwrap();
+            assert_eq!((parsed.seals(), parsed.url()), (seals, url));
+        }
+        // Wherever it stands; an unknown or an empty form is never taken for
+        // the readable one.
+        let base = format!("https://relay.example/i/{}#v=0", s.id_b64());
+        let secret = b64(s.secret());
+        let last = InviteLink::parse(&format!("{base}&s={secret}&j=1")).unwrap();
+        assert!(last.seals());
+        for form in ["&j=2", "&j=", "&j", "&j=01"] {
+            assert_eq!(
+                InviteLink::parse(&format!("{base}{form}&s={secret}")).unwrap_err(),
+                Error::InviteLinkTooNew,
+                "{form}"
+            );
+        }
+        assert_eq!(
+            InviteLink::parse(&format!("{base}&j=1&j=1&s={secret}")).unwrap_err(),
+            Error::InvalidInviteUrl("duplicate fragment parameter")
+        );
+        // Cut off anywhere, it is no link rather than one for the readable form.
+        let url = format_url("relay.example", &s, true);
+        for end in url.find('#').unwrap()..url.len() {
+            InviteLink::parse(&url[..end]).unwrap_err();
+        }
+    }
+
     #[test]
     fn invite_expiry_uses_the_clock() {
         let rng = Rng::for_test("seed-4");
@@ -575,11 +633,11 @@ mod tests {
     fn loopback_hosts_may_use_http() {
         let s = link();
         for host in ["localhost:8080", "127.0.0.1", "[::1]:9000"] {
-            let url = format_url(host, &s);
+            let url = format_url(host, &s, true);
             assert!(url.starts_with("http://"), "{url}");
             assert_eq!(InviteLink::parse(&url).unwrap().relay_host(), host);
         }
-        let url = format_url("relay.example", &s).replace("https://", "http://");
+        let url = format_url("relay.example", &s, true).replace("https://", "http://");
         assert_eq!(
             InviteLink::parse(&url).unwrap_err(),
             Error::InvalidInviteUrl("scheme must be https")

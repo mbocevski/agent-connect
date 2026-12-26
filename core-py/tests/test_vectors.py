@@ -147,7 +147,8 @@ def test_a_joiner_signs_and_a_stripped_request_is_refused(rng: random.Random) ->
     inviter, joiner = client(), client()
     inviter.create_group("Ops", "Deploys")
     invite = inviter.create_invite("relay.example.org", 3600)
-    link = ac.parse_invite_url(invite.url)
+    # The readable form, whose fields can be taken out.
+    link = ac.parse_invite_url(invite.url.replace("&j=1", ""))
     raw = joiner.create_join_request(link, "bob")
     request = json.loads(raw)
     inviter.verify_join_request(raw, invite, request["mailbox_id"])

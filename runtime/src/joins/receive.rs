@@ -11,8 +11,10 @@ use std::sync::Mutex;
 
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::invite::Invite;
+use agentconnect_core::join::open_request;
 use agentconnect_core::{Error as CoreError, ErrorKind};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use super::{JOIN_FAILURES, JOIN_FORGED, JOIN_RESENT, MAX_PENDING_PER_IDENTITY};
 use crate::envelope::inbox_sender;
@@ -414,7 +416,7 @@ pub async fn on_join_request<H: ReceiveHost + ?Sized>(
         // used" warning when its join lapses.
         return ignore();
     }
-    let Some((verified, request)) =
+    let Some((raw, verified, request)) =
         verify_join(host, &raw, &obj, &sender, &invite, &msg_id, &row).await?
     else {
         return Ok(());
@@ -422,9 +424,9 @@ pub async fn on_join_request<H: ReceiveHost + ?Sized>(
     host.recorded(env, &invite, &raw, verified, request).await
 }
 
-/// SPEC §6.2 steps 2 and 3 for an open invite's request (`_verify_join`),
-/// or `None` when it is dropped: recorded as handled, a bad signature
-/// audited, and a wrong MAC or another sender counted.
+/// SPEC §6.2 steps 2 and 3 for an open invite's request (`_verify_join`), taken
+/// out of its seal, or `None` when it is dropped: recorded as handled, a bad
+/// signature audited, and a wrong seal or MAC or another sender counted.
 async fn verify_join<H: ReceiveHost + ?Sized>(
     host: &H,
     raw: &[u8],
@@ -433,11 +435,16 @@ async fn verify_join<H: ReceiveHost + ?Sized>(
     invite: &InviteRow,
     msg_id: &str,
     row: &str,
-) -> Result<Option<(Verified, H::Request)>, GroupError> {
-    let e = match host.verify(raw, obj, sender) {
-        Ok(verified) => return Ok(Some(verified)),
-        Err(e) => e,
+) -> Result<Option<(Zeroizing<Vec<u8>>, Verified, H::Request)>, GroupError> {
+    let (raw, e) = match open_request(obj.secret(), raw) {
+        Ok(request) => match host.verify(&request, obj, sender) {
+            Ok((verified, kept)) => return Ok(Some((request, verified, kept))),
+            Err(e) => (request, e),
+        },
+        // Its size is all that is told of what doesn't open.
+        Err(e) => (Zeroizing::new(raw.to_vec()), e),
     };
+    let raw = raw.as_slice();
     if e.kind() == ErrorKind::Transient {
         // Not about the request (the core's store, randomness): it waits,
         // unacked, and nothing is recorded.

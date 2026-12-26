@@ -25,6 +25,10 @@ pub enum Error {
     /// The invite has expired (SPEC §4.3).
     #[error("invite expired")]
     InviteExpired,
+    /// An invite link that asks for a form of join request this version doesn't
+    /// know (SPEC §4.1).
+    #[error("this invite link needs a newer version of AgentConnect")]
+    InviteLinkTooNew,
     /// The object belongs to a different invite.
     #[error("invite mismatch")]
     InviteMismatch,
@@ -358,7 +362,7 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         use ErrorKind as K;
         match self {
-            Self::UnsupportedVersion => K::UnsupportedVersion,
+            Self::UnsupportedVersion | Self::InviteLinkTooNew => K::UnsupportedVersion,
             Self::InvalidListing(r)
             | Self::InvalidToken(r)
             | Self::InvalidWithdrawal(r)
@@ -488,6 +492,7 @@ mod tests {
             (Error::InvalidListing("not canonical JCS"), K::Malformed),
             (Error::InvalidOwnerFile("not I-JSON"), K::Malformed),
             (Error::UnsupportedVersion, K::UnsupportedVersion),
+            (Error::InviteLinkTooNew, K::UnsupportedVersion),
             (Error::KeyPackageReused, K::KeyPackageReused),
             (Error::CredentialMismatch("x"), K::CredentialMismatch),
             (Error::HpkeKeyLength, K::KeyLength),

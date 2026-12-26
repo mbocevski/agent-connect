@@ -35,7 +35,7 @@ from agentconnect_harness.cluster import (
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay_link import relay_request
 from agentconnect_harness.rust_node import ApiCallError
-from agentconnect_harness.wire import b64, unb64
+from agentconnect_harness.wire import b64, join_request, unb64
 from agentconnect_sdk import AgentConnect
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
@@ -405,13 +405,13 @@ async def saw(gid: str, expected: dict[Member, Expect]) -> None:
             assert sorted(recorded) == want, m.node.name
 
 
-def forged_request(stale: dict[str, Any], url: str, name: str) -> bytes:
+def forged_request(stale: dict[str, Any], own_url: str, url: str, name: str) -> bytes:
     """A link holder wraps a KeyPackage it saw elsewhere (a JoinRequest its
-    victim sent to the holder's own invite) in a JoinRequest for ``url``,
+    victim sent to the holder's own invite, ``own_url``) in a JoinRequest for ``url``,
     under a name of its choice: it holds the link, so it can compute the MAC
     (docs/groups.md#multi-use-invites-and-approvals)."""
     link = ac.parse_invite_url(url)
-    request = json.loads(unb64(stale["env"]["ct"]))
+    request = join_request(stale["env"]["ct"], own_url)
     kp = unb64(request["key_package"])
     mac = ac.join_request_mac(link.invite_id, link.secret_bytes(), kp, request["mailbox_id"], name)
     # Without ``sig``: the holder has the link, not the KeyPackage's key.
@@ -565,7 +565,7 @@ async def lifecycle(  # noqa: PLR0915
         "kind": "join_request",
         "msg_id": msg_id,
         "sender": mallory.mailbox,
-        "ct": b64(forged_request(stale, url, "bob (laptop)")),
+        "ct": b64(forged_request(stale, bait["url"], url, "bob (laptop)")),
     }
     link = ac.parse_invite_url(url)
     forged = {"t": "join", "invite_id": link.invite_id_b64, "env": env}

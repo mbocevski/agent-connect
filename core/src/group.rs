@@ -26,7 +26,7 @@ use crate::encoding::{b64, b64_decode, hex};
 use crate::error::{Error, Result, mls, storage};
 use crate::failpoint::Failpoints;
 use crate::identity::Instance;
-use crate::invite::{Invite, InviteMeta, InviteSecret};
+use crate::invite::{Invite, InviteLink, InviteMeta, InviteSecret};
 use crate::join::{JoinRequest, check_display_name, join_request_mac};
 use crate::journal::{
     self, JournalEntry, Journaled, Refusal, RefusedJoin, Stored, Tx, WELCOME_SCOPE, keeps_state,
@@ -783,6 +783,24 @@ impl<S: Store> Client<S> {
         request.mac = join_request_mac(&invite.join_key(), &request.mac_input());
         request.sig = Some(self.instance.sign(&request.signing_input()));
         Ok(request)
+    }
+
+    /// The bytes of a JoinRequest for `link`, in the form the link asks for:
+    /// sealed for a link with `j=1`, whatever happens (SPEC §6.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::create_join_request`], and [`Error::Malformed`] for a
+    /// request that is too long to seal.
+    pub fn join_request_for(&self, link: &InviteLink, display_name: &str) -> Result<Vec<u8>> {
+        let request = self
+            .create_join_request(link.secret(), display_name)?
+            .to_json()?;
+        if link.seals() {
+            crate::join::seal_request(self.rng(), link.secret(), &request)
+        } else {
+            Ok(request)
+        }
     }
 
     /// Inviter side, SPEC §6.2 steps 1–3: the invite is ours and not

@@ -17,7 +17,7 @@ import pytest
 import agentconnect_core as ac
 from agentconnect_harness.cluster import Cluster, Node
 from agentconnect_harness.proxy import RelayProxy
-from agentconnect_harness.wire import b64, unb64
+from agentconnect_harness.wire import b64, join_request, unb64
 
 Proxy = Callable[[Node], RelayProxy]
 
@@ -41,7 +41,7 @@ async def test_a_request_carrying_someone_elses_key_package_is_dropped(
         for f in m_relay.delivered
         if f["env"].get("kind") == "join_request" and f["env"]["sender"] == v.mailbox
     )
-    victim = json.loads(unb64(frame["env"]["ct"]))
+    victim = join_request(frame["env"]["ct"], m_invite["url"])
 
     # M also holds a link to C's group, and re-MACs V's request under it.
     c = await cluster.node("c", auto_approve=auto_approve)
