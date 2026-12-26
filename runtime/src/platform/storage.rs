@@ -469,11 +469,11 @@ impl Sql {
         let changes = conn.total_changes();
         let out = self.run_on(conn, f);
         // A read can have given wrong content without an error. If something
-        // was changed, that was looked at before the commit. A store that has
-        // ended says why already, and that a step may be saved must be heard.
+        // was changed, that was looked at before the commit. That a step may be
+        // saved must be heard, whatever a look says then.
         if self.checks()
             && !self.faults.broken()
-            && !self.faults.ended()
+            && !matches!(out, Err(StorageError::OutcomeUnknown))
             && (out.is_err() || conn.total_changes() == changes)
         {
             agentconnect_core::read_check::check(conn, &self.faults).map_err(backend)?;
