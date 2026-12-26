@@ -278,9 +278,11 @@ fewer, sealed in an epoch of its own view that no longer has that leaf, and that
 no open request names. For a leaf it held, that is any epoch after its own
 commit that replaced it. For a refused commit's leaf, it is any epoch after the
 one that commit was made in, whoever's commit led there: a member takes one
-commit per epoch, so whoever is heard later took another one. If the roster
-holds no other identity, the other instances of its own count, `k` of them or
-all if there are fewer. Alone in the group, the instance erases at once. Once
+commit per epoch, so whoever is heard later took another one. Only instances
+that were in the group before the first such epoch count, also towards how many
+there are: one added with it or later started without that leaf, and shows
+nothing about the others. If none of them has another identity, the other
+instances of its own count, `k` of them or all if there are fewer. Alone in the group, the instance erases at once. Once
 this has happened after a commit of its own that renewed its leaf, everything
 older has gone, which voids every request still under way as well. In an
 unconfirmed group nothing is erased. One identity isn't enough where there are
