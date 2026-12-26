@@ -273,7 +273,8 @@ always waits for you, with `auto_approve` on and whatever a standing rule
 says. `agentconnect approvals` prints a warning that says so with the request's
 device key, and `GET /v0/approvals` and the event have them in `claims`,
 `warning` and `device_key`. Approve it only if you are adding that device
-yourself and `agentconnect status` on it prints the same device key. Don't
+yourself and `agentconnect status` on it prints the same device key (a copy of
+that device has [the same one](#replicas)). Don't
 compare 43 characters by eye: `agentconnect approvals approve <id>
 --device-key <device key>` refuses a request from any other device. The
 instance id proves nothing here, since a copy of your key can use any id. A
@@ -543,6 +544,15 @@ two steps, both for the human:
    A device key names one instance. If you set the host up again with
    `identity import`, it has a new one, and an invite pinned to the old key
    drops it with an audit row only: make a new invite for the new key.
+
+   It doesn't rule out a copy: whoever copied the host's data directory has the
+   same key. If you suspect that, don't let the key in again. Remove the
+   instance, set the host up anew with `identity import`, and pin a new replica
+   invite to the key that it prints. That doesn't take your identity key away
+   from whoever has the copy. They can still ask to join as you. A request to
+   you waits for you, but one to another member is decided there, by
+   `auto_approve` too if it's on. So watch for `instance_joined` with your
+   identity. If the key itself is out, only a new identity helps.
 
 The members see `instance_joined` for the new instance. Every host that
 holds the key can add instances that every member accepts, so check each

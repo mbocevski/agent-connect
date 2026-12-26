@@ -1,6 +1,6 @@
 # ADR-014: The way back for an instance that is out of sync
 
-- **Status:** Proposed.
+- **Status:** Accepted (2026-12-26).
 - **Date:** 2026-12-25
 - **Deciders:** Marko Bocevski
 
@@ -44,9 +44,9 @@ answer needs no permission, and gives nobody a new one.
 | Does the asking side's human agree? | Not to ask. The human does before the instance sends anything, unless other members the instance knew confirm the group first ([below](#until-the-group-is-confirmed)). |
 | A removed instance? | It has no leaf, so its request is refused. It needs a new invite, as today. |
 
-The owner's instances follow the same rules. The one open point is whether an
-owner's return should wait for a human on the answering side
-([Open](#open-for-the-decider)).
+The owner's instances follow the same rules: an owner's return doesn't wait for a
+human on the answering side either
+([Decided](#decided-an-owner-comes-back-like-everyone-else)).
 
 ### The request
 
@@ -640,9 +640,9 @@ is possible 24 hours after the last one, or at once when the human asks for it.
 ### What happens to the rest
 
 - **SAS.** The instance's verifications are all reset, always. The other
-  members keep theirs of its identity: the identity key, the certificate and
-  the `SK` are the ones they verified, and a new instance of a verified
-  identity keeps the flag too (SPEC §11.5).
+  members keep theirs of its identity's other instances, but not of this one
+  ([An instance that came back isn't
+  verified](#an-instance-that-came-back-isnt-verified)).
 - **Roles.** They name identities, so none changes. A standing succession vote
   stays valid: only an owner's commit ends a round. If a succession lands
   first, the old owner's leaves are gone and the request is refused. If it
@@ -668,9 +668,38 @@ is possible 24 hours after the last one, or at once when the human asks for it.
 | | `changes_unseen` | 64 keys are kept: the others haven't been seen to follow this instance's changes since a given date |
 | | `resync_unanswered` | After 24 hours: no answer, with the other ways back |
 | The instance's agent | `resynced` | What it knew of the group may not hold any more |
-| Every other member's human | `member_resynced` | Whose instance came back, its role, who answered |
+| Every other member's human | `member_resynced` | Whose instance came back, its role, who answered, and that it shows as not verified ([text](#what-member_resynced-says)) |
 | | `resync_repeated` | An instance came back 3 times in a day and asks again; it isn't answered |
 | The human of an instance that was replaced and didn't ask | `instance_replaced` | Someone else holds this instance's keys |
+
+#### What `member_resynced` says
+
+To other members:
+
+> \<name>'s device \<label> lost track of the group and came back by itself. That
+> is usually harmless, but somebody with a copy of that device could do the same.
+> It shows as not verified until you compare codes with it: call \<name> on a
+> number you already have, and ask whether this device is theirs and still with
+> them. Then run `agentconnect verify <group> <member> --instance <instance>`. If
+> the codes differ or \<name> doesn't know about it, don't trust what it sends.
+
+For an owner's instance it adds: "It can still change the group as its owner. If
+it isn't \<name>'s, the admins can replace the owner (`agentconnect group
+succession`)." With succession off, the second sentence is "If it isn't \<name>'s,
+start a new group without it."
+
+To the person's own other instances:
+
+> Your device \<label> lost track of the group and came back by itself. Look at
+> that device: if it is the one that came back, `agentconnect events` there shows
+> `group_resynced` at about \<time>, and that other members confirmed the group.
+> Then all is well. If it still waits for a confirmation, don't confirm the device
+> yet. If it shows no return, says that it was replaced, or isn't with you,
+> somebody may have a copy of it: remove it, and check the devices that it let in:
+> \<list>.
+
+Without such devices, the last part is left out. Names come from peers and are
+cleaned, as in every notice.
 
 `instance_replaced` is raised when an instance merges a commit that replaces
 its own leaf with a KeyPackage it didn't make.
@@ -719,7 +748,8 @@ the owner is silent, and succession is the remedy.
 
 A thief who uses that window is seen. The real instance's leaf is replaced, so
 it gets `instance_replaced` if it is in step, or no answer to its own request
-if it isn't, and every member's human gets `member_resynced`.
+if it isn't. Every member's human gets `member_resynced`, and to them the instance
+counts as [not verified](#an-instance-that-came-back-isnt-verified).
 
 **Is that enough for an owner?** The conditions of ADR-013 alone aren't; with
 the sealed Welcome and the daily Update, a thief gets in only with a copy that
@@ -805,7 +835,7 @@ removals would still fail by the spreading alone, so the count is the main remed
 | Says the instance is out of sync when it isn't | Members refuse the request while no later epoch exists. Held back until one does, it costs one re-sync, as in the next row but one. |
 | Forges or changes a request | Refused: `sig`. |
 | Withholds the request, the commit or the Welcome | The instance stays out, and its human is told. If only the Welcome is lost, the next request names the new leaf. |
-| Forces a re-sync by withholding a commit | One a day at most. It costs a verification reset and the messages in between. The relay could already withhold everything. |
+| Forces a re-sync by withholding a commit | One a day at most. It costs a verification reset, on both sides, and the messages in between. The relay could already withhold everything. |
 | Answers together with a member that was removed | That member's fork stays unconfirmed: beacons of others who are unconfirmed there don't count. Nothing of the agent's goes to it, and no owner's change is made in it. See "What `k` identities prove" for the limit. |
 | A present member sends the instance a Welcome to a group of its own | The same: unconfirmed. |
 | An instance or a member asks again and again | Bounded, see "Repeated requests" above. |
@@ -834,8 +864,12 @@ A member on 0.2.x rejects a re-sync commit. It knows no `ac_resync`, and it
 sees an owner's leaf removed by someone else. The relay has moved on by then,
 so that member would be out of sync itself. So:
 
-- An instance that can re-sync lists `ac_resync` in the `extensions` of its
-  leaf's capabilities. 0.2.x accepts a leaf that lists more than it knows.
+- An instance lists `ac_resync` in the `extensions` of its leaf's capabilities.
+  0.2.x accepts a leaf that lists more than it knows. Listing it is a promise
+  about other members' returns: this version accepts a re-sync commit, and marks
+  the instance that came back as not verified. So no release lists it before it
+  does both. One that listed it earlier would be sent a commit that it rejects,
+  and be out of sync itself, or would go on showing a returned copy as verified.
   After an upgrade, an instance's next commit brings the new list. It makes an
   Update for that at its first start, unless it is the owner's and `succession`
   is set: then its human is told that re-sync waits for the owner's next commit.
@@ -907,7 +941,7 @@ feature is off until slice 7.
    - after the discard, and after a commit merged alone, nothing holds the key
      that is needed. That is the lockout this slice ends.
 
-   Nothing is kept yet in this slice. Slice 2 switches it on, as it brings the
+   Nothing is kept yet in this slice. Slice 6 switches it on, as it brings the
    capability the keeping depends on, and only once the refused commits are in:
    until then a relay could fill the 256 places by refusing.
 
@@ -941,12 +975,12 @@ feature is off until slice 7.
    peer and a second instance on either side, with an owner's own replicas only
    (where the keys wait for a replica), and with nobody else, the keys go too.
 
-2. **The capability.** Leaves list `ac_resync`; the Update after an upgrade; an
-   Update in every Add; the [daily Update](#the-daily-update) of the owner's and
-   admins' instances; the keeping of the leaf's keys, switched on, with its text in
-   SPEC §8.3; the `resync_key` of each epoch, and the rule for how long it is kept.
-   It can ship ahead of the rest, so that groups are ready.
-   *Tests:* a stored 0.2.0 group accepts the new leaf; no daily Update by a
+2. **Newer keys.** The Update after an upgrade; an Update in every Add; the
+   [daily Update](#the-daily-update) of the owner's and admins' instances; the
+   `resync_key` of each epoch, and the rule for how long it is kept, switched off
+   until slice 6. This can ship ahead of the rest. No leaf lists `ac_resync` yet
+   ([why](#members-on-02x)).
+   *Tests:* no daily Update by a
    plain member, by the owner while `succession` is set, during a short-code run
    or while leaving; 49 daily Updates due when the relay comes back don't make a
    removal fail, and another member's commit draws no new time; a connection that
@@ -954,12 +988,7 @@ feature is off until slice 7.
    Update doesn't count as a renewal; after three lost tries the fourth goes at once; a refused commit holds the Update back for 24
    hours if its key is kept, and for as long as it is pending if not, with the keeping
    off and with a member on 0.2.x; a waiting removal goes before an Update that is
-   built but not sent, also with a crash in between; the old key stays after a commit that removes the last
-   member on 0.2.x and reaches nobody, and after an Add of one that reaches
-   nobody. *Negative:* no key is kept while another member doesn't list it, and
-   none is erased because such a member is added; an Update that drops the
-   capability, in a group where all list it, is rejected; where one doesn't, it
-   is accepted.
+   built but not sent, also with a crash in between.
 
 3. **The request, in the core.** `ResyncRequest`, its label, vectors in
    `testdata/resync.json` for both languages. *Negative:* each field changed;
@@ -1011,7 +1040,17 @@ feature is off until slice 7.
    marker, a commit that removes and adds one mailbox, then its Welcome.
 
 6. **The answering side, in the runtime.** Who commits, the delay, the beacon,
-   `member_resynced`, `instance_replaced`.
+   `member_resynced`, `instance_replaced`, and the instance's confirmed state
+   ([rules](#an-instance-that-came-back-isnt-verified)). It needs trust to be kept
+   for each instance, which is built before this slice or with it. With the mark in
+   place, **leaves list `ac_resync`**, and the keeping of the leaf's keys and of each
+   epoch's `resync_key` is switched on, with its text in SPEC §8.3.
+   *Tests of the listing:* a stored 0.2.0 group accepts the new leaf; the old key
+   stays after a commit that removes the last member on 0.2.x and reaches nobody,
+   and after an Add of one that reaches nobody. *Negative:* no key is kept while
+   another member doesn't list it, and none is erased because such a member is
+   added; an Update that drops the capability, in a group where all list it, is
+   rejected; where one doesn't, it is accepted.
    *Tests:* two members race, and one Welcome goes out; each limit on repeated
    requests, beacons and events; one mailbox's bad requests don't stop
    another's; a repeated request is answered once what stood in the way is
@@ -1019,7 +1058,12 @@ feature is off until slice 7.
    commit led to the current epoch and was reported to it as refused; one heard
    in the current epoch, with a `last_sent` far above it; an answer to an
    instance that sent a message in an epoch only its own commit led to, and to
-   one that fell behind again while unconfirmed; a waiting removal or leave; a
+   one that fell behind again while unconfirmed; an instance that came back is
+   not verified, also if another instance of its identity answered, while the
+   identity's others and what it had let in keep their state; X lets in Y, and Y
+   removes X and lets it in again: neither is confirmed; no message of the
+   instance is delivered as verified, also after a crash right after the commit; a
+   waiting removal or leave; a
    crash between the commit and the Welcome; an instance replaced by a copy.
 
 7. **The asking side, in the runtime.** The request and its repeats, the
@@ -1083,16 +1127,95 @@ security review each.
 - **A policy field that turns re-sync off.** Not now: 0.2.x members reject a
   policy with a field they don't know.
 
-## Open for the decider
+## Decided: an owner comes back like everyone else
 
-**Should an owner's instance come back without a human on the answering side?**
+An owner's instance comes back without a human's approval on the answering side,
+as every other member's does. In return, the others no longer take an instance
+that came back, whoever it belongs to, for the one they verified
+([below](#an-instance-that-came-back-isnt-verified)).
 
-Not decided yet. Slices 4 and 6 wait for the answer; the other slices don't
-depend on it.
+- **Why.** A group of agents whose people are away gets its owner back.
+- **What it accepts.** Someone with a copy of the owner's device from after its
+  last commit can come back as the owner
+  ([above](#someone-with-a-copy-of-the-instances-key)). For a connected instance
+  that is about a day. While `succession` is set, it is as long as the owner
+  makes no change. Whoever comes back has the owner's powers, compared or not,
+  until the others replace the owner by succession or start a new group. A human
+  account (ADR-010) avoids it, since its devices don't hold `IK`.
+- **Rejected: a human has to approve an owner's.** It would stop such a thief
+  only if that human notices, and each daemon can only decide it for itself: a
+  member that is set to answer still does, and receivers can't check that a human
+  agreed. It would also leave headless groups where they are today.
 
-- **Yes, as for everyone else** (proposed). A group of agents whose people are
-  away gets its owner back. Every human is told.
-- **A human has to approve an owner's.** It would stop a thief with a recent
-  copy, if that human notices. But each daemon can only decide that for itself:
-  a member that is set to answer still does, and receivers can't check that a
-  human agreed. It would also leave headless groups where they are today.
+### An instance that came back isn't verified
+
+To every other member, an instance that a re-sync brought back counts as not
+verified, until its codes are compared again or a confirmed instance of the same
+identity lets it in anew. Each daemon does this by itself, from the commit it
+merges anyway. Nothing changes on the wire, and nobody gets a new right.
+
+1. **It is about the instance, not the identity.** The identity's other instances
+   keep their state, and a comparison confirms only the instance it was made
+   with. `require_verified` and the `verified` of a message go by the sending
+   instance.
+
+2. **The commit of a re-sync vouches for nothing,** whoever made it. Daemons answer
+   by themselves, so a thief's request that reaches another instance of the same
+   person would otherwise come back vouched for. The same holds for any commit
+   that removes and adds the same instance.
+
+3. **What the instance let in before keeps its state,** although its old leaf is
+   removed. Otherwise a relay that forces a re-sync could strike all of a person's
+   devices. The record of who let whom in survives the return: if the instance is
+   removed later, everything it let in, directly or through others, is no longer
+   confirmed.
+
+4. **Removals count before Adds,** within one commit too. Say X let in Y, and Y
+   removes X and lets it in again. X's removal unconfirms Y first, so Y's Add
+   doesn't vouch.
+
+5. **The mark is stored in the same transaction as the commit,** before anything
+   the instance sends is delivered.
+
+6. **The person's own other instances** mark it as well. Two instances of one
+   identity can't compare codes (SPEC §11.1). There the person looks at the
+   device itself, not at what the group shows of it. If it was the one that came
+   back, it shows `group_resynced` for that time, and that other members confirmed
+   the group. Nothing less is enough:
+
+   - `resync_requested` alone: the real device may have asked too while a copy got
+     in first. It then shows `instance_replaced`, or no answer to its request. The
+     relay can hold back the commit, so `instance_replaced` may never appear.
+   - `group_resynced` for a group that still waits for a confirmation, or that the
+     person confirmed by hand on that device: a member can lead the real device
+     into a group of its own while the relay lets the copy into the real one.
+
+   The person then confirms the instance by hand on the other one, or removes it.
+   That is for instances of one's own identity only. It counts at that one
+   instance, is reserved for the human, and isn't offered through a browser's
+   handle.
+
+**It is a warning, not a barrier:**
+
+- Someone who came back with a copy keeps the instance's role and reads the
+  group. Only the mark is gone.
+- Until trust is kept for each instance, a comparison confirms the whole identity.
+  A member that joined after the return, or whose own marks were reset, then
+  confirms a returned copy too when it compares with the person's other device. So
+  that is built before this, or with it.
+- It covers the return only. A copy that still gets the group's commits needs no
+  re-sync, and stays verified.
+- With `require_verified`, a real instance's messages wait as well, until somebody
+  compares. That is what the setting is for, but it hits groups whose people are
+  away.
+- A relay can cause it by withholding a commit, at most once a day. People who are
+  asked too often may confirm without comparing.
+
+**The device key proves nothing here.** A re-sync requires the same certificate,
+so a copy has the same device key as the real device. If nothing is wrong,
+comparing codes is enough. After a suspicion, the person removes the instance,
+sets the device up anew (`identity import` gives it a new device key), and lets
+that key in with a pinned replica invite. That doesn't take `IK` away from a
+thief, who can still ask to join as that identity. Such a request waits for a person only
+at that identity's own instances; another member's may let it in by itself. That
+Add doesn't vouch.

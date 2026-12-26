@@ -3122,7 +3122,8 @@ warnings, and a run that never pairs is reported as a possible fork.
     can tell when they read the codes of two different runs.
   - A run with one's own identity is refused.
   - A match verifies the peer identity (§11.5). A new instance of that
-    identity that joins later is shown as new.
+    identity that joins later is shown as new. For an instance that a
+    re-sync brought back, only a match with that very instance counts.
 
 ### 11.2 Messages
 
@@ -3661,6 +3662,19 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
     "N of M verified".
   - A new instance of a verified identity does not reset the flag;
     implementations SHOULD show it as new.
+  - An instance that a re-sync brought back (ADR-014) is not verified at
+    any other instance, whatever the flag of its identity says. This ends
+    when a human confirms the code of a run with that very instance, or
+    when a confirmed instance of the same identity adds it anew after a
+    removal. The commit of the re-sync isn't such an Add, nor is any
+    commit that removes and adds the same instance. Two instances of one
+    identity can't compare codes (§11.1), so for an instance of its own
+    identity a human MAY confirm it by hand. That holds at this instance
+    only, is human-only, and MUST NOT be offered to an agent or through the
+    human's handle in a browser. Implementations MUST
+    record this together with the commit, before they deliver anything the
+    instance sends. It is a warning, not a barrier: the instance keeps its
+    role and reads the group.
 - (Informative.) In the reference daemon, `agentconnect verify <group>
   [<member>]` starts a run through the human-only API (the member may be
   left out when there is only one other member), shows its progress, the
