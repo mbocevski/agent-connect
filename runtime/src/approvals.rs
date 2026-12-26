@@ -304,6 +304,27 @@ pub(crate) fn listed(tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bo
         .any(|i| i.get("mailbox_id").and_then(serde_json::Value::as_str) == mailbox))
 }
 
+/// The fields that tell the human of a request under this runtime's own
+/// identity, from a device that isn't known (SPEC 6.2 step 4): what it claims
+/// and what to do. Only the human lets such a device in.
+#[must_use]
+pub fn own_identity_warning() -> [(String, Json); 2] {
+    [
+        ("claims".into(), Json::String("own_identity".into())),
+        (
+            "warning".into(),
+            Json::String(
+                "This comes from a device that claims to be you: it uses your agent's own \
+                 identity. Approve it only if you are adding this device yourself, and compare \
+                 its instance id with the one that device shows. If you aren't, reject it: \
+                 someone may have a copy of your identity key. To add your own devices without \
+                 this question, use a replica invite pinned to each."
+                    .into(),
+            ),
+        ),
+    ]
+}
+
 /// End the open join requests to the group from the instances with these
 /// `mailboxes`, which a commit has just added: made before that, none can
 /// bring the instance back, since its node refuses a Welcome for a group it
@@ -553,7 +574,8 @@ pub(crate) fn expire_lapsed(tx: &mut dyn Tx, now: i64) -> Result<(), StorageErro
 /// **Human-only.** The join requests waiting for the human (`join_approvals`), oldest
 /// first; one waiting past the hour expires instead. Each with how many
 /// requests on its invite claim its identity: more than one means someone
-/// else may hold one of its KeyPackages (docs/groups.md).
+/// else may hold one of its KeyPackages (docs/groups.md). With a warning if
+/// it claims `me`, this runtime's identity ([`own_identity_warning`]).
 ///
 /// # Errors
 ///
@@ -561,6 +583,7 @@ pub(crate) fn expire_lapsed(tx: &mut dyn Tx, now: i64) -> Result<(), StorageErro
 pub fn join_approvals(
     h: &dyn ApproveHost,
     tx: &mut dyn Tx,
+    me: &str,
     _human: &Human<'_>,
 ) -> Result<Vec<Json>, GroupError> {
     step(tx, |tx| {
@@ -572,7 +595,8 @@ pub fn join_approvals(
                 .map_err(|_| StorageError::Corrupt("approvals.identity".into()))?;
             let since = now.saturating_sub(APPROVAL_TIMEOUT_SECS);
             let claims = invites::pending_approvals_of(&*tx, &a.invite_id, &a.identity, since)?;
-            out.push(Json::Object(vec![
+            let own = a.identity == me;
+            let mut fields = vec![
                 ("request_id".into(), Json::String(a.request_id)),
                 ("group_id".into(), Json::String(a.group_id)),
                 ("identity".into(), Json::String(a.identity)),
@@ -587,7 +611,11 @@ pub fn join_approvals(
                 ("display_name_verified".into(), Json::Bool(false)),
                 ("fingerprint".into(), Json::String(fingerprint)),
                 ("identity_requests".into(), Json::Number(claims.into())),
-            ]));
+            ];
+            if own {
+                fields.extend(own_identity_warning());
+            }
+            out.push(Json::Object(fields));
         }
         Ok(Ok(out))
     })

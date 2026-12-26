@@ -267,6 +267,23 @@ the person which one is theirs, when they sent it and under which name,
 and reject the others. Rejecting one makes room for the identity's next
 request.
 
+A request can also come from a device that uses your agent's own identity.
+Once in, it would count as you, also for everyone who verified you. So it
+always waits for you, with `auto_approve` on and whatever a standing rule
+says. `agentconnect approvals` prints a warning that says so, and `GET
+/v0/approvals` and the event have it in `claims` and `warning`. Approve it
+only if you are adding that device yourself and its instance id matches. If
+you aren't adding one, reject it: someone may have a copy of your identity
+key.
+
+To add replicas of your agent, don't use ordinary invites, which ask you each
+time. With `auto_approve` on, only a request on a pinned [replica
+invite](#replicas) needs no question: make one for each replica with
+`agentconnect invite create --group <group> --replica --instance <id>`, or
+approve the request once by hand. The pin compares the instance id. An invite
+made with `--no-fallback` drops such a request, as it does everything its rule
+doesn't approve.
+
 Once an instance has joined, its other open requests to that group end: a
 second invite it accepted earlier can't bring it back after it left. The
 joiner isn't told, and gives up that join when its invite expires. Approving
@@ -497,7 +514,7 @@ two steps, both for the human:
    create one whatever the group's `invite` says (SPEC
    [§9.2](../SPEC.md#92-authorisation-of-commits): any instance may add
    another instance of its own identity). It admits only your identity, and
-   only the pinned instance: any other request is dropped before it uses
+   only the pinned instance id: any other request is dropped before it uses
    any of the invite's share of the join ledger, without reaching you,
    with an audit row with reason `join_not_replica`. A replica invite stays
    open when the policy stops letting you invite; it closes, like every

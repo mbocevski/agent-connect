@@ -1368,6 +1368,8 @@ def _approval_view(api: ApiClient, a: dict[str, Any]) -> dict[str, Any]:
         "identity_requests": int(a.get("identity_requests", 1)),
         "instance_id": a.get("instance_id"),
         "mailbox_id": a.get("mailbox_id", ""),
+        # A device that claims the human's own identity (SPEC 6.2).
+        **{k: a[k] for k in ("claims", "warning") if k in a},
     }
 
 
@@ -1409,6 +1411,8 @@ def _print_approval(v: dict[str, Any], *, as_json: bool = False) -> None:
     _say(
         f"  who          {clean(v['display_name'])} (a claimed name, not verified)", as_json=as_json
     )
+    if "warning" in v:
+        _say(f"  WARNING      {clean(v['warning'])}", as_json=as_json)
     _say(f"  fingerprint  {v['fingerprint']}", as_json=as_json)
     instance = v.get("instance_id") or "unknown (a request from before this was recorded)"
     _say(f"  instance     {instance}, mailbox {v.get('mailbox_id') or '?'}", as_json=as_json)
@@ -2224,8 +2228,9 @@ def events(
     """Print daemon events (one JSON object per line with --json). Uses the
     human token: the safety policy's events (held messages, violations) are
     the human's, and kept until read here. Without --json it explains the
-    events about who holds a role in a group, about a removal that failed and
-    about messages an MCP session left.
+    events about who holds a role in a group, about a removal that failed,
+    about messages an MCP session left and about a request from a device that
+    claims to be you.
     Warns on stderr when events it asks for are gone
     (daemon.event_retention_days)."""
     with guard(as_json):

@@ -100,19 +100,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     fn humans_approvals(&self, human: &Human<'_>) -> Result<Json, ApiError> {
         let messages = self.held_list(|h| held::held_messages(h, human, None))?;
         let now = self.now_secs();
-        let mut waiting = self.route(|t| {
-            let mut tx = t.lend();
-            let joins = approvals::join_approvals(&Listing { now }, &mut **tx, human).map_err(
-                |e| match e {
-                    GroupError::Refused(e) => Stop::Refused(e),
-                    GroupError::Failed(why) | GroupError::Corrupt(why) => {
-                        Stop::Storage(StorageError::Backend(why))
-                    }
-                    GroupError::Locked => Stop::Storage(StorageError::Backend("keystore".into())),
-                },
-            );
-            (joins, None)
-        })?;
+        let me = self.me();
+        let mut waiting =
+            self.route(|t| {
+                let mut tx = t.lend();
+                let joins = approvals::join_approvals(&Listing { now }, &mut **tx, &me, human)
+                    .map_err(|e| match e {
+                        GroupError::Refused(e) => Stop::Refused(e),
+                        GroupError::Failed(why) | GroupError::Corrupt(why) => {
+                            Stop::Storage(StorageError::Backend(why))
+                        }
+                        GroupError::Locked => {
+                            Stop::Storage(StorageError::Backend("keystore".into()))
+                        }
+                    });
+                (joins, None)
+            })?;
         match self.knock_approvals(human)? {
             Json::Array(knocks) => waiting.extend(knocks),
             _ => return Err(internal("knock approvals")),

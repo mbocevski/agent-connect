@@ -868,7 +868,7 @@ Response:
 
 ### `GET /v0/approvals`
 
-Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know. With the human token, `messages` ends with the held messages set aside because they couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only the fields that could be read are there. Reading, approving or rejecting one answers `409 set_aside`.
+Pending join requests (`kind: join`) with the joiner's fingerprint, knocks on your listing waiting for approval (`kind: knock`, no `group_id` yet: the knocker's name and note are claims, `known` is what this daemon already knows of its identity), and the messages the safety policy holds for approval (`messages`, metadata only). With the human token, `automatic` lists what standing rules approved, live or ended within the audit retention, so nothing there is taken for a decision still to make. `claims: own_identity` is there for a request under this daemon's own identity, and `warning` says what to check; nothing but you approves such a request, except on a pinned replica invite. The `pending_approval` event has both fields too. With the agent token, `approvals` is empty, there is no `automatic`, and `messages` lists only the agent's own held sends: what is held of the peers' messages, and who knocked, is the human's to know. With the human token, `messages` ends with the held messages set aside because they couldn't be read (a `held_set_aside` event): `approvable` is `false`, and only the fields that could be read are there. Reading, approving or rejecting one answers `409 set_aside`.
 
 Accepts the api token or the human token.
 
@@ -901,7 +901,9 @@ Response:
       "verified_in": [str]
     },
     "owner_domain"?: str,
-    "owner_domain_check"?: str | null
+    "owner_domain_check"?: str | null,
+    "claims"?: str,
+    "warning"?: str
   }],
   "messages": [{
     "hold_id": str,

@@ -106,7 +106,9 @@ async def test_the_owner_hears_who_holds_a_role_after_a_rejoin_and_as_a_new_inst
     await second.api("POST", f"/v0/groups/{gid}/members/{a.me}/remove", {"instances": [lost]})
     await second.wait(lambda: instances(second, gid, a.me) == {second.instance_id})
     release()
-    await a.accept_invite((await second.create_invite(gid))["url"], rejoin=gid)
+    # As the human adds a device of one's own: by a replica invite pinned to it.
+    invite = await second.create_invite(gid, replica=True, instance=a.instance_id)
+    await a.accept_invite(invite["url"], rejoin=gid)
     await a.wait(lambda: not info(a, gid)["out_of_sync"])
     await converged([a, b, back, second], gid)
     (told,) = a.human_events(gid, "group_rejoined")
@@ -201,7 +203,9 @@ async def test_the_human_hears_later_that_a_refused_removal_landed(
     await second.api("POST", path, {"instances": [a.instance_id]})
     await second.wait(lambda: instances(second, gid, a.me) == {second.instance_id})
     await a.wait(lambda: bool(info(a, gid)["out_of_sync"]))
-    await a.accept_invite((await second.create_invite(gid))["url"], rejoin=gid)
+    # As the human adds a device of one's own: by a replica invite pinned to it.
+    invite = await second.create_invite(gid, replica=True, instance=a.instance_id)
+    await a.accept_invite(invite["url"], rejoin=gid)
     await a.wait(lambda: bool(a.human_events(gid, "group_rejoined")))
     (told,) = a.human_events(gid, "group_rejoined")
     assert told["members_gone"] == [c.me]
@@ -275,7 +279,7 @@ async def tell_all(cluster: Cluster, a: Node, n: Node, gid: str, advance: Advanc
     (admin,) = info(a, gid)["policy"]["admins"]
     member = next(m["identity"] for m in info(a, gid)["members"] if m["role"] == "member")
     await cluster.invite(a, n, gid, approve=False)
-    await n.wait(lambda: n.has_group(gid))
+    await cluster.admitted(a, n, gid)
     await cluster.settle(gid, a.epoch(gid))
 
     release = hold_commits(n)
@@ -288,7 +292,8 @@ async def tell_all(cluster: Cluster, a: Node, n: Node, gid: str, advance: Advanc
     await a.api("POST", f"{path}/{a.me}/remove", {"instances": [n.instance_id]})
     await a.wait(lambda: a.epoch(gid) > epoch)
     release()
-    await n.accept_invite((await a.create_invite(gid))["url"], rejoin=gid)
+    invite = await a.create_invite(gid, replica=True, instance=n.instance_id)
+    await n.accept_invite(invite["url"], rejoin=gid)
     await n.wait(lambda: not info(n, gid)["out_of_sync"])
     await n.wait(lambda: bool(n.human_events(gid, "group_rejoined")))
 

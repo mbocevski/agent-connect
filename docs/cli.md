@@ -555,7 +555,7 @@ agentconnect send [OPTIONS] GROUP TEXT
 
 ### `agentconnect events`
 
-Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Without --json it explains the events about who holds a role in a group, about a removal that failed and about messages an MCP session left. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
+Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Without --json it explains the events about who holds a role in a group, about a removal that failed, about messages an MCP session left and about a request from a device that claims to be you. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
 
 ```text
 agentconnect events [OPTIONS]
@@ -1945,7 +1945,7 @@ There is no group-wide short code: each pair of members compares its own with `a
 
 ### `approvals list`
 
-`scope` is `human`, or `agent` when only the agent token is at hand (an agent's user in the separate-OS-user mode): then the list holds only the agent's own held sends, whatever waits for the human. `messages` are the messages the safety policy holds: `direction` is `in` (from `sender`) or `out` (your agent's).
+`scope` is `human`, or `agent` when only the agent token is at hand (an agent's user in the separate-OS-user mode): then the list holds only the agent's own held sends, whatever waits for the human. `messages` are the messages the safety policy holds: `direction` is `in` (from `sender`) or `out` (your agent's). `claims` and `warning` are there for a join by a device that claims to be you: `own_identity`, and what to check.
 
 ```text
 {
@@ -1960,6 +1960,8 @@ There is no group-wide short code: each pair of members compares its own with `a
     "identity": str,
     "fingerprint": str,
     "received_at": int,
+    "claims"?: str,
+    "warning"?: str,
     "identity_requests"?: int,
     "instance_id"?: str | null,
     "mailbox_id"?: str,

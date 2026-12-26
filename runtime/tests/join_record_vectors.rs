@@ -474,6 +474,15 @@ impl RecordHost for Host<'_> {
         data: Json,
     ) -> Result<(), GroupError> {
         self.fail()?;
+        // Not in the vectors: the Python doesn't warn of its own identity.
+        let mut data = data;
+        if let (Json::Object(fields), "pending_approval") = (&mut data, kind) {
+            let me = Json::String(self.me());
+            let own = fields.iter().any(|(k, v)| k == "identity" && *v == me);
+            let all = fields.len();
+            fields.retain(|(k, _)| k != "claims" && k != "warning");
+            assert_eq!(all - fields.len(), if own { 2 } else { 0 });
+        }
         self.call(format!(
             "emit:{}:{kind}:{}",
             opt(group_id),

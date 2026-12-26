@@ -202,7 +202,9 @@ async def test_a_removal_still_queued_at_a_rejoin_has_an_unknown_outcome(
     await second.api("POST", path, {"instances": [a.instance_id]})
     await b.wait(lambda: b.epoch(gid) == epoch + 1)
     assert "removal_failed" not in told(a, gid), "the removal still waits"
-    await a.accept_invite((await second.create_invite(gid))["url"], rejoin=gid)
+    # As the human adds a device of one's own: by a replica invite pinned to it.
+    invite = await second.create_invite(gid, replica=True, instance=a.instance_id)
+    await a.accept_invite(invite["url"], rejoin=gid)
     await a.wait(lambda: bool(a.human_events(gid, "removal_failed")))
     (failed,) = a.human_events(gid, "removal_failed")
     assert (failed["identity"], failed["code"]) == (c.me, "rejoined")

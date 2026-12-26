@@ -526,7 +526,8 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "a person, or a standing rule the person made (SPEC 6.6.4), and no setting "
         "changes that. Nor does it apply to an invite created with `--pinned-only`, "
         "whose joins only the pinned rule approves "
-        "([discovery.md](discovery.md#pinned-identities)).",
+        "([discovery.md](discovery.md#pinned-identities)), or to another device of your "
+        "own identity, which waits for you ([groups.md](groups.md)).",
     ),
     *_POLICY_KEYS,
     ConfigKey(

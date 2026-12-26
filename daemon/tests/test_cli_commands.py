@@ -581,6 +581,33 @@ def test_requests_that_claim_one_identity_say_so(fake: Fake) -> None:
     assert [a["identity_requests"] for a in data["approvals"]] == [2, 2]
 
 
+CLAIMED = {"claims": "own_identity", "warning": "A device that claims to be you." + BIDI}
+
+
+def test_an_approval_warns_of_a_device_that_claims_to_be_you(fake: Fake) -> None:
+    assert "WARNING" not in fake.run("approvals").stdout
+    fake.routes["GET /v0/approvals"] = {"approvals": [{**APPROVAL, **CLAIMED}]}
+    out = fake.run("approvals").stdout
+    assert "WARNING      A device that claims to be you." in out
+    assert BIDI not in out
+    code, data = fake.json("approvals", "list")
+    assert code == 0
+    assert conforms(data, SCHEMAS["approvals list"])
+    assert data["approvals"][0]["claims"] == "own_identity"
+    # Before the question, too.
+    asked = fake.run("approvals", "approve", "r1", input="n\n")
+    assert asked.exit_code == 3
+    assert "A device that claims to be you." in asked.output
+    assert not fake.posts("/approve")
+
+
+def test_events_warn_of_a_device_that_claims_to_be_you(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "pending_approval", {"identity": BOB, **CLAIMED})
+    assert "A device that claims to be you." in " ".join(lines[1:])
+    lines, _ = shown_event(fake, "pending_approval", {"identity": BOB})
+    assert not lines[1:]
+
+
 def test_an_approval_has_no_possession_note(fake: Fake) -> None:
     """SPEC 6.1: every request that reaches the human proved possession of its
     KeyPackage (an unsigned one is dropped), so there is nothing to note."""

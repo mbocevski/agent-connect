@@ -486,7 +486,11 @@ The inviter instance A MUST:
 4. Drop the request silently if it is a replay ("Replays" below). Otherwise
    approve the join: through its human, automatically when its local policy
    allows that for link holders, or under a
-   standing rule for that invite (§6.6.4). Approval MUST time out after 1 hour by default, and a timeout
+   standing rule for that invite (§6.6.4). A request under A's own identity
+   MUST wait for the human, who MUST be told that it claims to be theirs: the
+   new instance would count as A wherever A is verified (§11.5). The only
+   exception is a request on a replica invite pinned to an `instance_id`
+   (§9.4). Approval MUST time out after 1 hour by default, and a timeout
    rejects the join. The rejection is silent: nothing is sent to the joiner
    (a rejection message would tell a link thief its request was seen), whose
    pending join lapses with its invite (§6.1).

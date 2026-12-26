@@ -13,7 +13,7 @@ use agentconnect_core::encoding::b64;
 
 use super::receive::{Verified, flood_event};
 use super::{JOIN_IDENTITY_FULL, MAX_PENDING_PER_IDENTITY};
-use crate::approvals::{APPROVAL_TIMEOUT_SECS, ApproveHost};
+use crate::approvals::{APPROVAL_TIMEOUT_SECS, ApproveHost, own_identity_warning};
 use crate::evaluation::Decision;
 use crate::groups::{GroupError, may_remove};
 use crate::platform::Tx;
@@ -397,7 +397,12 @@ fn body<H: RecordHost + ?Sized>(
     // An instance the group lists already can't be added: the human removes
     // it first, if it lost the group.
     let listed = host.listed(tx, group_id, &verified.mailbox_id)?;
-    let ruled = if listed {
+    // Another device of this runtime's own identity would count as this one:
+    // the human decides, unless they made the invite for one (`early_drop`
+    // refused any other instance than the pinned one).
+    let own = verified.identity == host.me();
+    let pinned_replica = invite.replica && invite.instance.is_some();
+    let ruled = if listed || own {
         None
     } else {
         rule_decision(host, tx, invite, verified)?
@@ -436,27 +441,23 @@ fn body<H: RecordHost + ?Sized>(
         ]),
     )?;
     let waiting = host.pending(tx, invite_id, Some(&verified.identity), since)?;
-    host.emit(
-        tx,
-        Some(group_id),
-        "pending_approval",
-        Json::Object(vec![
-            ("request_id".into(), text(request_id)),
-            ("identity".into(), text(&verified.identity)),
-            ("instance_id".into(), text(&verified.instance_id)),
-            ("mailbox_id".into(), text(&verified.mailbox_id)),
-            ("display_name".into(), text(&verified.display_name)),
-            ("display_name_verified".into(), Json::Bool(false)),
-            ("identity_requests".into(), int(waiting)),
-        ]),
-    )?;
-    // Every request on an unpinned replica invite claims this identity:
-    // only the instance tells them apart, so none is approved on its own.
-    let unpinned_replica = invite.replica && invite.instance.is_none();
+    let mut told = vec![
+        ("request_id".into(), text(request_id)),
+        ("identity".into(), text(&verified.identity)),
+        ("instance_id".into(), text(&verified.instance_id)),
+        ("mailbox_id".into(), text(&verified.mailbox_id)),
+        ("display_name".into(), text(&verified.display_name)),
+        ("display_name_verified".into(), Json::Bool(false)),
+        ("identity_requests".into(), int(waiting)),
+    ];
+    if own {
+        told.extend(own_identity_warning());
+    }
+    host.emit(tx, Some(group_id), "pending_approval", Json::Object(told))?;
     if !rule_approves(host, tx, r, ruled, capped)?
         && host.auto_approve()
         && !listed
-        && !unpinned_replica
+        && (!own || pinned_replica)
         // Only the pinned rule decides on a --pinned-only invite.
         && !invite.pinned_only
     {
