@@ -355,7 +355,9 @@ At the end of the input the server first answers the requests it has read, so
 longer gets an error: `interrupted` if it changes something, as it may or may
 not have happened, and `not_running` if it only looks something up.
 `agentconnect_wait` doesn't wait any more then: it gets `not_running` at once,
-unless its `timeout_s` is 0. A signal doesn't wait for the answers.
+unless its `timeout_s` is 0. A signal doesn't wait for the answers: every open
+call, `agentconnect_wait` too, ends with the protocol error "Connection closed",
+or without an answer if the server is gone first.
 
 A client that no longer reads the output doesn't keep the server from
 stopping, and one that closes it ends the server. When the
