@@ -828,8 +828,8 @@ happen until there are enough of them.
 
 **What the relay sees.** When a succession takes place, the relay can read the
 identities of the old owner, the new owner and the admins whose votes it uses.
-It can't read messages, and it doesn't see votes before that. A later version is
-to hide these identities from it ([SPEC §12](../SPEC.md#12-threat-model)).
+It can't read messages, and it doesn't see votes before that
+([SPEC §12](../SPEC.md#12-threat-model)).
 
 | Command | Route | Who |
 |---|---|---|

@@ -3803,8 +3803,7 @@ commit then doesn't land. It doesn't see them before that: the votes go around
 as encrypted application messages. The commit's `routing` names the mailboxes it
 removes, which are the old owner's, so the relay can link them to that identity.
 The commit shows it no message and no other member's identity. A group without
-`succession` in its policy is not affected. A later version is to seal the votes,
-once the software of every member of the group can read sealed ones.
+`succession` in its policy is not affected.
 
 **Encrypted-at-rest storage.** A daemon keeps its MLS state (epoch secrets,
 signature and HPKE private keys, the ratchet tree) in a SQLCipher database
