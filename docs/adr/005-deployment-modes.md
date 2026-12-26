@@ -479,7 +479,8 @@ Approve, reject, verify and SAS mismatch need the human token in every mode
   the databases itself; the lock forbids it and approval needs the relay.
 - **There is no in-process route to a human operation.** The embedded SDK
   and the MCP host offer none: no `runtime.approve()`, no MCP tool. The one
-  path is the CLI with the token, as today.
+  path is the CLI with the token, as today. (Amended: a runtime in a browser
+  has one for the short code; see [below](#amendment-short-codes-in-a-browser).)
 - **Where the token is.** `human-token` stays a 0600 file in the data
   directory, created on first start, because the CLI needs to read it. The
   runtime reads it once at start, keeps only its SHA-256 for the bearer
@@ -529,6 +530,24 @@ and mark short codes as verified in the human's name. In detail:
 
 This is the statement the docs already make ("it is not a sandbox"), now
 made per mode.
+
+### Amendment: short codes in a browser
+
+Decided 2026-12-26. A browser has no CLI and no socket, so under the rule above a
+person who has only a browser could never compare short codes. That would take away
+their one check against somebody in the middle. So a runtime in a browser offers
+the comparison in-process, through a handle for the human that the agent never
+gets ([ADR-011](011-runtime-in-rust.md#7-served-code),
+"The agent, the human and the page").
+
+- **What opens:** a run (start it, follow it, read its code, answer "same code",
+  say that the labels don't match or that the peer has started, cancel it) and
+  "the codes differ".
+- **What stays closed:** approvals, removals, roles, ownership, rules, safety
+  settings and the rest. An approval lets a new member read the group for
+  everybody, while a wrong "verified" counts only on the instance that set it.
+- **Nothing changes for the other hosts.** The embedded SDK and the MCP host still
+  offer no human operation.
 
 ## Decision 5: replicas and multiple agents
 

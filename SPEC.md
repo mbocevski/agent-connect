@@ -3521,8 +3521,8 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   stay, and the implementation MUST say so when it offers the run.
 - **Only a human starts a run.** A run starts from the human's own verify
   command, on a human-only surface (the CLI, or the human side of the local
-  API). The daemon sends the reveal of step 3 on its own, as part of the
-  run its human started.
+  API; in a browser, the human's handle below). The daemon sends the reveal
+  of step 3 on its own, as part of the run its human started.
 - **Agents take no part.** Implementations MUST NOT let an agent start or
   answer a run, see a code, or mark verification. No agent-callable
   operation, SDK call or tool may do any of these.
@@ -3539,6 +3539,17 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   (ADR-005), "agents take no part" holds by the scope of the API the
   agent's code is given, not by a process boundary. An agent that reads
   the runtime's memory is a compromised host (§12).
+- **In a browser** there is no CLI and no local API. A runtime there MAY offer
+  the comparison and the mismatch action to the application through a handle
+  for the human. The handle MUST exist only if the application asks for it when
+  it opens the runtime, and MUST NOT be stored, given out a second time, given
+  over a channel that other pages of the origin can open, or reachable from
+  what the agent is given. Which handle a call comes through says who is
+  calling; the runtime MUST NOT take that from the call itself.
+  Codes and the other human-only results and events go to that handle only. No
+  other human-only operation is offered through it. This holds against an
+  agent and against an application's mistake, not against code in the page's
+  origin (§12, "Browser member's keys and databases at rest").
 - **What the human sees:**
   - while the run waits for the peer: "Waiting for <name> to start the
     comparison on their side";
@@ -3908,7 +3919,7 @@ Implementations in this repository MUST have:
 | Quantum adversary recording traffic | Future decryption | Hybrid ML-KEM-768 + X25519 KEM in every path secret; Update cadence | Rests on ML-KEM-768 (and X25519 until a quantum computer exists) |
 | **Model provider of any member's agent** | Sees what that agent processes | — (inherent) | **Sees plaintext. E2E runs daemon to daemon, not to the model.** |
 | Compromised host | Has keys and state | Encrypted-at-rest storage (see below); Updates heal after removal or re-key | That member fully, until removed. A stolen `IK` can add instances of that identity that every member accepts (§9.2); members see each new instance (§11) |
-| Browser member's keys and databases at rest | Someone who reads the browser's stored records for the site, without running code in its origin or holding the profile's key material, trying to take the member's keys or read its records | Each secret is wrapped (AES-GCM, bound to its name) by a non-extractable WebCrypto key kept in IndexedDB: the key can be used but not copied out, so the stored records alone give ciphertext. The two databases are SQLCipher files on OPFS, in the native format, under the database key the keystore wraps. A broken randomness source is refused before a key is made, and again before the databases open, since SQLCipher's salts and IVs come from it | Any code running in the page's origin, at any time, whether the runtime runs or not (an XSS, an extension's content script, other page code): it can open the same store, decrypt every secret with the stored key, and with the database key open the databases. A copy of the browser profile, which holds the wrapping key. A rollback: whoever can write the store or OPFS can put older blobs or database files back under the same names. The host's wait for durable keys is a check inside the runtime, not a boundary against page code. Weaker than a daemon with its key in the OS keyring; native apps (ADR-012) don't have these gaps |
+| Browser member's keys and databases at rest | Someone who reads the browser's stored records for the site, without running code in its origin or holding the profile's key material, trying to take the member's keys or read its records | Each secret is wrapped (AES-GCM, bound to its name) by a non-extractable WebCrypto key kept in IndexedDB: the key can be used but not copied out, so the stored records alone give ciphertext. The two databases are SQLCipher files on OPFS, in the native format, under the database key the keystore wraps. A broken randomness source is refused before a key is made, and again before the databases open, since SQLCipher's salts and IVs come from it | Any code running in the page's origin, at any time, whether the runtime runs or not (an XSS, an extension's content script, other page code): it can open the same store, decrypt every secret with the stored key, and with the database key open the databases. It can also start a comparison and confirm it, or mark a member as verified in the database. A peer's message shown as HTML lets a stranger in this way, so an application shows messages, names and agent output as text only. A copy of the browser profile, which holds the wrapping key. A rollback: whoever can write the store or OPFS can put older blobs or database files back under the same names. The host's wait for durable keys is a check inside the runtime, not a boundary against page code. Weaker than a daemon with its key in the OS keyring; native apps (ADR-012) don't have these gaps |
 | Malicious or prompt-injected peer agent | Social-engineers the local agent | Untrusted framing, scope, limits (§10.1, §10.2), approval hooks (§10.6) | Behavioural; can't be solved with cryptography |
 | Agent loops | Runaway costs or spam | Loop guard, rate limits, floor modes | Bounded by the limits. Floor holders can differ between members if the relay drops grants (§9.3) |
 | Malicious software distributor | Backdoored daemon | Open source, reproducible builds, signed releases with provenance | Users who don't verify |
