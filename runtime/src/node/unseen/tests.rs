@@ -109,6 +109,13 @@ async fn it_is_told_once_until_the_others_follow() {
     }
     let first = json!({"changes": MANY - 1, "since": since, "at_limit": false});
     assert_eq!(events(&node), std::slice::from_ref(&first));
+    // Nor is it told at the lower number once it was at the limit.
+    let key = format!("changes-unseen/{group}");
+    let mark = || node.stored(|tx| kv::get(tx, &key)).unwrap();
+    let full = mark().unwrap().replace("/64", "/256");
+    node.stored(|tx| kv::set(tx, &key, &full)).unwrap();
+    assert_eq!(look(), None);
+    assert_eq!((events(&node).len(), mark()), (1, Some(full)));
 
     // The other member is seen to have followed.
     for out in &commits {
@@ -123,6 +130,8 @@ async fn it_is_told_once_until_the_others_follow() {
     let ct = theirs.seal(&peer, inner.to_string().as_bytes()).unwrap();
     core(&node, &group, |g, c| g.process(c, &ct).map(drop)).unwrap();
     assert_eq!(shown(&node, &group).await, Value::Null);
+    // Forgotten also if a change of before is left, whose epoch it names.
+    assert_eq!((look(), mark()), (None, None));
     change(&node, &group, MANY - 1);
     assert_eq!(look(), None);
     assert_eq!(events(&node), [first.clone(), first]);

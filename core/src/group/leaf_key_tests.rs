@@ -571,6 +571,70 @@ fn alone_nothing_is_kept() {
     assert!(w.opens(0, 0));
 }
 
+/// The relay shows a removal to nobody. Those the remover adds afterwards
+/// begin in its view: their messages don't say that the others followed.
+#[test]
+fn whoever_joins_later_says_nothing_about_the_others() {
+    let clock = Arc::new(FakeClock::default());
+    let mem = || SqliteStore::open_in_memory().unwrap();
+    let b = identity("b");
+    let mut w = World::new(client("a", &clock), None);
+    w.join(open(&b, "b", mem(), &clock));
+    w.join(client("c", &clock));
+    w.join(client("x", &clock));
+    w.all_heard();
+    let x = w.cs[3].instance().identity().to_owned();
+    let out = w.gs[0].remove(&w.cs[0], &x).unwrap();
+    w.accept_alone(0, &out);
+    // The commits that add them reach only those who are in A's view.
+    let mut behind = World {
+        cs: w.cs.split_off(1),
+        gs: w.gs.split_off(1),
+    };
+    w.join(client("d", &clock));
+    w.join(client("e", &clock));
+    w.join(open(&b, "b2", mem(), &clock));
+    for from in 1..4 {
+        w.hear(0, from);
+    }
+    assert_eq!(w.kept(0), 1);
+    let unseen = w.gs[0].changes_unseen(&w.cs[0]).unwrap().unwrap();
+    assert_eq!(unseen.count, 1);
+    // B is still where X reads along, and A has the key of its leaf there.
+    let ct = behind.sealed(0);
+    assert!(behind.gs[2].process(&behind.cs[2], &ct).is_ok());
+    let index = w.gs[0].mls.own_leaf_index();
+    let leaf = behind.gs[0].mls.public_group().leaf(index).unwrap();
+    let public = leaf_keys::public_of(leaf).unwrap();
+    assert!(opens(&w.cs[0], &w.gs[0], &public));
+    // D and E were there for the next change, so they are signs for that one.
+    let out = w.update(0);
+    w.accept(0, &out);
+    assert_eq!(w.kept(0), 2);
+    w.hear(0, 1);
+    w.hear(0, 2);
+    assert_eq!(w.kept(0), 1);
+}
+
+/// A second instance of the only other member joins: it says nothing about
+/// the first one, which is still waited for.
+#[test]
+fn a_new_replica_doesnt_speak_for_the_instance_that_was_there() {
+    let clock = Arc::new(FakeClock::default());
+    let mem = || SqliteStore::open_in_memory().unwrap();
+    let b = identity("b");
+    let mut w = World::new(client("a", &clock), None);
+    w.join(open(&b, "b", mem(), &clock));
+    w.all_heard();
+    let out = w.update(0);
+    w.accept(0, &out);
+    w.join(open(&b, "b2", mem(), &clock));
+    w.hear(0, 2);
+    assert_eq!(w.kept(0), 1);
+    w.hear(0, 1);
+    assert_eq!(w.kept(0), 0);
+}
+
 /// Who left the group is no longer waited for.
 #[test]
 fn removing_the_silent_member_lets_the_keys_go() {

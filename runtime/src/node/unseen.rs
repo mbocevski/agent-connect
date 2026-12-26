@@ -50,16 +50,21 @@ pub(super) fn tell<T: Transport + 'static, M: Timer + 'static>(
     let unseen = groups
         .changes_unseen(group_id)
         .map_err(|e| groups.failure(group_id, e))?;
+    let key = format!("changes-unseen/{group_id}");
+    let told = t.stored(|tx| kv::get(tx, &key))?;
     let Some(unseen) = unseen.filter(|u| u.leaf_keys >= MANY) else {
+        // The others followed most changes. An early one may be left if a
+        // member that was there then is silent for good.
+        if told.is_some() {
+            t.stored(|tx| kv::delete(tx, &key))?;
+        }
         return Ok(None);
     };
     let at_limit = unseen.leaf_keys >= MAX_LEAVES;
     // The first unseen change stays the same until the others follow it.
-    let first = unseen.first_epoch;
-    let limit = if at_limit { MAX_LEAVES } else { MANY };
-    let cause = format!("{first}/{limit}");
-    let key = format!("changes-unseen/{group_id}");
-    if t.stored(|tx| kv::get(tx, &key))?.as_deref() == Some(cause.as_str()) {
+    let of = |limit| format!("{}/{limit}", unseen.first_epoch);
+    let (many, full) = (of(MANY), of(MAX_LEAVES));
+    if told.is_some_and(|told| told == full || (told == many && !at_limit)) {
         return Ok(None);
     }
     if !groups.caught_up() {
@@ -67,8 +72,8 @@ pub(super) fn tell<T: Transport + 'static, M: Timer + 'static>(
     }
     let mut data = fields(&unseen);
     data.push(("at_limit".into(), Json::Bool(at_limit)));
-    t.emit(Some(group_id), EVENT, Some(&cause), &Json::Object(data))?;
-    t.stored(|tx| kv::set(tx, &key, &cause))?;
+    t.emit(Some(group_id), EVENT, None, &Json::Object(data))?;
+    t.stored(|tx| kv::set(tx, &key, if at_limit { &full } else { &many }))?;
     Ok(None)
 }
 

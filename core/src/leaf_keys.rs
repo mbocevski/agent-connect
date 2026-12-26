@@ -100,6 +100,20 @@ struct StagedKeys {
     new_leaf_keypair_option: Option<Pair>,
 }
 
+/// Notes `epoch` for `member` in `marks`; whether it is later than before.
+fn note(marks: &mut Vec<Mark>, member: &MemberInfo, epoch: u64) -> bool {
+    match marks.iter_mut().find(|mark| mark.is_of(member)) {
+        Some(mark) if mark.epoch >= epoch => return false,
+        Some(mark) => mark.epoch = epoch,
+        None => marks.push(Mark {
+            identity: member.identity.clone(),
+            instance_id: member.instance_id,
+            epoch,
+        }),
+    }
+    true
+}
+
 /// The private key of one leaf, named by the SHA-256 of the leaf's
 /// `encryption_key`.
 #[derive(Clone)]
@@ -204,18 +218,28 @@ struct Kept {
     replaced: Option<u64>,
 }
 
-/// The latest epoch in which one other instance sealed something.
-struct Heard {
+/// One other instance, and an epoch that says something about it.
+struct Mark {
     identity: String,
     instance_id: u64,
     epoch: u64,
 }
 
-/// A group's kept keys, oldest first, and who was heard since.
+impl Mark {
+    fn is_of(&self, member: &MemberInfo) -> bool {
+        self.identity == member.identity && self.instance_id == member.instance_id
+    }
+}
+
+/// A group's kept keys, oldest first, and what is known of the others since.
 #[derive(Default)]
 pub(crate) struct KeptKeys {
     keys: Vec<Kept>,
-    heard: Vec<Heard>,
+    /// The latest epoch in which each sealed something.
+    heard: Vec<Mark>,
+    /// The first epoch of each that was added while a key was kept. It began
+    /// in this instance's view, so it says nothing about the changes before.
+    joined: Vec<Mark>,
 }
 
 impl KeptKeys {
@@ -246,64 +270,64 @@ impl KeptKeys {
         if !self.keys.iter().any(|k| k.until <= epoch) {
             return false;
         }
-        let known = self
-            .heard
-            .iter_mut()
-            .find(|h| h.identity == member.identity && h.instance_id == member.instance_id);
-        match known {
-            Some(h) if h.epoch >= epoch => return false,
-            Some(h) => h.epoch = epoch,
-            None => self.heard.push(Heard {
-                identity: member.identity.clone(),
-                instance_id: member.instance_id,
-                epoch,
-            }),
+        note(&mut self.heard, member, epoch)
+    }
+
+    /// Notes that `epoch` is the first one of `member`, whom the commit that
+    /// made it added.
+    pub fn join(&mut self, member: &MemberInfo, epoch: u64) {
+        if self.keys.iter().any(|k| k.until <= epoch) {
+            note(&mut self.joined, member, epoch);
         }
-        true
     }
 
     /// Erases each key that the group is seen not to need: `k` other
     /// identities of `members`, or all of them if there are fewer, were heard
     /// in an epoch without its leaf. With no other identity the other
     /// instances of `me` count instead, and alone nobody is waited for.
+    ///
+    /// Only instances that were in the group while it had the leaf count,
+    /// for the number as well: one added since never was on a branch with it.
     pub fn erase_followed(&mut self, me: &MemberInfo, members: &[MemberInfo], k: usize) {
         let others: Vec<&MemberInfo> = members
             .iter()
             .filter(|m| m.leaf_index != me.leaf_index)
             .collect();
-        let alone = others.iter().all(|m| m.identity == me.identity);
-        let voice = |m: &MemberInfo| {
-            if alone {
-                Some((m.identity.clone(), m.instance_id))
-            } else {
-                // Its replicas are one voice, this instance's own none.
-                (m.identity != me.identity).then(|| (m.identity.clone(), 0))
-            }
-        };
-        let all: BTreeSet<_> = others.iter().filter_map(|m| voice(m)).collect();
-        let need = k.min(all.len());
-        self.keys.retain(|key| {
-            let followed: BTreeSet<_> = others
+        let (heard, joined) = (&self.heard, &self.joined);
+        let since = |marks: &[Mark], m: &MemberInfo, epoch| {
+            marks
                 .iter()
-                .filter(|m| {
-                    self.heard.iter().any(|h| {
-                        h.identity == m.identity
-                            && h.instance_id == m.instance_id
-                            && h.epoch >= key.until
-                    })
-                })
+                .any(|mark| mark.is_of(m) && mark.epoch >= epoch)
+        };
+        self.keys.retain(|key| {
+            let there: Vec<&MemberInfo> = others
+                .iter()
+                .copied()
+                .filter(|m| !since(joined, m, key.until))
+                .collect();
+            let alone = there.iter().all(|m| m.identity == me.identity);
+            let voice = |m: &MemberInfo| {
+                if alone {
+                    Some((m.identity.clone(), m.instance_id))
+                } else {
+                    // Its replicas are one voice, this instance's own none.
+                    (m.identity != me.identity).then(|| (m.identity.clone(), 0))
+                }
+            };
+            let all: BTreeSet<_> = there.iter().filter_map(|m| voice(m)).collect();
+            let followed: BTreeSet<_> = there
+                .iter()
+                .filter(|m| since(heard, m, key.until))
                 .filter_map(|m| voice(m))
                 .collect();
-            followed.len() < need
+            followed.len() < k.min(all.len())
         });
-        if self.keys.is_empty() {
-            self.heard.clear();
+        for marks in [&mut self.heard, &mut self.joined] {
+            marks.retain(|mark| {
+                others.iter().any(|m| mark.is_of(m))
+                    && self.keys.iter().any(|k| k.until <= mark.epoch)
+            });
         }
-        self.heard.retain(|h| {
-            others
-                .iter()
-                .any(|m| h.identity == m.identity && h.instance_id == m.instance_id)
-        });
     }
 
     /// The own commits that were merged here and that the group isn't seen to
@@ -336,7 +360,7 @@ impl KeptKeys {
     /// buffer of the right size, which is zeroized.
     pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         let too_long = |_| Error::Internal("leaf key encoding");
-        let size = 9
+        let size = 13
             + self
                 .keys
                 .iter()
@@ -348,7 +372,8 @@ impl KeptKeys {
             + self
                 .heard
                 .iter()
-                .map(|h| 8 + 8 + 4 + h.identity.len())
+                .chain(&self.joined)
+                .map(|mark| 8 + 8 + 4 + mark.identity.len())
                 .sum::<usize>();
         let mut out = Zeroizing::new(Vec::with_capacity(size));
         let part = |out: &mut Vec<u8>, bytes: &[u8]| {
@@ -371,15 +396,13 @@ impl KeptKeys {
             }
             part(&mut out, &k.key.private)?;
         }
-        out.extend(
-            u32::try_from(self.heard.len())
-                .map_err(too_long)?
-                .to_be_bytes(),
-        );
-        for h in &self.heard {
-            out.extend(h.instance_id.to_be_bytes());
-            out.extend(h.epoch.to_be_bytes());
-            part(&mut out, h.identity.as_bytes())?;
+        for marks in [&self.heard, &self.joined] {
+            out.extend(u32::try_from(marks.len()).map_err(too_long)?.to_be_bytes());
+            for mark in marks {
+                out.extend(mark.instance_id.to_be_bytes());
+                out.extend(mark.epoch.to_be_bytes());
+                part(&mut out, mark.identity.as_bytes())?;
+            }
         }
         Ok(out)
     }
@@ -406,15 +429,14 @@ impl KeptKeys {
                 replaced,
             });
         }
-        for _ in 0..r.u32()? {
-            let instance_id = r.u64()?;
-            let epoch = r.u64()?;
-            let identity = String::from_utf8(r.part()?.to_vec()).map_err(|_| corrupt())?;
-            out.heard.push(Heard {
-                identity,
-                instance_id,
-                epoch,
-            });
+        for marks in [&mut out.heard, &mut out.joined] {
+            for _ in 0..r.u32()? {
+                marks.push(Mark {
+                    instance_id: r.u64()?,
+                    epoch: r.u64()?,
+                    identity: String::from_utf8(r.part()?.to_vec()).map_err(|_| corrupt())?,
+                });
+            }
         }
         if r.0.is_empty() {
             Ok(out)
@@ -584,12 +606,45 @@ mod tests {
         assert_eq!((unseen.count, unseen.leaf_keys), (MAX_KEPT, MAX_LEAVES));
     }
 
+    #[test]
+    fn whoever_joined_since_is_neither_waited_for_nor_a_sign() {
+        let all = [
+            member(0, "a"),
+            member(1, "b"),
+            member(2, "c"),
+            member(3, "d"),
+            member(4, "e"),
+        ];
+        let mut kept = KeptKeys::default();
+        kept.join(&all[1], 2);
+        assert!(kept.joined.is_empty(), "nothing is kept");
+        kept.keep(key(1), 3, Some(7));
+        // D came with the commit that replaced the first leaf, E later.
+        kept.join(&all[3], 3);
+        kept.join(&all[4], 4);
+        kept.keep(key(2), 5, Some(8));
+        for m in &all[3..] {
+            kept.hear(m, 5);
+        }
+        kept.erase_followed(&all[0], &all, 2);
+        let epochs = |kept: &KeptKeys| kept.keys.iter().map(|k| k.until).collect::<Vec<_>>();
+        assert_eq!(epochs(&kept), [3], "both were there for the second");
+        // Of those who were there for the first, B is the only one left.
+        let left = [all[0].clone(), all[1].clone(), all[3].clone()];
+        kept.erase_followed(&all[0], &left, 2);
+        assert_eq!((epochs(&kept), kept.joined.len()), (vec![3], 1));
+        kept.hear(&all[1], 5);
+        kept.erase_followed(&all[0], &left, 2);
+        assert!(kept.keys.is_empty() && kept.heard.is_empty() && kept.joined.is_empty());
+    }
+
     fn sample() -> KeptKeys {
         let mut kept = KeptKeys::default();
         kept.keep(key(1), 3, Some(1_700_000_000));
         kept.keep(key(2), 4, None);
         kept.hear(&member(1, "b"), 3);
         kept.hear(&member(2, "identity-c"), 5);
+        kept.join(&member(3, "d"), 4);
         kept
     }
 
@@ -604,11 +659,15 @@ mod tests {
             read.keys.iter().map(of).collect::<Vec<_>>(),
             sample().keys.iter().map(of).collect::<Vec<_>>()
         );
-        let of = |h: &Heard| (h.identity.clone(), h.instance_id, h.epoch);
+        let of = |marks: &[Mark]| {
+            let of = |mark: &Mark| (mark.identity.clone(), mark.instance_id, mark.epoch);
+            marks.iter().map(of).collect::<Vec<_>>()
+        };
         assert_eq!(
-            read.heard.iter().map(of).collect::<Vec<_>>(),
+            of(&read.heard),
             [("b".into(), 8, 3), ("identity-c".into(), 9, 5)]
         );
+        assert_eq!(of(&read.joined), [("d".into(), 10, 4)]);
         assert!(KeptKeys::default().is_empty() && !read.is_empty());
     }
 

@@ -119,14 +119,14 @@ def _unseen(data: Mapping[str, Any]) -> list[str]:
     date = when(since) if isinstance(since, int) else "?"
     lines = [
         f"This node has made {clean(data.get('changes'))} change(s) to the group since {date},",
-        "and hasn't seen the others follow them. In a quiet group that can be normal: they",
-        "may be offline, or have had nothing to send. The relay may also be holding the",
-        "changes back. This node can't tell which.",
+        "counting the key updates it makes by itself, and hasn't seen the others follow them.",
+        "In a quiet group that can be normal: they may be offline, or have had nothing to",
+        "send. The relay may also be holding the changes back. This node can't tell which.",
         "If you removed someone, they may still be able to read what the others send,",
         "until the others follow.",
         "Ask the others another way, not through this group, whether they see your latest",
-        "change. Anything they send after it settles this. If they are online and don't see",
-        "it, start a new group through another relay.",
+        "change. If they do, have one or two of them send something: that settles this. If",
+        "they are online and don't see it, start a new group through another relay.",
     ]
     if data.get("at_limit") is True:
         lines += [

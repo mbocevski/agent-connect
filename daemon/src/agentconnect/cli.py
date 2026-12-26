@@ -2064,11 +2064,12 @@ def _echo_unseen(unseen: dict[str, Any] | None) -> None:
     if unseen is None:
         return
     typer.echo(
-        f"Unseen    {unseen['changes']} change(s) by this node since {_when(unseen['since'])}: "
-        "it hasn't seen"
+        f"Unseen    {unseen['changes']} change(s) by this node since {_when(unseen['since'])}, "
+        "counting the"
     )
-    typer.echo("  the others follow them yet. They may have had nothing to send since. Until")
-    typer.echo("  they follow, someone you removed may still be able to read what they send.")
+    typer.echo("  key updates it makes by itself: it hasn't seen the others follow them yet. They")
+    typer.echo("  may have had nothing to send since. Until they follow, someone you removed may")
+    typer.echo("  still be able to read what they send.")
 
 
 def _mismatch_leave(leave: dict[str, Any]) -> str:

@@ -1472,7 +1472,9 @@ def test_events_say_what_unseen_changes_may_mean_and_what_to_do(fake: Fake) -> N
     lines, _ = shown_event(fake, "changes_unseen", data)
     text = " ".join(line.strip() for line in lines[1:])
     assert "made 63 change(s) to the group since 2027-01-15 08:00 UTC" in text
+    assert "counting the key updates it makes by itself" in text
     assert "In a quiet group that can be normal" in text
+    assert "have one or two of them send something" in text
     assert "This node can't tell which" in text
     assert "If you removed someone, they may still be able to read" in text
     assert "Ask the others another way" in text
@@ -1489,7 +1491,7 @@ def test_groups_show_says_what_isnt_seen_yet(fake: Fake) -> None:
     unseen = {"changes": 2, "since": 1_800_000_000}
     fake.routes[f"GET /v0/groups/{GID}"] = {**shown, "changes_unseen": unseen}
     text = " ".join(fake.run("groups", "show", GID).stdout.split())
-    assert "Unseen 2 change(s) by this node since 2027-01-15 08:00 UTC" in text
+    assert "Unseen 2 change(s) by this node since 2027-01-15 08:00 UTC, counting the key" in text
     assert "They may have had nothing to send since" in text
     assert "someone you removed may still be able to read" in text
     out = fake.json("groups", "show", GID)[1]
