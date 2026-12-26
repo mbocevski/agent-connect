@@ -34,6 +34,7 @@ from agentconnect_harness.wire import b64
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Proxy = Callable[[Node], RelayProxy]
 Cut = Callable[[Node], Awaitable[None]]
+Advance = Callable[[float], Awaitable[None]]
 
 
 async def until(predicate: Callable[[], bool]) -> None:
@@ -762,21 +763,77 @@ async def test_a_returned_admin_loses_the_role_after_a_cleanup_with_nothing_to_d
     assert data(a, "commit_failed") == []
 
 
+async def leaves_without(a: Node, b: Node, c: Node, gid: str, advance: Advance) -> None:
+    """``c`` leaves. ``a``, the lowest leaf, commits nothing now: ``b`` does,
+    after the grace."""
+    assert await c.leave(gid) == {"status": "leaving"}
+    await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
+    await advance_until(advance, 60, lambda: status(c, gid) == "left")
+    # A step of the clock can end b's request just as it is answered: its row
+    # runs again after a second.
+    await advance_until(advance, 1, lambda: b.outbox_queued == 0)
+
+
 async def test_a_role_for_a_member_gone_before_the_build_is_not_given(
-    group: GroupFixture, partition: Cut, heal: Cut, advance: Callable[[float], Awaitable[None]]
+    group: GroupFixture, malicious_relay: Proxy, advance: Advance
 ) -> None:
-    """F4(b): a role asked for while the owner was offline, for a member that
-    left before the commit was built, is refused as it is built."""
+    """F4(b): a role asked for while the member was still there, which left
+    before the commit was built, is refused as it is built. No commit was ever
+    made for it, so nothing about the outcome is unknown."""
+    (a, b, c), gid = await group(3)
+    held = True
+    commits: list[Frame] = []
+
+    def hold_back(frame: Frame) -> list[Frame]:
+        if frame.get("t") != "send":
+            return [frame]
+        if frame["env"]["kind"] == "commit":
+            commits.append(frame)
+        return [] if held else [frame]
+
+    malicious_relay(a).client_filters.append(hold_back)
+    # A message the relay doesn't get keeps what the group sends after it.
+    await a.send(gid, {"text": "first"})
+    assert await a.set_role(gid, c.me, "admin") == "committing"
+    await leaves_without(a, b, c, gid, advance)
+    await a.wait(lambda: a.epoch(gid) == b.epoch(gid))
+    assert not commits
+    assert data(a, "commit_failed") == []
+    held = False
+    await advance_until(advance, 31, lambda: bool(data(a, "commit_failed")))
+    await converged([a, b], gid)
+    assert data(a, "commit_failed") == [{"intent": "role", "code": "not_permitted"}]
+    assert c.me not in policy(b, gid)["admins"]
+
+
+async def test_a_role_for_a_member_gone_before_the_commit_won_is_not_given(
+    group: GroupFixture, partition: Cut, heal: Cut, malicious_relay: Proxy, advance: Advance
+) -> None:
+    """The same, but the first commit goes out before the owner hears that the
+    member left, and loses its epoch to that. The next one is refused as it is
+    built. The first may have reached somebody, whatever the relay says."""
     (a, b, c), gid = await group(3)
     await partition(a)
     assert await a.set_role(gid, c.me, "admin") == "committing"
-    assert await c.leave(gid) == {"status": "leaving"}
-    await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
-    # a, the lowest leaf, is away: b commits after the grace.
-    await advance_until(advance, 60, lambda: status(c, gid) == "left")
-    await b.idle()  # its commit is answered: `heal` moves the clock
+    await leaves_without(a, b, c, gid, advance)
+    late: list[Frame] | None = []
+
+    def after_the_refusal(frame: Frame) -> list[Frame]:
+        nonlocal late
+        if late is None:
+            return [frame]
+        if frame.get("t") == "deliver":
+            late.append(frame)
+            return []
+        if frame.get("code") != "epoch_conflict":
+            return [frame]
+        out, late = [frame, *late], None
+        return out
+
+    malicious_relay(a).server_filters.append(after_the_refusal)
     await heal(a)
     await a.wait(lambda: bool(data(a, "commit_failed")))
+    assert late is None
     await converged([a, b], gid)
     assert data(a, "commit_failed") == [
         {"intent": "role", "code": "not_permitted", "outcome": "unknown"}
