@@ -13,8 +13,8 @@
 //! `host`, checked by `tests/keystore.mjs`); and the browser's storage,
 //! both databases as SQLCipher files on OPFS (`storage`, checked by
 //! `tests/storage.mjs` and, on OPFS, by the headless-browser set). The node
-//! compiles in it, but nothing exported opens one: only the test exports do
-//! (`tests/node.mjs`).
+//! opens and runs on them (`node`), but nothing the shipped module exports
+//! opens one yet: only the test exports do (`tests/node.mjs`).
 //!
 //! On any other target this crate is empty, so the native workspace builds
 //! it without its browser dependencies.
@@ -25,6 +25,8 @@ mod browser;
 pub mod host;
 #[cfg(target_arch = "wasm32")]
 pub mod keystore;
+#[cfg(target_arch = "wasm32")]
+pub mod node;
 #[cfg(target_arch = "wasm32")]
 pub mod storage;
 #[cfg(all(target_arch = "wasm32", feature = "testing"))]

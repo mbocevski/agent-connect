@@ -428,6 +428,8 @@ impl DataDirLock {
     /// Let go of the lock (dropping the guard does too).
     pub fn release(&mut self) {
         if let Some(file) = self.file.take() {
+            #[cfg(all(test, target_os = "linux"))]
+            release_watch::released();
             let _ = file.unlock();
         }
     }
@@ -436,6 +438,52 @@ impl DataDirLock {
 impl Drop for DataDirLock {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// How many database files are open each time this thread lets go of a data
+/// directory's lock.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod release_watch {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    use super::{DAEMON_DB, MLS_DB};
+
+    thread_local! {
+        static WATCH: RefCell<Option<(PathBuf, Vec<usize>)>> = const { RefCell::new(None) };
+    }
+
+    /// Watch the releases while `dir` is opened.
+    pub(crate) fn start(dir: &Path) {
+        let dir = dir.canonicalize().unwrap();
+        WATCH.set(Some((dir, Vec::new())));
+    }
+
+    /// The database files open at each release since [`start`].
+    pub(crate) fn take() -> Vec<usize> {
+        WATCH.take().map_or_else(Vec::new, |(_, seen)| seen)
+    }
+
+    /// This process's open handles on database files in `dir`, their
+    /// journals included.
+    pub(crate) fn open_databases(dir: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .filter(|path| {
+                let name = path.strip_prefix(dir).ok().and_then(Path::to_str);
+                name.is_some_and(|n| n.starts_with(MLS_DB) || n.starts_with(DAEMON_DB))
+            })
+            .count()
+    }
+
+    pub(super) fn released() {
+        WATCH.with_borrow_mut(|watch| {
+            if let Some((dir, seen)) = watch {
+                seen.push(open_databases(dir));
+            }
+        });
     }
 }
 

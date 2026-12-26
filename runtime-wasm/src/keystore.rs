@@ -86,7 +86,10 @@ async fn call(target: &JsValue, method: &str, args: &[JsValue]) -> Result<JsValu
 }
 
 /// The entries a browser member keeps: its agent identity, its instance and
-/// the database keys. Never a human's `IK` (ADR-011 §7).
+/// the database keys. Never a human's `IK` (ADR-011 §7), and no invite's or
+/// join's secret either: the node would use one before it is durable, and a
+/// tab that ends in between would lose it. So a browser member neither
+/// invites nor joins yet.
 fn kept(name: &str) -> bool {
     matches!(name, "identity" | "instance") || name.starts_with("db_key")
 }
@@ -131,6 +134,23 @@ struct State {
     /// that raced a later change leaves the name dirty.
     dirty: BTreeMap<String, u64>,
     closed: bool,
+    /// A test's: it takes invites' and joins' secrets too.
+    #[cfg(feature = "testing")]
+    joins: bool,
+}
+
+impl State {
+    fn keeps(&self, name: &str) -> Result<(), KeyStoreError> {
+        #[cfg(feature = "testing")]
+        if self.joins && (name.starts_with("invite/") || name.starts_with("join/")) {
+            return Ok(());
+        }
+        if kept(name) {
+            Ok(())
+        } else {
+            Err(backend(format!("a browser member keeps no {name:?}")))
+        }
+    }
 }
 
 /// The browser's [`KeyStore`]; see the module docs.
@@ -306,6 +326,12 @@ impl BrowserKeyStore {
         OPEN.with(|o| o.borrow_mut().remove(&self.id));
     }
 
+    /// Take invites' and joins' secrets from now on, durable or not.
+    #[cfg(feature = "testing")]
+    pub(crate) fn allow_joins(&self) {
+        self.lock().joins = true;
+    }
+
     #[cfg(feature = "testing")]
     pub(crate) fn handles(&self) -> Option<(JsValue, JsValue)> {
         OPEN.with(|o| {
@@ -336,10 +362,8 @@ impl KeyStore for BrowserKeyStore {
     }
 
     fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
-        if !kept(name) {
-            return Err(backend(format!("a browser member keeps no {name:?}")));
-        }
         let mut state = self.open_state()?;
+        state.keeps(name)?;
         state
             .secrets
             .insert(name.to_owned(), Zeroizing::new(secret.to_vec()));
@@ -348,10 +372,8 @@ impl KeyStore for BrowserKeyStore {
     }
 
     fn put_new(&self, name: &str, secret: &[u8]) -> Result<bool, KeyStoreError> {
-        if !kept(name) {
-            return Err(backend(format!("a browser member keeps no {name:?}")));
-        }
         let mut state = self.open_state()?;
+        state.keeps(name)?;
         if state.secrets.contains_key(name) {
             return Ok(false);
         }

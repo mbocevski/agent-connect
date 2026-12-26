@@ -57,7 +57,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// `404 not_found` for the restricted tier's agent, which the route
     /// doesn't let in (it can't make a main-agent group); the request's
-    /// refusal, `bad_request` for a policy the group service
+    /// refusal, `403 not_permitted` for a member that may own no group (a
+    /// browser's), `bad_request` for a policy the group service
     /// or the core refuses, `501 not_ported`, or `500 internal`.
     pub fn create_group(&self, caller: &Caller<'_>, body: &Json) -> Result<Json, ApiError> {
         let human = match caller {
@@ -67,6 +68,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 return Err(ApiError::new(404, "not_found", "no such endpoint"));
             }
         };
+        if !self.may_own {
+            return Err(ApiError::new(
+                403,
+                "not_permitted",
+                "a browser member can't own a group: create it with a native AgentConnect \
+                 and join it from here",
+            ));
+        }
         let call = create_request(human, body)?;
         self.route(|t| {
             let host = GroupsHost::new(t);

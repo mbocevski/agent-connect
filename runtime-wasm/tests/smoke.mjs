@@ -16,6 +16,12 @@ assert.ok(given && budget, "usage: smoke.mjs <bindings dir> <budget>");
 const dir = resolve(given);
 
 const runtime = createRequire(import.meta.url)(join(dir, "agentconnect_runtime_wasm.js"));
+// The shipped module opens no node: an invite's or a join's secret could still
+// be lost with the tab. An export that does belongs with its own tests.
+assert.deepEqual(
+  Object.keys(runtime).filter((name) => /node|member|handle|agent|human|host/i.test(name)),
+  [],
+);
 const group = JSON.parse(runtime.createGroup("Smoke", "the browser build"));
 assert.equal(group.epoch, 0);
 assert.equal(group.members, 1);

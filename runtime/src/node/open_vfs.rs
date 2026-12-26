@@ -14,7 +14,8 @@ use crate::vfs_data_dir::VfsDataDir;
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Open the node on `databases`, its keys in `keys`. A caller that
     /// presents `agent` is the agent; nobody is the human, so every route
-    /// reserved for the human refuses.
+    /// reserved for the human refuses, and it creates no group
+    /// (ADR-011 §7).
     ///
     /// # Errors
     ///
@@ -38,6 +39,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if config.a2a_card_keys_file.is_some() {
             return Err(NodeError::NativeOnly("a2a.card_keys_file"));
         }
+        // Nor may a setting stand in for the human who isn't there.
+        if config.auto_approve {
+            return Err(NodeError::NativeOnly("policy.auto_approve"));
+        }
+        // Nor hold a message for them: it would be dropped in the end, and
+        // only the human's events would say so.
+        let approval = config.policy_knobs.get("require_approval");
+        if approval.and_then(serde_json::Value::as_str) != Some("off") {
+            return Err(NodeError::NativeOnly("policy.require_approval"));
+        }
         let relay = (
             config.relay_ws().ok_or(NodeError::NoRelay)?,
             config.relay_http().ok_or(NodeError::NoRelay)?,
@@ -45,6 +56,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let identity = load_identity(keys.as_ref(), options.testing)?;
         let instance = load_instance(keys.as_ref(), &identity, options.testing, clock.as_ref())?;
         let VfsDataDir { mls, daemon } = databases;
+        let tokens = Tokens::agent_only(agent);
+        let may_own = false;
+        #[cfg(feature = "testing")]
+        let (tokens, may_own) = match &options.testing_human {
+            Some(human) => (tokens.with_human(human), true),
+            None => (tokens, may_own),
+        };
         Self::assemble(
             config,
             keys,
@@ -56,7 +74,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 instance,
                 mls,
                 daemon,
-                tokens: Tokens::agent_only(agent),
+                tokens,
+                may_own,
             },
         )
     }

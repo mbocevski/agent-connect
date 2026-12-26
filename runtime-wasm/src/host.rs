@@ -10,6 +10,7 @@
 //! check inside the runtime, not a boundary: page code can call the
 //! transport, or read the keystore's records, without it (SPEC §12).
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use agentconnect_core::clock::Clock;
@@ -30,6 +31,21 @@ pub enum HostError {
     /// The relay client refused (a bad relay URL).
     #[error(transparent)]
     Relay(#[from] RelayError),
+    /// This host opened its node already: it opens one, once.
+    #[error("this host has opened its node already")]
+    Opened,
+    /// A setting that a browser member doesn't have.
+    #[error("`{0}` isn't a setting of a browser member: remove it")]
+    Setting(String),
+    /// The settings are refused, as `config.toml`'s are.
+    #[error("{0}")]
+    Config(String),
+    /// The browser gave no randomness.
+    #[error("no randomness: {0}")]
+    Randomness(String),
+    /// The node refused.
+    #[error(transparent)]
+    Node(#[from] agentconnect_runtime::node::NodeError),
     /// The storage refused (see [`BrowserDataDir`]).
     #[error(transparent)]
     Storage(#[from] agentconnect_runtime::platform::StorageError),
@@ -39,19 +55,35 @@ pub enum HostError {
 #[derive(Debug)]
 pub struct BrowserHost {
     keys: Arc<BrowserKeyStore>,
+    opened: Cell<bool>,
 }
 
 impl BrowserHost {
     /// A host over `keys`.
     #[must_use]
     pub fn new(keys: Arc<BrowserKeyStore>) -> Self {
-        Self { keys }
+        Self {
+            keys,
+            opened: Cell::new(false),
+        }
     }
 
     /// The keystore.
     #[must_use]
     pub fn keys(&self) -> &BrowserKeyStore {
         &self.keys
+    }
+
+    pub(crate) fn shared_keys(&self) -> Arc<BrowserKeyStore> {
+        Arc::clone(&self.keys)
+    }
+
+    /// Refuse every call but the first, whatever became of that one.
+    pub(crate) fn open_once(&self) -> Result<(), HostError> {
+        if self.opened.replace(true) {
+            return Err(HostError::Opened);
+        }
+        Ok(())
     }
 
     /// Whether everything the keystore holds is durable.

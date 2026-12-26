@@ -42,7 +42,7 @@ pub const OPFS_VFS: &str = "opfs-sahpool";
 /// SQLite's memory VFS: nothing is kept (Node's tests).
 pub const MEMORY_VFS: &str = "memvfs";
 
-fn backend(e: impl Display) -> StorageError {
+pub(crate) fn backend(e: impl Display) -> StorageError {
     StorageError::Backend(e.to_string())
 }
 

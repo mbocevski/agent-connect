@@ -53,7 +53,7 @@ zeroize.workspace = true
 [features]
 # The exports tests/transport.mjs drives: test builds only, never the
 # shipped module.
-testing = ["dep:serde"]
+testing = ["agentconnect-runtime/testing", "dep:serde"]
 
 [package.metadata.cargo-shear]
 # Here for their features only, which no code names: OpenMLS's `js` reads

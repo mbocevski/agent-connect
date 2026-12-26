@@ -125,6 +125,8 @@ mod mismatch_leave;
 mod notify;
 #[cfg(feature = "native")]
 mod open;
+#[cfg(all(test, feature = "native", target_os = "linux"))]
+mod open_failure_tests;
 #[cfg(not(feature = "native"))]
 mod open_vfs;
 mod outage;
@@ -172,6 +174,10 @@ pub struct Options {
     /// The backoff jitter's randomness (`Options.backoff_rng`); the
     /// operating system's if none.
     pub backoff_rng: Option<Rng>,
+    /// A test's human, on a host that has none, who may also own groups:
+    /// test builds only.
+    #[cfg(all(feature = "testing", not(feature = "native")))]
+    pub testing_human: Option<crate::tokens::Presented>,
 }
 
 impl Default for Options {
@@ -182,6 +188,8 @@ impl Default for Options {
             holder: Holder::Daemon,
             keystore_kind: "file",
             backoff_rng: None,
+            #[cfg(all(feature = "testing", not(feature = "native")))]
+            testing_human: None,
         }
     }
 }
@@ -428,6 +436,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// The received succession votes' rates (`Succession`).
     succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
+    /// Whether this member may own a group: not in a browser (ADR-011 §7).
+    may_own: bool,
     /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
     #[cfg(feature = "native")]
     card_keys: CardKeys,
@@ -513,9 +523,45 @@ fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
 }
 
 fn rng(testing: Option<Seeded>, label: &str) -> Result<Rng, NodeError> {
+    #[cfg(test)]
+    rng_fault::take(label)?;
     match testing {
         Some(seeded) => Ok(Rng::from_u64(seeded.derive(label))),
         None => Rng::os().map_err(|e| NodeError::Rng(e.to_string())),
+    }
+}
+
+/// Makes one of the calls of [`rng`] on this thread fail.
+#[cfg(test)]
+mod rng_fault {
+    use std::cell::Cell;
+
+    use super::NodeError;
+
+    thread_local! {
+        /// The calls so far, and the one that fails (0: none).
+        static CALLS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Count from here, and fail the `n`th call.
+    #[cfg(target_os = "linux")]
+    pub(super) fn fail(n: usize) {
+        CALLS.set((0, n));
+    }
+
+    /// The calls since [`fail`].
+    #[cfg(target_os = "linux")]
+    pub(super) fn drawn() -> usize {
+        CALLS.get().0
+    }
+
+    pub(super) fn take(label: &str) -> Result<(), NodeError> {
+        let (calls, fail) = CALLS.get();
+        CALLS.set((calls + 1, fail));
+        if calls + 1 == fail {
+            return Err(NodeError::Rng(format!("{label} failed on request")));
+        }
+        Ok(())
     }
 }
 
@@ -529,6 +575,7 @@ struct Opened {
     mls: SqliteStore,
     daemon: SqlCipherStorage,
     tokens: Tokens,
+    may_own: bool,
     #[cfg(feature = "native")]
     card_keys: CardKeys,
     #[cfg(feature = "native")]
@@ -620,6 +667,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             mls,
             daemon,
             tokens,
+            may_own,
             #[cfg(feature = "native")]
             card_keys,
             #[cfg(feature = "native")]
@@ -721,6 +769,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             erasing: Arc::default(),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
             tokens,
+            may_own,
             #[cfg(feature = "native")]
             card_keys,
             #[cfg(feature = "native")]

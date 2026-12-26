@@ -326,3 +326,25 @@ async fn a_create_wakes_the_freshness_timer_once_it_commits() {
         .unwrap_err();
     assert!(!freshness_woken(&node).await, "rolled back");
 }
+
+/// A member that may own no group (a browser's, ADR-011 §7) creates none,
+/// for its agent or its human, and nothing is left of the attempt.
+#[tokio::test]
+async fn a_member_that_may_own_no_group_creates_none() {
+    let (_dir, mut node) = fresh();
+    node.may_own = false;
+    let proof = HumanDigest::for_tests(TOKEN);
+    let human = Caller::Human(proof.admit(TOKEN).unwrap());
+    let before = query(&node, "SELECT group_id FROM groups");
+    for caller in [&human, &Caller::Agent] {
+        let refused = node
+            .create_group(caller, &body(&json!({"name": "Ops"})))
+            .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (403, "not_permitted")
+        );
+    }
+    assert_eq!(query(&node, "SELECT group_id FROM groups"), before);
+    MADE.with(|m| assert!(m.borrow().is_none(), "the core made none"));
+}
