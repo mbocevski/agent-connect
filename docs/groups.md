@@ -884,17 +884,19 @@ of the group, so the relay can't read them. It still sees that a succession
 happens, when, which mailbox sends the commit, which mailboxes it removes, and
 from the size whether it has up to nine votes or more.
 
-There is one exception. An instance that runs 0.2.1 or older can't open sealed
-votes, so while the group has one, the votes go out readable and the relay sees
-those identities. While succession is on, `agentconnect groups show <group>`
-names the instances that cause this (`succession_unsealed_by`). An upgraded
-instance stays in that list until it next renews its key, which it does by
-itself.
+**In a group from before the upgrade this isn't so at once.** The votes are sealed
+only once every instance in the group runs a version later than 0.2.1 and has
+renewed its key since. Until then they go out readable, and the relay sees those
+identities. An instance [renews its key](#key-updates) before it sends a message,
+if its own last commit is a day old. One that sends nothing doesn't renew it, so
+a quiet instance can hold the group back for long. While succession is on,
+`agentconnect groups show <group>` names the instances that the group still
+waits for (`succession_unsealed_by`).
 
 The list can fill up again, or stay filled:
 
 - A new member that runs an old version brings the readable form back until it
-  upgrades or leaves. Any member can add such an instance of its own identity.
+  leaves, or upgrades and renews its key. Any member can add such an instance of its own identity.
 - A relay that holds back an instance's key renewal keeps that instance in the
   list, and the votes readable.
 

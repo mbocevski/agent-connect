@@ -1988,7 +1988,7 @@ def _echo_unsealed_succession(view: dict[str, Any]) -> None:
     typer.echo("Succession  the relay could read who votes in one, because of:")
     for m in view["succession_unsealed_by"]:
         typer.echo(f"  {m['identity']} instance {m['instance_id']}")
-    typer.echo("  This ends once each of them runs a current version and has renewed its key.")
+    typer.echo("  This ends once each is upgraded and has renewed its key (docs/groups.md).")
 
 
 def _echo_own_leave(view: dict[str, Any]) -> None:
