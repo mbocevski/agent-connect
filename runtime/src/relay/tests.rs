@@ -2625,3 +2625,40 @@ fn a_relay_on_this_computer_is_told_by_its_address() {
         assert_eq!(rest.is_local(), local, "{base}");
     }
 }
+
+/// The relay's time is read from an answer of any status, but only from one
+/// `Date`: of two, neither is taken.
+#[tokio::test]
+async fn the_relays_time_is_its_only_date() {
+    let w = world("relay-time");
+    let date = |s: &str| ("date".to_owned(), s.to_owned());
+    let (one, two) = (
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:38 GMT",
+    );
+    for (headers, time) in [
+        (vec![date(one)], Some(784_111_777)),
+        (vec![date(one), date(two)], None),
+        (vec![("age".to_owned(), "1".to_owned())], None),
+    ] {
+        let (transport, _incoming) = MemoryTransport::new(move |_| {
+            Ok(crate::platform::HttpResponse {
+                status: 400,
+                headers: headers.clone(),
+                body: Vec::new(),
+            })
+        });
+        let rest = RelayRest::new(
+            "https://relay.example.org",
+            HOST,
+            Arc::clone(&w.instance),
+            w.clock.clone(),
+            Arc::clone(&w.timer),
+            Arc::new(transport),
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rest.time().await, time);
+    }
+}

@@ -1037,7 +1037,9 @@ computer that is off every night takes one every day.
 
 Only retention waits. What has a time limit still ends by the clock, also when it
 is ahead: invites, pending joins, connections that a rule made, messages held for
-approval, and messages kept while the relay is out of reach.
+approval, and messages set aside while the daemon's database fails. You are told
+when a held message expires and when one that was set aside is lost. A message
+that waits to be sent stays queued.
 
 Entries stored while the clock was behind go by the time they were stored with.
 Once the clock is believed again, they are deleted if that lies further back than

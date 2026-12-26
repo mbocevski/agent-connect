@@ -1806,6 +1806,8 @@ async fn the_relays_clock_can_end_the_wait_and_nothing_else() {
         let mut relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
         node.on_connected().await;
         assert_eq!((old(), asked()), (1, 1), "{date:?}: one isn't enough");
+        killed();
+        node.count_running();
         idle(&timer, &mut relay, 3600).await;
         node.count_running();
         killed();
@@ -1871,6 +1873,30 @@ async fn the_join_ledger_empties_after_the_wait() {
     w.node.housekeep().await;
     assert_eq!(held(), 0);
     w.node.stop().await;
+}
+
+/// A clock that jumps while the relay is asked is compared as it is then: the
+/// answer doesn't speak for it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_jump_while_the_relay_answers_isnt_confirmed() {
+    let clock = Arc::new(FakeClock::new(START));
+    let jumps = Arc::clone(&clock);
+    let (transport, mut incoming) = MemoryTransport::new(move |_| {
+        jumps.set(UNIX_EPOCH + START + Duration::from_hours(24 * 400));
+        Ok(crate::platform::HttpResponse {
+            status: 400,
+            headers: vec![("date".into(), "Wed, 01 Jan 2025 00:00:00 GMT".into())],
+            body: Vec::new(),
+        })
+    });
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let transport = Arc::new(transport.with_pings());
+    let (_dir, node, _group) = elsewhere(clock, timer, transport);
+    let _relay = crate::node::outbox::tests::incoming_peer(&node, &mut incoming).await;
+    node.on_connected().await;
+    let counted = *crate::node::lock(&node.housekeeping.counted);
+    assert_eq!(counted.unwrap().trusted.confirms_in(), None);
+    node.stop().await;
 }
 
 /// The second question comes as soon as its answer can end the wait, not up to

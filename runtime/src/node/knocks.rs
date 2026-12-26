@@ -2401,7 +2401,7 @@ mod tests {
     /// forgotten while the clock is ahead: that would open the caps again.
     #[tokio::test]
     async fn a_clock_that_jumps_ahead_forgets_no_uses() {
-        let (_dir, node, _group, _peer) = crate::node::outbox::tests::connected().await;
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
         let now = node.now_secs();
         for sql in [
             "INSERT INTO rule_uses (rule, at) VALUES ('r', ?)",
@@ -2409,22 +2409,31 @@ mod tests {
         ] {
             execute(&node, sql, &[SqlValue::Integer(now)]);
         }
+        execute(
+            &node,
+            "INSERT INTO introductions (intro_id, group_id, introducer, instance_id, introduced, \
+             issued_at, expires_at, origin, object, sig_key, received_at, status) \
+             VALUES ('i', ?, 'ac:v0:p', '0011223344556677', 'ac:v0:q', ?2, ?2, 'listed', \
+             zeroblob(8), zeroblob(8), ?2, 'unused')",
+            &[text(&group), SqlValue::Integer(now)],
+        );
         let left = || {
             let sql = "SELECT (SELECT COUNT(*) FROM rule_uses), \
-                       (SELECT COUNT(*) FROM open_identities)";
+                       (SELECT COUNT(*) FROM open_identities), \
+                       (SELECT COUNT(*) FROM introductions)";
             query(&node, sql, &[])
         };
         let owner = OwnerKnocks::new(NodeKnockHost::new(&node).unwrap()).unwrap();
-        node.count_running();
+        node.believe_clock();
         let day = std::time::Duration::from_hours(24);
-        node.timer.set_clock(node.timer.now() + day * 3);
+        node.timer.set_clock(node.timer.now() + day * 9);
         node.count_running();
-        owner.purge_knocks().unwrap();
-        assert_eq!(left(), [[SqlValue::Integer(1), SqlValue::Integer(1)]]);
-        // Three days that have really passed.
-        node.timer.advance(day * 3);
-        owner.purge_knocks().unwrap();
-        assert_eq!(left(), [[SqlValue::Integer(0), SqlValue::Integer(0)]]);
+        owner.purge().unwrap();
+        assert_eq!(left(), [vec![SqlValue::Integer(1); 3]]);
+        // Nine days that have really passed.
+        node.timer.advance(day * 9);
+        owner.purge().unwrap();
+        assert_eq!(left(), [vec![SqlValue::Integer(0); 3]]);
     }
 
     /// A rule's connection from `approved_at` for a day, and one that never
