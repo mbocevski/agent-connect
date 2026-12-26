@@ -29,7 +29,7 @@ const SOON_SPREAD: Duration = Duration::from_mins(2);
 #[derive(Default)]
 pub(super) struct Asking {
     other: Mutex<Option<Other>>,
-    /// Whether the next question comes soon; taken by the worker.
+    /// Whether the next question comes soon, until the worker asks it.
     soon: Mutex<bool>,
     wake: Notify,
 }
@@ -38,7 +38,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Ask the relay for its time every now and then.
     pub(super) async fn clocks_worker(&self) {
         loop {
-            let soon = std::mem::take(&mut *super::lock(&self.asking.soon));
+            let soon = *super::lock(&self.asking.soon);
             let (least, spread) = if soon {
                 (SOON, SOON_SPREAD)
             } else {
@@ -47,6 +47,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let due = self.clock.now() + least + self.at_random(spread);
             tokio::select! {
                 () = self.timer.sleep_until(due) => {
+                    // Only now: this question's own answer may wake the worker,
+                    // which then comes round again before it waits.
+                    *super::lock(&self.asking.soon) = false;
                     // While retention waits, its own hourly question serves both.
                     if soon || !self.retention_waits() {
                         self.ask_relay_time().await;
@@ -363,6 +366,36 @@ mod tests {
             idle(&w.timer, &mut relay, 1700).await;
             assert!(runs(worker.as_mut()));
             assert_eq!(w.asked(), 2, "the next is a regular one");
+        }
+    }
+
+    /// So is the worker's own regular question, when an episode begins and when it
+    /// ends.
+    #[tokio::test(flavor = "current_thread")]
+    async fn it_asks_again_soon_after_its_own_question_too() {
+        let mut w = world();
+        let mut relay = incoming_peer(&w.node, &mut w.incoming).await;
+        let mut worker = std::pin::pin!(w.node.clocks_worker());
+        assert!(runs(worker.as_mut()));
+        for (off, shows) in [(HOUR, json!(clocks::WARNING)), (0, Value::Null)] {
+            w.off(off);
+            let asked = w.asked();
+            let mut minutes = Vec::new();
+            for minute in 0..200 {
+                idle(&w.timer, &mut relay, 60).await;
+                assert!(runs(worker.as_mut()));
+                if w.asked() - asked > minutes.len() {
+                    minutes.push(minute);
+                }
+                if minutes.len() == 2 {
+                    break;
+                }
+            }
+            assert!(
+                (10..=13).contains(&(minutes[1] - minutes[0])),
+                "{minutes:?}"
+            );
+            assert_eq!(shown(&w.node, true), shows);
         }
     }
 
