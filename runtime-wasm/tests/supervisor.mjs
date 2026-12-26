@@ -172,6 +172,15 @@ const refused = (call, code) =>
   assert.deepEqual(workers.map((w) => w.ended), [true, true, false]);
 }
 
+// An error the page hears of itself: the script didn't load, or, after it did,
+// the module broke (Firefox tells only the page of a full stack in a task).
+for (const [loaded, why] of [[false, "worker"], [true, "panicked"]]) {
+  const { workers: [w], told } = made();
+  if (loaded) await w.say("ready");
+  w.dispatchEvent(new Event("error"));
+  assert.deepEqual([told.at(-1).state, told.at(-1).why], ["restarting", why]);
+}
+
 // No worker can be made: that is told and tried again like any other fault.
 {
   let no = false;

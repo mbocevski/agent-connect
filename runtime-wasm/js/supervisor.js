@@ -116,7 +116,10 @@ export class Supervisor {
     this.#worker = worker;
     // What comes from a worker that was replaced counts for nothing.
     const failed = (why) => worker === this.#worker && this.#failed(why);
-    worker.addEventListener("error", () => failed("worker"));
+    // Before it is ready its script didn't load; after that the module broke.
+    // Firefox tells only the page of a full stack in a task.
+    let ready = false;
+    worker.addEventListener("error", () => failed(ready ? "panicked" : "worker"));
     worker.addEventListener("messageerror", () => failed("worker"));
     worker.addEventListener("message", ({ data: [what, ...rest] }) => {
       if (worker !== this.#worker) return;
@@ -126,6 +129,7 @@ export class Supervisor {
         return failed(rest[0]);
       }
       if (what === "ready") {
+        ready = true;
         return this.#open((name, ...args) => this.#send(worker, name, args)).then(
           () => {
             if (worker !== this.#worker) return;

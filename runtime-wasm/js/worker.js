@@ -19,7 +19,7 @@ export function serve(exports, scope = globalThis) {
   // stack is an InternalError, which other engines don't have.
   const trapped = (e) =>
     e instanceof WebAssembly.RuntimeError || e instanceof RangeError || e?.name === "InternalError";
-  // Kept from the page, which would take it for a script that didn't load.
+  // Kept from the page, which hears of it by `ended`.
   const caught = (event, e) => {
     if (!trapped(e)) return;
     event.preventDefault();
