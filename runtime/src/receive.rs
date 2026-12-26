@@ -750,10 +750,7 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
         Some("queue_overflow") => {
             let group_id = text(frame, "group_id").unwrap_or_default();
             if let Some(epoch) = d.group_epoch(group_id) {
-                let data = Json::Object(vec![
-                    ("msg_id".into(), marker_id(frame.get("msg_id"))),
-                    ("epoch".into(), marker_epoch(frame.get("epoch"))),
-                ]);
+                let data = gap(frame);
                 if frame.get("lost").and_then(Value::as_str) == Some("application") {
                     let cause = format!("application_gap/{group_id}/{epoch}");
                     d.emit(group_id, "application_gap", &cause, data).await?;
@@ -775,6 +772,14 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
             Ok(())
         }
     }
+}
+
+/// What an event tells of the loss the `queue_overflow` marker `frame` is for.
+pub(crate) fn gap(frame: &Value) -> Json {
+    Json::Object(vec![
+        ("msg_id".into(), marker_id(frame.get("msg_id"))),
+        ("epoch".into(), marker_epoch(frame.get("epoch"))),
+    ])
 }
 
 /// The id a `queue_overflow` marker names, as an event may tell it: the

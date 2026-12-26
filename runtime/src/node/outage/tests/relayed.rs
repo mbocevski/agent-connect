@@ -1,0 +1,2020 @@
+//! The same with a relay that keeps what isn't acked and delivers it again,
+//! in order, on each connection: nothing is lost, overtaken or left waiting.
+
+use std::collections::BTreeSet;
+use std::task::Poll;
+
+use agentconnect_core::commit_check::{COMMIT_LOST, COMMIT_UNREADABLE};
+use agentconnect_core::rng::test_seed;
+
+use super::*;
+use crate::commit::CommitHost as _;
+use crate::node::commits::Committer;
+use crate::node::test_support::{node_on_keys, open_at_seed};
+use crate::platform::{KeyStore, MemoryKeyStore};
+use crate::send::Stop;
+use crate::store::invites;
+
+/// Numbers from the run's seed.
+struct Dice(Rng);
+
+impl Dice {
+    fn below(&self, n: u64) -> u64 {
+        u64::from_le_bytes(self.0.array().unwrap()) % n
+    }
+
+    fn one_in(&self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+}
+
+/// Which database fails now, for every group.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fails {
+    Nothing,
+    Core,
+    Runtime,
+    /// The runtime's, only when it writes: a join is made in the core by then.
+    Writes,
+    /// The core's, only when it opens a message.
+    Messages,
+}
+
+/// A world behind a relay.
+struct Relayed {
+    w: World,
+    keys: Arc<MemoryKeyStore>,
+    /// What isn't acked, in the order it was sent.
+    queued: Vec<Value>,
+    /// How many of `queued` this connection has delivered.
+    delivered: usize,
+    drained: bool,
+    acks: Box<dyn FnMut() -> Vec<String>>,
+    fails: Fails,
+    /// The groups whose rows of the core's fail.
+    damaged: BTreeSet<String>,
+    /// The group whose rows of the runtime's fail, for its Welcomes too or not.
+    unreadable: Option<(String, bool)>,
+    /// The Welcomes, with the group each is to, whatever its envelope names.
+    welcomes: Vec<(String, String)>,
+    /// The last Welcome of a first join.
+    first: Option<String>,
+    /// The id of a message that fails.
+    stuck: Option<&'static str>,
+    /// A commit whose outcome nobody can tell ends the node, and it is opened
+    /// again.
+    unknown: Option<Unknown>,
+    /// One read of the runtime's fails while the next frame is handled, after
+    /// this many that go well.
+    one_read: Option<usize>,
+    connections: u64,
+}
+
+/// A commit that reports an error, in a database that can't say whether it was
+/// saved.
+#[derive(Clone, Copy, Debug)]
+struct Unknown {
+    /// It is one of the core's.
+    core: bool,
+    saved: bool,
+    /// How many commits of a frame's go well before it.
+    after: usize,
+}
+
+fn msg_id_of(frame: &Value) -> &str {
+    frame["env"]["msg_id"].as_str().unwrap()
+}
+
+impl Relayed {
+    fn new() -> Self {
+        let keys = Arc::new(MemoryKeyStore::new());
+        let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+        let node = node_on_keys(
+            Arc::clone(&clock),
+            Arc::clone(&timer),
+            Arc::clone(&keys) as Arc<dyn KeyStore>,
+        );
+        let mut relayed = Self {
+            w: world_of(clock, timer, node),
+            keys,
+            queued: Vec::new(),
+            delivered: 0,
+            drained: false,
+            acks: Box::new(Vec::new),
+            fails: Fails::Nothing,
+            damaged: BTreeSet::new(),
+            unreadable: None,
+            welcomes: Vec::new(),
+            first: None,
+            stuck: None,
+            unknown: None,
+            one_read: None,
+            connections: 0,
+        };
+        relayed.connect();
+        relayed
+    }
+
+    fn connect(&mut self) {
+        self.acks = Box::new(self.w.node.link.connects_for_test());
+        self.connections += 1;
+        self.delivered = 0;
+        self.drained = false;
+        self.w.asked();
+        self.take(&json!({"t": crate::inbound::REPLAY_JOURNAL}));
+    }
+
+    /// The node handles `frame`, with what fails now failing, and the relay
+    /// drops what it acked.
+    fn take(&mut self, frame: &Value) {
+        let named = frame.pointer("/env/group_id").and_then(Value::as_str);
+        let to = |(id, _): &&(String, String)| is_welcome(frame) && id == msg_id_of(frame);
+        let to = self.welcomes.iter().find(to);
+        let group = to.map(|(_, group)| group.as_str()).or(named);
+        let databases = self.w.node.databases().unwrap();
+        if let Some(after) = self.one_read.take() {
+            let faults = databases.store().faults();
+            faults.fail_some("query", IOERR, after, 1);
+        }
+        if self.fails == Fails::Core || group.is_some_and(|g| self.damaged.contains(g)) {
+            databases.core_faults().fail("", IOERR);
+        }
+        let welcome = is_welcome(frame);
+        let unreadable = self
+            .unreadable
+            .as_ref()
+            .is_some_and(|(id, welcomes)| group == Some(id) && (*welcomes || !welcome));
+        let stuck = self
+            .stuck
+            .is_some_and(|id| frame["env"]["msg_id"] == named_id(id));
+        if self.fails == Fails::Runtime || unreadable || stuck {
+            databases.store().faults().fail("query", IOERR);
+        } else if self.fails == Fails::Writes {
+            databases.store().faults().fail("execute", IOERR);
+        }
+        if self.fails == Fails::Messages {
+            databases.core_faults().fail("write_message_secrets", IOERR);
+        }
+        if let Some(Unknown { core, saved, after }) = self.unknown {
+            let faults = if core {
+                databases.core_faults()
+            } else {
+                databases.store().faults()
+            };
+            faults.ask_after_commits();
+            let commit = if saved {
+                COMMIT_UNREADABLE
+            } else {
+                COMMIT_LOST
+            };
+            faults.fail_some(commit, IOERR, after, 1);
+        }
+        drop(databases);
+        self.w.take(frame);
+        self.w.heal();
+        let acked = (self.acks)();
+        let delivered = self.delivered;
+        let mut index = 0;
+        self.queued.retain(|frame| {
+            index += 1;
+            let gone = acked.iter().any(|ack| ack == msg_id_of(frame));
+            if gone && index <= delivered {
+                self.delivered -= 1;
+            }
+            !gone
+        });
+        if self.w.node.outcome_unknown() {
+            self.unknown = None;
+            self.opens_again();
+        }
+    }
+
+    /// The node ended, as nobody can tell what a commit saved. Its host stops
+    /// it and opens it again, with nothing left in memory.
+    fn opens_again(&mut self) {
+        let (clock, timer) = (Arc::clone(&self.w.clock), Arc::clone(&self.w.timer));
+        // The databases must be let go of first: another node stands in.
+        let (_dir, other, _) = node_on(Arc::clone(&clock), Arc::clone(&timer));
+        let ended = std::mem::replace(&mut self.w.node, other);
+        {
+            let mut stopping = std::pin::pin!(ended.stop());
+            let mut waiting = Context::from_waker(Waker::noop());
+            while stopping.as_mut().poll(&mut waiting).is_pending() {
+                timer.advance(Duration::from_secs(1));
+            }
+        }
+        drop(ended);
+        let keys = Arc::clone(&self.keys) as Arc<dyn KeyStore>;
+        let transport = Arc::new(NativeTransport::new().unwrap());
+        let (dir, seed) = (self.w.dir.path(), test_seed() ^ (self.connections << 32));
+        self.w.node = open_at_seed(dir, clock, timer, keys, transport, |_| {}, seed).unwrap();
+        assert!(!self.w.node.outcome_unknown());
+        self.connect();
+    }
+
+    /// The relay delivers the next frame; `false` if there is none.
+    fn deliver(&mut self) -> bool {
+        self.try_kept();
+        let raw = match self.queued.get(self.delivered) {
+            Some(frame) => frame.to_string(),
+            None if self.drained => return false,
+            None => json!({"t": "drained"}).to_string(),
+        };
+        if self.delivered < self.queued.len() {
+            self.delivered += 1;
+        } else {
+            self.drained = true;
+        }
+        let frame = self.w.node.link.receives_for_test(&raw).unwrap();
+        self.take(&frame);
+        self.try_kept();
+        true
+    }
+
+    /// A second passes: a kept frame that comes due is tried, and the link
+    /// reconnects if the node asked for it.
+    fn second(&mut self) {
+        self.w.timer.advance(Duration::from_secs(1));
+        self.try_kept();
+        if self.w.asked() {
+            self.connect();
+        }
+    }
+
+    /// Tries the kept frames whose turn it is, as the worker does before each
+    /// frame of the relay's.
+    fn try_kept(&mut self) {
+        loop {
+            if self.fails == Fails::Runtime {
+                let databases = self.w.node.databases().unwrap();
+                databases.store().faults().fail("query", IOERR);
+            }
+            let due = self.w.node.kept_due();
+            self.w.heal();
+            let Some(frame) = due else {
+                return;
+            };
+            self.take(&frame);
+        }
+    }
+
+    /// Until nothing is left to do, for `seconds` at most.
+    fn settle(&mut self, seconds: u64, what: &str) {
+        for _ in 0..seconds {
+            while self.deliver() {}
+            self.second();
+            if self.drained && self.queued.is_empty() && self.w.node.next_kept_try().is_none() {
+                return;
+            }
+        }
+        panic!(
+            "{what}: {} left at the relay, {} kept, groups {:?}",
+            self.queued.len(),
+            self.w.node.outage.state().kept.len(),
+            self.w
+                .rows("SELECT group_id, status, epoch, out_of_sync FROM groups"),
+        );
+    }
+
+    /// The node is caught up on this connection, and nothing waits.
+    fn is_caught_up(&self) -> bool {
+        self.w.node.drained() == self.w.node.link.connections() && !self.w.node.outage_waits()
+    }
+
+    fn send(&mut self, frame: Value) {
+        self.queued.push(frame);
+    }
+
+    /// Whether the node has a working membership in `group`.
+    fn status(&self, group: &Group) -> Option<String> {
+        let id = b64(group.group_id());
+        let row = self.w.node.tx(|tx| crate::store::groups::get(tx, &id));
+        row.unwrap().map(|row| row.status)
+    }
+
+    fn me(&self) -> String {
+        let databases = self.w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        core.instance().identity().to_owned()
+    }
+
+    /// `ann` removes the node from `group`: the commit.
+    fn removal(&mut self, group: &mut Group, msg_id: &str) -> Value {
+        let me = self.me();
+        self.w.within(group, |w| {
+            let epoch = w.ann.group.epoch();
+            let out = w.ann.group.remove(&w.ann.client, &me).unwrap();
+            w.ann
+                .group
+                .confirm_pending_commit(&w.ann.client, &out.msg_id)
+                .unwrap();
+            w.frame(&w.ann, "commit", msg_id, epoch, &out.commit)
+        })
+    }
+
+    /// The node's human accepts an invite of `ann`'s to `group`, naming it as
+    /// one to rejoin if `rejoin`, and `ann` adds the node: the Welcome.
+    fn joins(&mut self, group: &mut Group, msg_id: &str, rejoin: bool) -> Value {
+        let ann = &self.w.ann.client;
+        let day = Duration::from_hours(24);
+        let invite = Invite::create(ann.rng(), ann.clock(), "relay.example.org", day).unwrap();
+        let id = invite.secret().id_b64();
+        let meta = crate::pyjson::loads(
+            json!({"invite_id": id, "group_name": "Trip", "purpose": "Plan",
+                "inviter_name": "Ann", "protocol": 0})
+            .to_string()
+            .as_bytes(),
+            8,
+        )
+        .unwrap();
+        let now = self.w.node.now_secs();
+        let identity = ann.instance().identity();
+        let target = json!({"group_id": b64(group.group_id()), "created_by": identity,
+            "roster": [identity]});
+        let key = format!("{}/{id}", crate::invites::REJOIN_KEY);
+        self.w
+            .node
+            .tx(|tx| {
+                if rejoin {
+                    kv::set(tx, &key, &target.to_string())?;
+                }
+                invites::add_join(tx, &id, &meta, "Bob", now)
+            })
+            .unwrap();
+        self.keys
+            .put(&format!("join/{id}"), invite.url().as_bytes())
+            .unwrap();
+        let request = {
+            let databases = self.w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            core.create_join_request(invite.secret(), "Bob").unwrap()
+        };
+        let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+        let verified = ann
+            .verify_join_request(&request, &invite, &request.mailbox_id)
+            .unwrap();
+        let out = group.add_member(ann, &verified, &invite, true).unwrap();
+        group.confirm_pending_commit(ann, &out.msg_id).unwrap();
+        let to = (named_id(msg_id), b64(group.group_id()));
+        self.welcomes.push(to);
+        if !rejoin {
+            self.first = Some(named_id(msg_id));
+        }
+        json!({"t": "deliver", "env": {"v": 0, "kind": "welcome_wrapped",
+            "msg_id": named_id(msg_id), "sender": ann.instance().mailbox_id(),
+            "group_id": b64(group.group_id()), "ct": b64(&out.welcome.unwrap())}})
+    }
+
+    /// The messages of `group` the node has recorded, in the order it did.
+    fn recorded(&self, group: &Group) -> Vec<String> {
+        let sql = format!(
+            "SELECT msg_id FROM inbox WHERE group_id = '{}' ORDER BY seq",
+            b64(group.group_id())
+        );
+        let text = |row: Vec<SqlValue>| match row.into_iter().next() {
+            Some(SqlValue::Text(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        self.w.rows(&sql).into_iter().map(text).collect()
+    }
+
+    /// The node has all of `sent` in `group`, in order, and is in sync.
+    fn has_all(&self, group: &Group, sent: &[String], what: &str) {
+        let recorded = self.recorded(group);
+        let ours: Vec<_> = recorded.iter().filter(|id| sent.contains(id)).collect();
+        assert_eq!(ours, sent.iter().collect::<Vec<_>>(), "{what}");
+        let id = b64(group.group_id());
+        let row = self.w.node.tx(|tx| crate::store::groups::get(tx, &id));
+        let row = row.unwrap().unwrap();
+        let epoch = i64::try_from(group.epoch()).unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.out_of_sync, row.epoch),
+            ("active", false, epoch),
+            "{what}"
+        );
+    }
+}
+
+fn ids(frames: &[&Value]) -> Vec<String> {
+    frames.iter().map(|f| msg_id_of(f).to_owned()).collect()
+}
+
+/// A Welcome fails, and a message of the group it joins comes behind it.
+/// Once the database works, on the same connection, the kept Welcome is
+/// handled and the relay is asked for the message.
+#[test]
+fn what_a_waiting_welcome_refused_comes_again() {
+    for rejoin in [false, true] {
+        let mut r = Relayed::new();
+        let mut group = if rejoin {
+            let mut group = r.w.another_group();
+            let removal = r.removal(&mut group, "c-0");
+            r.send(removal);
+            r.settle(5, "removed");
+            assert_eq!(r.status(&group).as_deref(), Some("removed"));
+            group
+        } else {
+            r.w.ann.client.create_group("Trip", "Plan").unwrap()
+        };
+        let welcome = r.joins(&mut group, "w-1", rejoin);
+        let message = r.w.message_in(&mut group, "m-1");
+        let commit = r.w.commit_in(&mut group, "c-1");
+        let sent = ids(&[&message, &commit]);
+        r.fails = Fails::Core;
+        let connections = r.connections;
+        for frame in [welcome, message, commit] {
+            r.send(frame);
+        }
+        while r.deliver() {}
+        assert!(!r.is_caught_up());
+        r.fails = Fails::Nothing;
+        r.settle(5, "healed");
+        assert_eq!(r.connections, connections + 1, "one reconnect");
+        r.has_all(&group, &sent, &format!("rejoin {rejoin}"));
+        assert!(r.is_caught_up());
+    }
+}
+
+/// A message of the group failed before the Welcome came. The Welcome waits
+/// for it, whether it fails too or could be handled at once, and the message
+/// doesn't wait for the Welcome.
+#[test]
+fn a_welcome_waits_for_what_came_before_it() {
+    for welcome_fails in [false, true] {
+        let what = format!("the Welcome fails: {welcome_fails}");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        let removal = r.removal(&mut group, "c-0");
+        r.send(removal);
+        r.settle(5, "removed");
+        let welcome = r.joins(&mut group, "w-1", true);
+        let message = r.w.message_in(&mut group, "m-1");
+        let sent = ids(&[&message]);
+        r.send(message);
+        r.send(welcome);
+        r.fails = Fails::Runtime;
+        r.deliver();
+        assert!(r.w.node.group_waits(&b64(group.group_id())), "{what}");
+        if !welcome_fails {
+            r.fails = Fails::Nothing;
+        }
+        r.deliver();
+        assert_eq!(r.status(&group).as_deref(), Some("removed"), "{what}");
+        r.fails = Fails::Nothing;
+        r.settle(30, &what);
+        r.has_all(&group, &sent, &what);
+    }
+}
+
+/// Two Welcomes wait, with a message of the second's group between them, which
+/// the first had refused: the second doesn't wait for it for good.
+#[test]
+fn a_welcome_doesnt_wait_for_what_another_refused() {
+    let mut r = Relayed::new();
+    let mut back = r.w.another_group();
+    let removal = r.removal(&mut back, "c-0");
+    r.send(removal);
+    r.settle(5, "removed");
+    let mut new = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let first = r.joins(&mut new, "w-1", false);
+    let second = r.joins(&mut back, "w-2", true);
+    let message = r.w.message_in(&mut back, "m-1");
+    let sent = ids(&[&message]);
+    r.fails = Fails::Core;
+    for frame in [first, message, second] {
+        r.send(frame);
+    }
+    while r.deliver() {}
+    r.fails = Fails::Nothing;
+    r.settle(30, "healed");
+    r.has_all(&new, &[], "the first");
+    r.has_all(&back, &sent, "the second");
+}
+
+/// One group's rows are damaged for good. Another group's message that failed
+/// once gets its turn, and the healthy group is served all the while.
+#[test]
+fn a_group_damaged_for_good_takes_no_ones_turn() {
+    let mut r = Relayed::new();
+    let (mut bad, mut once) = (r.w.another_group(), r.w.another_group());
+    let (lost, late) = (
+        r.w.message_in(&mut bad, "m-bad"),
+        r.w.message_in(&mut once, "m-once"),
+    );
+    r.damaged.insert(b64(bad.group_id()));
+    r.damaged.insert(b64(once.group_id()));
+    let sent = ids(&[&late]);
+    r.send(lost);
+    r.send(late);
+    while r.deliver() {}
+    for _ in 0..500 {
+        r.second();
+    }
+    r.damaged.remove(&b64(once.group_id()));
+    for n in 0..60 {
+        let healthy = r.w.message(&format!("m-{n}"));
+        r.send(healthy);
+        while r.deliver() {}
+        r.second();
+    }
+    r.has_all(&once, &sent, "the one that failed for a while");
+    assert_eq!(r.queued.len(), 1, "only the damaged group's waits");
+    assert_eq!(r.connections, 1, "and the link stayed up");
+}
+
+/// Nothing was refused behind a message that waited: once it is handled, the
+/// node is caught up on the same connection. Not if a frame of it was given
+/// up for another reason.
+#[test]
+fn caught_up_again_without_a_reconnect() {
+    for given_up in [false, true] {
+        let mut r = Relayed::new();
+        let frame = r.w.message("m-1");
+        r.fails = Fails::Core;
+        r.send(frame);
+        while r.deliver() {}
+        assert!(!r.is_caught_up());
+        if given_up {
+            r.w.node.unsettled();
+        }
+        r.fails = Fails::Nothing;
+        r.settle(5, "healed");
+        assert_eq!(r.is_caught_up(), !given_up);
+        assert_eq!(r.connections, 1);
+    }
+}
+
+/// The relay tells that it dropped a message while the runtime's own database
+/// fails: the notice waits, unacked, and the loss is told in the end.
+#[test]
+fn a_loss_told_during_an_outage_isnt_silent() {
+    let mut r = Relayed::new();
+    let frame = json!({"t": "queue_overflow", "group_id": r.w.group(), "msg_id": "o-1",
+        "epoch": 1, "lost": "application"});
+    r.fails = Fails::Runtime;
+    r.take(&frame);
+    assert_eq!(r.w.node.acks_sent(), 0);
+    r.fails = Fails::Nothing;
+    r.second();
+    assert_eq!(r.w.node.acks_sent(), 1);
+    let told =
+        r.w.rows("SELECT 1 FROM events WHERE type = 'application_gap'");
+    assert_eq!(told.len(), 1);
+}
+
+/// A copy that still fails when the relay would have dropped the message is
+/// given up, and the human hears what was lost. Tries don't put that off. The
+/// group's later messages come again then.
+#[test]
+fn a_copy_isnt_kept_longer_than_the_relay_keeps_a_message() {
+    let ttl = u64::try_from(crate::retention::MAILBOX_TTL_SECS).unwrap();
+    for commit in [false, true] {
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        let lost = if commit {
+            r.w.commit_in(&mut group, "c-1")
+        } else {
+            r.w.message_in(&mut group, "m-1")
+        };
+        let next = r.w.message_in(&mut group, "m-2");
+        r.damaged.insert(b64(group.group_id()));
+        r.send(lost);
+        while r.deliver() {}
+        r.w.timer.advance(Duration::from_secs(ttl - 100));
+        r.second();
+        r.w.timer.advance(Duration::from_secs(90));
+        r.second();
+        assert_eq!(r.w.node.outage.state().kept.len(), 1, "a try before it");
+        // The relay drops it, and has a later one of the group's.
+        r.queued.clear();
+        r.delivered = 0;
+        r.send(next);
+        r.deliver();
+        assert_eq!(r.queued.len(), 1, "refused");
+
+        r.w.timer.advance(Duration::from_secs(10));
+        for _ in 0..3 {
+            r.second();
+        }
+        assert_eq!(r.w.node.next_kept_try(), None);
+        let events = |kind: &str| {
+            let sql = format!("SELECT 1 FROM events WHERE type = '{kind}'");
+            r.w.rows(&sql).len()
+        };
+        assert_eq!(events("application_gap"), usize::from(!commit));
+        assert_eq!(r.w.in_sync(), !commit, "a lost commit isn't silent");
+        assert_eq!(r.connections, 2, "the later message is asked for");
+        r.damaged.clear();
+        r.settle(5, "over");
+        assert!(r.is_caught_up());
+    }
+}
+
+/// The machine slept for longer than a copy is kept: it is tried once more
+/// before it is given up.
+#[test]
+fn an_old_copy_gets_one_more_try() {
+    let ttl = u64::try_from(crate::retention::MAILBOX_TTL_SECS).unwrap();
+    let mut r = Relayed::new();
+    let frame = r.w.message("m-1");
+    r.fails = Fails::Core;
+    r.send(frame);
+    while r.deliver() {}
+    r.queued.clear();
+    r.delivered = 0;
+    r.fails = Fails::Nothing;
+    r.w.timer.advance(Duration::from_secs(ttl + 1000));
+    r.second();
+    assert!(r.w.state("m-1").is_some(), "handled");
+    assert!(r.is_caught_up());
+}
+
+/// A commit's copy that is given up is no loss if the group has passed its
+/// epoch. A frame of no group is given up too, and told.
+#[test]
+fn a_copy_given_up_that_loses_nothing_leaves_its_group_in_sync() {
+    let ttl = u64::try_from(crate::retention::MAILBOX_TTL_SECS).unwrap();
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    let commit = r.w.commit_in(&mut group, "c-1");
+    let mut new = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let welcome = r.joins(&mut new, "w-1", false);
+    r.fails = Fails::Core;
+    r.send(commit);
+    r.send(welcome);
+    while r.deliver() {}
+    assert_eq!(r.w.node.outage.state().kept.len(), 2);
+    r.queued.clear();
+    r.delivered = 0;
+    let id = b64(group.group_id());
+    let sql = format!("UPDATE groups SET epoch = epoch + 1 WHERE group_id = '{id}'");
+    r.w.node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+    r.w.timer.advance(Duration::from_secs(ttl));
+    (0..5).for_each(|_| r.second());
+    assert_eq!(r.w.node.next_kept_try(), None);
+    assert!(r.w.in_sync());
+    let told =
+        r.w.rows("SELECT data FROM events WHERE type = 'processing_failed'");
+    assert_eq!(told.len(), 1, "the Welcome's: {told:?}");
+}
+
+/// The node's own worker tries a kept frame when it is due, though no frame
+/// comes, and between the frames of a flood.
+#[test]
+fn the_worker_wakes_for_a_kept_frame() {
+    let mut r = Relayed::new();
+    let mut other = r.w.another_group();
+    let frame = r.w.message("m-1");
+    let flood: Vec<_> = (0..5)
+        .map(|n| r.w.message_in(&mut other, &format!("f-{n}")))
+        .collect();
+    let (relay, frames) = crate::relay::frame_channel(16, crate::relay::FRAME_QUEUE_BYTES);
+    let frames = tokio::sync::Mutex::new(frames);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut worker = Box::pin(r.w.node.inbound(&frames));
+    let mut poll = || {
+        for _ in 0..50 {
+            let polled = worker
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            assert!(polled.is_pending(), "it ended");
+        }
+    };
+    r.w.core_fails(IOERR);
+    runtime.block_on(relay.send_for_test(frame));
+    poll();
+    assert_eq!(r.w.state("m-1"), None);
+    r.w.timer.advance(Duration::from_secs(1));
+    poll();
+    assert_eq!(r.w.node.outage.state().kept[0].tries, 2, "tried again");
+    r.w.heal();
+    r.w.timer.advance(Duration::from_secs(2));
+    for frame in flood {
+        runtime.block_on(relay.send_for_test(frame));
+    }
+    poll();
+    let order = r.w.rows("SELECT group_id FROM inbox ORDER BY seq");
+    // One frame may be taken at the moment the try comes due, no more.
+    let ours = order
+        .iter()
+        .position(|g| *g == [SqlValue::Text(r.w.group())]);
+    assert!(ours.is_some_and(|at| at <= 1), "{ours:?} behind the flood");
+    assert_eq!(order.len(), 6);
+}
+
+/// The try of a kept frame panics: it is dropped here, and its group's later
+/// messages wait for the next connection. Another frame's panic drops
+/// nothing.
+#[test]
+fn a_panic_drops_only_the_frame_that_was_tried() {
+    let outage = Outage::default();
+    let now = SystemTime::UNIX_EPOCH;
+    let later = now + Duration::from_secs(5);
+    let frame = json!({});
+    outage.begin(Some("k"), Some(1), None);
+    outage.keep((Some("g"), "k"), &frame, 1, now, 1);
+    assert!(outage.due(later, 1).is_some());
+    outage.begin(Some("other"), Some(1), None);
+    outage.panicked(1);
+    assert_eq!(outage.state().kept.len(), 1, "another frame's");
+
+    let later = later + Duration::from_secs(5);
+    assert!(outage.due(later, 1).is_some());
+    outage.begin(Some("k"), Some(1), None);
+    outage.panicked(1);
+    assert_eq!(outage.next_try(1), None);
+    assert!(outage.refuses("g", "later", Some(1), 1));
+    assert!(!outage.refuses("g", "later", Some(2), 2));
+}
+
+/// What the node sends meanwhile: another group's messages go out though the
+/// node isn't caught up, and an own commit of the waiting group is put off at
+/// once, without holding up the rows of others.
+#[tokio::test]
+async fn only_the_waiting_groups_own_rows_wait() {
+    let mut r = Relayed::new();
+    let mut bad = r.w.another_group();
+    let (waiting, healthy) = (b64(bad.group_id()), r.w.group());
+    let lost = r.w.message_in(&mut bad, "m-bad");
+    r.damaged.insert(waiting.clone());
+    r.send(lost);
+    r.w.node
+        .tx(|tx| {
+            tx.execute("DELETE FROM outbox", &[])?; // the fixture's
+            for group in [&waiting, &healthy] {
+                let payload = crate::pyjson::loads(b"{}", 8).unwrap();
+                crate::store::outbox::enqueue(tx, "app", Some(group), &payload, 0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let next = |r: &Relayed| crate::node::outbox::next_group_for_test(&r.w.node);
+    assert_eq!(next(&r), None, "the drain isn't handled yet");
+    while r.deliver() {}
+    assert!(!r.is_caught_up());
+    assert_eq!(next(&r).as_ref(), Some(&healthy));
+
+    {
+        let own = Committer::new(&r.w.node);
+        assert_eq!(
+            own.await_earlier_frames(&waiting).await,
+            Err(Stop::Transient)
+        );
+        assert_eq!(own.await_earlier_frames(&healthy).await, Ok(()));
+        // The commit that won over one of ours may be what waits here.
+        for (group, epoch, waits) in [
+            (&waiting, bad.epoch(), Poll::Ready(Err(Stop::Transient))),
+            (&healthy, r.w.ann.group.epoch(), Poll::Pending),
+        ] {
+            let mut won = std::pin::pin!(own.await_epoch(group, epoch));
+            let mut waiting = Context::from_waker(Waker::noop());
+            assert_eq!(won.as_mut().poll(&mut waiting), waits);
+        }
+    }
+    r.damaged.clear();
+    r.settle(70, "healed");
+    let own = Committer::new(&r.w.node);
+    assert_eq!(own.await_earlier_frames(&waiting).await, Ok(()));
+    assert_eq!(next(&r), Some(waiting));
+}
+
+/// What fails for good for the group that its human rejoins: its messages, or
+/// the rejoin's Welcome too.
+#[test]
+fn a_group_damaged_for_good_holds_up_no_join() {
+    for welcome_fails in [false, true] {
+        // The Welcomes come long after the failure, or right behind it.
+        for before in [0, 300] {
+            let what = format!("the Welcome fails: {welcome_fails}, {before} s after");
+            let mut r = Relayed::new();
+            let mut bad = r.w.another_group();
+            let removal = r.removal(&mut bad, "c-0");
+            r.send(removal);
+            r.settle(5, "removed");
+            let back = r.joins(&mut bad, "w-back", true);
+            let lost = r.w.message_in(&mut bad, "m-bad");
+            let mut new = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+            let welcome = r.joins(&mut new, "w-new", false);
+            let message = r.w.message_in(&mut new, "m-new");
+            let sent = ids(&[&message]);
+            r.unreadable = Some((b64(bad.group_id()), welcome_fails));
+            r.send(lost);
+            while r.deliver() {}
+            (0..before).for_each(|_| r.second());
+            for frame in [back, welcome, message] {
+                r.send(frame);
+            }
+            if before > 0 && !welcome_fails {
+                // The damage has lasted: nothing waits for it any more.
+                while r.deliver() {}
+                (0..3).for_each(|_| r.second());
+                assert!(r.status(&new).is_some(), "{what}: at once");
+            }
+            for _ in 0..180 {
+                while r.deliver() {}
+                r.second();
+            }
+            r.has_all(&new, &sent, &what);
+            let back = if welcome_fails { "removed" } else { "active" };
+            assert_eq!(r.status(&bad).as_deref(), Some(back), "{what}");
+            r.unreadable = None;
+            r.settle(120, &what);
+            assert_eq!(r.status(&bad).as_deref(), Some("active"), "{what}");
+        }
+    }
+}
+
+/// A Welcome that should wait, but that there is no room for: it is handled
+/// at once, as nothing would try it again.
+#[test]
+fn a_welcome_without_room_doesnt_wait() {
+    let mut r = Relayed::new();
+    let mut bad = r.w.another_group();
+    let removal = r.removal(&mut bad, "c-0");
+    r.send(removal);
+    r.settle(5, "removed");
+    drop(r.joins(&mut bad, "w-back", true));
+    let lost = r.w.message_in(&mut bad, "m-bad");
+    let mut new = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let welcome = r.joins(&mut new, "w-new", false);
+    r.unreadable = Some((b64(bad.group_id()), false));
+    r.send(lost);
+    while r.deliver() {}
+    r.w.node.outage.state().bytes = MAX_KEPT_BYTES;
+    r.send(welcome);
+    while r.deliver() {}
+    assert_eq!(r.status(&new).as_deref(), Some("active"));
+}
+
+/// The first of two rejoins' Welcomes fails for longer than another Welcome
+/// waits: the second waits on, or the first would put the group back.
+#[test]
+fn a_welcome_never_passes_an_older_one_of_its_group() {
+    for full in [false, true] {
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        let removal = r.removal(&mut group, "c-0");
+        r.send(removal);
+        r.settle(5, "removed");
+        let first = r.joins(&mut group, "w-1", true);
+        let again = r.removal(&mut group, "c-1");
+        let second = r.joins(&mut group, "w-2", true);
+        let message = r.w.message_in(&mut group, "m-1");
+        let sent = ids(&[&message]);
+        r.unreadable = Some((b64(group.group_id()), true));
+        r.send(first);
+        while r.deliver() {}
+        if full {
+            r.w.node.outage.state().bytes = MAX_KEPT_BYTES;
+        }
+        if !full {
+            r.send(again);
+        }
+        r.send(second);
+        if !full {
+            r.send(message.clone());
+        }
+        while r.deliver() {}
+        (0..100).for_each(|_| r.second());
+        // The second alone would work now, for a while.
+        r.stuck = Some("w-1");
+        r.unreadable = None;
+        for _ in 0..300 {
+            while r.deliver() {}
+            r.second();
+        }
+        assert_eq!(r.status(&group).as_deref(), Some("removed"), "full: {full}");
+        r.stuck = None;
+        if full {
+            let mut state = r.w.node.outage.state();
+            state.bytes = state.kept.iter().map(|k| k.size).sum();
+        }
+        r.settle(120, "both");
+        assert_eq!(r.status(&group).as_deref(), Some("active"), "full: {full}");
+        if full {
+            r.send(message);
+            r.settle(5, "the message");
+        }
+        r.has_all(&group, &sent, "both");
+    }
+}
+
+/// More messages come before a first join's Welcome than are held: the rest
+/// come again after it, in order.
+#[test]
+fn what_found_no_room_before_a_welcome_comes_after_it() {
+    let mut r = Relayed::new();
+    let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let welcome = r.joins(&mut group, "w-1", false);
+    let mut sent = Vec::new();
+    for n in 0..crate::welcome::MAX_PARKED_PER_GROUP + 20 {
+        let frame = r.w.message_in(&mut group, &format!("m-{n}"));
+        sent.extend(ids(&[&frame]));
+        r.send(frame);
+    }
+    r.send(welcome);
+    r.settle(10, "joined");
+    r.has_all(&group, &sent, "in order");
+}
+
+/// Messages are held for a join, then one more fails, then the Welcome comes.
+/// The held ones go first, also those that found no room and come again, and
+/// also if one of them fails when it is released.
+#[test]
+fn what_was_held_for_a_join_goes_before_a_later_message_that_waits() {
+    for (held, released_fails) in [
+        (3, false),
+        (3, true),
+        (crate::welcome::MAX_PARKED_PER_GROUP + 2, false),
+    ] {
+        let what = format!("{held} before it, one fails when released: {released_fails}");
+        let mut r = Relayed::new();
+        let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+        let welcome = r.joins(&mut group, "w-1", false);
+        let mut sent = Vec::new();
+        for n in 0..=held {
+            let frame = r.w.message_in(&mut group, &format!("m-{n}"));
+            sent.extend(ids(&[&frame]));
+            r.send(frame);
+            if n == held {
+                r.fails = Fails::Runtime;
+            }
+            r.deliver();
+        }
+        r.fails = Fails::Nothing;
+        r.send(welcome);
+        if released_fails {
+            // The core opens the Welcome, and then no message.
+            r.fails = Fails::Messages;
+            while r.deliver() {}
+            for _ in 0..5 {
+                r.second();
+            }
+            r.fails = Fails::Nothing;
+        }
+        r.settle(120, &what);
+        r.has_all(&group, &sent, &what);
+    }
+}
+
+impl Relayed {
+    /// One group's rows fail for five minutes, everything else works: in the
+    /// core's database, or in the runtime's, for its Welcomes too or not.
+    fn stays_damaged(&mut self, id: &str, how: u64) {
+        match how {
+            0 => drop(self.damaged.insert(id.to_owned())),
+            n => self.unreadable = Some((id.to_owned(), n == 1)),
+        }
+        // A replay that fails takes a minute or two of its own.
+        let until = self.w.timer.now() + Duration::from_hours(1);
+        for _ in 0..300 {
+            while self.deliver() {}
+            self.second();
+            if self.w.timer.now() >= until {
+                break;
+            }
+        }
+    }
+}
+
+/// The Welcome to a damaged group waits when the whole database fails for a
+/// moment: another group's message is refused, as it can't be read whether
+/// the Welcome is for that group. It comes though the Welcome never succeeds,
+/// and though a second one waits behind that.
+#[test]
+fn a_welcome_that_never_succeeds_holds_back_no_other_group() {
+    // Which rows fail, and whether a second Welcome waits.
+    for (how, second) in [(0, false), (0, true), (1, false), (1, true)] {
+        let what = format!("rows {how}, a second Welcome: {second}");
+        let mut r = Relayed::new();
+        let mut bad = r.w.another_group();
+        let mut other = r.w.another_group();
+        let id = b64(bad.group_id());
+        let removal = r.removal(&mut bad, "c-0");
+        r.send(removal);
+        r.settle(5, "removed");
+        let back = r.joins(&mut bad, "w-1", true);
+        r.fails = Fails::Runtime;
+        r.send(back);
+        if second {
+            drop(r.removal(&mut bad, "c-1"));
+            let again = r.joins(&mut bad, "w-2", true);
+            r.send(again);
+        }
+        let message = r.w.message_in(&mut other, "m-1");
+        let sent = ids(&[&message]);
+        r.send(message);
+        while r.deliver() {}
+        r.fails = Fails::Nothing;
+        r.stays_damaged(&id, how);
+        r.has_all(&other, &sent, &what);
+        assert!(r.connections <= 3, "{what}: {}", r.connections);
+        // What comes after that long: a message of the group itself, and one
+        // that arrives before the first join it is for.
+        let own = r.w.message_in(&mut bad, "m-2");
+        let late = ids(&[&own]);
+        r.send(own);
+        let mut new = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+        let welcome = r.joins(&mut new, "w-new", false);
+        let message = r.w.message_in(&mut new, "m-3");
+        let early = ids(&[&message]);
+        r.send(message);
+        while r.deliver() {}
+        let held = r.w.node.any_parked();
+        r.send(welcome);
+        r.stays_damaged(&id, how);
+        assert!(held, "{what}: the new group's, for its Welcome");
+        assert!(
+            !r.w.node.any_parked(),
+            "{what}: the relay has the group's own"
+        );
+        r.has_all(&new, &early, &what);
+        r.unreadable = None;
+        r.damaged.clear();
+        r.settle(300, &what);
+        r.has_all(&bad, &late, &what);
+    }
+}
+
+impl Relayed {
+    /// `seconds` pass, with what fails now failing.
+    fn settle_for(&mut self, seconds: u64) {
+        for _ in 0..seconds {
+            while self.deliver() {}
+            self.second();
+        }
+    }
+
+    /// The daemon restarts, as far as it matters here: what waited in memory is
+    /// gone, and the relay delivers again.
+    fn restart(&mut self) {
+        *self.w.node.outage.state() = State::default();
+        self.connect();
+    }
+
+    /// How many events of `kind` there are.
+    fn told(&self, kind: &str) -> usize {
+        let sql = format!("SELECT 1 FROM events WHERE type = '{kind}'");
+        self.w.rows(&sql).len()
+    }
+
+    /// The node fell out of sync with `group`.
+    fn falls_out_of_sync(&self, group: &Group) {
+        let id = b64(group.group_id());
+        let sql = format!("UPDATE groups SET out_of_sync = 1 WHERE group_id = '{id}'");
+        let node = &self.w.node;
+        node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+    }
+}
+
+/// Messages sent before a rejoin that are still at the relay when a database
+/// fails are recorded before the Welcome is handled, which would leave them
+/// unreadable: however long it failed, for all groups or this one's rows, with
+/// a dropped connection or without. The human hears once that it failed.
+#[test]
+fn what_came_before_a_rejoin_outlasts_an_outage() {
+    for (fails, one_group) in [
+        (Fails::Core, false),
+        (Fails::Runtime, false),
+        (Fails::Nothing, true),
+    ] {
+        for (outage, reconnect) in [20, 100, 150, 1800]
+            .into_iter()
+            .flat_map(|outage| [(outage, false), (outage, true)])
+        {
+            let what = format!("{fails:?} for {outage} s, reconnect: {reconnect}");
+            let mut r = Relayed::new();
+            let mut group = r.w.another_group();
+            r.falls_out_of_sync(&group);
+            let mut frames: Vec<_> = ["m-1", "m-2", "m-3"]
+                .iter()
+                .map(|id| r.w.message_in(&mut group, id))
+                .collect();
+            let mut sent = ids(&frames.iter().collect::<Vec<_>>());
+            frames.push(r.removal(&mut group, "c-0"));
+            frames.push(r.joins(&mut group, "w-1", true));
+            let new = r.w.message_in(&mut group, "m-new");
+            sent.extend(ids(&[&new]));
+            frames.push(new);
+            r.fails = fails;
+            if one_group {
+                r.damaged.insert(b64(group.group_id()));
+            }
+            for frame in frames {
+                r.send(frame);
+            }
+            for second in 0..outage {
+                while r.deliver() {}
+                r.second();
+                if reconnect && second == outage / 2 {
+                    r.connect();
+                }
+            }
+            r.fails = Fails::Nothing;
+            r.damaged.clear();
+            r.settle(400, &what);
+            r.has_all(&group, &sent, &what);
+            assert_eq!(r.told("application_gap"), 0, "{what}");
+            assert!(r.told("processing_failed") <= 1, "{what}: told again");
+        }
+    }
+}
+
+/// A message that keeps failing doesn't block its group's rejoin for good. The
+/// Welcome passes it, the human hears of the loss, and what came after it is
+/// recorded.
+#[test]
+fn a_rejoin_that_passes_a_message_tells_of_the_loss() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    let removal = r.removal(&mut group, "c-0");
+    let welcome = r.joins(&mut group, "w-1", true);
+    let new = r.w.message_in(&mut group, "m-new");
+    let (lost, sent) = (ids(&[&old]), ids(&[&new]));
+    r.stuck = Some("m-1");
+    for frame in [old, removal, welcome, new] {
+        r.send(frame);
+    }
+    for _ in 0..100 {
+        while r.deliver() {}
+        r.second();
+    }
+    assert!(!r.is_caught_up(), "it waits for the message at first");
+    r.settle(600, "passed");
+    r.has_all(&group, &sent, "after the rejoin");
+    assert!(!r.recorded(&group).contains(&lost[0]), "the old one");
+    assert_eq!(r.told("application_gap"), 1);
+}
+
+/// A Welcome whose envelope names another group than it joins, by a relay's or
+/// a sender's lie, stands in its real group's line all the same: nothing is
+/// lost. The named group keeps its own messages.
+#[test]
+fn a_welcome_under_a_wrong_name_passes_nothing() {
+    for (first_join, welcome_fails, waits) in [
+        (false, false, true),
+        (false, true, true),
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+    ] {
+        let what = format!("first: {first_join}, it fails: {welcome_fails}, one waits: {waits}");
+        let mut r = Relayed::new();
+        let mut named = r.w.another_group();
+        let mut real = if first_join {
+            r.w.ann.client.create_group("Trip", "Plan").unwrap()
+        } else {
+            let group = r.w.another_group();
+            r.falls_out_of_sync(&group);
+            group
+        };
+        let mut old = Vec::new();
+        if waits {
+            old.push(r.w.message_in(&mut real, "m-1"));
+            old.push(r.w.message_in(&mut real, "m-2"));
+        }
+        if !first_join {
+            drop(r.removal(&mut real, "c-0"));
+        }
+        let mut welcome = r.joins(&mut real, "w-1", !first_join);
+        welcome["env"]["group_id"] = json!(b64(named.group_id()));
+        let new = r.w.message_in(&mut real, "m-new");
+        let other = r.w.message_in(&mut named, "m-named");
+        let mut sent = ids(&old.iter().collect::<Vec<_>>());
+        sent.extend(ids(&[&new]));
+        let other_ids = ids(&[&other]);
+        r.fails = Fails::Runtime;
+        for frame in old {
+            r.send(frame);
+            r.deliver();
+        }
+        if !welcome_fails {
+            r.fails = Fails::Nothing;
+        }
+        r.send(welcome);
+        r.deliver();
+        r.fails = Fails::Nothing;
+        r.send(new);
+        r.send(other);
+        r.settle(400, &what);
+        r.has_all(&real, &sent, &what);
+        r.has_all(&named, &other_ids, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+    }
+}
+
+/// The core made the join that loses a message, and the daemon couldn't record
+/// it: the loss is told once when it can, by the next try or after a restart,
+/// under the Welcome's right name and under a wrong one.
+#[test]
+fn a_join_finished_later_tells_of_what_it_lost() {
+    for (restart, wrong_name) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("restart: {restart}, wrong name: {wrong_name}");
+        let mut r = Relayed::new();
+        let named = r.w.another_group();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        let old = r.w.message_in(&mut group, "m-1");
+        drop(r.removal(&mut group, "c-0"));
+        let mut welcome = r.joins(&mut group, "w-1", true);
+        if wrong_name {
+            welcome["env"]["group_id"] = json!(b64(named.group_id()));
+        }
+        let lost = ids(&[&old]);
+        r.stuck = Some("m-1");
+        r.fails = Fails::Writes;
+        r.send(old);
+        r.send(welcome);
+        for _ in 0..200 {
+            while r.deliver() {}
+            r.second();
+        }
+        let joined =
+            r.w.rows("SELECT 1 FROM joins WHERE status = 'joined'")
+                .len();
+        assert_eq!(joined, 0, "{what}: not recorded yet");
+        r.stuck = None;
+        if restart {
+            r.fails = Fails::Nothing;
+            r.restart();
+        } else {
+            // The message can't be read any more, and goes first.
+            r.settle_for(70);
+            r.fails = Fails::Nothing;
+        }
+        r.settle(600, &what);
+        r.has_all(&group, &[], &what);
+        assert!(!r.recorded(&group).contains(&lost[0]), "{what}: it is lost");
+        assert_eq!(r.told("application_gap"), 1, "{what}");
+        r.restart();
+        r.settle(60, &what);
+        assert_eq!(r.told("application_gap"), 1, "{what}: once");
+    }
+}
+
+/// A damaged group's Welcome stands in another's line until its pending join can
+/// be read. What was refused behind it there comes again at once then, though
+/// the Welcome itself goes on failing.
+#[test]
+fn a_welcome_that_leaves_a_line_holds_back_nothing_there() {
+    let mut r = Relayed::new();
+    let mut named = r.w.another_group();
+    let mut bad = r.w.another_group();
+    for group in [&mut named, &mut bad] {
+        let removal = r.removal(group, "c-0");
+        r.send(removal);
+        r.settle(5, "removed");
+    }
+    let mut lied = r.joins(&mut bad, "w-1", true);
+    lied["env"]["group_id"] = json!(b64(named.group_id()));
+    let welcome = r.joins(&mut named, "w-2", true);
+    let message = r.w.message_in(&mut named, "m-1");
+    let sent = ids(&[&message]);
+    r.unreadable = Some((b64(bad.group_id()), true));
+    r.send(lied);
+    while r.deliver() {}
+    for frame in [message, welcome] {
+        r.send(frame);
+    }
+    r.settle_for(120);
+    assert_eq!(r.status(&named).as_deref(), Some("active"), "rejoined");
+    r.has_all(&named, &sent, "while the other is damaged");
+}
+
+/// Only the envelope tells which group a first join is for. If its Welcome never
+/// succeeds and names another group, that one goes on. Only its own rejoin
+/// waits, but the human hears of it within minutes, and it is joined once the
+/// first Welcome is given up, after as long as the relay keeps a message.
+#[test]
+fn a_first_join_under_a_wrong_name_delays_a_rejoin_for_a_week_at_most() {
+    let mut r = Relayed::new();
+    let mut named = r.w.another_group();
+    let mut new = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    let mut welcome = r.joins(&mut new, "w-1", false);
+    welcome["env"]["group_id"] = json!(b64(named.group_id()));
+    r.damaged.insert(b64(new.group_id()));
+    let message = r.w.message_in(&mut named, "m-1");
+    let mut sent = ids(&[&message]);
+    r.send(welcome);
+    r.send(message);
+    r.settle_for(30);
+    r.has_all(&named, &sent, "not delayed");
+
+    let removal = r.removal(&mut named, "c-0");
+    let back = r.joins(&mut named, "w-2", true);
+    let message = r.w.message_in(&mut named, "m-2");
+    sent.extend(ids(&[&message]));
+    for frame in [removal, back, message] {
+        r.send(frame);
+    }
+    r.settle_for(180);
+    assert_eq!(r.status(&named).as_deref(), Some("removed"), "it waits");
+    assert_eq!(r.told("processing_failed"), 1, "the human knows");
+    // The relay drops the first Welcome, and keeps what came later.
+    r.queued.remove(0);
+    r.delivered -= 1;
+    let ttl = crate::retention::MAILBOX_TTL_SECS.unsigned_abs();
+    r.w.timer.advance(Duration::from_secs(ttl));
+    // Not until nothing is left at the relay: the agent read nothing all week,
+    // so what comes now stays unacked.
+    r.settle_for(30);
+    assert_eq!(r.status(&named).as_deref(), Some("active"), "rejoined");
+    r.has_all(&named, &sent, "after the rejoin");
+    assert_eq!(r.told("application_gap"), 0);
+    assert_eq!(r.told("processing_failed"), 2, "that it was given up");
+}
+
+/// A Welcome that passes a message gets as far as the core, and the message can
+/// be handled again before the join is recorded: what the join lost is told.
+#[test]
+fn a_join_the_core_made_is_what_tells_of_the_loss() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let opened = r.w.message_in(&mut group, "m-1");
+    let refused = r.w.message_in(&mut group, "m-2");
+    let removal = r.removal(&mut group, "c-0");
+    let welcome = r.joins(&mut group, "w-1", true);
+    let new = r.w.message_in(&mut group, "m-new");
+    let (sent, lost) = (ids(&[&opened, &new]), ids(&[&refused]));
+    r.fails = Fails::Writes;
+    for frame in [opened, refused, removal, welcome, new] {
+        r.send(frame);
+    }
+    for _ in 0..200 {
+        while r.deliver() {}
+        r.second();
+    }
+    r.fails = Fails::Nothing;
+    r.settle(600, "over");
+    r.has_all(&group, &sent, "after the rejoin");
+    assert!(!r.recorded(&group).contains(&lost[0]), "it is lost");
+    assert_eq!(r.told("application_gap"), 1);
+}
+
+/// While the pending joins can't be read, a Welcome under a wrong name stands in
+/// the named group's line. Once they can, it stands in its own, and waits there
+/// for a message that may be handled again as well.
+fn a_welcome_whose_group_was_just_learned_passes_nothing(waits: std::ops::Range<u32>) {
+    for wait in waits {
+        let mut r = Relayed::new();
+        let named = r.w.another_group();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        let old = r.w.message_in(&mut group, "m-1");
+        let removal = r.removal(&mut group, "c-0");
+        let mut welcome = r.joins(&mut group, "w-1", true);
+        welcome["env"]["group_id"] = json!(b64(named.group_id()));
+        let new = r.w.message_in(&mut group, "m-new");
+        let sent = ids(&[&old, &new]);
+        r.unreadable = Some((b64(group.group_id()), true));
+        r.send(old);
+        // The two are tried at different times.
+        r.settle_for(100);
+        for frame in [removal, welcome, new] {
+            r.send(frame);
+        }
+        for _ in 0..wait {
+            while r.deliver() {}
+            r.second();
+        }
+        r.unreadable = None;
+        let what = format!("over after {wait} seconds");
+        r.settle(600, &what);
+        r.has_all(&group, &sent, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+    }
+}
+
+#[test]
+fn a_welcome_whose_group_was_just_learned_passes_nothing_yet() {
+    a_welcome_whose_group_was_just_learned_passes_nothing(100..120);
+}
+
+#[test]
+fn a_welcome_whose_group_was_learned_later_passes_nothing_yet() {
+    a_welcome_whose_group_was_just_learned_passes_nothing(120..140);
+}
+
+#[test]
+fn a_welcome_whose_group_was_learned_last_passes_nothing_yet() {
+    a_welcome_whose_group_was_just_learned_passes_nothing(140..160);
+}
+
+/// A waiting message that the journal's replay finishes waits no longer: a
+/// rejoin after it passes nothing, so no loss is told.
+#[test]
+fn a_message_the_replay_finishes_waits_no_longer() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    let removal = r.removal(&mut group, "c-0");
+    let welcome = r.joins(&mut group, "w-1", true);
+    let new = r.w.message_in(&mut group, "m-new");
+    let sent = ids(&[&old, &new]);
+    // The core opened it, and the node couldn't record it.
+    r.fails = Fails::Writes;
+    r.send(old);
+    while r.deliver() {}
+    assert!(r.recorded(&group).is_empty(), "not recorded yet");
+    r.fails = Fails::Nothing;
+    r.stuck = Some("m-1");
+    r.connect();
+    for frame in [removal, welcome, new] {
+        r.send(frame);
+    }
+    r.settle(600, "replayed");
+    r.has_all(&group, &sent, "after the rejoin");
+    assert_eq!(r.told("application_gap"), 0);
+}
+
+/// A message of the group failed many times, and could be handled now. The
+/// Welcome that comes then doesn't pass it on account of its last failure.
+#[test]
+fn a_welcome_that_just_came_passes_nothing_yet() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    let sent = ids(&[&old]);
+    r.stuck = Some("m-1");
+    r.send(old);
+    while r.told("processing_failed") == 0 {
+        while r.deliver() {}
+        r.second();
+    }
+    r.stuck = None;
+    r.send(welcome);
+    r.settle(300, "joined");
+    r.has_all(&group, &sent, "it came first");
+    assert_eq!(r.told("application_gap"), 0);
+}
+
+/// A Welcome passed a message, but its join failed. The message is handled
+/// after all, before the join is done: no loss is told.
+#[test]
+fn a_message_handled_after_it_was_passed_isnt_told_as_lost() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    let sent = ids(&[&old]);
+    r.stuck = Some("m-1");
+    r.fails = Fails::Core;
+    r.send(old);
+    r.send(welcome);
+    r.settle_for(200);
+    r.stuck = None;
+    r.fails = Fails::Nothing;
+    r.settle(300, "healed");
+    r.has_all(&group, &sent, "both");
+    assert_eq!(r.told("application_gap"), 0);
+}
+
+/// What tells of a loss in a Welcome's envelope is the node's own note: one
+/// that the relay wrote tells nothing.
+#[test]
+fn a_relay_cant_make_a_join_tell_of_a_loss() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let id = b64(group.group_id());
+    drop(r.removal(&mut group, "c-0"));
+    let mut welcome = r.joins(&mut group, "w-1", true);
+    welcome["env"][crate::welcome::LOST_BEFORE] = json!({"t": "queue_overflow",
+        "group_id": id, "msg_id": named_id("m-0"), "epoch": 0, "lost": "application"});
+    r.send(welcome);
+    r.settle(10, "joined");
+    r.has_all(&group, &[], "rejoined");
+    assert_eq!(r.told("application_gap"), 0);
+}
+
+/// The relay no longer has a message that waits here, and delivers a rejoin's
+/// Welcome on a later connection, before that one is drained or after: the
+/// Welcome waits for the copy all the same.
+#[test]
+fn a_welcome_waits_for_a_copy_the_relay_no_longer_has() {
+    for drained in [false, true] {
+        let what = format!("drained first: {drained}");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        let old = r.w.message_in(&mut group, "m-1");
+        drop(r.removal(&mut group, "c-0"));
+        let welcome = r.joins(&mut group, "w-1", true);
+        let sent = ids(&[&old]);
+        r.stuck = Some("m-1");
+        r.send(old);
+        r.settle_for(10);
+        r.queued.clear();
+        r.connect();
+        if drained {
+            while r.deliver() {}
+        }
+        r.send(welcome);
+        while r.deliver() {}
+        r.stuck = None;
+        r.settle(300, &what);
+        r.has_all(&group, &sent, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+    }
+}
+
+/// While a copy waits, a connection on which nothing fails doesn't end the
+/// outage: the human hears of it once.
+#[test]
+fn an_outage_is_told_once_over_connections() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    let message = r.w.message_in(&mut group, "m-1");
+    r.stuck = Some("m-1");
+    r.send(message);
+    r.settle_for(200);
+    assert_eq!(r.told("processing_failed"), 1);
+    r.queued.clear();
+    r.connect();
+    r.settle_for(200);
+    assert_eq!(r.told("processing_failed"), 1, "it is the same one");
+}
+
+/// The journal's replay finishes a join whose Welcome passed a message, and no
+/// copy of either is kept. What the group sent after it still comes.
+#[test]
+fn what_follows_a_join_the_replay_finishes_comes_again() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    let new = r.w.message_in(&mut group, "m-new");
+    let sent = ids(&[&new]);
+    r.w.node.outage.state().bytes = MAX_KEPT_BYTES;
+    r.stuck = Some("m-1");
+    r.fails = Fails::Writes;
+    r.send(old);
+    r.send(welcome);
+    while r.deliver() {}
+    r.w.node.outage.state().bytes = 0;
+    r.stuck = None;
+    r.fails = Fails::Nothing;
+    r.connect();
+    assert_eq!(r.status(&group).as_deref(), Some("active"), "replayed");
+    r.send(new);
+    r.settle(300, "it comes");
+    r.has_all(&group, &sent, "after the rejoin");
+    assert_eq!(r.told("application_gap"), 1);
+}
+
+/// One read fails while a rejoin's Welcome is handled, whichever it is, and an
+/// earlier message of its group waits: the Welcome passes nothing, also under
+/// the name of another group.
+#[test]
+fn a_welcome_passes_nothing_when_one_read_fails() {
+    for lie in [false, true] {
+        let mut after = 0;
+        loop {
+            let what = format!("wrong name: {lie}, after {after} reads");
+            let mut r = Relayed::new();
+            let named = r.w.another_group();
+            let mut group = r.w.another_group();
+            r.falls_out_of_sync(&group);
+            let old = r.w.message_in(&mut group, "m-1");
+            let sent = ids(&[&old]);
+            // Not sent: the Welcome comes right after the message.
+            drop(r.removal(&mut group, "c-0"));
+            let mut welcome = r.joins(&mut group, "w-1", true);
+            if lie {
+                welcome["env"]["group_id"] = json!(b64(named.group_id()));
+            }
+            r.fails = Fails::Runtime;
+            r.send(old);
+            r.deliver();
+            r.fails = Fails::Nothing;
+            r.send(welcome);
+            r.one_read = Some(after);
+            let before = r.w.node.outages();
+            r.deliver();
+            let failed = r.w.node.outages() > before;
+            r.settle(400, &what);
+            r.has_all(&group, &sent, &what);
+            assert_eq!(r.told("application_gap"), 0, "{what}");
+            if !failed {
+                break;
+            }
+            after += 1;
+        }
+        assert!(after > 5, "only {after} reads");
+    }
+}
+
+/// Copies wait for a group's failing rows when nobody can tell whether a commit
+/// was saved: any one made for another group's message or commit, or for the
+/// waiting message itself. The node ends and is opened again: every message is
+/// recorded once and in order, and none was acked that isn't recorded.
+fn an_unknown_commit_loses_nothing(whose: &str) {
+    for (core, saved) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut after = 0;
+        while ends_while_copies_wait(whose, Unknown { core, saved, after }) {
+            after += 1;
+        }
+        assert!(after > 0, "{whose}: no commit, core: {core}");
+    }
+}
+
+#[test]
+fn an_unknown_commit_of_another_groups_message_loses_nothing() {
+    an_unknown_commit_loses_nothing("o-1");
+}
+
+#[test]
+fn an_unknown_commit_of_another_groups_commit_loses_nothing() {
+    an_unknown_commit_loses_nothing("o-2");
+}
+
+#[test]
+fn an_unknown_commit_of_the_waiting_message_loses_nothing() {
+    an_unknown_commit_loses_nothing("m-1");
+}
+
+/// Whether the node made the commit `unknown` for the message `whose`, and so
+/// ended.
+fn ends_while_copies_wait(whose: &str, unknown: Unknown) -> bool {
+    let what = format!("{whose}, {unknown:?}");
+    let mut r = Relayed::new();
+    let (mut waits, mut other) = (r.w.another_group(), r.w.another_group());
+    let first = r.w.message_in(&mut waits, "m-1");
+    let commit = r.w.commit_in(&mut waits, "c-1");
+    let second = r.w.message_in(&mut waits, "m-2");
+    let theirs = r.w.message_in(&mut other, "o-1");
+    let theirs_too = r.w.commit_in(&mut other, "o-2");
+    let sent = ids(&[&first, &commit, &second]);
+    let sent_there = ids(&[&theirs, &theirs_too]);
+    r.stuck = Some("m-1");
+    for frame in [first, commit, second] {
+        r.send(frame);
+    }
+    r.settle_for(30);
+    if whose != "o-1" {
+        r.send(theirs.clone());
+        assert!(r.deliver(), "{what}");
+    }
+    assert_eq!(r.w.node.outage.state().kept.len(), 1, "{what}");
+
+    let connections = r.connections;
+    r.unknown = Some(unknown);
+    match whose {
+        "o-1" => r.send(theirs),
+        "o-2" => r.send(theirs_too.clone()),
+        _ => r.stuck = None,
+    }
+    for _ in 0..60 {
+        if whose == "m-1" {
+            r.second();
+        } else {
+            r.deliver();
+        }
+        if r.unknown.is_none() || whose != "m-1" {
+            break;
+        }
+    }
+    let ended = r.unknown.take().is_none();
+    if ended {
+        assert_eq!(r.connections, connections + 1, "{what}");
+        assert!(r.w.node.outage.state().kept.is_empty(), "{what}");
+    }
+    let at_the_relay = ids(&r.queued.iter().collect::<Vec<_>>());
+    if whose != "o-2" {
+        r.send(theirs_too);
+    }
+    for (group, sent) in [(&waits, &sent), (&other, &sent_there)] {
+        let recorded = r.recorded(group);
+        for id in sent.iter().filter(|id| !at_the_relay.contains(id)) {
+            let unsent = whose != "o-2" && *id == named_id("o-2");
+            assert!(unsent || recorded.contains(id), "{what}: {id} was acked");
+        }
+    }
+    r.stuck = None;
+    r.settle(300, &what);
+    r.has_all(&waits, &sent, &what);
+    r.has_all(&other, &sent_there, &what);
+    assert_eq!(r.told("application_gap"), 0, "{what}");
+    ended
+}
+
+/// The only message a Welcome passes had no room to be kept: its loss is told
+/// all the same.
+#[test]
+fn a_message_without_room_that_is_passed_is_told_of() {
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = r.w.message_in(&mut group, "m-1");
+    let lost = ids(&[&old]);
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    r.w.node.outage.state().bytes = MAX_KEPT_BYTES;
+    r.stuck = Some("m-1");
+    r.send(old);
+    r.send(welcome);
+    while r.deliver() {}
+    r.w.node.outage.state().bytes = 0;
+    r.stuck = None;
+    r.settle(300, "passed");
+    r.has_all(&group, &[], "joined");
+    assert!(!r.recorded(&group).contains(&lost[0]), "it is lost");
+    assert_eq!(r.told("application_gap"), 1);
+}
+
+/// What the random test knows of one group.
+struct Told {
+    group: Group,
+    /// Whether the node is, or is about to be, a member.
+    member: bool,
+    /// Whether it ever was.
+    was: bool,
+    /// Every message the node was sent, in order.
+    sent: Vec<String>,
+    /// Its messages failed for good while its Welcomes didn't: the one case
+    /// in which something may be lost.
+    lossy: bool,
+}
+
+impl Relayed {
+    /// The one rule: every message sent in a group is recorded once, in the
+    /// order it was sent, or the human was told of a loss; and is told of
+    /// none if nothing was lost.
+    fn accounts_for(&self, told: &Told, what: &str) {
+        let recorded = self.recorded(&told.group);
+        let ours: Vec<_> = recorded
+            .iter()
+            .filter(|id| told.sent.contains(id))
+            .collect();
+        let (there, lost): (Vec<_>, Vec<_>) =
+            told.sent.iter().partition(|id| recorded.contains(id));
+        assert_eq!(ours, there, "{what}: once, in order");
+        let sql = format!(
+            "SELECT 1 FROM events WHERE type = 'application_gap' AND group_id = '{}'",
+            b64(told.group.group_id())
+        );
+        let gaps = self.w.rows(&sql).len();
+        assert_eq!(
+            gaps > 0,
+            !lost.is_empty(),
+            "{what}: {lost:?} lost, told {gaps}"
+        );
+        assert!(told.lossy || lost.is_empty(), "{what}: {lost:?} lost");
+    }
+
+    /// The node is a member in sync, at the group's epoch.
+    fn is_up_to_date(&self, group: &Group, what: &str) {
+        let id = b64(group.group_id());
+        let row = self.w.node.tx(|tx| crate::store::groups::get(tx, &id));
+        let row = row.unwrap().unwrap();
+        let epoch = i64::try_from(group.epoch()).unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.out_of_sync, row.epoch),
+            ("active", false, epoch),
+            "{what}"
+        );
+    }
+
+    /// Whether its human may accept a rejoin of the group now. One that is a
+    /// member still is made to have fallen out of sync.
+    fn may_rejoin(&self, group: &Group) -> bool {
+        match self.status(group).as_deref() {
+            Some("removed") => true,
+            Some("active") => {
+                self.falls_out_of_sync(group);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Any order of messages, commits, removals, dropped connections, pauses of
+/// seconds to minutes and failures, of a whole database or of one group's
+/// rows; and of rejoins: of a group the node was removed from or fell out of
+/// sync with, while its older messages are on their way, and again before the
+/// Welcome of the last one came. While one group stays damaged the others are
+/// served, and in the end every message is accounted for
+/// ([`Relayed::accounts_for`]), also after restarts and under Welcomes that name
+/// the wrong group.
+///
+/// `PROPTEST_CASES` is how many rounds to run, by default one for each of these
+/// tests, which share them; `just nightly-outages` runs them with many seeds.
+macro_rules! nothing_is_lost_in_any_order {
+    ($($name:ident: $first:literal,)*) => {
+        const SHARES: usize = [$($first),*].len();
+
+        $(#[test]
+        fn $name() {
+            let rounds = std::env::var("PROPTEST_CASES").ok();
+            let rounds = rounds.and_then(|n| n.parse().ok()).unwrap_or(SHARES);
+            for round in ($first..rounds).step_by(SHARES) {
+                nothing_is_lost_in(round);
+            }
+        })*
+    };
+}
+
+nothing_is_lost_in_any_order! {
+    nothing_is_lost_in_any_order_0: 0,
+    nothing_is_lost_in_any_order_1: 1,
+    nothing_is_lost_in_any_order_2: 2,
+    nothing_is_lost_in_any_order_3: 3,
+    nothing_is_lost_in_any_order_4: 4,
+}
+
+/// One round of it.
+fn nothing_is_lost_in(round: usize) {
+    let what = format!("seed {}, round {round}", test_seed());
+    // Shown if the round fails or is stopped for taking too long.
+    eprintln!("{what}");
+    let dice = Dice(Rng::for_test(&format!("outage/order/{round}")));
+    let mut r = Relayed::new();
+    let known = |group, member| Told {
+        group,
+        member,
+        was: member,
+        sent: Vec::new(),
+        lossy: false,
+    };
+    let mut groups = [
+        known(r.w.another_group(), true),
+        known(r.w.another_group(), true),
+        known(r.w.ann.client.create_group("Trip", "Plan").unwrap(), false),
+    ];
+    // The Welcomes on their way: what the group sends after the Add may
+    // come first.
+    let mut late: Vec<(u64, usize, Value)> = Vec::new();
+    // In every third round a Welcome may name another group.
+    let lies = round % 3 == 2;
+    // Only the envelope tells the group of a first join: under a wrong name
+    // it waits with the named one, and either may hold up the other.
+    let mut tangled = None;
+    let names = groups.each_ref().map(|told| b64(told.group.group_id()));
+    for step in 0..70 {
+        let g = usize::try_from(dice.below(3)).unwrap();
+        step_of(&mut r, &dice, (step, g), &mut groups[g], &mut late);
+        if r.fails == Fails::Writes {
+            // A join may get as far as the core.
+            for told in &mut groups {
+                told.lossy = true;
+            }
+        }
+        if let Some((.., welcome)) = late.last_mut().filter(|_| lies && dice.one_in(4)) {
+            let other = usize::try_from(dice.below(3)).unwrap();
+            welcome["env"]["group_id"] = json!(names[other]);
+            if r.first.as_deref() == Some(msg_id_of(welcome)) {
+                tangled = (other != 2).then_some([2, other]);
+            }
+        }
+        while let Some(at) = late.iter().position(|(at, ..)| *at <= step) {
+            let (.., welcome) = late.remove(at);
+            r.send(welcome);
+        }
+    }
+    for (.., welcome) in late {
+        r.send(welcome);
+    }
+    r.fails = Fails::Nothing;
+    r.damaged.clear();
+    r.unreadable = None;
+    r.unknown = None;
+    r.one_read = None;
+    let bad = usize::try_from(dice.below(3)).unwrap();
+    let how = dice.below(3);
+    groups[bad].lossy |= how == 2;
+    r.stays_damaged(&b64(groups[bad].group.group_id()), how);
+    let delayed = |g: &usize| tangled.is_some_and(|two| two.contains(g));
+    let others = groups
+        .iter()
+        .enumerate()
+        .filter(|(g, _)| *g != bad && !delayed(g));
+    for (g, told) in others {
+        let what = format!("{what}, group {g}, {bad} is damaged");
+        r.accounts_for(told, &what);
+        if told.member {
+            r.is_up_to_date(&told.group, &what);
+        }
+    }
+    if how == 2 && groups[bad].member && !delayed(&bad) {
+        // Only its messages fail: its Welcome got past them.
+        let group = &groups[bad].group;
+        let sql = format!(
+            "SELECT 1 FROM groups WHERE group_id = '{}' AND status = 'active' AND NOT out_of_sync",
+            b64(group.group_id())
+        );
+        assert_eq!(r.w.rows(&sql).len(), 1, "{what}: {bad} is rejoined");
+    }
+    r.damaged.clear();
+    r.unreadable = None;
+    r.settle(600, &what);
+    for (g, told) in groups.iter().enumerate() {
+        let what = format!("{what}, group {g}");
+        r.accounts_for(told, &what);
+        if told.member {
+            r.is_up_to_date(&told.group, &what);
+        }
+    }
+    assert!(r.is_caught_up(), "{what}: {}", r.w.node.link.connections());
+    assert!(r.w.node.outage.state().groups.is_empty(), "{what}");
+}
+
+/// One step of the random test, for the group `g`.
+fn step_of(
+    r: &mut Relayed,
+    dice: &Dice,
+    (step, g): (u64, usize),
+    told: &mut Told,
+    late: &mut Vec<(u64, usize, Value)>,
+) {
+    let id = format!("s-{step}");
+    let on_its_way = late.iter().any(|(_, of, _)| *of == g);
+    match dice.below(14) {
+        0..=2 if told.member => {
+            let frame = r.w.message_in(&mut told.group, &id);
+            told.sent.extend(ids(&[&frame]));
+            r.send(frame);
+        }
+        3 if told.member => {
+            let frame = r.w.commit_in(&mut told.group, &id);
+            r.send(frame);
+        }
+        4 if told.member && !on_its_way && dice.one_in(3) => {
+            let frame = r.removal(&mut told.group, &id);
+            r.send(frame);
+            told.member = false;
+        }
+        4 | 5 if !on_its_way && (!told.was || r.may_rejoin(&told.group)) => {
+            if told.member {
+                let frame = r.removal(&mut told.group, &format!("r-{step}"));
+                r.send(frame);
+            }
+            let welcome = r.joins(&mut told.group, &id, told.was);
+            late.push((step + dice.below(6), g, welcome));
+            (told.member, told.was) = (true, true);
+        }
+        6 => {
+            let all = [
+                Fails::Core,
+                Fails::Runtime,
+                Fails::Writes,
+                Fails::Messages,
+                Fails::Nothing,
+            ];
+            r.fails = all[usize::try_from(dice.below(5)).unwrap()];
+        }
+        7 => {
+            let group = b64(told.group.group_id());
+            if dice.one_in(3) {
+                let fails = r.unreadable.take().is_none();
+                r.unreadable = fails.then(|| (group, dice.one_in(2)));
+                told.lossy |= r.unreadable.as_ref().is_some_and(|(_, welcomes)| !welcomes);
+            } else if !r.damaged.remove(&group) {
+                r.damaged.insert(group);
+            }
+        }
+        8 if dice.one_in(3) => r.connect(),
+        8 if dice.one_in(3) => r.restart(),
+        8 if dice.one_in(3) => {
+            r.one_read = Some(usize::try_from(dice.below(12)).unwrap());
+        }
+        8 => {
+            r.unknown = Some(Unknown {
+                core: dice.one_in(2),
+                saved: dice.one_in(2),
+                after: usize::try_from(dice.below(4)).unwrap(),
+            });
+        }
+        9 | 10 => {
+            let pauses = [1, 5, 20, 45, 90, 150, 400];
+            let pause = pauses[usize::try_from(dice.below(7)).unwrap()];
+            let until = r.w.timer.now() + Duration::from_secs(pause);
+            while r.w.timer.now() < until {
+                r.second();
+                if dice.one_in(20) {
+                    r.deliver();
+                }
+            }
+        }
+        _ => {
+            for _ in 0..dice.below(8) {
+                r.deliver();
+            }
+        }
+    }
+}

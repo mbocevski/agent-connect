@@ -137,6 +137,18 @@ impl Frames for Case {
         Box::pin(async {})
     }
 
+    fn set_aside(&self, (): &(), _: &Failure) -> bool {
+        false
+    }
+
+    fn next_try(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+
+    fn due(&self) -> Option<()> {
+        None
+    }
+
     fn housekeeping(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }

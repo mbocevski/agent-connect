@@ -1094,8 +1094,14 @@ Inner = {
   without bound, the receiver SHOULD tell its human when a failure of its
   database lasts. Later messages of the same group wait behind that message,
   unacked, since a commit among them can't be applied before it. Other
-  groups' messages aren't held back behind it, but a receiver that handles
-  one message at a time delays them while it retries.
+  groups' messages aren't held back behind it, and a receiver SHOULD NOT let
+  its retries delay them. A Welcome that waits this way holds back the later
+  messages of its own group, and of no other. For a rejoin the pending join
+  says which group that is, whatever the envelope names. For a first join only
+  the envelope does, and nothing proves that name until the Welcome is opened:
+  if a wrong one names a group that the receiver is itself about to join again,
+  it can delay that, but loses none of its messages. If a join leaves earlier
+  messages of its group unreadable, the receiver SHOULD tell its human.
   A message that fails alone counts against its sender like a
   malformed one (§10.2), after the sender's rates and size limits were
   applied to it. If it failed before the receiver checked its sender, the

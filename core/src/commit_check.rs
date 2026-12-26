@@ -30,10 +30,15 @@ pub const COMMIT: &str = "core.commit";
 #[doc(hidden)]
 pub const COMMIT_SAVED: &str = "core.commit_saved";
 
-/// The name of a commit that is saved and reports an error, in a database
-/// that fails every call from then on, until [`StoreFaults::heal`].
+/// The name of a commit that wrote, is saved and reports an error, in a
+/// database that fails every call from then on, until [`StoreFaults::heal`].
 #[doc(hidden)]
 pub const COMMIT_UNREADABLE: &str = "core.commit_unreadable";
+
+/// The name of a commit that wrote, fails and saves nothing, in a database that
+/// fails every call from then on, until [`StoreFaults::heal`].
+#[doc(hidden)]
+pub const COMMIT_LOST: &str = "core.commit_lost";
 
 /// The number a transaction writes, for whoever has to ask whether it was
 /// saved: the database's `application_id`, which nothing else uses.
@@ -96,12 +101,16 @@ pub fn commit(
         .then(|| Mark::write(conn))
         .transpose()
         .map_err(undone)?;
-    let done = match faults.injected(COMMIT) {
+    // Only what wrote can be saved or not.
+    let unknown = |name| mark.and_then(|_| faults.injected(name));
+    let lost = unknown(COMMIT_LOST);
+    let is_lost = lost.is_some();
+    let done = match faults.injected(COMMIT).or(lost) {
         Some(e) => Err(e),
         None => commit(),
     };
-    let unreadable = faults.injected(COMMIT_UNREADABLE);
-    let hidden = unreadable.is_some();
+    let unreadable = unknown(COMMIT_UNREADABLE);
+    let hidden = is_lost || unreadable.is_some();
     if hidden {
         faults.fail("", rusqlite::ffi::SQLITE_IOERR);
     }

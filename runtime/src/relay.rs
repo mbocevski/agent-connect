@@ -11,7 +11,8 @@
 //! delivery instead of growing memory (the relay keeps what it hasn't
 //! delivered); answers to requests wait with it. A frame longer than
 //! [`MAX_FRAME`] is dropped unread by the engine. Each frame carries
-//! [`DRAIN_KEY`] (was it queued at the relay before this connection), and
+//! [`DRAIN_KEY`] (was it queued at the relay before this connection) and
+//! [`CONNECTION_KEY`] (which connection it came on), and
 //! the relay's `drained` becomes a [`CAUGHT_UP`] frame after the drain.
 //! `accepted` and `error` answers go to the [`RelayLink::request`] waiting
 //! for their `msg_id` instead. Where the host can ping
@@ -166,6 +167,13 @@ impl FrameSender {
             queued: &self.queued,
         })
     }
+
+    /// Queue `frame` as the link does.
+    #[cfg(test)]
+    pub(crate) async fn send_for_test(&self, frame: Value) {
+        let len = frame.to_string().len();
+        self.reserve().await.expect("open").send(frame, len);
+    }
 }
 
 /// Room reserved in the channel for one frame.
@@ -195,6 +203,8 @@ pub const RESTART_RETRY_MAX_SECS: u64 = 310;
 /// Set on every frame handed to the engine: was it queued before this
 /// connection (the reconnect drain)?
 pub const DRAIN_KEY: &str = "_drain";
+/// Set on every frame handed to the engine: the connection it came on.
+pub const CONNECTION_KEY: &str = "_connection";
 /// The frame that follows the drain, once the relay says `drained`; never
 /// the relay's own.
 pub const CAUGHT_UP: &str = "_caught_up";
@@ -856,6 +866,35 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
         self.link().connections
     }
 
+    /// A new connection without a transport: what the node acks on it since
+    /// the last call.
+    #[cfg(test)]
+    pub(crate) fn connects_for_test(&self) -> impl FnMut() -> Vec<String> + 'static {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+        let mut link = self.link();
+        link.outbound = Some(tx);
+        link.draining = true;
+        link.connections += 1;
+        move || {
+            let mut acked = Vec::new();
+            while let Ok(sent) = rx.try_recv() {
+                let frame: Value = serde_json::from_str(&sent.frame).expect("a frame");
+                let ack = frame["msg_id"].as_str().filter(|_| frame["t"] == "ack");
+                acked.extend(ack.map(str::to_owned));
+            }
+            acked
+        }
+    }
+
+    /// The frame `raw` from the relay, as the node gets it.
+    #[cfg(test)]
+    pub(crate) fn receives_for_test(&self, raw: &str) -> Option<Value> {
+        match self.route(raw) {
+            Route::Engine(frame) => Some(frame),
+            _ => None,
+        }
+    }
+
     /// Whether the current connection is still in its reconnect drain.
     #[must_use]
     pub fn draining(&self) -> bool {
@@ -1181,6 +1220,7 @@ impl<T: Transport + 'static, M: Timer + 'static> RelayLink<T, M> {
             _ => {}
         }
         frame.insert(DRAIN_KEY.into(), Value::Bool(link.draining));
+        frame.insert(CONNECTION_KEY.into(), Value::from(link.connections));
         Route::Engine(Value::Object(frame))
     }
 

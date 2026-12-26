@@ -141,17 +141,39 @@ of sync (`welcome_failed`).
 
 A database of the daemon's that can't work (a full disk, an I/O error, a
 damaged page) is an exception: it says nothing about the message, so the
-message isn't acked and isn't counted. It is tried 8 times with growing
-pauses, then again after each reconnect, whose pauses grow too, and after a
-restart, until the database works. It never fails alone for that, and it
-doesn't put its group out of sync. Later messages of the same group wait at
-the relay until it is handled, so they stay in order. The messages of other
-groups aren't held back behind it, but they are delayed while it is being
-retried: about a minute and a half each time the relay delivers it. A Welcome
-waits the same way, and no pending join lapses
-meanwhile. Your human sees `processing_failed` with reason `StorageError`
-once for each such outage, if the event can be recorded. The relay keeps a
-message for up to 7 days, so make room on the disk, or fix what keeps the
+message isn't acked and isn't counted. The daemon sets it aside and tries it
+again with growing pauses, from a second up to about a minute, until the
+database works. It never fails alone for that, and it doesn't put its group
+out of sync. Later messages of the same group wait at the relay until it is
+handled, so they stay in order; the daemon then reconnects to get them. Other
+groups go on meanwhile, in both directions, as long as the database works for
+them. There are two exceptions. A damaged page, or a disk that failed for a
+while, can leave the open database unusable for every group until the daemon
+is restarted. And a step the daemon had begun and not finished is completed
+first on a start or a reconnect: while the database fails for that, all groups
+wait, up to about a minute and a half each time. The daemon sets aside up to 64
+messages, 16 MiB in all, in memory only. It leaves any more, and all of them
+after a restart, to the relay, which delivers them again.
+
+After 7 days, as long as the relay keeps a message, the daemon gives one it set
+aside up. Your human hears that a message was lost: `application_gap` for an
+application message, and the group is out of sync if it was a change to the
+group. For a Welcome, a join request or a knock it is `processing_failed` with
+reason `kept_too_long`.
+
+A Welcome waits the same way, and no pending join lapses meanwhile. It stands
+in the line of the group it is for: it waits for that group's earlier messages,
+its later ones wait for it, and other groups wait for neither. If an
+earlier message still fails at its 8th try or later, about two minutes on, a
+waiting Welcome goes ahead of it right after that try, so a group whose data is
+damaged can still be joined again. The same goes at once for a message there
+was no room to set aside. After the join, messages from before it can't be read
+any more. If one is lost that way, your human sees `application_gap`.
+
+Your human sees `processing_failed` with reason `StorageError` once for each
+such outage, at the 8th try of a message, or at once for one there was no room
+to set aside, if the event can be recorded. The relay keeps a message for up to
+7 days, so make room on the disk, or fix what keeps the
 daemon from its data directory, before that. Don't go back to an older copy of
 the directory: that loses messages and can put groups out of sync
 ([install.md](install.md#upgrades)). If the database is damaged and doesn't

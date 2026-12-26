@@ -713,7 +713,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
 
     /// Until the group moved past `built_epoch` (gone, no longer active,
     /// out of sync, or in a later epoch), checked after each frame handled,
-    /// or [`REBUILD_WAIT_SECS`] (`_await_epoch`).
+    /// or [`REBUILD_WAIT_SECS`] (`_await_epoch`). While messages of the group
+    /// wait for a database, the winning commit may be among them: the row runs
+    /// again later at once, and other groups' rows go on.
     fn await_epoch<'a>(
         &'a self,
         group_id: &'a str,
@@ -733,6 +735,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                 if moved {
                     return Ok(());
                 }
+                if self.node.group_waits(group_id) {
+                    return Err(Stop::Transient);
+                }
                 tokio::select! {
                     // A frame handled is looked at before the deadline.
                     biased;
@@ -750,9 +755,18 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     /// Until every frame the link queued before now has been handled, or
     /// [`CONFIRM_WAIT_SECS`]: then the row runs again later, and the
     /// commit's fan-out copy, reached in its place, confirms it meanwhile
-    /// (`_await_earlier_frames`). Nothing is held while waiting.
+    /// (`_await_earlier_frames`). Nothing is held while waiting. While
+    /// earlier messages of the group wait for a database, handled or not,
+    /// the row runs again later at once: other groups' rows go on.
     fn await_earlier_frames<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Stop>> {
         Box::pin(async move {
+            let open = || {
+                if self.node.group_waits(group_id) {
+                    return Err(Stop::Transient);
+                }
+                Ok(())
+            };
+            open()?;
             let (mark, handled) = self.node.frames_counted();
             if handled < mark {
                 self.node.failpoint("confirm", "waiting").map_err(stop_of)?;
@@ -763,7 +777,8 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                 tokio::pin!(pulsed);
                 pulsed.as_mut().enable();
                 if self.node.frames_counted().1 >= mark {
-                    return Ok(());
+                    // One may have been set aside meanwhile.
+                    return open();
                 }
                 tokio::select! {
                     // A frame handled is looked at before the deadline.
@@ -1746,6 +1761,7 @@ mod tests {
         sent.extend(frames);
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[0]["env"]["kind"], "welcome_wrapped");
+        assert_eq!(sent[0]["env"]["group_id"], json!(group));
         assert_eq!(sent[0]["env"]["to"], json!(["mbox-jo"]));
         assert!(
             sent.iter().all(|f| f["env"] == sent[0]["env"]),

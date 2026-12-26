@@ -178,6 +178,11 @@ pub fn matching<H: JoinSecrets + ?Sized>(
     Ok(None)
 }
 
+/// Where a Welcome's envelope keeps what tells of a message its join loses
+/// ([`JoinerHost::lost_by_join`]), from the join to its record. The runtime
+/// sets it: one the relay sent is dropped.
+pub(crate) const LOST_BEFORE: &str = "_lost_before";
+
 /// The groups frames are parked for at once (`MAX_PARKED_GROUPS`).
 pub const MAX_PARKED_GROUPS: usize = 8;
 
@@ -245,6 +250,14 @@ impl Parked {
             self.groups.pop();
         }
         kept
+    }
+
+    /// Whether `env` is held for `group_id`.
+    #[must_use]
+    pub fn holds(&self, group_id: &str, env: &Value) -> bool {
+        let key = |e: &Value| (e.get("sender").cloned(), e.get("msg_id").cloned());
+        let of_group = self.groups.iter().find(|(g, _)| g == group_id);
+        of_group.is_some_and(|(_, frames)| frames.iter().any(|(e, _)| key(e) == key(env)))
     }
 
     /// Hold `env` for `group_id` as [`Parked::park`] does, the group's
@@ -482,6 +495,17 @@ pub trait JoinerHost {
     ) -> Result<Vec<(String, String)>, Failure> {
         Ok(Vec::new())
     }
+    /// What tells of the first message of `group_id` that joining it again by
+    /// the Welcome in `env` loses: one that waits here, and that the new
+    /// membership can't read. Once the core has joined, that is what its
+    /// journal entry says.
+    ///
+    /// # Errors
+    ///
+    /// The journal can't be read.
+    fn lost_by_join(&self, _group_id: &str, _env: &Value) -> Result<Option<Value>, Failure> {
+        Ok(None)
+    }
     /// The core's journalled join of an invite's Welcome (`client.join`),
     /// guarded by the groups it knows and the group it rejoins: the joined
     /// group's id. One it refuses for them it leaves again, unless the group
@@ -618,6 +642,31 @@ pub fn on_welcome_env<H: JoinerHost + ?Sized>(
     Ok(joined)
 }
 
+/// The group the pending join that the Welcome in `env` opens under joins
+/// again, whatever the envelope says; `None` for a first join, or if no pending
+/// join opens it. Nothing is written.
+///
+/// # Errors
+///
+/// What [`matching`] couldn't read, or the store's failure.
+pub fn rejoins<H: JoinerHost + ?Sized>(host: &H, env: &Value) -> Result<Option<String>, Unmatched> {
+    let ct = env.get("ct").and_then(Value::as_str).unwrap_or_default();
+    let Ok(wrapped) = b64_decode(ct, "ct") else {
+        return Ok(None);
+    };
+    let pending = host.store().transaction(|tx| invites::pending_joins(tx));
+    let pending = pending.map_err(|_| Unmatched::StoreFailed)?;
+    let pending = pending.into_iter().map(|p| p.invite_id).collect();
+    let Some(matched) = matching(&Listed { host, pending }, &wrapped)? else {
+        return Ok(None);
+    };
+    let target = host
+        .store()
+        .transaction(|tx| rejoin_target(tx, &matched.invite_id));
+    let target = target.map_err(|_| Unmatched::StoreFailed)?;
+    Ok(target.map(|target| b64(&target.group_id)))
+}
+
 /// Join from a wrapped Welcome (`_on_welcome`): the group joined (recorded
 /// and acked), or `None` when it opened under no pending join and no knock
 /// of this runtime's, or the core wouldn't join it.
@@ -674,7 +723,6 @@ pub fn on_welcome<H: JoinerHost + ?Sized>(
         .find(|p| p.invite_id == invite_id)
         .map_or_else(Vec::new, |p| crate::send::canonical(&p.meta));
     let key = envelope::journal_key(&sender, &msg_id);
-    let context = crate::journal::context(env, true, Some(&invite_id), None);
     let (known, in_use, rejoin) = host
         .store()
         .transaction(|tx| {
@@ -696,6 +744,17 @@ pub fn on_welcome<H: JoinerHost + ?Sized>(
             Ok((known, in_use, rejoin_target(tx, &invite_id)?))
         })
         .map_err(emit::stored)?;
+    // Kept with the entry, so that a join finished after a crash tells of it.
+    let lost = match &rejoin {
+        Some(target) => host.lost_by_join(&b64(&target.group_id), env)?,
+        None => None,
+    };
+    let mut env = env.clone();
+    if let Some(fields) = env.as_object_mut() {
+        fields.remove(LOST_BEFORE);
+        fields.extend(lost.map(|lost| (LOST_BEFORE.to_owned(), lost)));
+    }
+    let context = crate::journal::context(&env, true, Some(&invite_id), None);
     // Journalled (ADR-004): the same Welcome after a crash gives the joined
     // group back instead of failing on the spent KeyPackage.
     let joined = host.join(
@@ -713,13 +772,13 @@ pub fn on_welcome<H: JoinerHost + ?Sized>(
         Err(e) => {
             if refusal(&e) && host.refused_leave(&key)?.is_some() {
                 failpoint(host, "welcome.after_core")?;
-                return finish_refused(host, env, &invite_id, &e, None).map(|()| None);
+                return finish_refused(host, &env, &invite_id, &e, None).map(|()| None);
             }
             return join_failed(host, &invite_id, &e).map(|()| None);
         }
     };
     failpoint(host, "welcome.after_core")?;
-    finish_welcome(host, env, &invite_id, &gid, None).map(Some)
+    finish_welcome(host, &env, &invite_id, &gid, None).map(Some)
 }
 
 /// Whether the core refused a Welcome for the group it is for, which it then
@@ -955,7 +1014,8 @@ pub fn finish_welcome<H: JoinerHost + ?Sized>(
     let msg_id = envelope::msg_id(env);
     let group_id = b64(gid);
     let key = envelope::journal_key(&sender, &msg_id);
-    join_once(host, invite_id, gid, &group_id, (&sender, &msg_id))?;
+    let lost = env.get(LOST_BEFORE);
+    join_once(host, invite_id, gid, &group_id, (&sender, &msg_id), lost)?;
     host.journal_consume(&key)?;
     failpoint(host, "welcome.after_consume")?;
     host.ack(&msg_id);
@@ -971,6 +1031,7 @@ fn join_once<H: JoinerHost + ?Sized>(
     gid: &[u8],
     group_id: &str,
     (sender, msg_id): (&str, &str),
+    lost: Option<&Value>,
 ) -> Result<(), Failure> {
     let core = |e: CoreError| failing(Kind::Transient, e.kind().as_str());
     let scope = emit::Scope::new(sender, msg_id, emit::Step::Apply);
@@ -1059,6 +1120,17 @@ fn join_once<H: JoinerHost + ?Sized>(
         t.wake_freshness_later();
         if let Some(before) = &before {
             t.tell_rejoined(group_id, before, &inviter)?;
+            if let Some(lost) = lost {
+                let sent = lost.get("epoch").and_then(Value::as_i64);
+                let epoch = host.group_epoch(gid).map_err(core)?;
+                if sent.is_some_and(|sent| sent < epoch) {
+                    t.emit(
+                        Some(group_id),
+                        "application_gap",
+                        &crate::receive::gap(lost),
+                    )?;
+                }
+            }
         } else {
             t.tell_roles_held(group_id)?;
         }

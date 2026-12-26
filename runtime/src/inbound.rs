@@ -14,7 +14,9 @@
 //!   redelivers it after a reconnect the engine asks for, and a journal
 //!   entry is replayed). A locked keystore, or a database that can't work
 //!   ([`Kind::WaitsUnbounded`]), is
-//!   never counted: it says nothing about the message. One nothing on the
+//!   never counted: it says nothing about the message. For the database the
+//!   frame is set aside after one try ([`Frames::set_aside`]), and tried
+//!   again when it is due, before the next frame. One nothing on the
 //!   node serves now ([`Kind::NotServed`]) is tried once, never counted,
 //!   and given up at once, so it holds up no frame behind it.
 //! - **A failure that can't be recorded** (its report raises) leaves the
@@ -42,6 +44,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use agentconnect_core::clock::Clock;
 use serde_json::Value;
@@ -272,6 +275,17 @@ pub trait Frames {
     /// for so the relay redelivers it, unless nothing on the node serves it
     /// ([`Kind::NotServed`]), which waits for a later connection.
     fn gave_up<'a>(&'a self, failure: &'a Failure) -> BoxFuture<'a, ()>;
+
+    /// The frame waits for a database that can't work, and is seen to for
+    /// now: kept for a later try, or left for the relay to deliver again, so
+    /// that the frames after it go on. `false`: it is tried again in place.
+    fn set_aside(&self, frame: &Self::Frame, failure: &Failure) -> bool;
+
+    /// When the next frame set aside is to be tried, if one is kept.
+    fn next_try(&self) -> Option<SystemTime>;
+
+    /// The frame set aside whose try is due now, if one is.
+    fn due(&self) -> Option<Self::Frame>;
 
     /// Before each frame (`_housekeeping`); it fails no frame.
     fn housekeeping(&self) -> BoxFuture<'_, ()>;
@@ -595,6 +609,21 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
         self.frames.processed(&frame);
     }
 
+    /// One frame set aside is tried again, if one is due.
+    pub async fn take_due(&mut self) {
+        if let Some(frame) = self.frames.due() {
+            self.take(frame).await;
+        }
+    }
+
+    /// Until a frame set aside is due; for ever if none is kept.
+    pub async fn until_due(&self) {
+        match self.frames.next_try() {
+            Some(at) => self.timer.sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
     fn count(&self, key: Option<&str>) -> i64 {
         self.counter.count(key)
     }
@@ -672,6 +701,9 @@ impl<'a, F: Frames, A: Attempts, C: Clock, T: Timer> Inbound<'a, F, A, C, T> {
             if failure.waits_unbounded() {
                 // Never counted: it says nothing about the message.
                 self.uncount(failing.as_deref());
+            }
+            if failure.store_fails() && self.frames.set_aside(frame, &failure) {
+                break;
             }
             if attempt < MAX_TRANSIENT_RETRIES && failure.transient() {
                 let until = self.clock.now() + self.backoff.next_duration();

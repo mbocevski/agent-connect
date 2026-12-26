@@ -125,7 +125,7 @@ async fn it_authenticates_then_hands_frames_over_with_the_drain_flag() {
 
     assert_eq!(
         frames.recv().await.unwrap(),
-        json!({"t": "deliver", "seq": 1, DRAIN_KEY: true})
+        json!({"t": "deliver", "seq": 1, DRAIN_KEY: true, CONNECTION_KEY: 1})
     );
     assert_eq!(
         frames.recv().await.unwrap(),
@@ -133,11 +133,11 @@ async fn it_authenticates_then_hands_frames_over_with_the_drain_flag() {
     );
     assert_eq!(
         frames.recv().await.unwrap(),
-        json!({"t": "deliver", "seq": 2, DRAIN_KEY: false})
+        json!({"t": "deliver", "seq": 2, DRAIN_KEY: false, CONNECTION_KEY: 1})
     );
     assert_eq!(
         frames.recv().await.unwrap(),
-        json!({"t": "deliver", "seq": 3, DRAIN_KEY: false})
+        json!({"t": "deliver", "seq": 3, DRAIN_KEY: false, CONNECTION_KEY: 1})
     );
     assert!(!link.draining());
     link.stop();
