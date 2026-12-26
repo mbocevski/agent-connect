@@ -7,6 +7,7 @@
 //! each stretch of silence: at [`MANY`] leaf keys, and at
 //! [`MAX_LEAVES`], from where on the core no longer keeps every key.
 
+use agentconnect_core::group::Group;
 use agentconnect_core::{ChangesUnseen, MAX_LEAVES};
 
 use super::group_timer::AGAIN_SECS;
@@ -48,8 +49,9 @@ pub(super) fn tell<T: Transport + 'static, M: Timer + 'static>(
 ) -> Result<Option<i64>, Failure> {
     let groups = GroupsHost::new(t);
     let unseen = groups
-        .changes_unseen(group_id)
-        .map_err(|e| groups.failure(group_id, e))?;
+        .active_or_applying(group_id, Group::changes_unseen)
+        .map_err(|e| groups.failure(group_id, e))?
+        .flatten(); // nothing to tell either while a leave or a removal is applied
     let key = format!("changes-unseen/{group_id}");
     let told = t.stored(|tx| kv::get(tx, &key))?;
     let Some(unseen) = unseen.filter(|u| u.leaf_keys >= MANY) else {

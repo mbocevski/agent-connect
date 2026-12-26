@@ -933,8 +933,8 @@ mod tests {
     }
 
     /// The core may drop the group after the view has read it once: each later
-    /// read of the same view waits for the row as well, and so does the look
-    /// of the group timer at this instance's key.
+    /// read of the same view waits for the row as well, and so do the looks
+    /// of the group timer at this instance's key and its unseen changes.
     #[tokio::test(flavor = "current_thread")]
     async fn a_removal_between_two_reads_of_a_view_fails_neither() {
         let (_dir, node, _timer, group) = removed_in_the_core_only("view/between");
@@ -955,6 +955,8 @@ mod tests {
         let key = node.transact(None, |t| crate::node::renewal::details(t, &group));
         assert_eq!(key.unwrap(), None);
         let next = node.transact(None, |t| crate::node::renewal::check(t, &group));
+        assert_eq!(next.unwrap(), None);
+        let next = node.transact(None, |t| crate::node::unseen::tell(t, &group));
         assert_eq!(next.unwrap(), None);
     }
 

@@ -1211,6 +1211,8 @@ changes back, and your daemon can't tell which. What helps:
    new group through another relay.
 4. Until that is clear, ask them not to send anything there that a member you
    removed mustn't read.
+5. A member who was there before a change and never sends anything again can keep
+   that change in the count for good. Removing that instance ends it.
 
 The event comes once more, with `at_limit: true`, at 256 keys. From there on
 your daemon can't keep track of every change, so `changes` is at least that
