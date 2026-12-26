@@ -1425,6 +1425,29 @@ def test_events_say_who_holds_a_role_and_that_known_isnt_safe(fake: Fake, kind: 
     assert f"agentconnect group role {GID} <identity> member" in lines[-1]
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"inviter": "x"},  # from before it had the list
+        {"roles": []},
+        {"roles": [{"identity": BOB, "roles": ["admin"], "seen": "new"}]},
+    ],
+)
+def test_events_say_that_a_rejoin_may_leave_messages_unread(fake: Fake, data: Any) -> None:
+    told = (
+        "    Messages sent to the group while this instance was out can't be read here."
+        " If something was important, ask the others."
+    )
+    lines, _ = shown_event(fake, "group_rejoined", data)
+    assert lines[1] == told
+    assert lines.count(told) == 1
+    assert (len(lines) > 2) == bool(data.get("roles"))
+    # A first join misses nothing it was a member for, and its agent's own event
+    # of a rejoin comes with this one.
+    for kind in ("joined", "roles_held", "rejoined"):
+        assert told not in shown_event(fake, kind, data)[0]
+
+
 def test_events_say_when_a_removals_outcome_is_unknown(fake: Fake) -> None:
     data = {"identity": BOB, "intent": "remove", "code": "out_of_sync", "outcome": "unknown"}
     lines, _ = shown_event(fake, "removal_failed", data)
@@ -1531,8 +1554,6 @@ def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
     [
         ("joined", {"roles": [{"identity": "x"}]}),
         ("commit_failed", {"intent": "remove", "code": "out_of_sync"}),
-        ("group_rejoined", {"inviter": "x"}),  # from before it had the list
-        ("group_rejoined", {"roles": []}),
         ("removal_failed", None),
     ],
 )

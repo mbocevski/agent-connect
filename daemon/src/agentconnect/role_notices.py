@@ -1,8 +1,9 @@
 """What ``agentconnect events`` tells the human below the events about who
 holds a role, about a removal that failed, about a member that has sent nothing
 (docs/groups.md, "Departed roles" and "Membership events"), about a change that
-waits, may have failed or landed late, about a message that was never sent, and
-about a request from a device that claims to be the human's own. Identities
+waits, may have failed or landed late, about a message that was never sent or
+that a rejoin leaves unread, and about a request from a device that claims to be
+the human's own. Identities
 and names come from peers: every value is cleaned."""
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ SEEN = {
 CHECK = (
     "Check everyone on this list: an admin who was removed and added again can "
     "still hold the role, and shows as known if it came back with the same instance."
+)
+UNREAD = (
+    "Messages sent to the group while this instance was out can't be read here. "
+    "If something was important, ask the others."
 )
 UNKNOWN_OUTCOME = (
     "The removal may have landed all the same: this node lost sync with the group, "
@@ -60,8 +65,10 @@ def notice(event: Mapping[str, Any]) -> list[str]:
                 "This is a new instance of yours. Who holds a role in the group:",
                 *_holders(event, data),
             ]
-        case "group_rejoined" if data.get("roles"):
-            lines = ["Who holds a role in the group:", *_holders(event, data)]
+        case "group_rejoined":
+            lines = [UNREAD]
+            if data.get("roles"):
+                lines += ["Who holds a role in the group:", *_holders(event, data)]
         case "removal_failed":
             lines = _removal(data)
         case "member_silent":
