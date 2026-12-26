@@ -149,7 +149,7 @@ async def test_a_removal_with_an_unknown_outcome_names_whom_it_was_for_to_the_hu
         "commit_failed_event_id": failed["event_id"],
     }
     # The outcome was unknown to alice alone: it had landed.
-    assert c.me not in {m["identity"] for m in info(b, gid)["members"]}
+    await b.wait(lambda: c.me not in {m["identity"] for m in info(b, gid)["members"]})
 
 
 def refuse_landed(n: Node, code: str) -> Callable[[], None]:
