@@ -1633,6 +1633,90 @@ fn a_step_that_fails_after_a_restart_holds_up_only_its_group() {
     assert!(r.is_caught_up());
 }
 
+/// A rejoin passed a message that fails for good, and the node was started
+/// again before it recorded the join. The message is told as lost once, and
+/// holds nothing up: not once the join is finished, whether that works at once
+/// or not, and not after another restart, if the relay delivers it again.
+#[test]
+fn what_a_rejoin_passed_holds_nothing_up_after_a_restart() {
+    for unread in [0, 3, 100] {
+        let what = format!("the join can't be recorded for {unread} s");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        let old = r.w.message_in(&mut group, "m-1");
+        drop(r.removal(&mut group, "c-0"));
+        let welcome = r.joins(&mut group, "w-1", true);
+        r.stuck = Some("m-1");
+        r.fails = Fails::Writes;
+        r.send(old.clone());
+        r.send(welcome);
+        r.settle_for(200);
+        assert_eq!(
+            r.w.node.journal_pending().unwrap().len(),
+            1,
+            "{what}: passed"
+        );
+        r.fails = Fails::Nothing;
+        r.unreadable = Some((b64(group.group_id()), true));
+        r.restart();
+        let new = r.w.message_in(&mut group, "new");
+        let mut sent = ids(&[&new]);
+        r.send(new);
+        r.settle_for(unread);
+        r.unreadable = None;
+        r.settle(200, &what);
+        r.has_all(&group, &sent, &what);
+        assert_eq!(r.told("application_gap"), 1, "{what}");
+        assert!(r.is_caught_up(), "{what}");
+        r.send(old);
+        r.restart();
+        let newer = r.w.message_in(&mut group, "newer");
+        sent.extend(ids(&[&newer]));
+        r.send(newer);
+        r.settle(200, &format!("{what}, delivered again"));
+        r.has_all(&group, &sent, &what);
+        assert_eq!(r.told("application_gap"), 1, "{what}");
+        assert!(r.is_caught_up(), "{what}");
+    }
+}
+
+/// Messages from before a rejoin that come only after it, and fail for good:
+/// the human is told of the loss once, and nothing waits for them. While that
+/// can't be recorded, they wait at the relay.
+#[test]
+fn a_failed_message_from_before_a_rejoin_is_told_of_as_lost() {
+    let what = "the group's data can't be read";
+    let mut r = Relayed::new();
+    let mut group = r.w.another_group();
+    r.falls_out_of_sync(&group);
+    let old = ["m-1", "m-2"].map(|id| r.w.message_in(&mut group, id));
+    drop(r.removal(&mut group, "c-0"));
+    let welcome = r.joins(&mut group, "w-1", true);
+    r.send(welcome);
+    r.settle(200, what);
+    assert_eq!(r.told("application_gap"), 0, "joined");
+    r.damaged.insert(b64(group.group_id()));
+    r.fails = Fails::Runtime;
+    for message in old {
+        r.send(message);
+    }
+    r.settle_for(200);
+    assert_eq!(r.queued.len(), 2, "they wait at the relay");
+    r.fails = Fails::Nothing;
+    assert_eq!(r.told("application_gap"), 0, "not told yet");
+    r.settle(2_000, what);
+    assert_eq!(r.told("application_gap"), 1, "{what}");
+    r.damaged.clear();
+    let new = r.w.message_in(&mut group, "new");
+    let sent = ids(&[&new]);
+    r.send(new);
+    r.settle(200, "the group's data can be read again");
+    r.has_all(&group, &sent, what);
+    assert_eq!(r.told("application_gap"), 1, "{what}");
+    assert!(r.is_caught_up(), "{what}");
+}
+
 /// A message that the core opened can't be recorded for good, and the human
 /// rejoins the group: the Welcome passes it after enough tries. Nothing is lost
 /// by that, so nothing is told; what the group sends after it waits, and all is

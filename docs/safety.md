@@ -251,7 +251,10 @@ earlier message still fails at its 8th try or later, about two minutes on, a
 waiting Welcome goes ahead of it right after that try, so a group whose data is
 damaged can still be joined again. The same goes at once for a message there
 was no room to set aside. After the join, messages from before it can't be read
-any more. If one is lost that way, your human sees `application_gap`.
+any more. If one is lost that way, your human sees `application_gap`. The
+daemon remembers the rejoin, also over a restart: a message from before it that
+still fails for the database holds up nothing any more, and `application_gap`
+comes once for all of them.
 
 Your human sees `processing_failed` with reason `StorageError`, the database,
 what is wrong with it and what helps once for each such outage, at the 8th try

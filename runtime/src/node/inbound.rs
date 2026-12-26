@@ -687,6 +687,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
             self.inbound
                 .drain_frame
                 .store(drain == Some(true), Ordering::SeqCst);
+            if frame.get("t").and_then(Value::as_str) == Some(crate::inbound::REPLAY_JOURNAL) {
+                self.outage.rejoins_changed();
+            }
+            self.load_rejoins();
             let outages = self.outages();
             if let Err(failure) = self.waits_behind(frame) {
                 let failure = self.judged(outages, failure);
@@ -707,6 +711,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Frames for Node<T, M> {
                 Err(failure) => Err(failure),
             };
             let dispatched = dispatched.map_err(|failure| self.judged(outages, failure));
+            let dispatched = match dispatched {
+                Err(failure) if failure.store_fails() && self.lost_to_a_rejoin(frame) => Ok(()),
+                dispatched => dispatched,
+            };
             match &dispatched {
                 Ok(()) => {
                     self.outage_settled(frame);
