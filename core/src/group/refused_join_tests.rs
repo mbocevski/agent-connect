@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::clock::FakeClock;
+use crate::commit_check::{COMMIT, COMMIT_SAVED, COMMIT_UNREADABLE};
 use crate::failpoint::Action;
 use crate::identity::Identity;
 use crate::provider::{DbKey, MemoryStore, SqliteStore, UNDO};
@@ -644,6 +645,49 @@ fn whatever_call_of_the_store_fails_the_whole_refusal_runs_again() {
     }
     // The join and its repeat, and the opening; the two rollbacks.
     assert!(made[0] > 30 && made[1] == 2, "{made:?}");
+}
+
+/// The refusal's commit reports an error, in a store that asks what became of
+/// it, as the browser's does. One that was saved is the refusal, and one that
+/// wasn't is run again. One nobody can tell about is neither: the caller gets
+/// that error, not the refusal, and the store takes nothing more until it is
+/// opened again, where the refusal is with its one leave.
+#[test]
+fn a_refusal_nobody_knows_to_be_saved_isnt_told_as_one() {
+    const IOERR: i32 = 10;
+    let mut w = world();
+    let again = w.invite_b();
+    let refuse = |b: &Client<SqliteStore>, fault| {
+        b.store_faults().ask_after_commits();
+        b.store_faults().fail(fault, IOERR);
+        let e = join_as(b, &again, &w.known(), None, &[]).unwrap_err();
+        b.store_faults().heal();
+        e
+    };
+
+    let b = w.killed(1);
+    let before = rows(&b);
+    let e = refuse(&b, COMMIT);
+    assert!(matches!(e, Error::Storage(_)), "{e:?}");
+    assert!(rows(&b) == before, "something was kept");
+
+    let b = w.killed(2);
+    assert_eq!(refuse(&b, COMMIT_SAVED), Error::GroupIdInUse);
+    assert_eq!(b.refused_joins().unwrap().len(), 1);
+
+    assert_eq!(refuse(&w.b, COMMIT_UNREADABLE), Error::OutcomeUnknown);
+    // Not even the leave can be marked as sent: it has ended.
+    let settled = w.b.journal_consume(None, KEY);
+    assert_eq!(settled.unwrap_err(), Error::OutcomeUnknown);
+    let b = w.killed(3);
+    let kept = b.refused_joins().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].error, Error::GroupIdInUse);
+    let e = join_as(&b, &again, &w.known(), None, &[]).unwrap_err();
+    assert_eq!(e, Error::GroupIdInUse);
+    assert_eq!(b.refused_joins().unwrap(), kept, "the same leave, once");
+    let held = b.load_group(&w.gid).unwrap().unwrap();
+    assert_eq!(held.epoch(), w.epoch);
 }
 
 /// A database that can't grow, at each size from the one it has to the one

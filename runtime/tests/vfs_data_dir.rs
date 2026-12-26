@@ -104,6 +104,8 @@ fn a_new_member_makes_both_databases_and_opens_them_again() {
     member(&dir, &keys);
     assert!(matches!(dir.survey(&keys), Ok(Found::Both)));
     let opened = dir.open(&keys, Found::Both).unwrap();
+    // Its journal can report a saved commit as failed.
+    assert!(opened.daemon.faults().asks());
     assert_eq!(
         opened.daemon.schema_version().unwrap(),
         agentconnect_runtime::store::schema::SCHEMA_VERSION

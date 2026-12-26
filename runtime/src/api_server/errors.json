@@ -406,6 +406,11 @@
   },
   {
     "status": 503,
+    "code": "interrupted",
+    "meaning": "The database reported an error and can't say whether the request was saved: it may or may not have been carried out. The runtime takes no further request until it is opened again. Only a runtime in a browser answers this."
+  },
+  {
+    "status": 503,
     "code": "listing_unknown",
     "meaning": "Disable a rule: the rule is disabled, but whether its listing is still published is unknown (it couldn't be read, or its withdrawal didn't finish); check the listing's status."
   }

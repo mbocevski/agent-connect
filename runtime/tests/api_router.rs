@@ -707,3 +707,59 @@ async fn the_connection_routes_check_their_bodies() {
         assert_eq!(post(path, body).await, missing, "{path} {body}");
     }
 }
+
+/// A request during which a commit's outcome became unknown, whichever
+/// database it was, answers `interrupted`; a later one, which does nothing,
+/// `busy`.
+#[tokio::test]
+async fn a_request_of_unknown_outcome_answers_interrupted() {
+    use agentconnect_core::commit_check::COMMIT_UNREADABLE;
+
+    let expected: Value =
+        serde_json::from_str(&std::fs::read_to_string(testdata("data-dir.json")).unwrap()).unwrap();
+    let group = expected["group_id"].as_str().unwrap();
+    for (core, path, body) in [
+        (
+            false,
+            format!("groups/{group}/messages"),
+            r#"{"text": "hi"}"#,
+        ),
+        (true, "groups".into(), r#"{"name": "g", "purpose": "p"}"#),
+    ] {
+        let (_dir, node, tokens) = node();
+        let router = Router::new(Arc::clone(&node));
+        let faults = {
+            let databases = node.databases().unwrap();
+            if core {
+                let client = databases.client().lock().unwrap();
+                // The seeded source gives the fixture's own group id first.
+                client.create_group("g", "p").unwrap_err();
+                client.store_faults()
+            } else {
+                databases.store().faults().clone()
+            }
+        };
+        faults.ask_after_commits();
+        faults.fail(COMMIT_UNREADABLE, 10);
+        for code in ["interrupted", "busy"] {
+            let request = format!(
+                "POST /v0/{path} HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                tokens.human
+            );
+            let routed = router
+                .route(&head(&request), &MAIN)
+                .map_err(|a| a.status)
+                .unwrap_or_else(|status| panic!("refused: {status}"));
+            let answer = router
+                .run(routed, body.into(), Watch::detached())
+                .await
+                .expect("answered");
+            assert_eq!(
+                (answer.status, answer.payload.get("code").cloned()),
+                (503, Some(code.into())),
+                "{path}: {:?}",
+                answer.payload
+            );
+        }
+    }
+}

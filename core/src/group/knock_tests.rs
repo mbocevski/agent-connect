@@ -571,7 +571,7 @@ fn forged_group_with(c: &C, created_by: &str, policy: &GroupPolicy) -> Group {
         .with_group_context_extensions(exts)
         .build(&c.provider, &c.signer(), c.credential())
         .unwrap();
-    Group { mls }
+    Group::of(mls)
 }
 
 /// The knock secret leaked to Mallory, who forges a group that claims the
