@@ -508,7 +508,11 @@ lines.
      with the same files as the one it ran on, and for seven days from when
      it started: the nightly is what audits every dependency (`cargo deny`
      and `pip-audit`), and the release branch's `ci` run checks the Rust
-     advisories again (`just deny`) but not the Python ones.
+     advisories again (`just deny`) but not the Python ones. A
+     nightly may also be started on the release branch before the tag: until
+     `vX.Y.Z` exists, its `links` job reads the links to that tag from the
+     checkout (`scripts/link_check_before_tag.py`). It counts like any other,
+     so if it fails, the tag is refused until a later one passes.
 6. The tag starts the `release` workflow, which makes the same checks before
    it builds anything. It counts the nightly runs from before its own run was
    created, and their seven days to then: GitHub's time, not the date written

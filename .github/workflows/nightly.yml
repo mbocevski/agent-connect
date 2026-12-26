@@ -250,6 +250,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # On a release commit, links to its own tag can't resolve until the tag
+      # is pushed: they are checked against the checkout instead.
+      - run: python3 scripts/link_check_before_tag.py
       - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
           lycheeVersion: v0.24.2
