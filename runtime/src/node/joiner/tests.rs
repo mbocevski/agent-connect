@@ -2258,6 +2258,58 @@ async fn an_own_commit_recorded_late_changes_nothing_after_the_rejoin() {
     all_arrived(&w, &ann, "still");
 }
 
+/// The core made the join, and then processed a commit and a new removal, but
+/// the node recorded none of them. The join it records first drops only what
+/// came before it: the new removal counts, and is told.
+#[tokio::test]
+async fn a_removal_after_the_join_counts_though_recorded_with_it() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    in_the_group_once(&w, &mut ann, "out_of_sync");
+    let invite = rejoins(&w, &ann);
+    // In sync as far as the node knows: what follows the Welcome isn't held.
+    let sql = "UPDATE groups SET out_of_sync = 0";
+    w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    let me = {
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        core.instance().identity().to_owned()
+    };
+    let tries = crate::inbound::MAX_TRANSIENT_RETRIES;
+    let fails = |point, times| {
+        let points = w.node.failpoints_for_tests();
+        points
+            .arm(point, crate::platform::Action::Error, times)
+            .unwrap();
+    };
+    let out = ann.group.remove(&ann.client, &me).unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    let wrapped = ann.welcome(&w, &invite);
+    let welcome = deliver(&ann.env("w-1", &wrapped));
+    fails("welcome.after_core", tries);
+    assert_eq!(take(&w, &welcome), 0, "not recorded");
+    let commit = deliver(&ann.commit("c-2"));
+    let epoch = ann.group.epoch();
+    let out = ann.group.remove(&ann.client, &me).unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    let removal = deliver(&ann.sent("commit", "c-3", epoch, &out.commit));
+    fails("receive.after_core", 2 * tries);
+    for frame in [&commit, &removal] {
+        assert_eq!(take(&w, frame), 0, "not recorded");
+    }
+    assert_eq!(journal_pending(&w.node), 3);
+
+    take(&w, &json!({"t": crate::inbound::REPLAY_JOURNAL}));
+    assert_eq!(journal_pending(&w.node), 0);
+    assert_eq!(status_of(&w, &ann.group_id()).0, "removed");
+    assert_eq!(events(&w.node, "joined").len(), 2);
+    assert_eq!(events(&w.node, "removed").len(), 1);
+}
+
 /// For a group on record as left or removed nothing is acked to make room:
 /// past the bound the relay keeps it, as for a first join.
 #[tokio::test]

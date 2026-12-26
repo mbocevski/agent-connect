@@ -141,9 +141,16 @@ impl<T: Transport + 'static, M: Timer + 'static> JoinerHost for NodeJoiner<'_, T
     fn wake_outbox(&self) {
         self.node.wake_outbox();
     }
-    fn replaced_by_join(&self, gid: &[u8]) -> Result<Vec<(String, String)>, Failure> {
+    fn replaced_by_join(
+        &self,
+        gid: &[u8],
+        welcome: &str,
+    ) -> Result<Vec<(String, String)>, Failure> {
         let pending = self.node.journal_pending().map_err(storage)?;
-        let of_group = pending.iter().filter(|e| !e.welcome && e.group_id == gid);
+        // The oldest is first: what comes after the join is of the new membership.
+        let join = pending.iter().position(|e| e.welcome && e.key == welcome);
+        let before = pending.iter().take(join.unwrap_or_default());
+        let of_group = before.filter(|e| !e.welcome && e.group_id == gid);
         let changes = of_group.filter(|e| !matches!(e.event, Some(Event::Application(_))));
         let envs = changes.filter_map(|e| match step(&e.key, &e.context, false) {
             Step::Message { env, .. } => Some(Value::Object(env)),
