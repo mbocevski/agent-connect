@@ -433,21 +433,36 @@ impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
                 super::floor::unsent(t, group_id, msg_id)
             })
         };
-        let told = self.node.transact(None, |t| {
-            ended(t)?;
-            if state != "done" {
-                let host = Ending::new(t, named);
-                // Every step of it is ready at once.
-                run_to_end(worker::row_failed(&host, row, code)).unwrap_or_else(|| {
-                    Err(super::inbound::storage(StorageError::Backend(
-                        "row_failed: pending".into(),
-                    )))
-                })?;
+        let tell = |rules: bool| {
+            self.node.transact(None, |t| {
+                ended(t)?;
+                if state != "done" {
+                    let host = Ending { t, named, rules };
+                    // Every step of it is ready at once.
+                    run_to_end(worker::row_failed(&host, row, code)).unwrap_or_else(|| {
+                        Err(super::inbound::storage(StorageError::Backend(
+                            "row_failed: pending".into(),
+                        )))
+                    })?;
+                }
+                t.failpoints("outbox_end")
+            })
+        };
+        let never = |told: &Result<(), Failure>| {
+            told.as_ref()
+                .is_err_and(|f| !matches!(f.kind, Kind::Transient | Kind::WaitsUnbounded))
+        };
+        let mut told = tell(true);
+        if never(&told) {
+            // The rules' records can't be read, say: the human hears that the
+            // removal failed all the same.
+            told = tell(false);
+            if told.is_ok() {
+                tracing::error!(kind = %row.kind, "outbox_failure_unheard_by_rules");
             }
-            t.failpoints("outbox_end")
-        });
+        }
         match told {
-            Err(f) if !matches!(f.kind, Kind::Transient | Kind::WaitsUnbounded) => {
+            told if never(&told) => {
                 // It would fail on every try: the row ends all the same, or it
                 // would hold up every row behind it for good.
                 tracing::error!(kind = %row.kind, "outbox_failure_untold");
@@ -486,12 +501,8 @@ struct Ending<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
     /// Whether one that a removal names is in the group, as
     /// [`Worker::named_member`] says.
     named: Option<bool>,
-}
-
-impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> Ending<'b, 'a, T, M> {
-    fn new(t: &'b InTx<'a, T, M>, named: Option<bool>) -> Self {
-        Self { t, named }
-    }
+    /// Whether the rules hear of a removal that failed.
+    rules: bool,
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> worker::RowFailedHost for Ending<'_, '_, T, M> {
@@ -503,6 +514,9 @@ impl<T: Transport + 'static, M: Timer + 'static> worker::RowFailedHost for Endin
     /// The rules record it and the human hears `auto_connection_end_failed`,
     /// before the row's `commit_failed`.
     fn removal_failed(&self, group_id: &str, identity: &str, code: &str) -> Result<(), Failure> {
+        if !self.rules {
+            return Ok(());
+        }
         let host = super::api::hosts::ApiHost::new(self.t);
         let told = {
             let mut tx = self.t.lend();
@@ -2704,6 +2718,37 @@ pub(super) mod tests {
         );
         assert_eq!(stop_of(failure(Kind::Transient)), Stop::Transient);
         assert_eq!(stop_of(failure(Kind::WaitsUnbounded)), Stop::Transient);
+    }
+
+    /// The record of a rule's connection that can't be read, another member's
+    /// even, doesn't keep a failed removal from the human.
+    #[tokio::test]
+    async fn a_failed_removal_is_told_though_the_rules_cant_hear_of_it() {
+        let (_dir, node, group, _peer) = connected().await;
+        write(
+            &node,
+            &format!(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, ending) VALUES ('{group}', 'ac:v0:other', 'r', 'a', \
+                 'knock', 'q', 'h', 'not a time', 'revoked')"
+            ),
+        );
+        let app = App::new(&node);
+        let payload = json_object! {
+            "intent": json_object! {"type": "remove", "identity": "ac:v0:p"},
+        };
+        let seq = app.enqueue("commit", &group, &payload, 0).unwrap();
+        let row = app.outbox_row(seq).unwrap().unwrap();
+        let worker = Worker { node: &node };
+        assert_eq!(worker.end_row(&row, "failed", "x", None).await, Ok(()));
+        assert_eq!(app.outbox_row(seq).unwrap().unwrap().state, "failed");
+        assert_eq!(
+            query(&node, "SELECT type FROM events ORDER BY seq"),
+            [
+                [SqlValue::Text("commit_failed".into())],
+                [SqlValue::Text("removal_failed".into())],
+            ]
+        );
     }
 
     /// What can never be told about a row, as its group's own row can't be

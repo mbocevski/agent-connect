@@ -81,10 +81,8 @@ async def test_a_crash_as_a_join_ends_loses_no_news(
     await b.accept_invite(invite["url"])
     await a.wait(lambda: len(a.approvals()) == 1)
     await b.idle()
-    await b.stop()
-    await advance(600 + 30 + JOIN_CLOSED_GRACE_SECS)
-    await b.start()
     arm(b, f"join_end.{step}")
+    await advance(3600)
     await cut_off(b, f"join_end.{step}")
 
     await advance(JOIN_CLOSED_GRACE_SECS)
