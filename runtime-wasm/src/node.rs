@@ -34,6 +34,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use zeroize::Zeroizing;
 
 use crate::browser::DateClock;
+use crate::end::{self, guarded};
 use crate::host::{BrowserHost, HostError};
 use crate::keystore::BrowserKeyStore;
 use crate::transport::{BrowserSpawn, BrowserTimer, BrowserTransport};
@@ -153,6 +154,13 @@ impl BrowserHost {
             .flush()
             .await
             .map_err(|e| HostError::Storage(crate::storage::backend(e)))?;
+        // Nothing else tells the page that a node ended by itself.
+        let ended = node.ended_by_itself();
+        crate::end::spawn(async move {
+            if let Some(trouble) = ended.await {
+                end::end(trouble.into());
+            }
+        });
         node.start(&BrowserSpawn);
         let spawn: Arc<dyn Spawn> = Arc::new(BrowserSpawn);
         node.start_adapters(
@@ -249,6 +257,9 @@ impl AgentHandle {
             )],
             length: body.len(),
         };
+        if end::ended().is_some() {
+            return shown(&Answer::error(503, "not_running", ENDED));
+        }
         // Neither the human nor the restricted tier comes through here.
         let conn = Conn {
             restricted: false,
@@ -258,9 +269,9 @@ impl AgentHandle {
         };
         let answer = match self.router.route(&head, &conn) {
             Err(refused) => refused,
-            Ok(route) => self
-                .router
-                .run(route, body.into_bytes(), Watch::detached())
+            // Without an answer if the module ends meanwhile: nobody knows
+            // then, and the page says so (`js/supervisor.js`).
+            Ok(route) => guarded(self.router.run(route, body.into_bytes(), Watch::detached()))
                 .await
                 .unwrap_or_else(|| {
                     Answer::error(400, "bad_request", "streams aren't served in a browser")
@@ -269,6 +280,9 @@ impl AgentHandle {
         shown(&answer)
     }
 }
+
+/// Why no handle answers once the module has ended ([`crate::end`]).
+const ENDED: &str = "this node has ended: open it again in a new worker";
 
 /// Why the human's handle refuses.
 const CLOSED: &str = "not in the browser yet: compare short codes, approve and remove \
