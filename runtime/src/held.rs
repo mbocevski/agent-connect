@@ -536,7 +536,7 @@ pub trait HeldRoutes: Holding {
     fn approval_ttl(&self, group_id: &str) -> Result<i64, Failure>;
 
     /// Whether nobody knows if the window of the pending item `hold_id` has
-    /// passed, as the clock says so and may be wrong: it is kept, shown and can
+    /// passed, as the clock may be wrong or was: it is kept, shown and can
     /// be rejected, but not approved. Never, for a host that takes the clock as
     /// it is.
     ///
@@ -944,8 +944,8 @@ crate::redact::redacting_debug!(Approved {
 /// # Errors
 ///
 /// `not_found` for no pending item or a group no longer active, `expired`
-/// past its window, `clock_unsure` for one that is past it by a clock that may be
-/// wrong ([`HeldRoutes::unsure`]), `already_decided` for one another call decided after
+/// past its window, `clock_unsure` if nobody can tell whether it is
+/// ([`HeldRoutes::unsure`]), `already_decided` for one another call decided after
 /// the check; the store's failure.
 pub fn approve_message<H: HeldRoutes + ?Sized>(
     host: &H,
@@ -959,10 +959,10 @@ pub fn approve_message<H: HeldRoutes + ?Sized>(
     if host.unsure(hold_id)? {
         return Err(refused(
             "clock_unsure",
-            "the approval window has passed by this computer's clock, which may be wrong: it \
-             went ahead by more than a day, or the computer was off that long. The message is \
-             kept until the clock is believed again. If the clock is wrong, set it right and \
-             approve the message then; you can reject it now",
+            "nobody can tell whether the approval window has passed: this computer's clock may be \
+             wrong, or was when the message was held, or the computer was off for over a day. The \
+             message is kept until its window has passed while the daemon runs. If the clock is \
+             wrong, set it right and try again; else reject the message and have it sent again",
         ));
     }
     let mut decided = true;

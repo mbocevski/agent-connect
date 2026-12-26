@@ -14,10 +14,15 @@
 //! nobody knows which of the two is right. While it is believed, the time off or
 //! asleep is in the count.
 //!
+//! A message held while the clock was ahead is younger by the right clock than it
+//! is, so then the clock can't tell that its window has passed. For such a one a
+//! second count is asked, which is never less than what has passed
+//! ([`Ran::most`]): it takes every step forward of the clock for time that was off.
+//!
 //! A note or a count that is lost or can't be read starts again from zero. That
 //! keeps a message longer; what can be approved is still bounded by the clock.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::held::HeldRow;
 use super::trusted::{ADJUST_SECS, Trusted};
@@ -31,6 +36,36 @@ const FROM: &str = "held-from:";
 /// The first text after every key that begins with [`FROM`].
 const PAST: &str = "held-from;";
 
+/// The seconds counted: what has passed lies between the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    /// What has run, and the time off while the clock is believed.
+    pub least: i64,
+    /// What has run, and every step forward of the clock.
+    pub most: i64,
+}
+
+impl Ran {
+    /// With the clock and what has run gone from `before` to `next`, its
+    /// [`Trusted::step`] after `secs` more seconds.
+    #[must_use]
+    pub fn after(self, before: Trusted, next: Trusted, secs: i64) -> Self {
+        Self {
+            least: self.least.saturating_add(before.passed(next, secs)),
+            most: self.most.saturating_add(before.passed_at_most(next, secs)),
+        }
+    }
+}
+
+/// A held message's note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Note {
+    /// The count when it was held.
+    from: Ran,
+    /// Whether the clock has been seen before the time it was held at.
+    behind: bool,
+}
+
 /// What the age of a held message goes by.
 #[derive(Clone, Copy, Debug)]
 pub struct Times {
@@ -39,11 +74,55 @@ pub struct Times {
     /// How far it is believed, at `now`.
     pub trusted: Trusted,
     /// The seconds counted until `now`.
-    pub ran: i64,
+    pub ran: Ran,
 }
 
-fn number(v: &SqlValue) -> Option<i64> {
-    text(v, "kv.value").ok()?.parse().ok()
+fn ran_in(kept: &str) -> Option<Ran> {
+    let (least, most) = kept.split_once('/')?;
+    Some(Ran {
+        least: least.parse().ok()?,
+        most: most.parse().ok()?,
+    })
+}
+
+impl Note {
+    /// `behind`: whether the clock is before the message's time now.
+    const fn new(from: Ran, behind: bool) -> Self {
+        Self { from, behind }
+    }
+
+    fn read(v: &SqlValue) -> Option<Self> {
+        let kept = text(v, "kv.value").ok()?;
+        let (from, behind) = match kept.strip_suffix('<') {
+            Some(from) => (from, true),
+            None => (kept.as_str(), false),
+        };
+        Some(Self {
+            from: ran_in(from)?,
+            behind,
+        })
+    }
+
+    /// Whether it can be right, `ran` being the count.
+    const fn fits(self, ran: Ran) -> bool {
+        self.from.least <= ran.least && self.from.most <= ran.most
+    }
+
+    fn save(self, tx: &mut dyn Tx, hold_id: &str) -> Result<(), StorageError> {
+        let Ran { least, most } = self.from;
+        let behind = if self.behind { "<" } else { "" };
+        kv::set(
+            tx,
+            &format!("{FROM}{hold_id}"),
+            &format!("{least}/{most}{behind}"),
+        )
+    }
+}
+
+/// Whether the clock at `now` is before `created_at`, by more than it is
+/// corrected in passing.
+const fn is_behind(now: i64, created_at: i64) -> bool {
+    now < created_at.saturating_sub(ADJUST_SECS)
 }
 
 /// The count as it was last stored, and the clock then; 0 for none, and for one
@@ -52,21 +131,25 @@ fn number(v: &SqlValue) -> Option<i64> {
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn stored(tx: &dyn Tx) -> Result<(i64, Option<i64>), StorageError> {
+pub fn stored(tx: &dyn Tx) -> Result<(Ran, Option<i64>), StorageError> {
     let rows = tx.query("SELECT value FROM kv WHERE key = ?", &[t(RAN)])?;
     let read = |v: &SqlValue| {
         let kept = text(v, "kv.value").ok()?;
         let (ran, clock) = kept.split_once('@')?;
-        Some((ran.parse().ok()?, Some(clock.parse().ok()?)))
+        Some((ran_in(ran)?, Some(clock.parse().ok()?)))
     };
-    Ok(rows.first().and_then(|r| read(&r[0])).unwrap_or((0, None)))
+    Ok(rows
+        .first()
+        .and_then(|r| read(&r[0]))
+        .unwrap_or((Ran::default(), None)))
 }
 
-fn store(tx: &mut dyn Tx, ran: i64, now: i64) -> Result<(), StorageError> {
-    kv::set(tx, RAN, &format!("{ran}@{now}"))
+fn store(tx: &mut dyn Tx, ran: Ran, now: i64) -> Result<(), StorageError> {
+    let Ran { least, most } = ran;
+    kv::set(tx, RAN, &format!("{least}/{most}@{now}"))
 }
 
-fn notes(tx: &dyn Tx) -> Result<BTreeMap<String, Option<i64>>, StorageError> {
+fn notes(tx: &dyn Tx) -> Result<BTreeMap<String, Option<Note>>, StorageError> {
     let rows = tx.query(
         "SELECT key, value FROM kv WHERE key >= ? AND key < ?",
         &[t(FROM), t(PAST)],
@@ -74,13 +157,17 @@ fn notes(tx: &dyn Tx) -> Result<BTreeMap<String, Option<i64>>, StorageError> {
     rows.iter()
         .map(|r| {
             let key = text(&r[0], "kv.key")?;
-            Ok((key[FROM.len()..].to_owned(), number(&r[1])))
+            Ok((key[FROM.len()..].to_owned(), Note::read(&r[1])))
         })
         .collect()
 }
 
-fn set(tx: &mut dyn Tx, hold_id: &str, from: i64) -> Result<(), StorageError> {
-    kv::set(tx, &format!("{FROM}{hold_id}"), &from.to_string())
+fn noted(tx: &dyn Tx, hold_id: &str) -> Result<Option<Note>, StorageError> {
+    let rows = tx.query(
+        "SELECT value FROM kv WHERE key = ?",
+        &[t(&format!("{FROM}{hold_id}"))],
+    )?;
+    Ok(rows.first().and_then(|r| Note::read(&r[0])))
 }
 
 /// Note that `hold_id` is held at `now`, `ran` being the count. Holding the same
@@ -89,60 +176,73 @@ fn set(tx: &mut dyn Tx, hold_id: &str, from: i64) -> Result<(), StorageError> {
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn note(tx: &mut dyn Tx, hold_id: &str, ran: i64, now: i64) -> Result<(), StorageError> {
+pub fn note(tx: &mut dyn Tx, hold_id: &str, ran: Ran, now: i64) -> Result<(), StorageError> {
     let key = format!("{FROM}{hold_id}");
     let kept = tx.query("SELECT 1 FROM kv WHERE key = ?", &[t(&key)])?;
     if !kept.is_empty() {
         return Ok(());
     }
     store(tx, ran, now)?;
-    set(tx, hold_id, ran)
+    Note::new(ran, false).save(tx, hold_id)
 }
 
-/// Note `hold_id` anew, as held now, if its note is lost or can't be right.
+/// Note `item` anew, as held now, if its note is lost or can't be right.
 /// Whoever approves a message does this first, so that a window can't start
 /// again at every look: if the note can't be stored, neither can the approval.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn renote(tx: &mut dyn Tx, hold_id: &str, ran: i64) -> Result<(), StorageError> {
-    let rows = tx.query(
-        "SELECT value FROM kv WHERE key = ?",
-        &[t(&format!("{FROM}{hold_id}"))],
-    )?;
-    if rows
-        .first()
-        .and_then(|r| number(&r[0]))
-        .is_some_and(|from| from <= ran)
-    {
+pub fn renote(tx: &mut dyn Tx, item: &HeldRow, times: &Times) -> Result<(), StorageError> {
+    let Times { now, ran, .. } = *times;
+    if noted(&*tx, &item.hold_id)?.is_some_and(|note| note.fits(ran)) {
         return Ok(());
     }
-    set(tx, hold_id, ran)
+    Note::new(ran, is_behind(now, item.created_at)).save(tx, &item.hold_id)
 }
 
 /// Store the count, `ran` at `now`, while a message is held. A note goes with its
 /// message; a message without one, or with one that can't be right, gets it now.
+/// One whose time the clock is seen before gets that noted.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn count(tx: &mut dyn Tx, ran: i64, now: i64) -> Result<(), StorageError> {
-    let mut held = BTreeSet::new();
-    for r in tx.query("SELECT hold_id FROM held WHERE status = 'pending'", &[])? {
-        // One whose id can't be read can't be decided either.
-        held.extend(text(&r[0], "held.hold_id").ok());
-    }
-    let notes = notes(&*tx)?;
-    for gone in notes.keys().filter(|id| !held.contains(*id)) {
-        kv::delete(tx, &format!("{FROM}{gone}"))?;
-    }
-    for hold_id in &held {
-        if !matches!(notes.get(hold_id), Some(Some(from)) if *from <= ran) {
-            set(tx, hold_id, ran)?;
+pub fn count(tx: &mut dyn Tx, ran: Ran, now: i64) -> Result<(), StorageError> {
+    let mut held = BTreeMap::new();
+    for r in tx.query(
+        "SELECT hold_id, created_at FROM held WHERE status = 'pending'",
+        &[],
+    )? {
+        // One whose id or time can't be read can't be decided either.
+        if let (Ok(hold_id), SqlValue::Integer(at)) = (text(&r[0], "held.hold_id"), &r[1]) {
+            held.insert(hold_id, is_behind(now, *at));
         }
     }
-    if !held.is_empty() && stored(&*tx)?.0 != ran {
+    let notes = notes(&*tx)?;
+    for gone in notes.keys().filter(|id| !held.contains_key(*id)) {
+        kv::delete(tx, &format!("{FROM}{gone}"))?;
+    }
+    for (hold_id, behind) in &held {
+        let kept = notes.get(hold_id).copied().flatten();
+        let note = kept
+            .filter(|n| n.fits(ran))
+            .unwrap_or(Note::new(ran, *behind));
+        let note = Note {
+            behind: note.behind || *behind,
+            ..note
+        };
+        if kept != Some(note) {
+            note.save(tx, hold_id)?;
+        }
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+    let (before, clock) = stored(&*tx)?;
+    // Also when the clock alone was set: the time off is told by it.
+    let set = clock.is_none_or(|c| c.abs_diff(now) > ADJUST_SECS.unsigned_abs());
+    if before != ran || set {
         store(tx, ran, now)?;
     }
     Ok(())
@@ -157,13 +257,9 @@ pub fn count(tx: &mut dyn Tx, ran: i64, now: i64) -> Result<(), StorageError> {
 /// [`StorageError::Backend`].
 pub fn end(tx: &dyn Tx, item: &HeldRow, times: &Times) -> Result<i64, StorageError> {
     let Times { now, trusted, ran } = *times;
-    let window = item.expires_at.saturating_sub(item.created_at).max(0);
-    let rows = tx.query(
-        "SELECT value FROM kv WHERE key = ?",
-        &[t(&format!("{FROM}{}", item.hold_id))],
-    )?;
-    let from = rows.first().and_then(|r| number(&r[0])).unwrap_or(ran);
-    let counted = ran.saturating_sub(from).max(0);
+    let window = window(item);
+    let from = noted(tx, &item.hold_id)?.map_or(ran, |note| note.from);
+    let counted = ran.least.saturating_sub(from.least).max(0);
     let told = trusted.at.saturating_sub(item.created_at);
     if !trusted.waits() && told >= 0 && counted <= told.saturating_add(ADJUST_SECS) {
         return Ok(item.expires_at);
@@ -173,9 +269,23 @@ pub fn end(tx: &dyn Tx, item: &HeldRow, times: &Times) -> Result<i64, StorageErr
 }
 
 /// Whether nobody knows if the window of `item` has passed: it has by the clock,
-/// which isn't believed. `item` is as it is stored. Such a message is kept, and
-/// not approved.
-#[must_use]
-pub const fn unsure(item: &HeldRow, times: &Times) -> bool {
-    times.trusted.waits() && times.now >= item.expires_at
+/// which isn't believed, or the clock was ahead when it was held and it may have
+/// ([`Ran::most`]). `item` is as it is stored. Such a message is kept, and not
+/// approved.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn unsure(tx: &dyn Tx, item: &HeldRow, times: &Times) -> Result<bool, StorageError> {
+    let Times { now, trusted, ran } = *times;
+    if trusted.waits() && now >= item.expires_at {
+        return Ok(true);
+    }
+    let note = noted(tx, &item.hold_id)?.unwrap_or(Note::new(ran, false));
+    let at_most = ran.most.saturating_sub(note.from.most);
+    Ok((note.behind || is_behind(now, item.created_at)) && at_most >= window(item))
+}
+
+fn window(item: &HeldRow) -> i64 {
+    item.expires_at.saturating_sub(item.created_at).max(0)
 }

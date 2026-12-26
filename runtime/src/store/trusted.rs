@@ -118,7 +118,18 @@ impl Trusted {
         ran.saturating_add(more)
     }
 
-    /// The same, last looked at with the clock at `clock`.
+    /// At most what has passed from this to `next`: every step forward of the
+    /// clock counts as time off, believed or not.
+    #[must_use]
+    pub fn passed_at_most(self, next: Self, ran: i64) -> i64 {
+        let more = next.clock.saturating_sub(self.clock).saturating_sub(ran);
+        if more <= ADJUST_SECS {
+            return ran;
+        }
+        ran.saturating_add(more)
+    }
+
+    /// This, last looked at with the clock at `clock`.
     #[must_use]
     pub const fn at_clock(self, clock: i64) -> Self {
         Self { clock, ..self }

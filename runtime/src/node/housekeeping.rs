@@ -44,6 +44,7 @@ use crate::platform::{
 use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::retention::{self, Forgetting, Trimmed, Trimming};
+use crate::store::held_times::Ran;
 use crate::store::trusted::Trusted;
 use crate::store::{
     attempts, events, held_times, inbox, invites, kv, leaves, policy, running, savepoint, settled,
@@ -92,8 +93,8 @@ struct Counted {
     /// The time retention goes by, then and as it was last stored.
     trusted: Trusted,
     saved: Trusted,
-    /// The seconds counted for the held messages ([`held_times`]).
-    ran: i64,
+    /// The seconds counted for the held messages.
+    ran: Ran,
 }
 
 /// When a join whose invite was seen closed is next checked, in unix
@@ -345,15 +346,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// What is counted, with the clock at `now`, and what has run since the last
     /// count.
-    fn counted_to(&self, now: i64) -> Option<(Trusted, i64)> {
+    fn counted_to(&self, now: i64) -> Option<(Trusted, Ran)> {
         let c = (*super::lock(&self.housekeeping.counted))?;
         let ran = self.timer.running().saturating_sub(c.since).as_secs();
         let ran = i64::try_from(ran).unwrap_or(i64::MAX);
         let trusted = c.trusted.step(now, ran);
-        Some((
-            trusted,
-            c.ran.saturating_add(c.trusted.passed(trusted, ran)),
-        ))
+        Some((trusted, c.ran.after(c.trusted, trusted, ran)))
     }
 
     /// What the age of a held message goes by at `now`, in a transaction.
@@ -390,7 +388,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     #[cfg(test)]
     pub(super) fn believe_clock(&self) {
         let trusted = Trusted::clock(self.now_secs());
-        let ran = super::lock(&self.housekeeping.counted).map_or(0, |c| c.ran);
+        let ran = super::lock(&self.housekeeping.counted).map_or(Ran::default(), |c| c.ran);
         *super::lock(&self.housekeeping.counted) = Some(Counted {
             since: self.timer.running(),
             trusted,
@@ -433,7 +431,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             let trusted = before.step(now, secs);
             let held = match last {
-                Some(c) => c.ran.saturating_add(before.passed(trusted, secs)),
+                Some(c) => c.ran.after(before, trusted, secs),
                 None => held_from_store(&*tx, Some(before), trusted, secs)?,
             };
             count_held(tx, held, now);
@@ -576,18 +574,18 @@ fn held_from_store(
     before: Option<Trusted>,
     trusted: Trusted,
     secs: i64,
-) -> Result<i64, StorageError> {
+) -> Result<Ran, StorageError> {
     let (ran, clock) = held_times::stored(tx)?;
-    let passed = match (before, clock) {
-        (Some(before), Some(clock)) => before.at_clock(clock).passed(trusted, secs),
-        _ => secs,
-    };
-    Ok(ran.saturating_add(passed))
+    // Nothing known of the clock: it isn't believed.
+    let before = before.unwrap_or(trusted);
+    // Without a count there is nothing it could have been counted from.
+    let before = clock.map_or(trusted, |clock| before.at_clock(clock));
+    Ok(ran.after(before, trusted, secs))
 }
 
 /// Store the count for the held messages, in a step of its own: messages that
 /// can't be read keep no permission from being counted.
-fn count_held(tx: &mut dyn Tx, ran: i64, now: i64) {
+fn count_held(tx: &mut dyn Tx, ran: Ran, now: i64) {
     if let Err(failure) = savepoint(tx, |tx| held_times::count(tx, ran, now)) {
         tracing::warn!(error = %failure, "count_held_failed");
     }

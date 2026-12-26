@@ -61,14 +61,16 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
         self.stored(|tx| self.t.node.held_ending(&*tx, self.t.now_secs(), rows))
     }
 
-    /// Whether the window of `hold_id` has passed by a clock that isn't believed
+    /// Whether nobody knows if the window of `hold_id` has passed
     /// ([`held_times::unsure`]).
-    fn past_by_clock(&self, hold_id: &str) -> Result<bool, Failure> {
+    fn is_unsure(&self, hold_id: &str) -> Result<bool, Failure> {
         let now = self.t.now_secs();
         self.stored(|tx| {
             let times = self.t.node.held_times(&*tx, now)?;
-            let row = table::held(tx, hold_id)?;
-            Ok(row.is_some_and(|row| held_times::unsure(&row, &times)))
+            match table::held(tx, hold_id)? {
+                Some(row) => held_times::unsure(&*tx, &row, &times),
+                None => Ok(false),
+            }
         })
     }
 
@@ -82,7 +84,7 @@ impl<'b, 'a, T: Transport + 'static, M: Timer + 'static> NodeHolds<'b, 'a, T, M>
                 continue;
             };
             if self.stored(|tx| table::held_status(tx, id))?.as_deref() == Some("pending")
-                && self.past_by_clock(id)?
+                && self.is_unsure(id)?
             {
                 fields.push(("clock_unsure".into(), Json::Bool(true)));
             }
@@ -248,10 +250,13 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
     fn unsure(&self, hold_id: &str) -> Result<bool, Failure> {
         let now = self.t.now_secs();
         self.stored(|tx| {
-            let ran = self.t.node.held_times(&*tx, now)?.ran;
-            held_times::renote(tx, hold_id, ran)
+            let times = self.t.node.held_times(&*tx, now)?;
+            match table::held(tx, hold_id)? {
+                Some(row) => held_times::renote(tx, &row, &times),
+                None => Ok(()),
+            }
         })?;
-        self.past_by_clock(hold_id)
+        self.is_unsure(hold_id)
     }
 
     /// The group's safety settings' `approval_ttl_secs`.
@@ -1264,6 +1269,106 @@ mod tests {
         }
     }
 
+    /// A message held while the clock was ahead, the clock put right, then off for
+    /// longer than its window, or often. The clock can't tell its age, so it is kept,
+    /// and rejected only, until its window has run.
+    #[tokio::test]
+    async fn a_break_after_the_clock_was_put_right_leaves_no_approval() {
+        let unsure = (2, 2, true, false, true);
+        for (ahead, off, times) in [
+            (8 * DAY, 10 * HOUR, 1),
+            (8 * DAY, 7 * DAY, 1),
+            (30 * DAY, 25 * DAY, 1),
+            (30 * DAY, 3 * DAY, 8),
+            (30 * DAY, 20 * 60, 3),
+            // The clock has passed the time of the hold meanwhile.
+            (8 * DAY, 8 * DAY + 30 * 60, 1),
+        ] {
+            let case = format!("{ahead} {off} {times}");
+            let w = Held::new();
+            w.set(ahead);
+            w.node.count_running();
+            w.hold();
+            w.set(-ahead);
+            assert_eq!(w.waiting(), 2, "{case}");
+            assert_eq!(w.readers(), (2, 2, true, true, true), "{case}");
+            for _ in 0..times {
+                w.off(off);
+                w.run(60);
+                assert_eq!(w.waiting(), 2, "{case}");
+            }
+            assert_eq!(w.readers(), unsure, "{case}");
+            w.run(HOUR - 60 * times);
+            assert_eq!(w.waiting(), 0, "{case}");
+        }
+    }
+
+    /// A lost note of a message from the future says so again: made by a count, or
+    /// by an approval if the count failed. Else the message would look fresh once
+    /// the clock has passed its time in a break.
+    #[tokio::test]
+    async fn a_note_made_again_keeps_that_the_clock_was_ahead() {
+        for by_approval in [false, true] {
+            let w = Held::new();
+            w.set(8 * DAY);
+            w.node.count_running();
+            w.hold();
+            w.set(-8 * DAY);
+            w.node.count_running();
+            w.execute("DELETE FROM kv WHERE key LIKE 'held-from:%'");
+            if by_approval {
+                w.node
+                    .transact(None, |t| {
+                        let host = NodeHolds::new(t);
+                        for item in host.held_rows()? {
+                            assert!(!host.unsure(&item.hold_id)?);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            } else {
+                w.node.count_running();
+            }
+            w.off(8 * DAY + 30 * 60);
+            assert_eq!(w.waiting(), 2, "{by_approval}");
+            assert_eq!(
+                w.readers(),
+                (2, 2, true, false, true),
+                "{by_approval}: off for 8 days"
+            );
+        }
+    }
+
+    /// A small correction of the clock after a hold isn't a clock that was ahead.
+    #[tokio::test]
+    async fn a_small_correction_keeps_a_message_approvable() {
+        let w = Held::new();
+        w.hold();
+        w.set(-60);
+        w.node.count_running();
+        w.set(8 * DAY);
+        w.node.count_running();
+        w.set(-8 * DAY + 60);
+        assert_eq!(w.waiting(), 2);
+        assert_eq!(w.readers(), (2, 2, true, true, true));
+    }
+
+    /// The clock put right is stored with the count although nothing has run
+    /// since: a runtime killed at once still counts the time off.
+    #[tokio::test]
+    async fn time_off_counts_after_a_kill_right_after_the_clock_was_set() {
+        let w = Held::new();
+        w.set(20 * HOUR);
+        w.node.count_running();
+        w.hold();
+        w.run(60);
+        w.node.count_running();
+        w.set(-20 * HOUR);
+        w.node.count_running();
+        w.off(10 * HOUR);
+        assert_eq!(w.waiting(), 0);
+    }
+
     /// A count or note that can't be read deletes nothing. With a clock that is
     /// believed it isn't needed; else the window starts again, once.
     #[tokio::test]
@@ -1272,7 +1377,7 @@ mod tests {
             "UPDATE kv SET value = 'x' WHERE key LIKE 'held-from:%'",
             "UPDATE kv SET value = x'00ff' WHERE key LIKE 'held-from:%'",
             "DELETE FROM kv WHERE key LIKE 'held-from:%'",
-            "UPDATE kv SET value = '999999999' WHERE key LIKE 'held-from:%'",
+            "UPDATE kv SET value = '999999999/999999999' WHERE key LIKE 'held-from:%'",
             "UPDATE kv SET value = 'x' WHERE key = 'held-ran'",
         ];
         for sql in damage {

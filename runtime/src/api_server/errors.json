@@ -142,7 +142,7 @@
   {
     "status": 409,
     "code": "clock_unsure",
-    "meaning": "The held message's approval window has passed by the computer's clock, which may be wrong. It is kept: approve it once the clock is right, or reject it."
+    "meaning": "Nobody can tell whether the held message's approval window has passed: the computer's clock may be wrong, or was when the message was held. It is kept: if the clock is wrong, set it right and try again; else reject it."
   },
   {
     "status": 409,

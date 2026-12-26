@@ -1481,9 +1481,10 @@ def _print_held(m: dict[str, Any], *, as_json: bool = False) -> None:
     _say(f"  expires      {_when(int(m['expires_at']))}", as_json=as_json)
     if m.get("clock_unsure"):
         _say(
-            "  Can't be approved now: by this computer's clock its time has passed, but the "
-            "clock may be wrong, or the computer was off for over a day. If the clock is "
-            "wrong, set it right and approve then. You can reject it now.",
+            "  Can't be approved now: nobody can tell whether its time has passed. This "
+            "computer's clock may be wrong, or was when the message was held, or the computer "
+            "was off for over a day. If the clock is wrong, set it right and try again; else "
+            "reject the message and have it sent again.",
             as_json=as_json,
         )
 

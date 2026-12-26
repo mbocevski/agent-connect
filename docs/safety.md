@@ -1058,7 +1058,7 @@ for your approval, and how long one that was set aside while the daemon's databa
 fails is kept. Until then they go by the time the daemon runs, so a jump deletes
 neither.
 
-But a wrong clock doesn't make an approval last longer either. A message whose
+But a clock that went ahead doesn't make an approval last longer either. A message whose
 window has passed by the clock can't be approved while the clock isn't believed:
 `agentconnect approvals` shows it and says why, and approving it answers
 `409 clock_unsure`. If the clock is wrong, set it right and approve the message
@@ -1066,7 +1066,15 @@ then. You can reject it at any time. After a break of more than a day this is wh
 you see for messages held before it, until their window of running time ends.
 
 A message that was held while the clock was ahead ends once the daemon has
-counted its window, also when the clock is put right.
+counted its window, also when the clock is put right. Until then you can approve
+it, unless the clock has gone forward since by as much as the window, for example
+because the computer was off: then nobody can tell how old the message is, and
+approving it answers `409 clock_unsure` although the clock is right. Reject it and
+have it sent again.
+
+One case can't be noticed: a computer that starts with its clock set back, by an
+empty battery for example, doesn't know how long it was off. Until the clock is
+corrected, it takes a held message for younger than it is.
 
 A step of less than a day is believed here, too: a clock that goes 2 hours ahead
 ends a message with a window of one hour.

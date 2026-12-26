@@ -643,7 +643,7 @@
     "method": "GET",
     "path": "/v0/approvals/messages/{hid}",
     "handler": "_held_message",
-    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`. `clock_unsure: true`, here and in the list, says that it can't be approved for now: its window has passed by the computer's clock, which may be wrong.",
+    "summary": "One held message with its content, for the human to decide on. A message from a peer is `untrusted`. `clock_unsure: true`, here and in the list, says that it can't be approved for now: nobody can tell whether its window has passed, as the computer's clock may be wrong, or was when the message was held.",
     "request": null,
     "response": {
       "hold_id": "str",
