@@ -1205,6 +1205,30 @@ pub(super) mod tests {
             .unwrap();
     }
 
+    /// The relay called the sealed message of `kind` out of date, as the send
+    /// path stores it: no envelope, and a mark that one was sent.
+    fn refuse(node: &Native, kind: &str) {
+        node.databases()
+            .unwrap()
+            .store()
+            .transaction(|tx| {
+                let refused = tx.execute(
+                    "UPDATE outbox SET payload = \
+                     json_set(json_remove(payload, '$.env'), '$.sent_before', json('true')) \
+                     WHERE json_extract(payload, '$.sas.kind') = ?",
+                    &[SqlValue::Text(kind.into())],
+                )?;
+                assert_eq!(refused.changes, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn refuse_the_reveal(node: &Native) {
+        seal_the_reveal(node);
+        refuse(node, "control.sas_reveal");
+    }
+
     fn cancels(node: &Native) -> i64 {
         count(
             node,
@@ -1215,19 +1239,26 @@ pub(super) mod tests {
 
     /// A restart between the queuing of a reveal and its seal: the reveal is
     /// never sent, so the peer is told that the commitment it would have
-    /// opened is over. A sealed one may have gone out: nothing is withdrawn.
+    /// opened is over. A sealed one may have gone out, and one that the relay
+    /// refused did: nothing is withdrawn.
     #[tokio::test]
     async fn a_restart_withdraws_the_commitment_of_an_unsealed_reveal() {
-        for sealed in [false, true] {
+        type Step = Option<fn(&Native)>;
+        for (step, name) in [
+            (None as Step, "queued"),
+            (Some(seal_the_reveal), "sealed"),
+            (Some(refuse_the_reveal), "refused"),
+        ] {
+            let sealed = step.is_some();
             let (_dir, node, group) = node();
             with_peer(&node, &group);
             let (_, ours, _) = with_a_queued_reveal(&node, &group);
-            if sealed {
-                seal_the_reveal(&node);
+            if let Some(step) = step {
+                step(&node);
             }
             *node.sas_runs().lock().unwrap() = Runs::new();
             node.sas_recover().unwrap();
-            assert_eq!(cancels(&node), i64::from(!sealed), "sealed: {sealed}");
+            assert_eq!(cancels(&node), i64::from(!sealed), "{name}");
             if !sealed {
                 let (meta, body) = queued(&node, "control.sas_cancel");
                 assert_eq!(body, json!({"commitment": ours, "epoch": 0}));
@@ -1246,73 +1277,81 @@ pub(super) mod tests {
 
     /// Once the reveal is sealed its nonce is spent, also before the run
     /// hears of it: the peer's cancel comes too late, nothing is withdrawn,
-    /// and an end is a warning.
+    /// and an end is a warning. That holds after the relay refused it too.
     #[tokio::test]
     async fn a_sealed_reveal_counts_before_its_run_hears_of_it() {
-        let (_dir, node, group) = node();
-        with_peer(&node, &group);
-        let (run, _, theirs) = with_a_queued_reveal(&node, &group);
-        seal_the_reveal(&node);
-        receive(
-            &node,
-            &group,
-            "control.sas_cancel",
-            &json!({"commitment": theirs, "epoch": 0}),
-        );
-        assert_eq!(view_of(&node, &group, &run)["state"], "exchanging");
-        let next = agentconnect_core::rng::Rng::for_test("node/sas next")
-            .array::<32>()
-            .unwrap();
-        receive(
-            &node,
-            &group,
-            "control.sas_commit",
-            &json!({"commitment": b64(&next), "epoch": 0, "peer": node.me()}),
-        );
-        let view = view_of(&node, &group, &run);
-        assert_eq!(
-            (&view["reason"], &view["warning"]),
-            (&json!("peer_restarted"), &json!(true)),
-            "{view}"
-        );
-        assert_eq!(cancels(&node), 0);
+        for step in [seal_the_reveal as fn(&Native), refuse_the_reveal] {
+            let (_dir, node, group) = node();
+            with_peer(&node, &group);
+            let (run, _, theirs) = with_a_queued_reveal(&node, &group);
+            step(&node);
+            receive(
+                &node,
+                &group,
+                "control.sas_cancel",
+                &json!({"commitment": theirs, "epoch": 0}),
+            );
+            assert_eq!(view_of(&node, &group, &run)["state"], "exchanging");
+            let next = agentconnect_core::rng::Rng::for_test("node/sas next")
+                .array::<32>()
+                .unwrap();
+            receive(
+                &node,
+                &group,
+                "control.sas_commit",
+                &json!({"commitment": b64(&next), "epoch": 0, "peer": node.me()}),
+            );
+            let view = view_of(&node, &group, &run);
+            assert_eq!(
+                (&view["reason"], &view["warning"]),
+                (&json!("peer_restarted"), &json!(true)),
+                "{view}"
+            );
+            assert_eq!(cancels(&node), 0);
+        }
     }
 
     /// A run that ended names nobody: what it had queued to name the peer's
-    /// commitment is withdrawn, and wouldn't be sealed either.
+    /// commitment is withdrawn, also after the relay refused it, and wouldn't be sealed
+    /// either.
     #[tokio::test]
     async fn an_ended_run_names_no_commitment() {
-        let (_dir, node, group) = node();
-        with_peer(&node, &group);
-        start(&node, &group);
-        let theirs = b64(&agentconnect_core::rng::Rng::for_test("node/sas naming")
-            .array::<32>()
-            .unwrap());
-        receive(
-            &node,
-            &group,
-            "control.sas_commit",
-            &json!({"answers": null, "commitment": theirs, "epoch": 0, "peer": node.me()}),
-        );
-        let (naming, body) = queued(&node, "control.sas_pair");
-        assert_eq!(body["answers"], theirs);
-        assert!(!node.sas_stale(&naming, 0));
-        receive(
-            &node,
-            &group,
-            "control.sas_cancel",
-            &json!({"commitment": theirs, "epoch": 0}),
-        );
-        assert_eq!(cancels(&node), 1);
-        assert_eq!(
-            count(
+        for refused in [false, true] {
+            let (_dir, node, group) = node();
+            with_peer(&node, &group);
+            start(&node, &group);
+            let theirs = b64(&agentconnect_core::rng::Rng::for_test("node/sas naming")
+                .array::<32>()
+                .unwrap());
+            receive(
                 &node,
-                "SELECT COUNT(*) FROM outbox WHERE state = 'queued' \
-                 AND json_extract(payload, '$.sas.kind') = 'control.sas_pair'"
-            ),
-            0
-        );
-        assert!(node.sas_stale(&naming, 0));
+                &group,
+                "control.sas_commit",
+                &json!({"answers": null, "commitment": theirs, "epoch": 0, "peer": node.me()}),
+            );
+            let (naming, body) = queued(&node, "control.sas_pair");
+            assert_eq!(body["answers"], theirs);
+            assert!(!node.sas_stale(&naming, 0));
+            if refused {
+                refuse(&node, "control.sas_pair");
+            }
+            receive(
+                &node,
+                &group,
+                "control.sas_cancel",
+                &json!({"commitment": theirs, "epoch": 0}),
+            );
+            assert_eq!(cancels(&node), 1);
+            assert_eq!(
+                count(
+                    &node,
+                    "SELECT COUNT(*) FROM outbox WHERE state = 'queued' \
+                     AND json_extract(payload, '$.sas.kind') = 'control.sas_pair'"
+                ),
+                0
+            );
+            assert!(node.sas_stale(&naming, 0));
+        }
     }
 
     /// A whole exchange through the node's calls: the peer's commitment
