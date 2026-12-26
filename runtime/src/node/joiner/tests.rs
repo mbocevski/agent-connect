@@ -2092,11 +2092,21 @@ async fn others_messages_take_no_place_from_a_rejoin() {
                 assert_eq!(take(&w, &unknown(n, n, 4)), 0, "{what}");
             }
         } else {
-            // Full but for less than the big message below.
+            // Full but for less than the big message below. Handled like the
+            // first, the others would take seconds: they go where it went.
             let half = crate::relay::MAX_FRAME / 8 * 4 - 1024;
-            for (n, ct) in [half; 32].into_iter().chain([100_000; 4]).enumerate() {
-                assert_eq!(take(&w, &unknown(n, 1, ct)), 0, "{what}");
+            let first = unknown(0, 1, half);
+            assert_eq!(take(&w, &first), 0, "{what}");
+            let group = first["env"]["group_id"].as_str().unwrap();
+            assert!(w.node.is_held(group, &first), "{what}");
+            for n in 1..32 {
+                let next = unknown(n, 1, half);
+                w.node.park(group, &next["env"]);
+                assert!(w.node.is_held(group, &next), "{what}: {n}");
             }
+            let more = unknown(32, 1, 400_000);
+            assert_eq!(take(&w, &more), 0, "{what}");
+            assert!(!w.node.is_held(group, &more), "{what}: it is full");
         }
         for frame in &frames[1..] {
             assert_eq!(take(&w, frame), 0, "{what}");
