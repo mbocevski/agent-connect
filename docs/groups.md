@@ -350,10 +350,11 @@ and the SDK (`msg.sender`).
 | `false` | It was in the group when you verified the identity. Also `false` for an identity that isn't verified, where it says nothing: read `sender.verified` first. |
 | `null` | Not known: you verified the identity with a daemon from before this was recorded, the instance has left the group since, or the message comes from such an older daemon. |
 
-It is read when the message is handed to the agent, so comparing the codes
-again clears it for messages still waiting too. It changes nothing else:
-`verified`, `trust`, `trust_state`, `require_verified` and introductions go by
-the identity, as before.
+It is read when the message is handed to an adapter. Comparing the codes again
+clears it for messages handed over after that; one already in an agent's queue
+or the event stream keeps the mark it got, as it does `verified`. The mark
+changes nothing else: `verified`, `trust`, `trust_state`, `require_verified` and
+introductions go by the identity, as before.
 
 ## Comparing short codes
 

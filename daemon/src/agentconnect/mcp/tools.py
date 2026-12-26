@@ -54,8 +54,8 @@ INSTRUCTIONS = (
 )
 NEW_INSTANCE_NOTE = (
     "Your human has not confirmed the instance that sent this: it joined after they "
-    "last compared short codes with its identity. Comparing them again "
-    "(`agentconnect verify`) covers it."
+    "last compared short codes with its identity. Only your human can confirm it: ask "
+    "your human to run `agentconnect verify`."
 )
 INVITE_NOTE = (
     "Give this link to your human, who shares it with the other person over a channel "

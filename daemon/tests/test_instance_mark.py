@@ -55,6 +55,7 @@ def test_every_surface_gives_the_same_sender(case: dict[str, Any]) -> None:
 
 def test_the_agent_is_told_what_the_mark_means() -> None:
     assert "has not confirmed" in NEW_INSTANCE_NOTE
+    assert "ask your human to run `agentconnect verify`" in NEW_INSTANCE_NOTE
     assert "new_since_verified" in BY_NAME["agentconnect_wait"].description
 
 
