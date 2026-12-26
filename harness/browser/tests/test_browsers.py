@@ -51,8 +51,9 @@ window.call = async (name, ...args) => {
 // A dedicated worker running the module: OPFS's SAH pool needs one.
 // Dedicated workers running the module, by name ("main" unless a test needs
 // two): OPFS's SAH pool needs one. A worker that fails to load, or a call
-// that never answers, fails the call with what is known instead of hanging
-// until the test's own timeout.
+// that shows no progress for a minute, fails the call with what is known
+// instead of hanging until the test's own timeout. An export that goes through
+// many steps logs each, so a slow machine isn't taken for a call that hangs.
 window.workers = {};
 const workerNamed = (key) => {
   window.workers[key] ??= new Promise((ready, fail) => {
@@ -65,8 +66,10 @@ const workerNamed = (key) => {
 window.callIn = (key, name, ...args) => workerNamed(key).then((w) => new Promise((done, fail) => {
   const id = Math.random();
   const stop = (why) => { clearTimeout(timer); fail(new Error(`${name}: ${why}`)); };
-  const timer = setTimeout(() => stop("no answer within 60 s"), 60000);
+  const wait = () => setTimeout(() => stop("no answer and no step within 60 s"), 60000);
+  let timer = wait();
   const reply = ({ data }) => {
+    if (data === "step") { clearTimeout(timer); timer = wait(); }
     if (data[0] !== id) return;
     clearTimeout(timer);
     w.removeEventListener("message", reply);
@@ -196,6 +199,16 @@ WebSocket.prototype.send = function (frame) {
   return send.call(this, frame);
 };
 self.stopAt = (where) => { at = where; };
+// The handle of `file`, once the worker that was just ended lets go of it.
+const letGo = async (file) => {
+  const until = performance.now() + 30000;
+  for (;;) {
+    try { return await file.createSyncAccessHandle(); } catch (e) {
+      if (e.name !== "NoModificationAllowedError" || performance.now() > until) throw e;
+    }
+    await new Promise((go) => setTimeout(go, 50));
+  }
+};
 // Page `page` of the database `name` in OPFS's SAH pool, which no worker may
 // hold: overwritten in part (`wrong` null; gives what was there and what is
 // now), or put back as it was if it is still what the damage left. Behind each
@@ -210,7 +223,7 @@ self.opfsPage = async (name, page, right, wrong) => {
   };
   await walk(await navigator.storage.getDirectory());
   for (const file of files) {
-    const handle = await file.createSyncAccessHandle();
+    const handle = await letGo(file);
     try {
       const head = new Uint8Array(512);
       handle.read(head, { at: 0 });
@@ -245,7 +258,10 @@ WORKER = (
     + r"""
 const wasm = await import("./agentconnect_runtime_wasm.js");
 await wasm.default();
-console.log("worker: the module is ready");
+console.log(`worker: the module is ready after ${Math.round(performance.now())} ms`);
+// What the module logs is a step, and the page hears of it (`callIn`).
+const log = console.log;
+console.log = (...said) => { log(...said); postMessage("step"); };
 self.onmessage = async ({ data: [id, name, args] }) => {
   try {
     postMessage([id, true, await (wasm[name] ?? self[name])(...args)]);
@@ -264,6 +280,7 @@ MEMBER = (
 const { serve } = await import("./worker.js");
 const wasm = await import("./agentconnect_runtime_wasm.js");
 await wasm.default();
+console.log(`worker: the module is ready after ${Math.round(performance.now())} ms`);
 // A module that calls itself for ever, until the engine has no stack left.
 const endless = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
   0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
@@ -911,9 +928,11 @@ class Supervised(Member):
     async def running(self) -> None:
         """The node is open, once more than the last time."""
         self.starts += 1
+        began = asyncio.get_running_loop().time()
         await self.page.wait_for_function(
             "(n) => window.told.filter((t) => t.state === 'running').length === n", arg=self.starts
         )
+        print(f"start {self.starts}: open after {asyncio.get_running_loop().time() - began:.1f} s")
         await self.until("GET", "/v0/status", lambda s: s["relay"]["connected"])
 
     async def ends(self) -> list[str]:
