@@ -278,21 +278,97 @@ def test_a_directory_that_is_this_checkouts_own_already_is_built_in_as_it_is(
     assert _built_in(pushed) == named
 
 
-@pytest.mark.parametrize("named", ["target", str(REPO / "target")])
-def test_a_directory_inside_the_checkout_is_built_in_as_it_is(pushed: Pushed, named: str) -> None:
-    assert pushed.hook(CARGO_TARGET_DIR=named).returncode == 0
-    assert _built_in(pushed) == named
+def _hook_in(checkout: Path, **env: str) -> tuple[subprocess.CompletedProcess[str], str]:
+    """The hook of a checkout of its own, so that a directory named inside or beside
+    it is made there and not in this one. Returns the run and where the tests built."""
+    tools = checkout.parent / "tools"
+    tools.mkdir(exist_ok=True)
+    built = tools / "built-in"
+    built.unlink(missing_ok=True)
+    just = tools / "just"
+    just.write_text(f'#!/bin/sh\nprintf %s "$CARGO_TARGET_DIR" >"{built}"\n', encoding="utf-8")
+    just.chmod(0o755)
+    base = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("GIT_", "PRE_COMMIT_")) and k != "AC_TARGET_CLEANED"
+    }
+    base |= {
+        "PATH": f"{tools}{os.pathsep}{base['PATH']}",
+        "AC_SUITE_LOCK": str(tools / "suite.lock"),
+    }
+    done = subprocess.run(
+        ["bash", str(checkout / "scripts" / "hooks" / "fast-tests.sh")],
+        cwd=checkout,
+        env=base | env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done, built.read_text(encoding="utf-8") if built.exists() else ""
 
 
-def test_a_relative_directory_that_leaves_the_checkout_gets_one_inside(pushed: Pushed) -> None:
-    assert pushed.hook(CARGO_TARGET_DIR="../shared").returncode == 0
-    assert _built_in(pushed) == f"{REPO}/../shared/{_own_name()}"
+def _name_in(checkout: Path) -> str:
+    return subprocess.run(
+        [str(checkout / "scripts" / "target-dir.sh"), "--name", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
 
 
-def test_the_merge_trains_cleaned_directory_is_built_in_as_it_is(pushed: Pushed) -> None:
-    named = str(pushed.tmp / "train")
-    assert pushed.hook(CARGO_TARGET_DIR=named, AC_TARGET_CLEANED="1").returncode == 0
-    assert _built_in(pushed) == named
+@pytest.mark.parametrize("named", ["target", "../beside"])
+def test_a_relative_directory_gets_one_for_this_checkout_inside(tmp_path: Path, named: str) -> None:
+    """Also inside the checkout: others may be told to build in its target/."""
+    checkout = tmp_path / "co"
+    _toy_checkout(checkout, "A")
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=named)
+    assert result.returncode == 0, result.stdout
+    assert built == f"{checkout}/{named}/{_name_in(checkout)}"
+
+
+def test_a_link_with_this_checkouts_name_to_a_shared_directory_is_not_built_in_as_it_is(
+    tmp_path: Path,
+) -> None:
+    checkout, shared = tmp_path / "co", tmp_path / "shared"
+    _toy_checkout(checkout, "A")
+    shared.mkdir()
+    link = tmp_path / _name_in(checkout)
+    link.symlink_to(shared)
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=str(link))
+    assert result.returncode == 0, result.stdout
+    assert built == f"{link}/{_name_in(checkout)}"
+
+
+def test_this_checkouts_directory_inside_the_named_one_may_not_be_a_link_elsewhere(
+    tmp_path: Path,
+) -> None:
+    checkout, shared, named = (tmp_path / n for n in ("co", "shared", "named"))
+    _toy_checkout(checkout, "A")
+    shared.mkdir()
+    named.mkdir()
+    (named / _name_in(checkout)).symlink_to(shared)
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=str(named))
+    assert result.returncode != 0
+    assert "fast-tests: refused:" in result.stdout
+    assert built == ""
+
+
+@pytest.mark.parametrize("cleaned", ["matching", "1", "another checkout"])
+def test_only_the_train_naming_this_checkout_and_directory_builds_in_it_as_it_is(
+    tmp_path: Path, cleaned: str
+) -> None:
+    """A value left in someone's environment matches nothing else."""
+    checkout, named = tmp_path / "co", tmp_path / "train"
+    _toy_checkout(checkout, "A")
+    value = {
+        "matching": f"{checkout.resolve()}:{named}",
+        "1": "1",
+        "another checkout": f"{tmp_path / 'other'}:{named}",
+    }[cleaned]
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=str(named), AC_TARGET_CLEANED=value)
+    assert result.returncode == 0, result.stdout
+    assert built == (str(named) if cleaned == "matching" else f"{named}/{_name_in(checkout)}")
 
 
 def _toy_checkout(at: Path, says: str) -> None:

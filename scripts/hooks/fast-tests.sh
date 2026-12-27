@@ -92,18 +92,39 @@ run_tests() {
     fi
     # Two checkouts that build into one directory run each other's binaries, and
     # pass or fail for the wrong code: cargo judges the workspace's packages by
-    # file times and names them without the checkout's path. So a directory the
-    # caller named gets one inside it for this checkout, unless it is this
-    # checkout's own already or the merge train's, which removes the workspace's
-    # artifacts before it builds there and says so (AC_TARGET_CLEANED).
-    if [[ -n "${CARGO_TARGET_DIR:-}" && -z "${AC_TARGET_CLEANED:-}" ]]; then
-        local at own
+    # file times and names them without the checkout's path. So unless the
+    # directory is this checkout's own already, by its name once links are
+    # followed, the build goes into one of that name inside it: also inside the
+    # checkout, whose target/ others may be told to build in. The exception is
+    # the merge train's, which removes the workspace's artifacts first and names
+    # this checkout and that directory in AC_TARGET_CLEANED. A build directory
+    # named apart from the target directory is shared the same way: not used.
+    unset CARGO_BUILD_BUILD_DIR
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        local own at here_now made
         own="$("$root/scripts/target-dir.sh" --name "$root")" || exit 1
-        at="${CARGO_TARGET_DIR%/}"
-        [[ "$at" == /* ]] || at="$root/$at"
-        if [[ "$at/" == */../* || ("$at" != "$root"/* && "$at" != */"$own") ]]; then
-            export CARGO_TARGET_DIR="$at/$own"
-            echo "fast-tests: building in $CARGO_TARGET_DIR, this checkout's own in the directory named"
+        here_now="$(cd "$root" && pwd -P)" || exit 1
+        if [[ "${AC_TARGET_CLEANED:-}" != "$here_now:$CARGO_TARGET_DIR" ]]; then
+            at="${CARGO_TARGET_DIR%/}"
+            [[ "$at" == /* ]] || at="$root/$at"
+            made="$(cd "$at" 2>/dev/null && pwd -P)" || made="$at"
+            if [[ "${made##*/}" != "$own" ]]; then
+                at="$at/$own"
+                echo "fast-tests: building in $at, this checkout's own in the directory named"
+            fi
+            export CARGO_TARGET_DIR="$at"
+            if mkdir -p "$at" 2>/dev/null && made="$(cd "$at" && pwd -P)"; then
+                if [[ "${made##*/}" != "$own" ]]; then
+                    echo "fast-tests: refused: $at is a link to $made, where other checkouts may build"
+                    exit 1
+                fi
+                # Remembered in the worktree's git directory, so that
+                # `just clean-merged` can remove it with the worktree.
+                local list
+                if list="$(git rev-parse --absolute-git-dir 2>/dev/null)/ac-target-dirs"; then
+                    grep -qxF -- "$made" "$list" 2>/dev/null || { printf '%s\n' "$made" >>"$list"; } 2>/dev/null || true
+                fi
+            fi
         fi
     fi
     echo "fast-tests: running the fast tier: $1"

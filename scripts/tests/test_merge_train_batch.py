@@ -576,7 +576,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     fast.write_text(
         "#!/bin/sh\n"
         # The train's directory is cleaned, so the hook builds in it as it is.
-        '[ "${AC_TARGET_CLEANED:-}" = 1 ] || { echo "not told it is cleaned"; exit 1; }\n'
+        '[ "${AC_TARGET_CLEANED:-}" = "$(pwd -P):$CARGO_TARGET_DIR" ] || exit 1\n'
         'echo "fast-tier $(git rev-parse HEAD)" >>"$FAKE_LOG"\n'
         f'if [ -e "{tmp_path / "fast-tier-fails"}" ]; then\n'
         f'  cat "{tmp_path / "fast-tier-fails"}"\n'

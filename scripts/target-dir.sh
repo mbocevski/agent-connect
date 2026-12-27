@@ -15,7 +15,7 @@
 #
 # usage: scripts/target-dir.sh [--no-create] <checkout> [name]
 #        scripts/target-dir.sh [--no-create] --root
-#        scripts/target-dir.sh --name <checkout>
+#        scripts/target-dir.sh --name <checkout> [name]
 # `--name` prints only <its directory's name>-<checksum>, and looks at no root.
 # `name` replaces the directory's name in the result (the merge train, whose
 # builds are shared by checkouts that come and go, uses "train"). `--root` prints
@@ -29,7 +29,7 @@ if [[ "${1:-}" == --no-create ]]; then
     create=0
     shift
 fi
-usage="usage: target-dir.sh [--no-create] <checkout> [name] | --root | --name <checkout>"
+usage="usage: target-dir.sh [--no-create] <checkout> [name] | --root | --name <checkout> [name]"
 arg="${1:?$usage}"
 
 # The leaf name of a checkout's directory: the path is in it, see above.
@@ -41,7 +41,7 @@ leaf() {
 }
 
 if [[ "$arg" == --name ]]; then
-    leaf "${2:?$usage}"
+    leaf "${2:?$usage}" "${3:-}"
     exit 0
 fi
 
