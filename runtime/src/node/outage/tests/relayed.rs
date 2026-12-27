@@ -1248,15 +1248,24 @@ impl Relayed {
     }
 }
 
+/// How long a database fails, in seconds, and whether the connection drops
+/// meanwhile.
+const SHORT: &[(u64, bool)] = &[
+    (20, false),
+    (20, true),
+    (100, false),
+    (100, true),
+    (150, false),
+    (150, true),
+];
+const LONG: &[(u64, bool)] = &[(1800, false), (1800, true)];
+
 /// Messages sent before a rejoin that are still at the relay when a database
 /// fails are recorded before the Welcome is handled, which would leave them
 /// unreadable: however long it failed, for all groups or this one's rows, with
 /// a dropped connection or without. The human hears once that it failed.
-fn what_came_before_a_rejoin_is_recorded(fails: Fails, one_group: bool) {
-    for (outage, reconnect) in [20, 100, 150, 1800]
-        .into_iter()
-        .flat_map(|outage| [(outage, false), (outage, true)])
-    {
+fn what_came_before_a_rejoin_is_recorded(fails: Fails, one_group: bool, outages: &[(u64, bool)]) {
+    for &(outage, reconnect) in outages {
         let what = format!("{fails:?} for {outage} s, reconnect: {reconnect}");
         let mut r = Relayed::new();
         let mut group = r.w.another_group();
@@ -1296,17 +1305,27 @@ fn what_came_before_a_rejoin_is_recorded(fails: Fails, one_group: bool) {
 
 #[test]
 fn what_came_before_a_rejoin_outlasts_an_outage_of_the_core() {
-    what_came_before_a_rejoin_is_recorded(Fails::Core, false);
+    what_came_before_a_rejoin_is_recorded(Fails::Core, false, &[SHORT, LONG].concat());
 }
 
 #[test]
-fn what_came_before_a_rejoin_outlasts_an_outage_of_the_runtime() {
-    what_came_before_a_rejoin_is_recorded(Fails::Runtime, false);
+fn what_came_before_a_rejoin_outlasts_a_short_outage_of_the_runtime() {
+    what_came_before_a_rejoin_is_recorded(Fails::Runtime, false, SHORT);
+}
+
+#[test]
+fn what_came_before_a_rejoin_outlasts_a_long_outage_of_the_runtime() {
+    what_came_before_a_rejoin_is_recorded(Fails::Runtime, false, &LONG[..1]);
+}
+
+#[test]
+fn what_came_before_a_rejoin_outlasts_a_reconnect_in_a_long_outage_of_the_runtime() {
+    what_came_before_a_rejoin_is_recorded(Fails::Runtime, false, &LONG[1..]);
 }
 
 #[test]
 fn what_came_before_a_rejoin_outlasts_its_groups_damaged_rows() {
-    what_came_before_a_rejoin_is_recorded(Fails::Nothing, true);
+    what_came_before_a_rejoin_is_recorded(Fails::Nothing, true, &[SHORT, LONG].concat());
 }
 
 /// A message that keeps failing doesn't block its group's rejoin for good. The
@@ -1701,11 +1720,12 @@ fn a_rejoin_passes_a_step_that_fails_for_good() {
 }
 
 /// Two steps of one group are left, and one read fails in the replay, whichever
-/// it is: the second step is never finished before the first.
-#[test]
-fn the_steps_of_a_group_keep_their_order() {
+/// it is: the second step is never finished before the first. Gives in how many
+/// cases one was left unfinished at first.
+fn the_steps_of_a_group_keep_their_order(reads: Pages, enough: usize) -> usize {
     let mut failed = 0;
-    for after in 0..40 {
+    for after in reads.take_while(|after| *after <= 40) {
+        let after = after - 1;
         let what = format!("after {after} reads");
         let mut r = Relayed::new();
         let mut group = r.w.another_group();
@@ -1724,12 +1744,23 @@ fn the_steps_of_a_group_keep_their_order() {
         r.restart();
         let recorded = r.recorded(&group);
         assert!(sent.starts_with(&recorded), "{what}: {recorded:?}");
-        failed += u32::from(recorded.len() < 2);
+        failed += usize::from(recorded.len() < 2);
         r.settle(300, &what);
         r.has_all(&group, &sent, &what);
         assert_eq!(r.told("application_gap"), 0, "{what}");
+        if failed >= enough {
+            break;
+        }
     }
-    assert!((1..40).contains(&failed), "{failed}");
+    failed
+}
+shared_out!(the_steps_of_a_group_keep_their_order: a b c d; one_is_needed);
+
+/// The replay has fewer reads than are tried there: a later one fails nothing.
+#[test]
+fn each_read_of_the_replay_is_tried() {
+    let failed = the_steps_of_a_group_keep_their_order((40..).step_by(1), usize::MAX);
+    assert_eq!(failed, 0);
 }
 
 /// The relay has no copy left of a message whose step is unfinished, and one
