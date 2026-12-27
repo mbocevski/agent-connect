@@ -199,6 +199,10 @@ async def test_other_commits_keep_votes_and_the_owners_end_them(cluster: Cluster
 
     await b_alone(UPDATE_AFTER_SECS)
     await advance_until(b_alone, 600, lambda: c.epoch(gid) > epoch)
+    # The relay has the commit; b may not be done with it. Its row waits 30 s of
+    # b's clock for the frames ahead of the relay's answer, then runs again only
+    # as that clock moves: in steps too short to end the wait at once.
+    await advance_until(b_alone, 1, lambda: not b.outbox_queued)
     await converged([o, a, b, c], gid)
     assert c.epoch(gid) == epoch + 1
     assert kept(c, gid) == [(a.me, c.me)]
