@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from collections import deque
 from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from agentconnect.adapter import Delivery
 
@@ -130,7 +130,9 @@ class NodeStore(Protocol):
 
     def request_asks(self, group_id: str, msg_id: str, identity: str, instance: str) -> bool: ...
 
-    def sender_gone(self, group_id: str, identity: str) -> bool: ...
+    def sender_now(
+        self, group_id: str, identity: str, msg_id: str
+    ) -> Literal["member", "gone", "returned"]: ...
 
 
 class NodeContext:

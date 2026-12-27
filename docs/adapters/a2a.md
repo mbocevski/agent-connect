@@ -501,6 +501,10 @@ answer, and then the connection is closed. The rest is dropped if:
   member had left behind. Its time before the member went doesn't count, and
   after a restart the 60 seconds begin again.
 
+This goes for what it had sent before it went, also if the member is back by
+the time the message comes up. What it sends after its return counts as any
+member's.
+
 The same goes for all messages of a group that this agent left or was removed
 from, as if everybody in it had gone: what it had received before may still
 reach the agent, though no answer can go out. The rest is dropped if a message
