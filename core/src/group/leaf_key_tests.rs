@@ -85,6 +85,13 @@ impl World {
         w
     }
 
+    /// Member 0 adds `label`, another instance of the identity of `of`.
+    pub fn add_instance(&mut self, of: &str, label: &str) -> CommitOut {
+        let clock = Arc::new(FakeClock::default());
+        let store = SqliteStore::open_in_memory().unwrap();
+        self.join(open(&identity(of), label, store, &clock))
+    }
+
     /// [`World::of`] with the store of the last member in the file `path`.
     pub fn with_file(labels: &[&str], path: &Path, db: &DbKey) -> Self {
         let clock = Arc::new(FakeClock::default());

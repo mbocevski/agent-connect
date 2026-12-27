@@ -1263,3 +1263,72 @@ fn an_old_copy_cant_ask_nor_open_the_welcome() {
     back(&mut w, 2, &welcome, "k");
     w.all_heard();
 }
+
+/// The next Welcome opens after a refused one and a restart, with the leaf
+/// key and the request that the store kept.
+#[test]
+fn a_refused_welcome_and_a_restart_leave_the_way_back() {
+    use super::super::leaf_key_tests::{World, opened};
+    use crate::provider::DbKey;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("own.db");
+    let db = DbKey::generate(&Rng::for_test("refused-welcome-db")).unwrap();
+    let mut w = World::with_file(&["again-0", "again-1", "again-2"], &path, &db);
+    for i in 0..3 {
+        super::super::resync_commit_tests::list(&mut w, i);
+    }
+    w.all_heard();
+    fall_behind(&mut w, 2);
+    let asked = ask(&mut w, 2);
+    let welcome = answered(&mut w, 1, 2, &asked);
+    let mut flipped = welcome.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    let before = state(&w, 2);
+    assert_eq!(join(&w, 2, &flipped, "k").unwrap_err(), Error::WelcomeAuth);
+
+    let gid = w.gs[2].group_id().to_vec();
+    let clock = Arc::new(crate::clock::FakeClock::default());
+    // The file is closed before it is opened again.
+    let elsewhere = dir.path().join("elsewhere.db");
+    w.cs[2] = opened("again-2", &elsewhere, &db, &clock);
+    w.cs[2] = opened("again-2", &path, &db, &clock);
+    w.cs[2].list_resync_for_testing();
+    w.gs[2] = w.cs[2].load_group(&gid).unwrap().unwrap();
+    assert_eq!(state(&w, 2), before);
+    back(&mut w, 2, &welcome, "k2");
+    w.all_heard();
+}
+
+/// Its own return is no commit of the owner's: the round, and with it the
+/// votes, stay as they were.
+#[test]
+fn an_owner_comes_back_while_succession_is_set() {
+    let mut w = group_of("succession", 3);
+    let policy = w.gs[0].policy().unwrap();
+    let on = GroupPolicy {
+        succession: Some(crate::policy::Succession { quorum: 1 }),
+        succession_round: policy.succession_round + 1,
+        admins: vec![identity(&w, 1)],
+        ..policy
+    };
+    let out = w.gs[0].set_policy(&w.cs[0], &on).unwrap();
+    w.accept(0, &out);
+    w.all_heard();
+    // By the admin, and by a plain member.
+    for (by, key) in [(1, "k1"), (2, "k2")] {
+        fall_behind(&mut w, 0);
+        let_in(&mut w, 0, by, key);
+        for g in &w.gs {
+            assert_eq!(g.policy().unwrap(), on);
+        }
+        w.all_heard();
+        confirm(&mut w, 0);
+    }
+    // It is the owner still.
+    let out = w.update(0);
+    w.accept(0, &out);
+    assert_eq!(
+        w.gs[2].policy().unwrap().succession_round,
+        on.succession_round + 1
+    );
+}
