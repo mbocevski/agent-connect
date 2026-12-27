@@ -538,6 +538,13 @@ pub trait Store: Send + Sync + 'static {
         caller: &str,
     ) -> impl Future<Output = StoreResult<CloseDoorOutcome>> + Send;
 
+    /// The operator's blocks with their version, or `None` if the version is
+    /// still `seen`. Only a change to the blocks changes the version.
+    fn blocks(
+        &self,
+        seen: Option<i64>,
+    ) -> impl Future<Output = StoreResult<Option<(i64, crate::blocks::Blocks)>>> + Send;
+
     /// The mailbox that registered a group, if the store knows it.
     fn group_creator(
         &self,

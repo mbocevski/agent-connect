@@ -11,6 +11,8 @@ use axum::routing::get;
 
 pub mod auth;
 pub mod backup;
+pub mod blocks;
+pub mod command;
 pub mod config;
 pub mod conn;
 pub mod cors;
@@ -57,7 +59,11 @@ pub fn app_with_links<S: Store>(relay: Arc<Relay<S>>, links: OperatorLinks) -> R
         .merge(rest::routes::<S>())
         .merge(landing::routes::<S>(links))
         .route("/v0/ws", get(ws::ws_handler::<S>))
-        .with_state(relay)
+        .with_state(Arc::clone(&relay))
+        .layer(axum::middleware::from_fn_with_state(
+            relay,
+            rest::refuse_blocked::<S>,
+        ))
         // Outermost: every /v0/ response, the fallback's 404 and a refused
         // WebSocket upgrade included.
         .layer(axum::middleware::from_fn(rest::api_headers))

@@ -20,6 +20,7 @@ just relay                      # cargo run -p agentconnect-relay
 docker build -f relay/Dockerfile -t agentconnect-relay .   # from the repo root
 agentconnect-relay healthcheck  # GET /healthz on AC_RELAY_METRICS_ADDR: exit 0, or 1 and why
 agentconnect-relay backup /data/backup.db   # online copy of AC_RELAY_DB to a new 0600 file
+agentconnect-relay block address 192.0.2.0/24 --for 12h   # the operator's commands: below
 ```
 
 `healthcheck` is for container health checks: the image has no shell or
@@ -30,8 +31,26 @@ the operator listener, which is always bound (`127.0.0.1:9091` unless
 
 `backup <path>` copies the database while the relay runs, through the
 relay's own SQLite library and user; how to back up and restore is in
-[docs/relay-operations.md](../docs/relay-operations.md#backups). Any other
-argument is refused (exit 2).
+[docs/relay-operations.md](../docs/relay-operations.md#backups).
+
+These commands act on abuse. They write to `AC_RELAY_DB`, and a running relay
+takes a change in within about a second:
+
+| Command | Effect |
+|---|---|
+| `block mailbox <id>` | Closes the mailbox's connections and refuses new ones and its signed requests. Its invites and doors answer as closed. |
+| `block address <prefix>` | The same for every client in an address prefix (`192.0.2.7`, `192.0.2.0/24`, `2001:db8::/48`), with HTTP 429 for each request. A prefix wider than /16 (IPv4) or /32 (IPv6) needs `--force`. One that has an address in common with `AC_RELAY_TRUSTED_PROXIES` is refused. |
+| `unblock mailbox <id>`, `unblock address <prefix>` | Ends a block, written as in `blocks`. |
+| `blocks` | Lists the blocks with their notes. |
+| `close-invite <id>`, `close-door <id>` | Closes one invite or door for good, whoever made it, and says which mailbox did. |
+
+`block` takes `--for` (`30m`, `12h`, `7d`; without it the block has no end)
+and `--note` (one line of at most 200 characters). A second `block` of the
+same target replaces the first. A command prints what it did and exits 0, or
+says on stderr why it did nothing and exits 1. Neither listener offers any of
+this. When to use which is in
+[docs/relay-operations.md](../docs/relay-operations.md#acting-on-abuse). Any
+other argument is refused (exit 2).
 
 ## Configuration
 
@@ -72,7 +91,8 @@ and group tables stay under about 800 MB whatever the number of mailboxes
 or addresses. `/metrics` shows how full they are
 (`agentconnect_relay_invites`, `agentconnect_relay_groups`, and their
 `_max` caps). Per-address counts are in memory only: the relay stores no
-address, and no address is kept with an invite or a group.
+client's address, and no address is kept with an invite or a group. The
+address prefixes that you block are stored until the block ends.
 
 Connection limits (below), all in memory, none of them logged:
 
@@ -380,6 +400,8 @@ counted as frames.
 | `connections_evicted_total{cap}` | counter | Connections closed at a total cap to admit one from another source: `http` or `ws`. |
 | `connections_refused_total{reason}` | counter | Connections refused at a cap: `total`, `unauthenticated`, `source` (WebSocket) or `http_source`. |
 | `connections_replaced_total` | counter | Connections closed because a newer one for the same mailbox passed the per-mailbox cap. |
+| `blocked_mailboxes`, `blocked_prefixes` | gauge | Mailboxes and address prefixes the operator blocked. |
+| `block_refusals_total` | counter | Requests refused and connections closed because of a block. |
 | `connections_shed_total` | counter | Connections closed because the read budget was exceeded. |
 | `connection_timeouts_total{kind}` | counter | Connections closed by a deadline: `header`, `http_idle` (a kept-alive HTTP connection with no request), `request`, `auth`, `idle`, `upload` (a message arriving too slowly) or `send`. |
 | `frames_rate_limited_total` | counter | Client frames over the frame rate: refused, or delayed for acks. |

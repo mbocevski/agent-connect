@@ -73,6 +73,7 @@ internal = [
     "relay/src/lib.rs",
     "relay/src/main.rs",
     "relay/src/sqlite.rs",
+    "relay/src/sqlite/operator.rs",
     "relay/src/store.rs",
     "relay/src/timer.rs",
     # daemon: plumbing behind the CLI, the API and the adapters.
@@ -257,6 +258,7 @@ docs = ["SPEC.md"]
 name = "relay-protocol"
 code = [
     "relay/src/auth.rs",
+    "relay/src/blocks.rs",
     "relay/src/config.rs",
     "relay/src/conn.rs",
     "relay/src/cors.rs",
@@ -276,7 +278,7 @@ docs = ["SPEC.md", "relay/README.md"]
 
 [[rule]]
 name = "relay-operations"
-code = ["relay/src/backup.rs"]
+code = ["relay/src/backup.rs", "relay/src/command.rs"]
 docs = ["relay/README.md", "docs/relay-operations.md"]
 
 [[rule]]

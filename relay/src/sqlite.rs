@@ -16,6 +16,8 @@
 //! bytes, then checkpoints and truncates the WAL, so acked ciphertext
 //! doesn't stay readable in the files.
 
+mod operator;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
@@ -25,6 +27,7 @@ use sqlx::sqlite::{
 };
 use sqlx::{Row, SqlitePool};
 
+use crate::blocks::Blocks;
 use crate::proto::{Kind, Lost, ServerFrame};
 use crate::store::{
     CloseDoorOutcome, ConsumeOutcome, CreateDoorOutcome, CreateGroupOutcome, CreateInviteOutcome,
@@ -1175,6 +1178,10 @@ fn door_from_row(r: &sqlx::sqlite::SqliteRow) -> StoreResult<DoorRecord> {
 }
 
 impl Store for SqliteStore {
+    async fn blocks(&self, seen: Option<i64>) -> StoreResult<Option<(i64, Blocks)>> {
+        self.read_blocks(seen).await
+    }
+
     async fn create_door(
         &self,
         door: &DoorRecord,
@@ -1708,6 +1715,7 @@ impl Store for SqliteStore {
             .execute(&self.pool)
             .await?
             .rows_affected();
+        self.purge_blocks(now_ms / 1000).await?;
         let welcomes_due = sqlx::query("DELETE FROM welcome_due WHERE expires_at <= ?")
             .bind(now)
             .execute(&self.pool)
