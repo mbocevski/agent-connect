@@ -1069,6 +1069,10 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::groups::PolicyHost
         Ok(ids)
     }
 
+    fn only_in_browsers(&self, group_id: &str, identity: &str) -> Result<bool, GroupError> {
+        self.core(group_id, |_, g| g.only_in_browsers(identity))
+    }
+
     /// Not a build's: only a route checks a change before it queues it.
     fn check_policy_change(
         &self,

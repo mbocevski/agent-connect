@@ -1,0 +1,27 @@
+{
+  "cases": [
+    {
+      "browser": false,
+      "capabilities": "AgABAgBPCPCh8KLwo_CmAAIAAQ",
+      "name": "native"
+    },
+    {
+      "browser": true,
+      "capabilities": "AgABAgBPCvCh8KLwo_Cm8KcAAgAB",
+      "name": "in a browser"
+    },
+    {
+      "browser": false,
+      "capabilities": "AgABAgBPCvCh8KLwo_Cm8P8AAgAB",
+      "name": "native, with an unknown entry"
+    },
+    {
+      "browser": true,
+      "capabilities": "AgABAgBPDvCh8KLwo_Cm8P7wp_D_AAIAAQ",
+      "name": "in a browser, with unknown entries around it"
+    }
+  ],
+  "description": "What a leaf's capabilities list, SPEC section 3.2: `capabilities` is the MLS Capabilities struct (RFC 9420 section 7.2, base64url) and `browser` whether its extensions name ac_browser (0xF0A7): the instance runs in a browser. An entry a reader doesn't know changes nothing.",
+  "generator": "core/src/vectors.rs (just vectors)",
+  "seed": "74f40e5ee6d5e38de001b6bf0606c4e6e1a354d9859dd46231c924e63dbaba2a"
+}

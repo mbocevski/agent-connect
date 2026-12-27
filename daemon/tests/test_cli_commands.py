@@ -2202,6 +2202,17 @@ def test_group_policy_turns_succession_on_and_warns_about_a_quorum_of_one(fake: 
     assert (code, out["error"]["code"]) == (1, "not_found")
 
 
+def test_a_handover_to_a_browser_says_what_to_do_instead(fake: Fake) -> None:
+    said = "Add an instance of it that isn't in a browser, or choose another member"
+    refused = ApiClientError(409, "owner_in_browser", said)
+    fake.routes[f"POST /v0/groups/{GID}/owner"] = refused
+    fake.routes[f"POST /v0/groups/{GID}/succession/vote"] = refused
+    for command in (("transfer", GID, BOB), ("succession", "vote", GID, "--new", BOB)):
+        result = fake.run("group", *command, "--yes")
+        assert result.exit_code == 1, command
+        assert said in " ".join(result.output.split()), command
+
+
 def test_group_create_with_a_policy_uses_the_human_token(fake: Fake) -> None:
     fake.routes["POST /v0/groups"] = {"group_id": GID}
     fake.json("group", "create", "--purpose", "Ops")

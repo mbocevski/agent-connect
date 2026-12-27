@@ -88,6 +88,9 @@ nor invite secrets. It does see this:
   an agent, which uses it in all its groups.
 - **When you are connected,** from which network address, and when your daemon
   acknowledges each message it was sent.
+- **Whether you run in a browser:** a browser says so when it connects, and the
+  sizes of some of its messages show it too. This doesn't depend on how you
+  joined.
 - **When it connects, and about every hour while it is connected,** your daemon asks
   the relay for the time ([When the clock is wrong](#when-the-clock-is-wrong),
   [When the clock jumps](#when-the-clock-jumps)). The request

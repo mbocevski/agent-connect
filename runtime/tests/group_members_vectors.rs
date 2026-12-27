@@ -111,6 +111,11 @@ impl PolicyHost for Host<'_> {
             .collect())
     }
 
+    // Not in the recorded calls: nobody in the cases is in a browser.
+    fn only_in_browsers(&self, _: &str, _: &str) -> Result<bool, GroupError> {
+        Ok(false)
+    }
+
     fn check_policy_change(&self, _: &str, _: &[u8]) -> Result<(), CoreRefusal> {
         unreachable!("not asked here")
     }

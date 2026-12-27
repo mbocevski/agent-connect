@@ -2558,3 +2558,85 @@ fn without_succession_an_owner_commit_is_unchanged() {
         Err(Error::NotPermitted(_))
     ));
 }
+
+/// A client that says it runs in a browser.
+fn browser(label: &str, clock: &Arc<FakeClock>) -> C {
+    client(label, clock).in_a_browser()
+}
+
+/// Every member that is in the group says the same of member `who`.
+fn only_in_browsers(m: &Members, who: usize) -> bool {
+    let id = m.id(who);
+    let mut said =
+        m.gs.iter()
+            .filter(|g| g.is_active())
+            .map(|g| g.only_in_browsers(&id).unwrap());
+    let first = said.next().unwrap();
+    assert!(said.all(|s| s == first));
+    first
+}
+
+#[test]
+fn every_member_knows_who_is_in_a_browser() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = Members::new(client("web-o", &clock), None);
+    m.join(0, browser("web-b", &clock));
+    // One of 0.2.0 takes it and says nothing itself; one that joins later
+    // knows, too.
+    m.join(0, old_client("web-old", &clock));
+    m.join(0, client("web-late", &clock));
+    let of = |m: &Members| (0..4).map(|i| only_in_browsers(m, i)).collect::<Vec<_>>();
+    assert_eq!(of(&m), [false, true, false, false]);
+    // A new key keeps it.
+    for i in 0..4 {
+        update(&mut m, i);
+    }
+    assert_eq!(of(&m), [false, true, false, false]);
+    assert!(!m.gs[0].only_in_browsers(&identity("web-x").id()).unwrap());
+}
+
+#[test]
+fn an_identity_with_a_native_instance_isnt_only_in_browsers() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = Members::new(client("mix-o", &clock), None);
+    m.join(0, browser("mix-b", &clock));
+    assert!(only_in_browsers(&m, 1));
+    m.join(1, instance_of(&identity("mix-b"), "mix-b2", &clock));
+    assert!(!only_in_browsers(&m, 1));
+    let native = m.gs[2].own_leaf_index();
+    let out = m.gs[1].remove_instances(&m.cs[1], &[native]).unwrap();
+    m.apply(1, &out);
+    assert!(only_in_browsers(&m, 1), "the native one left");
+}
+
+/// What a member says of itself is no rule: a group whose members judged a
+/// commit by it would split.
+#[test]
+fn no_commit_is_refused_for_a_browser() {
+    let clock = Arc::new(FakeClock::default());
+    let mut m = Members::new(client("any-o", &clock), None);
+    m.join(0, browser("any-b", &clock));
+    m.join(0, client("any-m", &clock));
+    let policy = GroupPolicy {
+        owner: m.id(1),
+        ..m.policy()
+    };
+    m.set_policy(0, &policy);
+    assert_eq!(m.gs[2].policy().unwrap().owner, m.id(1));
+    // Nor for a leaf that no longer says it, though every leaf had.
+    let mut m = Members::new(browser("drop-o", &clock), None);
+    m.join(0, browser("drop-b", &clock));
+    m.cs[1].capabilities = capabilities();
+    update(&mut m, 1);
+    assert_eq!(
+        [only_in_browsers(&m, 0), only_in_browsers(&m, 1)],
+        [true, false]
+    );
+
+    let label = "succ-browser";
+    let mut m = succession_group(label, &clock);
+    m.cs[3].capabilities = capabilities_in_a_browser();
+    update(&mut m, 3);
+    assert!(only_in_browsers(&m, 3));
+    succeed(&mut m, label);
+}

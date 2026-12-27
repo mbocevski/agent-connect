@@ -40,7 +40,7 @@ use crate::emit::{Scope, Step};
 use crate::envelope;
 use crate::forkwatch::{self, ForkHost};
 use crate::freshness;
-use crate::groups::{self, GroupError};
+use crate::groups::{self, GroupError, PolicyHost};
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::introductions::Sender;
 use crate::journal;
@@ -437,7 +437,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
             if added {
                 self.t.node.wake_groups(); // it names them when their time is up
             }
-            Ok(())
+            self.owner_in_browser(&event["epoch"])
         }))
     }
 
@@ -523,6 +523,56 @@ impl<T: Transport + 'static, M: Timer + 'static> Applying<'_, '_, T, M> {
         };
         host.settled(answer)
             .map_err(|e| host.failure(self.group_id, e))
+    }
+
+    /// A browser member that owns the group with no instance elsewhere tells
+    /// its application, whose calls are the agent's, that nobody can act as
+    /// the owner, and what helps: once for each time it comes to that. The
+    /// others refuse to make it so (`groups::owner_in_browser`), but an older
+    /// version doesn't ask, and a native instance may leave.
+    fn owner_in_browser(&self, epoch: &Value) -> Result<(), Failure> {
+        if self.t.node.may_own {
+            return Ok(());
+        }
+        // Whether it is so, and then whether the policy has succession on.
+        let mut stuck = None;
+        self.groups(|host| {
+            Some((|| {
+                let policy = host.policy(self.group_id)?;
+                let me = self.t.node.me();
+                if policy.get("owner") == Some(&Json::String(me.clone()))
+                    && host.only_in_browsers(self.group_id, &me)?
+                {
+                    let on = policy.get("succession").is_some_and(|s| *s != Json::Null);
+                    stuck = Some(on);
+                }
+                Ok(())
+            })())
+        })?;
+        let key = format!("owner-in-browser/{}", self.group_id);
+        let told = self.t.stored(|tx| kv::get(tx, &key))?.is_some();
+        let Some(succession) = stuck else {
+            if told {
+                self.t.stored(|tx| kv::delete(tx, &key))?;
+            }
+            return Ok(());
+        };
+        if told {
+            return Ok(());
+        }
+        self.t.stored(|tx| kv::set(tx, &key, "told"))?;
+        let warning = if succession {
+            groups::OWNER_IN_BROWSER_SUCCESSION
+        } else {
+            groups::OWNER_IN_BROWSER
+        };
+        let data = Json::Object(vec![
+            ("epoch".into(), Json::from(epoch)),
+            ("succession".into(), Json::Bool(succession)),
+            ("warning".into(), Json::String(warning.into())),
+        ]);
+        self.t
+            .emit(Some(self.group_id), "owner_in_browser", None, &data)
     }
 
     /// Whether this message's journal entry was written by a daemon from
@@ -1445,6 +1495,58 @@ mod tests {
             );
             assert_eq!(inbox(&node), before, "{name}");
         }
+    }
+
+    /// A browser member that owns the group and has no instance elsewhere
+    /// tells its application, whose calls are the agent's: once when it comes
+    /// to that, and again only after a native instance was there meanwhile.
+    /// A native node tells nothing.
+    #[tokio::test]
+    async fn an_owner_only_in_browsers_tells_its_application_once() {
+        use crate::node::test_support::{core_in_a_browser, join_core, leave_core};
+
+        let (_dir, mut node, group) = node();
+        let mut epoch = 0;
+        let mut commit = |node: &Native| {
+            epoch += 1;
+            let commit = json!({
+                "type": "commit", "epoch": epoch, "committer": peer(), "added": [],
+                "removed": [], "left": [], "routing": {"add": [], "remove": []},
+                "policy_changed": false,
+            });
+            node.apply("receive", &env(&group, &format!("c-{epoch}")), false, |a| {
+                a.record("done", None, None).unwrap();
+                let applied = run_to_end(a.after_commit(&commit, false));
+                Some(applied.unwrap().map(|()| "done".to_owned()))
+            })
+            .unwrap();
+            query(
+                node,
+                "SELECT data FROM events WHERE type = 'owner_in_browser' ORDER BY rowid",
+            )
+        };
+        assert_eq!(commit(&node).len(), 0, "a native owner");
+        node.may_own = false;
+        core_in_a_browser(&node, &group);
+        let told = commit(&node);
+        let [row] = told.as_slice() else {
+            panic!("{told:?}")
+        };
+        let SqlValue::Text(text) = &row[0] else {
+            panic!("{row:?}")
+        };
+        let data: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(data["succession"], false);
+        let warning = data["warning"].as_str().unwrap();
+        assert!(warning.contains("isn't in a browser"), "{warning}");
+        assert!(!crate::emit::human_only("owner_in_browser"));
+        assert_eq!(commit(&node).len(), 1, "told once");
+        // An instance elsewhere can act; when it leaves, it is told again.
+        let me = &node.identity;
+        let native = join_core(&node, &group, me, "owner-in-browser-native", false);
+        assert_eq!(commit(&node).len(), 1, "a native instance is there");
+        leave_core(&node, &group, &native);
+        assert_eq!(commit(&node).len(), 2, "the native instance left");
     }
 
     /// A group a rule made for a knock closes on the node when the removal

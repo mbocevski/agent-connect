@@ -701,12 +701,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // The client gets its own copy of the instance, from its secret, as
         // the Python's `open_core_client` makes it.
         let own = Instance::from_secret_bytes(&instance.to_secret_bytes()?)?;
-        let client = Client::new(
+        let mut client = Client::new(
             mls,
             rng(options.testing, "client")?,
             own,
             Arc::clone(&clock),
         )?;
+        if !may_own {
+            // So the others hand it no group (ADR-011 §7).
+            client = client.in_a_browser();
+        }
         let instance = Arc::new(instance);
         let backoff_rng = match options.backoff_rng {
             Some(r) => r,

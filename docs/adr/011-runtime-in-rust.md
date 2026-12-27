@@ -443,6 +443,15 @@ browser host:
     claim it is. So this is a rule for honest software, not a protocol
     guarantee: `sdk/web` refuses to take ownership, and native clients
     don't hand ownership to an instance that declares itself a browser.
+  - **How an instance declares it:** its leaf lists `ac_browser` (SPEC §3.2),
+    from the moment its client is made. A transfer, a succession vote and a
+    succession commit are refused (`owner_in_browser`) for a member with no
+    other instance in the group. No member refuses such a commit when it
+    receives it: older versions don't know the entry, and the group would
+    split. So a browser member can still come to own a group, through an older
+    version or because its native instance left. It then tells its
+    application (the event `owner_in_browser`), with what helps: an
+    instance elsewhere, or a succession if the policy has one.
   - **Admins are a different case.** An admin in a browser can, if its
     origin is compromised, add a device of the attacker's, which keeps
     reading after the browser member is removed. Unlike a compromised

@@ -466,6 +466,10 @@ impl<T: Transport + 'static, M: Timer + 'static> PolicyHost for GroupsHost<'_, '
         Ok(ids)
     }
 
+    fn only_in_browsers(&self, group_id: &str, identity: &str) -> Result<bool, GroupError> {
+        self.with_group(group_id, |g, _| g.only_in_browsers(identity))
+    }
+
     fn check_policy_change(&self, group_id: &str, policy: &[u8]) -> Result<(), CoreRefusal> {
         let refusal = |e: agentconnect_core::Error| CoreRefusal {
             kind: e.kind().as_str().to_owned(),

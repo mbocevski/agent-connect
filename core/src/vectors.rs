@@ -3318,6 +3318,56 @@ fn sealed_vote_vectors() {
     check_or_write(name, &out);
 }
 
+/// `leaf-capabilities.json` (SPEC §3.2): what a leaf lists, natively and in a
+/// browser, and which leaves say that their instance runs in one.
+#[test]
+fn leaf_capability_vectors() {
+    use openmls::prelude::tls_codec::Serialize as _;
+    use openmls::prelude::{Capabilities, ExtensionType};
+
+    use crate::mls::{EXT_BROWSER, capabilities, capabilities_in_a_browser, names};
+
+    let name = "leaf-capabilities.json";
+    let (seed, _) = vector_rng(name);
+    // `list` with the types of `more` after it, as a later version might.
+    let with = |list: &Capabilities, more: &[u16]| {
+        let more = more.iter().copied().map(ExtensionType::Unknown);
+        Capabilities::builder()
+            .versions(list.versions().to_vec())
+            .ciphersuites(
+                list.ciphersuites()
+                    .iter()
+                    .map(|c| (*c).try_into().unwrap())
+                    .collect(),
+            )
+            .extensions(list.extensions().iter().copied().chain(more).collect())
+            .proposals(list.proposals().to_vec())
+            .credentials(list.credentials().to_vec())
+            .build()
+    };
+    let native = capabilities();
+    let mut out = header(
+        "What a leaf's capabilities list, SPEC section 3.2: `capabilities` is the MLS Capabilities struct (RFC 9420 section 7.2, base64url) and `browser` whether its extensions name ac_browser (0xF0A7): the instance runs in a browser. An entry a reader doesn't know changes nothing.",
+        &seed,
+    );
+    out["cases"] = [
+        ("native", native.clone()),
+        ("in a browser", capabilities_in_a_browser()),
+        ("native, with an unknown entry", with(&native, &[0xF0FF])),
+        (
+            "in a browser, with unknown entries around it",
+            with(&native, &[0xF0FE, EXT_BROWSER, 0xF0FF]),
+        ),
+    ]
+    .into_iter()
+    .map(|(case, list)| {
+        let bytes = list.tls_serialize_detached().unwrap();
+        json!({"name": case, "capabilities": b64(&bytes), "browser": names(&list, EXT_BROWSER)})
+    })
+    .collect();
+    check_or_write(name, &out);
+}
+
 /// `sealed-join-requests.json`: the join request as a link with `j=1` asks for
 /// it, and the links that do. The seal doesn't depend on what the KeyPackage
 /// is, so placeholder bytes stand for it.
