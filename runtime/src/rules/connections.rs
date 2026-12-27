@@ -827,27 +827,44 @@ pub fn next_end(h: &dyn ConnectionsHost) -> Result<Option<i64>, StorageError> {
 ///
 /// The store's.
 pub fn end_due(h: &dyn ConnectionsHost) -> Result<(), StorageError> {
-    let now = h.now();
-    for c in in_tx(h, |tx| store::open_autos(tx))? {
-        let ends = in_tx(h, |tx| ends_at(h, tx, &c))?;
-        if ends.is_none_or(|e| now < e) || c.ending.is_some() {
-            continue; // one ending already has its removal queued
-        }
-        let member = in_tx(h, |tx| {
-            Ok(h.members(tx, &c.group_id)?
-                .iter()
-                .any(|m| m.identity == c.identity))
-        })?;
-        if member {
-            h.transaction(&mut |tx| end_now(h, tx, &c, "lifetime", false))?;
-        } else if c.via == "knock" {
-            // Not added yet: the approval is withdrawn, its group goes.
-            h.transaction(&mut |tx| h.add_failed(tx, &c.request_id, "lifetime"))?;
-        } else {
-            h.transaction(&mut |tx| withdraw_join(h, tx, &c.group_id, &c.identity, &c.request_id))?;
-        }
+    for c in open(h)? {
+        end_if_due(h, &c)?;
     }
     Ok(())
+}
+
+/// The connections that haven't ended.
+///
+/// # Errors
+///
+/// The store's.
+pub fn open(h: &dyn ConnectionsHost) -> Result<Vec<AutoConnection>, StorageError> {
+    in_tx(h, |tx| store::open_autos(tx))
+}
+
+/// [`end_due`] for one connection, as it is in the store now.
+///
+/// # Errors
+///
+/// The store's.
+pub fn end_if_due(h: &dyn ConnectionsHost, c: &AutoConnection) -> Result<(), StorageError> {
+    let ends = in_tx(h, |tx| ends_at(h, tx, c))?;
+    if ends.is_none_or(|e| h.now() < e) || c.ending.is_some() {
+        return Ok(()); // one ending already has its removal queued
+    }
+    let member = in_tx(h, |tx| {
+        Ok(h.members(tx, &c.group_id)?
+            .iter()
+            .any(|m| m.identity == c.identity))
+    })?;
+    if member {
+        h.transaction(&mut |tx| end_now(h, tx, c, "lifetime", false))
+    } else if c.via == "knock" {
+        // Not added yet: the approval is withdrawn, its group goes.
+        h.transaction(&mut |tx| h.add_failed(tx, &c.request_id, "lifetime"))
+    } else {
+        h.transaction(&mut |tx| withdraw_join(h, tx, &c.group_id, &c.identity, &c.request_id))
+    }
 }
 
 /// The connections rules made, live or ended within the audit retention,
