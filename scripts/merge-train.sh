@@ -65,8 +65,11 @@
 #   2. a train branch, train/<name>, is built in a temporary worktree: main plus
 #      one signed commit per PR, the squash of that head, which records the PR
 #      and the head (`Train-PR`, `Train-Head`);
-#   3. it is pushed, and CI runs every job on it (ci.yml, pushes to train/**);
-#   4. when that run is green, each PR is merged in order with
+#   3. it is pushed, and CI runs every job on it (ci.yml, pushes to train/**).
+#      A train that changes what the browser member is built from
+#      (browser_paths below) also has browser-tests started on it, which ci.yml
+#      leaves out;
+#   4. when that run is green, and the browser tests where they were started, each PR is merged in order with
 #      `just merge <pr> <train-branch>`, which refuses unless what GitHub will
 #      squash is the tree the train branch has for that PR, on the main the
 #      batch expects (scripts/merge.sh). So main moving, by anyone else's merge,
@@ -158,6 +161,23 @@ remove_temp_worktree() {
 # The train branch of the batch under way, once pushed, and its worktree.
 train_branch=""
 train_worktree=""
+# Whether the train branch's browser tests are still to be judged.
+browser_due=0
+# Cancels the browser tests of a train that ends without their answer: nothing
+# waits for them any more.
+cancel_browser_tests() {
+    [[ "$browser_due" == 1 ]] || return 0
+    browser_due=0
+    local run status="" conclusion="" id=""
+    if run="$(browser_tests_run)" && [[ -n "$run" ]]; then
+        { IFS= read -r status; IFS= read -r conclusion; IFS= read -r id; } <<<"$run" || true
+    fi
+    [[ "$status" != "completed" ]] || return 0
+    if [[ -z "$id" ]] || ! gh run cancel "$id" >/dev/null 2>&1; then
+        echo "merge-train: couldn't cancel the browser tests of $train_branch; cancel their run by hand" >&2
+    fi
+}
+
 # Deletes the train branch on GitHub and the worktree it was built in. Through
 # the API: nothing is pushed, so no hook has anything to check.
 remove_train() {
@@ -165,6 +185,7 @@ remove_train() {
         git worktree remove --force "$train_worktree" >/dev/null 2>&1 || true
         train_worktree=""
     fi
+    cancel_browser_tests
     if [[ -n "$train_branch" ]]; then
         gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$train_branch" >/dev/null 2>&1 \
             || echo "merge-train: couldn't delete $train_branch; delete it by hand" >&2
@@ -928,6 +949,99 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
     fi
     train_branch="$name"
     echo "batch $name ${train_tip:0:12} built on ${start:0:12}:${built// / #}"
+    start_browser_tests "$start"
+}
+
+# What the browser member is built from, and its tests. A train that changes
+# any of it also needs browser-tests, which ci.yml leaves out: a pull request
+# runs them only when the set itself changes, and the tree that lands may
+# differ from what each pull request had.
+browser_paths=(runtime-wasm runtime core relay harness/src harness/browser
+    scripts/browser-tests.sh Cargo.lock rust-toolchain.toml)
+
+# Starts browser-tests on the train branch when what it changes on $1, its
+# start, calls for them.
+start_browser_tests() {
+    local status=0
+    browser_due=0
+    git diff --quiet "$1" "$train_tip" -- "${browser_paths[@]}" >"$log" 2>&1 || status=$?
+    [[ "$status" != 0 ]] || return 0
+    [[ "$status" == 1 ]] || { show_log; stop_batch "couldn't tell what $train_branch changes"; }
+    if ! gh workflow run browser-tests.yml --ref "$train_branch" >"$log" 2>&1 </dev/null; then
+        show_log
+        stop_batch "couldn't start browser-tests on $train_branch"
+    fi
+    browser_due=1
+    echo "batch $train_branch: it changes what the browser member is built from; started browser-tests on it"
+}
+
+# The newest browser-tests run started for the train tip, one field a line:
+# status, conclusion, id, attempt, url. Nothing while there is none.
+browser_tests_run() {
+    local runs
+    runs="$(gh run list --workflow browser-tests.yml --branch "$train_branch" --limit 20 \
+        --json databaseId,attempt,status,conclusion,event,headSha,url 2>/dev/null)" || return 1
+    jq -r --arg sha "$train_tip" '[.[] | select(.event == "workflow_dispatch" and .headSha == $sha)]
+        | if length == 0 then empty else max_by(.databaseId)
+        | .status, (.conclusion // ""), .databaseId, (.attempt // 1), .url end' <<<"$runs" 2>/dev/null
+}
+
+# Waits for the train's browser tests, if it has them due. Succeeds when they
+# passed or weren't due, fails when they didn't (train_run is then their URL);
+# stops on a timeout. A job that never got a runner is run again, as for ci.
+wait_for_browser_tests() {
+    [[ "$browser_due" == 1 ]] || return 0
+    local start="$SECONDS" run status conclusion id attempt url jobs verdict
+    local reruns=0 asked="" said_at=""
+    while :; do
+        status="" conclusion="" id="" attempt="" url=""
+        if run="$(browser_tests_run)" && [[ -n "$run" ]]; then
+            {
+                IFS= read -r status
+                IFS= read -r conclusion
+                IFS= read -r id
+                IFS= read -r attempt
+                IFS= read -r url
+            } <<<"$run" || true
+        fi
+        if [[ "$status" == "completed" && "$conclusion" == "success" ]]; then
+            browser_due=0
+            echo "batch $train_branch browser-tests: green ($url)"
+            return 0
+        fi
+        if [[ "$status" == "completed" && "$asked " != *" $attempt "* ]]; then
+            verdict=""
+            if jobs="$(gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" 2>/dev/null)"; then
+                verdict="$(jq -r --argjson gate '[]' "$run_verdict" <<<"$jobs" 2>/dev/null || true)"
+            fi
+            case "$verdict" in
+                ran)
+                    browser_due=0
+                    train_run="$url"
+                    echo "batch $train_branch browser-tests: failed ($url)"
+                    return 1
+                    ;;
+                unstarted)
+                    ((reruns < max_reruns)) || stop_batch "browser-tests of $train_branch still got no runner after $max_reruns re-runs ($url); the batch was not judged"
+                    if ! gh run rerun "$id" --failed >"$log" 2>&1 </dev/null; then
+                        show_log
+                        stop_batch "couldn't re-run run $id, the browser tests of $train_branch, which never got a runner"
+                    fi
+                    reruns=$((reruns + 1))
+                    asked+=" $attempt"
+                    echo "batch $train_branch browser-tests: never got a runner; re-ran run $id ($reruns of $max_reruns)"
+                    ;;
+            esac
+        fi
+        if [[ -z "$said_at" ]] || ((SECONDS - said_at >= progress_secs)); then
+            echo "batch $train_branch browser-tests: waiting for ${url:-a run to start}"
+            said_at="$SECONDS"
+        fi
+        if ((SECONDS - start >= timeout_secs)); then
+            stop_batch "timed out after ${timeout_secs}s waiting for browser-tests on $train_branch"
+        fi
+        sleep "$poll_secs"
+    done
 }
 
 # What a run in progress is waiting for, from its jobs and the time ($now, in
@@ -1087,7 +1201,7 @@ try_batch() {
         return 0
     fi
     name="$train_branch"
-    if ! wait_for_train; then
+    if ! wait_for_train || ! wait_for_browser_tests; then
         echo "batch $name checks: failed ($train_run)"
         remove_train
         return 1

@@ -185,6 +185,11 @@ elif args[:3] == ["api", "-X", "DELETE"]:
     ref = args[3].split("/git/refs/", 1)[1]
     log(f"delete {ref}")
     og("update-ref", "-d", f"refs/{ref}")
+elif args[0] == "api" and "/actions/runs/77/jobs" in args[1]:
+    lost = state.get("browser") == "unstarted"
+    print(json.dumps({"jobs": [{
+        "name": "browsers", "conclusion": "cancelled" if lost else "failure",
+        "runner_name": "" if lost else "r1", "steps": [] if lost else [{"name": "test"}]}]}))
 elif args[0] == "api" and "/actions/runs/" in args[1] and args[1].endswith("/jobs?per_page=100"):
     if args[1].split("/actions/runs/", 1)[1].split("/")[0] != str(state.get("run_id", 1)):
         # Not the run GitHub has: as for any run id that doesn't exist.
@@ -219,7 +224,7 @@ elif args[0] == "api" and "/actions/runs/" in args[1] and args[1].endswith("/job
         "red": [job("ci-ok", "failure"), job("rust", "failure")],
         "green": [job("ci-ok", "success"), job(rust, "success"), job(mac, "success")],
     }[state["verdict"]]}))
-elif args[:2] == ["run", "rerun"]:
+elif args[:2] == ["run", "rerun"] and args[2] != "77":
     log("rerun " + " ".join(args[2:]))
     if state.get("rerun") == "refused":
         print("run cannot be rerun", file=sys.stderr)
@@ -241,6 +246,32 @@ elif args[:2] == ["pr", "checks"]:
     log(f"checks {args[2]}")
     print(json.dumps(prs[args[2]].get("checks", [
         {"name": "ci-ok", "bucket": "pass"}, {"name": "CodeQL", "bucket": "pass"}])))
+elif args[:2] == ["workflow", "run"]:
+    log("dispatch " + args[2] + " " + flag("--ref"))
+    if state.get("dispatch") == "refused":
+        print("HTTP 422", file=sys.stderr)
+        sys.exit(1)
+    state.setdefault("dispatched", []).append(flag("--ref"))
+    save()
+elif args[:2] == ["run", "list"] and "browser-tests.yml" in args:
+    name = flag("--branch")
+    if name not in state.get("dispatched", []):
+        print("[]")
+        sys.exit(0)
+    mode = state.get("browser", "green")
+    attempt = state.get("browser_attempt", 1)
+    if mode == "unstarted" and attempt > 1:
+        mode = "green"
+    conclusion = {"green": "success", "red": "failure", "unstarted": "cancelled"}.get(mode, "")
+    log("browser-tests " + (conclusion or "running"))
+    print(json.dumps([{
+        "databaseId": 77, "attempt": attempt, "event": "workflow_dispatch",
+        "status": "completed" if conclusion else "in_progress", "conclusion": conclusion,
+        "headSha": rev("refs/heads/" + name), "url": "https://example.com/runs/browser"}]))
+elif args[:2] == ["run", "rerun"] and args[2] == "77":
+    log("rerun " + " ".join(args[2:]))
+    state["browser_attempt"] = 2
+    save()
 elif args[:2] == ["run", "cancel"]:
     log("cancel " + args[2])
     if state.get("cancel") == "refused":
@@ -2132,3 +2163,107 @@ def test_a_thread_that_opens_during_the_wait_stops_the_batch_before_the_train(
     assert result.returncode == 1
     assert "stopped: #1 is refused" in result.stderr
     _nothing_happened(world)
+
+
+# -- the browser tests of a train --------------------------------------------------
+
+
+def _browser_prs(world: World, *numbers: int) -> None:
+    world.prs(*numbers, files={n: (f"core/src/x{n}.rs", "x\n") for n in numbers})
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "runtime-wasm/src/x.rs",
+        "runtime/src/x.rs",
+        "core/src/x.rs",
+        "harness/browser/tests/x.py",
+        "scripts/browser-tests.sh",
+        "relay/src/x.rs",
+        "harness/src/x.py",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+    ],
+)
+def test_a_batch_that_changes_the_browser_member_waits_for_its_browser_tests(
+    world: World, file: str
+) -> None:
+    world.prs(1, files={1: (file, "x\n")})
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    (name,) = [c.split()[2] for c in world.calls("dispatch browser-tests.yml ")]
+    assert name.startswith("train/")
+    assert "browser-tests: green" in result.stdout
+    assert world.calls().index("browser-tests success") < world.calls().index(
+        f"just merge 1 {name}"
+    )
+
+
+@pytest.mark.parametrize(
+    "file", ["docs/core/x.md", "directory/src/x.rs", "harness/tests/x.py", "runtime-wasm.md"]
+)
+def test_any_other_batch_starts_no_browser_tests(world: World, file: str) -> None:
+    world.prs(1, files={1: (file, "x\n")})
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert world.calls("dispatch ") == []
+    assert world.calls("browser-tests ") == []
+
+
+def test_red_browser_tests_keep_the_pr_from_merging(world: World) -> None:
+    _browser_prs(world, 1)
+    world.update(browser="red")
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "#1 fails CI on top of main: https://example.com/runs/browser" in result.stderr
+    assert world.merged() == []
+    assert world.train_branches() == []
+    assert world.calls("cancel ") == []
+
+
+def test_red_browser_tests_split_the_batch(world: World) -> None:
+    world.prs(1, 2, files={2: ("core/src/x.rs", "x\n")})
+    world.update(browser="red")
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "batch split: #1 | #2" in result.stdout
+    assert world.merged() == ["1"]
+
+
+def test_browser_tests_that_cant_be_started_stop_the_batch(world: World) -> None:
+    _browser_prs(world, 1)
+    world.update(dispatch="refused")
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "couldn't start browser-tests" in result.stderr
+    assert world.merged() == []
+    assert world.train_branches() == []
+
+
+def test_a_red_ci_run_cancels_the_browser_tests_still_running(world: World) -> None:
+    _browser_prs(world, 1)
+    world.update(red=[1], browser="pending")
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert world.calls("cancel ") == ["cancel 77"]
+    assert world.merged() == []
+
+
+def test_browser_tests_that_never_end_time_out_and_are_cancelled(world: World) -> None:
+    _browser_prs(world, 1)
+    world.update(browser="pending")
+    result = world.train("--batch", "1", timeout=3)
+    assert result.returncode == 1
+    assert "waiting for browser-tests on train/" in result.stderr
+    assert world.calls("cancel ") == ["cancel 77"]
+    assert world.merged() == []
+
+
+def test_browser_tests_that_got_no_runner_are_run_again(world: World) -> None:
+    _browser_prs(world, 1)
+    world.update(browser="unstarted")
+    result = world.train("--batch", "1")
+    assert result.returncode == 0, result.stderr
+    assert world.calls("rerun ") == ["rerun 77 --failed"]
+    assert world.merged() == ["1"]
