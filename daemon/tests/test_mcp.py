@@ -31,7 +31,7 @@ from agentconnect.cli import app
 from agentconnect.clock import DEFAULT_FAKE_START, FakeClock
 from agentconnect.config import Config, ConfigError, ConfigSource, config_from_tables
 from agentconnect.isolation import IsolationError
-from agentconnect.keystore import DataDirLock
+from agentconnect.keystore import DataDirLock, SchemaTooNewError
 from agentconnect.mcp import StdioFds, ToolError, claim_stdio, default_data_dir
 from agentconnect.mcp.backend import (
     AttachBackend,
@@ -1636,26 +1636,27 @@ async def test_an_unreadable_data_directory_is_a_clear_error(tmp_path: Path) -> 
     assert e.value.code == "data_dir_not_accessible"
 
 
-async def test_a_database_a_newer_version_migrated_is_a_clear_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """After a downgrade the store refuses the file (runtime/tests/store.rs):
-    the session says so as a tool error, which `agentconnect mcp` prints as
-    one line."""
-    from agentconnect.mcp import session as session_module  # noqa: PLC0415
-
-    async def start(*_a: object, **_k: object) -> None:
-        msg = "the database is at schema version 9, newer than this runtime's 1"
-        raise ac.SchemaTooNewError(msg)
-
-    monkeypatch.setattr(session_module.HostBackend, "start", start)
-    source = ConfigSource({}, tmp_path / "config.toml", root_owned=False, environ={})
-    config = Config(relay_url="wss://relay.invalid", relay_host="", data_dir=tmp_path / "data")
+async def test_a_database_a_newer_version_migrated_is_a_clear_error(tmp_path: Path) -> None:
+    """The real node refuses it, and the session says so as a tool error,
+    which `agentconnect mcp` prints as one line: the file and the advice, once."""
+    tables = {
+        "relay": {"url": "wss://relay.invalid"},
+        "daemon": {"data_dir": str(tmp_path / "data"), "keystore": "file"},
+    }
+    config = config_from_tables(tables, False, tmp_path / "config.toml", {})
+    await Runtime(config).stop()  # makes the databases; it never connects
+    path = config.data_dir / "daemon.sqlite3"
+    db = ac.Database(str(path), (config.data_dir / "keys" / "db_key").read_bytes())
+    ((known,),) = db.query("PRAGMA user_version", [])
+    db.execute_script(f"PRAGMA user_version = {known + 1};")
+    db.close()
+    source = ConfigSource(tables, tmp_path / "config.toml", root_owned=False, environ={})
     with pytest.raises(ToolError) as e:
         await Session(config, FakeClock(), source=source).open()
     assert e.value.code == "schema_too_new"
-    assert "schema version 9" in str(e.value)
-    assert "run the newer version" in str(e.value)
+    assert str(e.value) == str(SchemaTooNewError(path, known + 1, known))
+    assert str(e.value).count("run the newer version") == 1
+    assert "only if the newer version has sent and received nothing" in str(e.value)
 
 
 async def test_a_database_an_older_release_wrote_is_a_clear_error(tmp_path: Path) -> None:

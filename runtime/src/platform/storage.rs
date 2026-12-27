@@ -48,11 +48,12 @@ pub enum StorageError {
     WrongKey,
     /// The file is at a schema version this runtime doesn't know: a newer
     /// build migrated it (a downgrade since). The message tells the human
-    /// what happened and what to do, in the Python store's words.
+    /// what happened and what to do.
     #[error(
         "the database was written by a newer AgentConnect (database schema {found}; this \
-         version knows {known}): run the newer version, or restore the data directory from \
-         before the upgrade"
+         version knows {known}): run the newer version. A copy of the data directory from \
+         before the upgrade can be restored only if the newer version has sent and received \
+         nothing and no group has changed since"
     )]
     UnknownSchema {
         /// The file's version (`PRAGMA user_version`).

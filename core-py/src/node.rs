@@ -169,8 +169,9 @@ fn open_error(py: Python<'_>, e: &NodeError, dir: &Path) -> PyErr {
             let path = dir.join(DAEMON_DB);
             let err = SchemaTooNewError::new_err(format!(
                 "{} was written by a newer AgentConnect (database schema {found}; this version \
-                 knows {known}): run the newer version, or restore the data directory from \
-                 before the upgrade",
+                 knows {known}): run the newer version. A copy of the data directory from \
+                 before the upgrade can be restored only if the newer version has sent and \
+                 received nothing and no group has changed since",
                 path.display()
             ));
             with_attributes(

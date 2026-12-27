@@ -421,7 +421,8 @@ async def test_a_newer_daemon_database_is_refused_untouched(page: Page) -> None:
         "refused": (
             "the database was written by a newer AgentConnect (database schema "
             f"{SCHEMA_VERSION + 1}; this version knows {SCHEMA_VERSION}): run the newer "
-            "version, or restore the data directory from before the upgrade"
+            "version. A copy of the data directory from before the upgrade can be restored only "
+            "if the newer version has sent and received nothing and no group has changed since"
         ),
         "unchanged": True,
     }

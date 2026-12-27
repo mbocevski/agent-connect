@@ -494,8 +494,9 @@ async def test_a_database_newer_than_the_runtime_is_refused(
     known = version[0]
     assert str(e.value) == (
         f"{data / 'daemon.sqlite3'} was written by a newer AgentConnect (database schema "
-        f"{known + 1}; this version knows {known}): run the newer version, or restore the data "
-        "directory from before the upgrade"
+        f"{known + 1}; this version knows {known}): run the newer version. A copy of the data "
+        "directory from before the upgrade can be restored only if the newer version has sent "
+        "and received nothing and no group has changed since"
     )
     assert (e.value.path, e.value.found, e.value.known) == (
         data / "daemon.sqlite3",

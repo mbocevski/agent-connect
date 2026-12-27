@@ -155,11 +155,7 @@ class Session:
                 holder = e.holder  # another session won the lock meanwhile
             except ac.SchemaTooNewError as e:
                 # A newer version migrated the database (a downgrade since).
-                msg = (
-                    f"{self.config.data_dir} was written by a newer AgentConnect ({e}): run the "
-                    "newer version, or restore the data directory from before the upgrade"
-                )
-                raise ToolError("schema_too_new", msg, 409) from None
+                raise ToolError("schema_too_new", str(e), 409) from None
             except ac.SchemaTooOldError as e:
                 # 0.1.x wrote it: left as it is.
                 raise ToolError("schema_too_old", str(e), 409) from None
