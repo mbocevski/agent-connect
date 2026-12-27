@@ -2027,6 +2027,43 @@ fn a_clock_put_back_leaves_a_code_no_longer_to_answer() {
     assert_eq!(step(&mut a), Some(now + ENDED_KEEP_SECS));
 }
 
+/// The code is on the screen when the clock is put back, and nothing but the
+/// steps that are due looks at it: they notice within a minute.
+#[test]
+fn a_clock_put_back_under_a_shown_code_is_noticed_within_a_minute() {
+    for back in [0, 3600] {
+        for (after, accepted) in [(599, true), (661, false), (2_300, false)] {
+            let (a, b, clock) = pair_of_sides();
+            let (_dir, store) = open();
+            let (digest, token) = human_token();
+            let human = digest.admit(&token).unwrap();
+            clock.advance(Duration::from_hours(5));
+            let (done, _, mut a, b) = exchange_between(a, b, Tamper::None, Tamper::None);
+            let (group_id, b_id) = (a.group_id(), b.identity());
+            let run_id = done["run"].as_str().unwrap();
+            let step = |a: &mut Side| {
+                let now = on_runs(&store, a, |h, _| h.now());
+                let due = on_runs(&store, a, |h, runs| run::step_in_time(h, runs).unwrap());
+                (due.unwrap() - now).unsigned_abs()
+            };
+            let mut wait = step(&mut a);
+            let back = Duration::from_secs(back);
+            clock.set(clock.now().checked_sub(back).unwrap());
+            let mut left: u64 = after;
+            while wait <= left {
+                clock.advance(Duration::from_secs(wait));
+                left -= wait;
+                wait = step(&mut a);
+            }
+            clock.advance(Duration::from_secs(left));
+            let got = on_runs(&store, &mut a, |h, runs| {
+                run::confirm(&human, h, runs, &group_id, run_id, &b_id)
+            });
+            assert_eq!(got.is_ok(), accepted, "{back:?} back, {after} s: {got:?}");
+        }
+    }
+}
+
 /// And another instance's comparison holds this one for its window from then.
 #[test]
 fn a_clock_put_back_lets_another_instances_comparison_end() {

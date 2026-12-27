@@ -1208,6 +1208,10 @@ fn python_str(v: Option<&Value>) -> String {
     }
 }
 
+/// How often the clock is looked at while a comparison is under way or its code
+/// can still be answered: put back, it adds no more than this to their time.
+const CLOCK_LOOK_SECS: i64 = 60;
+
 fn answerable(run: &Run, now: i64) -> bool {
     run.state == "done"
         && run.shown_at.is_some_and(|at| now - at <= SAME_WINDOW_SECS)
@@ -2190,6 +2194,21 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
         .retain(|_, (_, at)| now - *at < SIBLING_WINDOW_SECS);
     due.extend(forget(runs, now));
     Ok(due.into_iter().min())
+}
+
+/// [`step`], and when to run it next: also every minute while a
+/// comparison is under way or its code can still be answered, as only a look at
+/// the clock finds that it was put back.
+///
+/// # Errors
+///
+/// [`Error`].
+pub fn step_in_time(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
+    let due = step(h, runs)?;
+    let now = h.now();
+    let timed = |run: &Run| run.under_way() || answerable(run, now);
+    let look = runs.all.iter().any(timed).then_some(now + CLOCK_LOOK_SECS);
+    Ok(due.into_iter().chain(look).min())
 }
 
 /// Ended runs are kept for their answers, then forgotten; one that showed a

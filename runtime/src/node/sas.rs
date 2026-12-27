@@ -573,14 +573,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
-    /// One pass of the SAS timer ([`run::step`]), in its own transaction:
+    /// One pass of the SAS timer ([`run::step_in_time`]), in its own transaction:
     /// when it is next due, in seconds.
     ///
     /// # Errors
     ///
     /// The run's failure, or the store's.
     pub fn sas_step(&self) -> Result<Option<i64>, Failure> {
-        self.transact(None, |t| self.with_runs(t, None, run::step))
+        self.transact(None, |t| self.with_runs(t, None, run::step_in_time))
     }
 
     /// The SAS timer (`SasService._worker`): a pass when it is due or
