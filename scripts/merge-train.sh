@@ -288,6 +288,8 @@ update_branch() {
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$("$here/target-dir.sh" "$root" train)}" || exit 1
         [[ -n "$CARGO_TARGET_DIR" ]] || exit 1
         export CARGO_TARGET_DIR
+        # The hook builds in this directory itself: it is cleaned just below.
+        export AC_TARGET_CLEANED=1
         # A target shared between checkouts keeps what other (maybe removed)
         # checkouts built there, and the push's tests would run it: forget the
         # workspace's own artifacts first (see the script).
@@ -884,6 +886,8 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
         # an hour with one open was lost after its tests passed. The hook then
         # skips the tier for exactly this commit (scripts/test-before-push.sh).
         # Its build waits for no other push's: a build lock of its own.
+        # The hook builds in the train's directory itself, which was just cleaned.
+        export AC_TARGET_CLEANED=1
         CARGO_TARGET_DIR="$target" AC_BUILD_LOCK="${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build-train" \
             "$here/test-before-push.sh" "$remote" "$name" || exit 3
         # shellcheck source=scripts/ssh-keepalive.sh

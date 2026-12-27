@@ -102,6 +102,10 @@ elif tool == "just":
     recipe, n = args
     pr = state[n]
     log(f"just {recipe} {n} {os.path.realpath(os.getcwd())}")
+    if recipe == "update-branch" and os.environ.get("AC_TARGET_CLEANED") != "1":
+        # The hook would build in a directory of this worktree's own, and the
+        # train would compile the workspace from nothing for every PR.
+        sys.exit("update-branch: the hook wasn't told the directory is cleaned")
     if recipe == "update-branch":
         if own is None or os.path.realpath(where) != os.path.realpath(os.getcwd()):
             # Plain `just update-branch` here is the branch's own copy of the

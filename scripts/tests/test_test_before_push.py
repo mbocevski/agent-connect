@@ -113,7 +113,7 @@ class Checkout:
             # The outer run's own, when these tests run inside the hook: the
             # hook under test would record a temporary checkout in the real
             # build directory.
-            and k not in ("CARGO_TARGET_DIR", "AC_BUILD_LOCK", "AC_STRICT_TARGET")
+            and k not in ("CARGO_TARGET_DIR", "AC_BUILD_LOCK", "AC_TARGET_CLEANED")
         }
         env |= {
             "PATH": f"{self.tmp / 'bin'}{os.pathsep}{env['PATH']}",
