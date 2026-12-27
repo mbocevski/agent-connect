@@ -22,6 +22,7 @@ from agentconnect_harness.cluster import (
     advance_until,
     converged,
     core_of,
+    inbox_pending,
     status,
     unpaired,
     verify,
@@ -323,6 +324,31 @@ async def test_an_admin_changes_the_floor_only(group: GroupFixture) -> None:
     with pytest.raises(ApiCallError) as e:
         await b.change_policy(gid, {"owner": b.me})
     assert e.value.code == "bad_request"
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["own commit", "another's commit"])
+@pytest.mark.parametrize("how", ["removal", "policy"])
+async def test_a_commit_that_ends_the_wait_lets_messages_go(
+    group: GroupFixture, how: str, own: bool
+) -> None:
+    """With `require_verified` a message waits for the member nobody
+    verified. Once a commit removes that one, or turns the setting off, it
+    goes out: no further message comes."""
+    (owner, b, c, d), gid = await group(4)
+    reader = owner if own else b
+    peer = b if own else owner
+    await verify(reader, peer, gid)
+    await verify(reader, c, gid)
+    await owner.change_policy(gid, {"require_verified": True})
+    await converged([owner, b, c, d], gid)
+    await peer.send(gid, {"parts": [{"text": "waits"}]})
+    await reader.wait(lambda: inbox_pending(reader) == 1)
+    assert reader.adapter.texts(gid) == []
+    if how == "removal":
+        await owner.remove_member(gid, d.me)
+    else:
+        await owner.change_policy(gid, {"require_verified": False})
+    assert await reader.wait_texts(gid, 1) == ["waits"]
 
 
 async def commits_unchecked(node: Node, gid: str, policy: bytes) -> None:

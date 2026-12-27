@@ -410,8 +410,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
         event: &'a Value,
         own: bool,
     ) -> BoxFuture<'a, Result<(), Failure>> {
-        // Messages that waited for this commit may go.
+        // Messages that waited for this commit may go, and so may deliveries:
+        // it may have ended what `require_verified` waits for (SPEC §10.4).
         self.t.wake_outbox();
+        self.t.wake_delivery();
         let merged = own.then_some(self.msg_id);
         if let Err(e) = self
             .t
@@ -1541,6 +1543,36 @@ mod tests {
                 shown("active", 0, 1)
             };
             assert_eq!(state(&node), after, "{case}");
+        }
+    }
+
+    /// A commit can end what the group's deliveries wait for (SPEC §10.4), so
+    /// each one wakes them, own or not, once its transaction is stored.
+    #[tokio::test]
+    async fn a_commit_wakes_the_deliveries_once_it_is_stored() {
+        let removal = json!({
+            "type": "commit", "epoch": 1, "committer": peer(), "added": [], "removed": [peer()],
+            "left": [], "routing": {"add": [], "remove": ["mb-peer"]}, "policy_changed": false,
+        });
+        for own in [false, true] {
+            let (_dir, node, group) = node();
+            let before = node.delivery_wakes();
+            let follow = |roll_back: bool| {
+                node.apply("receive", &env(&group, "m-1"), false, |a| {
+                    a.record("done", None, None).unwrap();
+                    let done = run_to_end(a.after_commit(&removal, own)).unwrap();
+                    assert_eq!(node.delivery_wakes(), before, "own {own}: not yet stored");
+                    Some(if roll_back {
+                        Err(not_ported("test roll back"))
+                    } else {
+                        done.map(|()| "done".to_owned())
+                    })
+                })
+            };
+            follow(true).unwrap_err();
+            assert_eq!(node.delivery_wakes(), before, "own {own}: rolled back");
+            follow(false).unwrap();
+            assert!(node.delivery_wakes() > before, "own {own}");
         }
     }
 
