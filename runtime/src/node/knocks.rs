@@ -596,6 +596,26 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
             node.wake_outbox_after_commit();
         }
     }
+    fn enqueue_removal(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        payload: &Json,
+        now: i64,
+    ) -> Result<bool, StorageError> {
+        let stopped = || StorageError::Backend("stopped".into());
+        let node = self.node.get().ok_or_else(stopped)?;
+        let databases = node.databases().ok_or_else(stopped)?;
+        if let Some(intent) = payload.get("intent")
+            && let Err(e) = super::noted::note(&databases, group_id, intent)
+        {
+            tracing::warn!(error = %e, "removal_not_queued");
+            return Ok(false);
+        }
+        super::noted::enqueue_commit(&databases, tx, group_id, payload, now)?;
+        self.wake_outbox();
+        Ok(true)
+    }
     /// The group timer revokes a closed group's invites: woken once the
     /// transaction that closes them commits.
     fn wake_invites(&self) {
@@ -1390,7 +1410,7 @@ fn rule_answer<T: Transport + 'static, M: Timer + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::node) mod tests {
     //! The hooks over the node, on a copy of the Python runtime's data
     //! directory: what each one writes, defers and answers.
 
@@ -1429,7 +1449,7 @@ mod tests {
 
     /// A knock on alice's listing in `status`, for `group_id`; `rule` the
     /// rule that decided it.
-    fn seed<M: Timer + 'static>(
+    pub(in crate::node) fn seed<M: Timer + 'static>(
         node: &Node<NativeTransport, M>,
         status: &str,
         group_id: &str,

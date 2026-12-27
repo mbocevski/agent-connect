@@ -471,6 +471,20 @@ pub trait KnockOwnerHost: Send + Sync {
     fn new_msg_id(&self) -> String;
     /// Wake the outbox (`_outbox_wake`).
     fn wake_outbox(&self);
+    /// Queue the removal in `payload` from `group_id`, and wake the outbox.
+    /// `false`: nothing is queued, because the core couldn't note whom it
+    /// removes; the caller's transaction goes on.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn enqueue_removal(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        payload: &Json,
+        now: i64,
+    ) -> Result<bool, StorageError>;
     /// Wake the invites' timer (`GroupService.wake`).
     fn wake_invites(&self);
     /// A rule's approval, for the human (`rules.approved`,

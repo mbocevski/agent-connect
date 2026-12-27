@@ -37,6 +37,9 @@ pub const GIVE_UP_SECS: i64 = (agentconnect_core::knock::KNOCK_LIFETIME_SECS
 /// Why an approval failed that added somebody who can't be told: a row that
 /// doesn't read. They may still be in the group.
 const KNOCKER_UNKNOWN: &str = "knocker_unknown";
+/// The knocker is in the group, but the core couldn't note their removal, so it
+/// isn't queued.
+const NOT_NOTED: &str = "not_noted";
 
 /// The failpoint between the core's new group and its rows.
 const AFTER_GROUP: &str = "knock_approve.after_group";
@@ -203,11 +206,11 @@ fn fail_unread<H: KnockOwnerHost + ?Sized>(
         return Ok(());
     }
     let group_id = knocks::group_of(tx, request_id)?;
-    let known = match &group_id {
-        None => true,
+    let left = match &group_id {
+        None => None,
         Some(group_id) => undo_add(host, tx, request_id, group_id)?,
     };
-    let code = if known { code } else { KNOCKER_UNKNOWN };
+    let code = left.unwrap_or(code);
     let mut batch = Vec::new();
     told_failed(host, tx, &mut batch, request_id, group_id.as_deref(), code)?;
     host.notify_soon(batch);
@@ -225,9 +228,10 @@ pub(super) fn landed_after_failure<H: KnockOwnerHost + ?Sized>(
     request_id: &str,
     group_id: &str,
 ) -> Result<(), StorageError> {
-    if knocks::failed(tx, request_id)? && !undo_add(host, tx, request_id, group_id)? {
-        let group_id = Some(group_id);
-        told_failed(host, tx, batch, request_id, group_id, KNOCKER_UNKNOWN)?;
+    if knocks::failed(tx, request_id)?
+        && let Some(code) = undo_add(host, tx, request_id, group_id)?
+    {
+        told_failed(host, tx, batch, request_id, Some(group_id), code)?;
     }
     Ok(())
 }
@@ -236,18 +240,20 @@ pub(super) fn landed_after_failure<H: KnockOwnerHost + ?Sized>(
 /// connection, and the knocker's place if they were added. The knocker is who
 /// the request names or, if that can't be read, the only other member of a group
 /// that never had an invite: the approval made the group. Nobody is removed on a
-/// guess: `false` if a knocker may be there who can't be told.
+/// guess. The code to tell the human if a knocker may stay: it can't be told
+/// who they are, or their removal couldn't be noted.
 fn undo_add<H: KnockOwnerHost + ?Sized>(
     host: &H,
     tx: &mut dyn Tx,
     request_id: &str,
     group_id: &str,
-) -> Result<bool, StorageError> {
+) -> Result<Option<&'static str>, StorageError> {
+    let unknown = |left: bool| Ok(left.then_some(KNOCKER_UNKNOWN));
     match groups::get(tx, group_id) {
         Err(StorageError::Corrupt(_)) => {} // it is there
         group => {
             if group?.is_none_or(|g| g.status != "active") {
-                return Ok(true);
+                return Ok(None);
             }
         }
     }
@@ -258,35 +264,33 @@ fn undo_add<H: KnockOwnerHost + ?Sized>(
     others.retain(|other| *other != host.me());
     let knocker = match (knocks::knocker_of(tx, request_id)?, &others[..]) {
         (Some(identity), _) => identity,
-        (None, []) => return Ok(!unread),
+        (None, []) => return unknown(unread),
         (None, [only]) if !unread && !invites::any_of(tx, group_id)? => only.clone(),
-        (None, _) => return Ok(false),
+        (None, _) => return unknown(true),
     };
     trust_store::end_auto(tx, group_id, &knocker, now)?;
     if !others.contains(&knocker) {
-        return Ok(!unread);
+        return unknown(unread);
     }
-    if !outbox::removes(tx, group_id, &knocker)? {
-        remove(host, tx, group_id, &knocker, now)?;
-    }
-    Ok(true)
+    let queued =
+        outbox::removes(tx, group_id, &knocker)? || remove(host, tx, group_id, &knocker, now)?;
+    Ok((!queued).then_some(NOT_NOTED))
 }
 
-/// Queues the removal of `identity`, which an approval added.
+/// Queues the removal of `identity`, which an approval added; `false` if it
+/// couldn't be noted.
 fn remove<H: KnockOwnerHost + ?Sized>(
     host: &H,
     tx: &mut dyn Tx,
     group_id: &str,
     identity: &str,
     now: i64,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let payload = obj(vec![(
         "intent",
         obj(vec![("type", s("remove")), ("identity", s(identity))]),
     )]);
-    outbox::enqueue(tx, "commit", Some(group_id), &payload, now)?;
-    host.wake_outbox();
-    Ok(())
+    host.enqueue_removal(tx, group_id, &payload, now)
 }
 
 /// Records for the human that the approval of `request_id` failed.
@@ -304,7 +308,7 @@ fn told_failed<H: KnockOwnerHost + ?Sized>(
         ("code", s(code)),
     ]);
     // An Add that lands later may show what the first event couldn't say.
-    let what = if code == KNOCKER_UNKNOWN {
+    let what = if matches!(code, KNOCKER_UNKNOWN | NOT_NOTED) {
         code
     } else {
         "failed"
@@ -356,12 +360,15 @@ fn fail<H: KnockOwnerHost + ?Sized>(
         "drop",
         &format!("knock_approval_failed:{code}"),
     )?;
+    let mut code = code;
     let mut gone = None;
     if let Some(g) = &group {
         trust_store::end_auto(tx, &g.group_id, &req.identity, now)?;
         if g.status == "active" {
             if added {
-                remove(host, tx, &g.group_id, &req.identity, now)?;
+                if !remove(host, tx, &g.group_id, &req.identity, now)? {
+                    code = NOT_NOTED;
+                }
             } else if !shared {
                 // Nobody else was ever in it: it goes, here and in the
                 // core. Any invite it had is closed like a leaver's.

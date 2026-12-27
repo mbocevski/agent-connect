@@ -479,6 +479,17 @@ impl KnockOwnerHost for Host {
     fn new_msg_id(&self) -> String {
         unreachable!("no knock is approved here")
     }
+    fn enqueue_removal(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        payload: &Json,
+        now: i64,
+    ) -> Result<bool, StorageError> {
+        agentconnect_runtime::store::outbox::enqueue(tx, "commit", Some(group_id), payload, now)?;
+        self.wake_outbox();
+        Ok(true)
+    }
     fn wake_outbox(&self) {
         unreachable!("no knock is approved here")
     }

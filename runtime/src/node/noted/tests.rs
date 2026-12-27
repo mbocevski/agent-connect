@@ -26,7 +26,10 @@ pub(in crate::node) struct World {
 }
 
 pub(in crate::node) fn world() -> World {
-    let (dir, node, group) = node();
+    world_on(node())
+}
+
+fn world_on((dir, node, group): (tempfile::TempDir, Native, String)) -> World {
     node.databases()
         .unwrap()
         .client()
@@ -266,6 +269,126 @@ async fn what_removes_nobody_is_queued_without_a_note() {
         .unwrap();
     let (noted, queued) = w.state();
     assert_eq!((noted, queued.len()), (vec![], 3));
+}
+
+/// The approval of a knock fails once the knocker was added, or had failed
+/// before the Add came in: their removal is noted. If the core can't note it,
+/// the approval ends all the same, no removal is queued, and the human hears of
+/// it once.
+#[tokio::test]
+async fn the_removal_after_a_failed_approval_is_noted() {
+    use crate::node::knocks::{after_add, tests::seed};
+    use crate::node::test_support::{fail_core_store, node_on_keys};
+
+    // The state of the request, and what of it can't be read.
+    let cases = [
+        ("approving", "UPDATE auto_connections SET expires_at = 'x'"),
+        ("approving", "UPDATE knock_requests SET lapses_at = 'x'"),
+        ("failed", "UPDATE knock_requests SET lapses_at = 'x'"),
+    ];
+    for (state, damage) in cases {
+        for noted in [true, false] {
+            let what = format!("{state}, {damage}, {noted}");
+            let keys = std::sync::Arc::new(crate::platform::MemoryKeyStore::new());
+            let hours = std::time::Duration::from_hours(482_136);
+            let clock = std::sync::Arc::new(agentconnect_core::clock::FakeClock::new(hours));
+            let timer = std::sync::Arc::new(crate::platform::TokioTimer);
+            let w = world_on(node_on_keys(clock, timer, keys.clone()));
+            seed(&w.node, state, &w.group, Some("od"));
+            w.node
+                .tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                         request_id, rule_hash, approved_at) VALUES (?, ?, 'od', \
+                         'owner_domain', 'knock', 'kn-1', 'h-od', 0)",
+                        &[&w.group, &w.peer].map(|v| SqlValue::Text(v.clone())),
+                    )?;
+                    tx.execute(
+                        "UPDATE knock_requests SET identity = ?",
+                        &[SqlValue::Text(w.peer.clone())],
+                    )?;
+                    tx.execute(damage, &[])
+                })
+                .unwrap();
+            if !noted {
+                fail_core_store(w.dir.path(), keys.as_ref());
+            }
+            let row = w.node.tx(|tx| crate::store::groups::get(tx, &w.group));
+            let row = row.unwrap().unwrap();
+            let intent = Json::from(&json!({"type": "knock_add", "request_id": "kn-1"}));
+            for _ in 0..2 {
+                let sent = json!({"intent": {}, "welcome": "x", "welcome_sent": true});
+                let mut payload = Json::from(&sent);
+                let _ = after_add(&w.node, 1, &row, &intent, &mut payload).await;
+            }
+            let failed = "SELECT 1 FROM knock_requests WHERE status = 'failed'";
+            assert_eq!(query(&w.node, failed).len(), 1, "{what}");
+            let told = "SELECT json_extract(data, '$.code') FROM events \
+                 WHERE type = 'knock_approval_failed'";
+            let told = query(&w.node, told);
+            let code = |code: &str| vec![vec![SqlValue::Text(code.into())]];
+            if noted {
+                let one = vec![(w.peer.clone(), None)];
+                assert_eq!(w.state(), (one, vec![w.all()]), "{what}");
+                let first = if state == "failed" {
+                    vec![]
+                } else {
+                    code("failed")
+                };
+                assert_eq!(told, first, "{what}");
+            } else {
+                let queued = "SELECT 1 FROM outbox WHERE kind = 'commit'";
+                assert_eq!(query(&w.node, queued).len(), 0, "{what}");
+                assert_eq!(told, code("not_noted"), "{what}");
+            }
+        }
+    }
+}
+
+/// Only this module queues a removal that a person asked for, or that undoes
+/// what this instance added. A commit that is queued elsewhere is neither, and
+/// is listed here with its kind: a succession does remove the old owner, but by
+/// the votes of the group.
+#[test]
+fn every_removal_is_queued_through_its_note() {
+    let known = [
+        ("approvals.rs", 1),            // `add`
+        ("knocks/owner/approve.rs", 1), // `knock_add`
+        ("node/groups.rs", 1),          // `proposals`
+        ("node/noted.rs", 1),           // every removal
+        ("node/outbox.rs", 1),          // `update`
+        ("node/send.rs", 1),            // messages
+        ("node/succession.rs", 1),      // `succession`
+    ];
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![src.clone()];
+    let mut found = std::collections::BTreeMap::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") || name.ends_with("tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.split("mod tests {").next().unwrap();
+            let calls = text.split("outbox::enqueue(").skip(1).filter(|call| {
+                let kind = call.split(',').nth(1).unwrap().trim();
+                kind != "\"app\"" && kind != "\"frame\""
+            });
+            let calls = calls.count();
+            if calls != 0 {
+                let file = path.strip_prefix(&src).unwrap();
+                found.insert(file.to_str().unwrap().replace('\\', "/"), calls);
+            }
+        }
+    }
+    let known = known.map(|(file, calls)| (file.to_owned(), calls));
+    assert_eq!(found, known.into());
 }
 
 /// Two groups, each with a connection whose lifetime is over; `damage` runs on

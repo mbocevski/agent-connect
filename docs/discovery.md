@@ -702,7 +702,8 @@ agentconnect trust rule disable front-door --end-connections --withdraw-listing
 good, and the knocker is removed again if they were added. With the code
 `knocker_unknown` the daemon could not read who that was, so nobody was removed:
 look at the members of the group in `group_id`, and remove whoever should not be
-there.
+there. With `not_noted` the knocker is still in that group, because the daemon
+could not record whom it wanted to remove: remove them yourself.
 
 No event carries a knocker's name or note: those are shown to the human
 only, in the approval, and deleted once it is decided.
