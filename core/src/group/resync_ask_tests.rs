@@ -2,11 +2,13 @@
 //! between (SPEC §9.6): whom the instance tried to remove, what it last knew
 //! for sure, and which requests can still be answered.
 
-use super::super::leaf_key_tests::World;
+use super::super::leaf_key_tests::{self, World};
 use super::super::resync_commit_tests::{answer, deliver, forged, mailbox, missed_by, world};
 use super::*;
 use crate::failpoint::Action;
+use crate::policy::{RemovePermission, Succession};
 use crate::provider::sealed::Backend as _;
+use crate::succession::SuccessionVote;
 
 const DAY: u64 = 24 * 3600;
 const NOT_ANSWERED_BY: Error = Error::RejoinMismatch("answered by");
@@ -419,6 +421,104 @@ fn a_member_that_was_to_be_removed_cant_let_the_instance_back_in() {
         w.gs[0].withdraw_removal(&w.cs[0], &target, named).unwrap();
         back(&mut w, 0, &welcome, "d");
     }
+}
+
+/// A group of five: 0 owns it, 1, 2 and 4 are admins, and two of them can
+/// replace the owner.
+fn with_succession(label: &str) -> World {
+    let mut w = group_of(label, 5);
+    let policy = GroupPolicy {
+        admins: vec![identity(&w, 1), identity(&w, 2), identity(&w, 4)],
+        succession: Some(Succession { quorum: 2 }),
+        succession_round: 1,
+        remove: RemovePermission::Admins,
+        ..w.gs[0].policy().unwrap()
+    };
+    let out = w.gs[0].set_policy(&w.cs[0], &policy).unwrap();
+    w.accept(0, &out);
+    w.all_heard();
+    w
+}
+
+/// The votes of 1 and 2 for 4 as the owner of `label`.
+fn votes(w: &World, label: &str) -> Vec<SuccessionVote> {
+    let (policy, new) = (w.gs[1].policy().unwrap(), identity(w, 4));
+    let group = w.gs[1].group_id_16().unwrap();
+    let vote = |voter: usize| {
+        let ik = leaf_key_tests::identity(&format!("{label}-{voter}"));
+        SuccessionVote::sign(&ik, &policy, group, &new, w.cs[1].now(), 3600).unwrap()
+    };
+    vec![vote(1), vote(2)]
+}
+
+#[test]
+fn an_owner_voted_out_cant_let_the_committer_back_in() {
+    for (n, (voted, landed)) in [(false, false), (false, true), (true, false), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let label = format!("voted-{n}");
+        let mut w = with_succession(&label);
+        let gone = if voted { 0 } else { 3 };
+        let target = identity(&w, gone);
+        let ballots = votes(&w, &label);
+        let (c, g) = (&w.cs[1], &mut w.gs[1]);
+        let out = if voted {
+            g.succession_commit(c, &ballots).unwrap()
+        } else {
+            g.remove(c, &target).unwrap()
+        };
+        if landed {
+            // The relay takes it, and shows this instance nothing after it.
+            g.confirm_pending_commit(c, &out.msg_id).unwrap();
+        } else {
+            g.discard_pending_commit(c).unwrap();
+        }
+        // The removed one stays in the old epoch and goes on there alone.
+        let alone = w.update(gone);
+        w.accept_alone(gone, &alone);
+        let asked = ask(&mut w, 1);
+        let opened = open_ask(&w, gone, 1, &asked);
+        let fork = answer(&mut w, gone, &opened).unwrap();
+        let before = state(&w, 1);
+        let refused = join(&w, 1, &fork.welcome.unwrap(), "k").map(|j| j.value.answered_by);
+        assert_eq!(
+            refused.unwrap_err(),
+            NOT_ANSWERED_BY,
+            "succession: {voted}, landed: {landed}"
+        );
+        assert_eq!(state(&w, 1), before);
+        // All its instances, like any member that was to go.
+        let noted = w.gs[1].noted_removals(&w.cs[1]).unwrap();
+        let noted: Vec<_> = noted.iter().map(|r| (&r.identity, &r.mailbox)).collect();
+        assert_eq!(noted, [(&target, &None)]);
+    }
+}
+
+#[test]
+fn a_succession_that_cant_be_built_notes_nobody() {
+    let mut w = with_succession("unbuilt");
+    let ballots = votes(&w, "unbuilt");
+    w.update(1);
+    let refused = w.gs[1].succession_commit(&w.cs[1], &ballots).unwrap_err();
+    assert_eq!(refused, Error::CommitPending);
+    w.gs[1].discard_pending_commit(&w.cs[1]).unwrap();
+    let one = &ballots[..1];
+    assert!(w.gs[1].succession_commit(&w.cs[1], one).is_err());
+    let noted = w.gs[1].noted_removals(&w.cs[1]).unwrap();
+    assert_eq!(noted.len(), 0, "{noted:?}");
+}
+
+#[test]
+fn an_owner_voted_out_is_barred_until_another_member_follows() {
+    let mut w = with_succession("followed");
+    let ballots = votes(&w, "followed");
+    let gone = w.gs[1].members().unwrap().remove(0);
+    let out = w.gs[1].succession_commit(&w.cs[1], &ballots).unwrap();
+    w.accept(1, &out);
+    assert!(standing(&w, 1).bars(&gone), "nobody was seen to follow");
+    w.hear(1, 2);
+    assert!(!standing(&w, 1).bars(&gone));
 }
 
 #[test]

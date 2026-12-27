@@ -574,6 +574,12 @@ when the instance adds exactly that one again. Confirming the group ends none wh
 instance is still there. Otherwise the relay would only have to force a second
 re-sync.
 
+An owner succession removes someone as well: the old owner. It counts for the
+instance that commits it, from the moment the commit is built. Before that it is
+a wish that needs the other admins, and no member can have the commit. Without
+the entry, the old owner could stay in the old epoch, and there, still as the
+owner, let that instance back in.
+
 It then replaces what it held of the group, except for one record. Until the
 new group is confirmed, it keeps the epoch, the roster and the leaf's keys of
 the last confirmed one. A further request, and the check of its answer, use
