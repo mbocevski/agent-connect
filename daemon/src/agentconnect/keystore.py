@@ -86,8 +86,9 @@ class SchemaTooNewError(Exception):
     def __init__(self, path: Path, found: int, known: int) -> None:
         super().__init__(
             f"{path} was written by a newer AgentConnect (database schema {found}; this "
-            f"version knows {known}): run the newer version, or restore the data directory "
-            "from before the upgrade"
+            f"version knows {known}): run the newer version. A copy of the data directory "
+            "from before the upgrade can be restored only if the newer version has sent and "
+            "received nothing and no group has changed since"
         )
         self.found, self.known = found, known
 

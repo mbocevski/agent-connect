@@ -302,7 +302,8 @@ polls per token wait at the runtime at once, and part of its local API's
 connections is kept for the human token, so the agent's waits can't keep the
 human's CLI out. A session that would run the runtime on a data directory a
 newer AgentConnect version migrated refuses instead (`schema_too_new`; at
-start, one line and exit 2): run the newer version.
+start, one line and exit 2): run the newer version, or see
+[Upgrades](../install.md#upgrades) for when an older copy can be restored.
 
 A data directory that 0.1.x wrote is refused (`schema_too_old`), and its database
 is left as it is. [cli.md](../cli.md#a-data-directory-from-01x) says how to keep

@@ -28,8 +28,9 @@ assert.deepEqual(JSON.parse(await wasm.storageMemory(fresh())), {
   newer:
     `the database was written by a newer AgentConnect (database schema ${version + 1}; ` +
     `this version knows ${version}): ` +
-    "run the newer version, or restore the data directory from " +
-    "before the upgrade",
+    "run the newer version. A copy of the data directory from " +
+    "before the upgrade can be restored only if the newer version has sent and " +
+    "received nothing and no group has changed since",
   left_at: version + 1,
   still_kept: true,
 });

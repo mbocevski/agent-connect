@@ -107,7 +107,8 @@ events through its handlers, and an agent that needs the stream runs a
 If a newer AgentConnect version has migrated the data directory's database
 (you went back to an older one since), `start()` raises `SchemaTooNewError`
 (`code == "schema_too_new"`), whose message names both schema versions. The
-file is left as it is: run the newer version again.
+file is left as it is: run the newer version again. [Upgrades](install.md#upgrades)
+says when a copy from before the upgrade can be restored.
 
 If AgentConnect 0.1.x wrote the data directory, `start()` raises
 `SchemaTooOldError` (`code == "schema_too_old"`): this version doesn't take it

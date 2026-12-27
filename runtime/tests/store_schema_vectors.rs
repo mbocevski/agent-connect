@@ -103,6 +103,12 @@ fn the_schema_is_the_python_stores() {
     assert_eq!(v["version"], RECORDED);
 }
 
+/// What the refusal of a newer file tells the human to do. The Python named
+/// the copy without its limit.
+const ADVICE: &str = "run the newer version. A copy of the data directory from before the \
+                      upgrade can be restored only if the newer version has sent and received \
+                      nothing and no group has changed since";
+
 /// Run each case on a storage `open` gives (once for its setup, once for
 /// `prepare`), through the `Storage` seam alone.
 fn replay<S: Storage>(open: impl Fn(&str, &tempfile::TempDir) -> S) {
@@ -166,8 +172,10 @@ fn replay_cases<S: Storage>(
                     "{name}"
                 );
                 // The Python's words after the file's path, which the
-                // storage error doesn't know.
-                assert!(e.to_string().ends_with(message), "{name}: {e}");
+                // storage error doesn't know, but for its advice.
+                let (says, _) = message.split_once(": run").unwrap();
+                let want = format!("the database {says}: {ADVICE}");
+                assert_eq!(e.to_string(), want, "{name}");
             }
             (got, want) => panic!("{name}: {got:?}, want {want}"),
         }
