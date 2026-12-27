@@ -1002,13 +1002,6 @@ fn outlasts_damaged_pages(
     let path = dir.path().join(file);
     let bytes = std::fs::read(&path).unwrap();
     let mut peers = (dir, ann, cat);
-    // How often a message was handled is kept in the runtime's database. If
-    // that is the damaged one, the handlings can't run out.
-    let handlings = if file == "daemon.sqlite3" {
-        2
-    } else {
-        MAX_ENTRY_ATTEMPTS + 1
-    };
     let mut needed = 0;
     for page in pages {
         for &once in how_long {
@@ -1047,7 +1040,8 @@ fn outlasts_damaged_pages(
                     }
                 }
             };
-            for _ in 0..handlings {
+            // More often than a message may fail.
+            for _ in 0..=MAX_ENTRY_ATTEMPTS {
                 replay();
                 take_with(&w, &frame, &|| {
                     if once {
