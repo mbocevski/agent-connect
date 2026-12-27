@@ -191,6 +191,8 @@ pub(crate) mod sealed {
         fn get_record(&self, key: &[u8]) -> crate::Result<Option<Vec<u8>>>;
         /// Writes (`Some`) or deletes (`None`) one of `core`'s records.
         fn put_record(&self, key: &[u8], value: Option<&[u8]>) -> crate::Result<()>;
+        /// The keys from `first` to `last`, both included, of `core`'s records.
+        fn record_keys(&self, first: &[u8], last: &[u8]) -> crate::Result<Vec<Vec<u8>>>;
         /// Opens a (nested) transaction over everything in the store.
         fn begin(&self) -> crate::Result<()>;
         /// Commits the innermost open transaction.
@@ -645,6 +647,12 @@ impl sealed::Backend for MemoryStore {
             None => records.remove(key),
         };
         Ok(())
+    }
+
+    fn record_keys(&self, first: &[u8], last: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let records = locked(&self.records)?;
+        let within = |k: &&Vec<u8>| (first..=last).contains(&k.as_slice());
+        Ok(records.keys().filter(within).cloned().collect())
     }
 
     fn begin(&self) -> Result<()> {
@@ -1579,18 +1587,13 @@ fn key_setup_failed(e: rusqlite::Error) -> Error {
 /// The OpenMLS tables keyed by group id (every table of the provider's
 /// schema with a `group_id` column), whatever its migrations added.
 #[cfg(feature = "sqlite")]
-fn mls_group_tables(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c \
-             WHERE m.type = 'table' AND c.name = 'group_id' \
-             AND m.name NOT LIKE 'agentconnect!_%' ESCAPE '!' ORDER BY m.name",
-        )
-        .map_err(storage)?;
-    stmt.query_map((), |r| r.get(0))
-        .map_err(storage)?
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .map_err(storage)
+fn mls_group_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c \
+         WHERE m.type = 'table' AND c.name = 'group_id' \
+         AND m.name NOT LIKE 'agentconnect!_%' ESCAPE '!' ORDER BY m.name",
+    )?;
+    stmt.query_map((), |r| r.get(0))?.collect()
 }
 
 /// The finished schema of a new store: what OpenMLS's migrations leave in an
@@ -1644,24 +1647,21 @@ impl NewStore {
     /// migrations cost one each. `after` is called after each statement.
     fn write(&self, store: &SqliteStore, after: impl FnMut() -> Result<()>) -> Result<()> {
         let tx = crate::journal::Tx::begin(store)?;
-        self.run(store.conn(), after)?;
+        self.run(store, after)?;
         tx.commit()
     }
 
-    fn run(&self, conn: &Connection, mut after: impl FnMut() -> Result<()>) -> Result<()> {
+    fn run(&self, store: &SqliteStore, mut after: impl FnMut() -> Result<()>) -> Result<()> {
         for sql in &self.schema {
-            conn.execute(sql, ()).map_err(storage)?;
+            store.write(|c| c.execute(sql, ()))?;
             after()?;
         }
         for (version, name, applied_on, checksum) in &self.migrations {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum) \
-                     VALUES (?, ?, ?, ?)"
-                ),
-                (version, name, applied_on, checksum),
-            )
-            .map_err(storage)?;
+            let sql = format!(
+                "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum) \
+                 VALUES (?, ?, ?, ?)"
+            );
+            store.write(|c| c.execute(&sql, (version, name, applied_on, checksum)))?;
             after()?;
         }
         Ok(())
@@ -1690,14 +1690,13 @@ fn is_empty(conn: &Connection) -> Result<bool> {
 /// deleting a group left behind before SR-61 was fixed. A group's state is
 /// always written with its key pairs, so these belong to no group.
 #[cfg(feature = "sqlite")]
-fn sweep_orphan_epoch_keys(conn: &Connection) -> Result<()> {
+fn sweep_orphan_epoch_keys(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM openmls_epoch_keys_pairs \
          WHERE group_id NOT IN (SELECT group_id FROM openmls_group_data)",
         (),
     )
     .map(drop)
-    .map_err(storage)
 }
 
 /// Drops the connection's cached pages that aren't in use. To be called after
@@ -1867,7 +1866,7 @@ fn latest_migration() -> Result<i64> {
     if let Some(v) = LATEST.get() {
         return Ok(*v);
     }
-    let v = applied_migration(SqliteStore::open_in_memory()?.conn())?;
+    let v = applied_migration(SqliteStore::open_in_memory()?.unchecked_conn())?;
     Ok(*LATEST.get_or_init(|| v))
 }
 
@@ -2088,8 +2087,8 @@ impl SqliteStore {
         if new {
             NewStore::get()?.write(&store, || Ok(()))?;
         }
-        sweep_orphan_epoch_keys(store.conn())?;
-        store.group_tables = mls_group_tables(store.conn())?;
+        store.write(sweep_orphan_epoch_keys)?;
+        store.group_tables = store.read(mls_group_tables)?;
         Ok(store)
     }
 
@@ -2133,7 +2132,10 @@ impl SqliteStore {
         Ok(true)
     }
 
-    fn conn(&self) -> &Connection {
+    /// The connection, for what begins and ends transactions. Whatever reads
+    /// or writes gets it from [`Self::read`] or [`Self::write`]: past those a
+    /// broken connection isn't noticed, and a row that was undone can be read.
+    fn unchecked_conn(&self) -> &Connection {
         &self.mls.conn
     }
 
@@ -2148,7 +2150,7 @@ impl SqliteStore {
             crate::encoding::hex(needle).into_bytes(),
             crate::encoding::b64(needle).into_bytes(),
         ];
-        let conn = self.conn();
+        let conn = self.unchecked_conn();
         let mut tables = conn
             .prepare(
                 "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c \
@@ -2186,14 +2188,20 @@ impl SqliteStore {
     }
 
     /// A read of `core`'s own, checked as OpenMLS's are.
-    fn read<T>(&self, read: impl FnOnce() -> rusqlite::Result<T>) -> Result<T> {
-        let out = self.mls.end_leftover().and_then(|()| read());
+    fn read<T>(&self, read: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let out = self
+            .mls
+            .end_leftover()
+            .and_then(|()| read(self.unchecked_conn()));
         self.mls.checked(out).map_err(storage)
     }
 
     /// A write of `core`'s own.
     fn write<T>(&self, write: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        let out = self.mls.end_leftover().and_then(|()| write(self.conn()));
+        let out = self
+            .mls
+            .end_leftover()
+            .and_then(|()| write(self.unchecked_conn()));
         out.map_err(|e| self.failed(e))
     }
 
@@ -2201,7 +2209,7 @@ impl SqliteStore {
     /// whatever uses the store next tries again, and is refused until it works
     /// ([`SqliteMls::end_leftover`]).
     fn end_transaction(&self) -> Result<()> {
-        if self.conn().is_autocommit() {
+        if self.unchecked_conn().is_autocommit() {
             return Ok(());
         }
         self.rolled_back.set(true);
@@ -2212,9 +2220,9 @@ impl SqliteStore {
     /// time, once no transaction is open and no statement is being read:
     /// page 1 is in use until then.
     fn drop_rolled_back_pages(&self) -> Result<()> {
-        let unused = self.conn().is_autocommit() && !self.conn().is_busy();
+        let unused = self.unchecked_conn().is_autocommit() && !self.unchecked_conn().is_busy();
         if self.rolled_back.get() && unused {
-            drop_cached_pages(self.conn()).map_err(|e| self.failed(e))?;
+            drop_cached_pages(self.unchecked_conn()).map_err(|e| self.failed(e))?;
             self.rolled_back.set(false);
         }
         Ok(())
@@ -2223,7 +2231,7 @@ impl SqliteStore {
     /// The connection, for a test to read every row.
     #[cfg(test)]
     pub(crate) fn conn_for_testing(&self) -> &Connection {
-        self.conn()
+        self.unchecked_conn()
     }
 
     /// The store, asking after a failed commit as the browser's does.
@@ -2260,9 +2268,9 @@ impl sealed::Backend for SqliteStore {
             // A failed rollback may have left one open: what would be written
             // in it is lost at the next start.
             self.end_transaction()?;
-            self.changes.set(self.conn().total_changes());
+            self.changes.set(self.unchecked_conn().total_changes());
         }
-        self.conn()
+        self.unchecked_conn()
             .execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))
             .map_err(|e| self.failed(e))?;
         self.mls.depth.set(self.mls.depth.get() + 1);
@@ -2273,8 +2281,11 @@ impl sealed::Backend for SqliteStore {
         if self.mls.depth.get() == 1 && self.undo_all.get() {
             return Err(storage("a step in the transaction couldn't be undone"));
         }
-        let release = || self.conn().execute_batch(&format!("RELEASE {SAVEPOINT}"));
-        let changed = self.conn().total_changes() != self.changes.get();
+        let release = || {
+            self.unchecked_conn()
+                .execute_batch(&format!("RELEASE {SAVEPOINT}"))
+        };
+        let changed = self.unchecked_conn().total_changes() != self.changes.get();
         // After a step was undone the cache may give a wrong page 1 until the
         // transaction ends ([`drop_cached_pages`]): a sound file would look
         // damaged.
@@ -2283,7 +2294,7 @@ impl sealed::Backend for SqliteStore {
         if self.mls.depth.get() == 1 {
             #[cfg(unix)]
             if self.reopen.is_some() && look_first {
-                crate::reopen::check(self.conn(), &self.mls.faults).map_err(storage)?;
+                crate::reopen::check(self.unchecked_conn(), &self.mls.faults).map_err(storage)?;
             }
             // With an undone step it can't be looked at yet, and once it is
             // committed it is too late to say that it failed. With a page
@@ -2294,11 +2305,16 @@ impl sealed::Backend for SqliteStore {
                 self.put_record(KEY, Some(b"1"))?;
                 self.put_record(KEY, None)?;
             }
-            commit_check::commit(self.conn(), &self.mls.faults, self.changes.get(), release)
-                .map_err(|failed| match failed {
-                    CommitFailed::Undone(e) => storage(e),
-                    CommitFailed::Unknown => Error::OutcomeUnknown,
-                })?;
+            commit_check::commit(
+                self.unchecked_conn(),
+                &self.mls.faults,
+                self.changes.get(),
+                release,
+            )
+            .map_err(|failed| match failed {
+                CommitFailed::Undone(e) => storage(e),
+                CommitFailed::Unknown => Error::OutcomeUnknown,
+            })?;
         } else {
             release().map_err(|e| self.failed(e))?;
         }
@@ -2326,7 +2342,7 @@ impl sealed::Backend for SqliteStore {
             .injected(UNDO)
             .map_or_else(
                 || {
-                    self.conn()
+                    self.unchecked_conn()
                         .execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))
                 },
                 Err,
@@ -2335,11 +2351,11 @@ impl sealed::Backend for SqliteStore {
         if outer > 0 {
             if undone.is_err() {
                 self.undo_all.set(true);
-                if self.conn().is_autocommit() {
+                if self.unchecked_conn().is_autocommit() {
                     // SQLite rolled everything back by itself. What the outer
                     // ones still write must not be kept on its own.
                     let again = format!("SAVEPOINT {SAVEPOINT};").repeat(outer);
-                    self.conn()
+                    self.unchecked_conn()
                         .execute_batch(&again)
                         .map_err(|e| self.failed(e))?;
                 }
@@ -2359,17 +2375,16 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn journal_get(&self, scope: &[u8], key: &str) -> Result<Option<JournalRow>> {
-        self.read(|| {
-            self.conn()
-                .query_row(
-                    &format!(
-                        "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
+        self.read(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
                          WHERE scope = ?1 AND key = ?2"
-                    ),
-                    (scope, key),
-                    journal_row,
-                )
-                .optional()
+                ),
+                (scope, key),
+                journal_row,
+            )
+            .optional()
         })
     }
 
@@ -2395,17 +2410,16 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn journal_pending(&self) -> Result<Vec<JournalRow>> {
-        let rows = || {
+        let rows = |conn: &Connection| {
             if let Some(e) = self.mls.faults.injected(JOURNAL_LIST) {
                 return Err(e);
             }
-            self.conn()
-                .prepare(&format!(
-                    "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
+            conn.prepare(&format!(
+                "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
                      WHERE result IS NOT NULL ORDER BY at, rowid"
-                ))?
-                .query_map((), journal_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()
+            ))?
+            .query_map((), journal_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()
         };
         // Checked: a damaged page may read as zeros, and an entry that is only
         // read wrong mustn't be taken for a damaged one.
@@ -2449,9 +2463,8 @@ impl sealed::Backend for SqliteStore {
         if let Some(e) = self.mls.faults.injected(RECORD_READ) {
             return Err(self.failed(e));
         }
-        let value = || {
-            self.conn()
-                .prepare_cached("SELECT value FROM agentconnect_records WHERE key = ?1")?
+        let value = |conn: &Connection| {
+            conn.prepare_cached("SELECT value FROM agentconnect_records WHERE key = ?1")?
                 .query_row((key,), |row| row.get(0))
                 .optional()
         };
@@ -2468,6 +2481,13 @@ impl sealed::Backend for SqliteStore {
             None => conn.execute("DELETE FROM agentconnect_records WHERE key = ?1", (key,)),
         })
         .map(drop)
+    }
+
+    fn record_keys(&self, first: &[u8], last: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.read(|conn| {
+            conn.prepare_cached("SELECT key FROM agentconnect_records WHERE key BETWEEN ?1 AND ?2")
+                .and_then(|mut stmt| stmt.query_map((first, last), |r| r.get(0))?.collect())
+        })
     }
 }
 
@@ -2694,7 +2714,7 @@ mod tests {
             ("rollback", |s| {
                 s.begin()?;
                 s.begin()?;
-                s.conn().execute_batch("ROLLBACK").unwrap();
+                s.unchecked_conn().execute_batch("ROLLBACK").unwrap();
                 s.rollback()
             }),
         ];
@@ -2702,7 +2722,7 @@ mod tests {
         let key = DbKey::generate(&Rng::for_test("noted")).unwrap();
         let store = SqliteStore::open(&dir.path().join("core.db"), &key).unwrap();
         let tables: Vec<String> = store
-            .conn()
+            .unchecked_conn()
             .prepare(
                 "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
             )
@@ -2713,7 +2733,7 @@ mod tests {
             .unwrap();
         for table in tables {
             let drop = format!("DROP TABLE \"{table}\"");
-            store.conn().execute_batch(&drop).unwrap();
+            store.unchecked_conn().execute_batch(&drop).unwrap();
         }
         let faults = store.faults().unwrap();
         for (name, call) in calls {
@@ -3029,10 +3049,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(&db(&dir), &key("new")).unwrap();
         assert_eq!(
-            new_store_content(store.conn()),
+            new_store_content(store.unchecked_conn()),
             new_store_content(&migrated)
         );
-        for conn in [store.conn(), &migrated] {
+        for conn in [store.unchecked_conn(), &migrated] {
             let tables: Vec<String> = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap()
@@ -3083,13 +3103,17 @@ mod tests {
             })
             .unwrap();
         assert!(n > 20 && spilled > 0, "{n} statements, {spilled} spilled");
-        let made = new_store_content(store.conn());
+        let made = new_store_content(store.unchecked_conn());
         for n in 0..n {
             let conn = open_keyed(&copy(n), &k, OpenFlags::default()).unwrap();
             assert!(is_empty(&conn).unwrap(), "statement {n}");
             drop(conn);
             let store = SqliteStore::open(&copy(n), &k).unwrap();
-            assert_eq!(new_store_content(store.conn()), made, "statement {n}");
+            assert_eq!(
+                new_store_content(store.unchecked_conn()),
+                made,
+                "statement {n}"
+            );
         }
     }
 
@@ -3110,7 +3134,7 @@ mod tests {
                 break;
             };
             assert!(e.to_string().contains("is full"), "{full} pages: {e}");
-            assert!(is_empty(store.conn()).unwrap(), "{full} pages");
+            assert!(is_empty(store.unchecked_conn()).unwrap(), "{full} pages");
             full += 1;
         }
         assert!(full > 10, "{full}");
@@ -3132,7 +3156,7 @@ mod tests {
             Ok(())
         });
         assert!(failed.is_err());
-        assert!(is_empty(store.conn()).unwrap());
+        assert!(is_empty(store.unchecked_conn()).unwrap());
     }
 
     /// An earlier version ran the migrations on a new file one by one: one
@@ -3153,7 +3177,7 @@ mod tests {
         let mut migrated = crate::db::open_memory().unwrap();
         migrate(&mut migrated).unwrap();
         assert_eq!(
-            new_store_content(store.conn()),
+            new_store_content(store.unchecked_conn()),
             new_store_content(&migrated)
         );
     }
@@ -3468,7 +3492,7 @@ mod tests {
         // A rollback journal emptied at each commit: none with bytes in it is
         // left beside the store at rest.
         let mode: String = store
-            .conn()
+            .unchecked_conn()
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "truncate");
@@ -3576,7 +3600,7 @@ mod tests {
         use super::sealed::Backend as _;
 
         let mark = |s: &SqliteStore| -> i32 {
-            s.conn()
+            s.unchecked_conn()
                 .query_row("PRAGMA application_id", [], |r| r.get(0))
                 .unwrap()
         };
@@ -3602,7 +3626,7 @@ mod tests {
         assert_eq!(mark(&store), before + 1, "nor after one that wrote");
         // The number wraps around.
         store
-            .conn()
+            .unchecked_conn()
             .execute_batch(&format!("PRAGMA application_id = {}", i32::MAX))
             .unwrap();
         step(&store, true);
@@ -3641,7 +3665,7 @@ mod tests {
 
     fn journal_mode(store: &SqliteStore) -> String {
         store
-            .conn()
+            .unchecked_conn()
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap()
     }
@@ -4080,7 +4104,7 @@ mod tests {
 
     fn rows(store: &SqliteStore, table: &str) -> i64 {
         store
-            .conn()
+            .unchecked_conn()
             .query_row(&format!("SELECT count(*) FROM {table}"), (), |r| r.get(0))
             .unwrap()
     }
@@ -4277,7 +4301,7 @@ mod tests {
     /// Every `table.column` of the SQLite store with a value that contains
     /// the group id in one of its forms.
     fn sqlite_references(store: &SqliteStore, group_id: &[u8]) -> Vec<String> {
-        let conn = store.conn();
+        let conn = store.unchecked_conn();
         let columns: Vec<(String, String)> = conn
             .prepare(
                 "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c \
@@ -4510,10 +4534,10 @@ mod tests {
     /// `store` with quick rollbacks, and the tables it lists.
     fn quick(store: SqliteStore) -> (SqliteStore, Vec<String>) {
         store
-            .conn()
+            .unchecked_conn()
             .execute_batch("PRAGMA synchronous = OFF")
             .unwrap();
-        let tables = mls_group_tables(store.conn()).unwrap();
+        let tables = mls_group_tables(store.unchecked_conn()).unwrap();
         assert!(tables.len() > 3);
         (store, tables)
     }
@@ -4531,7 +4555,7 @@ mod tests {
             store.put_record(b"k", Some(&[0; 5000])).unwrap();
             store.rollback().unwrap();
             assert_eq!(
-                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                mls_group_tables(store.unchecked_conn()).map_err(|e| e.to_string()),
                 Ok(tables.clone()),
                 "{round}"
             );
@@ -4553,7 +4577,7 @@ mod tests {
             store.rollback().unwrap();
             store.commit().unwrap();
             assert_eq!(
-                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                mls_group_tables(store.unchecked_conn()).map_err(|e| e.to_string()),
                 Ok(tables.clone()),
                 "{round}"
             );
@@ -4578,10 +4602,10 @@ mod tests {
             store.put_record(b"k", Some(&[0; 5000])).unwrap();
             let again = "INSERT OR ROLLBACK INTO agentconnect_records \
                          SELECT key, value FROM agentconnect_records WHERE key = x'68656c64'";
-            store.conn().execute(again, []).unwrap_err();
+            store.unchecked_conn().execute(again, []).unwrap_err();
             store.rollback().unwrap();
             assert_eq!(
-                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                mls_group_tables(store.unchecked_conn()).map_err(|e| e.to_string()),
                 Ok(tables.clone()),
                 "{round}"
             );
@@ -4599,7 +4623,7 @@ mod tests {
         let (store, tables) = quick(store);
         for round in 0..ROLLBACKS {
             // Page 1 is only at risk once the schema was read from it.
-            assert_eq!(mls_group_tables(store.conn()).unwrap(), tables);
+            assert_eq!(mls_group_tables(store.unchecked_conn()).unwrap(), tables);
             let step = || -> Result<()> {
                 store.begin()?;
                 store.begin()?;
@@ -4627,7 +4651,7 @@ mod tests {
         store.put_record(b"b", Some(b"2")).unwrap();
         for round in 0..ROLLBACKS {
             let sql = "SELECT value FROM agentconnect_records";
-            let mut read = store.conn().prepare_cached(sql).unwrap();
+            let mut read = store.unchecked_conn().prepare_cached(sql).unwrap();
             let mut rows = read.query([]).unwrap();
             rows.next().unwrap().unwrap();
             store.begin().unwrap();
@@ -4639,7 +4663,7 @@ mod tests {
             store.commit().unwrap();
             assert!(!store.rolled_back.get(), "gone");
             assert_eq!(
-                mls_group_tables(store.conn()).map_err(|e| e.to_string()),
+                mls_group_tables(store.unchecked_conn()).map_err(|e| e.to_string()),
                 Ok(tables.clone()),
                 "{round}"
             );
@@ -4650,7 +4674,10 @@ mod tests {
     /// Whether what `store` commits now is there for a fresh open.
     fn keeps_what_it_commits(store: SqliteStore, path: &Path) {
         use sealed::Backend as _;
-        assert!(store.conn().is_autocommit(), "no transaction is left open");
+        assert!(
+            store.unchecked_conn().is_autocommit(),
+            "no transaction is left open"
+        );
         store.begin().unwrap();
         store.put_record(b"later", Some(b"v")).unwrap();
         store.commit().unwrap();
@@ -4676,12 +4703,12 @@ mod tests {
         // Until it happens: about once in 5,000 rounds.
         for round in 0.. {
             assert!(round < 200_000, "no page was read wrong");
-            mls_group_tables(store.conn()).unwrap();
+            mls_group_tables(store.unchecked_conn()).unwrap();
             store.begin().unwrap();
             store.begin().unwrap();
             store.put_record(b"k", Some(&[0; 5000])).unwrap();
             store.rollback().unwrap();
-            let read_wrong = mls_group_tables(store.conn()).is_err();
+            let read_wrong = mls_group_tables(store.unchecked_conn()).is_err();
             if read_wrong {
                 let _ = store.put_record(b"undone", Some(b"v"));
             }
@@ -4711,7 +4738,7 @@ mod tests {
             // SQLite rolls everything back by itself.
             let again = "INSERT OR ROLLBACK INTO agentconnect_records \
                          SELECT key, value FROM agentconnect_records WHERE key = x'68656c64'";
-            store.conn().execute(again, []).unwrap_err();
+            store.unchecked_conn().execute(again, []).unwrap_err();
             store.rollback().unwrap_err();
             store.put_record(b"undone", Some(b"v")).unwrap();
             for _ in 2..depth {
@@ -4743,8 +4770,11 @@ mod tests {
             result: Some(b"r".to_vec()),
             context: None,
         };
-        let uses: [(&str, Uses); 8] = [
+        let uses: [(&str, Uses); 9] = [
             ("get_record", |s| Ok(s.get_record(b"undone")?.is_some())),
+            ("record_keys", |s| {
+                Ok(!s.record_keys(b"undone", b"undone")?.is_empty())
+            }),
             ("journal_get", |s| {
                 Ok(s.journal_get(b"s", "undone")?.is_some())
             }),
@@ -4783,7 +4813,10 @@ mod tests {
                 let refused = uses(&store).unwrap_err();
                 assert!(matches!(refused, Error::Storage(_)), "{name}: {refused:?}");
             }
-            assert!(!store.conn().is_autocommit(), "{name}: still open");
+            assert!(
+                !store.unchecked_conn().is_autocommit(),
+                "{name}: still open"
+            );
             store.faults().unwrap().heal();
             assert_eq!(uses(&store), Ok(false), "{name}");
             let alone = store.get_record(b"alone").unwrap();
@@ -4804,7 +4837,7 @@ mod tests {
         let store = SqliteStore::open(&path, &key("rolled-back")).unwrap();
         let open = "BEGIN; INSERT INTO agentconnect_records (key, value) \
                     VALUES (CAST('undone' AS BLOB), x'76')";
-        store.conn().execute_batch(open).unwrap();
+        store.unchecked_conn().execute_batch(open).unwrap();
         store.begin().unwrap();
         store.put_record(b"kept", Some(b"v")).unwrap();
         store.commit().unwrap();

@@ -14,8 +14,9 @@ use crate::error::{Error, Result};
 use crate::group::MemberInfo;
 use crate::leaf_keys::KeptKeys;
 use crate::provider::Store;
+use crate::resync::keys;
 
-fn group_key(kind: &str, group_id: &[u8]) -> Vec<u8> {
+pub(crate) fn group_key(kind: &str, group_id: &[u8]) -> Vec<u8> {
     [
         b"agentconnect/v0/".as_slice(),
         kind.as_bytes(),
@@ -208,6 +209,7 @@ pub(crate) fn delete_group<S: Store>(store: &S, group_id: &[u8]) -> Result<()> {
     store.put_record(&group_key("own-commits", group_id), None)?;
     store.put_record(&group_key("previous-members", group_id), None)?;
     store.put_record(&group_key("leaf-keys", group_id), None)?;
+    keys::delete(store, group_id)?;
     store.put_record(&group_key("welcome-sender", group_id), None)
 }
 

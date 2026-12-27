@@ -615,9 +615,21 @@ fn a_request_over_32_kib_isnt_read() {
 #[test]
 fn debug_shows_no_key_package_or_signature() {
     let s = setup("resync-debug");
-    let request = s.request();
+    let mut request = s.request();
+    // A group id may spell anything, also the name of a field.
+    let group_id = "sigsigsigsigsigsigsigA";
+    request.group_id = b64_decode_array(group_id, "group_id").unwrap();
     let shown = format!("{request:?}");
     assert!(shown.contains("ResyncRequest"), "{shown}");
-    assert!(!shown.contains("sig"), "{shown}");
-    assert!(!shown.contains("key_package"), "{shown}");
+    assert!(shown.contains(group_id), "{shown}");
+    for (name, value) in [
+        ("sig:", &request.sig[..]),
+        ("key_package:", &request.key_package),
+    ] {
+        assert!(!shown.contains(name), "{shown}");
+        // As base64 and as a list of numbers, from its first bytes on.
+        assert!(!shown.contains(&b64(&value[..12])), "{shown}");
+        let numbers = format!("{:?}", &value[..12]);
+        assert!(!shown.contains(numbers.trim_end_matches(']')), "{shown}");
+    }
 }
