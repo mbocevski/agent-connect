@@ -1,8 +1,11 @@
 # The browser member's headless-browser set (ADR-011 phase 4, the harness's
 # browser host): runtime-wasm in headless Chromium, Firefox and WebKit against
 # the harness relay (just test-browser). Called from nightly.yml; also runs on
-# a pull request that changes the set itself, and on demand. Non-gating, and
-# not part of the PR pipeline's required checks.
+# a pull request that changes the set itself or runtime-wasm, and on demand.
+# A change in runtime/ or core/ doesn't start it: nearly every pull request has
+# one, and this takes half an hour. One that can affect a browser member is
+# checked by starting it by hand (TESTING.md). Non-gating, and not part of the PR
+# pipeline's required checks.
 #
 # Playwright comes from the `browser` dependency group, its version locked
 # (and its wheel hash-checked) in uv.lock; it downloads the browser builds
@@ -17,6 +20,7 @@ on:
   pull_request:
     paths:
       - "harness/browser/**"
+      - "runtime-wasm/**"
       - "scripts/browser-tests.sh"
       - ".github/workflows/browser-tests.yml"
 
