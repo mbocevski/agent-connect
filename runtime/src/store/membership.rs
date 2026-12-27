@@ -8,13 +8,15 @@
 //! member's `instances`, a card) is written as `json.dumps` writes it,
 //! keys in the order given, so both runtimes leave the same text.
 
+use std::collections::BTreeMap;
+
 use super::{SqlValue, StorageError, Tx, groups, t};
 use crate::pyjson::{self, Json};
 
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 18] = [
+pub const GROUP_KEYS: [&str; 19] = [
     "close_pending",
     "card_held",
     "trigger_msg",
@@ -33,7 +35,20 @@ pub const GROUP_KEYS: [&str; 18] = [
     "key-renewal",
     "vote-came",
     REJOINED,
+    BEFORE_RETURN,
 ];
+
+/// The `kv` key, with the group and the identity, of the last message (its
+/// `inbox.seq`) that a member had sent before it returned to the group, if one
+/// still waited here then.
+const BEFORE_RETURN: &str = "before-return";
+
+// With more epochs, a message from before a removal could be read, and get its
+// place in the inbox, after the return.
+const _: () = assert!(
+    crate::floor::PAST_EPOCHS == 1,
+    "`before-return` counts on one past epoch"
+);
 
 /// The `kv` key of a group this instance rejoined: the epoch it did that in,
 /// and whether the human was told that messages from before it are lost.
@@ -368,19 +383,90 @@ pub fn delete(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     })
 }
 
-/// Whether `identity` is no member of the group any more, or this node
-/// isn't (`Store.sender_gone`); `false` for a group the store doesn't know.
+/// What a message's sender is to the group, by the membership it sent it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderNow {
+    /// Still the member that sent it, as far as this node knows. Also in a
+    /// group the store doesn't know.
+    Member,
+    /// No member any more, or this node isn't.
+    Gone,
+    /// A member again: it, or this node, was gone since it sent the message.
+    Returned,
+}
+
+/// What `identity` is to the group now, seen from its message `msg_id`.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn sender_gone(tx: &dyn Tx, group_id: &str, identity: &str) -> Result<bool, StorageError> {
-    let rows = tx.query(
+pub fn sender_now(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+    msg_id: &str,
+) -> Result<SenderNow, StorageError> {
+    let gone = tx.query(
         "SELECT 1 FROM groups g WHERE g.group_id = ? AND (g.status != 'active' OR NOT EXISTS \
          (SELECT 1 FROM members m WHERE m.group_id = g.group_id AND m.identity = ?))",
         &[t(group_id), t(identity)],
     )?;
-    Ok(!rows.is_empty())
+    if !gone.is_empty() {
+        return Ok(SenderNow::Gone);
+    }
+    let before = tx.query(
+        "SELECT 1 FROM inbox i JOIN kv k ON k.key = ? \
+         WHERE i.state = 'pending' AND i.group_id = ? AND i.msg_id = ? \
+         AND i.seq <= CAST(k.value AS INTEGER) AND json_valid(i.delivery) \
+         AND json_extract(i.delivery, '$.sender.identity') = ?",
+        &[
+            t(&before_return(group_id, identity)),
+            t(group_id),
+            t(msg_id),
+            t(identity),
+        ],
+    )?;
+    Ok(if before.is_empty() {
+        SenderNow::Member
+    } else {
+        SenderNow::Returned
+    })
+}
+
+fn before_return(group_id: &str, identity: &str) -> String {
+    format!("{BEFORE_RETURN}/{group_id}/{identity}")
+}
+
+/// These are in the group again, or for the first time. What one had sent
+/// before and still waits here is of its earlier membership. Its place in the
+/// inbox tells: a message is read in its epoch or the next one
+/// ([`crate::floor::PAST_EPOCHS`]), and a removal and a return are two
+/// commits, so none from before comes in after this. A commit that removes an
+/// identity and adds it again, or replaces its leaf, ends no membership: the
+/// identity was in every epoch, and isn't among `joined`.
+fn returned(tx: &mut dyn Tx, group_id: &str, joined: &[String]) -> Result<(), StorageError> {
+    if joined.is_empty() {
+        return Ok(());
+    }
+    let mut last = BTreeMap::new();
+    for r in tx.query(
+        "SELECT json_extract(delivery, '$.sender.identity'), MAX(seq) FROM inbox \
+         WHERE state IN ('pending', 'held') AND group_id = ? AND json_valid(delivery) \
+         GROUP BY 1",
+        &[t(group_id)],
+    )? {
+        if let Some(identity) = super::opt_text(&r[0], "inbox.delivery")? {
+            last.insert(identity, super::int(&r[1], "inbox.seq")?);
+        }
+    }
+    for identity in joined {
+        let key = before_return(group_id, identity);
+        match last.get(identity) {
+            Some(seq) => super::kv::set(tx, &key, &seq.to_string())?,
+            None => super::kv::delete(tx, &key)?,
+        }
+    }
+    Ok(())
 }
 
 /// Replace the group's member set with `members`, `(identity, role,
@@ -431,6 +517,7 @@ pub fn set_members(
             .collect();
         joined.sort();
         joined.dedup();
+        returned(tx, group_id, &joined)?;
         Ok((joined, gone))
     })
 }

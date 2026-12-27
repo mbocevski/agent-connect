@@ -9,9 +9,10 @@ from typing import Any
 import pytest
 from a2a.types import Message, Part, Role
 
-from agentconnect.a2a_adapter import convert
+from agentconnect.a2a_adapter import A2AAdapter, convert
 from agentconnect.a2a_adapter import open_tasks as open_tasks_module
 from agentconnect.a2a_adapter.open_tasks import PER_PEER
+from agentconnect.adapter import Delivery, DeliveryResult, GroupView
 from agentconnect_harness.a2a_agents import AgentServer, ScriptedExecutor, a2a_node, a2a_of
 from agentconnect_harness.cluster import WAIT, Cluster, advance_until
 
@@ -203,7 +204,23 @@ async def test_a_member_that_went_before_a_restart_holds_nobody_up_after_it(
         await agent.stop()
 
 
-async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster) -> None:
+def hold_last(adapter: A2AAdapter) -> asyncio.Event:
+    """Keeps the last ``wait`` from ``adapter`` until the event is set."""
+    trigger, released = adapter._trigger, asyncio.Event()
+
+    async def held(group: GroupView, d: Delivery) -> DeliveryResult:
+        if d.body["parts"][-1]["text"] == f"wait {PER_PEER + 2}":
+            await released.wait()
+        return await trigger(group, d)
+
+    adapter._trigger = held
+    return released
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster, late: bool) -> None:
+    """And nothing more of what it had sent before, also if that is handed over
+    only after the return."""
     executor = ScriptedExecutor()
     agent = AgentServer(executor, "tasks")
     await agent.start()
@@ -217,6 +234,7 @@ async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster) ->
 
         await b.idle()
         await cluster.invite(b, c, gid)
+        released = hold_last(a2a_of(b)) if late else asyncio.Event()
         for i in range(PER_PEER + 3):
             await c.send(gid, body(f"wait {i}"), to=[b.me])
         open_tasks = a2a_of(b)._open
@@ -228,12 +246,50 @@ async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster) ->
         await c.accept_invite((await b.create_invite(gid))["url"], rejoin=gid)
         await c.wait(lambda: status() == "active")
         await cluster.settle(gid, epoch + 1)
+        released.set()
         await c.send(gid, body("wait after the return"), to=[b.me])
         await cluster.until_passing(
             lambda: executor.received[-1].message.parts[-1].text == "wait after the return", WAIT
         )
         # And as a member's: its task stays open.
         assert not open_tasks.departed(gid, c.me)
+        await cluster.until_passing(lambda: len(open_tasks._counted) == 1, WAIT)
+        assert len(executor.received) == PER_PEER + 1
+    finally:
+        await agent.stop()
+
+
+async def test_what_came_before_this_nodes_own_return_stays_dropped(cluster: Cluster) -> None:
+    executor = ScriptedExecutor()
+    agent = AgentServer(executor, "tasks")
+    await agent.start()
+    try:
+        a = await cluster.node("a")
+        b = await a2a_node(cluster, "b", agent)
+        gid = await a.create_group("Group", "The agent is gone and back")
+
+        def status() -> str:
+            return str((b.group_info(gid) or {}).get("status"))
+
+        await a.idle()
+        await cluster.invite(a, b, gid)
+        released = hold_last(a2a_of(b))
+        for i in range(PER_PEER + 3):
+            await a.send(gid, body(f"wait {i}"), to=[b.me])
+        open_tasks = a2a_of(b)._open
+        await cluster.until_passing(lambda: bool(open_tasks._waiting), WAIT)
+        await a.remove_member(gid, b.me)
+        await cluster.until_passing(lambda: status() == "removed", WAIT)
+        await cluster.until_passing(lambda: open_tasks.gone(gid, a.me), WAIT)
+        epoch = a.epoch(gid)
+        await b.accept_invite((await a.create_invite(gid))["url"], rejoin=gid)
+        await b.wait(lambda: status() == "active")
+        await cluster.settle(gid, epoch + 1)
+        released.set()
+        await a.send(gid, body("wait after the return"), to=[b.me])
+        await cluster.until_passing(
+            lambda: executor.received[-1].message.parts[-1].text == "wait after the return", WAIT
+        )
         await cluster.until_passing(lambda: len(open_tasks._counted) == 1, WAIT)
         assert len(executor.received) == PER_PEER + 1
     finally:

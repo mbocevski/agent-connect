@@ -54,7 +54,8 @@ pub const EXT_SEALED_VOTES: u16 = 0xF0A6;
 pub(crate) const KEPT_CAPABILITIES: [u16; 1] = [EXT_SEALED_VOTES];
 
 /// How many past epochs keep their application secrets, matching the
-/// relay's one-epoch grace window for application messages (SPEC §8.3).
+/// relay's one-epoch grace window for application messages (SPEC §8.3). The
+/// runtime counts on it too (`floor::PAST_EPOCHS`): change both together.
 pub(crate) const MAX_PAST_EPOCHS: usize = 1;
 
 pub(crate) fn ac_extension_types() -> Vec<ExtensionType> {

@@ -14,6 +14,7 @@ use super::Node;
 use super::deliveries::{DELIVERABLE_WAIT, deliverable_in};
 use crate::platform::{Storage as _, StorageError, Timer, Transport};
 use crate::store::a2a::{self, Task};
+use crate::store::membership::SenderNow;
 use crate::store::{a2a_context, membership, tasks};
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -192,20 +193,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
-    /// Whether `identity` is no member of `group_id` any more, or this node
-    /// isn't (`Store.sender_gone`): the A2A adapter keeps nothing of such a
-    /// sender open.
+    /// What `identity` is to `group_id` now, seen from its message `msg_id`:
+    /// the A2A adapter keeps nothing open of one that is gone, or that was
+    /// gone since it sent the message.
     ///
     /// # Errors
     ///
     /// [`StorageError`] from the store, or for a node that is stopped.
-    pub fn a2a_sender_gone(
+    pub fn a2a_sender_now(
         self: &Arc<Self>,
         group_id: &str,
         identity: &str,
-    ) -> Result<bool, StorageError> {
+        msg_id: &str,
+    ) -> Result<SenderNow, StorageError> {
         self.host_tx(DELIVERABLE_WAIT, |tx| {
-            membership::sender_gone(&*tx, group_id, identity)
+            membership::sender_now(&*tx, group_id, identity, msg_id)
         })
     }
 
@@ -222,10 +224,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::json_object;
     use crate::node::DELIVERABLE_WAIT;
     use crate::node::test_support::{node, open_at};
     use crate::platform::{FakeClock, TokioSpawn, TokioTimer};
-    use crate::store::a2a_context;
+    use crate::pyjson::Json;
+    use crate::store::membership::{self, SenderNow};
+    use crate::store::{a2a_context, inbox};
 
     /// The adapter's task map, seen set and request check reach the node's
     /// store, each in its own transaction.
@@ -257,7 +262,8 @@ mod tests {
     fn a_sender_is_gone_with_its_membership_or_this_nodes() {
         let (_dir, node, group) = node();
         let node = Arc::new(node);
-        let gone = |group: &str, who| node.a2a_sender_gone(group, who).unwrap();
+        let gone =
+            |group: &str, who| node.a2a_sender_now(group, who, "m").unwrap() == SenderNow::Gone;
         let set = |sql: &str| {
             node.host_tx(DELIVERABLE_WAIT, |tx| tx.execute(sql, &[]).map(drop))
                 .unwrap();
@@ -272,6 +278,113 @@ mod tests {
             set(&format!("UPDATE groups SET status = '{status}'"));
             assert_eq!(gone(&group, "ac:v0:a"), ended, "{status}");
         }
+    }
+
+    /// What waits of a member that is in the group again is of its earlier
+    /// membership, also what the human still holds; what it sends from then on
+    /// isn't, nor is anyone else's.
+    #[test]
+    fn a_message_belongs_to_the_membership_it_was_sent_in() {
+        const A: &str = "ac:v0:a";
+        const B: &str = "ac:v0:b";
+        let (_dir, node, group) = node();
+        let node = Arc::new(node);
+        let members = |who: &[&str]| {
+            let instances = Json::Array(Vec::new());
+            let who: Vec<_> = who.iter().map(|i| (*i, "member", &instances)).collect();
+            node.host_tx(DELIVERABLE_WAIT, |tx| {
+                membership::set_members(tx, &group, &who).map(drop)
+            })
+            .unwrap();
+        };
+        let came = |sender: &str, msg_id: &str, state: &str| {
+            // As the node files one: under the mailbox it came from.
+            let body = json_object! {"sender": json_object! {"identity": sender}};
+            let sender = "mailbox";
+            node.host_tx(DELIVERABLE_WAIT, |tx| {
+                inbox::record(
+                    tx,
+                    sender,
+                    msg_id,
+                    Some(&group),
+                    state,
+                    0,
+                    Some(&body),
+                    None,
+                )
+            })
+            .unwrap();
+        };
+        let now = |sender: &str, msg_id: &str| node.a2a_sender_now(&group, sender, msg_id).unwrap();
+        members(&[A, B]);
+        came(A, "a1", "pending");
+        came(A, "a2", "held");
+        came(B, "b1", "pending");
+        assert_eq!(now(A, "a1"), SenderNow::Member);
+        members(&[B]);
+        assert_eq!(now(A, "a1"), SenderNow::Gone);
+        members(&[A, B]);
+        came(A, "a3", "pending");
+        // The human lets the held one through.
+        node.host_tx(DELIVERABLE_WAIT, |tx| {
+            tx.execute("UPDATE inbox SET state = 'pending'", &[])
+                .map(drop)
+        })
+        .unwrap();
+        for (sender, msg_id, what) in [
+            (A, "a1", SenderNow::Returned),
+            (A, "a2", SenderNow::Returned),
+            (A, "a3", SenderNow::Member),
+            (B, "b1", SenderNow::Member),
+            (B, "a1", SenderNow::Member),
+        ] {
+            assert_eq!(now(sender, msg_id), what, "{sender} {msg_id}");
+        }
+        // Another commit changes nothing for those that stay, also one that
+        // removes an identity's only leaf and adds it again, or replaces it:
+        // the identity was in every epoch.
+        let leaf = |id: &str| {
+            Json::Array(vec![
+                json_object! {"instance_id": id, "mailbox_id": format!("mb-{id}")},
+            ])
+        };
+        for id in ["01", "02"] {
+            node.host_tx(DELIVERABLE_WAIT, |tx| {
+                let (a, b) = (leaf(id), leaf("0b"));
+                let who = [(A, "member", &a), (B, "member", &b)];
+                let (joined, gone) = membership::set_members(tx, &group, &who)?;
+                assert_eq!((joined.len(), gone.len()), (0, 0));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(now(A, "a3"), SenderNow::Member);
+        }
+
+        // This node was gone: everyone's from before is of an earlier one.
+        node.host_tx(DELIVERABLE_WAIT, |tx| membership::delete_data(tx, &group))
+            .unwrap();
+        members(&[A, B]);
+        came(B, "b2", "pending");
+        assert_eq!(now(A, "a3"), SenderNow::Returned);
+        assert_eq!(now(B, "b1"), SenderNow::Returned);
+        assert_eq!(now(B, "b2"), SenderNow::Member);
+
+        // Nothing is kept of a return with nothing waiting.
+        let marks = || {
+            node.host_tx(DELIVERABLE_WAIT, |tx| {
+                tx.query("SELECT 1 FROM kv WHERE key LIKE 'before-return/%'", &[])
+            })
+            .unwrap()
+            .len()
+        };
+        assert_eq!(marks(), 2);
+        node.host_tx(DELIVERABLE_WAIT, |tx| {
+            tx.execute("UPDATE inbox SET state = 'done'", &[]).map(drop)
+        })
+        .unwrap();
+        members(&[]);
+        members(&[A, B]);
+        assert_eq!(marks(), 0);
     }
 
     const MAIN: &str = "a2a";

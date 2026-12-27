@@ -16,6 +16,7 @@
 use std::sync::{Arc, Weak};
 
 use agentconnect_runtime::platform::StorageError;
+use agentconnect_runtime::store::membership::SenderNow;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
@@ -163,11 +164,22 @@ impl A2AStore {
         })
     }
 
-    /// Whether `identity` is no member of `group_id` any more, or this node
-    /// isn't.
-    fn sender_gone(&self, py: Python<'_>, group_id: &str, identity: &str) -> PyResult<bool> {
-        on_node(py, &self.node, |node| {
-            node.a2a_sender_gone(group_id, identity)
+    /// What `identity` is to `group_id` now, seen from its message `msg_id`:
+    /// `member`, `gone`, or `returned` if it, or this node, was gone since.
+    fn sender_now(
+        &self,
+        py: Python<'_>,
+        group_id: &str,
+        identity: &str,
+        msg_id: &str,
+    ) -> PyResult<&'static str> {
+        let now = on_node(py, &self.node, |node| {
+            node.a2a_sender_now(group_id, identity, msg_id)
+        })?;
+        Ok(match now {
+            SenderNow::Member => "member",
+            SenderNow::Gone => "gone",
+            SenderNow::Returned => "returned",
         })
     }
 

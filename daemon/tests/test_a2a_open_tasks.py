@@ -311,8 +311,22 @@ class OneMember:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
-    def sender_gone(self, group_id: str, identity: str) -> bool:
-        return group_id == "one" and identity != "ac:v0:c"
+    def sender_now(self, group_id: str, identity: str, msg_id: str) -> str:
+        return "gone" if group_id == "one" and identity != "ac:v0:c" else "member"
+
+
+class Returned:
+    """The node's store, for which every message named ``old`` something is
+    from before its sender, or this node, came back."""
+
+    def __init__(self, store: NodeStore) -> None:
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def sender_now(self, group_id: str, identity: str, msg_id: str) -> str:
+        return "returned" if msg_id.startswith("old") else "member"
 
 
 async def test_the_runtime_knows_who_is_gone_when_no_event_said_so(
@@ -338,6 +352,94 @@ async def test_the_runtime_knows_who_is_gone_when_no_event_said_so(
             await cancelled(queue)
         finally:
             await host.adapter.aclose()
+
+
+@pytest_asyncio.fixture
+async def returning(host: Host, tmp_path: Path, rng: random.Random) -> AsyncIterator[Host]:
+    """:func:`host` over :class:`Returned`."""
+    async with node_store(tmp_path / "data", rng.getrandbits(63)) as store:
+        host.adapter.bind_node_store(cast("NodeStore", Returned(store)))
+        try:
+            yield host
+        finally:
+            await cancelled(*host.queues)
+            await host.adapter.aclose()
+
+
+#: How a member goes and comes back, and how this node does.
+WAYS = [("member_removed", "member_joined", "ac:v0:busy"), ("removed", "joined", None)]
+
+
+@pytest.mark.parametrize("told", [False, True])
+@pytest.mark.parametrize(("went", "back", "who"), WAYS)
+async def test_what_was_dropped_of_the_gone_stays_dropped_after_the_return(
+    returning: Host, went: str, back: str, who: str | None, told: bool
+) -> None:
+    host, peer = returning, "ac:v0:busy"
+    queue = host.queue("one", peer, PER_PEER + 1)
+    await host.full()
+    await host.adapter.on_event(None, _gone("one", went, who))
+    await asyncio.wait_for(queue, SOON)
+    if told:
+        await host.adapter.on_event(None, _gone("one", back, who))
+    for i in range(2):
+        old = delivery("one", peer, f"old-{i}", "wait from before")
+        assert await asyncio.wait_for(host.deliver(old), SOON) is DeliveryResult.ACK
+    assert host.waits() == PER_PEER
+    # What it sends as a member again arrives, and its task stays open.
+    await host.deliver(delivery("one", peer, "new", "wait as a member again"))
+    assert host.waits() == PER_PEER + 1
+    assert len(host.adapter._open._counted) == 1
+    # Nothing is left of the first departure: the next one is its own.
+    assert not host.adapter._open._departed
+    assert not host.adapter._open._gone
+    await host.adapter.on_event(None, _gone("one", "member_left", peer))
+    assert host.adapter._open.patience("one", peer) == GONE_SECS
+    assert not host.adapter._open.gone("one", peer)
+
+
+async def test_what_a_member_sent_before_its_return_keeps_nothing_open(returning: Host) -> None:
+    """The adapter needs no event for it, as after a restart."""
+    peer = "ac:v0:busy"
+    for i in range(PER_PEER + 2):
+        old = delivery("one", peer, f"old-{i}", "wait from before")
+        assert await asyncio.wait_for(returning.deliver(old), SOON) is DeliveryResult.ACK
+    assert returning.waits() == PER_PEER + 2
+    await _until(lambda: not returning.adapter._open._counted and returning.connections() == 0)
+    # All of them share one time limit, which isn't that of a later departure.
+    left = returning.adapter._open.patience("one", peer, earlier=True)
+    assert left is not None
+    assert left < GONE_SECS
+    assert returning.adapter._open.patience("one", peer) is None
+
+
+async def test_a_leaf_replaced_in_one_commit_is_no_return(returning: Host) -> None:
+    """The runtime says that the member joined, and never that it was gone."""
+    host, peer = returning, "ac:v0:busy"
+    await host.deliver(delivery("one", peer, "first", "wait before the commit"))
+    await host.adapter.on_event(None, _gone("one", "member_joined", peer))
+    await host.deliver(delivery("one", peer, "second", "wait after it"))
+    turns = host.adapter._open._counted
+    assert [t.earlier for t in turns] == [False, False]
+    assert not host.adapter._open.departed("one", peer, earlier=True)
+
+
+async def test_a_return_while_the_agent_answers_keeps_nothing_open(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer, go = "ac:v0:c", _thinks(host, monkeypatch)
+    await host.adapter.on_event(None, _gone("one", "member_left", peer))
+    thinks = asyncio.create_task(host.deliver(delivery("one", peer, "think", "think")))
+    await host.executor.wait_for(1, SOON)
+    (turn,) = host.adapter._open._counted
+    await host.adapter.on_event(None, _gone("one", "member_joined", peer))
+    assert turn.earlier
+    # The human removes the member again to free the group: that goes for both.
+    await host.adapter.on_event(None, _gone("one", "member_removed", peer))
+    assert await asyncio.wait_for(thinks, SOON) is DeliveryResult.ACK
+    assert host.adapter._open.gone("one", peer)
+    assert host.adapter._open.gone("one", peer, earlier=True)
+    go.set()
 
 
 @pytest.mark.parametrize("event", ["member_removed", "member_left"])
@@ -566,18 +668,18 @@ async def test_a_gone_members_time_ends_until_it_is_back() -> None:
 
 async def test_what_the_runtime_says_of_a_sender_counts_until_it_says_otherwise() -> None:
     tasks = OpenTasks()
-    tasks.sender("a", "p", gone=False)
+    tasks.sender("a", "p", "member")
     assert tasks.patience("a", "p") is None
-    tasks.sender("a", "p", gone=True)
+    tasks.sender("a", "p", "gone")
     tasks.spent("a", "p", GONE_SECS - 1)
-    tasks.sender("a", "p", gone=True)  # with its next message
+    tasks.sender("a", "p", "gone")  # with its next message
     assert tasks.patience("a", "p") == 1
     tasks.spent("a", "p", 1)
     assert tasks.gone("a", "p")
     assert not tasks.departed("a", "q")
-    tasks.sender("a", "q", gone=False)  # another member says nothing about it
+    tasks.sender("a", "q", "member")  # another member says nothing about it
     assert tasks.gone("a", "p")
-    tasks.sender("a", "p", gone=False)
+    tasks.sender("a", "p", "member")
     assert (tasks.gone("a", "p"), tasks.patience("a", "p")) == (False, None)
 
 

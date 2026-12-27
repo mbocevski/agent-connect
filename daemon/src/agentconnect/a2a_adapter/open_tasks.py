@@ -6,13 +6,15 @@ share each, and past a total only a group with nothing open gets one more. A
 message over a limit waits for one that ends. What a member that is gone, or a
 group that is, still has open ends then. What such a member had sent before
 still goes to the agent, but never holds up its group again: nobody could
-remove the member any more.
+remove the member any more. The same goes for it once the member is back: a
+message is judged by the membership it was sent in.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from typing import Literal
 
 from agentconnect import log
 
@@ -24,16 +26,20 @@ TOTAL = 64  # past it a group with nothing open still gets one
 # hold up its group: nobody could free the group by removing it any more.
 GONE_SECS = 60.0
 
+# The group, the member or None for this node, and whether it came back since.
+type _Departure = tuple[str, str | None, bool]
+
 
 class Turn:
     """One message for the local agent: from :meth:`begin`, in the task that
     sends it, until that task has sent it and what forwards the agent's
     answer, if anything does, has ended."""
 
-    __slots__ = ("_answer", "_dropped", "_open", "_sending", "group_id", "peer")
+    __slots__ = ("_answer", "_dropped", "_open", "_sending", "earlier", "group_id", "peer")
 
-    def __init__(self, open_: OpenTasks, group_id: str, peer: str) -> None:
+    def __init__(self, open_: OpenTasks, group_id: str, peer: str, *, earlier: bool) -> None:
         self._open, self.group_id, self.peer = open_, group_id, peer
+        self.earlier = earlier  # sent before the peer, or this node, went and came back
         self._sending: asyncio.Task[object] | None = None
         self._answer: asyncio.Task[None] | None = None
         self._dropped = False
@@ -54,7 +60,13 @@ class Turn:
         if self._answer is None:
             self._open.end(self)
         else:
-            self._answer.add_done_callback(lambda _: self._open.end(self))
+            self._answer.add_done_callback(self._ended)
+
+    def _ended(self, _answer: asyncio.Task[None]) -> None:
+        # It holds this turn: together they would keep the stream, and with it
+        # the connection, open.
+        self._answer = None
+        self._open.end(self)
 
     def is_sending(self) -> bool:
         """Whether it holds up its group's next messages."""
@@ -90,11 +102,13 @@ class OpenTasks:
         # Members that went, by group, with what is left of GONE_SECS; and
         # those of them whose messages are dropped from now on. Without a
         # member: a group that ended for this node, and so everybody in it.
-        self._departed: dict[tuple[str, str | None], float] = {}
-        self._gone: set[tuple[str, str | None]] = set()
+        # And whether it has ended since, by a return: what was sent before
+        # may still come up.
+        self._departed: dict[_Departure, float] = {}
+        self._gone: set[_Departure] = set()
 
-    def turn(self, group_id: str, peer: str) -> Turn:
-        return Turn(self, group_id, peer)
+    def turn(self, group_id: str, peer: str, *, earlier: bool = False) -> Turn:
+        return Turn(self, group_id, peer, earlier=earlier)
 
     def _limit(self, turn: Turn) -> str | None:
         """The limit one more message would pass, if any."""
@@ -112,15 +126,15 @@ class OpenTasks:
         self._peers[turn.peer] += 1
 
     async def admit(self, turn: Turn) -> bool:
-        if self.gone(turn.group_id, turn.peer):
+        if self.gone(turn.group_id, turn.peer, earlier=turn.earlier):
             return False
         limit = self._limit(turn)
         if limit is None:
             self._told.discard(turn.group_id)
             self._count(turn)
             return True
-        if self.departed(turn.group_id, turn.peer):
-            self.give_up(turn.group_id, turn.peer)
+        if self.departed(turn.group_id, turn.peer, earlier=turn.earlier):
+            self.give_up(turn.group_id, turn.peer, earlier=turn.earlier)
             return False
         if turn.group_id not in self._told:
             self._told.add(turn.group_id)
@@ -161,62 +175,84 @@ class OpenTasks:
             self._told.discard(group_id)
         else:
             turns = [t for t in turns if t.peer == peer]
-        self._departed.setdefault((group_id, peer), GONE_SECS)
-        if any(t in self._waiting or (freed and t.is_sending()) for t in turns):
-            self._gone.add((group_id, peer))
+        self._departed.setdefault((group_id, peer, False), GONE_SECS)
+        held_up = [t for t in turns if t in self._waiting or (freed and t.is_sending())]
+        if held_up:
+            self._gone.add((group_id, peer, False))
+        for turn in held_up:
+            if turn.earlier:
+                self.give_up(turn.group_id, turn.peer, earlier=True)
         for turn in turns:
             turn.drop()
 
-    def sender(self, group_id: str, peer: str, *, gone: bool) -> None:
+    def sender(self, group_id: str, peer: str, now: Literal["member", "gone", "returned"]) -> None:
         """What the runtime knows about ``peer`` as a message of its comes up:
         an event may still be on its way, and none tells of a departure from
         before a restart."""
-        if gone:
-            self._departed.setdefault(self._key(group_id, peer), GONE_SECS)
-            return
-        if (group_id, None) in self._departed:
-            self.back(group_id)
-        self.back(group_id, peer)
+        if now != "gone":
+            if (group_id, None, False) in self._departed:
+                self.back(group_id)
+            self.back(group_id, peer)
+        if now == "member":
+            # A group's messages come in order: none from before is left.
+            self._forget((group_id, None, True))
+            self._forget((group_id, peer, True))
+        else:
+            key = self._key(group_id, peer, earlier=now == "returned")
+            self._departed.setdefault(key, GONE_SECS)
 
-    def _key(self, group_id: str, peer: str) -> tuple[str, str | None]:
+    def _key(self, group_id: str, peer: str, *, earlier: bool) -> _Departure:
         """Whose departure counts for ``peer``: the whole group's, if it
         ended."""
-        ended = (group_id, None)
-        return ended if ended in self._departed else (group_id, peer)
+        ended = (group_id, None, earlier)
+        return ended if ended in self._departed else (group_id, peer, earlier)
 
-    def give_up(self, group_id: str, peer: str) -> None:
-        """Drop what comes next of what ``peer``, which is gone, had sent."""
-        self._gone.add(self._key(group_id, peer))
+    def _forget(self, key: _Departure) -> None:
+        self._departed.pop(key, None)
+        self._gone.discard(key)
 
-    def patience(self, group_id: str, peer: str) -> float | None:
+    def give_up(self, group_id: str, peer: str, *, earlier: bool = False) -> None:
+        """Drop what comes next of what ``peer``, which is gone, had sent;
+        ``earlier`` as in :meth:`departed`."""
+        self._gone.add(self._key(group_id, peer, earlier=earlier))
+
+    def patience(self, group_id: str, peer: str, *, earlier: bool = False) -> float | None:
         """How long the agent's first answer to ``peer`` may take: without
         end for a member."""
-        return self._departed.get(self._key(group_id, peer))
+        return self._departed.get(self._key(group_id, peer, earlier=earlier))
 
-    def spent(self, group_id: str, peer: str, seconds: float) -> None:
+    def spent(self, group_id: str, peer: str, seconds: float, *, earlier: bool = False) -> None:
         """The agent took ``seconds`` over a message of ``peer``'s."""
-        key = self._key(group_id, peer)
+        key = self._key(group_id, peer, earlier=earlier)
         left = self._departed.get(key)
         if left is not None:
             self._departed[key] = left - seconds
             if left <= seconds:
-                self.give_up(group_id, peer)
+                self.give_up(group_id, peer, earlier=earlier)
 
     def back(self, group_id: str, peer: str | None = None) -> None:
         """``peer`` is a member of ``group_id`` again, or without one, this
-        node is."""
-        if peer is None:
-            self._departed = {k: s for k, s in self._departed.items() if k[0] != group_id}
-            self._gone = {k for k in self._gone if k[0] != group_id}
-        else:
-            self._departed.pop((group_id, peer), None)
-            self._gone.discard((group_id, peer))
+        node is. What was sent before stays as it was."""
+        for key in [k for k in self._departed if k[0] == group_id and not k[2]]:
+            if peer is not None and key[1] != peer:
+                continue
+            before = (group_id, key[1], True)
+            self._forget(before)
+            self._departed[before] = self._departed.pop(key)
+            if key in self._gone:
+                self._gone.discard(key)
+                self._gone.add(before)
+            for turn in (*self._waiting, *self._counted):
+                if turn.group_id == group_id and key[1] in {None, turn.peer}:
+                    turn.earlier = True
 
-    def departed(self, group_id: str, peer: str) -> bool:
+    def departed(self, group_id: str, peer: str, *, earlier: bool = False) -> bool:
         """Whether ``peer`` is gone from ``group_id``: what it had sent
-        before mustn't hold up the group or stay open."""
-        return self._key(group_id, peer) in self._departed
+        before mustn't hold up the group or stay open. With ``earlier``, for
+        what it had sent before it came back."""
+        return self._key(group_id, peer, earlier=earlier) in self._departed
 
-    def gone(self, group_id: str, peer: str) -> bool:
-        """Whether what ``peer`` had sent before it went is to be dropped."""
-        return self._key(group_id, peer) in self._gone
+    def gone(self, group_id: str, peer: str, *, earlier: bool = False) -> bool:
+        """Whether what ``peer`` had sent before it went is to be dropped;
+        ``earlier`` as in :meth:`departed`."""
+        return self._key(group_id, peer, earlier=earlier) in self._gone

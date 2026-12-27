@@ -621,11 +621,13 @@ class A2AAdapter:
     async def _trigger(self, group: GroupView, d: Delivery) -> DeliveryResult:
         if not await self._ensure_client() or self._client is None or self._plain is None:
             return DeliveryResult.RETRY  # the local agent is unreachable for now
+        earlier = False
         if self._store is not None:
-            gone = self._store.sender_gone(d.group_id, d.sender.identity)
-            self._open.sender(d.group_id, d.sender.identity, gone=gone)
-        turn = self._open.turn(d.group_id, d.sender.identity)
-        allowed = self._open.patience(d.group_id, d.sender.identity)
+            now = self._store.sender_now(d.group_id, d.sender.identity, d.msg_id)
+            self._open.sender(d.group_id, d.sender.identity, now)
+            earlier = now == "returned"
+        turn = self._open.turn(d.group_id, d.sender.identity, earlier=earlier)
+        allowed = self._open.patience(d.group_id, d.sender.identity, earlier=earlier)
         patience = asyncio.timeout(allowed)
         began = asyncio.get_running_loop().time()
         try:
@@ -638,19 +640,19 @@ class A2AAdapter:
                 raise
             # The agent was given it, and nobody waits for the answer. The
             # sender, which is gone, had its time: its next ones are dropped.
-            self._open.give_up(d.group_id, d.sender.identity)
+            self._open.give_up(turn.group_id, turn.peer, earlier=turn.earlier)
             return DeliveryResult.ACK
         except asyncio.CancelledError:
             if not turn.was_dropped():
                 raise
-            if self._open.gone(d.group_id, d.sender.identity):
+            if self._open.gone(turn.group_id, turn.peer, earlier=turn.earlier):
                 return self._drop_gone(d)
             # The agent has it already: it doesn't get it twice.
             return DeliveryResult.ACK
         finally:
             if allowed is not None:  # a member's time doesn't count, if it goes meanwhile
                 took = asyncio.get_running_loop().time() - began
-                self._open.spent(d.group_id, d.sender.identity, took)
+                self._open.spent(turn.group_id, turn.peer, took, earlier=turn.earlier)
             turn.sent()
 
     @staticmethod
@@ -697,7 +699,7 @@ class A2AAdapter:
         # The answer first: it is the group's even when the message can't be
         # recorded as handled, and comes again.
         if first is not None:
-            turn.answered(self._spawn(self._forward(d, first, stream)))
+            turn.answered(self._spawn(self._forward(d, turn, first, stream)))
         self._context.told(d.group_id, self._seen, _seen_key(d.sender.identity, d.msg_id))
         return DeliveryResult.ACK
 
@@ -721,7 +723,7 @@ class A2AAdapter:
         return task
 
     async def _forward(
-        self, d: Delivery, first: StreamResponse, rest: AsyncIterator[StreamResponse]
+        self, d: Delivery, turn: Turn, first: StreamResponse, rest: AsyncIterator[StreamResponse]
     ) -> None:
         """Send what the local agent streams to the group."""
         # SPEC 9.3: everyone sees the progress; only the requester is triggered.
@@ -729,7 +731,7 @@ class A2AAdapter:
         await self._emit(d, addressee, first)
         if convert.is_final(first):
             return
-        if self._open.departed(d.group_id, d.sender.identity):
+        if self._open.departed(turn.group_id, turn.peer, earlier=turn.earlier):
             if isinstance(rest, AsyncGenerator):
                 await rest.aclose()
             return
