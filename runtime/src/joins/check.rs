@@ -18,12 +18,11 @@
 //! because the invite is closed waits the same grace ([`await_welcome`]).
 
 use crate::expire::{self, JOIN_CLOSED_GRACE_SECS, PendingJoin, WELCOME_WAITING};
-use crate::inbound::{BoxFuture, Failure, Kind};
+use crate::inbound::{BoxFuture, Failure};
 use crate::invites::INVITE_WARNING;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
 use crate::relay::RelayError;
-use crate::retention::HOP_MEMORY_SECS;
 use crate::store::{invites, kv};
 
 /// Where the time an invite was first seen closed is kept.
@@ -89,33 +88,23 @@ pub trait CheckJoinsHost {
     fn forget_secret(&self, name: &str) -> Result<(), Failure>;
 }
 
-/// A kv time as Python's `int()` reads it: an integer, with blanks around
-/// it allowed.
-fn seconds(value: &str) -> Result<i64, Failure> {
-    value.trim().parse().map_err(|_| Failure {
-        kind: Kind::Fails,
-        group_id: None,
-        reason: "a kept time isn't a number".into(),
-    })
-}
-
 /// When a join's invite was first seen closed, if the `kept` time can be right:
 /// `None` for one that isn't a number (a damaged store) or that is in the future
 /// (the clock was ahead when it was kept, and was put right since). Such a time
 /// counts as none, so that the join still ends with its warning.
 fn seen_closed(kept: Option<String>, now: i64) -> Option<i64> {
-    kept.and_then(|seen| seconds(&seen).ok())
-        .filter(|seen| *seen <= now)
+    // As Python's `int()` reads it, with blanks around it.
+    kept.and_then(|seen| seen.trim().parse().ok())
+        .filter(|seen: &i64| *seen <= now)
 }
 
 /// Whether a Welcome waits for a locked keystore and may still come
 /// (`_welcome_waiting`).
 fn welcome_waiting<H: CheckJoinsHost + ?Sized>(host: &H) -> Result<bool, Failure> {
-    let since = host.kv_get(WELCOME_WAITING)?.unwrap_or_default();
-    if since.is_empty() {
-        return Ok(false);
-    }
-    Ok(host.now() - seconds(&since)? < HOP_MEMORY_SECS)
+    let kept = host.kv_get(WELCOME_WAITING)?;
+    expire::welcome_waits(kept.as_deref(), host.now(), |again| {
+        host.kv_set(WELCOME_WAITING, again)
+    })
 }
 
 /// The relay refused a join sent again because its invite is closed
@@ -162,7 +151,7 @@ pub fn await_welcome(
 ///
 /// # Errors
 ///
-/// The store's, or a kept Welcome-waiting time that isn't a number.
+/// The store's.
 pub async fn check_joins<H: CheckJoinsHost + ?Sized>(
     host: &H,
     ends: Option<i64>,

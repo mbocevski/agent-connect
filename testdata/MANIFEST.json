@@ -136,7 +136,7 @@
     "runtime-expire.json": {
       "description": "The Python runtime's housekeeping pass (Engine.expire, with _forget_secret, _forget_kept_secrets and _welcome_waiting) against a stand-in engine: kept secrets retried, open invites and pending joins past their expiry (a join's expires_at any JSON value, past the grace), a Welcome waiting (fresh, stale or not a number), parked frames, the keystore deleting, deferring or refusing each secret, the store failing at a given call, then the retention steps: every call in order, the key-value entries after and whether the pass failed. The Rust runtime replays it (runtime/tests/expire_vectors.rs).",
       "suites": ["rust"],
-      "frozen": "cfcb8ddf1f211bc37859b3ae35d02a2be2f2ae18e6c28a05c1ec6e3a3c8eb984"
+      "written_by": "runtime/tests/expire_vectors.rs"
     },
     "runtime-forget.json": {
       "description": "Store.forget_hops on copies of the data-directory fixture, with rows stamped around the cutoff in each hop-memory table and the rows kept after, and Engine._forget_old against a stand-in store and core, either failing: the calls made and whether it failed. The Rust runtime checks it (runtime/tests/forget_vectors.rs).",

@@ -1,8 +1,8 @@
 //! The joiner's reconnect check of its pending joins makes the Python
 //! engine's calls, in its order, and fails where it raises
-//! (`Engine.check_joins`), but for the cases in which a join's kept first sight
-//! can't be right: at one that isn't a number the Python stops, and for one in the
-//! future it waits, where the Rust counts from now. The file, recorded from the Python, is written by this suite now
+//! (`Engine.check_joins`), but for the cases in which a kept time can't be right, a
+//! join's first sight or the waiting Welcome's: at one that isn't a number the
+//! Python stops, and for one in the future it waits, where the Rust counts from now. The file, recorded from the Python, is written by this suite now
 //! (`TESTING.md`).
 
 #[path = "common/replay.rs"]
@@ -173,7 +173,7 @@ fn cases() -> Vec<Value> {
 }
 
 /// Every path is in the file: a join failed, one first seen closed, one left
-/// alone, one skipped for the relay, and a failure.
+/// alone, and one skipped for the relay.
 #[test]
 fn the_cases_reach_every_path() {
     let cases = cases();
@@ -190,7 +190,6 @@ fn the_cases_reach_every_path() {
     ] {
         assert!(calls.iter().any(|c| c[0] == op), "{op} is drawn");
     }
-    assert!(cases.iter().any(|c| !c["raised"].is_null()), "a failure");
 }
 
 /// One pending join, whose invite the relay calls `status`.
@@ -253,6 +252,27 @@ fn a_waiting_welcome_holds_up_the_check_for_seven_days() {
         }));
         let calls = done["calls"].as_array().unwrap();
         assert_eq!(calls.len() == 1, held_up, "waiting for {ago} s: {calls:?}");
+    }
+}
+
+/// A mark that isn't a number, or lies in the future, counts from now and is kept
+/// again so: the check waits for seven days, and then ends the join.
+#[test]
+fn a_damaged_waiting_mark_holds_up_the_check_for_seven_days() {
+    const DAYS: i64 = 604_800;
+    let join = one_join("revoked", Some(NOW - 60), None);
+    for damaged in ["soon", "99999999999999999999", "1740000001"] {
+        let case = json!({"waiting": damaged, "ends": NOW, "joins": [join]});
+        let mut host = Host::new(NOW, &case);
+        for (now, over) in [(NOW, false), (NOW + DAYS - 1, false), (NOW + DAYS, true)] {
+            host.now = now;
+            block_on(check_joins(&host, Some(now))).unwrap();
+            let kept = host.kv.lock().unwrap()["welcome_waiting"].clone();
+            assert_eq!(kept, NOW.to_string(), "{damaged}");
+            let calls = std::mem::take(&mut *host.calls.lock().unwrap());
+            let ended = calls.iter().any(|c| c[0] == "finish_join");
+            assert_eq!(ended, over, "{damaged} at {now}");
+        }
     }
 }
 
