@@ -1144,7 +1144,8 @@ fn join_once<H: JoinerHost + ?Sized>(
             if let Some(lost) = lost {
                 let sent = lost.get("epoch").and_then(Value::as_i64);
                 let epoch = host.group_epoch(gid).map_err(core)?;
-                if sent.is_some_and(|sent| sent < epoch) {
+                // The relay may have written no epoch into its notice.
+                if sent.is_none_or(|sent| sent < epoch) {
                     t.emit(
                         Some(group_id),
                         "application_gap",

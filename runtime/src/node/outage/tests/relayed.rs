@@ -91,7 +91,8 @@ struct Unknown {
 }
 
 fn msg_id_of(frame: &Value) -> &str {
-    frame["env"]["msg_id"].as_str().unwrap()
+    let env = frame.get("env").unwrap_or(frame);
+    env["msg_id"].as_str().unwrap()
 }
 
 impl Relayed {
@@ -1416,6 +1417,47 @@ fn a_rejoin_that_passes_a_message_tells_of_the_loss() {
     r.has_all(&group, &sent, "after the rejoin");
     assert!(!r.recorded(&group).contains(&lost[0]), "the old one");
     assert_eq!(r.told("application_gap"), 1);
+}
+
+/// The relay's notice of a loss waits behind a commit that keeps failing, and
+/// the rejoin's Welcome passes both: the human hears of the loss with the
+/// rejoin, and of the id and the epoch if they are ones.
+#[test]
+fn a_rejoin_that_passes_a_notice_tells_of_the_loss() {
+    let long = "x".repeat(200_000);
+    let id = named_id("o-1");
+    for (msg_id, epoch, lost, told) in [
+        (json!(id), json!(1), json!("application"), json!([id, 1])),
+        (json!(id), json!(1), json!("handshake"), json!([id, 1])),
+        (json!(id), json!(long), json!(long), json!([id, null])),
+        (json!(long), json!(1), json!(null), json!([null, 1])),
+    ] {
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        let removal = r.removal(&mut group, "c-0");
+        let welcome = r.joins(&mut group, "w-1", true);
+        let new = r.w.message_in(&mut group, "m-new");
+        let sent = ids(&[&new]);
+        let notice = json!({"t": "queue_overflow", "group_id": b64(group.group_id()),
+            "msg_id": msg_id, "epoch": epoch, "lost": lost, "more": long});
+        r.stuck = Some("c-0");
+        for frame in [removal, notice, welcome, new] {
+            r.send(frame);
+        }
+        r.settle(600, "passed");
+        assert!(r.recorded(&group).contains(&sent[0]), "after the rejoin");
+        // The first event after the join: the notice comes again later.
+        let events = r.w.rows("SELECT type, data FROM events ORDER BY seq");
+        let rejoined = |e: &Vec<SqlValue>| e[0] == SqlValue::Text("rejoined".into());
+        let at = events.iter().position(rejoined).unwrap();
+        let [SqlValue::Text(kind), SqlValue::Text(data)] = &events[at + 1][..] else {
+            panic!("no text");
+        };
+        assert_eq!(kind, "application_gap");
+        let data: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(json!([data["msg_id"], data["epoch"]]), told);
+    }
 }
 
 /// The core has processed a message that the runtime can't record yet. It comes

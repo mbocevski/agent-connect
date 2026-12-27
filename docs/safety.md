@@ -220,7 +220,9 @@ too if the step was, or may have been, a change to the group. If the step's grou
 isn't known, `message_failed` names no group, and `groups` lists the active ones
 it may be of. A damaged record of a join loses nothing. The daemon sets aside up
 to 64 messages, 16 MiB in all, in memory only. It leaves any more, and all of
-them after a restart, to the relay, which delivers them again.
+them after a restart, to the relay, which delivers them again. Of those it keeps
+only short notes, however long the relay makes a message or its own notice of a
+lost one.
 
 You don't have to restart the daemon once the disk works again. After such a
 failure it opens the database anew before the next step, and only the same

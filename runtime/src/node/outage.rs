@@ -56,6 +56,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use agentconnect_core::encoding::b64;
 use agentconnect_core::journal::JournalEntry;
@@ -71,7 +72,7 @@ use crate::inbound::{
     Failure, FrameFailing, Kind, MAX_TRANSIENT_RETRIES, REPLAY_GROUP, REPLAY_REFUSED, STORE_FAILS,
 };
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
-use crate::receive::{Dispatching, text};
+use crate::receive::{Dispatching, known_id, text};
 use crate::relay::CONNECTION_KEY;
 use crate::retention::MAILBOX_TTL_SECS;
 use crate::store::kv;
@@ -113,6 +114,10 @@ const UNFINISHED: &str = "unfinished";
 
 /// After the epoch of a rejoin ([`REJOINED`]): its loss was told.
 const LOSS_TOLD: &str = " told";
+
+/// The longest key of a frame ([`subject`]), several times what a sound one
+/// has.
+const MAX_KEY: usize = 512;
 
 /// How long a frame is kept: as long as the relay keeps a message. Nothing is
 /// expected to come later than that ([`crate::retention::HOP_MEMORY_SECS`]).
@@ -1115,13 +1120,15 @@ fn group_of(frame: &Value) -> Option<&str> {
 }
 
 /// What tells of the loss of `frame`, as the relay does when its queue was
-/// full: of an application message, or of one that tells of a loss itself.
+/// full: of an application message, or of one that tells of a loss itself. Never
+/// long, whatever is in the frame.
 fn lost(frame: &Value) -> Option<Value> {
     if text(frame, "t") == Some("queue_overflow") {
-        return Some(frame.clone());
+        return Some(known_marker(frame));
     }
     let env = frame.get("env")?;
-    (text(env, "kind") == Some("application")).then(|| marker(env, "application"))
+    let application = text(env, "kind") == Some("application");
+    application.then(|| known_marker(&marker(env, "application")))
 }
 
 /// What tells of a message that the join of the journal entry with `context`
@@ -1187,10 +1194,29 @@ pub(super) fn rejoin_loss_told(tx: &mut dyn Tx, group_id: &str) -> Result<(), St
     }
 }
 
+/// The `queue_overflow` marker `frame` with only what one is known to say, each
+/// field as far as it is well formed: the relay wrote it, and it may be long.
+fn known_marker(frame: &Value) -> Value {
+    let lost = text(frame, "lost").filter(|lost| ["application", "handshake"].contains(lost));
+    json!({"t": "queue_overflow", "group_id": frame["group_id"],
+        "msg_id": known_id(frame.get("msg_id")),
+        "epoch": frame.get("epoch").and_then(Value::as_u64), "lost": lost})
+}
+
 /// What a frame is of: its group, if it is a message of one or tells of one's
 /// lost messages, and a key of its own. `None` for a frame that is no
-/// delivery, or that names nothing.
+/// delivery, or that names nothing. The key is never long: it is kept for each
+/// group that waits, also of an envelope that wasn't checked yet.
 fn subject(frame: &Value) -> Option<(Option<&str>, String)> {
+    let (group, key) = named_by(frame)?;
+    if key.len() <= MAX_KEY {
+        return Some((group, key));
+    }
+    Some((group, format!("long/{}", b64(&Sha256::digest(key)))))
+}
+
+/// [`subject`], with the key as long as what the frame names.
+fn named_by(frame: &Value) -> Option<(Option<&str>, String)> {
     if text(frame, "t") == Some("queue_overflow") {
         let group = text(frame, "group_id").filter(|g| g.len() <= envelope::MAX_ID_LEN)?;
         let msg_id = text(frame, "msg_id").unwrap_or_default();
@@ -1441,9 +1467,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The line that `frame`, of `key`, stands in if it is a Welcome: the
     /// group's that its pending join is for, so that no name on the envelope
     /// lets it pass another. For a first join, or while the pending joins can't
-    /// be read, the one the envelope names.
+    /// be read, the one the envelope names. One that names what can't be a group
+    /// is dropped once it is handled, and stands in none.
     fn line_of(&self, frame: &Value, key: &str) -> Option<Line> {
-        let named = group_of(frame).filter(|_| is_welcome(frame))?;
+        let named = group_of(frame)
+            .filter(|group| is_welcome(frame) && group.len() <= envelope::MAX_ID_LEN)?;
         if let Some(line) = self.outage.known_line(key) {
             return Some(line);
         }

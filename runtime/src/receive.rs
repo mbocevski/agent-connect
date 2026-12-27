@@ -785,17 +785,17 @@ pub(crate) fn gap(frame: &Value) -> Json {
 /// The id a `queue_overflow` marker names, as an event may tell it: the
 /// relay wrote it, so anything that isn't an id's characters is `null`.
 fn marker_id(value: Option<&Value>) -> Json {
-    match value.and_then(Value::as_str) {
-        Some(id)
-            if (1..=envelope::MAX_ID_LEN).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
-        {
-            Json::String(id.into())
-        }
-        _ => Json::Null,
-    }
+    known_id(value).map_or(Json::Null, |id| Json::String(id.into()))
+}
+
+/// The text `value`, if it is an id's characters and no longer than one.
+pub(crate) fn known_id(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|id| {
+        (1..=envelope::MAX_ID_LEN).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
 }
 
 /// The epoch a `queue_overflow` marker names, if it is one.
