@@ -8,7 +8,8 @@
 //! - **The log and the events** have it once, then at most once in
 //!   [`TELL_EVERY`] with the number of failures since, however often somebody
 //!   asks. The event waits until it can be recorded, which the runtime's own
-//!   database may refuse meanwhile.
+//!   database may refuse meanwhile. Of a failure that is over by then they say
+//!   what it was, that it is over, and when it happened.
 //!
 //! Every text here is fixed: nothing of `SQLite`'s, which may quote a
 //! statement, and no path.
@@ -53,8 +54,7 @@ impl Unusable {
             .find(|&n| now[n] > before[n])
             .map(|n| Self {
                 file: FILES[n],
-                // Another call may have written to it since.
-                trouble: faults[n].trouble().unwrap_or(Trouble::Other),
+                trouble: last_trouble(faults[n]),
             })
     }
 
@@ -99,6 +99,36 @@ impl Unusable {
     }
 }
 
+/// What the last failure was, also if something was written since.
+fn last_trouble(faults: &StoreFaults) -> Trouble {
+    let last = faults.last_failure().map(|failed| failed.trouble);
+    last.unwrap_or(Trouble::Other)
+}
+
+/// Whether the failures of a database are over, and when the last one was.
+#[derive(Debug, Clone, Copy)]
+struct Over {
+    at: Option<u64>,
+}
+
+impl Over {
+    fn of(faults: &StoreFaults) -> Option<Self> {
+        let at = || faults.last_failure().and_then(|failed| failed.at);
+        faults.trouble().is_none().then(|| Self { at: at() })
+    }
+
+    /// What to do about `trouble` now.
+    fn help(trouble: Trouble) -> &'static str {
+        match trouble {
+            Trouble::Full => "It works again. See that the disk doesn't fill up once more.",
+            Trouble::Io | Trouble::Damaged => {
+                "It works again. Check the disk, so that it doesn't come back."
+            }
+            _ => "It works again: there is nothing to do now.",
+        }
+    }
+}
+
 /// How often each database has failed.
 pub(super) fn counts(faults: [&StoreFaults; 2]) -> [u64; 2] {
     faults.map(StoreFaults::outages)
@@ -126,7 +156,7 @@ pub(super) struct Telling(Mutex<[Told; 2]>);
 #[derive(Default)]
 struct Due {
     /// To log, each with its failures since the last time.
-    log: Vec<(Unusable, u64)>,
+    log: Vec<(usize, Unusable, u64)>,
     /// The databases to write to, to know whether they work again.
     write: [bool; 2],
     /// The events to record.
@@ -159,11 +189,11 @@ impl Telling {
             if failures > told.failures && due(told.logged, now, TELL_EVERY) {
                 let unusable = Unusable {
                     file: FILES[n],
-                    trouble: faults[n].trouble().unwrap_or(Trouble::Other),
+                    trouble: last_trouble(faults[n]),
                 };
                 let since = failures - told.failures;
                 (told.failures, told.logged) = (failures, Some(now));
-                todo.log.push((unusable, since));
+                todo.log.push((n, unusable, since));
                 told.owed = Some((unusable, since + told.owed.map_or(0, |(_, n)| n)));
             }
             let failing = faults[n].trouble().is_some();
@@ -193,12 +223,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let Some(databases) = self.databases() else {
             return;
         };
-        let due = self.telling.take(databases.both_faults(), self.timer.now());
-        for (unusable, count) in due.log {
+        let faults = databases.both_faults();
+        let due = self.telling.take(faults, self.timer.now());
+        for (n, unusable, count) in due.log {
+            let over = Over::of(faults[n]);
             tracing::warn!(
                 database = unusable.file,
                 problem = %unusable.trouble,
                 count,
+                over = over.map(|_| true),
+                failed_at = over.and_then(|over| over.at),
                 "database_unusable"
             );
         }
@@ -213,8 +247,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let _ = databases.client().lock().map(|core| core.try_a_write());
         }
         for (n, unusable, failures) in due.record {
+            // As it is by now: this database may have refused the event so far.
+            let over = Over::of(faults[n]);
             let mut data = unusable.fields();
             data.push(("failures".into(), Json::Number(failures.into())));
+            if let Some(over) = over {
+                let help = Json::String(Over::help(unusable.trouble).into());
+                if let Some((_, said)) = data.iter_mut().find(|(k, _)| k == "help") {
+                    *said = help;
+                }
+                data.push(("over".into(), Json::Bool(true)));
+                data.extend(
+                    over.at
+                        .map(|at| ("failed_at".into(), Json::Number(at.into()))),
+                );
+            }
             let data = Json::Object(data);
             if self
                 .emit_event(None, "database_unusable", None, &data)

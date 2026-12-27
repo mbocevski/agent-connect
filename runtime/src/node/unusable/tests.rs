@@ -203,6 +203,68 @@ fn what_was_wrong_is_told_before_the_hourly_count_writes() {
     assert_eq!(events[0].1, "the disk is full");
 }
 
+/// The disk was full for a moment, and something is saved before anybody tells
+/// of it: the human hears what it was, when, and that it is over.
+#[test]
+fn a_failure_that_is_over_is_told_as_it_was() {
+    let w = world();
+    let failed_at = w.node.now_secs();
+    w.core_fails_once(FULL);
+    w.heal();
+    w.clock.advance(Duration::from_mins(20));
+    let databases = w.node.databases().unwrap();
+    databases.client().lock().unwrap().try_a_write().unwrap();
+    assert_eq!(w.status(), []);
+    w.node.tell_unusable();
+    let told = query_events(&w.node, "database_unusable");
+    assert_eq!(
+        told,
+        [serde_json::json!({
+            "database": "mls.sqlite3",
+            "problem": "the disk is full",
+            "help": "It works again. See that the disk doesn't fill up once more.",
+            "failures": 1,
+            "over": true,
+            "failed_at": failed_at,
+        })]
+    );
+}
+
+/// As an ordinary message does: the runtime's own database fails, and the next
+/// thing saved in it clears the failure.
+#[test]
+fn an_ordinary_write_doesnt_take_the_reason_away() {
+    let w = world();
+    let databases = w.node.databases().unwrap();
+    databases.store().faults().fail("", FULL);
+    w.node.tx(|tx| kv::set(tx, "k", "1")).unwrap_err();
+    w.heal();
+    let sent = Json::from(&serde_json::json!({"text": "hi"}));
+    w.node.emit_event(None, "noted", None, &sent).unwrap();
+    assert_eq!(databases.store().faults().trouble(), None, "it was cleared");
+    w.node.tell_unusable();
+    let told = &query_events(&w.node, "database_unusable")[0];
+    assert_eq!(told["problem"], "the disk is full");
+    assert_eq!(told["over"], true);
+}
+
+/// A failure that still goes on is told as such, with what helps now.
+#[test]
+fn a_failure_that_goes_on_isnt_told_as_over() {
+    let w = world();
+    w.core_fails_once(FULL);
+    w.node.tell_unusable();
+    assert_eq!(
+        query_events(&w.node, "database_unusable"),
+        [serde_json::json!({
+            "database": "mls.sqlite3",
+            "problem": "the disk is full",
+            "help": "Free some disk space: it goes on by itself then.",
+            "failures": 1,
+        })]
+    );
+}
+
 /// The log has the file, the problem in the runtime's own words and the number
 /// of failures, and nothing else: no path, and nothing that `SQLite` said.
 #[test]

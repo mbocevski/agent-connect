@@ -735,6 +735,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         });
         let stop = watch::Sender::new(false);
         databases.end_together(&stop);
+        for faults in databases.both_faults() {
+            faults.time_by(Arc::clone(&clock));
+        }
         let core_faults = databases.core_faults.clone();
         let rest = Self::rest_client(
             config,
