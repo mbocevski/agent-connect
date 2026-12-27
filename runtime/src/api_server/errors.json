@@ -347,7 +347,22 @@
   {
     "status": 409,
     "code": "removal_in_flight",
-    "meaning": "Abandon a removal: it is built and sent, so the relay may still take it; wait for it to land or fail, then abandon."
+    "meaning": "Abandon or take back a removal: it is built and sent, so the relay may still take it; wait for it to land or fail, then try again."
+  },
+  {
+    "status": 409,
+    "code": "whole_member_noted",
+    "meaning": "Take back the removal of one instance: the whole member is to be removed, so that alone would let nobody off. Take that removal back instead."
+  },
+  {
+    "status": 409,
+    "code": "connection_ending",
+    "meaning": "Take back a removal: a standing rule's connection with this member is ending. Abandon that instead (`abandon` in `POST /v0/trust/connections/revoke`)."
+  },
+  {
+    "status": 409,
+    "code": "resync_unconfirmed",
+    "meaning": "Take back a removal: this instance came back to the group, and the group isn't confirmed yet."
   },
   {
     "status": 409,
