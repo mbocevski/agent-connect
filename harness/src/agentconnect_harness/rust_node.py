@@ -225,6 +225,12 @@ class ApiClock:
         self._native._advance_api_for_testing(seconds)
 
 
+def _crashed(e: RuntimeError) -> bool:
+    """Whether the queue failed as a simulated crash ended the node's store:
+    it hands out and takes nothing more, until the test stops the node."""
+    return str(e).endswith("storage: stopped")
+
+
 @dataclass
 class RustNode:
     """A node on the Rust runtime, in a cluster."""
@@ -375,7 +381,12 @@ class RustNode:
         """Take what the node queues for its agent, record it and ack it,
         as an attached MCP session would, until the node stops."""
         while self._running():
-            batch = await queue.take(wait_secs=TAKE_WAIT)
+            try:
+                batch = await queue.take(wait_secs=TAKE_WAIT)
+            except RuntimeError as e:
+                if not _crashed(e):
+                    raise
+                return
             try:
                 lease, items, _more = batch.claim()
             except RuntimeError as e:
@@ -392,7 +403,8 @@ class RustNode:
                 # The node stopped since the take: what it handed over stays
                 # recorded, and it keeps the unacked rows. Any other refusal
                 # fails the test.
-                if self._running() or not str(e).endswith("the node is stopped"):
+                stopped = not self._running() and str(e).endswith("the node is stopped")
+                if not (stopped or _crashed(e)):
                     raise
             self.adapter._poke()
 
