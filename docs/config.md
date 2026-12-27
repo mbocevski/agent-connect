@@ -298,7 +298,10 @@ On Linux the Secret Service doesn't ask per program, and the file keystore
 If the connection to the Secret Service ends on Linux, because the session bus
 or the keyring's program was restarted, the daemon opens it again at the next
 use. While the keyring is away, what needs a key fails or waits; the daemon
-never turns to key files instead.
+never turns to key files instead. The same goes, on macOS too, for a keyring
+that comes back without the daemon's keys: a running daemon takes it for
+unavailable and not for empty, so a join request that comes meanwhile waits
+([safety.md](safety.md#what-the-safety-policy-does)).
 
 ## Log lines
 

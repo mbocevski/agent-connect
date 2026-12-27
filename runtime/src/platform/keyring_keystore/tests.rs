@@ -58,6 +58,47 @@ impl Credentials for Refusing {
     }
 }
 
+/// Once the database key was seen, a keyring without it isn't the directory's:
+/// nothing it says counts, and nothing is written to it. When the entries are
+/// back, so are the answers.
+#[test]
+fn a_keyring_that_lost_our_keys_is_unavailable_not_empty() {
+    let rng = agentconnect_core::rng::Rng::for_test("keyring-without-ours");
+    let [db_key, secret] = [(); 2].map(|()| rng.array::<32>().unwrap());
+    let (memory, store) = store("/var/lib/agentconnect");
+    // A first start: no key was seen, so an empty keyring is one to use.
+    assert_eq!(store.get("invite/a").unwrap(), None);
+    assert!(!store.delete("invite/a").unwrap());
+    assert!(store.put_new(DB_KEY, &db_key).unwrap());
+    store.put("invite/a", &secret).unwrap();
+    assert_eq!(store.get("invite/b").unwrap(), None);
+    assert!(!store.delete("invite/b").unwrap());
+
+    let kept = std::mem::take(&mut *memory.kept.lock().unwrap());
+    let lost = |r: Result<(), KeyStoreError>| assert_eq!(r.unwrap_err(), backend(NOT_OURS));
+    for name in [DB_KEY, "invite/a"] {
+        lost(store.get(name).map(drop));
+        lost(store.delete(name).map(drop));
+        lost(store.put(name, &secret));
+        lost(store.put_new(name, &secret).map(drop));
+    }
+    assert!(memory.kept.lock().unwrap().is_empty(), "nothing written");
+
+    *memory.kept.lock().unwrap() = kept;
+    assert_eq!(store.get("invite/a").unwrap().unwrap().as_slice(), secret);
+    assert_eq!(store.get("invite/b").unwrap(), None);
+    assert!(store.delete("invite/a").unwrap());
+
+    // One opened on the directory's keys knows them once it read the key.
+    let opened = KeyringKeyStore::with(
+        scope("/var/lib/agentconnect"),
+        Arc::clone(&memory) as Arc<dyn Credentials>,
+    );
+    assert_eq!(opened.get(DB_KEY).unwrap().unwrap().as_slice(), db_key);
+    memory.kept.lock().unwrap().clear();
+    lost(opened.get("invite/a").map(drop));
+}
+
 /// A read the Keychain refuses is a failure, never "no entry": the keys
 /// are there, so the identity is never made again beside them, and nothing
 /// is written. The start stops with what to do.
@@ -717,9 +758,10 @@ impl Drop for PrivateBus {
     }
 }
 
-/// The session bus ends and starts again, or only the keyring does: until then each call fails, and a
-/// read isn't "no entry"; then an entry from before is read by two calls at
-/// once, in the same process. In a copy of this test binary, on a bus and a
+/// The session bus ends and starts again, or only the keyring does: until then
+/// each call fails, and a read isn't "no entry"; then an entry from before is
+/// read by two calls at once, in the same process. A keyring that comes back
+/// without its data fails too. In a copy of this test binary, on a bus and a
 /// keyring of its own, and only where the tests above use a real one.
 #[cfg(target_os = "linux")]
 #[test]
@@ -834,6 +876,30 @@ fn the_calls_across_a_restart_of_the_bus() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let kept = runtime.block_on(async { read() });
     assert_eq!(kept, Ok(Some(secret.to_vec())));
+
+    // A keyring that comes back without its data is unavailable, whether it
+    // restarted alone or with the bus.
+    let data = dir.join("keyrings");
+    let away = dir.join("away");
+    store.put(DB_KEY, &secret).unwrap();
+    let lost = || {
+        owned();
+        assert_eq!(read().unwrap_err(), backend(NOT_OURS));
+        assert_eq!(store.delete("identity").unwrap_err(), backend(NOT_OURS));
+        assert!(store.put_new("identity", &secret).is_err());
+    };
+    std::fs::rename(&data, &away).unwrap();
+    bus.restart_keyring(&dir, &password);
+    lost();
+    drop(bus);
+    let _ = std::fs::remove_dir_all(&data);
+    let mut bus = PrivateBus::start(&dir, &password);
+    lost();
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::rename(&away, &data).unwrap();
+    bus.restart_keyring(&dir, &password);
+    owned();
+    both_read();
 }
 
 /// Whether a Secret Service is on the bus.
