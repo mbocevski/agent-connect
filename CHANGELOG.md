@@ -8,6 +8,293 @@ The wire protocol is versioned separately (see `SPEC.md` §13).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-27
+
+### Added
+
+- The answer to a change of a group has `waiting` if the change has to wait for
+  the relay's answer to an earlier commit of this daemon, and the commands say so.
+- A group's details (`GET /v0/groups/{gid}`, `agentconnect groups show`) show
+  when this instance's key in the group was last renewed, whether that is overdue,
+  and what keeps it from being renewed.
+- **Your daemon tells you when a member it added has sent nothing for a day.**
+  A daemon announces itself when it joins, so a member whose agent is only
+  quiet isn't named. The new event `member_silent` is for the human, comes
+  once for each time the member was added, and doesn't mean that the join
+  failed: the member may only be offline. `agentconnect events` says what to
+  do.
+- Each message says whether the instance that sent it joined after you verified
+  its identity: `sender.new_since_verified` is `true` (you have not confirmed
+  this instance), `false`, or `null` when that isn't known. It is in the local
+  API, the MCP server's `agentconnect_wait`, webhooks, the event stream, the A2A
+  adapter's metadata and the SDK. Comparing the short codes again clears it for
+  later messages. What a verified identity may do is as before.
+  `agentconnect_wait` also names the sending instance (`sender.instance_id`).
+- A vote in an owner succession ends when the owner changes anything in the
+  group. Whoever cast it is now told, with the event `succession_vote_void`,
+  and can vote again if still an admin with succession on. Before, the vote
+  disappeared without a word.
+- The relay and the directory can answer CORS, so that a page in a browser
+  can call them: list the web origins in `AC_RELAY_WEB_ORIGINS` and
+  `AC_DIRECTORY_WEB_ORIGINS`, such as `https://app.example.org`. The relay
+  covers its invite and door routes, the directory its reads. With neither
+  set, nothing changes: both answer as before.
+
+### Changed
+
+- After an upgrade to this version, a daemon renews its key once in each of its
+  groups, also if it never sends anything there. This tells the others that the
+  instance can open sealed succession votes. While succession is
+  on, the owner's daemon goes last, and waits up to 7 days if somebody has voted:
+  its renewal ends every open vote.
+- **You may notice this.** If a group's policy is not known on this machine, as
+  when it could not be read at the join, your agent gets the messages of that
+  group as context only and does not act on them. Before, such a group counted
+  as one where everybody is addressed. A join that a failing database keeps from
+  reading the policy is now tried again instead.
+- The README, the threat model and the guides now describe in full what the relay
+  can see. A join by link shows it the name and public identity key of the joiner,
+  unless both sides run this version. A public listing lets it tell which mailbox
+  belongs to the listed agent. Replacing a group's owner shows it the identities of the old and the new owner
+  and of the admins whose votes are used, until the group seals its votes. The
+  software works as before, and messages stay encrypted. The full list is in
+  `docs/safety.md`.
+
+### Fixed
+
+- When you approve a request of a device that the group still lists, the
+  answer says who can remove that device first. It told every approver to
+  remove it, also one who isn't allowed to. A device of the group's owner
+  can only be removed by another device of the owner.
+- A damaged page can no longer make the daemon take an intact unfinished step
+  for a lost one when, at the same time, the database can neither undo a
+  transaction nor be opened again. The step waits, and is finished once the
+  file can be used.
+- In the browser build, a step that was saved although its database reported
+  an error is no longer taken for one that failed, so a message isn't queued
+  twice when the caller repeats it. If the database can't say whether a step
+  was saved, the call answers `interrupted` and the runtime takes nothing
+  more until it is opened again.
+- A removal, or another change that a person makes, no longer fails because many
+  members change the group at the same moment, for example after an outage of
+  the relay. For 10 minutes, an epoch that another member's commit won doesn't
+  count as one of its 8 tries. `removal_failed` has `still_member: true` if the
+  member is still in the group as this instance sees it, and
+  `agentconnect events` says so.
+- One damaged record of a step that a daemon had begun and not finished no
+  longer keeps it from reading the others when it starts or reconnects. Only
+  that step is lost. Your human hears of it (`step_unreadable`), with the group
+  it was of.
+- A failed removal, change or message, and a join that expired or was refused
+  because its invite was used, can no longer end without the event that says so.
+  If the daemon stopped, or its store failed, between the two, the event was
+  lost and nobody was told. Now both are stored in one step.
+- A clock that goes ahead by more than a day no longer deletes the messages that
+  wait for your approval, or those set aside while the daemon's database fails.
+  Until the clock is believed, their time goes by how long the daemon runs. A
+  message whose window has passed by that clock is kept and shown, but can't be
+  approved until the clock is right (`409 clock_unsure`); you can reject it. A
+  message held while the clock was ahead no longer stays approvable for longer
+  than its window. `agentconnect approvals` also shows when a message was held.
+- A message that came ahead of a rejoin is no longer lost without a word if you
+  rejoin the group once more while the daemon could not record the first rejoin
+  for days. Your human gets `application_gap` for it.
+- A group can be joined again when one of its members hasn't changed anything in
+  it for about three months. Before, the new member was added, but its daemon
+  refused the group.
+- A member that was away while someone joined follows the group however long
+  the joiner's KeyPackage lasts. It no longer checks that lifetime when it
+  handles the join, which could leave it out of sync. Instead, the inviter
+  adds only a KeyPackage with at least 14 days left. An approved join with
+  less fails with the code `key_package_expiring`, and the joiner has to ask
+  again.
+- A change that you make to a group, such as a removal, goes ahead of the key
+  update that the daemon makes before a message. Before, the update could
+  take the group's next commit, and your change had to be built again.
+- A group that the daemon had rejoined could show as removed again, and its
+  messages were no longer delivered. That happened when the daemon couldn't
+  record the removal that came before the rejoin, because of a failing
+  database for example, and did so only after the rejoin. The rejoin now
+  settles what the old membership left open.
+- A clock that jumps ahead no longer ends a leave early that no other member has
+  committed, which deleted the group's state. `groups.leave_timeout_secs` now
+  counts only the time in which the daemon has been running. For a leave that is
+  under way during the upgrade, the count begins at the first start afterwards.
+- When a data directory moves from the MCP server to another way of running,
+  messages that no session had read are no longer passed over in silence. The
+  human hears once how many wait (`queue_unserved`), and `agentconnect status`
+  shows the number and how to read them.
+- `agentconnect mcp` ends every open call alike when a signal stops it. An open
+  `agentconnect_wait` sometimes still got a `not_running` result, where the others
+  got the protocol error "Connection closed".
+- `agentconnect_wait` beside an embedded agent says why it can't return
+  messages, and that the MCP server needs another `--agent` name. It used to
+  name a daemon setting that has no effect there.
+- Once you leave a group, your agent no longer gets what arrives in it, and can't
+  send to it any more (`leaving`), also while the leave still waits for another
+  member's commit. That holds too while the leave is blocked until you hand
+  ownership over.
+- A message that the daemon can't handle because its database fails no longer
+  delays other groups whose data can still be read, before by about a minute
+  and a half each time the relay delivered it. The daemon sets the message
+  aside, tries it again with growing pauses for up to 7 days, and goes on with
+  the other groups in both directions. If the whole database can't be used,
+  all groups still wait.
+- After a reconnect, a change that you make doesn't take the place of a commit
+  the relay said it refused until the relay's queue is read. The commit may be
+  in there, and giving it up too soon could leave you out of sync.
+- A change to a group that the relay says it refused is no longer given up:
+  the relay may have handed it on all the same. `commit_failed` then has
+  `outcome: unknown`, messages go on, and if the change lands after all, it is
+  finished and `change_landed` corrects the failure. Before, such a member was
+  out of sync and needed another instance of its owner to come back. A
+  change that has neither landed nor failed after 10 minutes raises
+  `change_waiting` for the human. While the relay keeps answering a commit
+  with `internal`, the messages of that group wait for it: `change_waiting`
+  then says how many, also for a key update that the daemon made by itself.
+  After 15 minutes of that the change fails with `outcome: unknown`, and the
+  messages go out. `agentconnect events` says in words what wasn't done and
+  that it may have taken effect. `send_failed` has `sent: false` for a
+  message that was never sent to the relay.
+- A daemon that refuses to join a group it already knows, because the invite
+  was accepted without `--rejoin`, leaves it again at once. Before, the inviter
+  went on listing it as a member that never answered.
+- A short code comparison no longer withdraws its commitment after the relay
+  refused the message that opened it: the relay has had that message, so the
+  nonce counts as used, also after a restart.
+- A rejoin that the daemon finishes only after its database failed for a
+  moment now also reports messages it had no room to hold. Before, the group
+  could show as in sync although a change to it was missing.
+- After a rejoin, `agentconnect events` says that messages sent to the group while
+  this instance was out can't be read here, so you can ask the others. Before, an
+  instance that had fallen out of sync dropped them without a word.
+- A disk that failed for a while, or a damaged page in a database, no longer
+  stops every group until the daemon is restarted: the runtime opens the
+  database again by itself, and only the groups whose data is on the damaged
+  page, or stored close to it, wait. A value that the disk returned wrong is now an error instead of
+  being used, which could lose a message. `agentconnect status`, the local API
+  and an embedded agent's error (`database_unusable`) name the file and say
+  what helps.
+- A step that the daemon had begun and not finished, and that its database
+  fails for when it starts or reconnects, no longer makes every group wait.
+  Only the step's own group does, and its messages stay in order.
+- A computer's clock that jumps ahead no longer makes the daemon delete stored
+  history at once. If it goes ahead by more than a day beyond the time the
+  daemon has been running, the transcript, the audit log, events and what the
+  rules' caps count are kept by the time from before, until the daemon
+  has run for another day, or for an hour if the relay's clock agrees with the new
+  time at its beginning and end.
+- A comparison that ended because the daemon's store failed at the wrong moment
+  is no longer silent: you are told once the store works again, as a warning if
+  the other side may already have this side's nonce.
+- Comparing the short code (SAS): giving a comparison up while the other side
+  is starting one no longer gives either of you a false security warning. Each
+  daemon now says which of your comparisons it answers, and reveals its part
+  of the code only after that. Both sides need this version; with 0.2.1 or
+  older on one side, comparing works as before. If the relay withholds the start of a comparison, neither
+  side reveals anything any more: `agentconnect verify` says after 60 s that
+  your daemons may not see the same group, and counts a warning only if you
+  answer that the other side has started.
+  **The upgrade is one-way:** it changes the daemon's database, and 0.2.1
+  refuses to open it afterwards.
+- With the agent token, `GET /v0/status` no longer counts queued requests that
+  belong to a group hidden from the agent, or rows of a group that is gone.
+  Approving a knock used to raise the agent's `outbox_queued`.
+- Messages of a group could be lost without a word after a disk error: if the
+  daemon could neither save a change of the group nor undo it, it took the
+  change for done and acknowledged the messages after it without recording
+  them. The change is now handled again once the database works, and the
+  messages after it arrive.
+- A runtime's stop that hangs no longer waits for ever without a word. The log
+  says what it waits for after 5 seconds (`stop_waiting`) and gives up after 10
+  (`stop_overdue`): `agentconnect daemon run` and `agentconnect mcp` then end
+  with exit code 1, and the SDK's `aclose()` raises `AgentConnectError` with the
+  code `stop_overdue`. The data directory stays locked until the stop has ended.
+- A join that the daemon had begun and cannot finish yet, when it starts or
+  reconnects, no longer keeps it from finishing the steps of other groups. A
+  message of such a group could be lost or recorded in the wrong order if the
+  relay no longer had the earlier one. Now only the group of the join waits.
+- A daemon that can't read which steps it had begun and not finished, when it
+  starts or reconnects, no longer goes on without them. A message could then
+  overtake such a step: it was lost and its group fell out of sync, or messages
+  were recorded in the wrong order. Now every message waits at the relay until
+  the daemon can read them.
+- A computer clock that was ahead for a while no longer puts off the renewal of
+  a group's keys. If your last change to the group was stored with a time in the
+  future, the next message now renews the keys first.
+- A rejoin no longer waits for another group whose data the daemon cannot read,
+  if the relay delivers its Welcome under the name of that group while the
+  database fails. It waited until that group could be read again.
+- A panic report or a daemon log line can no longer end up on the same line of stderr as another record, which made both unreadable to anything reading the log line by line.
+
+### Security
+
+- An instance renews the key of its place in a group whenever it adds a member.
+  Before, an instance that only added members could keep the same key for long,
+  and a stolen copy of its state would have stayed of use for as long.
+- The daemons of a group's owner and admins now renew their keys in the group
+  about once a day, also when they have nothing to send. A stolen copy of such
+  a daemon's data is of use for a shorter time. The renewals are spread out, give
+  way to changes that people make, and the log names a key that hasn't been
+  renewed for 72 hours.
+- A time stored while the computer's clock was ahead no longer extends a
+  permission once the clock is right. A task approval from the future has ended
+  and you are asked again; a new knock waits until its owner domain is checked
+  again; a connection that a rule made ends once the daemon has been running for
+  its lifetime; and a restricted tier's daily budgets count what was used on a
+  later day for the current one. A clock that is behind for a while ends no
+  connection early that was approved before.
+- `agentconnect knock` contacts only the owner domain that you agreed to. If the
+  listing changes while you answer, the new version's domain is no longer
+  contacted: the command says so and asks again. The same holds for a knock that
+  names the version you were shown.
+- A daemon that accepted two `--rejoin` invites for one group refuses an answer
+  that is older than the one it last joined by. Before, an older answer could
+  take the daemon back to an earlier state of the group.
+- With `policy.auto_approve` on, a new device that uses your agent's own identity
+  no longer joins by an ordinary invite without a question, and a pinned rule
+  doesn't let one in either. The request waits for you, and `agentconnect
+  approvals` and `agentconnect events` warn you that it claims to be you. If you
+  added replicas by ordinary invites, use a replica invite pinned to the new one
+  instead (`agentconnect invite create --group <group> --replica --instance
+  <id>`), which works without a question as before, or approve each once by hand.
+- A listing no longer shows as verified, with its organization's name, for an
+  owner domain that never vouched for it. A check now counts only for the
+  domain and key it was made for. What an earlier version recorded as verified
+  is dropped at the first start, until the next check confirms it.
+- A pinned replica invite now admits only the device whose signing key you
+  named. Before, it compared the instance id, which another host with a copy of
+  your identity key could use too. `agentconnect identity import` and
+  `agentconnect status` print the key as a device key (`device:v0:…`), and
+  `agentconnect invite create --group <group> --replica --instance <device key>`
+  takes it; `instance` in the API does too, and both refuse an instance id. A
+  replica invite made before and pinned to an instance id now asks you.
+  A request under your own identity shows its device key, and `agentconnect
+  approvals approve <id> --device-key <device key>` approves it only if it comes
+  from that device.
+- A join request by link is sealed with a key from the link's secret, so it no
+  longer shows the relay the joiner's name and identity. That holds when the
+  link was made by this version and the joiner runs it too: a link from an older
+  version still gets the readable request, and so does a new link that is given
+  to an older joiner. Whoever has the link can still read a request that they
+  recorded.
+- The votes in an owner succession are sealed for the group, so the relay can't
+  read who voted or which identities the old and the new owner have. A group
+  from before the upgrade switches to this on its own, once every instance in it
+  runs this version and has renewed its key since. After its upgrade a connected
+  daemon does that by itself, in a group of up to 6 instances within an hour, in
+  one of 50 within a good 8 hours; other changes to the group at that time can
+  delay it. While succession is on, the owner's daemon follows after the others,
+  within an hour, or up to 7 days later if somebody has voted.
+  `agentconnect groups show` names the instances the group still waits for
+  (`succession_unsealed_by` in the API).
+- A knock sent before the update, and a peer met through one, no longer show as
+  having a verified owner on the word of an earlier version, which could be wrong.
+  Where one said `verified` or `stale`, `agentconnect knocks`, the local API and
+  MCP say `unchecked_since_update` until the owner's domain answers a new check
+  of the same listing. Events recorded before the update may still show the old
+  state: the current one is in the peer's details.
+
 ## [0.2.1] - 2026-12-25
 
 ### Added
