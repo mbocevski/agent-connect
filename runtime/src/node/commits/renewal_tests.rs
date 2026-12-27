@@ -625,7 +625,7 @@ async fn the_details_show_the_age_of_the_key() {
         let details = w.node.transact(None, |t| renewal::details(t, &w.id));
         Value::from(&details.unwrap().unwrap())
     };
-    let shown = |at: Option<i64>, overdue: bool, paused: Option<&str>| json!({"renewed_at": at, "overdue": overdue, "paused": paused});
+    let shown = |at: Option<i64>, overdue: bool, paused: Option<&str>| json!({"renewed_at": at, "overdue": overdue, "weekly": false, "paused": paused});
     let now = w.node.now_secs();
     assert_eq!(details(&w), shown(Some(now), false, None));
     change(&w, |r| r.renewed_at = None);
@@ -636,6 +636,15 @@ async fn the_details_show_the_age_of_the_key() {
     // Renewed, and not looked at since.
     change(&w, |r| r.leaf = "another".into());
     assert_eq!(details(&w), shown(Some(now), false, None));
+    for (old, weekly, paused) in [(63, true, Value::Null), (255, false, json!("kept_keys"))] {
+        let w = admin().await;
+        keeps(&w, old);
+        let shown = details(&w);
+        assert_eq!(
+            (&shown["weekly"], &shown["paused"]),
+            (&json!(weekly), &paused)
+        );
+    }
 
     // The owner with `succession` set, whose key is overdue all the same.
     let mut policy = w.theirs.policy().unwrap();
@@ -854,37 +863,78 @@ async fn follows(w: &mut World) {
     }
 }
 
-/// With 64 keys, the current one counted, no daily update starts, until the others are seen to
-/// have followed.
+const DAY: i64 = 86_400;
+
+/// With 64 keys, the current one counted, the next update is due 6 to 8 days
+/// after the last, and is built then. With 256 there is none, until the others
+/// are seen to have followed.
 #[tokio::test]
-async fn no_update_starts_while_there_are_64_keys() {
+async fn updates_come_once_a_week_from_64_keys_on_and_stop_at_256() {
     let mut w = admin().await;
     keeps(&w, 63);
     due(&w);
-    check(&w);
+    let renewed = stored(&w).renewed_at.unwrap();
+    let next_look = check(&w).unwrap();
     assert_eq!(started(&w), None);
+    let week = renewed + 6 * DAY..=renewed + 8 * DAY;
+    assert!(week.contains(&stored(&w).due()), "{:?}", stored(&w));
+    assert!(
+        next_look <= w.node.now_secs() + 3600,
+        "others may have followed"
+    );
+    due(&w);
+    check(&w);
+    let seq = started(&w).expect("a week later");
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+    ended(&w, seq);
+    let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+    w.theirs.process(&w.them, &commit).unwrap();
+
+    keeps(&w, 255);
+    check(&w);
+    due(&w);
+    check(&w);
+    assert_eq!(started(&w), None, "256 keys");
     follows(&mut w).await;
+    check(&w);
+    let daily = stored(&w);
+    let day = daily.renewed_at.unwrap() + 18 * 3600..=daily.renewed_at.unwrap() + 22 * 3600;
+    assert!(day.contains(&daily.due()), "{daily:?}");
+    due(&w);
     check(&w);
     assert!(started(&w).is_some());
 }
 
-/// Nor does one go before a message, which goes by itself. One key fewer, or
-/// once the others have followed, it does.
+/// Before a message one goes 7 days after the last from 64 keys on, however many
+/// messages there were, and none at 256. With fewer than 64 it is a day.
 #[tokio::test]
-async fn a_message_goes_without_an_update_while_there_are_64_keys() {
+async fn an_update_before_a_message_is_as_rare_as_the_keys_ask() {
     let mut w = admin().await;
-    keeps(&w, 62);
-    for (kinds, then) in [
-        (&["commit", "application"][..], "fill"),
-        (&["application"], "follow"),
-        (&["commit", "application"], "end"),
+    let both = &["commit", "application"][..];
+    let alone = &["application"][..];
+    for (old, ago, kinds) in [
+        (62, DAY, both),
+        (63, 7 * DAY - 60, alone),
+        (63, 7 * DAY, both),
+        (255, 400 * DAY, alone),
+        (0, DAY, both),
     ] {
-        write(&w.node, "UPDATE groups SET last_own_commit_at = 0");
+        if old == 0 {
+            follows(&mut w).await;
+        } else {
+            keeps(&w, old);
+        }
+        let last = w.node.now_secs() - ago;
+        write(
+            &w.node,
+            &format!("UPDATE groups SET last_own_commit_at = {last}, msgs_since_commit = 5000"),
+        );
         crate::node::outbox::tests::queue(&w.node, &w.id);
         let relay = async {
             for kind in kinds {
                 let sent = next(&mut w.peer).await;
-                assert_eq!(sent["env"]["kind"], *kind, "before: {then}");
+                assert_eq!(sent["env"]["kind"], *kind, "{old} old keys, {ago} s");
                 say(&w.peer, &accepted(&sent));
                 if *kind == "commit" {
                     let commit = sent["env"]["ct"].as_str().unwrap();
@@ -894,26 +944,27 @@ async fn a_message_goes_without_an_update_while_there_are_64_keys() {
             }
         };
         tokio::join!(step(&w.node), relay);
-        match then {
-            "fill" => keeps(&w, 63),
-            "follow" => follows(&mut w).await,
-            _ => {}
-        }
     }
 }
 
-/// An update that was queued before is dropped, and nothing is said of it. A
-/// change that a person made is built all the same.
+/// With 256 keys an update that was queued before is dropped, and nothing is
+/// said of it. A change that a person made is built all the same, and with
+/// fewer keys the update is, too.
 #[tokio::test]
-async fn a_queued_update_is_dropped_once_there_are_64_keys() {
+async fn a_queued_update_is_dropped_once_there_are_256_keys() {
+    let update = r#"{"type": "update"}"#;
     let floor = r#"{"type": "policy", "changes": {"floor": "moderated"}}"#;
     let dropped = Ran::Failed(BENIGN.into());
-    for (intent, ends, commits) in [(r#"{"type": "update"}"#, dropped, 0), (floor, Ran::Done, 1)] {
+    for (old, intent, ends, commits) in [
+        (254, update, Ran::Done, 1),
+        (255, update, dropped, 0),
+        (255, floor, Ran::Done, 1),
+    ] {
         let mut w = admin().await;
         let seq = queue_commit(&w.node, &w.id, intent);
-        keeps(&w, 63);
+        keeps(&w, old);
         let (ran, sent) = run(&mut w, seq, 0).await;
-        assert_eq!((ran, sent.len()), (Ok(ends), commits));
+        assert_eq!((ran, sent.len()), (Ok(ends), commits), "{old} old keys");
     }
 }
 

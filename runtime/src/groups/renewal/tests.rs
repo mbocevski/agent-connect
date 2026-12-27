@@ -189,7 +189,7 @@ fn only_a_new_key_counts_as_a_renewal() {
 #[test]
 fn who_renews_its_key_by_itself() {
     type Case = (&'static str, fn(&mut View), bool, Option<&'static str>);
-    let cases: [Case; 10] = [
+    let cases: [Case; 11] = [
         ("admin", |_| {}, true, None),
         ("plain member", |v| v.in_charge = false, false, None),
         ("alone", |v| v.members = 1, false, None),
@@ -200,9 +200,10 @@ fn who_renews_its_key_by_itself() {
             Some("succession"),
         ),
         ("62 old keys", |v| v.kept_keys = 62, true, None),
+        ("63 old keys", |v| v.kept_keys = 63, false, None),
         (
-            "63 old keys",
-            |v| v.kept_keys = 63,
+            "255 old keys",
+            |v| v.kept_keys = 255,
             false,
             Some("kept_keys"),
         ),
@@ -446,7 +447,7 @@ fn a_key_that_is_never_renewed_is_told_once() {
 
     // With no other reason to look again, the time itself is one.
     let mut one = One::new(admin(), "renewal overdue alone");
-    one.view.kept_keys = KEPT_KEYS;
+    one.view.presence = Some(presence(false));
     let next = one.step(T0 + 23 * HOUR).next;
     assert_eq!(next, Some(T0 + OVERDUE_SECS));
     assert!(one.step(T0 + OVERDUE_SECS).overdue);
@@ -631,4 +632,196 @@ fn a_queued_update_is_held_back_by_what_came_since() {
     });
     assert!(!stored.holds(&one.view, &|_, _| VOTES_HOLD_SECS));
     assert!(!stored.holds(&admin(), &age));
+}
+
+const DAY: i64 = 24 * HOUR;
+
+/// Runs `one`, whose Updates all land and each add a key, from `from` to `end`;
+/// when they started. No leaf is told to be overdue while there are to be more.
+fn renewals(one: &mut One, from: i64, end: i64) -> Vec<i64> {
+    let mut started = Vec::new();
+    let mut now = from;
+    loop {
+        let step = one.step(now);
+        assert!(!step.overdue || one.view.paused().is_some(), "{now}");
+        if step.start {
+            started.push(now);
+            one.view.leaf = format!("{now}");
+            one.view.last_own_commit_at = now;
+            one.view.kept_keys += 1;
+        } else if let Some(at) = step.next.filter(|at| *at <= end) {
+            now = at;
+        } else {
+            return started;
+        }
+    }
+}
+
+/// The group has a member that is never heard, so that each Update adds a key:
+/// they are daily up to 64 keys, weekly up to 256, and then there is none. Once
+/// the member is heard they are daily again, the first within the hour.
+#[test]
+fn with_a_silent_member_the_updates_are_daily_then_weekly_and_then_none() {
+    let mut one = One::new(admin(), "renewal silent member");
+    let started = renewals(&mut one, T0, T0 + 2000 * DAY);
+    assert_eq!(one.view.kept_keys, 255);
+    assert_eq!(started.len(), 255);
+    let mut last = T0;
+    for (i, at) in started.iter().enumerate() {
+        let (low, high) = if i < 63 {
+            RENEW_AFTER_SECS
+        } else {
+            RENEW_WEEKLY_SECS
+        };
+        assert!((low..=high).contains(&(at - last)), "{i}: {}", at - last);
+        last = *at;
+    }
+    let mut gaps: Vec<i64> = started[63..].windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_unstable();
+    assert!(gaps[0] < 156 * HOUR && gaps[gaps.len() - 1] > 180 * HOUR);
+
+    let heard = last + 5 * DAY;
+    one.view.kept_keys = 0;
+    let step = one.step(heard);
+    assert!(!step.start && !step.overdue, "late, but not overdue");
+    let first = one.runs(heard, heard + SPREAD_SECS).unwrap();
+    one.view.leaf = "next".into();
+    one.view.last_own_commit_at = first;
+    one.step(first);
+    let next = one.due() - first;
+    assert!((RENEW_AFTER_SECS.0..=RENEW_AFTER_SECS.1).contains(&next));
+}
+
+/// The number of keys passes a limit while the leaf stays: the time is drawn
+/// once, from the renewal, and stays then.
+#[test]
+fn another_pace_draws_another_time_once() {
+    let mut one = One::new(admin(), "renewal pace");
+    one.step(T0);
+    for (kept, (low, high)) in [
+        (63, RENEW_WEEKLY_SECS),
+        (62, RENEW_AFTER_SECS),
+        (254, RENEW_WEEKLY_SECS),
+    ] {
+        one.view.kept_keys = kept;
+        one.step(T0 + HOUR);
+        let due = one.due();
+        assert!((T0 + low..=T0 + high).contains(&due), "{kept}");
+        one.step(T0 + 2 * HOUR);
+        assert_eq!(one.due(), due, "{kept}");
+    }
+    // Between the two kinds of a weekly time none is drawn.
+    let due = one.due();
+    for kept in [255, 63] {
+        one.view.kept_keys = kept;
+        one.step(T0 + 3 * HOUR);
+        assert_eq!(one.due(), due, "{kept}");
+    }
+}
+
+/// A message of another member's can end the wait, and wakes nobody.
+#[test]
+fn a_group_whose_updates_arent_daily_is_looked_at_every_hour() {
+    for kept in [63, 255] {
+        let mut one = One::new(admin(), "renewal look");
+        one.view.kept_keys = kept;
+        let mut now = T0;
+        for _ in 0..30 {
+            assert_eq!(one.step(now).next, Some(now + HOUR), "{kept}");
+            now += HOUR;
+        }
+        one.view.kept_keys = 0;
+        assert!(one.runs(now, now + HOUR).is_some(), "{kept}");
+    }
+}
+
+/// A weekly one that doesn't succeed is told 72 hours after it was due at the
+/// latest. So is a leaf whose Updates would be daily again.
+#[test]
+fn a_weekly_update_that_never_succeeds_is_told_after_11_days() {
+    for back in [false, true] {
+        let mut one = One::new(admin(), "renewal weekly overdue");
+        one.view.kept_keys = 63;
+        one.view.busy = true;
+        let mut told = Vec::new();
+        for at in (T0..T0 + 14 * DAY).step_by(1800) {
+            if back && at >= T0 + 5 * DAY {
+                one.view.kept_keys = 0;
+            }
+            if one.step(at).overdue {
+                told.push(at);
+            }
+        }
+        assert_eq!(told, [T0 + 11 * DAY], "{back}");
+        one.view.leaf = "b".into();
+        one.step(T0 + 14 * DAY);
+        let after = one.stored.unwrap().overdue_after;
+        assert_eq!(
+            after,
+            if back {
+                OVERDUE_SECS
+            } else {
+                OVERDUE_WEEKLY_SECS
+            }
+        );
+    }
+}
+
+/// What is said of it in the group's details.
+#[test]
+fn who_renews_its_key_once_a_week() {
+    type Case = (&'static str, fn(&mut View), bool);
+    let cases: [Case; 6] = [
+        ("62 old keys", |v| v.kept_keys = 62, false),
+        ("63 old keys", |_| {}, true),
+        ("254 old keys", |v| v.kept_keys = 254, true),
+        ("255 old keys", |v| v.kept_keys = 255, false),
+        ("plain member", |v| v.in_charge = false, false),
+        (
+            "owner with succession",
+            |v| v.presence = Some(presence(false)),
+            false,
+        ),
+    ];
+    for (name, change, weekly) in cases {
+        let mut view = admin();
+        view.kept_keys = 63;
+        change(&mut view);
+        assert_eq!(view.weekly(), weekly, "{name}");
+    }
+    let mut alone = admin();
+    (alone.kept_keys, alone.members) = (63, 1);
+    assert!(!alone.weekly());
+}
+
+/// What an earlier version stored is a daily time.
+#[test]
+fn a_stored_time_without_a_pace_is_a_daily_one() {
+    let mut one = One::new(admin(), "renewal stored before");
+    one.step(T0);
+    let mut old = serde_json::to_value(one.stored.as_ref().unwrap()).unwrap();
+    for field in ["weekly", "overdue_after"] {
+        old.as_object_mut().unwrap().remove(field).unwrap();
+    }
+    let read: Renewal = serde_json::from_value(old).unwrap();
+    assert_eq!(Some(read), one.stored);
+}
+
+/// The clock was ahead when the key came, and the time that has been counted
+/// since stays when another one is drawn.
+#[test]
+fn another_pace_keeps_the_running_time_of_a_clock_that_was_ahead() {
+    let ahead = T0 + 365 * DAY;
+    let mut one = One::new(admin(), "renewal pace ahead");
+    one.view.last_own_commit_at = ahead;
+    one.step(ahead);
+    one.view.busy = true;
+    for hour in 0..5 * 24 {
+        one.step(T0 + hour * HOUR);
+    }
+    one.view.busy = false;
+    one.view.kept_keys = 63;
+    let from = T0 + 5 * DAY;
+    let started = one.runs(from, T0 + 30 * DAY).unwrap() - T0;
+    assert!((RENEW_WEEKLY_SECS.0..=RENEW_WEEKLY_SECS.1 + 2 * HOUR).contains(&started));
 }

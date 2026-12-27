@@ -8,11 +8,16 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::cadence::Pace;
+
 const HOUR: i64 = 3600;
 
 /// The due time is drawn from this range, in seconds after the last own
 /// commit that renewed the leaf.
 pub const RENEW_AFTER_SECS: (i64, i64) = (18 * HOUR, 22 * HOUR);
+
+/// [`RENEW_AFTER_SECS`] at [`Pace::Weekly`].
+pub const RENEW_WEEKLY_SECS: (i64, i64) = (6 * 24 * HOUR, 8 * 24 * HOUR);
 
 /// An Update that couldn't start when it was due, or lost its epoch, waits up
 /// to this long: many instances may be in the same position.
@@ -38,11 +43,15 @@ pub const LOST_IN_A_ROW: u32 = 3;
 /// is kept.
 pub const REFUSED_HOLDS_SECS: i64 = 24 * HOUR;
 
-/// Old leaf keys beside which no Update is made: the current one counts too.
-pub const KEPT_KEYS: usize = agentconnect_core::group::QUIET_AT_KEYS - 1;
-
 /// A leaf this old is overdue: the group's details and the log say so.
 pub const OVERDUE_SECS: i64 = 72 * HOUR;
+
+/// [`OVERDUE_SECS`] at [`Pace::Weekly`]: as long after the Update was due.
+pub const OVERDUE_WEEKLY_SECS: i64 = RENEW_WEEKLY_SECS.1 + 72 * HOUR;
+
+const fn overdue_secs() -> i64 {
+    OVERDUE_SECS
+}
 
 /// How long an open vote holds back the Update that seals the votes, by the
 /// running time. It is as long as a daemon keeps a vote, so that each one
@@ -88,6 +97,14 @@ pub struct Renewal {
     pub told: bool,
     /// What is known of the Update that seals the votes ([`Presence::seals`]).
     pub sealing: Option<Sealing>,
+    /// Whether [`Renewal::after`] is that of a weekly Update.
+    #[serde(default)]
+    pub weekly: bool,
+    /// The age at which this leaf is overdue. Once it is the weekly one it stays
+    /// so: when the daily Updates go on, the leaf may be older than
+    /// [`OVERDUE_SECS`] although nothing went wrong.
+    #[serde(default = "overdue_secs")]
+    pub overdue_after: i64,
 }
 
 /// The one Update of an owner's instance while `succession` is set.
@@ -150,12 +167,12 @@ pub struct View {
 }
 
 /// Why no Update is planned although the instance is one that renews its key
-/// daily.
+/// by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paused {
     /// `succession` is set.
     Succession,
-    /// [`KEPT_KEYS`] old keys are kept.
+    /// As many old keys are kept as can be ([`Pace::Never`]).
     KeptKeys,
 }
 
@@ -212,8 +229,19 @@ impl View {
         } else if self.presence.is_some_and(|p| !p.seals) {
             Some(Paused::Succession)
         } else {
-            (self.kept_keys >= KEPT_KEYS).then_some(Paused::KeptKeys)
+            (self.pace() == Pace::Never).then_some(Paused::KeptKeys)
         }
+    }
+
+    const fn pace(&self) -> Pace {
+        Pace::of(self.kept_keys)
+    }
+
+    /// Whether it renews its key only about once a week.
+    #[must_use]
+    pub fn weekly(&self) -> bool {
+        let renews = self.in_charge && !self.alone() && self.paused().is_none();
+        renews && self.pace() == Pace::Weekly
     }
 }
 
@@ -309,7 +337,28 @@ impl Renewal {
             refused: None,
             told: false,
             sealing: None,
+            weekly: false,
+            overdue_after: OVERDUE_SECS,
         }
+    }
+
+    /// Goes by the pace that the kept keys ask for: if it isn't the one that the
+    /// time was drawn for, a new one is drawn. That runs from the renewal too, so
+    /// a daily Update may be late then, and waits like any other that is.
+    fn keep_pace(&mut self, view: &View, draw: Draw<'_>) {
+        let weekly = view.pace() != Pace::Daily;
+        if weekly == self.weekly {
+            return;
+        }
+        self.weekly = weekly;
+        let (low, high) = if weekly {
+            self.overdue_after = OVERDUE_WEEKLY_SECS;
+            RENEW_WEEKLY_SECS
+        } else {
+            RENEW_AFTER_SECS
+        };
+        (self.from, self.after) = (self.key_from(), draw(low, high));
+        self.spread = false;
     }
 
     /// Notes what `view` says of the Update that seals the votes. It is due
@@ -373,7 +422,13 @@ impl Renewal {
     /// number below 0.
     #[must_use]
     pub fn waited(&self, age: Age<'_>) -> i64 {
-        age(Time::Wait, self.from) - self.after
+        // The key's time may have been counted for longer.
+        let time = if self.from == self.key_from() {
+            Time::Key
+        } else {
+            Time::Wait
+        };
+        age(time, self.from) - self.after
     }
 
     /// The time that the key's age runs from.
@@ -385,7 +440,7 @@ impl Renewal {
     /// weren't paused, has been the same for too long.
     #[must_use]
     pub fn overdue(&self, view: &View, age: Age<'_>) -> bool {
-        view.watched() && age(Time::Key, self.key_from()) >= OVERDUE_SECS
+        view.watched() && age(Time::Key, self.key_from()) >= self.overdue_after
     }
 
     /// Notes the refused commit that is pending now; until when it holds an
@@ -417,6 +472,7 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
         before => Renewal::new(before.as_ref(), view, now, draw),
     };
     r.within = view.within();
+    r.keep_pace(view, draw);
     r.seal(view, now, draw);
     // Whatever else is in the way: its time runs from the refusal.
     let hold = r.hold(view.refused.as_ref(), now, age);
@@ -433,8 +489,10 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
     r.told = is_overdue;
     let tell = (!r.told).then(|| {
         let from = r.key_from();
-        look(from, OVERDUE_SECS - age(Time::Key, from), now)
+        look(from, r.overdue_after - age(Time::Key, from), now)
     });
+    // Another member's message can bring the daily pace back, and wakes nobody.
+    let again = r.weekly.then_some(now + HOUR);
     let waited = r.waited(age);
     if waited >= 0
         && view.sealing().is_some()
@@ -444,9 +502,7 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
     }
     let (start, next) = if waited < 0 {
         (false, Some(look(r.from, -waited, now)))
-    } else if view.paused().is_some()
-        || view.kept_keys >= KEPT_KEYS
-        || matches!(hold, Hold::Settled)
+    } else if view.paused().is_some() || view.pace() == Pace::Never || matches!(hold, Hold::Settled)
     {
         (false, None)
     } else if let Hold::Until(until) = hold {
@@ -467,7 +523,7 @@ pub fn step(stored: Option<Renewal>, view: &View, now: i64, age: Age<'_>, draw: 
     Step {
         renewal: r,
         start,
-        next: next.into_iter().chain(tell).min(),
+        next: next.into_iter().chain(tell).chain(again).min(),
         overdue,
     }
 }

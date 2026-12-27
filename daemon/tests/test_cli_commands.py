@@ -546,27 +546,34 @@ def test_groups_show_names_who_keeps_succession_votes_readable(fake: Fake) -> No
     ("key", "lines"),
     [
         (None, []),
-        ({"renewed_at": 1000, "overdue": False, "paused": None}, []),
+        ({"renewed_at": 1000, "overdue": False, "weekly": False, "paused": None}, []),
         (
-            {"renewed_at": 1000, "overdue": True, "paused": None},
+            {"renewed_at": 1000, "overdue": True, "weekly": False, "paused": None},
             [f"Own key   last renewed {cli._when(1000)}, OVERDUE"],
         ),
         (
-            {"renewed_at": None, "overdue": False, "paused": "succession"},
+            {"renewed_at": None, "overdue": False, "weekly": False, "paused": "succession"},
             [
                 "Own key   last renewed at an unknown time",
                 "  not renewed daily while succession is set",
             ],
         ),
         (
-            {"renewed_at": 1000, "overdue": True, "paused": "kept_keys"},
+            {"renewed_at": 1000, "overdue": False, "weekly": True, "paused": None},
+            [
+                f"Own key   last renewed {cli._when(1000)}",
+                "  renewed about once a week: many old keys are kept",
+            ],
+        ),
+        (
+            {"renewed_at": 1000, "overdue": True, "weekly": False, "paused": "kept_keys"},
             [
                 f"Own key   last renewed {cli._when(1000)}, OVERDUE",
                 "  not renewed: too many old keys are kept",
             ],
         ),
         (
-            {"renewed_at": 1000, "overdue": False, "paused": "later\x1b"},
+            {"renewed_at": 1000, "overdue": False, "weekly": False, "paused": "later\x1b"},
             [f"Own key   last renewed {cli._when(1000)}", "  later?"],
         ),
     ],

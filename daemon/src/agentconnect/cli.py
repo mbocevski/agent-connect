@@ -2098,7 +2098,7 @@ def _echo_own_leave(view: dict[str, Any]) -> None:
 
 def _echo_own_key(key: dict[str, Any] | None) -> None:
     """This instance's key in the group, if there is something to say of it."""
-    if key is None or not (key["overdue"] or key["paused"]):
+    if key is None or not (key["overdue"] or key["weekly"] or key["paused"]):
         return
     at = "at an unknown time" if key["renewed_at"] is None else _when(key["renewed_at"])
     typer.echo(f"Own key   last renewed {at}{', OVERDUE' if key['overdue'] else ''}")
@@ -2106,6 +2106,8 @@ def _echo_own_key(key: dict[str, Any] | None) -> None:
         "succession": "not renewed daily while succession is set",
         "kept_keys": "not renewed: too many old keys are kept",
     }
+    if key["weekly"]:
+        typer.echo("  renewed about once a week: many old keys are kept")
     if key["paused"]:
         typer.echo(f"  {why.get(key['paused'], clean(str(key['paused'])))}")
 

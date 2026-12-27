@@ -53,7 +53,7 @@ use crate::commit::{
     Built, CONFIRM_WAIT_SECS, CommitHost, CoreError, Keep, MAX_REPLACED, NotBuilt, OWN_INTENTS,
     REBUILD_WAIT_SECS, Refusal, Room,
 };
-use crate::groups::GroupError;
+use crate::groups::{GroupError, Pace};
 use crate::joins::add::AddError;
 use crate::outbox::Refused;
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -568,8 +568,8 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             return Ok(true);
         }
         // Building the commit meets the same failure, and says what comes of it.
-        let many = self.core(group_id, |c, g| g.keeps_many_keys(c));
-        Ok(many.unwrap_or(false))
+        let leaf = self.core(group_id, |c, g| g.own_leaf(c));
+        Ok(leaf.is_ok_and(|l| Pace::of(l.kept_keys) == Pace::Never))
     }
 
     fn renewal_held(&self, group_id: &str, renews: Option<&str>) -> Result<bool, Stop> {

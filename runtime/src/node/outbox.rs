@@ -43,7 +43,7 @@ use super::commits::Committer;
 use super::tx::InTx;
 use crate::commit::Refusal;
 use crate::freshness;
-use crate::groups;
+use crate::groups::{self, Pace};
 use crate::inbound::{Failure, Kind};
 use crate::outbox::{Conflict, Queue, Refused, Scheduler};
 use crate::platform::{Storage as _, StorageError, Timer, Transport, Tx};
@@ -811,10 +811,22 @@ impl<T: Transport + 'static, M: Timer + 'static> AppHost for App<'_, T, M> {
         Ok(epoch)
     }
 
-    /// SPEC §3.1's cadence (`GroupService.update_due`).
+    /// SPEC §3.1's cadence (`GroupService.update_due`), and what the number of
+    /// kept keys makes of it. If the core can't say, building the commit meets
+    /// the same failure.
     fn update_due(&self, group: &GroupRow) -> bool {
         let instance = format!("{:016x}", self.node.instance().instance_id());
-        groups::update_due(group, &instance, self.node.now_secs())
+        let now = self.node.now_secs();
+        // What is due after a week is due after a day.
+        if !groups::update_due(group, &instance, now) {
+            return false;
+        }
+        let leaf = self.core(&group.group_id, |c, g| g.own_leaf(c));
+        match leaf.map_or(Pace::Daily, |l| Pace::of(l.kept_keys)) {
+            Pace::Daily => true,
+            Pace::Weekly => groups::weekly_update_due(group, now),
+            Pace::Never => false,
+        }
     }
 
     /// Whether a SAS run under way defers the cadence Update (`Sas.defer`),

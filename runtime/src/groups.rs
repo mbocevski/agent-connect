@@ -18,7 +18,9 @@ pub mod proposal;
 pub mod rejoin;
 pub mod renewal;
 pub mod roles;
-pub use cadence::{UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold};
+pub use cadence::{
+    Pace, UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold, weekly_update_due,
+};
 
 /// The fields a policy change may set (`POLICY_FIELDS`), as a request
 /// names them.

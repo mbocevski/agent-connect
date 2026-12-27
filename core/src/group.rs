@@ -1891,9 +1891,9 @@ impl WelcomeWrap<'_> {
 }
 
 /// With this many leaf keys, the current one and those of earlier leaves that
-/// are kept, this instance adds none by a change that can do without: an Add
-/// goes without an update path, and the caller makes no Update by itself
-/// (ADR-014).
+/// are kept, this instance adds few by changes that can do without: an Add
+/// goes without an update path, and the caller makes an Update by itself only
+/// about once a week (ADR-014).
 pub const QUIET_AT_KEYS: usize = 64;
 
 /// This instance's leaf, for whoever decides when to renew its key
@@ -2161,7 +2161,7 @@ impl Group {
     /// (SPEC §9.1), unless its policy has `floor_pinned`. Another instance
     /// of an identity already in the group never switches it. The commit also
     /// renews this instance's leaf (SPEC §3.1), unless it
-    /// [keeps many keys](Group::keeps_many_keys) and MLS doesn't ask for it.
+    /// has [`QUIET_AT_KEYS`] keys or more and MLS doesn't ask for it.
     ///
     /// The request is only borrowed: after a failure (e.g. another commit
     /// pending, or an `epoch_conflict` that discarded this one) the inviter
@@ -2956,13 +2956,9 @@ impl Group {
         })
     }
 
-    /// Whether this instance has [`QUIET_AT_KEYS`] leaf keys or more: then the
-    /// caller makes no Update by itself. Never while keeping is switched off.
-    ///
-    /// # Errors
-    ///
-    /// A storage error.
-    pub fn keeps_many_keys<S: Store>(&self, client: &Client<S>) -> Result<bool> {
+    /// Whether this instance has [`QUIET_AT_KEYS`] leaf keys or more. Never
+    /// while keeping is switched off.
+    fn keeps_many_keys<S: Store>(&self, client: &Client<S>) -> Result<bool> {
         let kept = self.kept_leaf_keys(client)?;
         Ok(kept.is_some_and(|k| k.len() + 1 >= QUIET_AT_KEYS))
     }

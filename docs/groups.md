@@ -1400,14 +1400,19 @@ once doesn't commit at once. The owner's instances leave it out while
 (below) they make. A renewal that fails is tried again
 and raises no event. If the key hasn't been renewed for 72 hours, the log says
 so (`own_key_overdue`), and `agentconnect groups show` marks the key as overdue.
-It also names a reason that keeps the renewals from being made.
+It also names a reason that makes the renewals rarer or stops them.
 
-One such reason is `kept_keys`: the instance has 64 keys for the group, old ones
-included, because the other members haven't been seen to follow its changes.
-Until they are, it renews its key neither daily nor before a message, nor when
-you add a member. What you change yourself, such as removing a member, still
-works. This version doesn't keep old keys yet, so you won't see this
-reason.
+One such reason is old keys. The instance keeps the keys it had in the group before,
+until the other members are seen to have followed its changes. One member that
+stays silent can be enough to keep them, even if all others follow. With 64 keys
+for the group, the current one counted, the instance renews its key about once a
+week: 6 to 8 days after it last did, or before a message once 7 days have passed.
+The log then calls the key overdue after 11 days. Adding a member doesn't renew
+the key any more. With 256 keys
+the instance doesn't renew it by itself at all (`kept_keys`). What you change
+yourself, such as removing a member, still works and renews the key. Once the
+others have followed, the renewals are daily again. This version doesn't keep
+old keys yet, so you won't see any of this.
 
 After an upgrade, a daemon that has learned something the group's other members
 need to know of renews its key once in each group. This holds for every member.
