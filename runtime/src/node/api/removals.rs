@@ -2,6 +2,8 @@
 //! are for, and takes one back. Whoever is let off may let this instance back
 //! into the group, so both are the human's only.
 
+use std::collections::BTreeSet;
+
 use agentconnect_core::encoding::b64_decode;
 use agentconnect_core::group::MemberInfo;
 use agentconnect_core::{Client, Group, SqliteStore};
@@ -22,8 +24,9 @@ struct Known {
     noted: Vec<(String, Option<String>)>,
     members: Vec<MemberInfo>,
     unconfirmed: bool,
-    /// A commit of this instance's is built and hasn't landed.
-    pending: bool,
+    /// Whom a commit of this instance's removes that is built and hasn't
+    /// landed.
+    pending: BTreeSet<String>,
 }
 
 fn refused(status: u16, code: &str, message: &str) -> Stop {
@@ -92,8 +95,8 @@ fn successions_of(
     Ok(rows)
 }
 
-/// Whether the commit of `row` may still land, with `pending` for a commit
-/// that is built in the core. A succession is built there before its row has
+/// Whether the commit of `row` may still land, with `pending` if a commit that
+/// removes the same identity is built in the core. A succession is built there before its row has
 /// the commit, a removal in the same step.
 fn sent(row: &outbox::OutboxRow, pending: bool) -> bool {
     pending || (row.state == "queued" && row.payload.get("env").is_some())
@@ -138,7 +141,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// and then the note ends: in that order, so that a crash in between
     /// leaves a note too many and no removal without one. A succession that
     /// waits stays, as it is the votes of the group: once it is built, its old
-    /// owner is noted again.
+    /// owner is noted again, and the answer says so (`succession_waits`).
     ///
     /// # Errors
     ///
@@ -171,8 +174,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 None,
             )
         })?;
-        self.route(|t| (self.end_note(t, group_id, &identity, mailbox), None))?;
-        Ok(json_object! {"status": "withdrawn"})
+        let waits = self.route(|t| (self.end_note(t, group_id, &identity, mailbox), None))?;
+        Ok(json_object! {"status": "withdrawn", "succession_waits": waits})
     }
 
     /// The checks, and then nothing of the removal waits any more.
@@ -224,9 +227,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Ok((rows, successions))
             })
             .map_err(failed)?;
+        let pending = known.pending.contains(identity);
         let in_flight_now =
-            |r: &outbox::OutboxRow| r.payload.get("env").is_some() && sent(r, known.pending);
-        if rows.iter().any(in_flight_now) || successions.iter().any(|r| sent(r, known.pending)) {
+            |r: &outbox::OutboxRow| r.payload.get("env").is_some() && sent(r, pending);
+        if rows.iter().any(in_flight_now) || successions.iter().any(|r| sent(r, pending)) {
             return Err(in_flight());
         }
         for row in rows.iter().filter(|r| r.state == "queued") {
@@ -258,14 +262,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Ends the note, once nothing of the removal waits. The outbox looks at a
     /// removal's row again in the step that builds it, so nothing notes that
     /// one again. A succession's row stays queued, and may have been built since
-    /// [`Node::unqueue`]: then the note stays too.
+    /// [`Node::unqueue`]: then the note stays too. Whether one still waits.
     fn end_note(
         &self,
         t: &InTx<'_, T, M>,
         group_id: &str,
         identity: &str,
         mailbox: Option<String>,
-    ) -> Result<(), Stop> {
+    ) -> Result<bool, Stop> {
         let successions = match &mailbox {
             None => t
                 .stored(|tx| successions_of(tx, group_id, identity))
@@ -274,14 +278,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         let mailboxes = mailbox.map(|m| vec![m]);
         let ended = self.in_core(group_id, |group, client| {
-            let pending = group.has_pending_commit();
+            let pending = group.pending_removals()?.contains(identity);
             if successions.iter().any(|r| sent(r, pending)) {
                 return Ok(false);
             }
             group.withdraw_removal(client, identity, mailboxes.as_deref())?;
             Ok(true)
         })?;
-        if ended { Ok(()) } else { Err(in_flight()) }
+        if !ended {
+            return Err(in_flight());
+        }
+        Ok(successions.iter().any(|r| r.state == "queued"))
     }
 
     fn known(&self, group_id: &str) -> Result<Known, Stop> {
@@ -291,7 +298,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 noted: noted.map(|n| (n.identity, n.mailbox)).collect(),
                 members: group.members()?,
                 unconfirmed: group.unconfirmed(client)?.is_some(),
-                pending: group.has_pending_commit(),
+                pending: group.pending_removals()?,
             })
         })
     }

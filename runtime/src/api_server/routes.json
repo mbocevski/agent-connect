@@ -1064,13 +1064,14 @@
     "method": "POST",
     "path": "/v0/groups/{gid}/removals/withdraw",
     "handler": "_withdraw_removal",
-    "summary": "Take back one of the removals that `GET /v0/groups/{gid}/removals` lists, named by its `identity` and `mailbox_id` as they are there (no `mailbox_id`: the removal of the whole member). It is never sent if it wasn't yet, and this member may let your instance back into the group again. Taking back the removal of a member leaves one of a single instance as it is. `status` is `withdrawn`. `404 not_found` if no such removal is noted; `409 removal_in_flight` while it may still land; `409 whole_member_noted`, `409 connection_ending` and `409 resync_unconfirmed` say what is in the way.",
+    "summary": "Take back one of the removals that `GET /v0/groups/{gid}/removals` lists, named by its `identity` and `mailbox_id` as they are there (no `mailbox_id`: the removal of the whole member). It is never sent if it wasn't yet, and this member may let your instance back into the group again. Taking back the removal of a member leaves one of a single instance as it is. `status` is `withdrawn`. `succession_waits` is true if admins voted to replace this member as the owner and that change still waits here: it goes on, and once this daemon commits it, the member is noted again. An admin who voted can take the vote back with `POST /v0/groups/{gid}/succession/withdraw`. `404 not_found` if no such removal is noted; `409 removal_in_flight` while it may still land (one that the relay refused can still land until the group's next change); `409 whole_member_noted`, `409 connection_ending` and `409 resync_unconfirmed` say what is in the way.",
     "request": {
       "identity": "str",
       "mailbox_id?": "str"
     },
     "response": {
-      "status": "str"
+      "status": "str",
+      "succession_waits": "bool"
     },
     "query": "",
     "human": true,

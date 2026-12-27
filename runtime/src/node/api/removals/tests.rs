@@ -59,6 +59,14 @@ impl World {
         rows.into_iter().map(state).collect()
     }
 
+    /// The core holds a commit that removes the peer.
+    fn build_removal(&self) {
+        in_core(&self.node, &self.group, |g, c| {
+            g.remove(c, &self.peer).map(drop)
+        })
+        .unwrap();
+    }
+
     fn execute(&self, sql: &str) {
         self.node.tx(|tx| tx.execute(sql, &[])).unwrap();
     }
@@ -69,7 +77,7 @@ fn refusal<T>(status: u16, code: &str) -> Result<T, (u16, String)> {
 }
 
 fn done() -> Value {
-    json!({"status": "withdrawn"})
+    json!({"status": "withdrawn", "succession_waits": false})
 }
 
 /// Taken back before it was built: nothing is sent, and the note is gone. A
@@ -190,7 +198,12 @@ async fn a_removal_in_flight_cant_be_taken_back() {
              WHERE kind = 'commit'"
         ));
         if pending {
-            in_core(&w.node, &w.group, |g, c| g.update(c).map(drop)).unwrap();
+            in_core(&w.node, &w.group, |g, c| {
+                let members = g.members().unwrap();
+                let leaf = members.iter().find(|m| m.mailbox_id == w.mailbox);
+                g.remove_instances(c, &[leaf.unwrap().leaf_index]).map(drop)
+            })
+            .unwrap();
         }
         let before: State = w.state();
         assert_eq!(
@@ -201,12 +214,18 @@ async fn a_removal_in_flight_cant_be_taken_back() {
         assert_eq!(w.state(), before);
         assert_eq!(w.rows(), [state]);
     }
-    // Refused, and nothing of it is left in the core: it can't land any more.
-    let w = world();
-    w.remove_one();
-    w.execute("UPDATE outbox SET state = 'refused', payload = json_set(payload, '$.env', '{}') WHERE kind = 'commit'");
-    assert_eq!(w.withdraw(Some(&w.mailbox)), Ok(done()));
-    assert_eq!((w.noted(), w.rows()), (vec![], vec!["refused".to_owned()]));
+    // Refused, and nothing of it is left in the core: it can't land any more,
+    // whatever else the core holds.
+    for other in [false, true] {
+        let w = world();
+        w.remove_one();
+        w.execute("UPDATE outbox SET state = 'refused', payload = json_set(payload, '$.env', '{}') WHERE kind = 'commit'");
+        if other {
+            in_core(&w.node, &w.group, |g, c| g.update(c).map(drop)).unwrap();
+        }
+        assert_eq!(w.withdraw(Some(&w.mailbox)), Ok(done()), "{other}");
+        assert_eq!((w.noted(), w.rows()), (vec![], vec!["refused".to_owned()]));
+    }
 }
 
 /// A succession removes the old owner. Once its commit is built it may land
@@ -215,12 +234,14 @@ async fn a_removal_in_flight_cant_be_taken_back() {
 #[tokio::test]
 async fn a_built_succession_is_in_flight_too() {
     let cases = [
-        ("queued", true, false, true),
-        ("refused", true, true, true),
-        ("refused", true, false, false),
-        ("queued", false, false, false),
+        ("queued", true, "", true),
+        ("refused", true, "it", true),
+        ("refused", true, "", false),
+        ("refused", true, "another", false),
+        ("queued", false, "", false),
+        ("queued", false, "another", false),
         // Built in the core, and its row doesn't have the commit yet.
-        ("queued", false, true, true),
+        ("queued", false, "it", true),
     ];
     for (state, built, pending, stays) in cases {
         let w = world();
@@ -231,14 +252,20 @@ async fn a_built_succession_is_in_flight_too() {
         w.old_row(&row.to_string(), state);
         in_core(&w.node, &w.group, |g, c| {
             g.note_removal(c, &w.peer, None).unwrap();
-            if pending {
+            if pending == "another" {
                 g.update(c).unwrap();
             }
         });
+        if pending == "it" {
+            w.build_removal();
+        }
         let (answer, left) = if stays {
             (refusal(409, "removal_in_flight"), vec![None])
         } else {
-            (Ok(done()), vec![])
+            // Its old owner is noted again if it is built after all.
+            let waits = state == "queued";
+            let answer = json!({"status": "withdrawn", "succession_waits": waits});
+            (Ok(answer), vec![])
         };
         let what = format!("{state}, built: {built}, pending: {pending}");
         assert_eq!(w.withdraw(None), answer, "{what}");
@@ -263,7 +290,7 @@ async fn a_succession_built_as_its_note_is_taken_back_keeps_it() {
         w.node
             .route(|t| {
                 let done = if built {
-                    w.node.end_note(t, &w.group, &w.peer, None)
+                    w.node.end_note(t, &w.group, &w.peer, None).map(drop)
                 } else {
                     w.node.unqueue(t, &w.group, &w.peer, None)
                 };
@@ -272,7 +299,7 @@ async fn a_succession_built_as_its_note_is_taken_back_keeps_it() {
             .map_err(|e| (e.status, e.code.as_str().to_owned()))
     };
     assert_eq!(step(false), Ok(()));
-    in_core(&w.node, &w.group, |g, c| g.update(c).map(drop)).unwrap();
+    w.build_removal();
     assert_eq!(step(true), refusal(409, "removal_in_flight"));
     assert_eq!(w.noted(), [None]);
 }

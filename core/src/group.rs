@@ -2806,6 +2806,22 @@ impl Group {
         self.mls.pending_commit().is_some()
     }
 
+    /// Whom the commit that waits for the relay's confirmation removes, by the
+    /// identities of the removed leaves; empty without one.
+    ///
+    /// # Errors
+    ///
+    /// A leaf that can't be read.
+    pub fn pending_removals(&self) -> Result<BTreeSet<String>> {
+        let Some(staged) = self.mls.pending_commit() else {
+            return Ok(BTreeSet::new());
+        };
+        staged
+            .remove_proposals()
+            .map(|r| Ok(self.member_info(r.remove_proposal().removed())?.identity))
+            .collect()
+    }
+
     /// Whether `commit`, byte for byte, is this instance's own commit that
     /// started the current epoch: merged on `accepted` or from its fan-out
     /// copy (SPEC §8.3). An envelope's `sender` and `msg_id` say nothing

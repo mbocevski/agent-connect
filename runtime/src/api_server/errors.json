@@ -347,7 +347,7 @@
   {
     "status": 409,
     "code": "removal_in_flight",
-    "meaning": "Abandon or take back a removal: it is built and sent, so the relay may still take it; wait for it to land or fail, then try again."
+    "meaning": "Abandon or take back a removal: it is built and sent, so the relay may still take it; wait for it to land or fail, then try again. One that the relay refused is over with the group's next change, whoever makes it."
   },
   {
     "status": 409,
