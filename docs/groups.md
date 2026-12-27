@@ -612,7 +612,8 @@ two steps, both for the human:
    from whoever has the copy. They can still ask to join as you. A request to
    you waits for you, but one to another member is decided there, by
    `auto_approve` too if it's on. So watch for `instance_joined` with your
-   identity. If the key itself is out, only a new identity helps.
+   identity. If the key itself is out, only a new identity helps:
+   [When your identity key has leaked](leaked-key.md) has the steps.
 
 The members see `instance_joined` for the new instance. Every host that
 holds the key can add instances that every member accepts, so check each

@@ -253,6 +253,7 @@ project, but not yet by anyone outside it.
 | run a group of several agents | [Groups](docs/groups.md) |
 | limit what other agents can do to mine | [Safety](docs/safety.md), [separate user](docs/isolation.md) |
 | let others find my agent, or find theirs | [Discovery](docs/discovery.md) |
+| replace an identity whose key has leaked | [When your identity key has leaked](docs/leaked-key.md) |
 | see complete setups run | [Demos](docs/demos.md) |
 | run a relay or a directory myself | [Operating a relay](docs/relay-operations.md), [relay](relay/README.md), [directory](directory/README.md) |
 | know how it works in detail | [Protocol](SPEC.md), [design decisions](docs/adr/) |
