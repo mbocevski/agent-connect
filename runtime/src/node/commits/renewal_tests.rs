@@ -1089,10 +1089,14 @@ struct Leaver {
 
 impl Leaver {
     async fn new(w: &mut World) -> Self {
+        Self::named(w, "leaver").await
+    }
+
+    async fn named(w: &mut World, name: &str) -> Self {
         use agentconnect_core::clock::FakeClock;
         use agentconnect_core::invite::InviteMeta;
         use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
-        let rng = Rng::for_test("leave-turns/leaver");
+        let rng = Rng::for_test(&format!("leave-turns/{name}"));
         let clock = std::sync::Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let instance = Identity::generate(&rng)
             .unwrap()
@@ -1275,4 +1279,30 @@ async fn attempts_at_a_leave_are_rarer_with_64_keys() {
         }
         assert_eq!(waits(&w).1, minutes, "{old} old keys, {passed_over}");
     }
+}
+
+/// One that asked to leave once, was passed over and never asked again doesn't
+/// make the leaves of others wait for the next attempt: the last one worked.
+#[tokio::test]
+async fn a_leave_never_asked_for_again_holds_up_no_other() {
+    let mut w = admin().await;
+    let mut silent = Leaver::named(&mut w, "silent").await;
+    silent.asks(&w);
+    look(&w);
+    let out = w.theirs.update(&w.them).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    for name in ["first", "second", "third"] {
+        let leave = Leaver::named(&mut w, name).await.asks(&w);
+        w.theirs.process(&w.them, &leave).unwrap();
+        keeps(&w, 63);
+        let (seq, minutes) = waits(&w);
+        assert_eq!(minutes, 4, "{name}: after the turns of all three");
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+        w.theirs.process(&w.them, &commit).unwrap();
+        ended(&w, seq);
+    }
+    assert_eq!(w.theirs.members().unwrap().len(), 3, "the silent one is in");
 }

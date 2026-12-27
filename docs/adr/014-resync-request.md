@@ -318,10 +318,16 @@ than its shortest timeout of one hour. In a group of more than 30, some of these
 fall on ordinary ones, and the relay's order decides, as for any two commits.
 
 Its next try at other members' leaves comes 30 minutes after the last instead of 60
-seconds, also in a later epoch, since a refused commit can add a key too. It goes by
+seconds, also in a later epoch, since a refused commit can add a key too. Once a
+commit has removed a member, the next leave doesn't wait for that. It goes by
 the keys it has at each look, so its ordinary turn is back once the old keys are gone.
 At 256 keys it still commits: a group whose instances all have that many must be able
 to let a member go.
+
+Messages wait while a leave does. If all instances have that many keys, a member
+that leaves and comes back again and again stops them each time, for about a minute
+for each instance in the group and at most 30. An owner or admin ends that by
+removing it, which no number of keys holds back.
 
 **A refused commit is kept, not built again.** Today the runtime builds a
 refused commit again, up to 8 times, and tries other members' leaves again

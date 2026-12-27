@@ -2196,7 +2196,8 @@ struct LeavesSeen {
     /// proposed again, until its leaf is gone ([`forget_leaves`]).
     first: Vec<(String, i64)>,
     /// This instance's last try to commit them, in `epoch` only, or in an
-    /// earlier one if its tries are rare ([`LEAVE_COMMIT_RARE_SECS`]).
+    /// earlier one if its tries are rare ([`LEAVE_COMMIT_RARE_SECS`]) and no
+    /// member was removed since ([`forget_leaves`]).
     tried: Option<i64>,
 }
 
@@ -2272,7 +2273,9 @@ impl LeavesSeen {
 /// A merged commit removed leaves: when this instance first saw them leave
 /// goes with them, in the commit's transaction, so one that is back before
 /// the next [`check_leaves`] waits its turns from its next leave's own first
-/// sight. A record that can't be read is left for that pass.
+/// sight. So does this instance's last try: one that asked to leave and never
+/// asks again is remembered as long as it stays, and with it the try would
+/// hold up every later leave. A record that can't be read is left for that pass.
 ///
 /// # Errors
 ///
@@ -2299,6 +2302,9 @@ pub fn forget_leaves<H: MemberHost + ?Sized>(
         String::new()
     } else {
         set(&mut seen, "first", Json::Object(first));
+        if let Json::Object(fields) = &mut seen {
+            fields.retain(|(name, _)| name != "tried");
+        }
         crate::pyjson::dumps(&seen)
     };
     if kept != text {
