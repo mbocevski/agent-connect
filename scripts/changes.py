@@ -5,7 +5,8 @@
 with any space it starts or ends with) and prints `name=value` lines for
 `$GITHUB_OUTPUT`:
 
-* the groups that changed: `rust`, `python`, `images`, `docs`, `ci`, `unknown`;
+* the groups that changed: `rust`, `python`, `harness`, `images`, `docs`, `ci`,
+  `unknown`;
 * one `run_<job>` flag for each job that is skipped when nothing it depends on
   changed;
 * `platform_macos`: whether a path under `.github/` changed. A pull request
@@ -39,7 +40,7 @@ import sys
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-GROUPS = ("rust", "python", "images", "docs", "ci")
+GROUPS = ("rust", "python", "harness", "images", "docs", "ci")
 
 # Top directories -> groups.
 DIRS: dict[str, frozenset[str]] = {
@@ -56,7 +57,7 @@ DIRS: dict[str, frozenset[str]] = {
     ".config": frozenset({"rust"}),
     "daemon": frozenset({"python"}),
     "sdk": frozenset({"python"}),
-    "harness": frozenset({"python"}),
+    "harness": frozenset({"python", "harness"}),
     "examples": frozenset({"python"}),
     "packaging": frozenset({"python"}),
     # The integration tier builds the demo image and runs against the relay.
@@ -114,8 +115,9 @@ JOB_GROUPS: dict[str, frozenset[str]] = {
     "platforms": frozenset({"rust", "python"}),
     "image": frozenset({"rust", "images"}),
     "integration": frozenset({"rust", "python", "images"}),
-    # The browser build (runtime-wasm) builds the core and the runtime.
-    "wasm": frozenset({"rust"}),
+    # The browser build (runtime-wasm) builds the core and the runtime, and runs
+    # the harness's scenarios for a browser member, which `just test` skips.
+    "wasm": frozenset({"rust", "harness"}),
 }
 
 # Documents with sections that scripts/gen_reference.py generates from the

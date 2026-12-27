@@ -289,7 +289,7 @@ class RustNode:
         """The events past ``after``, every page of them, as the agent reads
         them; none while the node is stopped."""
         rows: list[dict[str, Any]] = []
-        while self.native is not None:
+        while self._running():
             page = self.api_now("GET", f"/v0/events?after={after}", scope="agent")
             batch = [] if page is None else list(page["events"])
             if not batch:

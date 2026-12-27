@@ -2,10 +2,12 @@
 # Build runtime-wasm for the browser (ADR-011, phase 4), as spike B measured
 # it: the `wasm` profile, wasm-bindgen, then `wasm-opt -Oz`. Then load it in
 # Node, create a group, and fail if its brotli size passes the budget. Then
-# run the browser transport's tests in Node against the relay.
+# run the browser transport's tests in Node against the relay, and the harness's
+# scenarios that a browser member runs.
 #
 # Needs the wasm32-unknown-unknown target, wasm-bindgen (the same version as
-# the crate in Cargo.lock), wasm-opt (binaryen) and Node.
+# the crate in Cargo.lock), wasm-opt (binaryen), Node and uv, and the harness's
+# binaries (`just build-relay-dev`).
 set -eu
 
 # Spike B's whole module, the core and SQLite, was about 0.97 MB brotli.
@@ -45,3 +47,6 @@ node runtime-wasm/tests/keystore.mjs "$testing"
 node runtime-wasm/tests/storage.mjs "$testing"
 node runtime-wasm/tests/node.mjs "$testing" "$out/debug/agentconnect-relay"
 node runtime-wasm/tests/supervisor.mjs
+
+# The harness's scenarios that the browser member runs (harness/CONTRACT.md).
+AC_WASM_TEST_BINDINGS="$testing" uv run --all-packages --frozen pytest -q -n auto -m browser_member harness/tests

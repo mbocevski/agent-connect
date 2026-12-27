@@ -50,7 +50,7 @@ def test_python_only() -> None:
         "platforms",
         "integration",
     }
-    assert ran("uv.lock") == ran("harness/src/x.py")
+    assert ran("uv.lock") == ran("harness/src/x.py") - {"wasm"}
 
 
 def test_rust_only_runs_the_python_job_too_but_not_the_licence_check() -> None:
@@ -64,8 +64,11 @@ def test_rust_only_runs_the_python_job_too_but_not_the_licence_check() -> None:
     assert ran("runtime-wasm/src/browser.rs") == got
 
 
-def test_the_browser_build_runs_only_for_rust() -> None:
+def test_the_browser_build_runs_for_rust_and_the_harness() -> None:
     assert "wasm" in ran("core/src/group.rs")
+    # It runs the harness's scenarios on a browser member; `just test` skips them.
+    assert "wasm" in ran("harness/tests/test_scenarios.py")
+    assert "wasm" in ran("harness/src/agentconnect_harness/plugin.py")
     assert "wasm" not in ran("daemon/src/agentconnect/cli.py")
     assert "wasm" not in ran("docs/adr/011-runtime-in-rust.md")
 
@@ -197,7 +200,7 @@ def test_markdown_inside_a_component_belongs_to_it() -> None:
     # directory/README.md is documented as the theming interface and read by
     # tests; the harness reads the root README.
     assert ch.groups_of("directory/README.md") == {"rust"}
-    assert ch.groups_of("harness/README.md") == {"python"}
+    assert ch.groups_of("harness/README.md") == {"python", "harness"}
     assert ch.groups_of("README.md") == {"docs", "python"}
     assert "python" in ran("README.md")
     assert "rust" not in ran("README.md")

@@ -12,10 +12,14 @@ Every node is the Rust node, in one of these hosts:
   callback adapter, its stored deduplication and the SDK's dispatch to user
   handlers. The node's recording adapter sits in front of the callback
   adapter (:class:`EmbeddedTap`), so a scenario sees the same recording in
-  both hosts, and ``HostedNode.handled`` records what reached user code.
+  both hosts, and ``HostedNode.handled`` records what reached user code;
+* ``browser``: as WebAssembly in a Node process
+  (:class:`~agentconnect_harness.browser_node.BrowserNode`), beside a first
+  node on ``rust``, as a browser member creates no group.
 
-The ``cluster`` fixture runs a scenario about a host itself on the hosts, and
-every other one on ``rust`` (:mod:`agentconnect_harness.host_scenarios`).
+The ``cluster`` fixture runs a scenario about a host itself on the shipped
+hosts, and every other one on ``rust`` and, as far as the browser member runs
+it, on ``browser`` (:mod:`agentconnect_harness.host_scenarios`).
 
 All nodes share one :class:`FakeClock` (starting at the real current time,
 so signed REST timestamps and invite expiries agree with the relay's system
@@ -48,6 +52,7 @@ from agentconnect.callback import CallbackAdapter, EventQueue
 from agentconnect.clock import Clock, FakeClock
 from agentconnect.config import Config, ConfigSource, DirectoryConfig, config_from_tables
 from agentconnect.keystore import FileKeystore
+from agentconnect_harness.browser_node import BrowserNode
 from agentconnect_harness.hosted_node import HostedNode, hosted
 from agentconnect_harness.mcp import McpInstance
 from agentconnect_harness.proxy import RelayProxy
@@ -217,17 +222,17 @@ def describe_tasks(loop: asyncio.AbstractEventLoop) -> str:
 
 #: What a scenario's nodes run in: the daemon's host (``daemon``), the embedded
 #: SDK's (``embedded``), none but the test (``rust``), or a browser
-#: (``browser``), where every scenario is expected to fail until the browser
+#: (``browser``), where a scenario is expected to fail until the browser
 #: member runs it (harness/CONTRACT.md).
 HOSTS = ("daemon", "embedded", "rust", "browser")
 
 
 class BrowserRuntimeMissingError(NotImplementedError):
-    """The ``browser`` host has no runtime yet (ADR-011, phase 4): a scenario
-    on it fails with this, which the plugin expects (``xfail``, strict)."""
+    """The browser member doesn't run this scenario yet (ADR-011, phase 4): it
+    fails with this, which the plugin expects (``xfail``, strict)."""
 
     def __init__(self) -> None:
-        super().__init__("ADR-011: the browser member isn't built yet")
+        super().__init__("ADR-011: the browser member doesn't run this yet")
 
 
 class EmbeddedTap(RecordingAdapter):
@@ -414,15 +419,18 @@ def share_identity(original: Node, data_dir: Path) -> None:
 
 
 class Cluster:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         relay: RelayProcess,
         tmp: Path,
         rng: random.Random,
         host: str = "rust",
         start: datetime | None = None,
+        *,
+        in_a_browser: bool = False,
     ) -> None:
-        """``start`` is the fake clock's first reading (now, by default)."""
+        """``start`` is the fake clock's first reading (now, by default).
+        ``in_a_browser``: the browser member runs this scenario."""
         if host not in HOSTS:
             msg = f"unknown host {host}"
             raise ValueError(msg)
@@ -430,6 +438,7 @@ class Cluster:
         self.tmp = tmp
         self.rng = rng
         self.host = host
+        self.in_a_browser = in_a_browser
         self.clock = FakeClock(start or datetime.now(UTC).replace(microsecond=0))
         self.nodes: list[Node] = []
         self.mcps: list[McpInstance] = []
@@ -463,9 +472,14 @@ class Cluster:
         with ``make_adapters`` registers its recording adapter so too, and one
         with ``default_adapter="mcp"`` records nothing: its queue is left to
         the :meth:`mcp` sessions attached to its data directory."""
-        if (host or self.host) == "browser":
-            raise BrowserRuntimeMissingError
         name = name or f"n{len(self.nodes)}"
+        if (host or self.host) == "browser":
+            if not self.in_a_browser:
+                raise BrowserRuntimeMissingError
+            if self.nodes:
+                return await self._browser_node(name, overrides)
+            # A browser member creates no group: the first one is native.
+            host = "rust"
         if (host or self.host) == "rust":
             if options is not None:
                 msg = "only a hosted node takes Options"
@@ -609,6 +623,34 @@ class Cluster:
             await proxy.stop()
             raise
         self.nodes.append(node)
+        return node
+
+    async def _browser_node(self, name: str, settings: dict[str, Any]) -> Node:
+        """A started browser member, with the ``policy_*`` and ``groups_*``
+        settings: it approves nothing, so ``auto_approve`` says nothing to it."""
+        proxy = RelayProxy(self.relay.ws_url)
+        await proxy.start()
+        tables: dict[str, Any] = {
+            "relay": {"url": proxy.url, "host": self.relay.host},
+            "daemon": {"display_name": name},
+            "policy": {},
+            "groups": {},
+        }
+        for key, value in settings.items():
+            section, _, setting = key.partition("_")
+            tables[section][setting] = value
+        node = BrowserNode(
+            name,
+            tables,
+            self.tmp / name,
+            proxy,
+            self.clock,
+            self.rng.getrandbits(63),
+            rest_url=self.rest_url or self.relay.http_url,
+            peers=self.nodes,
+        )
+        self.nodes.append(node)  # before its process is there to be ended
+        await node.start()
         return node
 
     async def mcp(
@@ -814,7 +856,7 @@ class Cluster:
                 await m.stop()
             for n in self.nodes:
                 stage = f"stopping node {n.name}"
-                await n.stop()
+                await (n.close() if isinstance(n, BrowserNode) else n.stop())
                 stage = f"stopping the relay proxy of node {n.name}"
                 await n.proxy.stop()
             for i, p in enumerate(self._proxies):

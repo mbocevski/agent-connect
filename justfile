@@ -341,9 +341,10 @@ build-relay-dev:
     uv run --all-packages --frozen python -m agentconnect_harness.binaries
 
 # The runtime as WebAssembly for the browser: build it as spike B did, load it
-# in Node, create a group and check its size budget (scripts/wasm.sh; needs
-# wasm-bindgen, wasm-opt and Node)
-wasm:
+# in Node, create a group, check its size budget and run the harness's
+# scenarios for a browser member (scripts/wasm.sh; needs wasm-bindgen, wasm-opt
+# and Node)
+wasm: build-relay-dev
     rustup target add wasm32-unknown-unknown
     scripts/wasm.sh
 

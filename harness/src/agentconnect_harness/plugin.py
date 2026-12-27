@@ -28,6 +28,7 @@ import pytest
 import pytest_asyncio
 
 from agentconnect import log
+from agentconnect_harness.browser_node import BINDINGS, bindings
 from agentconnect_harness.cluster import (
     BrowserRuntimeMissingError,
     Cluster,
@@ -35,7 +36,7 @@ from agentconnect_harness.cluster import (
     advance_until,
 )
 from agentconnect_harness.directory import DirectoryProcess, run_directory
-from agentconnect_harness.host_scenarios import on_shipped_hosts
+from agentconnect_harness.host_scenarios import in_a_browser, on_shipped_hosts
 from agentconnect_harness.proxy import RelayProxy
 from agentconnect_harness.relay import RelayProcess, run_relay
 
@@ -67,14 +68,20 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if "harness" in item.path.parts and item.get_closest_marker("timeout") is None:
             item.add_marker(pytest.mark.timeout(HARNESS_TIMEOUT_SECS))
         (kept if _runs_on_its_host(item) else deselected).append(item)
-        if _host_of(item) == "browser":
+        if _host_of(item) == "browser" and _in_a_browser(item):
+            item.add_marker(pytest.mark.browser_member)
+            if bindings() is None:
+                item.add_marker(
+                    pytest.mark.skip(reason=f"needs runtime-wasm's bindings ({BINDINGS})")
+                )
+        elif _host_of(item) == "browser":
             # ADR-011 phase 4: expected to fail until the browser member runs
-            # the scenario, and only for the missing runtime.
+            # the scenario, and only for that.
             item.add_marker(
                 pytest.mark.xfail(
                     raises=BrowserRuntimeMissingError,
                     strict=True,
-                    reason="ADR-011: the browser member isn't built yet",
+                    reason="ADR-011: the browser member doesn't run this yet",
                 )
             )
     if deselected:
@@ -88,6 +95,12 @@ def _host_of(item: pytest.Item) -> str | None:
         return None
     host = callspec.params.get("cluster")
     return None if host is None else str(host)
+
+
+def _in_a_browser(item: pytest.Item) -> bool:
+    if not isinstance(item, pytest.Function):
+        return False
+    return in_a_browser(item.module.__name__, item.function.__name__)
 
 
 def _runs_on_its_host(item: pytest.Item) -> bool:
@@ -131,7 +144,8 @@ async def cluster(
 ) -> AsyncIterator[Cluster]:
     """The nodes of a scenario, on the host the test is for (``browser`` is
     expected to fail until the browser member runs it)."""
-    c = Cluster(relay, tmp_path, rng, host=str(request.param))
+    listed = _in_a_browser(request.node)
+    c = Cluster(relay, tmp_path, rng, host=str(request.param), in_a_browser=listed)
     try:
         yield c
     finally:

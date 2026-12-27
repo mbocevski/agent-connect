@@ -263,6 +263,26 @@ impl agentconnect_core::VfsFiles for Empty {
     }
 }
 
+/// The two databases a member's node left on Node's memory VFS when it
+/// stopped.
+struct Kept;
+
+impl agentconnect_core::VfsFiles for Kept {
+    fn has_content(&self, name: &str) -> agentconnect_core::Result<bool> {
+        Ok([crate::storage::DAEMON_DB, crate::storage::MLS_DB].contains(&name))
+    }
+
+    fn copy(&self, _: &str, _: &str) -> agentconnect_core::Result<()> {
+        Err(agentconnect_core::Error::Storage("no copies here".into()))
+    }
+
+    fn remove(&self, _: &str) -> agentconnect_core::Result<()> {
+        Err(agentconnect_core::Error::Storage(
+            "nothing goes here".into(),
+        ))
+    }
+}
+
 /// A member of a test: its node, opened by a host of its own on Node's
 /// memory VFS, and the handles that came with it, each to be taken once.
 #[wasm_bindgen]
@@ -282,16 +302,36 @@ pub struct TestMember {
 #[wasm_bindgen]
 impl TestMember {
     /// Open member `name` with `settings`, asking for the human's handle or
-    /// not, and with a test's human or without.
+    /// not, and with a test's human or without. With a `seed`, its keys and
+    /// what it draws come from that.
     pub async fn open(
         name: String,
         settings: String,
         human: bool,
         test_human: bool,
+        seed: Option<u64>,
     ) -> Result<TestMember, JsValue> {
         let keys = BrowserKeyStore::open_in(&name, true).await.map_err(js)?;
         let vfs = crate::storage::MEMORY_VFS;
-        Self::open_on(keys, vfs, &Empty, &settings, human, test_human).await
+        let keys = Arc::new(keys);
+        Self::open_with(keys, vfs, &Empty, &settings, human, test_human, seed).await
+    }
+
+    /// The stopped member, opened again with `settings` on the keys and the
+    /// databases it left.
+    pub async fn reopen(
+        &self,
+        settings: String,
+        human: bool,
+        test_human: bool,
+        seed: Option<u64>,
+    ) -> Result<TestMember, JsValue> {
+        if self.node.is_some() {
+            return Err(JsError::new("stop it first").into());
+        }
+        let keys = self.host.shared_keys();
+        let vfs = crate::storage::MEMORY_VFS;
+        Self::open_with(keys, vfs, &Kept, &settings, human, test_human, seed).await
     }
 
     #[wasm_bindgen(js_name = takeAgent)]
@@ -358,6 +398,33 @@ impl TestMember {
         ))
     }
 
+    /// A fingerprint of the node's view of a group (its epoch
+    /// authenticator), in hex: equal on two nodes that share a view. Never a
+    /// short code.
+    #[wasm_bindgen(js_name = stateFingerprint)]
+    pub fn state_fingerprint(&self, group_id: &str) -> Result<Option<String>, JsError> {
+        use std::fmt::Write as _;
+
+        let gid = agentconnect_core::encoding::b64_decode(group_id, "group_id").map_err(js)?;
+        let node = self.node.as_ref().ok_or_else(|| JsError::new("stopped"))?;
+        let databases = node
+            .inner()
+            .databases()
+            .ok_or_else(|| JsError::new("stopped"))?;
+        let client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = client.load_group(&gid).map_err(js)?;
+        Ok(group.map(|g| {
+            let mut hex = String::new();
+            for byte in g.state_fingerprint_for_testing() {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        }))
+    }
+
     /// The kinds of the events the node has recorded, the human's too.
     pub fn recorded(&self) -> Result<Vec<String>, JsError> {
         use agentconnect_runtime::platform::Storage as _;
@@ -395,16 +462,31 @@ impl TestMember {
         human: bool,
         test_human: bool,
     ) -> Result<TestMember, JsValue> {
+        let keys = Arc::new(keys);
+        Self::open_with(keys, vfs, files, settings, human, test_human, None).await
+    }
+
+    async fn open_with(
+        keys: Arc<BrowserKeyStore>,
+        vfs: &str,
+        files: &dyn agentconnect_core::VfsFiles,
+        settings: &str,
+        human: bool,
+        test_human: bool,
+        seed: Option<u64>,
+    ) -> Result<TestMember, JsValue> {
         use agentconnect_runtime::api_server::router::Router;
+        use agentconnect_runtime::identity::Seeded;
         use agentconnect_runtime::node::Options;
         use agentconnect_runtime::tokens::Presented;
 
-        let host = BrowserHost::new(Arc::new(keys));
+        let host = BrowserHost::new(keys);
         let settings: Map<String, Value> = serde_json::from_str(settings).map_err(js)?;
         let token = test_human
             .then(|| Rng::os().map_err(js).and_then(|rng| id16(&rng)))
             .transpose()?;
         let options = Options {
+            testing: seed.map(Seeded::new),
             testing_human: token.clone().map(Presented::new),
             ..Options::default()
         };
