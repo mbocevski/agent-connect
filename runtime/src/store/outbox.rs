@@ -318,6 +318,36 @@ pub fn removes(tx: &dyn Tx, group_id: &str, identity: &str) -> Result<bool, Stor
     Ok(!rows.is_empty())
 }
 
+/// Set in a [`REFUSED`] row whose failure was told with a `commit_failed`: its
+/// landing corrects that, also once the event has expired.
+const TOLD: &str = "failure_told";
+
+/// The `commit_failed` of row `seq` is recorded: marks the row if it
+/// may still land. One that has ended keeps nothing but its ids.
+///
+/// # Errors
+///
+/// As [`refused`].
+pub fn failure_told(tx: &mut dyn Tx, seq: i64) -> Result<(), StorageError> {
+    let Some(mut row) = get(tx, seq)?.filter(|r| r.state == REFUSED || r.state == "queued") else {
+        return Ok(());
+    };
+    if let Json::Object(members) = &mut row.payload {
+        members.retain(|(key, _)| key != TOLD);
+        members.push((TOLD.into(), Json::Bool(true)));
+    }
+    update(tx, seq, Some(&row.payload), None)
+}
+
+/// Whether row `seq` was told as failed ([`failure_told`]).
+///
+/// # Errors
+///
+/// As [`refused`].
+pub fn was_told(tx: &dyn Tx, seq: i64) -> Result<bool, StorageError> {
+    Ok(get(tx, seq)?.is_some_and(|r| r.payload.get(TOLD).is_some_and(truthy)))
+}
+
 /// The group's row in the state [`REFUSED`], if one is.
 ///
 /// # Errors

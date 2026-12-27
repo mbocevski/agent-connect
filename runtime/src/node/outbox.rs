@@ -456,6 +456,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
                             "row_failed: pending".into(),
                         )))
                     })?;
+                    if state == outbox::REFUSED {
+                        t.stored(|tx| {
+                            let id = commit_failed_id(row.group_id.as_deref(), row.seq);
+                            if store::events::recorded(tx, &id)? {
+                                outbox::failure_told(tx, row.seq)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
                 }
                 t.failpoints("outbox_end")
             })
@@ -508,6 +517,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Worker<'_, T, M> {
             tracing::warn!(kind = ?failure.kind, "sas_send_failed_unheard");
         }
     }
+}
+
+/// The id of the `commit_failed` that tells of row `seq`.
+pub(super) fn commit_failed_id(group_id: Option<&str>, seq: i64) -> String {
+    crate::emit::caused_id(group_id, "commit_failed", &format!("outbox/{seq}"))
 }
 
 /// Telling whoever waits for a row that failed, in the transaction that ends
