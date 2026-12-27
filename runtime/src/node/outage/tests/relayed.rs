@@ -3182,6 +3182,41 @@ fn a_join_that_waits_is_told_of_once_over_restarts() {
     }
 }
 
+/// It is also told once if the node stops between the event and the note of it,
+/// or if that note is damaged. Nothing is left of it once the join is finished.
+#[test]
+fn a_join_that_waits_is_told_of_once_whatever_becomes_of_its_note() {
+    for (case, value) in [
+        (
+            "stopped",
+            r#"replace(value, '"told":true', '"told":false')"#,
+        ),
+        ("damaged", "'x'"),
+    ] {
+        let mut r = Relayed::new();
+        let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+        let welcome = r.joins(&mut group, "w-1", false);
+        r.journals(&welcome);
+        let cause = Unfinished::Fails(Kind::WaitsUnbounded);
+        r.cant_finish(&group, &welcome, cause);
+        r.restart();
+        r.settle_for(300);
+        assert_eq!(r.told("processing_failed"), 1, "{case}");
+        let notes = "SELECT value FROM kv WHERE key LIKE 'unfinished-step/%'";
+        let note = r.w.rows(notes);
+        let sql = format!("UPDATE kv SET value = {value} WHERE key LIKE 'unfinished-step/%'");
+        r.w.node.tx(|tx| tx.execute(&sql, &[]).map(drop)).unwrap();
+        assert_ne!(r.w.rows(notes), note, "{case}");
+        r.restart();
+        r.settle_for(1200);
+        assert_eq!(r.told("processing_failed"), 1, "{case}");
+        r.unfinished.clear();
+        r.settle(120, case);
+        assert_eq!(r.w.rows(notes).len(), 0, "{case}");
+        assert_eq!(r.told("processing_failed"), 1, "{case}");
+    }
+}
+
 /// The same for a join that is finished within two minutes, and the time it took
 /// isn't counted for a later one of the group.
 #[test]
