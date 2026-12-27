@@ -48,6 +48,9 @@ addresses and no identifiers (relay/README.md, "Logging" and "Metrics").
 - [ ] Connection-level DDoS protection sits in front of the relay.
 - [ ] `AC_RELAY_TERMS` and `AC_RELAY_ABUSE` point at your terms and an
       abuse contact.
+- [ ] Backups are deleted after seven days at most, and the retention you
+      publish includes the age of the oldest one ("How long to keep
+      backups").
 - [ ] Alerts are set up for the metrics listed under "Monitoring".
 - [ ] You have read "What the limits don't cover".
 
@@ -457,7 +460,24 @@ A backup protects against losing the disk, not against those consequences.
 
 Messages wait at most seven days on the relay (the message TTL), and a
 group idle for 30 days with no member connected is deleted
-(`AC_RELAY_GROUP_IDLE_DAYS`). Neither depends on backups.
+(`AC_RELAY_GROUP_IDLE_DAYS`). Both limits apply to the live database only.
+
+### How long to keep backups
+
+A copy keeps what the database held when you made it: every queued message,
+still encrypted, and which mailboxes shared a group. The relay deletes nothing
+from a copy, so a message stays there for as long as the copy exists, also
+after it was delivered.
+
+- **Keep a copy for at most seven days,** and delete it everywhere: on the data
+  volume, where you moved it, and in snapshots of either.
+- **An older copy is of little use.** Its messages are past the seven days, so
+  the relay wouldn't deliver them, and restoring it puts each group that has
+  committed since then out of sync.
+- **Count the copies in the retention you publish.** A message can be up to
+  seven days old when you make the copy, so add the age of your oldest copy.
+  With copies kept for seven days, a message can exist for 14 days, and with
+  monthly copies for more than a month.
 
 ## Terms and abuse contact
 
