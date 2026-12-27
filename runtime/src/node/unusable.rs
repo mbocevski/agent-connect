@@ -226,13 +226,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let faults = databases.both_faults();
         let due = self.telling.take(faults, self.timer.now());
         for (n, unusable, count) in due.log {
-            let over = Over::of(faults[n]);
+            let ended = Over::of(faults[n]);
+            let over: Option<bool> = ended.map(|_| true);
+            let failed_at: Option<u64> = ended.and_then(|over| over.at);
             tracing::warn!(
                 database = unusable.file,
                 problem = %unusable.trouble,
                 count,
-                over = over.map(|_| true),
-                failed_at = over.and_then(|over| over.at),
+                over,
+                failed_at,
                 "database_unusable"
             );
         }
