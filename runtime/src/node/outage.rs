@@ -76,7 +76,7 @@ use crate::receive::{Dispatching, known_id, text};
 use crate::relay::CONNECTION_KEY;
 use crate::retention::MAILBOX_TTL_SECS;
 use crate::store::kv;
-use crate::store::membership::REJOINED;
+use crate::store::membership::{REJOINED, UNFINISHED_STEP};
 use crate::welcome;
 
 /// Why a message waits behind an earlier one of its group.
@@ -111,6 +111,10 @@ const LATER_PAUSE: Duration = Duration::from_mins(1);
 /// In the frame that replays a group's entries: whether one can't be finished
 /// for another reason than a database that fails.
 const UNFINISHED: &str = "unfinished";
+
+/// How long the node has a step it can't finish, in seconds, before the human is
+/// told: until the [`MAX_TRANSIENT_RETRIES`]th try, if it isn't started again.
+const TOLD_AFTER: u64 = 120;
 
 /// After the epoch of a rejoin ([`REJOINED`]): its loss was told.
 const LOSS_TOLD: &str = " told";
@@ -655,11 +659,7 @@ impl Outage {
             state.leave_welcome(connection);
             return None;
         }
-        let pause = if tries >= MAX_TRANSIENT_RETRIES {
-            LATER_PAUSE
-        } else {
-            LONGEST_PAUSE.min(Duration::from_secs(1 << tries.saturating_sub(1)))
-        };
+        let pause = pause_after(tries);
         state.bytes += size;
         state.kept.push(Kept {
             frame: frame.clone(),
@@ -1142,6 +1142,33 @@ fn lost_before(context: &[u8]) -> Option<Value> {
 fn marker(env: &Value, lost: &str) -> Value {
     json!({"t": "queue_overflow", "group_id": env["group_id"], "msg_id": env["msg_id"],
         "epoch": env["epoch"], "lost": lost})
+}
+
+/// How long a frame waits after its `tries`th try.
+fn pause_after(tries: u32) -> Duration {
+    if tries >= MAX_TRANSIENT_RETRIES {
+        LATER_PAUSE
+    } else {
+        LONGEST_PAUSE.min(Duration::from_secs(1 << tries.saturating_sub(1)))
+    }
+}
+
+/// A step that the node can't finish yet, as it is stored, so that it counts on
+/// after a restart ([`UNFINISHED_STEP`]).
+#[derive(Default, serde::Deserialize)]
+struct Unfinished {
+    /// Which it is: a hash of its journal key.
+    step: String,
+    /// How long it is unfinished, in seconds: the pauses that its tries came
+    /// after, and one second for each start. So no clock changes it, the time
+    /// the node didn't run isn't in it, and it is rather too short than too long.
+    waited: u64,
+    /// Whether the human was told.
+    told: bool,
+}
+
+fn unfinished_key(group_id: &str) -> String {
+    format!("{UNFINISHED_STEP}/{group_id}")
 }
 
 fn rejoined_key(group_id: &str) -> String {
@@ -1664,20 +1691,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         );
         self.not_caught_up();
         match tries {
-            Some(tries) if tries < MAX_TRANSIENT_RETRIES => {}
             // Told once, as an outage is, also of what nothing serves yet: it
             // is a step of the node's own, and nobody can send any.
             Some(tries) if own_step && !failure.store_fails() => {
-                if tries == MAX_TRANSIENT_RETRIES {
-                    let kind = Kind::Transient;
-                    let (group_id, reason) = (failure.group_id.clone(), failure.reason.clone());
-                    self.tell_give_up(&Failure {
-                        kind,
-                        group_id,
-                        reason,
-                    });
+                let told = Failure {
+                    kind: Kind::Transient,
+                    group_id: failure.group_id.clone(),
+                    reason: failure.reason.clone(),
+                };
+                let counted = group.map(|group| self.tell_unfinished(group, tries, &told));
+                // Not stored, it counts in this run at least.
+                if !matches!(counted, Some(Ok(()))) && tries == MAX_TRANSIENT_RETRIES {
+                    self.tell_give_up(&told);
                 }
             }
+            Some(tries) if tries < MAX_TRANSIENT_RETRIES => {}
             Some(_) => self.tell_give_up(failure),
             None => {
                 self.tell_give_up(failure);
@@ -1685,6 +1713,42 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         }
         true
+    }
+
+    /// The first step of `group` in the journal couldn't be finished at its
+    /// `tries`th try of this run, for `failure`: the human is told of it once,
+    /// when it has been so for [`TOLD_AFTER`], however often the node is started
+    /// meanwhile.
+    fn tell_unfinished(&self, group: &str, tries: u32, failure: &Failure) -> Result<(), Failure> {
+        let steps = self.journal_pending().map_err(|_| failure.clone())?;
+        let step = steps.iter().find(|entry| b64(&entry.group_id) == group);
+        let Some(step) = step.map(|entry| entry.key.as_bytes()) else {
+            return Err(failure.clone());
+        };
+        let step = b64(&Sha256::digest(step));
+        let key = unfinished_key(group);
+        let read = |tx: &mut dyn Tx| kv::get(tx, &key);
+        let kept: Option<String> = self.tx(read)?;
+        // One that doesn't read, or is another step's, counts as none.
+        let kept = kept.and_then(|kept| serde_json::from_str::<Unfinished>(&kept).ok());
+        let mut kept = match kept.filter(|kept| kept.step == step) {
+            Some(mut kept) => {
+                let since = pause_after(tries.saturating_sub(1).max(1)).as_secs();
+                kept.waited = kept.waited.saturating_add(since);
+                kept
+            }
+            None => Unfinished {
+                step,
+                ..Unfinished::default()
+            },
+        };
+        if !kept.told && kept.waited >= TOLD_AFTER {
+            // Told before it is noted: the event is recorded once for the step.
+            let cause = format!("{UNFINISHED_STEP}/{group}/{}", kept.step);
+            kept.told = self.tell_given_up(failure, Some(&cause));
+        }
+        let kept = json!({"step": kept.step, "waited": kept.waited, "told": kept.told}).to_string();
+        self.tx(|tx| kv::set(tx, &key, &kept))
     }
 
     /// The replay stopped at an entry of `group`, or for a database at the
@@ -1868,6 +1932,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return;
         };
         let connection = self.link.connections();
+        if let Some(group) = group.filter(|_| text(frame, "t") == Some(REPLAY_GROUP)) {
+            // Left there, it is no other step's.
+            let _ = self.tx(|tx| kv::delete(tx, &unfinished_key(group)));
+        }
         if self.outage.settled(group, &key, connection) {
             self.ask_reconnect();
         }

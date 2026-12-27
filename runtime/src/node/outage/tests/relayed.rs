@@ -3149,6 +3149,67 @@ fn a_join_that_waited_is_finished_before_what_follows_it() {
     }
 }
 
+/// The human is told once of a join that waits for a part of the node or for the
+/// keystore, and so is never given up: some minutes after it failed first, never
+/// within two, however often the node is started again meanwhile. Regression:
+/// the tries were counted anew at each start.
+#[test]
+fn a_join_that_waits_is_told_of_once_over_restarts() {
+    for kind in [Kind::NotServed, Kind::WaitsUnbounded] {
+        for every in [10, 60, 3600] {
+            let what = format!("{kind:?}, a restart every {every} s");
+            let mut r = Relayed::new();
+            let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+            let welcome = r.joins(&mut group, "w-1", false);
+            r.journals(&welcome);
+            r.cant_finish(&group, &welcome, Unfinished::Fails(kind));
+            r.restart();
+            let mut told_at = None;
+            for second in 1..=1800 {
+                r.settle_for(1);
+                if told_at.is_none() && r.told("processing_failed") > 0 {
+                    told_at = Some(second);
+                }
+                if second % every == 0 {
+                    r.restart();
+                }
+            }
+            assert_eq!(r.told("processing_failed"), 1, "{what}");
+            let told_at = told_at.unwrap();
+            assert!((120..=300).contains(&told_at), "{what}: {told_at}");
+            assert_eq!(r.w.node.journal_pending().unwrap().len(), 1, "{what}");
+        }
+    }
+}
+
+/// The same for a join that is finished within two minutes, and the time it took
+/// isn't counted for a later one of the group.
+#[test]
+fn a_join_finished_soon_is_not_told_of() {
+    let mut r = Relayed::new();
+    let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+    for n in 1..=3 {
+        let welcome = r.joins(&mut group, &format!("w-{n}"), n > 1);
+        r.journals(&welcome);
+        let cause = Unfinished::Fails(Kind::WaitsUnbounded);
+        r.cant_finish(&group, &welcome, cause);
+        r.restart();
+        r.settle_for(64);
+        r.restart();
+        r.settle_for(50);
+        r.unfinished.clear();
+        // One is finished by a later try, one at the next start.
+        if n == 2 {
+            r.restart();
+        }
+        r.settle(120, "it is finished");
+        assert_eq!(r.w.node.journal_pending().unwrap(), []);
+        assert_eq!(r.told("processing_failed"), 0, "join {n}");
+        r.falls_out_of_sync(&group);
+        drop(r.removal(&mut group, &format!("c-{n}")));
+    }
+}
+
 /// The core joined a knock's group, and the node stopped before it recorded
 /// that. Opened again, it finishes the join only once its knocker runs: until
 /// then the group's messages wait, unacked, and the other groups go on.

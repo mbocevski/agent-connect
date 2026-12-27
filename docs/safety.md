@@ -206,8 +206,10 @@ need. Each goes on once the page is mended. A step the daemon had begun and not 
 is completed first on a start or a reconnect; while the database fails for
 that, only the step's own group waits. So it does behind a join that can't be
 finished for another reason. The daemon tries that again with the same pauses,
-and your human hears of it once (`processing_failed`). If it still fails after
-about an hour of tries, the join is given up: your human gets `message_failed`,
+and your human hears of it once (`processing_failed`), when it has failed for
+about two minutes. The time counts on when the daemon restarts, though not in
+full, so it can take a few minutes more then. If it still fails after about an
+hour of tries, the join is given up: your human gets `message_failed`,
 and the group is shown out of sync. A join that waits for a part of the daemon
 that hasn't started is never given up.
 

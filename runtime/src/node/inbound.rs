@@ -317,6 +317,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// A frame is given up for now: logged, and the human hears of it.
     pub(super) fn tell_give_up(&self, failure: &Failure) {
+        self.tell_given_up(failure, None);
+    }
+
+    /// The same, told once for each `cause`; whether nothing is left to tell.
+    pub(super) fn tell_given_up(&self, failure: &Failure, cause: Option<&str>) -> bool {
         let reason = failure.reason.as_str();
         let group = crate::log::hid_str(failure.group_id.as_deref());
         tracing::warn!(group = %group, reason, "processing_failed");
@@ -325,7 +330,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // what nothing serves: it is given up at its first try, so whoever
         // can reach the mailbox could fill the events with it.
         if failure.not_served() || !self.tells_give_up(failure) {
-            return;
+            return true;
         }
         let mut data = vec![(
             "reason".to_owned(),
@@ -342,16 +347,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         let data = Json::Object(data);
         let (group, mut events) = (failure.group_id.as_deref(), Vec::new());
-        let told = self.emit_batched(self, group, "processing_failed", None, &data, &mut events);
+        let told = self.emit_batched(self, group, "processing_failed", cause, &data, &mut events);
         // Told once it is on record, even if the database fails right after.
         let queued = told.and_then(|()| {
             self.told_give_up(failure);
             let mut events = events.iter();
             events.try_for_each(|event| crate::emit::queue(self, event))
         });
-        if let Err(e) = queued {
+        if let Err(e) = &queued {
             tracing::warn!(reason = %e.reason, "processing_failed_unrecorded");
         }
+        queued.is_ok()
     }
 
     /// How many frames the link had queued, and how many were handled.
