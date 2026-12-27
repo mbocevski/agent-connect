@@ -49,7 +49,10 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    that needed a conflict resolved runs it as any push does.
 6. Once CI is green, merge it in a batch: `just merge-train --batch
    <pr-number>` (one PR or several, see below). A pull request's own run
-   doesn't include macOS; the batch's run does. `just merge <pr-number>` by
+   doesn't include macOS; the batch's run does. A batch that changes
+   `runtime-wasm/`, `runtime/`, `core/`, `harness/browser/` or
+   `scripts/browser-tests.sh` also runs the browser tests on its train branch
+   and merges only when they pass. `just merge <pr-number>` by
    itself is for a PR no batch takes (one that changes `.github/`, a bot's,
    a fork's), whose own run includes macOS, and for a change that needs no
    platform job, such as documents alone. It refuses any other PR and names
