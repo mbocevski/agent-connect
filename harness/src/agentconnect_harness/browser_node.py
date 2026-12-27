@@ -124,11 +124,15 @@ class BrowserNode(RustNode):
         if not self._up:
             return
         self._up = False
+        recording, self._recording = self._recording, None
         try:
             await self._ask("stop")
+            if recording is not None:
+                # Its call ends with the node. Waited for, not cancelled: an
+                # ack that went through is still to be recorded.
+                await asyncio.wait_for(recording, _wait())
         finally:
-            if self._recording is not None:
-                recording, self._recording = self._recording, None
+            if recording is not None:
                 recording.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await recording
@@ -163,10 +167,16 @@ class BrowserNode(RustNode):
             taken = batch["deliveries"]
             if not taken:
                 continue
-            self.adapter.deliveries += [delivery_of(d["message"]) for d in taken]
             ack = {"lease": batch["lease"], "ids": [d["delivery_id"] for d in taken]}
-            # A node stopped meanwhile refuses it, and keeps the unacked rows.
-            await self.request("POST", "/v0/deliveries/ack", ack, token=self.token("agent"))
+            status, answer = await self.request(
+                "POST", "/v0/deliveries/ack", ack, token=self.token("agent")
+            )
+            # Recorded once acked: a node that stopped meanwhile refuses the
+            # ack, keeps the messages and hands them over after its next start.
+            gone = set(ack["ids"]) if status != OK else set(answer["refused"])
+            self.adapter.deliveries += [
+                delivery_of(d["message"]) for d in taken if d["delivery_id"] not in gone
+            ]
             self.adapter._poke()
 
     @override
