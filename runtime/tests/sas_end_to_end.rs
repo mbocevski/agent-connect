@@ -26,7 +26,8 @@ use agentconnect_runtime::platform::{
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
 use agentconnect_runtime::sas::{
-    BUDGET, BUDGET_WINDOW_SECS, MAX_EPOCH, SAS_PAIR, SAS_REVEAL, SIBLING_WINDOW_SECS, label,
+    BUDGET, BUDGET_WINDOW_SECS, ENDED_KEEP_SECS, MAX_EPOCH, SAS_PAIR, SAS_REVEAL,
+    SIBLING_WINDOW_SECS, label,
 };
 use agentconnect_runtime::store::outbox::{Reveal, Unsealed};
 use agentconnect_runtime::store::{self, MemberRow, Store};
@@ -1957,6 +1958,91 @@ fn another_instances_comparison_holds_this_one_for_the_window() {
     let theirs = Rng::for_test("sas-e2e/sibling").array::<32>().unwrap();
     let commit = from_instance(ceremony(&a, "control.sas_commit", &b_id, &theirs), &replica);
     hear(&store, &mut a, (&a_id, &replica), &commit);
+    let conflict = Err("conflict".to_owned());
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), conflict);
+    clock.advance(Duration::from_secs(SIBLING_WINDOW_SECS.unsigned_abs() - 1));
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), conflict);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), Ok(()));
+}
+
+/// The clock was an hour ahead and is put right: a run under way times out after
+/// its 10 minutes from then, and puts a key update off no longer either.
+#[test]
+fn a_clock_put_back_lets_a_run_time_out() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let group_id = a.group_id();
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    let run_id = start(&store, &human, &mut a, &b.identity());
+    let defers = |a: &mut Side| on_runs(&store, a, |h, runs| run::defer(h, runs, &group_id));
+    assert!(defers(&mut a));
+    clock.set(right);
+    let step = |a: &mut Side| on_runs(&store, a, |h, runs| run::step(h, runs).unwrap());
+    let now = on_runs(&store, &mut a, |h, _| h.now());
+    assert_eq!(step(&mut a), Some(now + 60), "the unpaired notice");
+    clock.advance(Duration::from_secs(599));
+    step(&mut a);
+    assert!(defers(&mut a));
+    assert_eq!(view(&store, &human, &mut a, &run_id)["state"], "waiting");
+    clock.advance(Duration::from_secs(1));
+    assert!(!defers(&mut a));
+    step(&mut a);
+    assert_eq!(view(&store, &human, &mut a, &run_id)["reason"], "timed_out");
+}
+
+/// So does the time in which a code can be answered with "same", and what is
+/// left of an ended run goes after its 7 days.
+#[test]
+fn a_clock_put_back_leaves_a_code_no_longer_to_answer() {
+    let (a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    let (done, _, mut a, b) = exchange_between(a, b, Tamper::None, Tamper::None);
+    let (group_id, b_id) = (a.group_id(), b.identity());
+    let run_id = done["run"].as_str().unwrap();
+    clock.set(right);
+    let step = |a: &mut Side| on_runs(&store, a, |h, runs| run::step(h, runs).unwrap());
+    step(&mut a);
+    clock.advance(Duration::from_secs(600));
+    assert_eq!(view(&store, &human, &mut a, run_id)["answerable"], true);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(view(&store, &human, &mut a, run_id)["answerable"], false);
+    let got = on_runs(&store, &mut a, |h, runs| {
+        run::confirm(&human, h, runs, &group_id, run_id, &b_id)
+    });
+    assert!(matches!(got, Err(RunError::Refused(_))), "{got:?}");
+    // Forgotten with the clock ahead once more.
+    clock.advance(Duration::from_hours(2));
+    let now = on_runs(&store, &mut a, |h, _| h.now());
+    assert_eq!(step(&mut a), Some(now + ENDED_KEEP_SECS));
+    clock.set(right);
+    let now = on_runs(&store, &mut a, |h, _| h.now());
+    assert_eq!(step(&mut a), Some(now + ENDED_KEEP_SECS));
+}
+
+/// And another instance's comparison holds this one for its window from then.
+#[test]
+fn a_clock_put_back_lets_another_instances_comparison_end() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id, replica) = (a.identity(), b.identity(), replica_of(&a));
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    let theirs = Rng::for_test("sas-e2e/sibling-ahead")
+        .array::<32>()
+        .unwrap();
+    let commit = from_instance(ceremony(&a, "control.sas_commit", &b_id, &theirs), &replica);
+    hear(&store, &mut a, (&a_id, &replica), &commit);
+    clock.set(right);
     let conflict = Err("conflict".to_owned());
     assert_eq!(try_start(&store, &human, &mut a, &b_id), conflict);
     clock.advance(Duration::from_secs(SIBLING_WINDOW_SECS.unsigned_abs() - 1));

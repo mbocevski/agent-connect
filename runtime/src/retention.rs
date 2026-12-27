@@ -135,6 +135,7 @@ pub fn trim(
     retention_days: i64,
     trimmed: &mut Trimmed,
 ) -> Result<bool, Failure> {
+    trimmed.0 = trimmed.0.min(now);
     if now - trimmed.0 < RETENTION_EVERY_SECS {
         return Ok(false);
     }

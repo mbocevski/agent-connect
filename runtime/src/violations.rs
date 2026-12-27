@@ -364,6 +364,7 @@ impl Violations {
     /// most every [`PURGE_EVERY_SECS`], the first time at once
     /// (`purge`'s gate).
     pub fn purge_due(&mut self, now: i64) -> bool {
+        self.purged_at = self.purged_at.map(|at| at.min(now));
         if self.purged_at.is_some_and(|at| now - at < PURGE_EVERY_SECS) {
             return false;
         }
@@ -449,6 +450,15 @@ mod tests {
         assert_eq!(none.counted("g", "s", "malformed", 10, 1, 60), (None, None));
         assert_eq!(none.violations("g", "s", 10, 60), 0);
         assert_eq!(none.snapshot(), Vec::new());
+    }
+
+    #[test]
+    fn a_clock_put_back_keeps_no_purge_waiting() {
+        let mut v = Violations::default();
+        assert!(v.purge_due(3_700));
+        assert!(!v.purge_due(100));
+        assert!(!v.purge_due(99 + PURGE_EVERY_SECS));
+        assert!(v.purge_due(100 + PURGE_EVERY_SECS));
     }
 
     /// Counted and alerted while the clock was an hour ahead: both last a

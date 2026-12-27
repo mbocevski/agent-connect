@@ -550,6 +550,21 @@ impl Runs {
         failed
     }
 
+    /// Count each time that is later than `now` as `now`: the clock was ahead then
+    /// and was put back. So nothing lasts longer than its length from now on. The
+    /// budgets see to theirs ([`within_budget`]).
+    fn none_later(&mut self, now: i64) {
+        for run in &mut self.all {
+            run.started_at = run.started_at.min(now);
+            run.shown_at = run.shown_at.map(|at| at.min(now));
+        }
+        let siblings = self.siblings.values_mut().map(|(_, at)| at);
+        let ended = self.ended.values_mut().map(|(_, at)| at);
+        for at in siblings.chain(ended).chain(self.defer_since.values_mut()) {
+            *at = now.min(*at);
+        }
+    }
+
     fn find(&self, run_id: &str) -> Option<usize> {
         self.all.iter().position(|r| r.id == run_id)
     }
@@ -1115,6 +1130,7 @@ fn start_run(
             "the group's epoch is beyond a run's range",
         ));
     }
+    runs.none_later(h.now());
     if let Some((e, at)) = runs.siblings.get(&key)
         && *e == epoch
         && h.now() - at < SIBLING_WINDOW_SECS
@@ -1347,6 +1363,7 @@ pub fn confirm(
     peer: &str,
 ) -> Result<(), RunError> {
     group_or_refuse(h, group_id)?;
+    runs.none_later(h.now());
     let i = lookup(runs, group_id, run_id, "no such comparison")?;
     let run = &runs.all[i];
     if run.peer != peer {
@@ -1399,6 +1416,7 @@ pub fn labels(
     theirs: (&str, &str),
 ) -> Result<Json, RunError> {
     group_or_refuse(h, group_id)?;
+    runs.none_later(h.now());
     let Some(i) = runs.of_group(group_id, run_id) else {
         let key = (group_id.to_owned(), run_id.to_owned());
         if let Some((peer, at)) = runs.ended.get(&key).cloned()
@@ -2142,6 +2160,7 @@ fn step_run(h: &mut dyn Host, runs: &mut Runs, i: usize, now: i64) -> Result<Vec
 /// [`Error`].
 pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     let now = h.now();
+    runs.none_later(now);
     let mut due = Vec::new();
     for i in 0..runs.all.len() {
         settle(h, runs, i)?;
@@ -2209,6 +2228,7 @@ fn forget(runs: &mut Runs, now: i64) -> Vec<i64> {
 /// this instance's next commit. A held commitment doesn't defer it.
 pub fn defer(h: &mut dyn Host, runs: &mut Runs, group_id: &str) -> bool {
     let now = h.now();
+    runs.none_later(now);
     let taking_part = runs
         .all
         .iter()
