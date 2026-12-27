@@ -1041,9 +1041,11 @@ feature is off until slice 7.
    after a join, and a store copied then doesn't open the recorded Welcome;
    nothing is left once it is, or after a leave or a removal; a removal is
    still made at 64 keys and at 256; at 257 the oldest stays; from 64 on
-   an automatic Update is made once a week, at 256 none, and an Add adds no key; a relay that refuses the
-   commit of a leave 300 times and delivers the third costs one key, and the
-   instance merges its own copy, or comes back if that is withheld; a leave and
+   an automatic Update is made once a week, at 256 none, and an Add adds no key; a commit
+   of a leave that a relay refuses again and again costs one key in all, tested
+   close to the limit of 256, since the relay could otherwise push the oldest
+   ones out, and the instance merges its own copy, or comes back if that is
+   withheld; a leave and
    an Update that are refused in turn cost at most four keys an epoch.
    **Refused commits:** another member's commit wins, the pending one goes in
    the same transaction, and the change lands on the new epoch, also with a
