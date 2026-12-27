@@ -607,7 +607,8 @@ instance of an identity count if one that the instance tried to remove let it in
 directly or through others, whatever their identities, and in an earlier stay
 too. If the instance didn't see who let it in, or the way back leads to an
 instance of that same identity which was there before this one joined, it doesn't
-count either: the order in which they were first seen proves nothing. The price: a person who has replaced their only device meanwhile doesn't count,
+count either: the order in which they were first seen proves nothing. A return
+by re-sync lets nobody in, so it changes none of this. The price: a person who has replaced their only device meanwhile doesn't count,
 and the human may have to confirm.
 
 **Each return is confirmed for itself.** Until the group is confirmed, another
