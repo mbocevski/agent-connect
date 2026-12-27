@@ -104,7 +104,9 @@ with a new KeyPackage, is made after 24 hours, and once a week after the first
 seven. There is one exception. The relay delivers the instance the commit that
 replaces its leaf, and its `routing` shows that. If no Welcome the instance can
 use follows within 10 minutes, it asks again at once, naming the new leaf, at
-most twice in 24 hours.
+most twice in 24 hours. These early requests neither count towards the seven nor
+move the time of the next daily one, or a member that answers and never sends the
+Welcome could slow the instance down.
 
 ### The seal
 

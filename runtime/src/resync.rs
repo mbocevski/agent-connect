@@ -31,14 +31,31 @@ pub struct Asked {
     /// How many requests were made, without the early ones: whoever answers
     /// and sends no Welcome doesn't slow the instance down.
     pub made: u32,
-    /// When the live request was made, if one was.
+    /// When the last of these was made. The live request may be a later,
+    /// early one.
     pub made_at: Option<i64>,
     /// When the live request last went out, if it did.
     pub sent_at: Option<i64>,
     /// When the relay delivered the commit that answers the live request.
     pub replaced_at: Option<i64>,
-    /// When the early requests were made.
+    /// When the last early requests were made, at most [`EARLY`].
     pub early: Vec<i64>,
+}
+
+impl Asked {
+    /// A new request was made at `now`, and is the live one from now on.
+    pub fn note_made(&mut self, now: i64, early: bool) {
+        self.sent_at = None;
+        self.replaced_at = None;
+        if early {
+            let old = (self.early.len() + 1).saturating_sub(EARLY);
+            self.early.drain(..old);
+            self.early.push(now);
+        } else {
+            self.made = self.made.saturating_add(1);
+            self.made_at = Some(now);
+        }
+    }
 }
 
 /// What to do for a group that is out of sync.

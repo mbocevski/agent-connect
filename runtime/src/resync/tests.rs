@@ -3,6 +3,10 @@
 use super::*;
 
 const T: i64 = 1_800_000_000;
+// Written out, not taken from the module: these are the times of ADR-014.
+const MINUTE: i64 = 60;
+const HOUR: i64 = 3600;
+const DAY: i64 = 86_400;
 const NEW: Step = Step::Make { early: false };
 const EARLIER: Step = Step::Make { early: true };
 
@@ -33,24 +37,24 @@ fn a_request_that_never_went_out_goes_out() {
 
 #[test]
 fn the_same_request_goes_again_every_six_hours() {
-    let at = T + RESEND_SECS;
+    let at = T + 6 * HOUR;
     assert_eq!(next(&asked(), at - 1, false), Step::Wait(at));
     assert_eq!(next(&asked(), at, false), Step::Send);
 }
 
 #[test]
 fn on_connecting_it_goes_again_at_most_once_an_hour() {
-    let at = T + RECONNECT_SECS;
+    let at = T + HOUR;
     assert_eq!(next(&asked(), at - 1, true), Step::Wait(at));
     assert_eq!(next(&asked(), at, true), Step::Send);
-    let later = Step::Wait(T + RESEND_SECS);
+    let later = Step::Wait(T + 6 * HOUR);
     assert_eq!(next(&asked(), at, false), later, "only on connecting");
 }
 
 #[test]
 fn seven_are_made_a_day_apart_and_the_later_ones_a_week_apart() {
     for (made, days) in [(1, 1), (6, 1), (7, 7), (8, 7), (u32::MAX, 7)] {
-        let at = T + days * DAY_SECS;
+        let at = T + days * DAY;
         let asked = Asked {
             made,
             sent_at: Some(at - 60),
@@ -67,7 +71,7 @@ fn an_answer_without_a_welcome_brings_a_new_request_after_ten_minutes() {
         replaced_at: Some(T + 60),
         ..asked()
     };
-    let at = T + 60 + WELCOME_SECS;
+    let at = T + 60 + 10 * MINUTE;
     assert_eq!(next(&answered, at - 1, false), Step::Wait(at));
     assert_eq!(next(&answered, at, false), EARLIER);
 }
@@ -85,12 +89,46 @@ fn at_most_two_in_a_day_are_early() {
     };
     assert_eq!(next(&answered(&[T - 60]), now, false), EARLIER);
     let two = answered(&[T - 60, T - 3600]);
-    let free = T - 3600 + DAY_SECS;
+    let free = T - 3600 + DAY;
     assert_eq!(next(&two, now, true), Step::Wait(free));
     assert_eq!(next(&two, free, false), EARLIER);
     let many = answered(&[T - 3600, T - 60, T - 90]);
-    assert_eq!(next(&many, now, false), Step::Wait(T - 90 + DAY_SECS));
-    assert_eq!(next(&many, T + DAY_SECS, false), NEW);
+    assert_eq!(next(&many, now, false), Step::Wait(T - 90 + DAY));
+    assert_eq!(next(&many, T + DAY, false), NEW);
+}
+
+/// A member answers each request and never sends the Welcome. On each day the
+/// instance makes two early requests, and the daily ones come when they would
+/// have without them: seven a day apart, then one a week later.
+#[test]
+fn early_requests_leave_the_daily_rhythm_as_it_is() {
+    let mut asked = Asked::default();
+    let (mut daily, mut early) = (Vec::new(), Vec::new());
+    let mut now = T;
+    while now < T + 14 * DAY {
+        match next(&asked, now, false) {
+            Step::Make { early: is_early } => {
+                asked.note_made(now, is_early);
+                let made = if is_early { &mut early } else { &mut daily };
+                made.push(now - T);
+            }
+            Step::Send => {
+                asked.sent_at = Some(now);
+                asked.replaced_at = Some(now);
+            }
+            Step::Wait(at) => {
+                assert!(at > now);
+                now = at;
+            }
+        }
+    }
+    let days = [0, 1, 2, 3, 4, 5, 6, 13].map(|d| d * DAY);
+    assert_eq!(daily, days);
+    for day in 0..14 {
+        let on = |at: &&i64| **at / DAY == day;
+        assert_eq!(early.iter().filter(on).count(), 2, "day {day}");
+    }
+    assert_eq!(asked.early.len(), 2, "no older ones are kept");
 }
 
 /// The clock was set back: nothing waits for a time that may be years ahead.
