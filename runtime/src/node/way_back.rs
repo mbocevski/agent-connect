@@ -16,9 +16,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use agentconnect_core::encoding::{b64, b64_decode};
 use agentconnect_core::group::Group;
 use agentconnect_core::{Client, SqliteStore};
+use serde_json::Value;
 
 use super::Node;
 use super::inbound::stopped;
+use super::tx::InTx;
 use crate::after_commit;
 use crate::inbound::Failure;
 use crate::json_object;
@@ -61,6 +63,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             || self.link.supports(Feature::ResyncRequest)
                 && self.keeps_a_way_back()
                 && !super::lock(&self.unanswerable).contains(group_id)
+    }
+
+    /// The commit `env`, held for a join of `group_id`, may be the answer to
+    /// this instance's request: by the relay's `routing`, it replaces its leaf.
+    /// The Welcome has ten minutes from then on.
+    pub(super) fn note_replaced(&self, group_id: &str, env: &Value) {
+        let me = self.mailbox();
+        let names = |list: &str| {
+            let list = env["routing"][list].as_array();
+            list.is_some_and(|l| l.iter().any(|m| m.as_str() == Some(&me)))
+        };
+        if env["kind"] != "commit" || !names("add") || !names("remove") {
+            return;
+        }
+        let now = self.now_secs();
+        let noted = self.tx(|tx| {
+            let kept = resyncs::get(tx, group_id)?;
+            let Some(mut kept) = kept.filter(|k| k.asked.replaced_at.is_none()) else {
+                return Ok(());
+            };
+            kept.asked.replaced_at = Some(now);
+            resyncs::put(tx, group_id, &kept)
+        });
+        match noted {
+            Ok(()) => self.wake_asking(),
+            // It is held unacked, so the relay delivers it again.
+            Err(failure) => tracing::warn!(reason = ?failure.kind, "resync_replaced_not_noted"),
+        }
     }
 
     /// A pass, then a wait for a wake, a change of the link or the pass's
@@ -260,6 +290,28 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Err(_) => false,
         }
     }
+}
+
+/// The core merged the commit that answers this instance's own request: it is
+/// out of the group until the Welcome comes. The group stays on record, out of
+/// sync.
+pub(super) fn replaced_in<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let now = t.node.now_secs();
+    let group = t.stored(|tx| {
+        // The core has the request, also if its row went with a rollback.
+        let mut kept = resyncs::get(tx, group_id)?.unwrap_or_default();
+        kept.asked.replaced_at.get_or_insert(now);
+        resyncs::put(tx, group_id, &kept)?;
+        groups::get(tx, group_id)
+    })?;
+    if group.is_some_and(|g| !g.out_of_sync) {
+        return Node::mark_out_of_sync(t, group_id, "replaced", None, Vec::new());
+    }
+    t.node.wake_asking();
+    Ok(())
 }
 
 /// A new request of this instance's. A commit of its own that is still

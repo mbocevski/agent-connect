@@ -21,6 +21,7 @@ struct Member {
 struct Trip {
     _dir: tempfile::TempDir,
     node: Memory,
+    clock: Arc<FakeClock>,
     group: String,
     ann: Member,
     cat: Member,
@@ -93,6 +94,7 @@ fn trip() -> Trip {
     Trip {
         _dir: dir,
         node,
+        clock,
         group: id,
         ann: Member { client: ann, group },
         cat: Member {
@@ -135,6 +137,13 @@ impl Trip {
 
     /// Ann answers `asked`: the Welcome, as the relay delivers it.
     fn answer(&mut self, asked: &Live) -> Value {
+        self.answers(asked).1
+    }
+
+    /// Ann answers `asked`: her commit and the Welcome, as the relay delivers
+    /// them to the node.
+    fn answers(&mut self, asked: &Live) -> (Value, Value) {
+        let before = self.ann.group.epoch();
         let ann = &mut self.ann;
         let epoch = u64::try_from(asked.epoch).unwrap();
         let mailbox = self.node.mailbox();
@@ -150,9 +159,15 @@ impl Trip {
         let cat = &mut self.cat;
         cat.group.process(&cat.client, &out.commit).unwrap();
         let id: [u8; 16] = ann.client.rng().array().unwrap();
-        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": b64(&id), "group_id": self.group,
-            "epoch": ann.group.epoch(), "sender": ann.client.instance().mailbox_id(),
-            "ct": b64(&out.welcome.unwrap())})
+        let sender = ann.client.instance().mailbox_id();
+        let commit = json!({"v": 0, "kind": "commit", "msg_id": out.msg_id,
+            "group_id": self.group, "epoch": before, "sender": sender,
+            "routing": {"add": out.routing.add, "remove": out.routing.remove},
+            "ct": b64(&out.commit)});
+        let welcome = json!({"v": 0, "kind": "welcome_wrapped", "msg_id": b64(&id),
+            "group_id": self.group, "epoch": ann.group.epoch(), "sender": sender,
+            "ct": b64(&out.welcome.unwrap())});
+        (commit, welcome)
     }
 
     /// Rows that wait to be sent: the agent's message, sealed before the node
@@ -341,4 +356,112 @@ async fn a_request_holds_what_comes_for_the_return() {
     let welcome = w.answer(&asked);
     w.node.on_welcome_env(&welcome).unwrap();
     assert_eq!(w.node.rejoined_groups().unwrap(), Vec::<String>::new());
+}
+
+impl Trip {
+    fn replaced_at(&self) -> Option<i64> {
+        let kept = self.node.tx(|tx| resyncs::get(tx, &self.group)).unwrap();
+        kept.unwrap().asked.replaced_at
+    }
+}
+
+/// The commit that answers comes, and no Welcome does. The node makes another
+/// request ten minutes later, that names its new leaf, and is let in by it.
+#[tokio::test]
+async fn a_commit_without_its_welcome_brings_another_request() {
+    let mut w = trip();
+    w.missed();
+    let asked = w.asks();
+    let (commit, _) = w.answers(&asked);
+    let mut others = commit.clone();
+    others["routing"]["remove"] = json!([]);
+    w.node.route_env(&others).await.unwrap();
+    assert_eq!(w.replaced_at(), None, "another member's");
+    w.node.route_env(&commit).await.unwrap();
+    let at = w.node.now_secs();
+    assert_eq!(w.replaced_at(), Some(at));
+    w.clock.advance(Duration::from_secs(599));
+    // Delivered again, it doesn't start the wait anew.
+    w.node.route_env(&commit).await.unwrap();
+    assert_eq!(w.replaced_at(), Some(at));
+    assert_eq!(w.asks(), asked, "the same one is sent meanwhile");
+    w.clock.advance(Duration::from_secs(1));
+    let again = w.asks();
+    assert_ne!(again.digest, asked.digest);
+    let welcome = w.answer(&again);
+    w.node.on_welcome_env(&welcome).unwrap();
+    w.is_back();
+}
+
+/// The core can read the commit that answers, as the node has missed none
+/// after all: it isn't taken for a removal. The group stays, and the Welcome
+/// brings the node back.
+#[tokio::test]
+async fn an_answer_the_node_can_read_is_no_removal() {
+    let mut w = trip();
+    // Nobody else saw this commit of the node's: the request names the epoch
+    // before it.
+    w.node
+        .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+        .unwrap();
+    let asked = {
+        let databases = w.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        let gid = b64_decode(&w.group, "group_id").unwrap();
+        let mut own = core.load_group(&gid).unwrap().unwrap();
+        let out = own.update(&core).unwrap();
+        own.confirm_pending_commit(&core, &out.msg_id).unwrap();
+        for m in [&mut w.ann, &mut w.cat] {
+            m.group.process(&m.client, &out.commit).unwrap();
+        }
+        own.epoch()
+    };
+    let epoch = i64::try_from(asked).unwrap();
+    write(&w.node, &format!("UPDATE groups SET epoch = {epoch}"));
+    let asked = w.asks();
+    assert_eq!(asked.epoch, epoch - 1);
+    let (commit, welcome) = w.answers(&asked);
+    w.node.route_env(&commit).await.unwrap();
+    assert_eq!(
+        w.texts("SELECT status, out_of_sync FROM groups"),
+        ["active", "1"]
+    );
+    assert_eq!(w.replaced_at(), Some(w.node.now_secs()));
+    let removals = "SELECT COUNT(*) FROM events WHERE type = 'removed'";
+    assert_eq!(w.texts(removals), ["0"]);
+    w.node.on_welcome_env(&welcome).unwrap();
+    let group = w.texts("SELECT status, out_of_sync FROM groups");
+    assert_eq!(group, ["active", "0"]);
+    w.talks();
+}
+
+/// The relay's own notice of what was lost comes late, when the group has moved
+/// on since the return: the human was told of that already.
+#[tokio::test]
+async fn a_late_notice_of_the_loss_isnt_told_again() {
+    let mut w = trip();
+    let before = w.ann.group.epoch();
+    w.missed();
+    let asked = w.asks();
+    let welcome = w.answer(&asked);
+    w.node.on_welcome_env(&welcome).unwrap();
+    let ann = &mut w.ann;
+    let epoch = ann.group.epoch();
+    let out = ann.group.update(&ann.client).unwrap();
+    ann.group
+        .confirm_pending_commit(&ann.client, &out.msg_id)
+        .unwrap();
+    let commit = json!({"v": 0, "kind": "commit", "msg_id": out.msg_id, "group_id": w.group,
+        "epoch": epoch, "sender": ann.client.instance().mailbox_id(), "ct": b64(&out.commit)});
+    w.node.route_env(&commit).await.unwrap();
+    let now = (epoch + 1).to_string();
+    assert_eq!(w.texts("SELECT epoch FROM groups"), [now]);
+    let id: [u8; 16] = w.ann.client.rng().array().unwrap();
+    let notice = json!({"t": "queue_overflow", "group_id": w.group, "msg_id": b64(&id),
+        "epoch": before, "lost": "application"});
+    crate::receive::dispatch_frame(&w.node, &notice)
+        .await
+        .unwrap();
+    let gaps = "SELECT COUNT(*) FROM events WHERE type = 'application_gap'";
+    assert_eq!(w.texts(gaps), ["1"]);
 }

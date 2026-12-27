@@ -78,7 +78,8 @@ fn an_answer_without_a_welcome_brings_a_new_request_after_ten_minutes() {
 
 /// A member that answers again and again and sends no Welcome gets two early
 /// requests a day out of the instance. The next one that is due anyway comes
-/// all the same, and the answered one isn't sent again meanwhile.
+/// all the same, and the live one is sent again meanwhile: the commit may have
+/// answered an earlier one.
 #[test]
 fn at_most_two_in_a_day_are_early() {
     let now = T + 8 * 3600;
@@ -90,10 +91,23 @@ fn at_most_two_in_a_day_are_early() {
     assert_eq!(next(&answered(&[T - 60]), now, false), EARLIER);
     let two = answered(&[T - 60, T - 3600]);
     let free = T - 3600 + DAY;
-    assert_eq!(next(&two, now, true), Step::Wait(free));
+    assert_eq!(next(&two, now, false), Step::Send);
+    let sent = |at: i64, asked: &Asked| Asked {
+        sent_at: Some(at),
+        ..asked.clone()
+    };
+    assert_eq!(next(&sent(now, &two), now, true), Step::Wait(now + 3600));
+    assert_eq!(
+        next(&sent(free - 1, &two), free - 1, false),
+        Step::Wait(free)
+    );
     assert_eq!(next(&two, free, false), EARLIER);
     let many = answered(&[T - 3600, T - 60, T - 90]);
-    assert_eq!(next(&many, now, false), Step::Wait(T - 90 + DAY));
+    let late = T - 90 + DAY;
+    assert_eq!(
+        next(&sent(late - 1, &many), late - 1, false),
+        Step::Wait(late)
+    );
     assert_eq!(next(&many, T + DAY, false), NEW);
 }
 

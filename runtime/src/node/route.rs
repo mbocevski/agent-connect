@@ -217,6 +217,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Handling for Node<T, M> {
 
     fn hold(&self, group_id: &str, env: &Value, make_room: bool) {
         Node::hold(self, group_id, env, make_room);
+        self.note_replaced(group_id, env);
     }
 
     fn group_message<'a>(

@@ -445,6 +445,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Effects for Applying<'_, '_, T,
     /// older daemon journalled may lack `left`
     /// ([`journal::older_daemon`]).
     fn removed<'a>(&'a self, event: &'a Value) -> BoxFuture<'a, Result<(), Failure>> {
+        if event[super::event::RETURNS] == true {
+            return ready(super::way_back::replaced_in(self.t, self.group_id));
+        }
         // Messages that waited for a commit end with the group.
         self.t.wake_outbox();
         if let Err(e) = self

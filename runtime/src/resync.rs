@@ -38,7 +38,8 @@ pub struct Asked {
     pub made_at: Option<i64>,
     /// When the live request last went out, if it did.
     pub sent_at: Option<i64>,
-    /// When the relay delivered the commit that answers the live request.
+    /// When the relay first delivered a commit that replaces this instance's
+    /// leaf, since the live request was made.
     pub replaced_at: Option<i64>,
     /// When the last early requests were made, at most [`EARLY`].
     pub early: Vec<i64>,
@@ -101,17 +102,13 @@ pub fn next(asked: &Asked, now: i64, connecting: bool) -> Step {
     } else {
         RESEND_SECS
     };
-    // Once it is answered, sending it again brings nothing.
-    let send = match (asked.replaced_at, asked.sent_at) {
-        (Some(_), _) => None,
-        (None, None) => Some(now),
-        (None, Some(at)) => Some(due(at, pause, now)),
-    };
-    if send.is_some_and(|at| at <= now) {
+    // Also once it seems answered: the relay may deliver the commit that
+    // answered an earlier request again.
+    let send = asked.sent_at.map_or(now, |at| due(at, pause, now));
+    if send <= now {
         return Step::Send;
     }
-    let first = [early, send].into_iter().flatten().fold(make, i64::min);
-    Step::Wait(first)
+    Step::Wait(early.map_or(make, |at| at.min(make)).min(send))
 }
 
 /// When `every` seconds after `at` are over; now, if `at` is yet to come.
