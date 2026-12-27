@@ -86,22 +86,21 @@ take(await TestMember.open(given.name, settings, true, false, BigInt(given.seed)
 
 const refused = (status, code) => JSON.stringify({ status, body: { code, message: code } });
 
-const tests = {
-  advance: (seconds) => {
-    advance(Number(seconds) * 1000);
+// The paths under `/_test`: these two and no other.
+function forTests(act, about) {
+  if (act === "advance") {
+    advance(Number(about) * 1000);
     return JSON.stringify({ status: 200, body: {} });
-  },
-  state: (group) => {
-    const state = member.stateFingerprint(group);
-    return state ? JSON.stringify({ status: 200, body: { state } }) : refused(404, "not_found");
-  },
-};
+  }
+  const state = act === "state" ? member.stateFingerprint(about) : undefined;
+  return state ? JSON.stringify({ status: 200, body: { state } }) : refused(404, "not_found");
+}
 
 async function answer({ method, url, headers }, body) {
   const token = headers.authorization?.replace(/^Bearer /, "");
   if (token !== given.agent && token !== given.human) return refused(401, "unauthorized");
   const [, test, act, about] = url.split("/");
-  if (test === "_test") return tests[act](decodeURIComponent(about));
+  if (test === "_test") return forTests(act, decodeURIComponent(about));
   const said = await agent.call(method, url, body);
   if (token === given.agent) return said;
   // What the agent may do its human may as well, with the same handle: a
@@ -119,14 +118,12 @@ createServer(async (request, response) => {
   response.writeHead(status, headers).end(text);
 }).listen(socket, () => console.log(JSON.stringify({ id: 0, ok: true })));
 
-const acts = {
-  stop: () => member.stop(),
-  start: async ({ seed }) => take(await member.reopen(settings, true, false, BigInt(seed))),
-};
 for await (const line of lines) {
-  const { id, do: act, ...rest } = JSON.parse(line);
+  const { id, do: act, seed } = JSON.parse(line);
   try {
-    await acts[act](rest);
+    if (act === "stop") await member.stop();
+    else if (act === "start") take(await member.reopen(settings, true, false, BigInt(seed)));
+    else throw new Error(`no ${act}`);
     console.log(JSON.stringify({ id, ok: true }));
   } catch (e) {
     console.log(JSON.stringify({ id, error: String(e?.message ?? e) }));
