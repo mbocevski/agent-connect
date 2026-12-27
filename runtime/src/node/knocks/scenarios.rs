@@ -421,6 +421,92 @@ async fn an_approval_and_its_end_dont_move_the_agents_counts() {
     assert_eq!(queued(), [agent, human + 2]);
 }
 
+/// Makes `introducer` the only other member of the fixture group: one
+/// instance signs with `sig_key`, and another is there beside it. The first
+/// is confirmed, or (`signer` false) the other one is. The first's id.
+fn peer_instances(w: &World, introducer: &str, sig_key: &[u8], signer: bool) -> String {
+    w.run(
+        "INSERT OR IGNORE INTO members (group_id, identity) VALUES (?, ?)",
+        &[text(&w.group), text(&w.node.me())],
+    );
+    let of = |id: &str, mailbox: String| crate::admissions::Instance {
+        identity: introducer.to_owned(),
+        instance_id: id.to_owned(),
+        mailbox_id: mailbox,
+    };
+    let signs = of(
+        "00000000000000aa",
+        agentconnect_core::identity::mailbox_id(sig_key),
+    );
+    let beside = of("00000000000000bb", "mb-beside".into());
+    let stored = json!([
+        {"instance_id": signs.instance_id, "mailbox_id": signs.mailbox_id, "joined_epoch": 0},
+        {"instance_id": beside.instance_id, "mailbox_id": beside.mailbox_id, "joined_epoch": 0},
+    ]);
+    w.run(
+        "INSERT INTO members (group_id, identity, instances) VALUES (?, ?, ?)",
+        &[text(&w.group), text(introducer), text(&stored.to_string())],
+    );
+    for (instance, confirmed) in [(&signs, signer), (&beside, !signer)] {
+        crate::node::test_support::let_in(&w.node, &w.group, instance, confirmed);
+    }
+    signs.instance_id
+}
+
+/// An introduction of `introduced` that `instance` of `from` signed
+/// with `sig_key`, kept unused.
+fn introduced(w: &World, from: &str, instance: &str, introduced: &str, sig_key: &[u8]) {
+    let now = w.node.now_secs();
+    let row = crate::store::introductions::IntroductionRow {
+        intro_id: "intro-1".into(),
+        group_id: w.group.clone(),
+        introducer: from.to_owned(),
+        instance_id: instance.to_owned(),
+        introduced: introduced.to_owned(),
+        issued_at: now,
+        expires_at: now + 3_600,
+        origin: "human".into(),
+        object: sig_key.to_vec(),
+        sig_key: sig_key.to_vec(),
+        received_at: now,
+        status: "unused".into(),
+        request_id: None,
+    };
+    w.node
+        .tx(|tx| crate::store::introductions::add(tx, &row))
+        .unwrap();
+}
+
+/// A rule that asks for a verified introducer goes by the instance that
+/// signed: another confirmed one of its identity doesn't vouch for it.
+#[tokio::test]
+async fn an_introduction_by_an_unconfirmed_instance_decides_nothing() {
+    let w = world(&["alice"]);
+    let carol = w.knocker("carol");
+    let introducer = w.knocker("peer").identity;
+    let blob = w.node.event_rng().array::<32>().unwrap().to_vec();
+    let instance = peer_instances(&w, &introducer, &blob, false);
+    let fields = json!({"from": [introducer], "require_verified": true, "accept_agent": false});
+    w.rule("intros", "introductions", 10, &fields);
+    introduced(&w, &introducer, &instance, &carol.identity, &blob);
+    w.knock(&w.doors[0], &carol, None).await;
+    w.pass().await;
+    assert_eq!(w.knocks("status"), ["pending"]);
+    // The same introduction, once codes were compared with that instance.
+    w.node
+        .tx(|tx| {
+            crate::store::admissions::confirm(tx, &w.group, &introducer, &instance, 9).map(drop)
+        })
+        .unwrap();
+    let dave = w.knocker("dave");
+    w.run(
+        "UPDATE introductions SET introduced = ?",
+        &[text(&dave.identity)],
+    );
+    w.knock(&w.doors[0], &dave, None).await;
+    assert_eq!(w.knocks("rule")[1..], ["intros"]);
+}
+
 /// A knock waiting for its owner domain's fetch is decided by an
 /// introduction that arrived meanwhile, ahead of the domain rule.
 #[tokio::test]
@@ -429,55 +515,17 @@ async fn an_introduction_decides_a_knock_that_waited_for_its_domain() {
     w.domain_rule(&[DOMAIN]);
     let carol = w.knocker("carol");
     w.vouches(&carol.identity, None);
-    // A verified peer, the only other member of the fixture group, which
-    // introduces.
+    // A peer, the only other member of the fixture group, which introduces
+    // with a confirmed instance.
     let introducer = w.knocker("peer").identity;
-    let instance = "00000000000000aa".to_owned();
-    w.run(
-        "INSERT OR IGNORE INTO members (group_id, identity) VALUES (?, ?)",
-        &[text(&w.group), text(&w.node.me())],
-    );
-    w.run(
-        "INSERT INTO members (group_id, identity, verified, instances) VALUES (?, ?, 1, ?)",
-        &[
-            text(&w.group),
-            text(&introducer),
-            text(
-                &json!([{"instance_id": instance, "mailbox_id": "mb-peer", "leaf_index": 1,
-                    "joined_epoch": 0}])
-                .to_string(),
-            ),
-        ],
-    );
+    let blob = w.node.event_rng().array::<32>().unwrap().to_vec();
+    let instance = peer_instances(&w, &introducer, &blob, true);
     let fields = json!({"from": [introducer], "require_verified": true, "accept_agent": false});
     w.rule("intros", "introductions", 10, &fields);
 
     w.knock(&w.doors[0], &carol, Some(DOMAIN)).await;
     assert_eq!(w.knocks("status"), ["checking"]);
-    let now = w.node.now_secs();
-    let blob = w.node.event_rng().array::<32>().unwrap().to_vec();
-    w.node
-        .tx(|tx| {
-            crate::store::introductions::add(
-                tx,
-                &crate::store::introductions::IntroductionRow {
-                    intro_id: "intro-1".into(),
-                    group_id: w.group.clone(),
-                    introducer: introducer.clone(),
-                    instance_id: instance.clone(),
-                    introduced: carol.identity.clone(),
-                    issued_at: now,
-                    expires_at: now + 3_600,
-                    origin: "human".into(),
-                    object: blob.clone(),
-                    sig_key: blob.clone(),
-                    received_at: now,
-                    status: "unused".into(),
-                    request_id: None,
-                },
-            )
-        })
-        .unwrap();
+    introduced(&w, &introducer, &instance, &carol.identity, &blob);
     w.pass().await;
     assert_eq!(w.knocks("status"), ["approving"]);
     assert_eq!(w.knocks("rule"), ["intros"]);

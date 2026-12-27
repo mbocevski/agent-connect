@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use agentconnect_core::encoding::b64;
 use agentconnect_core::introduction::Origin;
 use agentconnect_core::rng::Rng;
+use agentconnect_runtime::admissions::Instance;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::introductions::{
@@ -80,10 +81,12 @@ impl DecidingHost for Racing {
             .into_iter()
             .map(|i| Member {
                 identity: i.clone(),
-                verified: true,
                 instances: Vec::new(),
             })
             .collect())
+    }
+    fn confirmed(&self, _: &dyn Tx, _: &str, _: &Instance) -> Result<bool, StorageError> {
+        Ok(true)
     }
     fn group_status(&self, _: &dyn Tx, _: &str) -> Result<Option<String>, StorageError> {
         Ok(Some("active".to_owned()))

@@ -23,6 +23,7 @@ use std::sync::PoisonError;
 use serde_json::Value;
 
 use super::tx::InTx;
+use crate::admissions::Instance;
 use crate::errors::ApiError;
 use crate::groups::GroupError;
 use agentconnect_core::introduction::Origin;
@@ -31,7 +32,7 @@ use crate::introductions::{DecidingHost, IntroductionsHost, Member};
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::policy::{AuditRow, audit_add};
-use crate::store::{groups, kv, members, outbox};
+use crate::store::{admissions, groups, kv, members, outbox};
 
 /// The introductions' host over a message's transaction.
 pub(super) struct IntroHost<'b, 'a, T: Transport + 'static, M: Timer + 'static> {
@@ -105,10 +106,18 @@ impl<T: Transport + 'static, M: Timer + 'static> DecidingHost for IntroHost<'_, 
             .into_iter()
             .map(|m| Member {
                 identity: m.identity,
-                verified: m.verified,
                 instances: m.instances.iter().map(instance_id).collect(),
             })
             .collect())
+    }
+
+    fn confirmed(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        instance: &Instance,
+    ) -> Result<bool, StorageError> {
+        Ok(admissions::load(tx, group_id)?.confirmed(instance))
     }
 
     fn group_status(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<String>, StorageError> {

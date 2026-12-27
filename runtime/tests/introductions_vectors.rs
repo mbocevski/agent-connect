@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use agentconnect_core::encoding::b64;
 use agentconnect_core::introduction::Origin;
 use agentconnect_core::rng::Rng;
+use agentconnect_runtime::admissions::Instance;
 use agentconnect_runtime::data_dir::{DB_KEY, DataDir};
 use agentconnect_runtime::errors::ApiError;
 use agentconnect_runtime::introductions::{
@@ -193,10 +194,25 @@ impl DecidingHost for Replay {
             .iter()
             .map(|m| Member {
                 identity: s(&m["identity"]),
-                verified: m["verified"].as_bool().unwrap(),
                 instances: m["instances"].as_array().unwrap().iter().map(s).collect(),
             })
             .collect())
+    }
+
+    /// The Python asked whether the identity is verified, and the recorded
+    /// members say so of each.
+    fn confirmed(
+        &self,
+        _: &dyn Tx,
+        group_id: &str,
+        instance: &Instance,
+    ) -> Result<bool, StorageError> {
+        let rows = self.call("members", json!([group_id]));
+        Ok(rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["identity"] == instance.identity.as_str() && m["verified"] == true))
     }
 
     fn group_status(&self, _: &dyn Tx, group_id: &str) -> Result<Option<String>, StorageError> {
