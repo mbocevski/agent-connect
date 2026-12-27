@@ -351,7 +351,7 @@ async fn the_trust_routes_answer_and_write_as_the_python_does() {
                 s("group_id"),
                 s("identity"),
                 flag("verified"),
-                a["run"].as_str(),
+                (a["run"].as_str(), None),
             ),
             "sas_mismatch" => {
                 node.sas_mismatch(&human, s("group_id"), a["run"].as_str())

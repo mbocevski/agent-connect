@@ -274,6 +274,38 @@ impl Admissions {
         self.forget(limits);
     }
 
+    /// Who was confirmed in `before` and is still in the group, and isn't
+    /// confirmed any more, for the human to hear why.
+    #[must_use]
+    pub fn lost_since(&self, before: &Self) -> Vec<&Instance> {
+        let was = |a: &&Admission| before.confirmed(&a.instance);
+        self.0
+            .iter()
+            .filter(|a| a.in_group && !a.confirmed)
+            .filter(was)
+            .map(|a| &a.instance)
+            .collect()
+    }
+
+    /// Takes back what is known of the instances of `identity` that use
+    /// `instance_id`, in the group or gone ([`Admissions::distrust`]).
+    /// Whether the record has one other than `me`, whom nothing here changes.
+    pub fn distrust_id(&mut self, identity: &str, instance_id: &str, me: &Instance) -> bool {
+        let named = |i: &Instance| i.identity == identity && i.instance_id == instance_id;
+        let of: Vec<Instance> = self
+            .0
+            .iter()
+            .map(|a| &a.instance)
+            .filter(|i| named(i) && *i != me)
+            .cloned()
+            .collect();
+        for instance in &of {
+            self.distrust(instance);
+        }
+        self.confirm(me);
+        !of.is_empty()
+    }
+
     /// Confirms `instance`, as a comparison made with it does; whether it is
     /// in the group. No other instance of its identity changes.
     pub fn confirm(&mut self, instance: &Instance) -> bool {

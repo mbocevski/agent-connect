@@ -548,7 +548,14 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
     }
 
     fn admissions_after_commit(&self, group_id: &str, summary: &Json) -> Result<(), GroupError> {
-        self.stored(|tx| admissions::after_commit(tx, group_id, &self.mailbox, summary))
+        let told =
+            self.stored(|tx| admissions::after_commit(tx, group_id, &self.mailbox, summary))?;
+        let Some(data) = told else {
+            return Ok(());
+        };
+        self.t
+            .emit(Some(group_id), "devices_unverified", None, &data)
+            .map_err(|f| GroupError::Failed(f.reason))
     }
 
     fn update_group(&self, group_id: &str, fields: &[(&str, Json)]) -> Result<(), GroupError> {
@@ -1080,6 +1087,60 @@ mod tests {
             assert_eq!(h.seam(), None);
             Err::<(), _>(not_ported("test roll back"))
         });
+    }
+
+    /// B's second instance removes the one that let it in: the human hears
+    /// which instance isn't confirmed any more, and why, once.
+    #[tokio::test]
+    async fn an_instance_that_isnt_confirmed_any_more_is_told_with_the_reason() {
+        use serde_json::{Value, json};
+
+        use crate::node::test_support::{let_in, query};
+        use crate::platform::SqlValue;
+        let (_dir, node, group) = node();
+        let of = |id: &str| crate::admissions::Instance {
+            identity: "ac:v0:b".into(),
+            instance_id: id.into(),
+            mailbox_id: format!("mb-{id}"),
+        };
+        let leaf = |id: &str| json!({"identity": "ac:v0:b", "instance_id_hex": id, "mailbox_id": format!("mb-{id}")});
+        let commit = |epoch: i64, by: &str, added: Value, removed: Value| {
+            let summary = Json::from(&json!({
+                "epoch": epoch, "committer": leaf(by), "added": added, "removed": removed, "left": [],
+            }));
+            node.transact(None, |t| {
+                let done = GroupsHost::new(t).admissions_after_commit(&group, &summary);
+                done.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        };
+        let told = || {
+            let sql = "SELECT data FROM events WHERE type = 'devices_unverified' ORDER BY seq";
+            let row = |r: Vec<SqlValue>| match &r[0] {
+                SqlValue::Text(s) => serde_json::from_str::<Value>(s).unwrap(),
+                other => panic!("{other:?}"),
+            };
+            query(&node, sql).into_iter().map(row).collect::<Vec<_>>()
+        };
+        let_in(&node, &group, &of("0a"), true);
+        commit(3, "0a", json!([leaf("0b")]), json!([]));
+        assert_eq!(told(), Vec::<Value>::new());
+        commit(4, "0b", json!([]), json!([leaf("0a")]));
+        let named = |id: &str| json!([{"identity": "ac:v0:b", "instance_id": id}]);
+        let removal = json!({
+            "epoch": 4, "by": "ac:v0:b", "devices": named("0b"), "removed": named("0a"),
+            "returned": [],
+        });
+        assert_eq!(told(), std::slice::from_ref(&removal));
+        // One that came back, whoever answered it.
+        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", "0b", 4))
+            .unwrap();
+        commit(5, "0b", json!([leaf("0b")]), json!([leaf("0b")]));
+        let returned = json!({
+            "epoch": 5, "by": "ac:v0:b", "devices": [], "removed": [], "returned": named("0b"),
+        });
+        assert_eq!(told(), [removal, returned]);
     }
 
     /// A commit that removed nobody (a plain Update, most commits) passes

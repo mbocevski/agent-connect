@@ -352,6 +352,27 @@ fn a_mismatch_unconfirms_the_identitys_instances() {
     v.confirmed(&["a1", "c1"]);
 }
 
+/// Who stays and lost it, by a removal or a return: not whoever is gone.
+#[test]
+fn whoever_stays_and_lost_it_is_named() {
+    let mut v = View::of(&["b1", "c1"]);
+    v.compare("b1");
+    v.add("b1", "b2");
+    let lost = |v: &View, before: &Admissions| -> Vec<String> {
+        let all = v.0.lost_since(before);
+        all.iter().map(|i| i.mailbox_id.clone()).collect()
+    };
+    let before = v.0.clone();
+    v.returns("a1", "b2");
+    assert_eq!(lost(&v, &before), ["b2"]);
+    let mut v = View(before.clone());
+    v.remove("b2", "b1");
+    assert_eq!(lost(&v, &before), ["b2"]);
+    let after = v.0.clone();
+    v.remove("a1", "c1");
+    assert_eq!(lost(&v, &after), Vec::<String>::new());
+}
+
 /// Whatever others say in their commits.
 #[test]
 fn this_instance_never_doubts_itself() {

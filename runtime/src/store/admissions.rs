@@ -100,7 +100,8 @@ pub fn save(tx: &mut dyn Tx, group_id: &str, now: &Admissions) -> Result<(), Sto
 }
 
 /// What a merged commit did ([`Admissions::settle`]), from its `summary`,
-/// once the group's leaves were read again.
+/// once the group's leaves were read again. The data of the human's
+/// `devices_unverified`, if an instance that stays isn't confirmed any more.
 ///
 /// # Errors
 ///
@@ -111,11 +112,11 @@ pub fn after_commit(
     group_id: &str,
     mailbox: &str,
     summary: &Json,
-) -> Result<(), StorageError> {
+) -> Result<Option<Json>, StorageError> {
     let mut known = load(tx, group_id)?;
     let own = |a: &&Admission| a.in_group && a.instance.mailbox_id == mailbox;
     let Some(me) = known.all().iter().find(own).map(|a| a.instance.clone()) else {
-        return Ok(()); // not in the group (any more)
+        return Ok(None); // not in the group (any more)
     };
     let list = |name: &str| match summary.get(name) {
         Some(Json::Array(all)) => all.iter().map(summarised).collect(),
@@ -133,8 +134,31 @@ pub fn after_commit(
         left: &list("left")?,
         returned: &[],
     };
+    let before = known.clone();
     known.settle(&change, &me);
-    save(tx, group_id, &known)
+    save(tx, group_id, &known)?;
+    let gone_from = known.lost_since(&before);
+    if gone_from.is_empty() {
+        return Ok(None);
+    }
+    let named = |all: &[&Instance]| {
+        let one = |i: &&Instance| serde_json::json!({"identity": i.identity, "instance_id": i.instance_id});
+        Json::from(&Value::from(all.iter().map(one).collect::<Vec<_>>()))
+    };
+    let back = |i: &Instance| change.removed.contains(i) && change.added.contains(i);
+    let (returned, others): (Vec<_>, Vec<_>) = gone_from.into_iter().partition(|i| back(i));
+    let removed: Vec<_> = change
+        .removed
+        .iter()
+        .filter(|i| !change.left.contains(i) && !back(i))
+        .collect();
+    Ok(Some(crate::json_object! {
+        "epoch": change.epoch,
+        "by": change.committer.identity.as_str(),
+        "devices": named(&others),
+        "removed": named(&removed),
+        "returned": named(&returned),
+    }))
 }
 
 /// An instance as a commit's summary names it.
@@ -190,6 +214,29 @@ pub fn mismatch(tx: &mut dyn Tx, group_id: &str, identity: &str) -> Result<bool,
     Ok(members::of(tx, group_id)?
         .iter()
         .any(|m| m.identity == identity))
+}
+
+/// The human takes back what was confirmed of one instance of `identity`, in
+/// the group or gone, and with it all it ever let in. Whether the record
+/// has one of that id other than this instance's own, at `mailbox`.
+///
+/// # Errors
+///
+/// [`save`]'s.
+pub fn distrust(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    mailbox: &str,
+    (identity, instance_id): (&str, &str),
+) -> Result<bool, StorageError> {
+    let mut known = load(tx, group_id)?;
+    let own = |a: &&Admission| a.in_group && a.instance.mailbox_id == mailbox;
+    let Some(me) = known.all().iter().find(own).map(|a| a.instance.clone()) else {
+        return Ok(false);
+    };
+    let found = known.distrust_id(identity, instance_id, &me);
+    save(tx, group_id, &known)?;
+    Ok(found)
 }
 
 /// The group's leaves were read again into `members`. A group with no
