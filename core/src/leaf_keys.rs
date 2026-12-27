@@ -18,8 +18,8 @@ use std::fmt;
 use std::io::{self, Write};
 
 use openmls::group::{MlsGroup, StagedCommit};
-use openmls::prelude::LeafNode;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _, VLBytes};
+use openmls::prelude::{KeyPackageRef, LeafNode};
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::{CURRENT_VERSION, Entity, StorageProvider as _, traits};
 use openmls_traits::types::HpkePrivateKey;
@@ -57,6 +57,15 @@ struct Pair {
     public_key: PublicPart,
     private_key: PrivatePart,
 }
+
+/// OpenMLS's `KeyPackageBundle`, as far as it is read here.
+#[derive(Serialize, Deserialize)]
+struct Bundle {
+    private_encryption_key: PrivatePart,
+}
+
+impl Entity<CURRENT_VERSION> for Bundle {}
+impl traits::KeyPackage<CURRENT_VERSION> for Bundle {}
 
 impl Entity<CURRENT_VERSION> for Pair {}
 impl traits::HpkeKeyPair<CURRENT_VERSION> for Pair {}
@@ -128,6 +137,16 @@ pub(crate) fn current<S: Store>(provider: &Provider<S>, mls: &MlsGroup) -> Resul
     find(pairs, leaf)
 }
 
+/// The private key of the leaf in a KeyPackage this instance made, if the
+/// store still has it.
+pub(crate) fn of_key_package<S: Store>(
+    provider: &Provider<S>,
+    kp_ref: &KeyPackageRef,
+) -> Result<Option<HpkePrivateKey>> {
+    let bundle: Option<Bundle> = provider.storage().key_package(kp_ref).map_err(storage)?;
+    Ok(bundle.map(|b| b.private_encryption_key.key))
+}
+
 /// Counts what is written to it.
 struct Count(usize);
 
@@ -172,6 +191,7 @@ pub(crate) fn of_commit(staged: &StagedCommit) -> Result<Option<LeafKey>> {
 }
 
 /// A key kept for a leaf that this instance's view no longer has.
+#[derive(Clone)]
 struct Kept {
     key: LeafKey,
     /// The first epoch of this instance's view without the leaf: a member
@@ -183,6 +203,7 @@ struct Kept {
 }
 
 /// The latest epoch in which one other instance sealed something.
+#[derive(Clone)]
 struct Heard {
     identity: String,
     instance_id: u64,
@@ -190,7 +211,7 @@ struct Heard {
 }
 
 /// A group's kept keys, oldest first, and who was heard since.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct KeptKeys {
     keys: Vec<Kept>,
     heard: Vec<Heard>,
@@ -278,6 +299,21 @@ impl KeptKeys {
                 .iter()
                 .any(|m| h.identity == m.identity && h.instance_id == m.instance_id)
         });
+    }
+
+    /// The instance came back in `epoch`: that is the first one of its view
+    /// without any of these leaves. Who was heard before may have been on
+    /// another branch, with the same numbers.
+    pub fn come_back(&mut self, epoch: u64) {
+        self.heard.clear();
+        for k in &mut self.keys {
+            k.until = epoch;
+        }
+    }
+
+    /// The SHA-256 of each leaf's `encryption_key`, oldest first.
+    pub fn hashes(&self) -> impl Iterator<Item = [u8; 32]> {
+        self.keys.iter().map(|k| k.key.hash)
     }
 
     /// Whether nothing is kept.
@@ -501,6 +537,23 @@ mod tests {
         let left = [members[0].clone(), members[2].clone(), replica];
         kept.erase_followed(&members[0], &left, 2);
         assert_eq!((kept.keys.len(), kept.heard.len()), (1, 0));
+    }
+
+    /// On the other branch the epochs had the same numbers.
+    #[test]
+    fn who_was_heard_before_the_return_hasnt_followed_it() {
+        let members = [member(0, "a"), member(1, "b"), member(2, "c")];
+        let mut kept = KeptKeys::default();
+        kept.keep(key(1), 20, true);
+        kept.hear(&members[1], 30);
+        kept.come_back(9);
+        kept.hear(&members[2], 9);
+        kept.erase_followed(&members[0], &members, 2);
+        assert_eq!(kept.keys.len(), 1);
+        // The numbers go from the epoch it came back in.
+        kept.hear(&members[1], 10);
+        kept.erase_followed(&members[0], &members, 2);
+        assert_eq!(kept.keys.len(), 0);
     }
 
     fn sample() -> KeptKeys {

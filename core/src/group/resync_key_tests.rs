@@ -149,8 +149,10 @@ fn a_group_stored_without_keys_begins_where_it_is() {
     for i in [0, 1] {
         assert_eq!((first(&w, i), epochs(&w, i)), (Some(2), vec![2, 3]));
         assert_eq!(kept(&w, i)[0], all[2]);
-        assert_eq!(w.gs[i].resync_epochs(&w.cs[i]).unwrap(), [3, 2]);
     }
+    // Nobody else may have seen the epoch that an own commit led to.
+    assert_eq!(w.gs[0].resync_epochs(&w.cs[0]).unwrap(), [2]);
+    assert_eq!(w.gs[1].resync_epochs(&w.cs[1]).unwrap(), [3, 2]);
 }
 
 #[test]

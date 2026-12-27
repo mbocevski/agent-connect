@@ -28,11 +28,15 @@ fn first_of(group_id: &[u8]) -> Vec<u8> {
 
 /// Keeps `key`, of the epoch the instance has entered, and deletes the ones
 /// that end with it. The first time for a group, `epoch` is its first.
+///
+/// While the group is unconfirmed, `confirmed` is the last epoch that was: the
+/// keys up to it stay as they were in it.
 pub(crate) fn enter<S: Store>(
     store: &S,
     group_id: &[u8],
     epoch: u64,
     key: &ResyncKey,
+    confirmed: Option<u64>,
 ) -> Result<()> {
     store.put_record(&key_of(group_id, epoch), Some(key.as_bytes()))?;
     // Not read, so that a damaged one can't stop a merge.
@@ -43,19 +47,38 @@ pub(crate) fn enter<S: Store>(
         Some(before) => holds(store, group_id, before)?,
         None => false,
     };
+    let frozen = |e: u64| confirmed.is_some_and(|c| e <= c);
     if next {
-        for ended in ending_at(epoch) {
+        for ended in ending_at(epoch).filter(|e| !frozen(*e)) {
             store.put_record(&key_of(group_id, ended), None)?;
         }
-    } else {
-        // Epochs were skipped, and what ended in them is still there.
-        for kept in epochs(store, group_id)? {
-            if !keeps(kept, epoch) {
-                store.put_record(&key_of(group_id, kept), None)?;
-            }
+        return Ok(());
+    }
+    // Epochs were skipped, and what ended in them is still there.
+    sweep(store, group_id, epoch, frozen)
+}
+
+/// Deletes the keys that aren't kept in `epoch`, but for the `frozen` ones.
+fn sweep<S: Store>(
+    store: &S,
+    group_id: &[u8],
+    epoch: u64,
+    frozen: impl Fn(u64) -> bool,
+) -> Result<()> {
+    for kept in epochs(store, group_id)? {
+        if !keeps(kept, epoch) && !frozen(kept) {
+            store.put_record(&key_of(group_id, kept), None)?;
         }
     }
     Ok(())
+}
+
+/// The group in which the instance came back in epoch `first` is confirmed,
+/// and now in `epoch`. That is the first epoch the members of today are known
+/// to share, and the older keys go by their age again.
+pub(crate) fn confirm<S: Store>(store: &S, group_id: &[u8], first: u64, epoch: u64) -> Result<()> {
+    store.put_record(&first_of(group_id), Some(&first.to_be_bytes()))?;
+    sweep(store, group_id, epoch, |_| false)
 }
 
 /// The epochs whose keys are kept until `epoch` and not in it: those

@@ -19,7 +19,7 @@ const REFUSED: Error = Error::Unauthorized("re-sync commit");
 const ONE_LEAF: Error = Error::Unauthorized("a re-sync commit replaces one leaf and nothing else");
 
 /// A group whose leaves all list `ac_resync`.
-fn world(labels: &[&str]) -> World {
+pub(super) fn world(labels: &[&str]) -> World {
     let mut w = World::of(labels);
     for i in 0..labels.len() {
         list(&mut w, i);
@@ -29,18 +29,19 @@ fn world(labels: &[&str]) -> World {
 
 fn list(w: &mut World, i: usize) {
     w.cs[i].list_resync_for_testing();
+    w.cs[i].end_resync_at_for_testing(FAR);
     let out = w.update(i);
     w.accept(i, &out);
 }
 
 /// Everyone but `stale` merges an own commit of `by`.
-fn missed_by(w: &mut World, stale: usize, by: usize) {
+pub(super) fn missed_by(w: &mut World, stale: usize, by: usize) {
     let out = w.update(by);
     w.accept_alone(by, &out);
     deliver(w, &out, &[by, stale]);
 }
 
-fn deliver(w: &mut World, out: &CommitOut, but: &[usize]) -> Vec<CommitSummary> {
+pub(super) fn deliver(w: &mut World, out: &CommitOut, but: &[usize]) -> Vec<CommitSummary> {
     let mut seen = Vec::new();
     for i in (0..w.gs.len()).filter(|i| !but.contains(i)) {
         let Event::Commit(s) = w.gs[i].process(&w.cs[i], &out.commit).unwrap() else {
@@ -66,7 +67,7 @@ fn fields(w: &World, i: usize) -> RequestFields {
     let now = c.now();
     RequestFields {
         group_id: *g.group_id_16().unwrap(),
-        epoch: g.epoch(),
+        epoch: g.resync_epochs(c).unwrap()[0],
         last_sent: 0,
         leaves: g.leaf_key_hashes(c).unwrap(),
         key_package: key_package(c, now - 3600),
@@ -79,7 +80,7 @@ fn request(w: &World, i: usize) -> ResyncRequest {
     ResyncRequest::sign(&w.cs[i].instance, fields(w, i)).unwrap()
 }
 
-fn mailbox(w: &World, i: usize) -> String {
+pub(super) fn mailbox(w: &World, i: usize) -> String {
     crate::identity::mailbox_id(&w.cs[i].instance.public_key())
 }
 
@@ -101,7 +102,7 @@ fn sent(w: &World, i: usize, request: &ResyncRequest) -> Vec<u8> {
     seal_request(c.rng(), &outer, &keys, request).unwrap()
 }
 
-fn opened(w: &World, by: usize, from: usize, request: &ResyncRequest) -> OpenedResync {
+pub(super) fn opened(w: &World, by: usize, from: usize, request: &ResyncRequest) -> OpenedResync {
     let ct = sent(w, from, request);
     w.gs[by]
         .open_resync(&w.cs[by], &mailbox(w, from), request.epoch, &ct)
@@ -109,7 +110,7 @@ fn opened(w: &World, by: usize, from: usize, request: &ResyncRequest) -> OpenedR
         .unwrap()
 }
 
-fn answer(w: &mut World, by: usize, opened: &OpenedResync) -> Result<CommitOut> {
+pub(super) fn answer(w: &mut World, by: usize, opened: &OpenedResync) -> Result<CommitOut> {
     w.gs[by].answer_resync(&w.cs[by], opened)
 }
 
@@ -199,7 +200,7 @@ fn asked(label: &str) -> (World, OpenedResync) {
 
 /// Commits what no honest member does: `request` as the answered one, with
 /// these adds, removals and policy.
-fn forged(
+pub(super) fn forged(
     w: &mut World,
     by: usize,
     request: &ResyncRequest,

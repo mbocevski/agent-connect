@@ -23,7 +23,7 @@ fn key(epoch: u64) -> ResyncKey {
 fn enter_all<S: Store>(store: &S, gid: &[u8], epochs: impl IntoIterator<Item = u64>) {
     let key = key(0);
     for epoch in epochs {
-        enter(store, gid, epoch, &key).unwrap();
+        enter(store, gid, epoch, &key, None).unwrap();
     }
 }
 
@@ -49,7 +49,7 @@ fn exactly_the_keys_the_rule_names_are_there() {
 fn a_store<S: Store>(store: &S) {
     assert_eq!(first(store, GID).unwrap(), None);
     for epoch in 3..=5 {
-        enter(store, GID, epoch, &key(epoch)).unwrap();
+        enter(store, GID, epoch, &key(epoch), None).unwrap();
     }
     assert_eq!(first(store, GID).unwrap(), Some(3));
     assert_eq!(epochs(store, GID).unwrap(), BTreeSet::from([3, 4, 5]));
@@ -60,18 +60,18 @@ fn a_store<S: Store>(store: &S) {
     let held = |e| holds(store, GID, e).unwrap();
     assert!(held(3) && held(5) && !held(2) && !held(6));
     // An epoch of the same number in another fork: its key takes the place.
-    enter(store, GID, 5, &key(50)).unwrap();
+    enter(store, GID, 5, &key(50), None).unwrap();
     assert_eq!(bytes(5), Some(*key(50).as_bytes()));
     // After a gap everything that ended meanwhile goes: only 4 is kept for
     // four times as long.
-    enter(store, GID, 5 + KEPT_EPOCHS, &key(0)).unwrap();
+    enter(store, GID, 5 + KEPT_EPOCHS, &key(0), None).unwrap();
     let left = BTreeSet::from([4, 5 + KEPT_EPOCHS]);
     assert_eq!(epochs(store, GID).unwrap(), left);
     // Other groups', also one whose id begins with this one's.
     let longer = [GID, &[0; 8]].concat();
     let others = [b"group-id-16bytet".as_slice(), &longer];
     for gid in others {
-        enter(store, gid, 7, &key(7)).unwrap();
+        enter(store, gid, 7, &key(7), None).unwrap();
     }
     assert_eq!(epochs(store, GID).unwrap(), left);
     delete(store, GID).unwrap();
@@ -120,4 +120,40 @@ proptest! {
         prop_assert!(ending_at(end).any(|e| e == kept));
         prop_assert!(!ending_at(end - 1).any(|e| e == kept));
     }
+}
+
+/// In an unconfirmed group the keys up to the last confirmed epoch stay as they
+/// were in it, however far the group goes: a fork can have any length.
+#[test]
+fn an_unconfirmed_group_ends_no_confirmed_key() {
+    let store = &MemoryStore::new();
+    let gid = b"unconfirmed";
+    let go = |epoch, confirmed| enter(store, gid, epoch, &key(epoch), confirmed).unwrap();
+    for epoch in 0..=9 {
+        go(epoch, None);
+    }
+    let old: BTreeSet<u64> = (0..=9).collect();
+    // It came back in another epoch, and went on from there.
+    let back = 12;
+    for epoch in back..back + KEPT_EPOCHS + 3 {
+        go(epoch, Some(9));
+    }
+    let now = back + KEPT_EPOCHS + 2;
+    let held = epochs(store, gid).unwrap();
+    assert!(held.is_superset(&old));
+    // Those of the fork go by their age.
+    assert!(!held.contains(&13) && held.contains(&12) && held.contains(&15));
+    assert_eq!(first(store, gid).unwrap(), Some(0));
+    // A second return far ahead.
+    go(now + 2 * KEPT_EPOCHS, Some(9));
+    assert!(epochs(store, gid).unwrap().is_superset(&old));
+
+    confirm(store, gid, back, now).unwrap();
+    assert_eq!(first(store, gid).unwrap(), Some(back));
+    let held = epochs(store, gid).unwrap();
+    assert!(
+        held.iter().all(|e| keeps(*e, now)),
+        "all go by their age again"
+    );
+    assert!(held.contains(&0) && !held.contains(&9));
 }

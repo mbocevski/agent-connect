@@ -32,6 +32,11 @@ pub struct ResyncedMember {
     /// The SHA-256 of the request, which every member knows it by.
     #[serde(with = "crate::encoding::b64_serde")]
     pub request: Vec<u8>,
+    /// Whether this store made the request and has its KeyPackage, expired
+    /// or not. For this instance's own leaf that means it can join by the
+    /// Welcome that follows: keep the group until then. If not, somebody else
+    /// has the instance's key.
+    pub own_request: bool,
 }
 
 /// A request to come back that a member of the group made, opened and checked
@@ -77,7 +82,7 @@ impl ToLeaf {
 }
 
 /// What the Welcome's seal is bound to.
-fn welcome_info(group_id: &[u8], request: &ResyncRequest) -> Vec<u8> {
+pub(super) fn welcome_info(group_id: &[u8], request: &ResyncRequest) -> Vec<u8> {
     [WELCOME_LABEL, group_id, &request.digest()].concat()
 }
 

@@ -1,0 +1,949 @@
+//! Asking to come back, coming back by the answer, and what is remembered in
+//! between (SPEC §9.6): whom the instance tried to remove, what it last knew
+//! for sure, and which requests can still be answered.
+
+use super::super::leaf_key_tests::World;
+use super::super::resync_commit_tests::{answer, deliver, forged, mailbox, missed_by, world};
+use super::*;
+use crate::failpoint::Action;
+use crate::provider::sealed::Backend as _;
+
+const DAY: u64 = 24 * 3600;
+const NOT_ANSWERED_BY: Error = Error::RejoinMismatch("answered by");
+
+/// A group of `n`, named after `label`, that all take a re-sync.
+fn group_of(label: &str, n: usize) -> World {
+    let labels: Vec<String> = (0..n).map(|i| format!("{label}-{i}")).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut w = world(&labels);
+    w.all_heard();
+    w
+}
+
+fn ask(w: &mut World, i: usize) -> ResyncOut {
+    w.gs[i].request_resync(&w.cs[i], 7 * DAY).unwrap()
+}
+
+/// Member `by` opens what `from` sent.
+fn open_ask(w: &World, by: usize, from: usize, asked: &ResyncOut) -> OpenedResync {
+    let sender = mailbox(w, from);
+    let opened = w.gs[by].open_resync(&w.cs[by], &sender, asked.epoch, &asked.ct);
+    opened.unwrap().unwrap()
+}
+
+/// Member `by` answers, and everyone but `from` merges that. The Welcome.
+fn answered(w: &mut World, by: usize, from: usize, asked: &ResyncOut) -> Vec<u8> {
+    let opened = open_ask(w, by, from, asked);
+    let out = answer(w, by, &opened).unwrap();
+    w.accept_alone(by, &out);
+    deliver(w, &out, &[by, from]);
+    out.welcome.unwrap()
+}
+
+fn join(w: &World, i: usize, wrapped: &[u8], key: &str) -> Result<Journaled<Resynced>> {
+    w.cs[i].join_resynced(w.gs[i].group_id(), wrapped, key, b"ctx")
+}
+
+/// `i` joins by `wrapped`, and its old view is gone.
+fn back(w: &mut World, i: usize, wrapped: &[u8], key: &str) -> MemberInfo {
+    let back = join(w, i, wrapped, key).unwrap();
+    assert!(!back.replayed);
+    w.gs[i] = back.value.group;
+    back.value.answered_by
+}
+
+fn standing(w: &World, i: usize) -> Standing {
+    let kept = Standing::load(w.cs[i].store(), w.gs[i].group_id());
+    kept.unwrap().unwrap()
+}
+
+/// All that `i` holds for the group.
+fn state(w: &World, i: usize) -> impl PartialEq + std::fmt::Debug + use<> {
+    let (c, gid) = (&w.cs[i], w.gs[i].group_id());
+    let g = c.load_group(gid).unwrap().unwrap();
+    let offered: Vec<_> = c.asked(gid).unwrap();
+    let offered: Vec<_> = offered
+        .iter()
+        .map(|a| {
+            (
+                a.request.digest(),
+                g.made_request(c, Some(&a.request.digest())),
+            )
+        })
+        .collect();
+    (
+        g.state_fingerprint_for_testing(),
+        records::kept_leaf_keys(c.store(), gid).unwrap().to_bytes(),
+        keys::epochs(c.store(), gid).unwrap(),
+        Standing::load(c.store(), gid).unwrap(),
+        offered,
+        c.journal_pending().unwrap().len(),
+    )
+}
+
+fn identity(w: &World, i: usize) -> String {
+    w.cs[i].instance().identity().to_owned()
+}
+
+/// `i` fell behind while the others went on.
+fn fall_behind(w: &mut World, i: usize) {
+    let other = (0..w.gs.len()).find(|o| *o != i).unwrap();
+    missed_by(w, i, other);
+}
+
+/// `i` asks, `by` answers, and `i` joins.
+fn let_in(w: &mut World, i: usize, by: usize, key: &str) {
+    let asked = ask(w, i);
+    let welcome = answered(w, by, i, &asked);
+    back(w, i, &welcome, key);
+}
+
+#[test]
+fn an_owner_an_admin_and_a_member_come_back() {
+    for (label, stale, by) in [("back-o", 0, 1), ("back-a", 1, 2), ("back-m", 2, 0)] {
+        let mut w = group_of(label, 3);
+        let policy = w.gs[0].policy().unwrap();
+        let on = GroupPolicy {
+            admins: vec![identity(&w, 1)],
+            ..policy
+        };
+        let out = w.gs[0].set_policy(&w.cs[0], &on).unwrap();
+        w.accept(0, &out);
+        w.all_heard();
+        let (shared, first) = (w.gs[stale].epoch(), first(&w, stale));
+        fall_behind(&mut w, stale);
+        let asked = ask(&mut w, stale);
+        assert_eq!(asked.epoch, shared);
+        assert_eq!(asked.expires_at, w.cs[stale].now() + 7 * DAY);
+        let welcome = answered(&mut w, by, stale, &asked);
+        let known = w.gs[stale].members().unwrap();
+        let who = back(&mut w, stale, &welcome, "k");
+        assert_eq!(who.mailbox_id, mailbox(&w, by));
+        assert_eq!(w.gs[stale].epoch(), w.gs[by].epoch());
+        assert_eq!(w.gs[stale].members().unwrap(), known);
+        // Both ways.
+        w.all_heard();
+
+        let last = w.gs[stale].unconfirmed(&w.cs[stale]).unwrap().unwrap();
+        assert_eq!((last.epoch, last.returned_at), (shared, w.gs[by].epoch()));
+        assert_eq!(last.answered_by, who);
+        assert_eq!((&last.policy, &last.own_policy), (&on, &on));
+        let roster: Vec<_> = last.roster.iter().map(|k| k.member.clone()).collect();
+        assert_eq!(roster, known);
+        assert!(last.roster.iter().all(|k| !k.barred));
+        // Everyone was heard, and nothing goes all the same.
+        assert!(w.kept(stale) > 0);
+        assert_eq!(self::first(&w, stale), first);
+
+        w.gs[stale].confirm_resync(&w.cs[stale]).unwrap();
+        assert_eq!(w.gs[stale].unconfirmed(&w.cs[stale]).unwrap(), None);
+        assert_eq!(w.kept(stale), 0, "all were heard since");
+        assert_eq!(self::first(&w, stale), Some(last.returned_at));
+        // The others wait for nothing.
+        assert_eq!(w.gs[by].unconfirmed(&w.cs[by]).unwrap(), None);
+    }
+}
+
+fn first(w: &World, i: usize) -> Option<u64> {
+    keys::first(w.cs[i].store(), w.gs[i].group_id()).unwrap()
+}
+
+/// The relay delivers the commit that replaces the leaf before the Welcome.
+#[test]
+fn an_instance_in_step_joins_by_the_answer_to_its_own_request() {
+    let mut w = group_of("in-step", 3);
+    let epochs = |w: &World| keys::epochs(w.cs[2].store(), w.gs[2].group_id()).unwrap();
+    let out = w.update(0);
+    w.accept(0, &out);
+    // It asked at an epoch that the group has left since.
+    let asked = ask(&mut w, 2);
+    let out = w.update(1);
+    w.accept(1, &out);
+    let opened = open_ask(&w, 1, 2, &asked);
+    let out = answer(&mut w, 1, &opened).unwrap();
+    w.accept_alone(1, &out);
+    deliver(&mut w, &out, &[1, 2]);
+    let (shared, kept) = (w.gs[2].epoch(), epochs(&w));
+    let key = "commit";
+    let sender = mailbox(&w, 1);
+    let process = |w: &mut World| {
+        let g = &mut w.gs[2];
+        let done = g.process_journaled(&w.cs[2], key, &sender, b"", &out.commit);
+        let done = done.unwrap();
+        let Event::Removed(s) = done.value else {
+            panic!("still in");
+        };
+        assert!(s.resynced.unwrap().own_request);
+        done.replayed
+    };
+    assert!(!process(&mut w));
+    assert!(process(&mut w), "the same from the journal");
+    assert!(!w.gs[2].is_active());
+    assert_eq!(epochs(&w), kept);
+    // After a restart.
+    w.gs[2] = w.cs[2].load_group(w.gs[1].group_id()).unwrap().unwrap();
+    // Before the Welcome comes it can ask again, naming the new leaf.
+    let again = ask(&mut w, 2);
+    assert_eq!(again.epoch, shared);
+    assert!(w.gs[2].confirm_resync(&w.cs[2]).is_err());
+    back(&mut w, 2, &out.welcome.clone().unwrap(), "k");
+    w.all_heard();
+    // The second request can still be committed, and it is no lockout.
+    let opened = open_ask(&w, 1, 2, &again);
+    let out = answer(&mut w, 1, &opened).unwrap();
+    w.accept_alone(1, &out);
+    deliver(&mut w, &out, &[1, 2]);
+    let done = w.gs[2].process(&w.cs[2], &out.commit).unwrap();
+    assert!(matches!(done, Event::Removed(s) if s.resynced.as_ref().unwrap().own_request));
+    back(&mut w, 2, &out.welcome.unwrap(), "k2");
+    w.all_heard();
+}
+
+/// The one that answers was in the epoch it commits in, also if an own commit
+/// led there and nobody else was heard since.
+#[test]
+fn the_answer_shows_that_its_epoch_is_shared() {
+    let mut w = group_of("shows", 3);
+    let gid = w.gs[2].group_id().to_vec();
+    let out = w.update(2);
+    w.accept(2, &out);
+    let epoch = w.gs[2].epoch();
+    let asked = ask(&mut w, 2);
+    assert_eq!(asked.epoch, epoch - 1);
+    let opened = open_ask(&w, 1, 2, &asked);
+    let out = answer(&mut w, 1, &opened).unwrap();
+    w.accept_alone(1, &out);
+    deliver(&mut w, &out, &[1, 2]);
+    w.gs[2].process(&w.cs[2], &out.commit).unwrap();
+    assert_eq!(w.cs[2].asked(&gid).unwrap().len(), 1);
+    assert_eq!(ask(&mut w, 2).epoch, epoch);
+}
+
+/// A commit was still waiting for the relay when the Welcome came: the relay
+/// may have delivered it, so its leaf is one the next request has to name.
+#[test]
+fn a_commit_pending_at_the_return_leaves_its_key() {
+    let mut w = group_of("waiting", 3);
+    fall_behind(&mut w, 2);
+    let asked = ask(&mut w, 2);
+    let welcome = answered(&mut w, 1, 2, &asked);
+    w.update(2);
+    let staged = w.gs[2].mls.pending_commit().unwrap();
+    let new = leaf_keys::of_commit(staged).unwrap().unwrap().hash;
+    back(&mut w, 2, &welcome, "k");
+    let named = w.gs[2].leaf_key_hashes(&w.cs[2]).unwrap();
+    assert!(named.contains(&new));
+    // That of the leaf it had before, too.
+    assert_eq!(named.len(), 3);
+}
+
+/// Who is missing from a fork hasn't been seen to go.
+#[test]
+fn a_removal_stays_noted_until_the_group_is_confirmed() {
+    let mut w = group_of("noted", 4);
+    let target = w.gs[0].members().unwrap().remove(1);
+    let (c, g) = (&w.cs[0], &mut w.gs[0]);
+    g.note_removal(c, &target.identity, None).unwrap();
+    // It leaves by itself, while the owner is behind.
+    let leave = w.gs[1].propose_leave(&w.cs[1]).unwrap();
+    for i in [2, 3] {
+        w.gs[i].process(&w.cs[i], &leave).unwrap();
+    }
+    let out = w.gs[2].commit_pending_proposals(&w.cs[2]).unwrap();
+    w.accept_alone(2, &out);
+    w.gs[3].process(&w.cs[3], &out.commit).unwrap();
+    let asked = ask(&mut w, 0);
+    let opened = open_ask(&w, 3, 0, &asked);
+    let out = answer(&mut w, 3, &opened).unwrap();
+    w.accept_alone(3, &out);
+    w.gs[2].process(&w.cs[2], &out.commit).unwrap();
+    back(&mut w, 0, &out.welcome.unwrap(), "k");
+    let out = w.update(2);
+    w.accept_alone(2, &out);
+    for i in [0, 3] {
+        w.gs[i].process(&w.cs[i], &out.commit).unwrap();
+    }
+    assert!(standing(&w, 0).bars(&target));
+    let last = w.gs[0].unconfirmed(&w.cs[0]).unwrap().unwrap();
+    assert!(last.roster[1].barred);
+    w.gs[0].confirm_resync(&w.cs[0]).unwrap();
+    assert!(!standing(&w, 0).bars(&target), "it is gone");
+}
+
+/// Somebody else has the instance's key, and made the request.
+#[test]
+fn a_request_this_store_didnt_make_is_an_ordinary_removal() {
+    let mut w = group_of("copy", 3);
+    let epoch = w.gs[2].epoch();
+    let asked = ask(&mut w, 2);
+    let out = w.update(0);
+    w.accept(0, &out);
+    let opened = open_ask(&w, 1, 2, &asked);
+    // The store knows nothing of it.
+    let gid = w.gs[2].group_id().to_vec();
+    for a in w.cs[2].asked(&gid).unwrap() {
+        w.cs[2].forget_request(&gid, &a).unwrap();
+    }
+    let out = answer(&mut w, 1, &opened).unwrap();
+    let Event::Removed(s) = w.gs[2].process(&w.cs[2], &out.commit).unwrap() else {
+        panic!("still in");
+    };
+    assert!(!s.resynced.unwrap().own_request);
+    assert_eq!(
+        w.gs[2].leaf_key_hashes(&w.cs[2]).unwrap(),
+        Vec::<[u8; 32]>::new()
+    );
+    assert_eq!(first(&w, 2), None);
+    assert_eq!(Standing::load(w.cs[2].store(), &gid).unwrap(), None);
+    assert!(w.gs[2].resync_key(&w.cs[2], epoch).unwrap().is_none());
+    let again = w.gs[2].request_resync(&w.cs[2], DAY);
+    assert_eq!(again.unwrap_err(), Error::NotMember);
+}
+
+/// Members use no clock, so a dishonest one can commit it all the same.
+#[test]
+fn an_expired_request_that_is_committed_still_lets_the_instance_join() {
+    let mut w = group_of("expired", 3);
+    let asked = ask(&mut w, 2);
+    let out = w.update(0);
+    w.accept(0, &out);
+    let clock = crate::clock::FakeClock::default();
+    let late = std::time::Duration::from_secs(asked.expires_at + 30 * DAY);
+    clock.set(std::time::UNIX_EPOCH + late);
+    let opened = open_ask(&w, 1, 2, &asked);
+    let out = answer(&mut w, 1, &opened).unwrap();
+    w.accept_alone(1, &out);
+    deliver(&mut w, &out, &[1, 2]);
+    w.cs[2].clock = Arc::new(clock);
+    let Event::Removed(s) = w.gs[2].process(&w.cs[2], &out.commit).unwrap() else {
+        panic!("still in");
+    };
+    assert!(s.resynced.unwrap().own_request);
+    back(&mut w, 2, &out.welcome.unwrap(), "k");
+    w.all_heard();
+}
+
+/// How the instance tried to remove member 1.
+#[derive(Clone, Copy, Debug)]
+enum Tried {
+    /// The relay refused the commit.
+    Refused,
+    /// It accepted it and showed it to nobody.
+    Alone,
+    /// It was never built.
+    Never,
+    /// It was refused, and then a commit of member 1's own won.
+    Lost,
+    /// Only that one instance, by its leaf.
+    Instance,
+}
+
+#[test]
+fn a_member_that_was_to_be_removed_cant_let_the_instance_back_in() {
+    use Tried::{Alone, Instance, Lost, Never, Refused};
+    for (n, tried) in [Refused, Alone, Never, Lost, Instance]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = group_of(&format!("barred-{n}"), 3);
+        let (target, leaf) = (identity(&w, 1), w.gs[1].own_leaf_index());
+        let (c, g) = (&w.cs[0], &mut w.gs[0]);
+        match tried {
+            Refused | Lost => {
+                g.remove(c, &target).unwrap();
+                g.discard_pending_commit(c).unwrap();
+            }
+            Alone => {
+                let out = g.remove(c, &target).unwrap();
+                g.confirm_pending_commit(c, &out.msg_id).unwrap();
+            }
+            Instance => {
+                g.remove_instances(c, &[leaf]).unwrap();
+                g.discard_pending_commit(c).unwrap();
+            }
+            Never => {
+                g.note_removal(c, &target, None).unwrap();
+                g.note_removal(c, &target, None).unwrap();
+            }
+        }
+        if matches!(tried, Lost) {
+            // More epochs are shared, with that very member.
+            for _ in 0..3 {
+                let out = w.update(1);
+                w.accept(1, &out);
+            }
+        }
+        missed_by(&mut w, 0, 1);
+        let asked = ask(&mut w, 0);
+        let welcome = answered(&mut w, 1, 0, &asked);
+        let gid = w.gs[0].group_id().to_vec();
+        let before = state(&w, 0);
+        for key in ["a", "a", "b"] {
+            let refused = join(&w, 0, &welcome, key).unwrap_err();
+            assert_eq!(refused, NOT_ANSWERED_BY, "{tried:?}");
+            assert_eq!(state(&w, 0), before);
+        }
+        // Also after a restart. The next request names the leaf that the
+        // group has now, and member 2 may answer.
+        w.gs[0] = w.cs[0].load_group(&gid).unwrap().unwrap();
+        fall_behind(&mut w, 0);
+        let asked = ask(&mut w, 0);
+        let welcome = answered(&mut w, 2, 0, &asked);
+        let who = back(&mut w, 0, &welcome, "c");
+        assert_eq!(who.mailbox_id, mailbox(&w, 2));
+        let last = w.gs[0].unconfirmed(&w.cs[0]).unwrap().unwrap();
+        let barred = last.roster.iter().filter(|k| k.barred);
+        let barred: Vec<_> = barred.map(|k| &k.member.identity).collect();
+        assert_eq!(barred, [&target]);
+
+        // Confirmed, and behind once more: it is still in the group, so it
+        // still can't.
+        w.gs[0].confirm_resync(&w.cs[0]).unwrap();
+        fall_behind(&mut w, 0);
+        let asked = ask(&mut w, 0);
+        let welcome = answered(&mut w, 1, 0, &asked);
+        assert_eq!(join(&w, 0, &welcome, "d").unwrap_err(), NOT_ANSWERED_BY);
+        // Unless the person changes their mind.
+        let one = [mailbox(&w, 1)];
+        let named = matches!(tried, Instance).then_some(&one[..]);
+        let other = (!matches!(tried, Instance)).then_some(&one[..]);
+        let (c, g) = (&w.cs[0], &mut w.gs[0]);
+        g.withdraw_removal(c, &target, other).unwrap();
+        assert_eq!(join(&w, 0, &welcome, "d").unwrap_err(), NOT_ANSWERED_BY);
+        w.gs[0].withdraw_removal(&w.cs[0], &target, named).unwrap();
+        back(&mut w, 0, &welcome, "d");
+    }
+}
+
+#[test]
+fn a_removal_that_landed_bars_nobody() {
+    let mut w = group_of("landed", 4);
+    let target = identity(&w, 1);
+    let out = w.gs[0].remove(&w.cs[0], &target).unwrap();
+    let gone = w.gs[1].members().unwrap().remove(1);
+    w.accept(0, &out);
+    assert!(standing(&w, 0).bars(&gone), "nobody was seen to follow");
+    w.hear(0, 2);
+    assert!(!standing(&w, 0).bars(&gone));
+}
+
+#[test]
+fn a_member_added_again_is_not_barred() {
+    let mut w = group_of("again", 3);
+    let before = w.gs[0].members().unwrap();
+    // Added by this instance while the removal of the identity was open.
+    let target = &before[1];
+    let mut s = Standing::begin(0);
+    s.note_removal(&target.identity, None, &[]);
+    s.note_removal(
+        &target.identity,
+        Some(std::slice::from_ref(&target.mailbox_id)),
+        &[],
+    );
+    let mut second = target.clone();
+    second.mailbox_id = "another".into();
+    assert!(s.bars(target) && s.bars(&second) && !s.bars(&before[2]));
+    s.added_again(target);
+    assert!(!s.bars(target));
+    assert!(s.bars(&second), "only the one that was added");
+    // Its own Adds count, others' don't.
+    let new = w.add("again-new");
+    let target = identity(&w, 3);
+    w.gs[0].note_removal(&w.cs[0], &target, None).unwrap();
+    assert_eq!(new.routing.add, [mailbox(&w, 3)]);
+    let member = w.gs[0].members().unwrap().pop().unwrap();
+    assert!(standing(&w, 0).bars(&member));
+}
+
+/// The own identity's other instances can be barred, this one never.
+#[test]
+fn removing_all_own_instances_doesnt_mean_this_one() {
+    let mut w = group_of("own", 2);
+    let me = w.gs[0].members().unwrap().remove(0);
+    w.gs[0].note_removal(&w.cs[0], &me.identity, None).unwrap();
+    let s = standing(&w, 0);
+    assert!(!s.bars(&me));
+    let mut replica = me;
+    replica.mailbox_id = "another".into();
+    assert!(s.bars(&replica));
+}
+
+/// Whoever has an identity's key can certify another signature key under the
+/// `instance_id` of one of its instances.
+#[test]
+fn an_instance_id_alone_makes_nobody_known_or_barred() {
+    let mut w = group_of("same-id", 3);
+    fall_behind(&mut w, 0);
+    let asked = ask(&mut w, 0);
+    let welcome = answered(&mut w, 1, 0, &asked);
+    let r = w.cs[0].returning(w.gs[0].group_id(), &welcome).unwrap();
+    let leaf = w.gs[1].mls.own_leaf_node().unwrap();
+    let real = validate_leaf(leaf).unwrap();
+    let (by, epoch) = (r.created_by.clone(), w.gs[1].epoch());
+    r.check(&by, epoch, &real).unwrap();
+    let mut other = real.clone();
+    other.sig_key[0] ^= 1;
+    assert_eq!(r.check(&by, epoch, &other), Err(NOT_ANSWERED_BY));
+    let mut other = real.clone();
+    other.identity = identity(&w, 2);
+    assert_eq!(r.check(&by, epoch, &other), Err(NOT_ANSWERED_BY));
+    // The other checks of a group that isn't the one.
+    let old = Err(Error::RejoinMismatch("epoch"));
+    assert_eq!(r.check(&by, asked.epoch, &real), old);
+    let creator = Err(Error::RejoinMismatch("created_by"));
+    assert_eq!(r.check(&identity(&w, 1), epoch, &real), creator);
+    let gid = GroupId::from_slice(&[0; 16]);
+    assert_eq!(r.is_for(&gid), Err(Error::RejoinMismatch("group_id")));
+
+    // It opens as the answer to one request, and is for another KeyPackage.
+    let before = state(&w, 0);
+    let mut r = w.cs[0].returning(w.gs[0].group_id(), &welcome).unwrap();
+    r.leaf[0] ^= 1;
+    let tx = Tx::begin(w.cs[0].store()).unwrap();
+    let joined = w.cs[0].join_unsettled(&Joining::Resync(Box::new(r)), &welcome);
+    assert_eq!(joined.unwrap_err(), Error::RejoinMismatch("leaf"));
+    drop(tx);
+    assert_eq!(state(&w, 0), before);
+
+    let member = w.gs[0].members().unwrap().remove(1);
+    let mut twin = member.clone();
+    twin.mailbox_id = "another".into();
+    let mut s = Standing::begin(0);
+    s.note_removal(
+        &member.identity,
+        Some(std::slice::from_ref(&member.mailbox_id)),
+        &[],
+    );
+    assert!(s.bars(&member) && !s.bars(&twin));
+}
+
+/// A member that joined after the instance fell behind is a stranger to it.
+#[test]
+fn a_member_it_didnt_know_cant_let_it_in() {
+    let mut w = group_of("stranger", 3);
+    // Member 2 misses the Add of member 3, and what follows.
+    let away = w.gs.remove(2);
+    let its = w.cs.remove(2);
+    w.add("stranger-new");
+    w.cs[2].list_resync_for_testing();
+    let out = w.update(2);
+    w.accept(2, &out);
+    w.cs.push(its);
+    w.gs.push(away);
+    let asked = ask(&mut w, 3);
+    // It has no key that the request is sealed for: another passes it on.
+    let sender = mailbox(&w, 3);
+    let none = w.gs[2].open_resync(&w.cs[2], &sender, asked.epoch, &asked.ct);
+    assert!(none.unwrap().is_none());
+    let opened = open_ask(&w, 0, 3, &asked);
+    let out = answer(&mut w, 2, &opened).unwrap();
+    w.accept_alone(2, &out);
+    deliver(&mut w, &out, &[2, 3]);
+    let refused = join(&w, 3, &out.welcome.unwrap(), "k").unwrap_err();
+    assert_eq!(refused, NOT_ANSWERED_BY);
+}
+
+#[test]
+fn a_welcome_that_doesnt_open_changes_nothing() {
+    let mut w = group_of("garbled", 3);
+    fall_behind(&mut w, 2);
+    let asked = ask(&mut w, 2);
+    let welcome = answered(&mut w, 1, 2, &asked);
+    let before = state(&w, 2);
+    let mut flipped = welcome.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    assert_eq!(join(&w, 2, &flipped, "k").unwrap_err(), Error::WelcomeAuth);
+    let short = &welcome[..KEM_CIPHERTEXT_LEN - 1];
+    let malformed = Error::Malformed("wrapped welcome");
+    assert_eq!(join(&w, 2, short, "k").unwrap_err(), malformed);
+    let gone = w.cs[2].join_resynced(&[0; 16], &welcome, "k", b"");
+    assert_eq!(gone.unwrap_err(), Error::NotMember);
+    // A member that made no request has nothing to open it with.
+    assert_eq!(join(&w, 0, &welcome, "k").unwrap_err(), Error::WelcomeAuth);
+    assert_eq!(state(&w, 2), before);
+    back(&mut w, 2, &welcome, "k");
+}
+
+#[test]
+fn a_failure_at_any_step_leaves_all_as_it_was() {
+    let mut w = group_of("crash", 3);
+    fall_behind(&mut w, 2);
+    let asked = ask(&mut w, 2);
+    let welcome = answered(&mut w, 1, 2, &asked);
+    let before = state(&w, 2);
+    for point in ["join.after_stage", "join.before_commit"] {
+        w.cs[2].failpoints().arm(point, Action::Error, 1).unwrap();
+        assert!(join(&w, 2, &welcome, "k").is_err(), "{point}");
+        assert_eq!(state(&w, 2), before, "{point}");
+    }
+    let who = back(&mut w, 2, &welcome, "k");
+    let again = join(&w, 2, &welcome, "k").unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.value.answered_by, who);
+    assert_eq!(again.value.group.epoch(), w.gs[1].epoch());
+    // Another Welcome under the same key, and the same one under another.
+    let other = [&welcome[..], b"x"].concat();
+    let conflict = join(&w, 2, &other, "k").unwrap_err();
+    assert_eq!(conflict, Error::JournalConflict);
+    assert!(join(&w, 2, &welcome, "k2").is_err());
+    let gid = w.gs[2].group_id().to_vec();
+    let entry = &w.cs[2].journal_pending().unwrap()[0];
+    assert_eq!((&entry.group_id, &entry.context[..]), (&gid, &b"ctx"[..]));
+}
+
+/// The instance was led into a fork, and its group stays unconfirmed.
+#[test]
+fn a_further_request_goes_by_what_was_confirmed() {
+    let mut w = group_of("further", 4);
+    let shared = w.gs[3].epoch();
+    let gid = w.gs[3].group_id().to_vec();
+    fall_behind(&mut w, 3);
+    let_in(&mut w, 3, 1, "k");
+    let returned = w.gs[3].epoch();
+    let old = keys::epochs(w.cs[3].store(), &gid).unwrap();
+    let kept = w.kept(3);
+    // It hears the others there, and one of them commits.
+    w.all_heard();
+    let own = w.gs[3].policy().unwrap();
+    let there = GroupPolicy {
+        admins: vec![identity(&w, 1)],
+        ..own.clone()
+    };
+    let out = w.gs[0].set_policy(&w.cs[0], &there).unwrap();
+    w.accept(0, &out);
+    assert_eq!(w.kept(3), kept, "nothing is erased");
+    fall_behind(&mut w, 3);
+    let asked = ask(&mut w, 3);
+    assert_eq!(asked.epoch, shared);
+    let named = w.gs[3].resync_epochs(&w.cs[3]).unwrap();
+    assert!(named.iter().all(|e| *e <= shared), "{named:?}");
+    let welcome = answered(&mut w, 2, 3, &asked);
+    let who = back(&mut w, 3, &welcome, "k2");
+    let last = w.gs[3].unconfirmed(&w.cs[3]).unwrap().unwrap();
+    assert_eq!((last.epoch, &last.answered_by), (shared, &who));
+    assert!(last.returned_at > returned);
+    assert_eq!((&last.policy, &last.own_policy), (&own, &own));
+    assert!(
+        keys::epochs(w.cs[3].store(), &gid)
+            .unwrap()
+            .is_superset(&old)
+    );
+    w.all_heard();
+    w.gs[3].confirm_resync(&w.cs[3]).unwrap();
+    w.gs[3].confirm_resync(&w.cs[3]).unwrap();
+    assert_eq!(first(&w, 3), Some(last.returned_at));
+}
+
+/// Own changes that the relay showed to nobody don't survive the return, and
+/// both policies are there to tell.
+#[test]
+fn both_policies_are_known_after_the_return() {
+    let mut w = group_of("policies", 3);
+    let shared = w.gs[0].policy().unwrap();
+    let mut own = shared.clone();
+    for i in [1, 2] {
+        own.admins.push(identity(&w, i));
+        own.admins.sort();
+        let out = w.gs[0].set_policy(&w.cs[0], &own).unwrap();
+        w.accept_alone(0, &out);
+    }
+    let epoch = standing(&w, 0).shared;
+    missed_by(&mut w, 0, 1);
+    missed_by(&mut w, 0, 2);
+    let_in(&mut w, 0, 1, "k");
+    let last = w.gs[0].unconfirmed(&w.cs[0]).unwrap().unwrap();
+    assert_eq!(last.epoch, epoch);
+    assert_eq!((last.policy, last.own_policy), (shared.clone(), own));
+    assert_eq!(w.gs[0].policy().unwrap(), shared);
+}
+
+/// The leaf the group has is the one before a commit that nobody saw, or the
+/// one of a commit that was refused and delivered.
+#[test]
+fn whatever_became_of_an_own_commit_the_request_names_the_leaf() {
+    for refused in [false, true] {
+        let mut w = group_of(&format!("whatever-{refused}"), 3);
+        let out = w.update(2);
+        if refused {
+            w.discard(2);
+            w.deliver(2, &out);
+        } else {
+            w.accept_alone(2, &out);
+        }
+        missed_by(&mut w, 2, 0);
+        missed_by(&mut w, 2, 0);
+        let_in(&mut w, 2, 1, "k");
+        w.all_heard();
+    }
+}
+
+#[test]
+fn a_pending_commit_has_to_be_discarded_first() {
+    let mut w = group_of("pending", 3);
+    w.update(2);
+    let refused = w.gs[2].request_resync(&w.cs[2], DAY);
+    assert_eq!(refused.unwrap_err(), Error::CommitPending);
+    w.discard(2);
+    ask(&mut w, 2);
+}
+
+#[test]
+fn nobody_asks_a_group_that_cant_answer() {
+    let mut w = group_of("cant", 3);
+    w.cs[1].list_as_now_for_testing();
+    let out = w.update(1);
+    w.accept(1, &out);
+    // An own commit that nobody sees changes nothing about the others.
+    let out = w.update(2);
+    w.accept_alone(2, &out);
+    let refused = w.gs[2].request_resync(&w.cs[2], DAY).unwrap_err();
+    assert_eq!(refused, Error::ResyncUnsupported(vec![identity(&w, 1)]));
+    assert!(refused.to_string().contains(&identity(&w, 1)));
+
+    let mut w = group_of("cant-keep", 2);
+    w.cs[1].keep_leaf_keys_for_testing(false);
+    let refused = w.gs[1].request_resync(&w.cs[1], DAY).unwrap_err();
+    assert!(matches!(refused, Error::NotPermitted(_)));
+    w.cs[1].keep_leaf_keys_for_testing(true);
+    for bad in [0, 7 * DAY + 1] {
+        let before = state(&w, 1);
+        let refused = w.gs[1].request_resync(&w.cs[1], bad).unwrap_err();
+        assert_eq!(refused, Error::InvalidResyncRequest("lifetime"));
+        assert_eq!(state(&w, 1), before);
+    }
+}
+
+#[test]
+fn a_full_list_of_leaves_makes_no_room_for_itself() {
+    let mut w = group_of("full", 2);
+    let gid = w.gs[1].group_id().to_vec();
+    let mut kept = KeptKeys::default();
+    let rng = Rng::for_test("full-kept");
+    let epoch = w.gs[1].epoch();
+    // The current leaf and that of the first request count as well.
+    while kept.hashes().count() < MAX_LEAVES - 2 {
+        let private = rng.array::<32>().unwrap().to_vec().into();
+        let hash = rng.array().unwrap();
+        kept.keep(leaf_keys::LeafKey { hash, private }, epoch + 9, true);
+    }
+    records::save_kept_leaf_keys(w.cs[1].store(), &gid, &kept).unwrap();
+    ask(&mut w, 1);
+    ask(&mut w, 1);
+    let before = state(&w, 1);
+    let refused = w.gs[1].request_resync(&w.cs[1], DAY).unwrap_err();
+    assert_eq!(refused, Error::NotPermitted("too many leaves to name"));
+    assert_eq!(state(&w, 1), before);
+    // The largest request is one that a member can open.
+    let asked = w.cs[1].asked(&gid).unwrap();
+    assert_eq!(asked[1].request.leaves.len(), MAX_LEAVES);
+}
+
+/// The latest epoch it sealed a message or a commit in, whoever saw it.
+#[test]
+fn a_request_says_when_the_instance_last_sent() {
+    let mut w = group_of("sent", 3);
+    let gid = w.gs[2].group_id().to_vec();
+    let last = |w: &World| {
+        w.cs[2]
+            .asked(&gid)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .request
+            .last_sent
+    };
+    let epoch = w.gs[2].epoch();
+    let out = w.update(0);
+    w.accept(0, &out);
+    ask(&mut w, 2);
+    assert_eq!(last(&w), epoch);
+    w.sealed(2);
+    ask(&mut w, 2);
+    assert_eq!(last(&w), epoch + 1);
+    let out = w.update(2);
+    w.accept_alone(2, &out);
+    ask(&mut w, 2);
+    assert_eq!(last(&w), epoch + 1);
+    w.sealed(2);
+    ask(&mut w, 2);
+    assert_eq!(last(&w), epoch + 2);
+    let out = w.update(2);
+    w.accept_alone(2, &out);
+    w.gs[2].propose_leave(&w.cs[2]).unwrap();
+    ask(&mut w, 2);
+    assert_eq!(last(&w), epoch + 3);
+}
+
+/// After its Update that the others followed, no request names a leaf the
+/// group can hold.
+#[test]
+fn requests_go_once_nobody_can_answer_them() {
+    let mut w = group_of("void", 4);
+    let gid = w.gs[3].group_id().to_vec();
+    fall_behind(&mut w, 3);
+    let one = ask(&mut w, 3);
+    let two = ask(&mut w, 3);
+    let open = |w: &World| w.cs[3].asked(&gid).unwrap().len();
+    let has = |w: &World, r: &ResyncOut| w.gs[3].made_request(&w.cs[3], Some(&r.digest)).unwrap();
+    assert!(has(&w, &one) && has(&w, &two));
+    let welcome = answered(&mut w, 1, 3, &one);
+    back(&mut w, 3, &welcome, "k");
+    // The second names the leaf that the first one led to.
+    let opened = open_ask(&w, 2, 3, &two);
+    let request = opened.request().clone();
+    assert_eq!(open(&w), 2);
+    w.gs[3].confirm_resync(&w.cs[3]).unwrap();
+    assert!(has(&w, &two) && !has(&w, &one));
+    let out = w.update(3);
+    w.accept(3, &out);
+    assert!(has(&w, &two), "the others may not have it");
+    w.all_heard();
+    assert_eq!((open(&w), has(&w, &two), w.kept(3)), (0, false, 0));
+    // And no member accepts it any more.
+    let leaf = w.gs[3].own_leaf_index();
+    let kp = std::slice::from_ref(&request.key_package);
+    let out = forged(&mut w, 1, &request, kp, &[leaf], None);
+    for i in [0, 2, 3] {
+        assert!(w.gs[i].process(&w.cs[i], &out.commit).is_err());
+    }
+}
+
+/// The relay holds the second request back, and a dishonest member commits it
+/// once the group is confirmed: every member takes that.
+#[test]
+fn a_request_committed_after_the_confirmation_is_no_lockout() {
+    let mut w = group_of("held-back", 4);
+    fall_behind(&mut w, 0);
+    let one = ask(&mut w, 0);
+    let two = ask(&mut w, 0);
+    let welcome = answered(&mut w, 1, 0, &one);
+    back(&mut w, 0, &welcome, "k");
+    w.all_heard();
+    w.gs[0].confirm_resync(&w.cs[0]).unwrap();
+    // The first one's leaf is the current one, whoever was heard.
+    let opened = open_ask(&w, 2, 0, &two);
+    let out = answer(&mut w, 2, &opened).unwrap();
+    w.accept_alone(2, &out);
+    deliver(&mut w, &out, &[2, 0]);
+    let Event::Removed(s) = w.gs[0].process(&w.cs[0], &out.commit).unwrap() else {
+        panic!("still in");
+    };
+    assert!(s.resynced.unwrap().own_request);
+    back(&mut w, 0, &out.welcome.unwrap(), "k2");
+    w.all_heard();
+}
+
+/// An instance that caught up without an answer.
+#[test]
+fn a_request_nobody_answered_goes_with_the_leaf_it_names() {
+    let mut w = group_of("caught-up", 3);
+    let gid = w.gs[2].group_id().to_vec();
+    ask(&mut w, 2);
+    let open = |w: &World| w.cs[2].asked(&gid).unwrap().len();
+    let out = w.update(0);
+    w.accept(0, &out);
+    w.all_heard();
+    assert_eq!(open(&w), 1, "the group has the leaf");
+    let out = w.update(2);
+    w.accept(2, &out);
+    w.hear(2, 0);
+    assert_eq!(open(&w), 1, "one may not be enough");
+    w.hear(2, 1);
+    assert_eq!((open(&w), w.kept(2)), (0, 0));
+}
+
+#[test]
+fn what_is_noted_can_be_read_and_an_empty_list_is_nobody() {
+    let mut w = group_of("read", 3);
+    let (target, one) = (identity(&w, 1), mailbox(&w, 1));
+    let noted = |w: &World| w.gs[0].noted_removals(&w.cs[0]).unwrap();
+    let whole = NotedRemoval {
+        identity: target.clone(),
+        mailbox: None,
+    };
+    let single = NotedRemoval {
+        mailbox: Some(one.clone()),
+        ..whole.clone()
+    };
+    let (c, g) = (&w.cs[0], &mut w.gs[0]);
+    g.note_removal(c, &target, Some(&[])).unwrap();
+    assert_eq!(g.noted_removals(c).unwrap(), []);
+    // Who isn't there is no error, and doesn't stay.
+    g.note_removal(c, "nobody", None).unwrap();
+    g.note_removal(c, &target, Some(&["gone".into()])).unwrap();
+    g.note_removal(c, &target, Some(&[one.clone(), one]))
+        .unwrap();
+    g.note_removal(c, &target, None).unwrap();
+    assert_eq!(g.noted_removals(c).unwrap().len(), 4);
+    let out = w.update(2);
+    w.accept(2, &out);
+    assert_eq!(noted(&w), [single.clone(), whole]);
+    let (c, g) = (&w.cs[0], &mut w.gs[0]);
+    g.withdraw_removal(c, &target, Some(&[])).unwrap();
+    assert_eq!(g.noted_removals(c).unwrap().len(), 2);
+    g.withdraw_removal(c, &target, None).unwrap();
+    assert_eq!(noted(&w), [single]);
+}
+
+#[test]
+fn nothing_is_left_after_a_removal_or_a_deletion() {
+    for deleted in [false, true] {
+        let mut w = group_of(&format!("left-{deleted}"), 3);
+        let gid = w.gs[2].group_id().to_vec();
+        let asked = ask(&mut w, 2);
+        let kp_ref = w.cs[2].asked(&gid).unwrap().remove(0).kp_ref;
+        let key = leaf_keys::of_key_package(&w.cs[2].provider, &kp_ref);
+        let key = key.unwrap().unwrap();
+        assert_ne!(
+            w.cs[2].store().holders_for_testing(&key),
+            Vec::<String>::new()
+        );
+        if deleted {
+            w.gs.pop().unwrap().delete(&w.cs[2]).unwrap();
+        } else {
+            let target = identity(&w, 2);
+            let out = w.gs[0].remove(&w.cs[0], &target).unwrap();
+            w.accept(0, &out);
+        }
+        let store = w.cs[2].store();
+        assert!(
+            w.cs[2]
+                .asked(&gid)
+                .unwrap()
+                .iter()
+                .all(|a| a.request.digest() != asked.digest)
+        );
+        let offered = leaf_keys::of_key_package(&w.cs[2].provider, &kp_ref);
+        assert!(offered.unwrap().is_none());
+        assert_eq!(Standing::load(store, &gid).unwrap(), None);
+        let (from, to) = (request_key(&gid, 0), request_key(&gid, u64::MAX));
+        assert_eq!(
+            store.record_keys(&from, &to).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+    }
+}
+
+/// As every client is until re-sync is switched on.
+#[test]
+fn a_client_that_keeps_no_keys_records_nothing() {
+    let mut w = group_of("off", 3);
+    let gid = w.gs[0].group_id().to_vec();
+    Standing::delete(w.cs[0].store(), &gid).unwrap();
+    w.cs[0].keep_epoch_keys_for_testing(false);
+    let target = identity(&w, 1);
+    w.gs[0].note_removal(&w.cs[0], &target, None).unwrap();
+    w.all_heard();
+    let out = w.gs[0].remove(&w.cs[0], &target).unwrap();
+    w.accept(0, &out);
+    assert_eq!(Standing::load(w.cs[0].store(), &gid).unwrap(), None);
+    assert_eq!(w.gs[0].unconfirmed(&w.cs[0]).unwrap(), None);
+    let refused = w.gs[0].request_resync(&w.cs[0], DAY).unwrap_err();
+    assert_eq!(refused, Error::NotMember);
+    // Switched on, it begins with the epoch it is in.
+    w.cs[0].keep_epoch_keys_for_testing(true);
+    let epoch = w.gs[0].epoch();
+    let out = w.update(0);
+    w.accept_alone(0, &out);
+    assert_eq!(standing(&w, 0).shared, epoch);
+}

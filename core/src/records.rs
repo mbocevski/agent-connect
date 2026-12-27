@@ -26,7 +26,7 @@ pub(crate) fn group_key(kind: &str, group_id: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn load<S: Store, T: DeserializeOwned>(store: &S, key: &[u8]) -> Result<Option<T>> {
+pub(crate) fn load<S: Store, T: DeserializeOwned>(store: &S, key: &[u8]) -> Result<Option<T>> {
     store
         .get_record(key)?
         .map(|raw| {
@@ -35,7 +35,7 @@ fn load<S: Store, T: DeserializeOwned>(store: &S, key: &[u8]) -> Result<Option<T
         .transpose()
 }
 
-fn save<S: Store, T: Serialize>(store: &S, key: &[u8], value: &T) -> Result<()> {
+pub(crate) fn save<S: Store, T: Serialize>(store: &S, key: &[u8], value: &T) -> Result<()> {
     let raw = serde_json::to_vec(value).map_err(|_| Error::Internal("record encoding"))?;
     store.put_record(key, Some(&raw))
 }
@@ -204,10 +204,16 @@ pub(crate) fn save_kept_leaf_keys<S: Store>(
     store.put_record(&key, Some(&kept.to_bytes()?))
 }
 
+/// Deletes the records that end when the instance joins its group again:
+/// they are about epochs of the state it held.
+pub(crate) fn delete_ended<S: Store>(store: &S, group_id: &[u8]) -> Result<()> {
+    store.put_record(&group_key("own-commits", group_id), None)?;
+    store.put_record(&group_key("previous-members", group_id), None)
+}
+
 /// Deletes a group's records (with the group).
 pub(crate) fn delete_group<S: Store>(store: &S, group_id: &[u8]) -> Result<()> {
-    store.put_record(&group_key("own-commits", group_id), None)?;
-    store.put_record(&group_key("previous-members", group_id), None)?;
+    delete_ended(store, group_id)?;
     store.put_record(&group_key("leaf-keys", group_id), None)?;
     keys::delete(store, group_id)?;
     store.put_record(&group_key("welcome-sender", group_id), None)
