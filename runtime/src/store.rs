@@ -255,6 +255,7 @@ fn assignments(
 
 pub mod a2a;
 pub mod a2a_context;
+pub mod admissions;
 pub mod attempts;
 pub mod budgets;
 pub mod clocks;

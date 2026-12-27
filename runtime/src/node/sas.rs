@@ -260,18 +260,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         ))
     }
 
-    fn set_verified(
+    fn confirm_instance(
         &mut self,
         group_id: &str,
         identity: &str,
-        epoch: Option<u64>,
+        instance: &str,
+        epoch: u64,
     ) -> Result<bool, Error> {
-        let epoch = epoch.map(|e| i64::try_from(e).unwrap_or(i64::MAX));
-        Ok(store::membership::set_verified(
+        let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+        Ok(store::admissions::confirm(
             &mut **self.tx,
             group_id,
             identity,
-            true,
+            instance,
             epoch,
         )?)
     }
@@ -668,8 +669,25 @@ pub(super) mod tests {
                         SqlValue::Text(identity.into()),
                         SqlValue::Text(instances.to_string()),
                     ],
-                )
-                .map(drop)
+                )?;
+                // Let in by this instance, with the epoch the group is in.
+                let mut known = store::admissions::load(tx, group)?;
+                let me = known.all()[0].instance.clone();
+                let new = crate::admissions::Instance {
+                    identity: identity.to_owned(),
+                    instance_id: instance.to_owned(),
+                    mailbox_id: "mb-peer".to_owned(),
+                };
+                let change = crate::admissions::Change {
+                    epoch: 0,
+                    committer: &me,
+                    added: &[new],
+                    removed: &[],
+                    left: &[],
+                    returned: &[],
+                };
+                known.settle(&change, &me);
+                store::admissions::save(tx, group, &known)
             })
             .unwrap();
     }
@@ -1575,8 +1593,12 @@ pub(super) mod tests {
                 host.instance(),
                 format!("{:016x}", node.instance().instance_id())
             );
-            assert!(host.set_verified(&group, &peer(), Some(3)).unwrap());
-            assert!(!host.set_verified(&group, "ac:v0:nobody", None).unwrap());
+            let mut confirm = |who: &str, instance: &str| {
+                host.confirm_instance(&group, who, instance, 3).unwrap()
+            };
+            assert!(!confirm(&peer(), "00000000000000bb"), "another one's id");
+            assert!(!confirm("ac:v0:nobody", "00000000000000aa"));
+            assert!(confirm(&peer(), "00000000000000aa"));
             let unknown = b64(&[0; 16]);
             assert!(matches!(
                 host.has_pending_commit(&unknown),

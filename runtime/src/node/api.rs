@@ -635,7 +635,8 @@ mod tests {
         .unwrap();
         node.stop().await;
         drop(node);
-        let verified = "SELECT COUNT(*) FROM members WHERE verified = 1";
+        let verified = "SELECT COUNT(*) FROM members \
+                        WHERE verified = 1 AND identity = 'ac:v0:early'";
         let told = "SELECT group_id, json_extract(data, '$.reason'), agent_seq FROM events \
                     WHERE type = 'verifications_reset'";
         for open in ["first", "second"] {

@@ -1505,6 +1505,14 @@ pub trait MemberHost: PolicyHost + InviteHost {
         members: &[(&str, &str, &Json)],
     ) -> Result<(Vec<String>, Vec<String>), GroupError>;
 
+    /// Settle which instances count as verified after the merged commit
+    /// `summary` tells of (SPEC §11.5), once the members are stored.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn admissions_after_commit(&self, group_id: &str, summary: &Json) -> Result<(), GroupError>;
+
     /// Set the group's stored `policy` and `epoch`.
     ///
     /// # Errors
@@ -2853,6 +2861,7 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
     let was_ending = ending(host, group_id)?;
     let before = host.forks_others(group_id)?;
     refresh(host, group_id)?;
+    host.admissions_after_commit(group_id, summary)?;
     let epoch = summary_epoch(summary)?;
     // A summary's epoch is never negative; a corrupt one fails alone.
     let epoch_u64 = u64::try_from(epoch)

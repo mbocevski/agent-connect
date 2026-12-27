@@ -252,6 +252,11 @@ impl MemberHost for Host<'_> {
         members
     }
 
+    /// No call: the Python runtime kept nothing for each instance.
+    fn admissions_after_commit(&self, _group_id: &str, _summary: &Json) -> Result<(), GroupError> {
+        Ok(())
+    }
+
     fn set_members(
         &self,
         group_id: &str,

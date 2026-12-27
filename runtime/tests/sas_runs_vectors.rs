@@ -442,11 +442,13 @@ impl Host for StandIn<'_> {
         Ok(unhex32(got.as_str().unwrap()))
     }
 
-    fn set_verified(
+    /// Recorded as the Python runtime's call, which named no instance.
+    fn confirm_instance(
         &mut self,
         group_id: &str,
         identity: &str,
-        epoch: Option<u64>,
+        _instance: &str,
+        epoch: u64,
     ) -> Result<bool, Error> {
         self.calls
             .push(json!(["set_verified", group_id, identity, true, epoch]));

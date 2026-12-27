@@ -7,7 +7,7 @@
 //! is only the `Storage` seam (in memory), as the browser's is.
 //!
 //! The recording is of version 4 and stays so. What later versions added
-//! ([`ADDED`], [`OWNER_CHECKS_MARKER`], [`OWNER_STATES_MARKER`]) is checked here and left out before a file is compared.
+//! ([`ADDED`], [`NEW_KEYS`]) is checked here and left out before a file is compared.
 
 use std::path::Path;
 
@@ -16,15 +16,23 @@ use agentconnect_core::encoding::b64;
 use agentconnect_runtime::platform::{
     MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
-use agentconnect_runtime::store::sas;
 use agentconnect_runtime::store::schema::{
-    self, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER, SCHEMA, SCHEMA_VERSION,
+    self, ADMISSIONS_MARKER, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER, SCHEMA, SCHEMA_VERSION,
 };
+use agentconnect_runtime::store::{admissions, members, sas};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The tables that versions after the recorded one added.
-const ADDED: [&str; 1] = ["sas_held"];
+const ADDED: [&str; 2] = ["sas_held", "admissions"];
+
+/// And the `kv` keys they write into every file.
+const NEW_KEYS: [&str; 4] = [
+    OWNER_CHECKS_MARKER.0,
+    OWNER_STATES_MARKER.0,
+    ADMISSIONS_MARKER.0,
+    "schema/admissions_own",
+];
 
 /// The recorded cases' version, and how many versions came since.
 const RECORDED: i64 = 4;
@@ -71,7 +79,7 @@ fn state<S: Storage>(db: &S, fresh: &[Value]) -> Value {
         if row[0] == "table" && !name.starts_with("sqlite_") {
             let mut found = query(db, &format!("SELECT * FROM {name} ORDER BY rowid"));
             if name == "kv" {
-                found.retain(|r| r[0] != OWNER_CHECKS_MARKER.0 && r[0] != OWNER_STATES_MARKER.0);
+                found.retain(|r| !NEW_KEYS.iter().any(|k| r[0] == *k));
             }
             if !found.is_empty() {
                 rows.insert(name.to_owned(), json!(found));
@@ -179,6 +187,14 @@ fn replay_cases<S: Storage>(
             }
             (got, want) => panic!("{name}: {got:?}, want {want}"),
         }
+        if ["verified_after_the_reset", "verified_before_its_epoch"].contains(&name) {
+            // Since version 7 "verified" goes by instance, and this member's
+            // row has none: it isn't kept, and the human hears so.
+            let told = r#"{"ac:v0:b":{"confirmed":[],"unconfirmed":[]}}"#;
+            after["rows"]["members"][0][4] = json!(0);
+            let kv = after["rows"]["kv"].as_array_mut().unwrap();
+            kv.push(json!(["notice/admissions/g", told]));
+        }
         assert_eq!(state(&db, fresh), after, "{name}");
     }
     assert!(ran > 0, "no case was replayed");
@@ -230,7 +246,7 @@ fn any_storage_is_made_and_migrated_the_same() {
 #[test]
 fn the_schema_splits_into_its_statements() {
     let statements: Vec<&str> = schema::statements().collect();
-    assert_eq!(statements.len(), 75);
+    assert_eq!(statements.len(), 76);
     assert!(
         statements
             .iter()
@@ -368,7 +384,7 @@ fn a_version_4_file_gains_the_held_commitments_table_on_open() {
         query(&db, "SELECT group_id, peer, count FROM sas_warnings"),
         vec![vec![json!("g"), json!("p"), json!(1)]]
     );
-    assert_eq!(schema::version(&db).unwrap(), 6);
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
 }
 
 /// A file at version 5 keeps the commitments it holds. None says whether its
@@ -388,13 +404,135 @@ fn a_version_5_file_keeps_its_held_commitments_on_open() {
     })
     .unwrap();
     schema::prepare(&db).unwrap();
-    assert_eq!(schema::version(&db).unwrap(), 6);
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
     let held = db
         .transaction(|tx| sas::held(tx, "g", "p", 3))
         .unwrap()
         .remove(0);
     assert_eq!((held.instance.as_str(), held.at), ("i", 7));
     assert_eq!((held.commitment, held.names), (vec![1, 2], false));
+}
+
+/// A file at version 6 kept "verified" for each identity: opening it decides
+/// for each instance, once.
+#[test]
+fn a_version_6_files_verified_members_are_kept_by_instance() {
+    let of = |id: &str, joined: Value| {
+        let mut i = json!({"instance_id": id, "mailbox_id": format!("mb-{id}")});
+        if !joined.is_null() {
+            i["joined_epoch"] = joined;
+        }
+        i
+    };
+    let rows = [
+        // (identity, verified, verified_epoch, instances)
+        ("me", 0, None, vec![of("1", json!(0)), of("2", json!(4))]),
+        (
+            "both",
+            1,
+            Some(5),
+            vec![of("3", json!(1)), of("4", json!(5))],
+        ),
+        (
+            "later",
+            1,
+            Some(5),
+            vec![of("5", json!(1)), of("6", json!(6))],
+        ),
+        ("no-epoch", 1, None, vec![of("7", json!(0))]),
+        (
+            "unknown",
+            1,
+            Some(5),
+            vec![of("8", Value::Null), of("9", json!("1"))],
+        ),
+        ("never", 0, Some(5), vec![of("a", json!(1))]),
+    ];
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    let old = |table: &str| {
+        db.transaction(|tx| {
+            tx.execute(&format!("DROP TABLE {table}"), &[])?;
+            tx.execute("DELETE FROM kv WHERE key LIKE 'schema/admissions%'", &[])?;
+            tx.execute("PRAGMA user_version = 6", &[])
+        })
+        .unwrap();
+    };
+    old("admissions");
+    db.transaction(|tx| {
+        for (identity, verified, epoch, instances) in &rows {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, verified, verified_epoch, instances) \
+                 VALUES ('g', ?, ?, ?, ?)",
+                &[
+                    SqlValue::Text((*identity).into()),
+                    SqlValue::Integer(*verified),
+                    epoch.map_or(SqlValue::Null, SqlValue::Integer),
+                    SqlValue::Text(json!(instances).to_string()),
+                ],
+            )?;
+        }
+        // One whose instances nobody can read: its group trusts nobody.
+        tx.execute(
+            "INSERT INTO members (group_id, identity, verified, verified_epoch, instances) \
+             VALUES ('h', 'p', 1, 5, '[{}]')",
+            &[],
+        )
+    })
+    .unwrap();
+    let confirmed = || {
+        db.transaction(|tx| admissions::load(tx, "g"))
+            .unwrap()
+            .all()
+            .iter()
+            .filter(|a| a.confirmed)
+            .map(|a| a.instance.instance_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let verified = |group: &str| {
+        db.transaction(|tx| members::of(tx, group))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.verified)
+            .map(|m| m.identity)
+            .collect::<Vec<_>>()
+    };
+    schema::prepare(&db).unwrap();
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
+    assert_eq!(confirmed(), ["3", "4", "5"]);
+    assert_eq!(verified("g"), ["both"]);
+    assert!(verified("h").is_empty());
+    let notice = query(
+        &db,
+        "SELECT key, value FROM kv WHERE key LIKE 'notice/admissions/%'",
+    );
+    assert_eq!(notice.len(), 1);
+    assert_eq!(notice[0][0], "notice/admissions/g");
+    assert_eq!(
+        serde_json::from_str::<Value>(notice[0][1].as_str().unwrap()).unwrap(),
+        json!({
+            "both": {"confirmed": ["3", "4"], "unconfirmed": []},
+            "later": {"confirmed": ["5"], "unconfirmed": ["6"]},
+            "no-epoch": {"confirmed": [], "unconfirmed": ["7"]},
+            "unknown": {"confirmed": [], "unconfirmed": ["8", "9"]},
+        })
+    );
+    // This instance's own identity follows once it is known, and only once.
+    let own = || {
+        db.transaction(|tx| admissions::confirm_own(tx, "me"))
+            .unwrap()
+    };
+    own();
+    assert_eq!(confirmed(), ["1", "2", "3", "4", "5"]);
+    db.transaction(|tx| admissions::mismatch(tx, "g", "both").map(drop))
+        .unwrap();
+    db.transaction(|tx| admissions::mismatch(tx, "g", "me").map(drop))
+        .unwrap();
+    schema::prepare(&db).unwrap();
+    own();
+    assert_eq!(confirmed(), ["5"], "neither is done again");
 }
 
 /// A file from before owner checks were kept to one domain and key may hold a

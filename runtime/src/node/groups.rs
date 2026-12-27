@@ -35,7 +35,7 @@ use crate::pyjson::{self, Json};
 use crate::rules::connections::{self, ConnectionsHost, Instance, Leaf};
 use crate::store::invites::{self, InviteRow};
 use crate::store::outbox::{self, OutboxRow};
-use crate::store::{GroupRow, MemberRow, groups, kv, members, membership, trust};
+use crate::store::{GroupRow, MemberRow, admissions, groups, kv, members, membership, trust};
 
 /// What a core error that would repeat on every try reads as: the message
 /// fails alone (Python's `_transient`).
@@ -540,7 +540,15 @@ impl<T: Transport + 'static, M: Timer + 'static> MemberHost for GroupsHost<'_, '
         group_id: &str,
         members: &[(&str, &str, &Json)],
     ) -> Result<(Vec<String>, Vec<String>), GroupError> {
-        self.stored(|tx| membership::set_members(tx, group_id, members))
+        self.stored(|tx| {
+            let changed = membership::set_members(tx, group_id, members)?;
+            admissions::follow(tx, group_id, &self.mailbox)?;
+            Ok(changed)
+        })
+    }
+
+    fn admissions_after_commit(&self, group_id: &str, summary: &Json) -> Result<(), GroupError> {
+        self.stored(|tx| admissions::after_commit(tx, group_id, &self.mailbox, summary))
     }
 
     fn update_group(&self, group_id: &str, fields: &[(&str, Json)]) -> Result<(), GroupError> {

@@ -173,6 +173,7 @@ name = "group-mode"
 # Membership: leaves, removals, the events they raise, the update cadence;
 # floor control in moderated groups; SAS runs.
 code = [
+    "runtime/src/admissions.rs",
     "runtime/src/floor.rs",
     "runtime/src/forkwatch.rs",
     "runtime/src/groups.rs",
@@ -331,6 +332,7 @@ doc = "docs/discovery.md"
 [[component]]
 name = "group-mode"
 paths = [
+    "runtime/src/admissions.rs",
     "runtime/src/floor.rs",
     "runtime/src/forkwatch.rs",
     "runtime/src/groups.rs",

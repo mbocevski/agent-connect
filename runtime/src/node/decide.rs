@@ -1868,13 +1868,10 @@ mod tests {
         // stays under its rule, as it was.
         let connection = || query(&node, "SELECT * FROM auto_connections");
         let before = connection();
-        assert!(store(&node, |tx| crate::store::membership::set_verified(
-            tx,
-            &group,
-            PEER,
-            true,
-            Some(1)
-        )));
+        write(
+            &node,
+            &format!("UPDATE members SET verified = 1 WHERE identity = '{PEER}'"),
+        );
         assert_eq!(connection(), before);
         let state = decided(&node, &group, |d| (d.trust_state(), d.verified(PEER)));
         assert_eq!(

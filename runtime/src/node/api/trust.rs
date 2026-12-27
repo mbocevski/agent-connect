@@ -671,11 +671,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     })?;
                 } else {
                     let found = t
-                        .stored(|tx| {
-                            crate::store::membership::set_verified(
-                                tx, group_id, identity, false, None,
-                            )
-                        })
+                        .stored(|tx| crate::store::admissions::mismatch(tx, group_id, identity))
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
                         return Err(missing("no such member"));
