@@ -5,7 +5,7 @@ mod common;
 
 use agentconnect_relay::Limits;
 use agentconnect_relay::blocks::{Block, Target};
-use agentconnect_relay::{SqliteStore, Store as _};
+use agentconnect_relay::{SqliteStore, Store as _, WsLimits};
 use axum::http::StatusCode;
 use common::{
     Client, HOST, Harness, auth_frame, call, close_door, envelope, fresh_id, invite_body, knock_as,
@@ -144,6 +144,39 @@ async fn a_blocked_address_gets_429_for_everything() {
     h.client(1).await;
     h.relay.refresh_blocks().await.unwrap();
     assert_eq!(metric(&h, "agentconnect_relay_blocked_prefixes"), 1);
+}
+
+/// A client that keeps its frames coming, so that one is always waiting, is
+/// closed like a quiet one: after the frame being handled, before the next.
+#[tokio::test]
+async fn a_client_that_never_stops_sending_is_closed_too() {
+    for target in [mailbox(1), address("127.0.0.1")] {
+        let ws = WsLimits {
+            frames_per_sec: 1,
+            frame_burst: 1,
+            ..common::test_ws_limits()
+        };
+        let h = Harness::with_ws_limits(ws).await;
+        let mut busy = h.client(1).await;
+        // The burst takes the first ack; each other one waits for a second.
+        for _ in 0..50 {
+            busy.ack(&fresh_id()).await;
+        }
+        let waiting = "agentconnect_relay_frames_rate_limited_total";
+        let limited = async {
+            while metric(&h, waiting) == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(common::GUARD, limited).await.unwrap();
+        block(&h, target, None).await;
+        h.timer.advance(std::time::Duration::from_secs(1));
+        assert_eq!(
+            closed(&mut busy.ws).await,
+            (1013, "rate_limited".to_owned())
+        );
+        assert_eq!(metric(&h, waiting), 1, "no frame after that one");
+    }
 }
 
 /// A block that came between the check and the registration would reach no

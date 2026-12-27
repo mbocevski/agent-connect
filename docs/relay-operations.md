@@ -528,7 +528,7 @@ Take the smallest step that helps:
 | A door draws unwanted knocks | `close-door`. Its owner's daemon may register a new one. |
 | A listing was removed from a directory | `close-door` with the door id from the listing. Without it the door goes on taking knocks until it expires, up to 7 days later. |
 | One mailbox goes on making them | `block mailbox`, with the mailbox id that `close-invite` or `close-door` printed. |
-| Many mailboxes from one network | `block address`, with an end: addresses change hands, and others may share them. |
+| Many mailboxes from one network | `block address`, with an end: addresses change hands, and others may share them. Their invites and doors stay open, so close those or block the mailboxes too. |
 
 - **A mailbox costs nothing.** Someone who is blocked can make another one, so
   a mailbox block stops a client, not a determined person.

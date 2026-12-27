@@ -39,7 +39,7 @@ takes a change in within about a second:
 | Command | Effect |
 |---|---|
 | `block mailbox <id>` | Closes the mailbox's connections and refuses new ones and its signed requests. Its invites and doors answer as closed. |
-| `block address <prefix>` | The same for every client in an address prefix (`192.0.2.7`, `192.0.2.0/24`, `2001:db8::/48`), with HTTP 429 for each request. A prefix wider than /16 (IPv4) or /32 (IPv6) needs `--force`. One that has an address in common with `AC_RELAY_TRUSTED_PROXIES` is refused. |
+| `block address <prefix>` | Closes the connections of every client in an address prefix (`192.0.2.7`, `192.0.2.0/24`, `2001:db8::/48`) and answers each request from it with HTTP 429. Invites and doors made from there stay open: the relay doesn't know which they are. A prefix wider than /16 (IPv4) or /32 (IPv6) needs `--force`. One that has an address in common with `AC_RELAY_TRUSTED_PROXIES` is refused. |
 | `unblock mailbox <id>`, `unblock address <prefix>` | Ends a block, written as in `blocks`. |
 | `blocks` | Lists the blocks with their notes. |
 | `close-invite <id>`, `close-door <id>` | Closes one invite or door for good, whoever made it, and says which mailbox did. |
