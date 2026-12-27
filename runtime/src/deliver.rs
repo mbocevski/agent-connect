@@ -448,8 +448,9 @@ pub trait Workers {
 }
 
 /// What [`start`] keeps between wakes: each group's adapter list when its
-/// rows were last settled (`Engine._settled["inbox", group]`).
-pub type Settled = HashMap<String, Vec<String>>;
+/// rows were last settled (`Engine._settled["inbox", group]`), and its
+/// [`Cursors::generation`] then.
+pub type Settled = HashMap<String, (Vec<String>, u64)>;
 
 fn malformed(what: &str) -> Failure {
     Failure {
@@ -1075,10 +1076,12 @@ pub async fn start(
         if names.is_empty() {
             continue; // held for its adapters, or none registered
         }
-        // Taken by every adapter it still goes to (its list changed):
-        // done. Only when the list changed, not on every wake.
-        if settled.get(group) != Some(&names) {
-            settled.insert(group.clone(), names.clone());
+        // Taken by every adapter it still goes to (its list changed, or the
+        // human released a message they had already): done. Only then, not
+        // on every wake.
+        let now = (names.clone(), host.cursors().generation(group));
+        if settled.get(group) != Some(&now) {
+            settled.insert(group.clone(), now);
             if host.settle(group, &names)? != 0 {
                 acks.extend(host.take_unacked(group, false)?);
                 host.pulse();

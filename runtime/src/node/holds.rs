@@ -24,7 +24,7 @@ use serde_json::Value;
 use super::Node;
 use super::inbound::{Stored, storage};
 use super::tx::InTx;
-use crate::admissions::Instance;
+use crate::admissions::{Admissions, Instance};
 use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -520,8 +520,16 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
     asked: i64,
 ) -> Result<bool, Failure> {
     let host = NodeHolds::new(t);
-    let gone = host.stored(|tx| gone_rows(tx, group_id))?;
-    if !gone.iter().any(|g| g.seq == asked) {
+    let gone = host.stored(|tx| {
+        // The one row first: this runs for every message handed over, and
+        // the whole queue is read only when a device in it is gone.
+        let known = store::admissions::load(tx, group_id)?;
+        if gone_rows(tx, group_id, &known, Some(asked))?.is_empty() {
+            return Ok(Vec::new());
+        }
+        gone_rows(tx, group_id, &known, None)
+    })?;
+    if gone.is_empty() {
         return Ok(false);
     }
     let settings = {
@@ -607,10 +615,19 @@ struct Gone {
     delivery: Json,
 }
 
-fn gone_rows(tx: &dyn Tx, group_id: &str) -> Result<Vec<Gone>, StorageError> {
-    let known = store::admissions::load(tx, group_id)?;
+/// Those of the group's waiting messages, or of the row `only` alone.
+fn gone_rows(
+    tx: &dyn Tx,
+    group_id: &str,
+    known: &Admissions,
+    only: Option<i64>,
+) -> Result<Vec<Gone>, StorageError> {
     let mut gone = Vec::new();
-    for row in inbox::pending(tx, Some(group_id), None, None, 0)? {
+    let after = only.map_or(0, |seq| seq - 1);
+    for row in inbox::pending(tx, Some(group_id), only.map(|_| 1), None, after)? {
+        if only.is_some_and(|seq| row.seq != seq) {
+            continue; // it doesn't wait any more: this is the next one
+        }
         let Some(delivery) = row.delivery else {
             continue;
         };

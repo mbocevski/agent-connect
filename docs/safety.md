@@ -779,6 +779,8 @@ go to your agent.
   that one message, marked as from a sender that isn't verified, and after the
   ones that were behind it. It says nothing about the device's other messages.
   If somebody who isn't verified has joined meanwhile, it waits with the rest.
+  A message you had already approved because of `require_approval` can ask you a
+  second time here, if its device went before your agent got it.
 - **To drop it:** `agentconnect approvals reject <hold_id>`.
 - **If you do nothing,** it is dropped after `approval_ttl_secs`, as every held
   message, with `held_expired`. The time starts when it becomes a held message,

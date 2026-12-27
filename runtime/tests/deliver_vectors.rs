@@ -469,7 +469,7 @@ async fn delivering_asks_what_the_python_asks() {
                 .as_object()
                 .unwrap()
                 .iter()
-                .map(|(g, n)| (g.clone(), Fake::strings(n)))
+                .map(|(g, n)| (g.clone(), (Fake::strings(n), fake.cursors.generation(g))))
                 .collect();
             let running: Vec<(String, String)> = case["running"]
                 .as_array()
@@ -486,7 +486,7 @@ async fn delivering_asks_what_the_python_asks() {
                 .as_object()
                 .unwrap()
                 .iter()
-                .map(|(g, n)| (g.clone(), Fake::strings(n)))
+                .map(|(g, n)| (g.clone(), (Fake::strings(n), fake.cursors.generation(g))))
                 .collect();
             assert_eq!(settled, want_settled, "{case}");
             result

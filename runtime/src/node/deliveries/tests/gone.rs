@@ -352,3 +352,63 @@ async fn the_bytes_held_for_devices_that_are_gone_are_limited() {
     assert_eq!(events(&node, "message_held").len(), 2);
     assert_eq!(state(&node, "m-2"), "dropped");
 }
+
+/// A message whose device is there is checked by itself: the rest of the
+/// queue isn't read for it, however long it is. A row that can't be read
+/// shows that.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_of_a_device_that_is_there_is_checked_alone() {
+    let (_dir, node, group, _timer) = verified_group();
+    let stays = device(PEER, STAYS);
+    waits(&node, &group, &stays, "m-1", "{}");
+    waits(&node, &group, &device(PEER, "mb-gone"), "m-2", "{}");
+    let checked = |msg_id: &str| {
+        let seq = number(
+            &node,
+            &format!("SELECT seq FROM inbox WHERE msg_id = '{msg_id}'"),
+        );
+        node.transact(None, |t| crate::node::holds::hold_gone(t, &group, seq))
+    };
+    let unread = "UPDATE inbox SET delivery = ? WHERE msg_id = 'm-2'";
+    let kept = query(&node, "SELECT delivery FROM inbox WHERE msg_id = 'm-2'").remove(0);
+    write(&node, unread, &[text("not json")]);
+    assert!(!checked("m-1").unwrap());
+    write(&node, unread, &kept);
+    assert!(checked("m-2").unwrap());
+    assert!(!checked("m-2").unwrap(), "it doesn't wait any more");
+    assert_eq!(state(&node, "m-1"), "pending");
+}
+
+/// One adapter has the message in hand when another finds that its device
+/// is gone. The first one's answer counts, and a release doesn't hand the
+/// message to it again.
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapter_that_had_the_message_in_hand_gets_it_once() {
+    let (_dir, node, group, _timer) = verified_group();
+    let gone = device(PEER, "mb-gone");
+    crate::node::test_support::let_in(&node, &group, &gone, true);
+    waits(&node, &group, &gone, "m-1", "{}");
+    waits(&node, &group, &gone, "m-2", "{}");
+    let (a, b) = (Recorder::new("a", Mode::Ack), Recorder::new("b", Mode::Ack));
+    a.go.send_replace(false);
+    b.go.send_replace(false);
+    start(&node, &[&a, &b], &["a", "b"]);
+    settle().await;
+    remove(&node, &group, &gone);
+    b.go.send_replace(true);
+    settle().await;
+    assert_eq!(state(&node, "m-1"), "held");
+    a.go.send_replace(true);
+    settle().await;
+    let held = events(&node, "message_held");
+    assert_eq!(held.len(), 2);
+    for h in &held {
+        approve(&node, h["hold_id"].as_str().unwrap());
+    }
+    wake(&node).await;
+    assert_eq!(a.msg_ids(), ["m-1", "m-2"]);
+    assert_eq!(b.msg_ids(), ["m-1", "m-2"]);
+    for id in ["m-1", "m-2"] {
+        assert_eq!(state(&node, id), "done");
+    }
+}

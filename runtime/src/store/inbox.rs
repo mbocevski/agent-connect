@@ -371,7 +371,9 @@ pub fn purge_settled(tx: &mut dyn Tx, before: i64, keep: &[String]) -> Result<i6
 }
 
 /// `adapter` took row `seq`. Once every adapter of `targets` has, the row
-/// is done; `true` then. A row no longer pending is left as it is.
+/// is done; `true` then. One that became a held message while `adapter` had
+/// it only notes that, so that a release doesn't hand it over again. Any
+/// other row that isn't pending is left as it is.
 ///
 /// # Errors
 ///
@@ -383,14 +385,15 @@ pub fn mark_delivered(
     targets: &[&str],
 ) -> Result<bool, StorageError> {
     super::savepoint(tx, |tx| {
-        if row_state(tx, seq)?.as_deref() != Some("pending") {
+        let state = row_state(tx, seq)?;
+        if !matches!(state.as_deref(), Some("pending" | "held")) {
             return Ok(false);
         }
         tx.execute(
             "INSERT OR IGNORE INTO inbox_acks (inbox_seq, adapter) VALUES (?, ?)",
             &[SqlValue::Integer(seq), t(adapter)],
         )?;
-        if missing_acks(tx, seq, targets)? {
+        if state.as_deref() == Some("held") || missing_acks(tx, seq, targets)? {
             return Ok(false);
         }
         set_state(tx, seq, "done")?;
