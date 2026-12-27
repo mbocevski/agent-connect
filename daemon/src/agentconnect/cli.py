@@ -3348,6 +3348,11 @@ def trust_revoke(  # noqa: PLR0913, PLR0917 - one option per setting
             return
         if out["status"] == "abandoned":
             typer.echo(f"No longer ending {out['identity']}: it stays in the group.")
+            if out.get("may_still_land"):
+                typer.echo(
+                    "The relay refused its removal, but that may still take effect. "
+                    "`agentconnect events` reports `change_landed` if it does."
+                )
             return
         typer.echo(f"Ending the connection with {out['identity']}: it is removed next.")
         if out.get("introduced"):

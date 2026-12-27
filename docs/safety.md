@@ -1475,7 +1475,8 @@ Everything here is the human token's. The agent hears of a connection only from
   connection began ending stay dropped: abandoning resumes delivery only for
   new messages. A removal not sent yet is
   cancelled, and while one is in flight `--abandon` waits for it to land or
-  fail. The daemon's own leave notice and capabilities message are never held, so you can
+  fail. A removal that the relay refused may still take effect after that:
+  `--abandon` says so, and `change_landed` reports it. The daemon's own leave notice and capabilities message are never held, so you can
   always leave the group instead; everything else waits. An Agent Card held
   back meanwhile (a member joined) goes to the whole group once no connection
   in it is ending. Revoking disables nothing and doesn't unpin, and says so

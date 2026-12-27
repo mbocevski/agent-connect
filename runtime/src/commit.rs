@@ -185,7 +185,7 @@ pub enum Room {
     /// The refused commit makes this very change: its envelope, and an Add's
     /// Welcome. It is sent again as it was.
     Same(Json, Option<Json>),
-    /// Not in this epoch.
+    /// Not in this epoch, or the row was dropped meanwhile.
     Full,
 }
 
@@ -252,6 +252,25 @@ pub trait CommitHost: Sync {
 
     /// A new random message id.
     fn new_msg_id(&self) -> String;
+
+    /// [`CommitHost::build`] for row `seq`, and store what `payload` makes of
+    /// the commit. The runtime does both in one step with a look at a
+    /// removal's row: one that was taken back meanwhile isn't built.
+    ///
+    /// # Errors
+    ///
+    /// The build's, or the store's as a [`NotBuilt::Retry`].
+    fn build_row(
+        &self,
+        seq: i64,
+        group_id: &str,
+        intent: &Json,
+        payload: &mut dyn FnMut(Built) -> Json,
+    ) -> Result<(), NotBuilt> {
+        let out = self.build(group_id, intent)?;
+        self.store_payload(seq, &payload(out))
+            .map_err(NotBuilt::Retry)
+    }
 
     // -- the store ---------------------------------------------------------
 
@@ -1062,8 +1081,35 @@ fn build_commit<H: CommitHost + ?Sized>(
     payload: &mut Json,
 ) -> Result<Option<&'static str>, Stop> {
     let intent = payload.get("intent").cloned().unwrap_or(Json::Null);
-    let out = match host.build(&group.group_id, &intent) {
-        Ok(out) => out,
+    let mut stored = |out: Built| {
+        let env = Json::Object(vec![
+            ("v".into(), Json::Number(0.into())),
+            ("kind".into(), Json::String("commit".into())),
+            ("group_id".into(), Json::String(group.group_id.clone())),
+            ("epoch".into(), Json::Number(out.epoch.into())),
+            ("msg_id".into(), Json::String(out.msg_id)),
+            ("sender".into(), Json::String(host.mailbox().into())),
+            ("routing".into(), out.routing),
+            (
+                "ct".into(),
+                Json::String(agentconnect_core::encoding::b64(&out.commit)),
+            ),
+        ]);
+        set(payload, "env", env);
+        if kind(&intent) == "update" {
+            set(payload, UNSENT, Json::Bool(true));
+        }
+        if let Some(welcome) = out.welcome {
+            set(
+                payload,
+                "welcome",
+                Json::String(agentconnect_core::encoding::b64(&welcome)),
+            );
+        }
+        payload.clone()
+    };
+    match host.build_row(row.seq, &group.group_id, &intent, &mut stored) {
+        Ok(()) => Ok(None),
         Err(why) => {
             let code = match why {
                 // Not now: postponed, nothing failed.
@@ -1097,35 +1143,9 @@ fn build_commit<H: CommitHost + ?Sized>(
                 _ => "not_built",
             };
             fail_intent(host, &intent, why)?;
-            return Ok(Some(code));
+            Ok(Some(code))
         }
-    };
-    let env = Json::Object(vec![
-        ("v".into(), Json::Number(0.into())),
-        ("kind".into(), Json::String("commit".into())),
-        ("group_id".into(), Json::String(group.group_id.clone())),
-        ("epoch".into(), Json::Number(out.epoch.into())),
-        ("msg_id".into(), Json::String(out.msg_id)),
-        ("sender".into(), Json::String(host.mailbox().into())),
-        ("routing".into(), out.routing),
-        (
-            "ct".into(),
-            Json::String(agentconnect_core::encoding::b64(&out.commit)),
-        ),
-    ]);
-    set(payload, "env", env);
-    if kind(&intent) == "update" {
-        set(payload, UNSENT, Json::Bool(true));
     }
-    if let Some(welcome) = out.welcome {
-        set(
-            payload,
-            "welcome",
-            Json::String(agentconnect_core::encoding::b64(&welcome)),
-        );
-    }
-    host.store_payload(row.seq, payload)?;
-    Ok(None)
 }
 
 /// After an Add is confirmed: send the Welcome, then consume the invite's

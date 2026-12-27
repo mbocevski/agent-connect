@@ -364,6 +364,11 @@ impl RevokeHost for Replay {
             .collect())
     }
 
+    /// The Python runtime didn't ask.
+    fn removal_may_land(&self, _: &dyn Tx, _: &str, _: &str) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     fn queued_removals(
         &self,
         _: &dyn Tx,

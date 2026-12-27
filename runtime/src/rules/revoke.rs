@@ -74,6 +74,19 @@ pub trait RevokeHost: ConnectionsHost {
         identity: &str,
     ) -> Result<Vec<QueuedRemoval>, StorageError>;
 
+    /// Whether the relay refused a removal of `identity` from `group_id` whose
+    /// commit may land after all.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn removal_may_land(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<bool, StorageError>;
+
     /// The outbox row `seq` fails: it won't be sent.
     ///
     /// # Errors
@@ -247,22 +260,28 @@ pub fn revoke(
             let msg = "a removal is in flight: wait for it to land or fail, then abandon";
             return Err(ApiError::new(409, "removal_in_flight", msg).into());
         }
-        let events = in_tx(h, |tx| {
+        let (events, may_land) = in_tx(h, |tx| {
             // Not built yet: it mustn't land after the human gave up.
             for r in &queued {
                 h.fail_outbox(tx, r.seq)?;
             }
             store::clear_ending(tx, group_id, &chosen)?;
-            connections::connection_ended(h, tx, group_id, &chosen, "human")
+            let events = connections::connection_ended(h, tx, group_id, &chosen, "human")?;
+            Ok((events, h.removal_may_land(tx, group_id, &chosen)?))
         })?;
         h.notify_soon(events);
         let still = in_tx(h, |tx| still_matching(h, tx, &connection))?;
-        return Ok(object(vec![
+        let mut answer = vec![
             ("group_id", text(group_id)),
             ("identity", text(&chosen)),
             ("status", text("abandoned")),
             ("rules_still_matching", names(still)),
-        ]));
+        ];
+        if may_land {
+            // Not refused for it: in a quiet group nothing may ever settle it.
+            answer.push(("may_still_land", Json::Bool(true)));
+        }
+        return Ok(object(answer));
     }
     h.transaction(&mut |tx| {
         connections::end_now(h, tx, &connection, "revoked", all_instances)?;

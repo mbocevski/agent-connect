@@ -2703,6 +2703,7 @@ There is no group-wide short code: each pair of members compares its own with `a
   "identity": str,
   "status": str,
   "rules_still_matching": [str],
+  "may_still_land"?: bool,
   "introduced"?: [{
     "group_id": str,
     "identity": str,
