@@ -1781,6 +1781,10 @@ impl Joining<'_> {
                 if ctx.meta.name != expected.group_name || ctx.meta.purpose != expected.purpose {
                     return Err(Error::MetaMismatch);
                 }
+                // SPEC §6.3. A later one couldn't be named in a message.
+                if epoch > crate::encoding::MAX_SAFE_INTEGER {
+                    return Err(Error::InvalidGroupContext("epoch out of range"));
+                }
             }
             // Its own checks come once the sender is known.
             Self::Resync(_) => {}

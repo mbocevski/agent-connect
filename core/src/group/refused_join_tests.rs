@@ -831,3 +831,75 @@ fn a_refused_welcome_must_be_refused_the_same_way_again() {
     assert_eq!(again(Error::Duplicate), cant);
     assert_eq!(refused_again(Ok(()), why), cant);
 }
+
+/// `group` as if it had started in `epoch`, reloaded.
+fn at_epoch(c: &Client<MemoryStore>, group: &Group, epoch: u64) -> Group {
+    use openmls::prelude::GroupContext;
+    use openmls_traits::storage::StorageProvider as _;
+
+    let (id, storage) = (group.mls.group_id(), c.provider.storage());
+    let context: GroupContext = storage.group_context(id).unwrap().unwrap();
+    let mut json = serde_json::to_value(&context).unwrap();
+    assert_eq!(json["epoch"], group.epoch());
+    json["epoch"] = epoch.into();
+    let context: GroupContext = serde_json::from_value(json).unwrap();
+    storage.write_context(id, &context).unwrap();
+    let group = c.load_group(id.as_slice()).unwrap().unwrap();
+    assert_eq!(group.epoch(), epoch);
+    group
+}
+
+/// An invite's Welcome in an epoch beyond the protocol's integers (SPEC §6.3)
+/// is refused, and nothing but its KeyPackage is gone. Regression: a member
+/// joined in the last epoch there is, and its next commit panicked, or started
+/// at 0 again.
+#[test]
+fn a_welcome_past_the_last_epoch_is_refused() {
+    let last = crate::encoding::MAX_SAFE_INTEGER;
+    let past = Error::InvalidGroupContext("epoch out of range");
+    for epoch in [last, last + 1, u64::MAX] {
+        let mut w = world();
+        let d = Client::new(
+            SqliteStore::open(&w.dir.path().join("d.db"), &w.db_key).unwrap(),
+            Rng::for_test("refused-d-client"),
+            instance("d", &w.clock),
+            w.clock.clone(),
+        )
+        .unwrap();
+        w.ga = at_epoch(&w.a, &w.ga, epoch - 1);
+        let new = invite(&w.a, &mut w.ga, &d);
+        let kept = |c: &Client<SqliteStore>| {
+            let mut kept = rows(c);
+            kept.retain(|(table, _)| table != "openmls_key_packages");
+            kept
+        };
+        let before = kept(&d);
+        let joined = d.join_from_wrapped_welcome(new.invite.secret(), &new.meta, &new.wrapped);
+        if epoch == last {
+            assert_eq!(joined.unwrap().epoch(), last);
+        } else {
+            assert_eq!(joined.unwrap_err(), past, "{epoch}");
+            assert_eq!(kept(&d), before, "{epoch}");
+        }
+
+        // B has the group on record: it rejoins, or meets it by a plain accept.
+        for rejoins in [true, false] {
+            w.ga = at_epoch(&w.a, &w.ga, epoch - 1);
+            let again = invite(&w.a, &mut w.ga, &w.b);
+            let rejoin = rejoins.then(|| w.rejoin());
+            let joined = w.join(&again, rejoin.as_ref(), &[]);
+            if epoch == last && rejoins {
+                assert_eq!(joined.unwrap().epoch(), last);
+                break;
+            }
+            let want = if rejoins { &past } else { &Error::GroupIdInUse };
+            assert_eq!(&joined.unwrap_err(), want, "{epoch}");
+            assert_eq!(w.b.refused_joins().unwrap().len(), 0, "{epoch}: no leave");
+            w.untouched();
+            // Out again for the next round, from an epoch that has a next one.
+            w.ga = at_epoch(&w.a, &w.ga, 1);
+            let out = w.ga.remove(&w.a, w.b.instance().identity()).unwrap();
+            w.ga.confirm_pending_commit(&w.a, &out.msg_id).unwrap();
+        }
+    }
+}
