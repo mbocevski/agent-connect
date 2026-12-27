@@ -194,7 +194,8 @@ the same instance, with a Welcome to it.
     before the re-sync, even in a group without a freshness policy (default
     `k = 2`, or ADR-009's anchored form). Until then the instance holds
     every outgoing message. R alone can't produce beacons from identities
-    other than its own.
+    other than its own. [ADR-014](014-resync-request.md#changes-to-adr-013)
+    narrows this to the instances the re-synced one knew.
 
     A group with fewer than `k + 1` identities (every 1:1, with `k = 2`)
     can never collect beacons from `k` others. There, (a) is met through

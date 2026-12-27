@@ -4309,3 +4309,188 @@ fn resync_seal_vectors() {
     .collect();
     check_or_write(name, &out);
 }
+
+/// `resync-commit.json` (ADR-014, SPEC §9.6): the `authenticated_data` of the
+/// commit that answers a request, and the Welcome sealed to the leaf that the
+/// commit removed. HPKE encapsulation isn't seeded, so the check opens the
+/// stored Welcome and recomputes the rest.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn resync_commit_vectors() {
+    use crate::group::{open_welcome, seal_welcome, split_welcome, welcome_info};
+    use crate::mls::{parse_resync_aad, resync_aad};
+    use crate::resync::seal::{ResyncKey, open_from_commit, seal_for_commit};
+    use crate::resync::tests::key_package;
+    use crate::resync::{
+        KEY_PACKAGE_SECS_AFTER, MAX_LEAVES, MAX_REQUEST_SECS, RequestFields, ResyncRequest,
+    };
+
+    let name = "resync-commit.json";
+    let (seed, rng) = vector_rng(name);
+    let clock = FakeClock::default();
+    let now = crate::clock::Clock::unix_millis(&clock) / 1000;
+    let identity = Identity::from_secret_bytes(&rng.array().unwrap());
+    let asking = identity.create_instance(&rng, &clock).unwrap();
+    let hash = || -> [u8; 32] { rng.array().unwrap() };
+    let (group_id, other_group): ([u8; 16], [u8; 16]) =
+        (rng.array().unwrap(), rng.array().unwrap());
+    let kp_end = now + MAX_REQUEST_SECS + KEY_PACKAGE_SECS_AFTER;
+    let request = |leaves: usize| {
+        let fields = RequestFields {
+            group_id,
+            epoch: 1000,
+            last_sent: 5,
+            leaves: (0..leaves).map(|_| hash()).collect(),
+            key_package: key_package(&asking, &rng, kp_end).0,
+            issued_at: now,
+            lifetime_secs: MAX_REQUEST_SECS,
+        };
+        ResyncRequest::sign(&asking, fields).unwrap()
+    };
+    let (small, large) = (request(3), request(MAX_LEAVES));
+    let json_of = |r: &ResyncRequest| String::from_utf8(r.to_json()).unwrap();
+
+    let (epoch, commit_key) = (1007, hash());
+    let key = ResyncKey::new(&commit_key);
+    let commits: Vec<(&str, &ResyncRequest, Vec<u8>)> = [("8 KiB", &small), ("24 KiB", &large)]
+        .into_iter()
+        .map(|(case, r)| {
+            let sealed = seal_for_commit(&rng, &group_id, epoch, &key, r).unwrap();
+            let aad = resync_aad(&sealed).unwrap();
+            let read = parse_resync_aad(&aad).unwrap().unwrap();
+            assert_eq!(
+                open_from_commit(&group_id, epoch, &key, &read).as_ref(),
+                Ok(r)
+            );
+            (case, r, aad)
+        })
+        .collect();
+    let aad = &commits[0].2;
+    let mut long_length = aad[..2].to_vec();
+    long_length.extend([0x80, 0]);
+    long_length.extend([aad[2] & 0x3f, aad[3]]);
+    long_length.extend(&aad[4..]);
+    let aad_invalid: Vec<Value> = [
+        ("a byte after it", [aad.as_slice(), &[0]].concat()),
+        ("a byte too few", aad[..aad.len() - 1].to_vec()),
+        ("two of them", [aad.as_slice(), aad].concat()),
+        ("a length in more bytes than it needs", long_length),
+        ("no length", aad[..2].to_vec()),
+    ]
+    .into_iter()
+    .map(|(case, aad)| {
+        let e = parse_resync_aad(&aad).expect_err(case);
+        assert_eq!(e, Error::Unauthorized("authenticated_data"), "{case}");
+        json!({"name": case, "authenticated_data": b64(&aad)})
+    })
+    .collect();
+
+    let (ikm, other_ikm) = (hash(), hash());
+    let leaf = |ikm| crate::knock::Door::derive(group_id, ikm, now).unwrap();
+    let (to, other) = (leaf(&ikm), leaf(&other_ikm));
+    let welcome = b"welcome bytes";
+    let info = welcome_info(&group_id, &small);
+    let wrapped = if regenerating() {
+        seal_welcome(to.public_key(), &info, welcome).unwrap()
+    } else {
+        let stored = std::fs::read_to_string(path(name)).unwrap();
+        let stored: Value = serde_json::from_str(&stored).unwrap();
+        crate::encoding::b64_decode(stored["welcome"]["ct"].as_str().unwrap(), "ct").unwrap()
+    };
+    let open = |leaf: &crate::knock::Door, info: &[u8], ct: &[u8]| {
+        open_welcome(leaf.private_for_vectors(), info, &split_welcome(ct)?)
+    };
+    assert_eq!(open(&to, &info, &wrapped).unwrap().as_slice(), welcome);
+    let changed = |at: usize| {
+        let mut ct = wrapped.clone();
+        ct[at] ^= 1;
+        ct
+    };
+    let short = wrapped[..100].to_vec();
+    let last = wrapped.len() - 1;
+    let welcome_invalid: Vec<Value> = [
+        (
+            "another leaf",
+            &other,
+            &other_ikm,
+            group_id,
+            &small,
+            wrapped.clone(),
+        ),
+        (
+            "another group",
+            &to,
+            &ikm,
+            other_group,
+            &small,
+            wrapped.clone(),
+        ),
+        (
+            "another request",
+            &to,
+            &ikm,
+            group_id,
+            &large,
+            wrapped.clone(),
+        ),
+        (
+            "a changed kem output",
+            &to,
+            &ikm,
+            group_id,
+            &small,
+            changed(0),
+        ),
+        (
+            "a changed ciphertext",
+            &to,
+            &ikm,
+            group_id,
+            &small,
+            changed(last),
+        ),
+        (
+            "shorter than a kem output",
+            &to,
+            &ikm,
+            group_id,
+            &small,
+            short,
+        ),
+    ]
+    .into_iter()
+    .map(|(case, leaf, ikm, group, r, ct)| {
+        let e = open(leaf, &welcome_info(&group, r), &ct).expect_err(case);
+        json!({
+            "name": case,
+            "leaf_ikm": hex(ikm),
+            "group_id": b64(&group),
+            "request_digest": b64(&r.digest()),
+            "ct": b64(&ct),
+            "error": e.to_string(),
+        })
+    })
+    .collect();
+
+    let mut out = header(
+        "ADR-014, SPEC 9.6: the commit that answers a ResyncRequest and its Welcome. `commits`: `authenticated_data` is one MLS Extension of type 0xF0A5 whose data is the request, sealed under `key` for the commit's `epoch`. `authenticated_data_invalid` are refused for their form. `welcome`: `ct` = enc(1120) || HPKE.Seal(leaf key, info = 'agentconnect/v0/resync-welcome' || group_id || SHA-256(request), aad = '', welcome) in the v0 suite (KEM MLKEM768-X25519, HKDF-SHA256, AES-128-GCM); the leaf's key pair is DeriveKeyPair(leaf_ikm), and `ct` is an input, as HPKE encapsulation isn't seeded. It answers the first of `commits`. `invalid` ones don't open.",
+        &seed,
+    );
+    out["group_id"] = json!(b64(&group_id));
+    out["epoch"] = json!(epoch);
+    out["key"] = json!(b64(&commit_key));
+    out["commits"] = commits
+        .iter()
+        .map(|(case, r, aad)| json!({"name": case, "request": json_of(r), "authenticated_data": b64(aad)}))
+        .collect();
+    out["authenticated_data_invalid"] = json!(aad_invalid);
+    out["welcome"] = json!({
+        "leaf_ikm": hex(&ikm),
+        "leaf_public_key": b64(to.public_key()),
+        "info": hex(&info),
+        "welcome": hex(welcome),
+        "ct": b64(&wrapped),
+        "invalid": welcome_invalid,
+    });
+    check_or_write(name, &out);
+}

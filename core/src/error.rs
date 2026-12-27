@@ -80,6 +80,10 @@ pub enum Error {
     /// A local operation that the group policy doesn't allow this instance.
     #[error("not permitted: {0}")]
     NotPermitted(&'static str),
+    /// These identities have a member whose leaf doesn't list `ac_resync`, so
+    /// the group can't let this instance back in (SPEC §9.6).
+    #[error("members that can't take a re-sync: {}", .0.join(", "))]
+    ResyncUnsupported(Vec<String>),
     /// A commit is already pending relay confirmation (SPEC §8.3).
     #[error("a commit is already pending")]
     CommitPending,
@@ -394,7 +398,7 @@ impl Error {
             Self::Replayed => K::Replay,
             Self::LedgerFull => K::Busy,
             Self::Unauthorized(_) => K::Unauthorized,
-            Self::NotPermitted(_) => K::NotPermitted,
+            Self::NotPermitted(_) | Self::ResyncUnsupported(_) => K::NotPermitted,
             Self::CommitPending => K::CommitPending,
             Self::NothingToCommit => K::NothingToCommit,
             Self::Duplicate => K::Duplicate,
@@ -428,6 +432,7 @@ mod tests {
         for (e, k) in [
             (Error::Unauthorized("x"), K::Unauthorized),
             (Error::NotPermitted("x"), K::NotPermitted),
+            (Error::ResyncUnsupported(vec!["x".into()]), K::NotPermitted),
             (Error::CommitPending, K::CommitPending),
             (Error::NotMember, K::Other),
             (Error::NothingToCommit, K::NothingToCommit),

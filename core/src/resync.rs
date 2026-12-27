@@ -12,6 +12,7 @@
 
 pub(crate) mod keys;
 pub mod seal;
+pub(crate) mod standing;
 
 use std::fmt;
 

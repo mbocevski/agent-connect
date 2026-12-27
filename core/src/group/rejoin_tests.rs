@@ -552,7 +552,7 @@ fn a_rejoin_leaves_no_resync_key_of_the_state_it_replaced() {
         let first = |w: &World| keys::first(w.b.store(), &w.gid).unwrap();
         let epochs = |w: &World| Vec::from_iter(keys::epochs(w.b.store(), &w.gid).unwrap());
         let old = ResyncKey::new(&w.b.rng().array().unwrap());
-        keys::enter(w.b.store(), &w.gid, w.stale, &old).unwrap();
+        keys::enter(w.b.store(), &w.gid, w.stale, &old, None).unwrap();
         assert_eq!((first(&w), epochs(&w)), (Some(w.stale), vec![w.stale]));
         w.b.keep_epoch_keys_for_testing(keeps);
         let back = invite(&w.a, &mut w.ga, &w.b, "g");

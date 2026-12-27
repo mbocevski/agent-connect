@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use openmls::prelude::{Extension, Extensions, LeafNodeParameters, UnknownExtension};
+use sha2::{Digest as _, Sha256};
 
 use super::*;
 use crate::clock::FakeClock;
@@ -771,6 +772,133 @@ fn receivers_reject_a_real_add_with_a_short_hpke_key() {
     let evil = key_package_with_short_leaf_key(&d, &inv);
     let bytes = raw_commit!(gs[0], cs[0], |b| b.propose_adds([evil]));
     all_reject(&cs, &mut gs, 0, &bytes, &Error::HpkeKeyLength);
+}
+
+/// A stored ratchet tree, as the JSON it is kept in.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+struct StoredTree(serde_json::Value);
+impl openmls_traits::storage::Entity<{ openmls_traits::storage::CURRENT_VERSION }> for StoredTree {}
+impl openmls_traits::storage::traits::TreeSync<{ openmls_traits::storage::CURRENT_VERSION }>
+    for StoredTree
+{
+}
+
+impl StoredTree {
+    /// The last object in it with all these fields.
+    fn node(&mut self, fields: &[&str]) -> &mut serde_json::Value {
+        fn find<'a>(
+            at: &'a mut serde_json::Value,
+            fields: &[&str],
+        ) -> Option<&'a mut serde_json::Value> {
+            use serde_json::Value;
+            if fields.iter().all(|f| at.get(f).is_some()) {
+                return Some(at);
+            }
+            match at {
+                Value::Object(all) => all.values_mut().find_map(|v| find(v, fields)),
+                Value::Array(all) => all.iter_mut().rev().find_map(|v| find(v, fields)),
+                _ => None,
+            }
+        }
+        find(&mut self.0, fields).unwrap()
+    }
+}
+
+/// The list of bytes in the JSON of a key or a hash.
+fn stored_bytes(at: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
+    if at.is_object() {
+        return stored_bytes(at.as_object_mut().unwrap().values_mut().next().unwrap());
+    }
+    at.as_array_mut().unwrap()
+}
+
+/// Changes the stored tree of a member, which goes on with that.
+fn change_tree(c: &C, g: &mut Group, change: impl FnOnce(&mut StoredTree)) {
+    use openmls_traits::storage::StorageProvider as _;
+    let id = g.mls.group_id().clone();
+    let storage = c.provider.storage();
+    let mut tree: StoredTree = storage.tree(&id).unwrap().unwrap();
+    change(&mut tree);
+    storage.write_tree(&id, &tree).unwrap();
+    *g = c.load_group(id.as_slice()).unwrap().unwrap();
+}
+
+/// The check of a commit looks at the whole tree it leads to, not only at what
+/// it brings: each kind of key with another length is refused, wherever it
+/// came from. Both members have it in their tree, so only this check is left.
+#[test]
+fn receivers_check_every_key_of_the_tree_a_commit_leads_to() {
+    use openmls::prelude::tls_codec::VLBytes;
+    let vl = |bytes: &[u8]| {
+        VLBytes::new(bytes.to_vec())
+            .tls_serialize_detached()
+            .unwrap()
+    };
+    let signature = Error::CredentialMismatch("leaf signature key length");
+    for (node, field, refused) in [
+        (
+            "leaf_node_source",
+            "encryption_key",
+            Some(Error::HpkeKeyLength),
+        ),
+        ("leaf_node_source", "signature_key", Some(signature)),
+        (
+            "unmerged_leaves",
+            "encryption_key",
+            Some(Error::HpkeKeyLength),
+        ),
+        ("unmerged_leaves", "encryption_key", None),
+    ] {
+        // Two leaves and their parent.
+        let (mut cs, mut gs) = trio();
+        let gone = cs.pop().unwrap().instance().identity().to_owned();
+        gs.pop();
+        for step in 0..2 {
+            let out = match step {
+                0 => gs[0].remove(&cs[0], &gone),
+                _ => gs[0].update(&cs[0]),
+            };
+            let out = out.unwrap();
+            gs[0].confirm_pending_commit(&cs[0], &out.msg_id).unwrap();
+            gs[1].process(&cs[1], &out.commit).unwrap();
+        }
+        for (c, g) in cs.iter().zip(&mut gs) {
+            let mut parent = Vec::new();
+            change_tree(c, g, |t| {
+                if refused.is_some() {
+                    stored_bytes(&mut t.node(&[node, field])[field]).pop();
+                }
+                let key = stored_bytes(&mut t.node(&["unmerged_leaves"])["encryption_key"]);
+                parent = serde_json::from_value(key.clone().into()).unwrap();
+            });
+            // The committer's leaf has the hash of the parent, which covers the
+            // other leaf too (RFC 9420 §7.8, §7.9). OpenMLS wants it to fit.
+            let other = g.mls.public_group().leaf(LeafNodeIndex::new(1));
+            let other = other.unwrap().tls_serialize_detached().unwrap();
+            let other = Sha256::digest([&[1, 0, 0, 0, 1, 1][..], &other].concat());
+            let hash = Sha256::digest([vl(&parent), vl(&[]), vl(&other)].concat());
+            let hash: Vec<_> = hash.iter().map(|b| (*b).into()).collect();
+            change_tree(c, g, |t| {
+                let held = stored_bytes(&mut t.node(&["Commit"])["Commit"]);
+                assert_eq!(*held == hash, refused.is_none());
+                *held = hash;
+            });
+        }
+        // A commit without a path, which leaves every key as it is.
+        let e = client(96, &Arc::new(FakeClock::default()));
+        let hour = Duration::from_secs(3600);
+        let inv = Invite::create(e.rng(), e.clock(), "r.example", hour).unwrap();
+        let request = e.create_join_request(inv.secret(), "e").unwrap();
+        let verified = cs[0].verify_join_request(&request, &inv, &request.mailbox_id);
+        let good = verified.unwrap().key_package;
+        let bytes = raw_commit!(gs[0], cs[0], |b| b.propose_adds([good]));
+        if let Some(refused) = refused {
+            all_reject(&cs, &mut gs, 0, &bytes, &refused);
+        } else {
+            gs[1].process(&cs[1], &bytes).unwrap();
+        }
+    }
 }
 
 /// Review F10: the joiner's HPKE length check runs on a real Welcome. A

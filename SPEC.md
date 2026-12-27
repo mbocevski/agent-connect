@@ -212,8 +212,10 @@ will move to IANA-assigned values if the protocol is standardised.
 | `ac_instance_cert` | `0xF0A3` | LeafNode | §3.3 |
 | `ac_succession_votes` | `0xF0A4` | A succession commit's `authenticated_data`, as one MLS `Extension` | JCS JSON, §9.2 |
 | `ac_sealed_votes` | `0xF0A6` | The same, in its place | Sealed JCS JSON, §9.2 |
+| `ac_resync` | `0xF0A5` | A re-sync commit's `authenticated_data`, as one MLS `Extension` | A sealed request, §9.6 |
 
-`0xF0A5` is reserved.
+An instance lists `ac_resync` in its leaves' `capabilities` if it can check a
+re-sync commit. No version does yet.
 
 **Listed extensions.** Every LeafNode in a KeyPackage or in the path of an Update
 (§3.1) MUST list `ac_sealed_votes` in its `capabilities` if its instance can open
@@ -318,6 +320,7 @@ Other labels:
 | `agentconnect/v0/resync-key` | Prefix of the AAD of a re-sync request's key, sealed for one epoch (§9.6) |
 | `agentconnect/v0/resync-body` | Prefix of the AAD of a sealed re-sync request (§9.6) |
 | `agentconnect/v0/resync-commit` | Prefix of the AAD of the re-sync request in the commit that answers it (§9.6) |
+| `agentconnect/v0/resync-welcome` ‖ group_id ‖ SHA-256(request) | HPKE `info` of the Welcome that answers a re-sync request (§9.6) |
 | `agentconnect/v0/identity-export` | AAD of an identity export, which provisions a replica (§9.4) |
 
 Every signature by an identity key `IK` is an instance certificate (§3.3),
@@ -2303,6 +2306,7 @@ and SHOULD leave the group if the honest members can't converge.
 | Update (own leaf) | The instance itself |
 | Add another instance of an existing identity | Any instance of that identity (multi-replica), whatever `invite` says |
 | Remove other instances of one's own identity | Any instance of that identity |
+| Re-sync: replace the leaf of an instance that asks for it | Any other instance in the group, with the instance's signed request (§9.6). The other rows for the Remove and the Add don't apply. |
 
 Notes on the table:
 
@@ -2313,7 +2317,8 @@ Notes on the table:
   `admins`); a Remove for every instance of `old_owner`; no other proposal;
   and the votes, as the JCS of `{"votes": [SuccessionVote, …]}`, in the
   commit's `authenticated_data`. That `authenticated_data` is exactly one MLS
-  `Extension` (RFC 9420 §13), in one of two forms ("Sealed votes" below). Every
+  `Extension` (RFC 9420 §13), in one of two forms ("Sealed votes" below). A
+  re-sync commit's has the request that it answers (§9.6). Every
   other commit's `authenticated_data` is empty, and receivers MUST reject a
   commit whose `authenticated_data` is anything else. The committer is an admin
   other than the owner; it commits other members' pending leaves first,
@@ -2839,10 +2844,11 @@ anchor that is itself anchored.
 ### 9.6 Re-sync
 
 An instance that is out of sync (§8.3) can ask its group to replace its leaf
-(ADR-014). This section defines the signed request, the checks on it and its
-seal. The relay forwards the envelope that carries one (`resync_request`, §7.1
-and §8.3), but no member sends or answers a request yet: until then the way back
-is a rejoin (§9.2).
+(ADR-014). This section defines the signed request and its seal, the commit
+and the Welcome that answer it, and what the instance goes by until the group is
+confirmed. The relay forwards the envelope that carries a request
+(`resync_request`, §7.1 and §8.3), but no member sends or answers one yet: until
+then the way back is a rejoin (§9.2).
 
 ```text
 ResyncRequest = {
@@ -2862,7 +2868,8 @@ ResyncRequest = {
   latest in which it merged another member's commit or authenticated another
   member's message, or the one it joined in.
 - `last_sent` is the latest epoch in which the instance sealed a message or a
-  commit, or 0 if there is none. It may be before or after `epoch`.
+  commit, or 0 if there is none, and 2^53 − 1 if that epoch is a later one, as
+  it can be in a fork. It may be before or after `epoch`.
 - `leaves` names every leaf the group may hold for the instance: 1 to 256
   hashes, strictly ascending when compared as bytes. So a set of leaves has
   one spelling, and the order doesn't show which leaf is the newest.
@@ -2979,10 +2986,102 @@ this key from the group at `commit_epoch`, and not use one it kept: it may have
 kept none, for example if it began to keep keys only later. Every member can
 derive it, so one that can't open the request with it MUST refuse the commit.
 
+**The commit.** Any other member may answer, whatever its role. The commit has
+exactly:
+
+- a Remove of the leaf that the request is for, and an Add of its KeyPackage;
+- in `authenticated_data` one MLS `Extension` of type `ac_resync` (§3.2), with
+  the `sealed` request above;
+- an update path for the committer's own leaf;
+- only if the committer is an instance of the owner and `succession` is set, the
+  GroupContextExtensions proposal that raises `succession_round` by one (§9.2)
+  and changes nothing else.
+
+Every member checks it by the group's state and the commit alone, and MUST
+reject it (`unauthorized_commit`) unless all of this holds:
+
+1. The commit has no other proposal, and the committer isn't the leaf that it
+   removes.
+2. The request opens, and passes the checks without a clock above for the
+   removed leaf and the epoch the commit is made in.
+3. The Add's KeyPackage is the request's, byte for byte, and wasn't used
+   before.
+4. Every leaf of the group after the commit lists `ac_resync`, the committer's
+   and the returned one's new leaves included.
+
+The committer also checks what depends on a clock: the request hasn't expired,
+and its `issued_at` is at most 300 s ahead. While another member's leave is
+pending it commits that first. Members report the commit as the return of the
+instance, not as a removal and an Add. The envelope's `routing` names its
+mailbox in both lists.
+
+**The Welcome.** It travels as `welcome_wrapped` (§7.1), with
+
+```text
+ct = enc || HPKE.Seal(pk   = encryption_key of the leaf the commit removed,
+                      info = "agentconnect/v0/resync-welcome" || group_id
+                             || SHA-256(request),
+                      aad  = "", Welcome)
+```
+
+in the group's own ciphersuite. So whoever opens it holds the private key of the
+leaf that was in the group, not only `SK`. The instance opens it with a request
+it made and a leaf that this request names. It MUST refuse the Welcome unless
+
+- it passes the checks of §6.3 on a Welcome, its group and its leaves;
+- `group_id` and `created_by` are those of the group it asked;
+- its epoch is after the last confirmed one (below) and at most 2^53 − 1;
+- its own leaf in it is the one from the KeyPackage of that request;
+- the member that sent it was in the last confirmed epoch with the same identity
+  and `signature_key`, and isn't barred (below).
+
+A Welcome that it refuses changes nothing and doesn't use up the KeyPackage: the
+group may hold that KeyPackage's leaf now, so the next request has to name it.
+
+**What the instance keeps.** For each group, and changed in the same step as the
+group:
+
+- *The last confirmed epoch*, with its members and its policy. In a confirmed
+  group that is the last epoch the instance shared with another member, as for
+  `epoch` above. It isn't the newest epoch of the instance's own view, which own
+  commits may have led to that nobody else saw. After a return the group is
+  **unconfirmed**, and this stays as it was, also over a further return, until
+  the group is confirmed.
+- *Whom it tried to remove.* A removal is noted when the person asks for it,
+  whatever becomes of it: the relay may refuse the commit, or it may never be
+  built. It bars the instances it is for, or all instances of the identity if it
+  is for the identity. It ends when neither the last shared epoch nor the current
+  one has such an instance, when the person withdraws it, and for an instance
+  that this one adds again. While the group is unconfirmed none ends by itself.
+- *The requests it made*, with their KeyPackages, expired or not, since a commit
+  isn't checked against a clock. One goes when the group is confirmed and can't
+  hold a leaf that it names. A request names every leaf the group may hold: the
+  current one, those whose key is kept, and that of each request's KeyPackage. If
+  that makes more than 256, the instance MUST NOT make a request and MUST NOT
+  drop a key to make room.
+
+A return is known by the SHA-256 of the request that was answered, since its epoch
+may have the number of another return's. When the instance returns it deletes, in
+the same step, each `resync_key` of an epoch after the last confirmed one. Whatever
+counts towards confirming the group counts for that return alone.
+
+While the group is unconfirmed, no leaf key goes, and the `resync_key`s up to the
+last confirmed epoch stay as in that epoch. The next request names that epoch
+and the ones before it. Once the group is confirmed, the first epoch the instance
+names is the one of the Welcome.
+
+**Who confirms.** Only a member of the last confirmed epoch that isn't barred
+counts, an anchor (§9.5) included, and never the instance's own identity. Members
+are compared by `signature_key`, never by `instance_id` alone: whoever has an
+identity's key can certify another key under the same `instance_id`, or a new
+instance that no list names. The rest of the rule is in ADR-014 and comes with
+the version that uses it.
+
 `testdata/resync.json` has the vectors of the request,
 `testdata/resync-request.schema.json` its JSON schema, and
 `testdata/resync-seal.json` the vectors of the seal and of the two rules for
-epochs.
+epochs. `testdata/resync-commit.json` has those of the commit's
+`authenticated_data` and of the Welcome.
 
 ## 10. Endpoint policy (normative minimums)
 

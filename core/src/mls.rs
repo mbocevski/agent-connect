@@ -46,8 +46,11 @@ pub const EXT_INSTANCE_CERT: u16 = 0xF0A3;
 pub const EXT_SUCCESSION_VOTES: u16 = 0xF0A4;
 /// `ac_sealed_votes` (SPEC §3.2): the votes sealed, in a commit's
 /// `authenticated_data`. A leaf lists it if its instance can open them.
-/// 0xF0A5 is reserved for the re-sync request (ADR-014).
 pub const EXT_SEALED_VOTES: u16 = 0xF0A6;
+/// `ac_resync` (SPEC §9.6): a sealed request to come back, in the
+/// `authenticated_data` of the commit that answers it. A leaf lists it if its
+/// instance takes such a commit. None does yet.
+pub const EXT_RESYNC: u16 = 0xF0A5;
 
 /// What a leaf may list beside the required extensions. Once every leaf of a
 /// group lists one, no update may drop it (SPEC §9.2).
@@ -70,6 +73,14 @@ pub(crate) fn ac_extension_types() -> Vec<ExtensionType> {
 pub(crate) fn capabilities() -> Capabilities {
     let mut types = ac_extension_types();
     types.extend(KEPT_CAPABILITIES.map(ExtensionType::Unknown));
+    capabilities_with(types)
+}
+
+/// [`capabilities`] with `ac_resync`, which no release lists yet.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn capabilities_with_resync() -> Capabilities {
+    let mut types = capabilities().extensions().to_vec();
+    types.push(ExtensionType::Unknown(EXT_RESYNC));
     capabilities_with(types)
 }
 
@@ -133,42 +144,72 @@ pub(crate) enum CommitAad {
 /// A commit's `authenticated_data` (SPEC §9.2): one MLS `Extension`
 /// (RFC 9420 §13).
 pub(crate) fn commit_aad(aad: &CommitAad) -> Result<Vec<u8>> {
-    use openmls::prelude::tls_codec::Serialize as _;
     let (ext, data) = match aad {
         CommitAad::Votes(data) => (EXT_SUCCESSION_VOTES, data),
         CommitAad::SealedVotes(data) => (EXT_SEALED_VOTES, data),
     };
+    extension_aad(ext, data)
+}
+
+/// The `authenticated_data` of a commit that answers a request to come back
+/// (SPEC §9.6): `ac_resync` with the request, sealed for the commit's epoch.
+pub(crate) fn resync_aad(sealed: &[u8]) -> Result<Vec<u8>> {
+    extension_aad(EXT_RESYNC, sealed)
+}
+
+fn extension_aad(ext: u16, data: &[u8]) -> Result<Vec<u8>> {
+    use openmls::prelude::tls_codec::Serialize as _;
     let mut out = ext.to_be_bytes().to_vec();
     out.extend(
-        VLBytes::new(data.clone())
+        VLBytes::new(data.to_vec())
             .tls_serialize_detached()
             .map_err(|_| Error::Internal("commit aad"))?,
     );
     Ok(out)
 }
 
-/// Reads a commit's `authenticated_data`: `None` when empty, else exactly
-/// one extension of a type known here. No commit carries two.
+/// The sealed request in a commit's `authenticated_data` (SPEC §9.6), or
+/// `None` if that is empty or begins with another type.
+///
+/// # Errors
+///
+/// [`Error::Unauthorized`] for `ac_resync` in another form.
+pub(crate) fn parse_resync_aad(aad: &[u8]) -> Result<Option<Vec<u8>>> {
+    if !aad.starts_with(&EXT_RESYNC.to_be_bytes()) {
+        return Ok(None);
+    }
+    Ok(parse_extension_aad(aad)?.map(|(_, data)| data))
+}
+
+/// Reads the votes in a commit's `authenticated_data`: `None` when empty,
+/// else exactly one extension of a type known here. No commit carries two.
 ///
 /// # Errors
 ///
 /// [`Error::Unauthorized`] for anything else on a commit.
 pub(crate) fn parse_commit_aad(aad: &[u8]) -> Result<Option<CommitAad>> {
+    let Some((ext, data)) = parse_extension_aad(aad)? else {
+        return Ok(None);
+    };
+    match ext {
+        EXT_SUCCESSION_VOTES => Ok(Some(CommitAad::Votes(data))),
+        EXT_SEALED_VOTES => Ok(Some(CommitAad::SealedVotes(data))),
+        _ => Err(Error::Unauthorized("authenticated_data")),
+    }
+}
+
+/// The type and the data of the one extension in `aad`.
+fn parse_extension_aad(aad: &[u8]) -> Result<Option<(u16, Vec<u8>)>> {
     let refused = || Error::Unauthorized("authenticated_data");
     if aad.is_empty() {
         return Ok(None);
     }
     let (ext, mut cursor) = aad.split_first_chunk().ok_or_else(refused)?;
-    let of: fn(Vec<u8>) -> CommitAad = match u16::from_be_bytes(*ext) {
-        EXT_SUCCESSION_VOTES => CommitAad::Votes,
-        EXT_SEALED_VOTES => CommitAad::SealedVotes,
-        _ => return Err(refused()),
-    };
     let data = VLBytes::tls_deserialize(&mut cursor).map_err(|_| refused())?;
     if !cursor.is_empty() {
         return Err(refused());
     }
-    Ok(Some(of(data.as_slice().to_vec())))
+    Ok(Some((u16::from_be_bytes(*ext), data.as_slice().to_vec())))
 }
 
 pub(crate) fn join_config() -> MlsGroupJoinConfig {
@@ -647,6 +688,23 @@ mod tests {
         let r: Result<()> = guard(|| panic!("boom"));
         assert_eq!(r, Err(Error::Internal("MLS library panicked")));
         assert_eq!(guard(|| Ok(1)), Ok(1));
+    }
+
+    #[test]
+    fn a_re_sync_aad_is_one_extension_of_its_type() {
+        let aad = resync_aad(&[9; 300]).unwrap();
+        assert_eq!(aad[..2], [0xF0, 0xA5]);
+        assert_eq!(parse_resync_aad(&aad).unwrap(), Some(vec![9; 300]));
+        let votes = commit_aad(&CommitAad::Votes(vec![9; 300])).unwrap();
+        for other in [&votes, &vec![], &vec![0xF0]] {
+            assert_eq!(parse_resync_aad(other).unwrap(), None);
+        }
+        let refused = Err(Error::Unauthorized("authenticated_data"));
+        let longer = [aad.clone(), vec![0]].concat();
+        let two = [aad.clone(), votes].concat();
+        for bad in [&aad[..2], &aad[..aad.len() - 1], &longer, &two] {
+            assert_eq!(parse_resync_aad(bad), refused);
+        }
     }
 
     #[test]

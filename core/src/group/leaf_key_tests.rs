@@ -155,12 +155,12 @@ impl World {
     }
 
     /// Member `to` hears from member `from`.
-    fn hear(&mut self, to: usize, from: usize) {
+    pub fn hear(&mut self, to: usize, from: usize) {
         let ct = self.sealed(from);
         self.gs[to].process(&self.cs[to], &ct).unwrap();
     }
 
-    fn all_heard(&mut self) {
+    pub fn all_heard(&mut self) {
         for from in 0..self.gs.len() {
             for to in 0..self.gs.len() {
                 if from != to {
