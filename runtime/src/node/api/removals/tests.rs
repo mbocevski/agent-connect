@@ -230,6 +230,52 @@ async fn a_removal_taken_back_before_its_build_isnt_built() {
     }
 }
 
+/// The human abandons the removal of a connection after the outbox took up its
+/// row: nothing is built, and a commit that the relay refused before for the
+/// same removal isn't sent again.
+#[tokio::test]
+async fn a_removal_abandoned_before_its_build_isnt_built() {
+    use crate::node::commits::Committer;
+    use crate::send::Ran;
+
+    for refused_before in [false, true] {
+        let w = world();
+        w.remove_one();
+        w.execute(&format!(
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, ending) \
+             VALUES ('{}', '{}', 'od', 'owner_domain', 'knock', 'kn-1', 'h', 0, 'revoked')",
+            w.group, w.peer
+        ));
+        if refused_before {
+            in_core(&w.node, &w.group, |g, c| g.update(c).map(drop)).unwrap();
+            w.execute(
+                "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                 SELECT kind, group_id, json_set(payload, '$.env', json('{\"msg_id\": \"m\"}')), \
+                 'refused', 0 FROM outbox WHERE kind = 'commit'",
+            );
+        }
+        let (row, group) = w
+            .node
+            .tx(|tx| {
+                let row = outbox::queued_removals(tx, &w.group, &w.peer)?.remove(0);
+                Ok((row, groups::get(tx, &w.group)?.unwrap()))
+            })
+            .unwrap();
+        let abandoned =
+            human(|h| w.node.trust_revoke(h, &w.group, Some(&w.peer), false, true)).unwrap();
+        assert_eq!(Value::from(&abandoned)["status"], "abandoned");
+        let commits = "SELECT state, payload FROM outbox WHERE kind = 'commit'";
+        let before = query(&w.node, commits);
+        let ran = Committer::new(&w.node).run(&row, &group).await;
+        assert!(
+            matches!(&ran, Ok(Ran::Failed(code)) if code == "benign"),
+            "{refused_before}: {ran:?}"
+        );
+        assert_eq!(query(&w.node, commits), before);
+    }
+}
+
 /// A rule's connection that is ending has its own way out.
 #[tokio::test]
 async fn the_removal_that_ends_a_connection_isnt_taken_back_here() {

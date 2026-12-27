@@ -2136,6 +2136,59 @@ mod tests {
         }
     }
 
+    /// A removal was built and its row couldn't be written, then the human took
+    /// it back: the commit that the core still holds is never sent, the note
+    /// stays ended, and the group's next change goes out.
+    #[tokio::test]
+    async fn a_built_removal_that_no_row_holds_is_taken_back() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let databases = node.databases().unwrap();
+        databases
+            .client()
+            .lock()
+            .unwrap()
+            .keep_epoch_keys_for_testing(true);
+        let member = crate::node::group_timer::tests::core_peer(&node, &group);
+        let noted = || {
+            Committer::new(&node)
+                .core(&group, |c, g| Ok(g.noted_removals(c)?.len()))
+                .ok()
+                .unwrap()
+        };
+        let intent = json!({"type": "remove", "identity": member}).to_string();
+        let seq = queue_commit(&node, &group, &intent);
+        write(
+            &node,
+            "CREATE TRIGGER stuck BEFORE UPDATE ON outbox \
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+        );
+        let (ran, sent) = run_once(&node, &mut peer, seq, &group, accepted).await;
+        assert!(ran.is_err(), "{ran:?}");
+        assert_eq!((sent.len(), noted()), (0, 1));
+        assert_eq!(Committer::new(&node).has_pending_commit(&group), Ok(true));
+        write(&node, "DROP TRIGGER stuck");
+
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let body = Json::from(&json!({"identity": member}));
+        node.withdraw_removal(&human, &group, &body).unwrap();
+        assert_eq!((text_state(&node, seq).as_str(), noted()), ("failed", 0));
+
+        let next = queue_commit(&node, &group, r#"{"type": "update"}"#);
+        node.discard_unsent_commit(&group); // as before each commit's turn
+        let (ran, sent) = run_once(&node, &mut peer, next, &group, accepted).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        let removes: Vec<&Value> = sent
+            .iter()
+            .map(|f| &f["env"]["routing"]["remove"])
+            .collect();
+        assert_eq!(removes, [&json!([])]);
+        assert_eq!(noted(), 0);
+        let members = Committer::new(&node).core(&group, |_, g| g.members());
+        let members = members.ok().unwrap();
+        assert!(members.iter().any(|m| m.identity == member));
+    }
+
     /// A commit refused for good stays pending, and messages go out beside
     /// it. If its own copy comes, the row runs again and is finished, without
     /// anything being sent.
