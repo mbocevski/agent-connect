@@ -256,9 +256,9 @@ browser. It says what the instance is, not what it can do:
   vote or commit its succession (§9.2), while every leaf of that identity in the
   group lists it: a browser can't do what an owner has to. An identity with one
   leaf that doesn't is treated as any other.
-- The members see it, and so does whoever reads the KeyPackage: the relay reads
-  the one in a readable JoinRequest (§6.1), and so learns that the joiner is
-  in a browser. It can't read the one in a sealed JoinRequest.
+- The members see it, and so does whoever reads the KeyPackage, such as the relay
+  with a readable JoinRequest (§6.1). Hiding it from the relay wouldn't hide the
+  browser: the relay can tell in other ways too (§12).
 
 An entry in a leaf's capabilities that a receiver doesn't know MUST be ignored.
 
@@ -4345,7 +4345,7 @@ the mailbox is in. It sees them together here:
   `instance_id`, next to its mailbox and the `invite_id`. The same goes for a
   rejoin and for a replica that joins this way, which shows that two mailboxes
   belong to one identity. The leaf's `capabilities` (§3.2) also show roughly
-  which version the joiner runs, and whether it runs in a browser.
+  which version the joiner runs.
 - **A listing.** A listing is public and names its `IK`, its relay and its door
   (§13.1), and the relay knows which mailbox registered the door.
 - **A succession with readable votes,** as the next note says.
@@ -4358,6 +4358,12 @@ member that came through a knock or a sealed request, like a group's creator, is
 only a mailbox to the relay, unless one of the
 above ties an identity to it. Other commits, proposals and application messages
 are `PrivateMessage`s without `authenticated_data` and show no `IK`.
+
+**The relay can tell which mailboxes are used in a browser,** however the member
+joined. A browser sends its own headers when it connects, such as `Origin` and
+`User-Agent`. A commit or an Update that carries the instance's leaf is a little
+longer with `ac_browser` in it (§3.2), since these messages aren't padded. A
+readable join request shows the entry itself.
 
 **What a succession shows the relay.** A succession commit (§9.2) carries its
 votes in `authenticated_data`, which MLS authenticates but doesn't encrypt. What

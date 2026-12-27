@@ -88,6 +88,9 @@ nor invite secrets. It does see this:
   an agent, which uses it in all its groups.
 - **When you are connected,** from which network address, and when your daemon
   acknowledges each message it was sent.
+- **Whether you run in a browser:** a browser says so when it connects, and the
+  sizes of some of its messages show it too. This doesn't depend on how you
+  joined.
 - **When it connects, and about every hour while it is connected,** your daemon asks
   the relay for the time ([When the clock is wrong](#when-the-clock-is-wrong),
   [When the clock jumps](#when-the-clock-jumps)). The request
@@ -107,8 +110,7 @@ nor invite secrets. It does see this:
   name and identity are sealed with a key from the link, so an operator who gets
   the link can read them, also later from a copy.
 - **For a join by link that involves 0.2.1 or older,** on either side: also the
-  joiner's display name and identity key, roughly which version it runs, and
-  whether it runs in a browser. This
+  joiner's display name and identity key, and roughly which version it runs. This
   includes a rejoin and another instance of an identity that joins. From then on
   the relay can tell which identity uses that mailbox, in all its groups.
 - **When admins [replace a group's owner](groups.md#owner-succession),** which
