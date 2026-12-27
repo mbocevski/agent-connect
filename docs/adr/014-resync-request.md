@@ -602,10 +602,19 @@ identity doesn't count. The committer's does.
 by its `signature_key`, that the instance didn't try to remove. That goes for an
 anchor too. A new instance of a known identity doesn't count: whoever has a
 removed device may also have the identity's key, and can certify another one in a
-fork. An `instance_id` proves nothing for the same reason. Nor does an instance
-count that one the instance tried to remove let in, directly or through others.
-The price: a person who has replaced their only device meanwhile doesn't count,
+fork. An `instance_id` proves nothing for the same reason. Nor does another
+instance of an identity count if one that the instance tried to remove let it in,
+directly or through others, whatever their identities, or if nobody knows who
+did. The price: a person who has replaced their only device meanwhile doesn't count,
 and the human may have to confirm.
+
+**Each return is confirmed for itself.** Until the group is confirmed, another
+Welcome can take the instance to another group with epochs of the same numbers. So
+a return is known by the SHA-256 of the request that was answered. A beacon counts
+for the return it was opened under, and that is checked in the same step in which
+the group is confirmed. Everything else that is kept by an epoch's number starts
+over too, but for what goes back to the last confirmed epoch, and `last_sent`: a
+member that heard the leaf later than that would refuse the next request.
 
 **Own changes that nobody saw.** The instance may have taken away an anchor or an
 admin's role in a commit that the relay accepted and showed to nobody. The older
@@ -628,7 +637,9 @@ back for days, and the group may have moved on. Where the policy sets
 `freshness`, ADR-009's rules apply as well, with their clock: the instance
 starts stale. Elsewhere it is today's risk of a commit withheld.
 
-**What `k` identities prove** is what they do in ADR-009. They may collude.
+**What `k` identities prove** is what they do in ADR-009. They may collude. That
+includes members that a removed one invited: they count, so whoever removes a
+member should look at those too.
 They may also be honest and held back themselves, in the epoch before a
 removal, with the removed member still in their view. Then the instance ends
 where it would have been without a re-sync: in that same view. And identities
