@@ -134,6 +134,24 @@ async fn taking_back_one_removal_leaves_the_other() {
     assert_eq!(w.rows(), ["failed", "queued"]);
 }
 
+/// A removal that landed counts until another member is seen to follow. The
+/// device isn't in the group's list any more, and can be let off all the same.
+#[tokio::test]
+async fn a_device_that_is_gone_from_the_list_is_taken_back() {
+    let w = world();
+    in_core(&w.node, &w.group, |g, c| {
+        let members = g.members().unwrap();
+        let leaf = members.iter().find(|m| m.mailbox_id == w.mailbox).unwrap();
+        let out = g.remove_instances(c, &[leaf.leaf_index]).unwrap();
+        g.confirm_pending_commit(c, &out.msg_id).unwrap();
+    });
+    let listed = w.listed();
+    assert_eq!(listed[0]["mailbox_id"], json!(w.mailbox));
+    assert_eq!(listed[0]["instance_id"], Value::Null);
+    assert_eq!(w.withdraw(Some(&w.mailbox)), Ok(done()));
+    assert_eq!(w.noted(), []);
+}
+
 /// A removal of several devices goes on for the others.
 #[tokio::test]
 async fn the_other_devices_of_a_removal_are_still_removed() {
@@ -340,6 +358,9 @@ async fn only_an_active_group_has_removals() {
     gone("not base64!");
     w.execute("UPDATE groups SET status = 'left'");
     gone(&w.group);
+    // One that the core doesn't have.
+    w.execute("UPDATE groups SET status = 'active', group_id = 'bm9uZQ'");
+    gone("bm9uZQ");
 }
 
 /// Until a group that this device came back to is confirmed, whoever let it in
