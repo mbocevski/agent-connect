@@ -552,6 +552,47 @@ fn a_count_given_back_is_the_one_taken_not_the_newest() {
     );
 }
 
+/// The clock was an hour ahead and is put right: a full window stays full, and
+/// for a minute from then on, not an hour more.
+#[test]
+fn a_clock_put_back_keeps_a_full_window_for_its_length() {
+    let clock = clock();
+    let limits = Limits::default();
+    let mut rl = limiter(&clock);
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    assert!((0..SENDER_PER_MINUTE).all(|_| rl.allow("g", "a", &limits, None, "in")));
+    clock.set(right);
+    assert!(!rl.allow("g", "a", &limits, None, "in"), "not reset");
+    clock.advance(Duration::from_secs(59));
+    assert!(!rl.allow("g", "a", &limits, None, "in"));
+    clock.advance(Duration::from_secs(1));
+    assert!(rl.allow("g", "a", &limits, None, "in"));
+}
+
+/// So do the messages of a drain that skip the rates.
+#[test]
+fn a_clock_put_back_keeps_a_drains_window_for_its_length() {
+    let mut budget = DrainBudget::new(5);
+    assert!(budget.take("a", 1, 13_600));
+    assert!(!budget.take("a", 1, 10_000));
+    assert!(!budget.take("a", 1, 10_000 + DRAIN_WINDOW_SECS - 1));
+    assert!(budget.take("a", 1, 10_000 + DRAIN_WINDOW_SECS));
+    // A new connection forgets the sender a window after the clock was put back.
+    budget.reset(Some(9_000));
+    assert!(budget.remembers("a"));
+    budget.reset(Some(9_000 + DRAIN_WINDOW_SECS));
+    assert!(!budget.remembers("a"));
+}
+
+/// Only what is later than now moves.
+#[test]
+fn none_later_keeps_the_times_that_are_past() {
+    let mut times = VecDeque::from([1, 5, 8, 9]);
+    none_later(&mut times, 6);
+    assert_eq!(times, [1, 5, 6, 6]);
+}
+
 #[test]
 fn rates_per_sender_and_group() {
     let clock = clock();

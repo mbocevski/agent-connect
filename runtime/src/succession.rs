@@ -425,6 +425,7 @@ impl Succession {
 
     fn take(&mut self, now: i64, sender: &str) -> bool {
         let times = self.arrivals.entry(sender.to_owned()).or_default();
+        crate::limits::none_later(times, now);
         while times
             .front()
             .is_some_and(|t| now.saturating_sub(*t) >= MINUTE)
@@ -1290,6 +1291,15 @@ pub fn status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_put_back_keeps_a_full_window_for_a_minute() {
+        let mut memory = Succession::new();
+        assert!((0..VOTES_PER_MINUTE).all(|_| memory.take(3_700, "a")));
+        assert!(!memory.take(100, "a"));
+        assert!(!memory.take(99 + MINUTE, "a"));
+        assert!(memory.take(100 + MINUTE, "a"));
+    }
 
     /// A recording memory hands what it counted over once, and takes back
     /// only what its windows still hold; one not recording hands nothing.

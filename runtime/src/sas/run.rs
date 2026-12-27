@@ -1610,6 +1610,7 @@ fn to_is(inner: &Map<String, Value>, who: &Value) -> bool {
 fn within_budget(h: &mut dyn Host, runs: &mut Runs, key: SenderKey) -> bool {
     let now = h.now();
     let times = runs.budgets.entry(key).or_default();
+    crate::limits::none_later(times, now);
     while times.front().is_some_and(|t| now - t >= BUDGET_WINDOW_SECS) {
         times.pop_front();
     }
@@ -2160,6 +2161,7 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     }
     due.extend(store::sas::expire_held(h.tx(), now, HELD_TTL_SECS)?);
     runs.budgets.retain(|_, times| {
+        crate::limits::none_later(times, now);
         while times.front().is_some_and(|t| now - t >= BUDGET_WINDOW_SECS) {
             times.pop_front();
         }

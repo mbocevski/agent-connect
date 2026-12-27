@@ -283,6 +283,7 @@ impl Violations {
         let Some(counter) = self.counters.get_mut(&key) else {
             return (None, None);
         };
+        crate::limits::none_later(&mut counter.times, now);
         while counter.times.front().is_some_and(|&t| t <= now - window) {
             counter.times.pop_front();
         }
@@ -296,7 +297,10 @@ impl Violations {
         if i64::try_from(count).unwrap_or(i64::MAX) < threshold {
             return (None, Some(taken));
         }
-        if self.alerted.get(&key).is_some_and(|&at| now - at < window) {
+        if self.alerted.get_mut(&key).is_some_and(|at| {
+            *at = now.min(*at);
+            now - *at < window
+        }) {
             return (None, Some(taken));
         }
         taken.alerted = match self.alerted.insert(key, now) {
@@ -384,10 +388,14 @@ impl Violations {
             let window = *windows
                 .entry(key.0.clone())
                 .or_insert_with(|| window_of(&key.0));
+            crate::limits::none_later(&mut counter.times, now);
             while counter.times.front().is_some_and(|&t| t <= now - window) {
                 counter.times.pop_front();
             }
-            let alerted_within = alerted.get(key).is_some_and(|&at| now - at < window);
+            let alerted_within = alerted.get_mut(key).is_some_and(|at| {
+                *at = now.min(*at);
+                now - *at < window
+            });
             if !counter.times.is_empty() || alerted_within {
                 return true;
             }
@@ -441,6 +449,22 @@ mod tests {
         assert_eq!(none.counted("g", "s", "malformed", 10, 1, 60), (None, None));
         assert_eq!(none.violations("g", "s", 10, 60), 0);
         assert_eq!(none.snapshot(), Vec::new());
+    }
+
+    /// Counted and alerted while the clock was an hour ahead: both last a
+    /// window from when it was put right.
+    #[test]
+    fn a_clock_put_back_keeps_counts_and_alerts_for_a_window() {
+        let mut v = Violations::default();
+        let mut alert = |now| v.violation("g", "s", "malformed", now, 1, 60).is_some();
+        assert!(alert(3_700));
+        assert!(!alert(100));
+        assert!(!alert(159));
+        assert!(alert(160));
+        v.prune(100, &|_| 60);
+        assert_eq!(v.snapshot().len(), 1);
+        v.prune(160, &|_| 60);
+        assert_eq!(v.snapshot().len(), 0);
     }
 
     /// A count given back leaves its counter, and the alert mark it set or

@@ -1085,6 +1085,11 @@ invites, pending joins and connections that a rule made. You are told when a hel
 message expires and when one that was set aside is lost. A message that waits to
 be sent stays queued.
 
+The short waits of a running daemon don't outlast a clock that is put back: the
+waits between two tries of a send, and the limits per minute or hour, end after
+their usual length, counted from then at the latest. Putting the clock back
+doesn't reset a limit.
+
 Entries stored while the clock was behind go by the time they were stored with.
 Once the clock is believed again, they are deleted if that lies further back than
 the retention.

@@ -232,6 +232,10 @@ pub struct Scheduler {
     /// The groups whose messages wait for the commit that takes in a leave,
     /// and when each is asked about again.
     awaiting: BTreeMap<String, f64>,
+    /// The latest time it was told, on its own count ([`Scheduler::own`]).
+    last: f64,
+    /// How far its count is ahead of the clock: what that was put back by.
+    ahead: f64,
     /// Uniform draws in `[0, 1)` for the jitter, shared by every delay as
     /// the Python runtime shares its `backoff_rng`.
     unit: Box<dyn FnMut() -> f64 + Send>,
@@ -287,8 +291,23 @@ impl Scheduler {
             app_gate_ends: 0.0,
             drained: 0,
             awaiting: BTreeMap::new(),
+            last: 0.0,
+            ahead: 0.0,
             unit,
         }
+    }
+
+    /// `now` on its own count, which never runs back: after the clock was put
+    /// back it goes on from the latest time, so a wait that began while the
+    /// clock was ahead lasts no longer than its whole length from then on.
+    fn own(&mut self, now: f64) -> f64 {
+        self.ahead = self.ahead_at(now);
+        self.last = now + self.ahead;
+        self.last
+    }
+
+    fn ahead_at(&self, now: f64) -> f64 {
+        self.ahead.max(self.last - now)
     }
 
     /// What it holds now.
@@ -312,6 +331,11 @@ impl Scheduler {
     /// [`APP_HOLD_MIN_SECS`], so a line that keeps dropping doesn't hold them
     /// for ever. Only a handled drain gives the whole wait again.
     pub fn app_messages_held(&mut self, now: f64, connections: u64, caught_up: u64) -> bool {
+        let now = self.own(now);
+        self.held(now, connections, caught_up)
+    }
+
+    fn held(&mut self, now: f64, connections: u64, caught_up: u64) -> bool {
         self.drained = self.drained.max(caught_up);
         if caught_up == connections {
             self.app_gate_ends = 0.0;
@@ -342,10 +366,11 @@ impl Scheduler {
         connections: u64,
         caught_up: u64,
     ) -> Result<Option<OutboxRow>, StorageError> {
+        let now = self.own(now);
         if now < self.throttled_until {
             return Ok(None);
         }
-        let held = self.app_messages_held(now, connections, caught_up);
+        let held = self.held(now, connections, caught_up);
         self.awaiting
             .retain(|group_id, _| queue.awaits_commit(group_id));
         for again in self.awaiting.values_mut().filter(|t| **t <= now) {
@@ -437,6 +462,7 @@ impl Scheduler {
     /// Run row `seq` again after its own backoff; it stays queued
     /// (`_postpone`).
     pub fn postpone(&mut self, seq: i64, now: f64) {
+        let now = self.own(now);
         let unit = (self.unit)();
         let wait = self.postponed.entry(seq).or_insert(Postponed {
             at: 0.0,
@@ -450,6 +476,7 @@ impl Scheduler {
     /// commit, this instance's or another member's, takes the leave in.
     /// Everything else of the group goes past them.
     pub fn await_commit(&mut self, group_id: &str, now: f64) {
+        let now = self.own(now);
         self.awaiting
             .insert(group_id.to_owned(), now + COMMIT_RECHECK_SECS);
     }
@@ -481,6 +508,7 @@ impl Scheduler {
     /// later, and [`NEVER_ANSWERED_SECS`] after the first. The count starts
     /// again with another commit, and with the runtime.
     pub fn never_answered(&mut self, seq: i64, commit: &str, now: f64) -> bool {
+        let now = self.own(now);
         let first = || (commit.to_owned(), now, 0);
         let counted = self.unanswered.entry(seq).or_insert_with(first);
         if counted.0 != commit {
@@ -507,6 +535,7 @@ impl Scheduler {
         late: bool,
         now: f64,
     ) -> Conflict {
+        let now = self.own(now);
         let behind = self.behind.entry(seq).or_insert_with(|| Behind {
             since: now,
             tries: 0,
@@ -550,6 +579,7 @@ impl Scheduler {
     /// relay's rate window, so the first try after a pause finds room
     /// (`_pause_outbox`).
     pub fn pause(&mut self, now: f64) {
+        let now = self.own(now);
         let unit = (self.unit)();
         let pause = RATE_WINDOW_SECS.max(self.throttle.next(unit));
         self.throttled_until = now + pause;
@@ -580,6 +610,12 @@ impl Scheduler {
     /// `None` waits for a new row (`_outbox_idle`).
     #[must_use]
     pub fn due(&self, now: f64) -> Option<f64> {
+        let ahead = self.ahead_at(now);
+        self.own_due(now + ahead).map(|at| at - ahead)
+    }
+
+    /// [`Scheduler::due`] on its own count.
+    fn own_due(&self, now: f64) -> Option<f64> {
         if now < self.throttled_until {
             return Some(self.throttled_until);
         }
@@ -656,6 +692,54 @@ mod tests {
 
     fn next(sched: &mut Scheduler, queue: &Lanes, now: f64) -> Option<i64> {
         sched.next_row(queue, now, 1, 1).unwrap().map(|r| r.seq)
+    }
+
+    /// The clock was an hour ahead when a wait began and is put right: the
+    /// wait lasts its length from then on, not an hour more.
+    #[test]
+    fn a_clock_put_back_makes_no_wait_longer() {
+        type Begin = fn(&mut Scheduler, f64);
+        const AHEAD: f64 = 3600.0;
+        let queue = Lanes {
+            rows: vec![(1, "g")],
+            epoch: 1,
+        };
+        let waits: [(Begin, f64); 3] = [
+            (|s, now| s.postpone(1, now), 0.75),
+            (|s, now| s.pause(now), RATE_WINDOW_SECS),
+            (
+                |s, now| assert_eq!(s.conflicted(1, "g", 1, 1, true, now), Conflict::Wait),
+                REBUILD_WAIT_SECS,
+            ),
+        ];
+        for (begin, length) in waits {
+            let mut sched = scheduler();
+            begin(&mut sched, 10_000.0 + AHEAD);
+            assert_eq!(sched.due(10_000.0), Some(10_000.0 + length));
+            assert_eq!(next(&mut sched, &queue, 10_000.0), None);
+            let ends = 10_000.0 + length;
+            assert_eq!(sched.due(10_000.0), Some(ends));
+            assert_eq!(next(&mut sched, &queue, ends - 0.25), None);
+            assert_eq!(next(&mut sched, &queue, ends), Some(1));
+        }
+        // Another connection's drain, too.
+        let mut sched = scheduler();
+        assert!(sched.app_messages_held(10_000.0 + AHEAD, 1, 0));
+        assert!(sched.app_messages_held(10_000.0, 1, 0));
+        assert!(!sched.app_messages_held(10_000.0 + APP_HOLD_SECS, 1, 0));
+    }
+
+    /// Nor does the clock put back give up a commit without an answer any later
+    /// or sooner than 15 minutes from then.
+    #[test]
+    fn a_clock_put_back_gives_a_commit_its_15_minutes() {
+        let mut sched = scheduler();
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            assert!(!sched.never_answered(1, "m", 13_600.0));
+        }
+        assert!(!sched.never_answered(1, "m", 10_000.0));
+        assert!(!sched.never_answered(1, "m", 10_000.0 + NEVER_ANSWERED_SECS - 1.0));
+        assert!(sched.never_answered(1, "m", 10_000.0 + NEVER_ANSWERED_SECS));
     }
 
     /// A message behind its group holds up the ones after it, in order, and
