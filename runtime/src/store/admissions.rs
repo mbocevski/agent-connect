@@ -15,6 +15,47 @@ use crate::admissions::{Admission, Admissions, Change, Instance, Origin};
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::Json;
 
+/// What an admission has, in the order that [`load_from`] reads.
+const COLUMNS: &str = "id, identity, instance_id, mailbox_id, confirmed, let_in_by, in_group, \
+     since, before";
+
+/// Keep the group's admissions as those of its last confirmed state, before a
+/// return by re-sync replaces them. If a return is still unconfirmed, the ones
+/// kept then stay: what came after them, nobody vouched for.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn keep_confirmed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    // Row for row, so one that can't be read isn't taken for one not there.
+    let sql = format!(
+        "INSERT INTO admissions_confirmed (group_id, {COLUMNS}) SELECT group_id, {COLUMNS} \
+         FROM admissions WHERE group_id = ?1 AND NOT EXISTS \
+         (SELECT 1 FROM admissions_confirmed WHERE group_id = ?1)"
+    );
+    tx.execute(&sql, &[t(group_id)]).map(drop)
+}
+
+/// The admissions that [`keep_confirmed`] kept. They say who let in an
+/// instance that vouches for the group (ADR-014); nobody, if none are kept.
+///
+/// # Errors
+///
+/// [`load`]'s.
+pub fn confirmed(tx: &dyn Tx, group_id: &str) -> Result<Admissions, StorageError> {
+    load_from(tx, "admissions_confirmed", group_id)
+}
+
+/// The group is confirmed, or gone: what [`keep_confirmed`] kept goes.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn drop_confirmed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    let sql = "DELETE FROM admissions_confirmed WHERE group_id = ?";
+    tx.execute(sql, &[t(group_id)]).map(drop)
+}
+
 /// The group's admissions.
 ///
 /// # Errors
@@ -22,11 +63,12 @@ use crate::pyjson::Json;
 /// [`StorageError::Backend`], and [`StorageError::Corrupt`] for a row this
 /// can't read. It is never read as "not there": a chain would be cut.
 pub fn load(tx: &dyn Tx, group_id: &str) -> Result<Admissions, StorageError> {
-    let rows = tx.query(
-        "SELECT id, identity, instance_id, mailbox_id, confirmed, let_in_by, in_group, \
-         since, before FROM admissions WHERE group_id = ? ORDER BY id",
-        &[t(group_id)],
-    )?;
+    load_from(tx, "admissions", group_id)
+}
+
+fn load_from(tx: &dyn Tx, table: &str, group_id: &str) -> Result<Admissions, StorageError> {
+    let sql = format!("SELECT {COLUMNS} FROM {table} WHERE group_id = ? ORDER BY id");
+    let rows = tx.query(&sql, &[t(group_id)])?;
     let stored: Result<Vec<Admission>, StorageError> = rows
         .iter()
         .map(|r| {

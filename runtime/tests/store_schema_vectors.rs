@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The tables that versions after the recorded one added.
-const ADDED: [&str; 2] = ["sas_held", "admissions"];
+const ADDED: [&str; 4] = ["sas_held", "admissions", "resyncs", "admissions_confirmed"];
 
 /// And the `kv` keys they write into every file.
 const NEW_KEYS: [&str; 4] = [
@@ -247,7 +247,7 @@ fn any_storage_is_made_and_migrated_the_same() {
 #[test]
 fn the_schema_splits_into_its_statements() {
     let statements: Vec<&str> = schema::statements().collect();
-    assert_eq!(statements.len(), 76);
+    assert_eq!(statements.len(), 78);
     assert!(
         statements
             .iter()
@@ -412,6 +412,33 @@ fn a_version_5_file_keeps_its_held_commitments_on_open() {
         .remove(0);
     assert_eq!((held.instance.as_str(), held.at), ("i", 7));
     assert_eq!((held.commitment, held.names), (vec![1, 2], false));
+}
+
+/// A file at version 7 has nowhere to keep what a group is asked for a way
+/// back. Opening it makes room, and leaves the admissions as they are.
+#[test]
+fn a_version_7_file_gains_the_tables_of_a_way_back_on_open() {
+    let db = MemoryStorage::new();
+    schema::prepare(&db).unwrap();
+    let fresh = master(&db);
+    let me = Instance {
+        identity: "me".into(),
+        instance_id: "1".into(),
+        mailbox_id: "mb-1".into(),
+    };
+    let known = Admissions::welcomed(std::slice::from_ref(&me), &me, 0);
+    db.transaction(|tx| {
+        admissions::save(tx, "g", &known)?;
+        tx.execute("DROP TABLE resyncs", &[])?;
+        tx.execute("DROP TABLE admissions_confirmed", &[])?;
+        tx.execute("PRAGMA user_version = 7", &[])
+    })
+    .unwrap();
+    schema::prepare(&db).unwrap();
+    assert_eq!(schema::version(&db).unwrap(), SCHEMA_VERSION);
+    assert_eq!(master(&db), fresh);
+    let kept = db.transaction(|tx| admissions::load(tx, "g")).unwrap();
+    assert_eq!(kept.all(), known.all());
 }
 
 /// A file at version 6 kept "verified" for each identity: opening it decides
