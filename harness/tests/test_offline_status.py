@@ -23,13 +23,20 @@ def now(cluster: Cluster) -> int:
     return int(cluster.clock.now().timestamp())
 
 
+async def noted_online(cluster: Cluster) -> Node:
+    """A node that has noted when it was online: a member joined through it.
+    The link is up a moment before the first note, and a cut in between leaves
+    none."""
+    (node, _), _ = await cluster.group(2)
+    return node
+
+
 async def test_status_warns_before_and_after_the_mailbox_ttl(
     cluster: Cluster,
     partition: Callable[[Node], Awaitable[None]],
     heal: Callable[[Node], Awaitable[None]],
 ) -> None:
-    a = await cluster.node("a")
-    await a.connected()
+    a = await noted_online(cluster)
     online = await offline(a)
     assert online["warning"] is None
     assert online["last_online_at"] == now(cluster)
@@ -79,8 +86,7 @@ async def test_a_machine_that_slept_wakes_up_warned(cluster: Cluster, then: str)
     nothing: the link still counts as up, but the relay dropped what was sent
     meanwhile. The human is warned, when the link is found dead and after a
     stop before that."""
-    a = await cluster.node("a")
-    await a.connected()
+    a = await noted_online(cluster)
     before = now(cluster)
     a.proxy.partitioned = True  # no new connection either
     a.proxy.unplug()
