@@ -302,6 +302,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: just
@@ -316,6 +318,20 @@ jobs:
       # the browser transport's tests in Node against a debug build of the
       # relay (scripts/wasm.sh). wasm-bindgen is the version of the crate in
       # Cargo.lock; wasm-opt is binaryen's release, checked against its digest.
+      #
+      # Its last part runs the harness, which needs the native module, the relay
+      # and the directory. The `python` job builds the same, so this one reads
+      # that job's Rust cache, saved on main, and saves none itself. The build
+      # settings are part of the cache's key, so they have to be the same.
+      - if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
+        uses: ./.github/actions/test-build-profile
+      - if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
+        run: rustup show active-toolchain || rustup toolchain install
+      - if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: python
+          save-if: false
       - name: wasm tools
         if: ${{ !cancelled() && needs.changes.outputs.run_wasm == 'true' }}
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
