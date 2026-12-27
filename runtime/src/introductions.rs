@@ -487,6 +487,7 @@ impl Introductions {
     /// one if it is (`_take`).
     fn take(&mut self, now: i64, sender: &str) -> bool {
         let times = self.arrivals.entry(sender.to_owned()).or_default();
+        crate::limits::none_later(times, now);
         let since = now.saturating_sub(60);
         while times.front().is_some_and(|t| *t <= since) {
             times.pop_front();
@@ -1151,6 +1152,15 @@ mod tests {
         let _ = i.taken();
         i.give_back(&gone);
         assert_eq!(i.arrivals["a"], [161]);
+    }
+
+    #[test]
+    fn a_clock_put_back_keeps_a_full_window_for_a_minute() {
+        let mut i = Introductions::new();
+        assert!((0..INTRODUCTIONS_PER_MINUTE).all(|_| i.take(3_700, "a")));
+        assert!(!i.take(100, "a"));
+        assert!(!i.take(159, "a"));
+        assert!(i.take(160, "a"));
     }
 
     /// The check `listed` and `pick` share: fields that aren't the
