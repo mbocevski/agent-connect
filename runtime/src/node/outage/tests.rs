@@ -857,12 +857,87 @@ fn what_is_held_for_a_join_isnt_noted_as_refused() {
     frame[CONNECTION_KEY] = json!(w.node.link.connections());
     w.node.outage.refuse("g", w.node.link.connections());
     w.node.park("g", &frame["env"]);
-    let noted = || w.node.outage.state().groups["g"].refused.is_some();
+    let noted = || w.node.outage.state().groups["g"].refused.len();
     assert!(w.node.waits_behind(&frame).is_err());
-    assert!(!noted());
+    assert_eq!(noted(), 0);
     frame["env"]["msg_id"] = json!(named_id("m-2"));
     assert!(w.node.waits_behind(&frame).is_err());
-    assert!(noted());
+    assert_eq!(noted(), 1);
+}
+
+/// While nobody can tell whether refused messages are safe, each is noted, up
+/// to the first that surely isn't or the last there is room for, and asked
+/// about again when a Welcome passes them. Those of an earlier connection don't
+/// count.
+#[test]
+fn refused_messages_are_asked_about_again() {
+    let line = Line {
+        group: "g".into(),
+        known: true,
+    };
+    // How many are refused, which surely isn't safe, which turn out to be safe,
+    // and which is told of.
+    for (many, sure, safe, told) in [
+        (3, None, 0..0, Some(0)),
+        (3, None, 0..2, Some(2)),
+        (3, None, 0..3, None),
+        (3, Some(1), 0..1, Some(1)),
+        (
+            MAX_UNSURE + 5,
+            None,
+            0..MAX_UNSURE - 1,
+            Some(MAX_UNSURE - 1),
+        ),
+        (
+            MAX_UNSURE + 5,
+            None,
+            0..MAX_UNSURE + 5,
+            Some(MAX_UNSURE - 1),
+        ),
+    ] {
+        let what = format!("{many}, {sure:?}, {safe:?}");
+        let outage = Outage::default();
+        let (failing, failed) = message_of("g", "failing");
+        let frames: Vec<_> = (0..many)
+            .map(|n| message_of("g", &format!("m-{n}")).1)
+            .collect();
+        let is_safe = |frame: &Value| {
+            // The one that failed, which the group waits for, is safe.
+            if frame["env"]["msg_id"] == failed["env"]["msg_id"] {
+                return true;
+            }
+            let of = |n: usize| frames[n]["env"]["msg_id"] == frame["env"]["msg_id"];
+            safe.clone().any(of)
+        };
+        for connection in [1, 2] {
+            outage.begin(Some(&failing), Some(connection), None);
+            outage.keep(
+                (Some("g"), &failing),
+                &failed,
+                connection,
+                Moment::of(SystemTime::UNIX_EPOCH),
+                1,
+            );
+            for (n, frame) in frames.iter().enumerate().skip(usize::from(connection == 1)) {
+                outage.begin(Some("m"), Some(connection), None);
+                let sure = sure == Some(n);
+                outage.state().note_refused("g", frame, connection, sure);
+            }
+        }
+        outage.begin(Some("w"), Some(2), Some(line.clone()));
+        let state = outage.state();
+        assert!(state.groups["g"].refused.len() <= MAX_UNSURE, "{what}");
+        let place = Place {
+            group: "g",
+            key: "w",
+            came: Came {
+                connection: 2,
+                arrival: state.in_hand.arrival,
+            },
+        };
+        let expected = told.map(|n| marker(&frames[n]["env"], "application"));
+        assert_eq!(state.lost_by(&place, is_safe), expected, "{what}");
+    }
 }
 
 /// Frames that are no messages: the replay of the journal is never kept but
