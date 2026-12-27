@@ -39,6 +39,7 @@ use crate::inbound::{Failure, Kind};
 #[cfg(feature = "native")]
 use crate::isolation::PeerGate;
 use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::store::clocks;
 use crate::tokens::{Human, Presented};
 
 use super::Node;
@@ -460,6 +461,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if !unusable.is_empty() {
             self.tell_unusable();
             unusable = self.unusable_now();
+        }
+        // For the human only: whether a clock is wrong is a person's to judge.
+        if let (Caller::Human(_), crate::pyjson::Json::Object(fields)) = (caller, &mut status)
+            && let Some(warning) = self.clock_warning(self.api_tx(|tx| clocks::load(tx))?)
+        {
+            fields.push((
+                "clock_warning".into(),
+                crate::pyjson::Json::String(warning.into()),
+            ));
         }
         if let (false, crate::pyjson::Json::Object(fields)) = (unusable.is_empty(), &mut status) {
             fields.push((

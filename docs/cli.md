@@ -411,6 +411,7 @@ agentconnect status [OPTIONS]
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `--human` | flag | off | Your own view, with the human token: counts what the agent isn't shown, and warns when this computer's clock and the relay's differ. |
 | `--config` | path | none | Path of config.toml. |
 | `--json` | flag | off | Machine-readable output. |
 
@@ -561,7 +562,7 @@ agentconnect send [OPTIONS] GROUP TEXT
 
 ### `agentconnect events`
 
-Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Without --json it explains the events about who holds a role in a group, about a removal that failed, about messages an MCP session left and about a request from a device that claims to be you. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
+Print daemon events (one JSON object per line with --json). Uses the human token: the safety policy's events (held messages, violations) are the human's, and kept until read here. Without --json it explains the events about who holds a role in a group, about a removal that failed, about messages an MCP session left, about clocks that differ and about a request from a device that claims to be you. Warns on stderr when events it asks for are gone (daemon.event_retention_days).
 
 ```text
 agentconnect events [OPTIONS]

@@ -224,7 +224,18 @@ def _unread_queue(messages: object) -> str:
 
 
 @app.command()
-def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
+def status(
+    human: Annotated[
+        bool,
+        typer.Option(
+            "--human",
+            help="Your own view, with the human token: counts what the agent isn't shown, "
+            "and warns when this computer's clock and the relay's differ.",
+        ),
+    ] = False,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
     """Show the running daemon's status (reads the local API), with a warning
     when it has been offline for days: the relay keeps a mailbox for 7. Says so
     too when an MCP session left messages that this runtime doesn't
@@ -232,7 +243,7 @@ def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     what helps."""
     with guard(as_json):
         try:
-            info = connect(config).request("GET", "/v0/status")
+            info = connect(config, human=human).request("GET", "/v0/status")
         except ApiClientError as e:
             if e.code != "database_unusable":
                 raise
@@ -257,6 +268,8 @@ def status(config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
         warning = (info.get("offline") or {}).get("warning")
         if warning:
             typer.echo(f"warning      {warning}")
+        if clock := info.get("clock_warning"):
+            typer.echo(f"warning      {clock}")
         if unread := info.get("mcp_queue_unread"):
             typer.echo(f"mcp queue    {_unread_queue(unread)}")
         for db in info.get("databases_unusable", []):
@@ -2313,8 +2326,8 @@ def events(
     human token: the safety policy's events (held messages, violations) are
     the human's, and kept until read here. Without --json it explains the
     events about who holds a role in a group, about a removal that failed,
-    about messages an MCP session left and about a request from a device that
-    claims to be you.
+    about messages an MCP session left, about clocks that differ and about a
+    request from a device that claims to be you.
     Warns on stderr when events it asks for are gone
     (daemon.event_retention_days)."""
     with guard(as_json):
@@ -2330,6 +2343,8 @@ def events(
                         typer.echo(f"{ev['seq']}  {_when(ev['at'])}  {ev['type']}{scope}")
                         if ev["type"] == "queue_unserved":
                             typer.echo(f"    {_unread_queue(ev['data'].get('messages'))}")
+                        if ev["type"] == "clock_differs":
+                            typer.echo(f"    {ev['data'].get('warning')}")
                         for line in notice(ev):
                             typer.echo(f"    {line}")
                 if not follow:

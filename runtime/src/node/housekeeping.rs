@@ -47,8 +47,8 @@ use crate::retention::{self, Forgetting, Trimmed, Trimming};
 use crate::store::held_times::Ran;
 use crate::store::trusted::Trusted;
 use crate::store::{
-    attempts, events, held_times, inbox, invites, kv, leaves, policy, running, savepoint, settled,
-    trusted,
+    attempts, clocks, events, held_times, inbox, invites, kv, leaves, policy, running, savepoint,
+    settled, trusted,
 };
 use crate::violations::{self, Purging};
 
@@ -283,13 +283,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             self.tell_unusable();
             self.note_heard();
             self.count_running();
-            self.ask_relay_time().await;
+            if self.retention_waits() {
+                self.ask_relay_time().await;
+            }
         }
     }
 
     /// Count the time that has really passed since the last call, for what
     /// runs from a time in the future ([`running::pass`]), noting what does
-    /// now, for the leaves under way ([`leaves::pass`]), and for the time
+    /// now, for the leaves under way ([`leaves::pass`]), for the next notice of
+    /// clocks that differ ([`clocks::pass`]), and for the time
     /// retention goes by ([`trusted`]). It writes only
     /// while there is something to count, and else once an hour. A failure is
     /// logged, and the time is counted by the next call.
@@ -302,27 +305,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
     }
 
-    /// While the clock isn't believed, ask the relay for its own. If the two
-    /// have agreed for long enough, the clock is believed and what is due is
-    /// deleted ([`trusted`]). A relay on this computer has the same clock and
-    /// isn't asked.
-    async fn ask_relay_time(&self) {
-        let waits = || super::lock(&self.housekeeping.counted).is_some_and(|c| c.trusted.waits());
-        if !waits() || !self.link_connected() || self.rest.is_local() {
-            return;
-        }
-        let Some(relay) = self.rest.time().await else {
-            return;
-        };
-        // To the time of the answer; what it changes is stored by the next.
-        self.count_running();
+    /// Whether retention doesn't believe the clock yet ([`trusted`]).
+    pub(super) fn retention_waits(&self) -> bool {
+        super::lock(&self.housekeeping.counted).is_some_and(|c| c.trusted.waits())
+    }
+
+    /// Take the relay's clock for retention, which waits for it, right after a
+    /// count. If the two have agreed for long enough, the clock is believed and
+    /// what is due is deleted ([`trusted`]).
+    pub(super) async fn retention_heard(&self, relay: i64) {
         {
             let _one = super::lock(&self.housekeeping.counting);
             if let Some(counted) = super::lock(&self.housekeeping.counted).as_mut() {
                 counted.trusted = counted.trusted.heard(relay);
             }
         }
-        if waits() {
+        if self.retention_waits() {
             self.count_running();
         } else {
             self.housekeep().await;
@@ -418,6 +416,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             running::pass(tx, now, secs)?;
             leaves::pass(tx, secs)?;
+            clocks::pass(tx, secs)?;
             let stored = match last {
                 Some(c) => Some((c.trusted, c.saved)),
                 None => trusted::load(&*tx)?.map(|t| (t, t)),
@@ -956,4 +955,4 @@ impl<T: Transport + 'static, M: Timer + 'static> Purging for Housekeeper<'_, T, 
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

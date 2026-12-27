@@ -257,6 +257,7 @@ pub mod a2a;
 pub mod a2a_context;
 pub mod attempts;
 pub mod budgets;
+pub mod clocks;
 pub mod doors;
 pub mod events;
 pub mod floor;

@@ -357,6 +357,7 @@ stay the same from one version to the next. The values of `reason` and
 | `relay_rest` | info | `method`, `status`, `ms` | The relay answered an HTTP request in `ms` milliseconds |
 | `relay_restarting_retry` | info | `wait` | The relay restarted; the request goes again in `wait` seconds |
 | `relay_rest_ts_reset` | warning | `reason` | This machine's clock is far behind the time of the last signed request |
+| `clock_differs` | warning | none | This computer's clock and the relay's differ by more than 5 minutes ([safety.md](safety.md#when-the-clock-is-wrong)) |
 | `outbox_throttled` | warning | `kind` | The relay's send limit is used up; every send waits |
 | `outbox_transient` | warning | `kind` | One queued item waits and is tried again |
 | `outbox_failed` | error | `kind` | One queued item failed for good on an error in the runtime |
