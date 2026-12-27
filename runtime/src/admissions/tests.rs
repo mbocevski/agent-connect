@@ -451,18 +451,23 @@ fn who_let_whom_in_is_known_through_other_identities() {
     v.confirmed(&["a1", "b2"]);
     assert_eq!(from(&v, "b2", &["b1"]), LetIn::Yes, "after its removal too");
     // Another instance with the id of one that is barred isn't that one.
+    v.add("d1", "c2");
+    v.add("c2", "b4");
     let copy = Instance {
         mailbox_id: "other".to_owned(),
-        ..i("d1")
+        ..i("c2")
     };
-    assert_eq!(v.0.let_in_by(&i("b3"), &[copy]), LetIn::No);
+    assert_eq!(v.0.let_in_by(&i("b4"), &[copy]), LetIn::No);
+    assert_eq!(from(&v, "b4", &["c2"]), LetIn::Yes);
 }
 
-/// What was there before this instance joined may have been let in by one
-/// that was there too, and by nobody that came later. That holds for one
-/// that left since and joined again.
+/// Nobody can say who let in an instance that was there before this one
+/// joined. If one of its identity is barred it doesn't count, even if that one
+/// came later as far as the record goes: it may have been there earlier too.
+/// A chain that begins with somebody else ends there. Its latest Add decides
+/// about one that came back, and what it let in before stays let in by it.
 #[test]
-fn before_this_instance_joined_only_those_there_can_have_let_in() {
+fn what_was_there_before_this_instance_joined_is_unknown() {
     let start = || {
         View(Admissions::welcomed(
             &all(&["a1", "b1", "b2", "c1"]),
@@ -474,13 +479,24 @@ fn before_this_instance_joined_only_those_there_can_have_let_in() {
     let from = |v: &View, who: &str, barred: &str| v.0.let_in_by(&i(who), &all(&[barred]));
     assert_eq!(from(&v, "b2", "b1"), LetIn::Unknown);
     v.add("c1", "b3");
-    assert_eq!(from(&v, "b2", "b3"), LetIn::No, "it came later");
-    assert_eq!(from(&v, "b3", "b1"), LetIn::Unknown, "through C, maybe");
+    assert_eq!(from(&v, "b2", "b3"), LetIn::Unknown, "in an earlier stay");
+    assert_eq!(
+        from(&v, "b3", "b1"),
+        LetIn::No,
+        "C was there, and let it in"
+    );
+    assert_eq!(from(&v, "c1", "b1"), LetIn::No, "of another identity");
+    v.returns("c1", "b2");
+    assert_eq!(from(&v, "b2", "b3"), LetIn::Unknown, "a return is no Add");
+    v.add("b1", "b4");
     v.leaves("b1");
     v.add("c1", "b1");
-    assert_eq!(from(&v, "b2", "b1"), LetIn::Unknown, "it was there before");
-    v.returns("c1", "b2");
-    assert_eq!(from(&v, "b2", "b3"), LetIn::No, "a return is no admission");
+    assert_eq!(from(&v, "b1", "b3"), LetIn::No, "its latest Add");
+    assert_eq!(
+        from(&v, "b4", "b1"),
+        LetIn::Yes,
+        "let in during its first stay"
+    );
 }
 
 /// An Add by somebody who isn't in the record says nothing of who let it in.
@@ -572,8 +588,7 @@ impl History {
             };
             at = by;
         }
-        let before = |(i, by, _): &(Instance, Option<usize>, bool)| by.is_none() && i == barred;
-        if self.let_in.iter().any(before) {
+        if self.let_in[at].0.identity == barred.identity {
             LetIn::Unknown
         } else {
             LetIn::No

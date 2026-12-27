@@ -75,7 +75,7 @@ pub enum Origin {
 pub enum LetIn {
     /// One of them did.
     Yes,
-    /// None of them did, or the instance was in the group before them.
+    /// None of them did, as far as this instance saw.
     No,
     /// The record doesn't say.
     Unknown,
@@ -173,9 +173,11 @@ impl Admissions {
     /// of any identity. `instance` is in the group; one of `barred` itself
     /// counts as let in by them.
     ///
-    /// The admissions of all that were there when this instance joined are
-    /// kept for this ([`Origin::Before`]): one of `barred` without such an
-    /// entry came later than they, so it let none of them in.
+    /// Nobody can say who let in those that were there when this instance
+    /// joined ([`Origin::Before`]). So a chain that begins with one of the
+    /// identity of one of `barred` is unknown. One of another identity ends the
+    /// chain as let in by none of them: nearly every chain would be unknown
+    /// otherwise.
     #[must_use]
     pub fn let_in_by(&self, instance: &Instance, barred: &[Instance]) -> LetIn {
         let mut at = self.present(instance);
@@ -187,9 +189,8 @@ impl Admissions {
                 Origin::By(id) => self.get(id),
                 Origin::Unknown => None,
                 Origin::Before => {
-                    let before =
-                        |a: &Admission| a.origin == Origin::Before && barred.contains(&a.instance);
-                    return if self.0.iter().any(before) {
+                    let same = |b: &Instance| b.identity == a.instance.identity;
+                    return if barred.iter().any(same) {
                         LetIn::Unknown
                     } else {
                         LetIn::No
