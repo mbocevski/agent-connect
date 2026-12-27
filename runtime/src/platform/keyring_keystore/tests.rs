@@ -527,3 +527,323 @@ fn the_calls_with_no_session_bus() {
         assert!(!text.contains(&scope_of(dir.path()).unwrap()), "{text}");
     }
 }
+
+/// A stand-in for a keyring's connection.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Connection {
+    ended: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+fn ended() -> keyring_core::Error {
+    keyring_core::Error::PlatformFailure("ended".into())
+}
+
+/// A store whose connection ended is opened again once, also for two calls
+/// that find out at the same moment, and both work. Regression: it was opened
+/// once in a process, so every later call failed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_whose_connection_ended_is_opened_again() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    let store = store::Reopened::new(|| {
+        OPENED.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(Connection::default()))
+    });
+    let ask = |c: &Connection| {
+        if c.ended.load(Ordering::SeqCst) {
+            return Err(ended());
+        }
+        Ok(7)
+    };
+    assert_eq!(store.call(ask).unwrap(), 7);
+    assert_eq!(store.call(ask).unwrap(), 7);
+    assert_eq!(OPENED.load(Ordering::SeqCst), 1);
+
+    store.get().unwrap().ended.store(true, Ordering::SeqCst);
+    let both = Barrier::new(2);
+    std::thread::scope(|s| {
+        let calls = [(); 2].map(|()| {
+            s.spawn(|| {
+                let met = std::cell::Cell::new(false);
+                store.call(|c| {
+                    let answer = ask(c);
+                    if !met.replace(true) {
+                        both.wait();
+                    }
+                    answer
+                })
+            })
+        });
+        for call in calls {
+            assert_eq!(call.join().unwrap().unwrap(), 7);
+        }
+    });
+    assert_eq!(OPENED.load(Ordering::SeqCst), 2);
+}
+
+/// While the keyring is away each call fails, and tries to open it anew. What
+/// a store answers with its connection intact is no reason to.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_failed_connection_opens_the_store_again() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static AWAY: AtomicBool = AtomicBool::new(true);
+    static TRIED: AtomicUsize = AtomicUsize::new(0);
+    let store = store::Reopened::new(|| {
+        TRIED.fetch_add(1, Ordering::SeqCst);
+        if AWAY.load(Ordering::SeqCst) {
+            return Err(ended());
+        }
+        Ok(Arc::new(Connection::default()))
+    });
+    let tried = || TRIED.swap(0, Ordering::SeqCst);
+    let unusable = |r: keyring_core::Result<()>| {
+        assert!(matches!(r, Err(keyring_core::Error::NoDefaultStore)));
+    };
+    unusable(store.call(|_| Ok(())));
+    unusable(store.call(|_| Ok(())));
+    assert_eq!(tried(), 2);
+    AWAY.store(false, Ordering::SeqCst);
+    store.call(|_| Ok(())).unwrap();
+    assert_eq!(tried(), 1);
+
+    let intact: [fn() -> keyring_core::Error; 3] = [
+        || keyring_core::Error::NoEntry,
+        || keyring_core::Error::NoStorageAccess("locked".into()),
+        || keyring_core::Error::Ambiguous(Vec::new()),
+    ];
+    for answer in intact {
+        let calls = std::cell::Cell::new(0);
+        let failed = store.call(|_| {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(answer())
+        });
+        assert_eq!(
+            std::mem::discriminant(&failed.unwrap_err()),
+            std::mem::discriminant(&answer())
+        );
+        assert_eq!((calls.get(), tried()), (1, 0));
+    }
+
+    // One that fails again after it was opened isn't held either.
+    let failed = store.call(|_| Err::<(), _>(ended())).unwrap_err();
+    assert!(matches!(failed, keyring_core::Error::PlatformFailure(_)));
+    assert_eq!(tried(), 1);
+    AWAY.store(true, Ordering::SeqCst);
+    unusable(store.call(|_| Ok(())));
+}
+
+/// A Secret Service on a bus of its own, both ended with it. Its keyring is in
+/// the home directory the environment names, unlocked with `password`.
+#[cfg(target_os = "linux")]
+struct PrivateBus {
+    keyring: std::process::Child,
+    bus: std::process::Child,
+}
+
+#[cfg(target_os = "linux")]
+impl PrivateBus {
+    fn start(dir: &Path, password: &str) -> Self {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+
+        // No service directory: nothing but what is started here answers.
+        let config = dir.join("bus.conf");
+        let policy = "<policy context='default'><allow send_destination='*' eavesdrop='true'/>\
+                      <allow eavesdrop='true'/><allow own='*'/></policy>";
+        std::fs::write(
+            &config,
+            format!("<busconfig><type>session</type><listen>unix:path=/unused</listen>{policy}</busconfig>"),
+        )
+        .unwrap();
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        let mut bus = Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--nopidfile", "--print-address"])
+            .arg(format!("--address={address}"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It tells its address once it listens.
+        let mut line = String::new();
+        let told = bus.stdout.take().unwrap();
+        std::io::BufReader::new(told).read_line(&mut line).unwrap();
+        assert!(line.starts_with(&address), "{line}");
+        let keyring = Self::keyring(dir, password);
+        Self { keyring, bus }
+    }
+
+    /// Another keyring in the place of this one, on the same bus.
+    fn restart_keyring(&mut self, dir: &Path, password: &str) {
+        self.keyring.kill().unwrap();
+        self.keyring.wait().unwrap();
+        self.keyring = Self::keyring(dir, password);
+    }
+
+    fn keyring(dir: &Path, password: &str) -> std::process::Child {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut keyring = Command::new("gnome-keyring-daemon")
+            .args(["--foreground", "--unlock", "--components=secrets"])
+            .arg(format!(
+                "--control-directory={}",
+                dir.join("control").display()
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = keyring.stdin.take().unwrap();
+        stdin.write_all(password.as_bytes()).unwrap();
+        keyring
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        for child in [&mut self.keyring, &mut self.bus] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The session bus ends and starts again, or only the keyring does: until then each call fails, and a
+/// read isn't "no entry"; then an entry from before is read by two calls at
+/// once, in the same process. In a copy of this test binary, on a bus and a
+/// keyring of its own, and only where the tests above use a real one.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_keyring_works_again_after_the_bus_came_back() {
+    if std::env::var_os("AC_KEYRING_TEST").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let name = module_path!()
+        .split_once("::")
+        .map(|(_, path)| format!("{path}::the_calls_across_a_restart_of_the_bus"))
+        .unwrap();
+    let mut copy = std::process::Command::new(std::env::current_exe().unwrap());
+    copy.args(["--ignored", "--exact", &name])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", dir.path().join("bus").display()),
+        )
+        .env(PRIVATE_DIR, dir.path());
+    for home in [
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        copy.env(home, dir.path());
+    }
+    let out = copy.output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("1 passed"), "the calls didn't run: {said}");
+}
+
+/// Names the directory of the bus and keyring that the copy may use.
+#[cfg(target_os = "linux")]
+const PRIVATE_DIR: &str = "AC_KEYRING_TEST_PRIVATE_DIR";
+
+/// What runs in the copy, never by itself.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run by the_keyring_works_again_after_the_bus_came_back, on a bus of its own"]
+fn the_calls_across_a_restart_of_the_bus() {
+    use std::time::{Duration, Instant};
+
+    let Some(dir) = std::env::var_os(PRIVATE_DIR).map(PathBuf::from) else {
+        return; // `--ignored` by hand: not on the machine's own keyring
+    };
+    let rng = agentconnect_core::rng::Rng::for_test("keyring-restart");
+    let password = agentconnect_core::encoding::hex(&rng.array::<16>().unwrap());
+    let secret = rng.array::<32>().unwrap();
+    let ready = || {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !keyring_usable() {
+            assert!(Instant::now() < until, "the keyring didn't start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // The same without asking the store.
+    let owned = || {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !has_owner() {
+            assert!(Instant::now() < until, "the keyring didn't start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let data = tempfile::tempdir_in(&dir).unwrap();
+    let store = KeyringKeyStore::open(data.path()).unwrap();
+    let read = || store.get("identity").map(|kept| kept.map(|s| s.to_vec()));
+    assert!(read().is_err());
+
+    let bus = PrivateBus::start(&dir, &password);
+    ready();
+    assert_eq!(read(), Ok(None));
+    store.put("identity", &secret).unwrap();
+    assert_eq!(read(), Ok(Some(secret.to_vec())));
+
+    drop(bus);
+    assert!(read().is_err());
+    assert!(store.put_new("identity", &secret).is_err());
+    assert!(!keyring_usable());
+
+    let both_read = || {
+        std::thread::scope(|s| {
+            for call in [(); 2].map(|()| s.spawn(read)) {
+                assert_eq!(call.join().unwrap(), Ok(Some(secret.to_vec())));
+            }
+        });
+    };
+    let bus = PrivateBus::start(&dir, &password);
+    ready();
+    both_read();
+    // Once more, with nothing asked in between: both calls still have the
+    // connection that ended.
+    drop(bus);
+    let mut bus = PrivateBus::start(&dir, &password);
+    owned();
+    both_read();
+    // The keyring alone: the connection is up, but knows no session.
+    bus.restart_keyring(&dir, &password);
+    owned();
+    both_read();
+    // From a task, as the node's calls come.
+    bus.restart_keyring(&dir, &password);
+    owned();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let kept = runtime.block_on(async { read() });
+    assert_eq!(kept, Ok(Some(secret.to_vec())));
+}
+
+/// Whether a Secret Service is on the bus.
+#[cfg(target_os = "linux")]
+fn has_owner() -> bool {
+    let out = std::process::Command::new("dbus-send")
+        .args(["--session", "--print-reply", "--dest=org.freedesktop.DBus"])
+        .args(["/", "org.freedesktop.DBus.NameHasOwner"])
+        .arg("string:org.freedesktop.secrets")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains("true")
+}

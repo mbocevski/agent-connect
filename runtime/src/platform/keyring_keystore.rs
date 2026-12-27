@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use base64ct::{Base64, Encoding as _};
+use keyring_core::Entry;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -146,7 +147,10 @@ impl KeyStore for KeyringKeyStore {
     }
 }
 
-/// Whether the OS keyring can be used (`keyring_usable`): its store opened.
+/// Whether the OS keyring can be used now (`keyring_usable`): its store is
+/// open, or opens. A keystore that was opened on the keyring stays on it
+/// whatever this says later: while the keyring is away its calls fail, and
+/// they work again once it is back.
 #[must_use]
 pub fn keyring_usable() -> bool {
     store::usable()
@@ -268,19 +272,17 @@ fn deleted(deletion: keyring_core::Result<()>) -> Result<bool, KeyStoreError> {
 /// Each call runs with no Keychain prompt ([`no_prompt`]).
 impl Credentials for Native {
     fn get(&self, service: &str, user: &str) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
-        no_prompt(|| got(store::entry(service, user).and_then(|e| e.get_password())))
+        no_prompt(|| got(store::with_entry(service, user, Entry::get_password)))
     }
 
     fn set(&self, service: &str, user: &str, password: &str) -> Result<(), KeyStoreError> {
         no_prompt(|| {
-            store::entry(service, user)
-                .and_then(|entry| entry.set_password(password))
-                .map_err(failed)
+            store::with_entry(service, user, |entry| entry.set_password(password)).map_err(failed)
         })
     }
 
     fn delete(&self, service: &str, user: &str) -> Result<bool, KeyStoreError> {
-        no_prompt(|| deleted(store::entry(service, user).and_then(|e| e.delete_credential())))
+        no_prompt(|| deleted(store::with_entry(service, user, Entry::delete_credential)))
     }
 }
 

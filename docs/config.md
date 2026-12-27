@@ -295,6 +295,11 @@ of its own Keychain calls fail at that moment instead of asking.
 On Linux the Secret Service doesn't ask per program, and the file keystore
 (`daemon.keystore = "file"`) has no such question.
 
+If the connection to the Secret Service ends on Linux, because the session bus
+or the keyring's program was restarted, the daemon opens it again at the next
+use. While the keyring is away, what needs a key fails or waits; the daemon
+never turns to key files instead.
+
 ## Log lines
 
 The daemon writes its log to standard error, one JSON object a line, with the
