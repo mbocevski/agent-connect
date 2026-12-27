@@ -1005,7 +1005,7 @@ async def test_rust_nodes_make_receive_and_finish_each_kind_of_commit(
     # An Update: a day after its last own commit, b renews its leaf before
     # its next message, and a and c merge it.
     epoch = a.epoch(gid)
-    await cluster.advance(UPDATE_AFTER_SECS)
+    b.advance_alone(UPDATE_AFTER_SECS)
     await b.send(gid, {"text": "a day on"})
     assert await c.wait_texts(gid, 1) == ["a day on"]
     await converged(nodes, gid)

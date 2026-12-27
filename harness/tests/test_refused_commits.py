@@ -313,9 +313,10 @@ async def update_refused_then_removal(
     lie = Lie(a) if landed else None
     if not landed:
         a.proxy.fail_next("send", "bad_request", kind="commit")
-    # Long enough for the group's next message to begin with a key update.
-    await advance(8 * 24 * 3600)
-    await a.send(gid, {"text": "first"})
+    # The owner renews its key by itself, up to an hour after a day that it
+    # missed (SPEC 3.1).
+    await advance(24 * 3600)
+    await advance_until(advance, 600, lambda: bool(commits))
     await a.wait(lambda: a.outbox_queued == 0)
     # The update was the runtime's own: nobody is told that it was refused.
     assert not events(a, gid, "commit_failed")

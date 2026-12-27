@@ -336,7 +336,9 @@ async def test_verify_no_after_a_fork_for_a_plain_member(
     cli_c = await serve(c)
     malicious_relay(c).fork_own_commits()
     # No route sends an Update: its cadence does, before a message (SPEC 3.1).
-    await cluster.advance(UPDATE_AFTER_SECS)
+    # A commit of the others' would bring them to the same epoch number, and
+    # the relay would refuse nothing.
+    c.advance_alone(UPDATE_AFTER_SECS)
     await c.send(gid, {"text": "hi"})
     # An epoch of its own: nobody else got the commit.
     await c.wait(lambda: c.epoch(gid) == a.epoch(gid) + 1)

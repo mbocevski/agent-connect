@@ -103,7 +103,7 @@ async def test_a_leave_waits_for_the_members_own_commit(
     """The leaver's own key update waits for its answer: nothing can be
     proposed until it is settled."""
     (a, _b, c), gid = await group(3)
-    await cluster.advance(UPDATE_AFTER_SECS + 1)
+    c.advance_alone(UPDATE_AFTER_SECS + 1)
     epoch = a.epoch(gid)
     held = Held(c)
     await c.send(gid, {"text": "renews the keys first"})
@@ -159,7 +159,7 @@ def _told(node: Node, group_id: str) -> list[str]:
 async def _own_commit_unanswered(cluster: Cluster, a: Node, c: Node, gid: str) -> None:
     """``c`` sent a key update the relay took and ``a`` applied; its answer
     and its fan-out copy are held back."""
-    await cluster.advance(UPDATE_AFTER_SECS + 1)
+    c.advance_alone(UPDATE_AFTER_SECS + 1)
     epoch = a.epoch(gid)
     Held(c)
     await c.send(gid, {"text": "renews the keys first"})
@@ -221,7 +221,7 @@ async def test_a_commit_the_relay_never_got_is_sent_again(
     cluster: Cluster, group: GroupFixture
 ) -> None:
     (a, _b, c), gid = await group(3)
-    await cluster.advance(UPDATE_AFTER_SECS + 1)
+    c.advance_alone(UPDATE_AFTER_SECS + 1)
     epoch = a.epoch(gid)
     lost: list[dict[str, Any]] = []
 
