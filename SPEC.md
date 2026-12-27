@@ -728,6 +728,8 @@ B unwraps the Welcome with `welcome_key` (§6.4). B MUST:
   `owner`, every `admins` entry and `floor_moderator` (if set) MUST be
   valid identity identifiers, and its limits MUST be in the ranges of §9.1.
   The owner is **not** required to be a current member.
+- Abort if the epoch is above 2^53 − 1, the largest integer in the
+  protocol's JSON (§3.2).
 - Verify the instance certificates of every leaf, and that the group does
   not exceed its `max_members`.
 - Delete `welcome_key` and the invite secret after a successful join.
