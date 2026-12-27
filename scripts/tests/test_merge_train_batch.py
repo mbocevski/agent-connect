@@ -2180,6 +2180,10 @@ def _browser_prs(world: World, *numbers: int) -> None:
         "core/src/x.rs",
         "harness/browser/tests/x.py",
         "scripts/browser-tests.sh",
+        "relay/src/x.rs",
+        "harness/src/x.py",
+        "Cargo.lock",
+        "rust-toolchain.toml",
     ],
 )
 def test_a_batch_that_changes_the_browser_member_waits_for_its_browser_tests(
@@ -2196,7 +2200,9 @@ def test_a_batch_that_changes_the_browser_member_waits_for_its_browser_tests(
     )
 
 
-@pytest.mark.parametrize("file", ["docs/core/x.md", "relay/src/x.rs", "runtime-wasm.md"])
+@pytest.mark.parametrize(
+    "file", ["docs/core/x.md", "directory/src/x.rs", "harness/tests/x.py", "runtime-wasm.md"]
+)
 def test_any_other_batch_starts_no_browser_tests(world: World, file: str) -> None:
     world.prs(1, files={1: (file, "x\n")})
     result = world.train("--batch", "1")

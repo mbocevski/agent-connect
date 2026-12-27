@@ -956,7 +956,8 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
 # any of it also needs browser-tests, which ci.yml leaves out: a pull request
 # runs them only when the set itself changes, and the tree that lands may
 # differ from what each pull request had.
-browser_paths=(runtime-wasm runtime core harness/browser scripts/browser-tests.sh)
+browser_paths=(runtime-wasm runtime core relay harness/src harness/browser
+    scripts/browser-tests.sh Cargo.lock rust-toolchain.toml)
 
 # Starts browser-tests on the train branch when what it changes on $1, its
 # start, calls for them.
