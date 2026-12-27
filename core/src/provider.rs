@@ -307,6 +307,15 @@ struct Injected {
     times: usize,
 }
 
+/// The last outage of a store ([`StoreFaults::last_failure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failed {
+    /// What it was.
+    pub trouble: Trouble,
+    /// When, in seconds since the epoch, if the store was given a clock.
+    pub at: Option<u64>,
+}
+
 #[derive(Default)]
 struct Faults {
     /// Whether a call failed since [`StoreFaults::begin`].
@@ -322,6 +331,11 @@ struct Faults {
     /// What the last outage was, until something was written
     /// ([`StoreFaults::trouble`]).
     trouble: Mutex<Option<Trouble>>,
+    /// What the last outage was and its time, whatever was written since
+    /// ([`StoreFaults::last_failure`]).
+    last: Mutex<Option<Failed>>,
+    /// The clock that gives its time ([`StoreFaults::time_by`]).
+    clock: std::sync::OnceLock<Arc<dyn crate::clock::Clock>>,
     /// Test-only: the calls that fail.
     injected: Mutex<Option<Injected>>,
     armed: AtomicBool,
@@ -438,6 +452,31 @@ impl StoreFaults {
         {
             *last = trouble.or(*last).or(Some(Trouble::Other));
         }
+        let failed = last.map(|trouble| Failed {
+            trouble,
+            at: self.0.clock.get().map(|c| c.unix_millis() / 1000),
+        });
+        *self.last_lock() = failed;
+    }
+
+    fn last_lock(&self) -> std::sync::MutexGuard<'_, Option<Failed>> {
+        self.0
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The last outage, also once the store works again: whoever tells of it
+    /// later says what it was.
+    #[must_use]
+    pub fn last_failure(&self) -> Option<Failed> {
+        *self.last_lock()
+    }
+
+    /// Takes the times of the outages from `clock`. Only the first one set
+    /// counts.
+    pub fn time_by(&self, clock: Arc<dyn crate::clock::Clock>) {
+        let _ = self.0.clock.set(clock);
     }
 
     fn trouble_lock(&self) -> std::sync::MutexGuard<'_, Option<Trouble>> {
@@ -2679,6 +2718,30 @@ mod tests {
             (faults.reopened(), faults.trouble()),
             (3, Some(Trouble::Moved))
         );
+    }
+
+    /// The last outage is kept with its time once the store works again, until
+    /// the next one. Without a clock it has no time.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[test]
+    fn the_last_outage_is_kept_with_its_time() {
+        use rusqlite::ffi;
+        let secs = std::time::Duration::from_secs;
+        let failed = |trouble, at| Some(Failed { trouble, at });
+        let faults = StoreFaults::default();
+        assert_eq!(faults.last_failure(), None);
+        faults.note(&sqlite_failure(ffi::SQLITE_FULL));
+        assert_eq!(faults.last_failure(), failed(Trouble::Full, None));
+
+        let clock = Arc::new(crate::clock::FakeClock::new(secs(5000)));
+        faults.time_by(Arc::clone(&clock) as Arc<dyn crate::clock::Clock>);
+        faults.note(&sqlite_failure(ffi::SQLITE_FULL));
+        clock.advance(secs(60));
+        faults.works();
+        assert_eq!(faults.trouble(), None);
+        assert_eq!(faults.last_failure(), failed(Trouble::Full, Some(5000)));
+        faults.note(&sqlite_failure(ffi::SQLITE_LOCKED));
+        assert_eq!(faults.last_failure(), failed(Trouble::Busy, Some(5060)));
     }
 
     /// Each statement of the store's own that SQLite refuses is a storage

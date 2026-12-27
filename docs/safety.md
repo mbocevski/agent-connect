@@ -235,7 +235,10 @@ and the rest of the status is missing. A call to the local API, or of an
 embedded agent, that met the failure gets the code `database_unusable` with the
 same sentence. The log has a line `database_unusable` and your human gets an
 event with that name once it can be recorded, at most once an hour for each
-database, with the number of failures since the last one. A damaged file stays
+database, with the number of failures since the last one. If the database works
+again by the time your human is told, the event still says what was wrong, with
+`over: true` and the time of the last failure (`failed_at`, in seconds since 1970);
+`help` then asks for nothing that has been done already. A damaged file stays
 in the status until nothing has failed in it for 5 minutes.
 
 After 7 days, as long as the relay keeps a message, the daemon gives one it set

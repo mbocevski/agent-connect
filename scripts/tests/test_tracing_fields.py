@@ -63,6 +63,8 @@ CODE_FIELDS = {
     "delay",
     "error",
     "event",
+    # When a database last failed, unix seconds: a time.
+    "failed_at",
     "failure",
     "has_card",
     "intent",
@@ -75,6 +77,8 @@ CODE_FIELDS = {
     "ms",
     # The local API's TCP certificate's expiry, unix seconds: a time.
     "not_after",
+    # Whether a database works again: `true`, or not there.
+    "over",
     "owner",
     "path",
     "pid",
