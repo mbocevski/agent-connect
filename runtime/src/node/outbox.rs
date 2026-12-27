@@ -4290,6 +4290,41 @@ pub(super) mod tests {
         );
     }
 
+    /// A relay that refuses every message and delivers no commit: all that
+    /// were queued fail within the one limit, in order, and none is kept.
+    #[tokio::test]
+    async fn the_messages_queued_behind_a_refused_one_fail_with_it() {
+        let (_dir, node, group, mut peer) = connected_to_peer().await;
+        let ids = [(); 3].map(|()| queue(&node, &group));
+        for _ in 1..crate::outbox::MAX_COMMIT_ATTEMPTS {
+            refused_two_behind(&node, &mut peer, &ids[0]).await;
+            assert_eq!(row(&node, &ids[0])[0], SqlValue::Text("queued".into()));
+            node.timer.advance(Duration::from_secs(60));
+        }
+        for id in &ids {
+            assert_eq!(row(&node, id)[0], SqlValue::Text("queued".into()));
+            refused_two_behind(&node, &mut peer, id).await;
+            assert_eq!(row(&node, id)[0], SqlValue::Text("failed".into()));
+        }
+        let told = query(
+            &node,
+            "SELECT json_extract(data, '$.msg_id'), json_extract(data, '$.code') \
+             FROM events WHERE type = 'send_failed' ORDER BY seq",
+        );
+        let want = ids.map(|id| {
+            let code = "attempts_exhausted".to_owned();
+            vec![SqlValue::Text(id), SqlValue::Text(code)]
+        });
+        assert_eq!(told, want);
+        // One sent now waits for the commit.
+        let later = queue(&node, &group);
+        refused_two_behind(&node, &mut peer, &later).await;
+        assert_eq!(row(&node, &later)[0], SqlValue::Text("queued".into()));
+        next_epoch(&node, &group);
+        assert_eq!(drained(&node, &mut peer).await.len(), 1);
+        assert_eq!(row(&node, &later)[0], SqlValue::Text("done".into()));
+    }
+
     /// The run that drops a refused envelope stops before it seals another:
     /// the store has dropped it too.
     #[tokio::test]

@@ -53,8 +53,8 @@ pub const COMMIT_RECHECK_SECS: f64 = 60.0;
 pub const RATE_WINDOW_SECS: f64 = 1.0;
 /// How many "not now" answers a row's own sends get before it fails.
 pub const MAX_COMMIT_ATTEMPTS: u32 = 8;
-/// How long after a message's first epoch conflict the ones that a new epoch
-/// follows don't count toward its [`MAX_COMMIT_ATTEMPTS`] tries: commits that
+/// How long after a message's first epoch conflict a new epoch starts the count
+/// of its [`MAX_COMMIT_ATTEMPTS`] tries again: commits that
 /// never stop can't hold its lane for good.
 pub const BEHIND_SECS: f64 = 600.0;
 /// How long the relay answers a commit with `internal`, at least, before the
@@ -213,6 +213,15 @@ struct Behind {
     waits: Option<(String, u64, f64)>,
 }
 
+/// A group in which a message waited for a commit until its last try failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Spent {
+    /// The epoch the message was sealed in.
+    epoch: u64,
+    /// The last row queued behind it, once [`Scheduler::next_row`] has looked.
+    through: Option<i64>,
+}
+
 /// The outbox's scheduling state (`Engine._postponed`, `_refusals`,
 /// `_throttled_until`, `_throttle`, `_app_gate` and `_app_gate_ends`).
 /// Nothing of it is kept across a restart, as in the Python runtime.
@@ -223,6 +232,7 @@ pub struct Scheduler {
     /// how many did.
     unanswered: BTreeMap<i64, (String, f64, u32)>,
     behind: BTreeMap<i64, Behind>,
+    spent: BTreeMap<String, Spent>,
     throttled_until: f64,
     throttle: Delays,
     app_gate: (u64, f64),
@@ -244,6 +254,7 @@ impl std::fmt::Debug for Scheduler {
             .field("refusals", &self.refusals)
             .field("unanswered", &self.unanswered)
             .field("behind", &self.behind)
+            .field("spent", &self.spent)
             .field("throttled_until", &self.throttled_until)
             .field("app_gate", &self.app_gate)
             .field("app_gate_ends", &self.app_gate_ends)
@@ -281,6 +292,7 @@ impl Scheduler {
             refusals: BTreeMap::new(),
             unanswered: BTreeMap::new(),
             behind: BTreeMap::new(),
+            spent: BTreeMap::new(),
             throttled_until: 0.0,
             throttle: Delays::default(),
             app_gate: (0, 0.0),
@@ -357,6 +369,7 @@ impl Scheduler {
         let unconfirmed = queue.unconfirmed_commits()?;
         if self.postponed.is_empty()
             && !waiting
+            && self.spent.is_empty()
             && !held
             && stale.is_empty()
             && unconfirmed.is_empty()
@@ -369,6 +382,16 @@ impl Scheduler {
         // Rows finished some other way.
         self.postponed.retain(|seq, _| queued.contains(seq));
         self.behind.retain(|seq, _| queued.contains(seq));
+        self.spent.retain(|group_id, spent| {
+            let mut rows = lanes
+                .iter()
+                .filter(|(_, lane)| lane.as_ref() == Some(group_id))
+                .map(|(seq, _)| *seq);
+            if spent.through.is_none() {
+                spent.through = rows.clone().max();
+            }
+            queue.awaits_epoch(group_id, spent.epoch) && rows.any(|seq| Some(seq) <= spent.through)
+        });
         let mut seen: BTreeSet<Option<&str>> = BTreeSet::new();
         for (seq, lane) in &lanes {
             let lane = lane.as_deref();
@@ -496,8 +519,10 @@ impl Scheduler {
     /// epoch here now; `late`: commits the relay took haven't come yet, so
     /// the message waits for the next, at most [`REBUILD_WAIT_SECS`]. Each
     /// such answer counts toward the message's [`MAX_COMMIT_ATTEMPTS`]
-    /// tries, but for one that a new epoch follows, in the first
-    /// [`BEHIND_SECS`]. The counts start again with the runtime.
+    /// tries, but in the first [`BEHIND_SECS`] a new epoch starts the count
+    /// again. The messages queued behind one that waited until its last try
+    /// failed don't wait either, until a new epoch comes: the group has one
+    /// limit, not one for each. The counts start again with the runtime.
     pub fn conflicted(
         &mut self,
         seq: i64,
@@ -513,22 +538,36 @@ impl Scheduler {
             waits: None,
         });
         if at > sealed && now - behind.since < BEHIND_SECS {
+            behind.tries = 0;
             return Conflict::Again;
         }
         behind.tries += 1;
-        if behind.tries >= MAX_COMMIT_ATTEMPTS {
+        let waits = at <= sealed && late;
+        let spent = waits
+            && self
+                .spent
+                .get(group_id)
+                .is_some_and(|s| at <= s.epoch && s.through.is_none_or(|last| seq <= last));
+        if spent || behind.tries >= MAX_COMMIT_ATTEMPTS {
+            if waits && !spent {
+                let new = Spent {
+                    epoch: sealed,
+                    through: None,
+                };
+                self.spent.insert(group_id.to_owned(), new);
+            }
             self.behind.remove(&seq);
             return Conflict::Fail;
         }
-        if at > sealed || !late {
+        if !waits {
             return Conflict::Again;
         }
         behind.waits = Some((group_id.to_owned(), sealed, now + REBUILD_WAIT_SECS));
         Conflict::Wait
     }
 
-    /// End the waits for an epoch that came, whose conflict then doesn't
-    /// count, or that lasted long enough.
+    /// End the waits for an epoch that came, which starts the message's count
+    /// again, or that lasted long enough.
     fn end_epoch_waits(&mut self, queue: &dyn Queue, now: f64) {
         for behind in self.behind.values_mut() {
             let Some((group_id, sealed, until)) = &behind.waits else {
@@ -536,7 +575,7 @@ impl Scheduler {
             };
             if !queue.awaits_epoch(group_id, *sealed) {
                 if now - behind.since < BEHIND_SECS {
-                    behind.tries -= 1;
+                    behind.tries = 0;
                 }
                 behind.waits = None;
             } else if *until <= now {
@@ -729,6 +768,113 @@ mod tests {
             assert_eq!(sched.conflicted(1, "g", 5, 5, false, now), Conflict::Again);
         }
         assert_eq!(sched.conflicted(1, "g", 5, 5, false, now), Conflict::Fail);
+    }
+
+    /// Has `seq` use up its tries from `now` on, a minute's wait each, and gives
+    /// the time after them.
+    fn used_up(sched: &mut Scheduler, queue: &Lanes, seq: i64, mut now: f64) -> f64 {
+        for _ in 1..MAX_COMMIT_ATTEMPTS {
+            assert_eq!(next(sched, queue, now), Some(seq));
+            let taken = sched.conflicted(seq, "g", queue.epoch, queue.epoch, true, now);
+            assert_eq!(taken, Conflict::Wait);
+            now += REBUILD_WAIT_SECS;
+        }
+        assert_eq!(next(sched, queue, now), Some(seq));
+        let taken = sched.conflicted(seq, "g", queue.epoch, queue.epoch, true, now);
+        assert_eq!(taken, Conflict::Fail);
+        now
+    }
+
+    /// The messages queued behind one that used up its tries have used them up
+    /// too: each is tried once more and doesn't wait. One queued later has
+    /// tries of its own, and so have the messages of other groups.
+    #[test]
+    fn the_messages_queued_behind_one_that_failed_dont_wait_again() {
+        let mut sched = scheduler();
+        let mut queue = Lanes {
+            rows: vec![(1, "g"), (2, "g"), (3, "g")],
+            epoch: 5,
+        };
+        let now = used_up(&mut sched, &queue, 1, 0.0);
+        assert!((now - 420.0).abs() < 1e-6, "{now}");
+        for seq in [2, 3] {
+            sched.finished(seq - 1, false);
+            queue.rows.remove(0);
+            assert_eq!(next(&mut sched, &queue, now), Some(seq));
+            queue.rows.push((seq + 2, "g"));
+            queue.rows.push((seq + 4, "other"));
+            let taken = sched.conflicted(seq, "g", 5, 5, true, now);
+            assert_eq!(taken, Conflict::Fail, "{seq}");
+        }
+        sched.finished(3, false);
+        queue.rows = vec![(4, "g"), (6, "other")];
+        assert_eq!(next(&mut sched, &queue, now), Some(4));
+        assert_eq!(sched.conflicted(4, "g", 5, 5, true, now), Conflict::Wait);
+        assert_eq!(next(&mut sched, &queue, now), Some(6));
+        let taken = sched.conflicted(6, "other", 5, 5, true, now);
+        assert_eq!(taken, Conflict::Wait);
+    }
+
+    /// Once a commit comes, the messages behind one that failed have all
+    /// their tries again.
+    #[test]
+    fn a_commit_gives_the_messages_behind_a_failed_one_their_tries_again() {
+        let mut sched = scheduler();
+        let mut queue = Lanes {
+            rows: vec![(1, "g"), (2, "g")],
+            epoch: 5,
+        };
+        let now = used_up(&mut sched, &queue, 1, 0.0);
+        sched.finished(1, false);
+        queue.rows.remove(0);
+        assert_eq!(next(&mut sched, &queue, now), Some(2));
+        queue.epoch = 6;
+        used_up(&mut sched, &queue, 2, now);
+    }
+
+    /// A message that failed without a commit on its way to wait for, as a
+    /// short code's does, leaves the others all their tries.
+    #[test]
+    fn a_failure_without_a_wait_takes_no_tries_from_the_others() {
+        let mut sched = scheduler();
+        let mut queue = Lanes {
+            rows: vec![(1, "g"), (2, "g")],
+            epoch: 5,
+        };
+        for _ in 1..MAX_COMMIT_ATTEMPTS {
+            assert_eq!(sched.conflicted(1, "g", 5, 5, false, 0.0), Conflict::Again);
+        }
+        assert_eq!(sched.conflicted(1, "g", 5, 5, false, 0.0), Conflict::Fail);
+        sched.finished(1, false);
+        queue.rows.remove(0);
+        used_up(&mut sched, &queue, 2, 0.0);
+    }
+
+    /// A commit that comes gives a message all its tries again, whether it
+    /// came after the relay's answer or before it.
+    #[test]
+    fn a_commit_starts_a_messages_tries_again() {
+        for waits in [true, false] {
+            let mut sched = scheduler();
+            let mut queue = Lanes {
+                rows: vec![(1, "g")],
+                epoch: 5,
+            };
+            for minute in 1..MAX_COMMIT_ATTEMPTS {
+                let now = f64::from(minute - 1) * REBUILD_WAIT_SECS;
+                assert_eq!(sched.conflicted(1, "g", 5, 5, true, now), Conflict::Wait);
+                if waits && minute == MAX_COMMIT_ATTEMPTS - 1 {
+                    queue.epoch = 6;
+                }
+                let now = now + REBUILD_WAIT_SECS;
+                assert_eq!(next(&mut sched, &queue, now), Some(1));
+            }
+            if !waits {
+                queue.epoch = 6;
+                assert_eq!(sched.conflicted(1, "g", 5, 6, true, 420.0), Conflict::Again);
+            }
+            used_up(&mut sched, &queue, 1, 420.0);
+        }
     }
 
     /// Conflicts that a new epoch follows don't count, however many, until
