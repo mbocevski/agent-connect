@@ -1002,6 +1002,32 @@ class Supervised(Member):
         )
 
 
+async def test_a_page_has_no_origin_for_its_own_worker(page: Page) -> None:
+    """What `serve` relies on when it drops a message that has one: in every
+    engine a page's message to the worker it made has none, also the first,
+    which brings a port."""
+    origins = await page.evaluate(
+        """async () => {
+          const script = `onmessage = ({ origin, ports }) => postMessage([origin, ports.length])`;
+          const url = URL.createObjectURL(new Blob([script], { type: "text/javascript" }));
+          const said = [];
+          for (const type of ["module", "classic"]) {
+            const worker = new Worker(url, { type });
+            const both = new Promise((done, fail) => {
+              worker.onerror = (e) => fail(new Error(e.message));
+              worker.onmessage = ({ data }) => { if (said.push(data) % 2 === 0) done(); };
+            });
+            worker.postMessage(["human"], [new MessageChannel().port2]);
+            worker.postMessage([1, "add", [1, 2]]);
+            await both;
+            worker.terminate();
+          }
+          return said;
+        }"""
+    )
+    assert origins == [["", 1], ["", 0]] * 2
+
+
 async def test_a_worker_script_serves_only_what_it_was_given(page: Page, site: str) -> None:
     """A name that every object has isn't a call, an answer that can't be sent
     is an error and not silence, and a page can't serve at all: there, other

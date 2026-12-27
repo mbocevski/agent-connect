@@ -420,6 +420,37 @@ assert.match(HELP.storage, /may be full, or the data may be damaged/);
     ...["constructor", "valueOf", "toString", "missing"].map((n) => [n, false, "no such call", undefined]),
     ["unsendable", false, "the answer can't be sent"], ["add", true, 3]]);
 }
+// A page's message to its own worker has no origin. One that has comes from
+// elsewhere, as every page's does in a service worker: it opens no port and
+// calls nothing, and the page's own first message still counts as the first.
+{
+  const scope = new EventTarget(), said = [];
+  scope.postMessage = (m) => said.push(structuredClone(m));
+  let calls = 0;
+  serve({ add: (a, b) => { calls += 1; return a + b; } }, scope, { compare: () => "the code" });
+  const ask = async (data, ports, origin) => {
+    scope.dispatchEvent(new MessageEvent("message", { data, ports, origin }));
+    await settled();
+  };
+  const opened = async (origin) => {
+    const { port1, port2 } = new MessageChannel(), heard = [];
+    port1.onmessage = (e) => heard.push(e.data);
+    await ask(["human"], [port2], origin);
+    port1.postMessage([1, "compare", []]);
+    await new Promise((done) => setTimeout(done, 20));
+    port1.close();
+    port2.close();
+    return heard;
+  };
+  for (const origin of ["https://app.example.org", "null"]) {
+    assert.deepEqual(await opened(origin), []);
+    await ask([2, "add", [1, 2]], [], origin);
+  }
+  assert.deepEqual([said, calls], [[["ready"]], 0]);
+  assert.deepEqual(await opened(""), [[1, true, "the code"]]);
+  await ask([3, "add", [1, 2]], [], "");
+  assert.deepEqual([said, calls], [[["ready"], [3, true, 3]], 1]);
+}
 // The person's functions have no name on the worker's own channel, and only the
 // first message can open the port for them.
 for (const inTime of [true, false]) {

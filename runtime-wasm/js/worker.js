@@ -58,7 +58,11 @@ export function serve(exports, scope = globalThis, human = {}) {
     }
   };
   let first = true;
-  scope.addEventListener("message", ({ data, ports }) => {
+  scope.addEventListener("message", ({ data, ports, origin }) => {
+    // The page's messages to its own worker have none. One that has comes from
+    // elsewhere, such as a service worker's, to which every page of the site can
+    // post: not heard, nor taken for the first.
+    if (origin !== "") return;
     const opens = first && data[0] === "human";
     first = false;
     if (!opens) return answer(exports, scope, data);
