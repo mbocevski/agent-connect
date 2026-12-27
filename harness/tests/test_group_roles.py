@@ -729,8 +729,10 @@ async def test_an_owners_removal_beaten_by_another_commit_still_takes_the_role(
         await b.wait(lambda: len(info(b, gid)["pending_leaves"]) == 1)
         # The owner, the lowest leaf, doesn't hear of it: another commits it.
         await advance_until(advance, 60, lambda: status(c, gid) == "left")
-        await b.idle()
-        await d.idle()
+        # A step of the clock can end the wait of the one that commits it just
+        # as its commit is taken: the row runs again after a second.
+        for x in (b, d):
+            await advance_until(advance, 1, lambda x=x: x.outbox_queued == 0)
     else:
         await b.remove_member(gid, c.me)
         await c.wait(lambda: status(c, gid) == "removed")
