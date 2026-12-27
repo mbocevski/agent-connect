@@ -29,6 +29,23 @@ struct Known {
     pending: BTreeSet<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once, after the last checks and before the note ends.
+    static CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What of a removal waits in the outbox.
+#[derive(Default)]
+struct Left {
+    /// The one instance that it is for, if the group's list has it.
+    instance: Option<String>,
+    /// Its rows that aren't built yet.
+    queued: Vec<outbox::OutboxRow>,
+    successions: Vec<outbox::OutboxRow>,
+}
+
 fn refused(status: u16, code: &str, message: &str) -> Stop {
     Stop::Refused(ApiError::new(status, code, message))
 }
@@ -178,14 +195,14 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(json_object! {"status": "withdrawn", "succession_waits": waits})
     }
 
-    /// The checks, and then nothing of the removal waits any more.
-    fn unqueue(
+    /// What of a removal is left to take back, once nothing is in the way.
+    fn withdrawable(
         &self,
         t: &InTx<'_, T, M>,
         group_id: &str,
         identity: &str,
         mailbox: Option<&str>,
-    ) -> Result<(), Stop> {
+    ) -> Result<Left, Stop> {
         active(t, group_id)?;
         let known = self.known(group_id)?;
         if known.unconfirmed {
@@ -214,12 +231,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let instance = mailbox.and_then(|m| known.instance(m));
         if mailbox.is_some() && instance.is_none() {
             // Not in the group's list any more: no row can name it.
-            return Ok(());
+            return Ok(Left::default());
         }
-        let instance = instance.as_deref();
-        let (rows, successions) = t
+        let (mut rows, successions) = t
             .stored(|tx| {
-                let rows = rows_of(tx, group_id, identity, instance)?;
+                let rows = rows_of(tx, group_id, identity, instance.as_deref())?;
                 let successions = match instance {
                     None => successions_of(tx, group_id, identity)?,
                     Some(_) => Vec::new(),
@@ -233,7 +249,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if rows.iter().any(in_flight_now) || successions.iter().any(|r| sent(r, pending)) {
             return Err(in_flight());
         }
-        for row in rows.iter().filter(|r| r.state == "queued") {
+        rows.retain(|r| r.state == "queued");
+        Ok(Left {
+            instance,
+            queued: rows,
+            successions,
+        })
+    }
+
+    /// The checks, and then nothing of the removal waits any more.
+    fn unqueue(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        identity: &str,
+        mailbox: Option<&str>,
+    ) -> Result<(), Stop> {
+        let left = self.withdrawable(t, group_id, identity, mailbox)?;
+        let instance = left.instance.as_deref();
+        for row in &left.queued {
             let rest: Vec<&str> = named(row).unwrap_or_default();
             let rest: Vec<&str> = rest.into_iter().filter(|i| Some(*i) != instance).collect();
             t.stored(|tx| {
@@ -259,10 +293,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         Ok(())
     }
 
-    /// Ends the note, once nothing of the removal waits. The outbox looks at a
-    /// removal's row again in the step that builds it, so nothing notes that
-    /// one again. A succession's row stays queued, and may have been built since
-    /// [`Node::unqueue`]: then the note stays too. Whether one still waits.
+    /// Ends the note, once nothing of the removal waits: with the checks
+    /// again, as the member may have been removed anew since
+    /// [`Node::unqueue`]. That removal keeps the note. The outbox looks at a
+    /// removal's row again in the step that builds it, so nothing notes one
+    /// that was taken back. A succession's row stays queued, and may be built
+    /// at any time: then the note stays too. Whether one still waits.
     fn end_note(
         &self,
         t: &InTx<'_, T, M>,
@@ -270,12 +306,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         identity: &str,
         mailbox: Option<String>,
     ) -> Result<bool, Stop> {
-        let successions = match &mailbox {
-            None => t
-                .stored(|tx| successions_of(tx, group_id, identity))
-                .map_err(failed)?,
-            Some(_) => Vec::new(),
-        };
+        let left = self.withdrawable(t, group_id, identity, mailbox.as_deref())?;
+        if !left.queued.is_empty() {
+            let message = "this removal was asked for again meanwhile, so it stays";
+            return Err(refused(409, "removal_in_flight", message));
+        }
+        let successions = left.successions;
+        #[cfg(test)]
+        if let Some(meanwhile) = CHECKED.take() {
+            meanwhile();
+        }
         let mailboxes = mailbox.map(|m| vec![m]);
         let ended = self.in_core(group_id, |group, client| {
             let pending = group.pending_removals()?.contains(identity);

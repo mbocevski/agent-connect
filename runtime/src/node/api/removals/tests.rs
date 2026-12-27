@@ -59,6 +59,32 @@ impl World {
         rows.into_iter().map(state).collect()
     }
 
+    /// A rule's connection with the peer is ending.
+    fn end_connection(&self) {
+        self.execute(&format!(
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at, ending) \
+             VALUES ('{}', '{}', 'od', 'owner_domain', 'knock', 'kn-1', 'h', 0, 'revoked')",
+            self.group, self.peer
+        ));
+    }
+
+    /// The first or the second step of a take-back.
+    fn step(&self, second: bool, mailbox: Option<&str>) -> Result<(), (u16, String)> {
+        self.node
+            .route(|t| {
+                let done = if second {
+                    let mailbox = mailbox.map(str::to_owned);
+                    let ended = self.node.end_note(t, &self.group, &self.peer, mailbox);
+                    ended.map(drop)
+                } else {
+                    self.node.unqueue(t, &self.group, &self.peer, mailbox)
+                };
+                (done, None)
+            })
+            .map_err(|e| (e.status, e.code.as_str().to_owned()))
+    }
+
     /// The core holds a commit that removes the peer.
     fn build_removal(&self) {
         in_core(&self.node, &self.group, |g, c| {
@@ -286,21 +312,67 @@ async fn a_succession_built_as_its_note_is_taken_back_keeps_it() {
     in_core(&w.node, &w.group, |g, c| {
         g.note_removal(c, &w.peer, None).unwrap();
     });
-    let step = |built: bool| {
-        w.node
-            .route(|t| {
-                let done = if built {
-                    w.node.end_note(t, &w.group, &w.peer, None).map(drop)
-                } else {
-                    w.node.unqueue(t, &w.group, &w.peer, None)
-                };
-                (done, None)
-            })
-            .map_err(|e| (e.status, e.code.as_str().to_owned()))
-    };
-    assert_eq!(step(false), Ok(()));
+    assert_eq!(w.step(false, None), Ok(()));
     w.build_removal();
-    assert_eq!(step(true), refusal(409, "removal_in_flight"));
+    assert_eq!(w.step(true, None), refusal(409, "removal_in_flight"));
+    assert_eq!(w.noted(), [None]);
+}
+
+/// Built between the last look at the outbox and the end of the note: that
+/// takes the core's lock alone, so no transaction keeps it out.
+#[tokio::test]
+async fn a_succession_built_at_the_last_moment_keeps_its_note() {
+    let w = Arc::new(world());
+    let row = json!({"intent": w.succession()}).to_string();
+    w.old_row(&row, "queued");
+    in_core(&w.node, &w.group, |g, c| {
+        g.note_removal(c, &w.peer, None).unwrap();
+    });
+    let meanwhile = w.clone();
+    CHECKED.set(Some(Box::new(move || meanwhile.build_removal())));
+    assert_eq!(w.withdraw(None), refusal(409, "removal_in_flight"));
+    assert_eq!(w.noted(), [None]);
+}
+
+/// Asked for again just after the first one was dropped, by a second client of
+/// the human's: the new one stays, with its note.
+#[tokio::test]
+async fn a_removal_asked_for_again_as_its_note_is_taken_back_keeps_it() {
+    for (whole, built) in [(true, false), (true, true), (false, false), (false, true)] {
+        let w = world();
+        let mailbox = (!whole).then_some(w.mailbox.as_str());
+        let remove = || {
+            if whole {
+                w.remove(&json!({}));
+            } else {
+                w.remove_one();
+            }
+        };
+        remove();
+        assert_eq!(w.step(false, mailbox), Ok(()));
+        remove();
+        if built {
+            w.execute("UPDATE outbox SET payload = json_set(payload, '$.env', '{}') WHERE state = 'queued' AND kind = 'commit'");
+        }
+        let what = format!("whole: {whole}, built: {built}");
+        assert_eq!(
+            w.step(true, mailbox),
+            refusal(409, "removal_in_flight"),
+            "{what}"
+        );
+        assert_eq!(w.noted(), [mailbox.map(str::to_owned)], "{what}");
+        assert_eq!(w.rows(), ["failed", "queued"], "{what}");
+    }
+}
+
+/// A rule's connection that begins to end just then keeps the note as well.
+#[tokio::test]
+async fn a_connection_that_ends_as_its_note_is_taken_back_keeps_it() {
+    let w = world();
+    w.remove(&json!({}));
+    assert_eq!(w.step(false, None), Ok(()));
+    w.end_connection();
+    assert_eq!(w.step(true, None), refusal(409, "connection_ending"));
     assert_eq!(w.noted(), [None]);
 }
 
@@ -353,12 +425,7 @@ async fn a_removal_taken_back_before_its_build_isnt_built() {
 async fn the_removal_that_ends_a_connection_isnt_taken_back_here() {
     let w = world();
     w.remove_one();
-    w.execute(&format!(
-        "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
-         rule_hash, approved_at, ending) \
-         VALUES ('{}', '{}', 'od', 'owner_domain', 'knock', 'kn-1', 'h', 0, 'revoked')",
-        w.group, w.peer
-    ));
+    w.end_connection();
     assert_eq!(
         w.withdraw(Some(&w.mailbox)),
         refusal(409, "connection_ending")
