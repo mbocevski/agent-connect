@@ -2102,7 +2102,8 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   the same commit removes it (an `add` hint for a member that stays ends
   nothing), and only in a part that holds fewer than 16 undelivered markers of
   the group for that mailbox: otherwise adding it over and over could use up
-  the reserve.
+  the reserve. Past that limit a new loss can go unmarked: a member that missed
+  a commit then learns of it from the next message of a later epoch.
 
 - **Handshake reserve** (ADR-013): a relay MUST keep, per mailbox, a
   reserve of 16 MiB that only handshake messages (`commit` and `proposal`
