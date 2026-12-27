@@ -934,3 +934,89 @@ async fn a_queued_update_of_a_group_the_core_doesnt_have_ends() {
     assert!(matches!(ran, Ok(Ran::Failed(_))), "{ran:?}");
     assert_eq!(sent.len(), 0);
 }
+
+/// An approved join request of a new identity, whose Add can be queued.
+fn approved(w: &World, label: &str) {
+    use agentconnect_core::clock::SystemClock;
+    use agentconnect_core::invite::InviteSecret;
+    use agentconnect_core::{Identity, MemoryStore, Rng};
+    let rng = Rng::for_test(&format!("quiet-add/{label}"));
+    let clock = std::sync::Arc::new(SystemClock);
+    let instance = Identity::generate(&rng)
+        .unwrap()
+        .create_instance(&rng, clock.as_ref())
+        .unwrap();
+    let secret = InviteSecret::generate(&rng).unwrap();
+    let invite_id = secret.id_b64();
+    let joiner = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+    let request = joiner.create_join_request(&secret, "Jo").unwrap();
+    w.node
+        .keys()
+        .put(&format!("invite/{invite_id}"), secret.secret())
+        .unwrap();
+    let now = w.node.now_secs();
+    let invite = invites::NewInvite {
+        invite_id: &invite_id,
+        group_id: &w.id,
+        expires_at: now + 3600,
+        max_uses: 1,
+        status: "open",
+        replica: false,
+        instance: None,
+        pinned_only: false,
+        no_fallback: false,
+        or_introduced: false,
+    };
+    let approval = invites::NewApproval {
+        request_id: "r1",
+        invite_id: &invite_id,
+        group_id: &w.id,
+        request: &agentconnect_core::encoding::b64(&request.to_json().unwrap()),
+        identity: joiner.instance().identity(),
+        display_name: "Jo",
+        mailbox_id: &request.mailbox_id,
+        received_at: now,
+        kp_ref: Some("kp1"),
+        instance_id: None,
+    };
+    w.node
+        .outbox_stored(|tx| {
+            invites::add_invite(tx, &invite, now)?;
+            invites::add_approval(tx, &approval)?;
+            invites::set_approval_status(tx, "r1", "approving")?;
+            let asked = json!({"kind": "join_request", "sender": request.mailbox_id});
+            let sender = crate::envelope::inbox_sender(&asked);
+            inbox::record(tx, &sender, "r1", None, "done", now, None, None)
+        })
+        .unwrap();
+}
+
+/// The update before a message is due by the age of the leaf's key: an Add that
+/// left the leaf as it was doesn't put it off.
+#[tokio::test]
+async fn an_add_that_keeps_the_leaf_doesnt_put_the_next_update_off() {
+    for (old, renews) in [(62, true), (63, false)] {
+        let mut w = admin().await;
+        let mut policy = w.theirs.policy().unwrap();
+        policy.invite = agentconnect_core::policy::InvitePermission::Admins;
+        // Or the Add would change it, and so have a path.
+        policy.floor_pinned = true;
+        let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+        let commit = w.commit(&out);
+        arrives(&mut w, &commit).await;
+        keeps(&w, old);
+        approved(&w, &old.to_string());
+        write(
+            &w.node,
+            "UPDATE groups SET last_own_commit_at = 7, msgs_since_commit = 5000",
+        );
+        let seq = queue_commit(&w.node, &w.id, r#"{"type": "add", "request_id": "r1"}"#);
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        assert_eq!(sent[0]["env"]["kind"], "commit");
+        let times = "SELECT last_own_commit_at = 7, msgs_since_commit FROM groups";
+        let (kept, messages) = if renews { (0, 0) } else { (1, 5000) };
+        let want = [[SqlValue::Integer(kept), SqlValue::Integer(messages)]];
+        assert_eq!(query(&w.node, times), want, "{old} old keys");
+    }
+}

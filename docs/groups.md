@@ -1383,8 +1383,8 @@ read belongs in a group of its own.
 
 ## Key updates
 
-Each instance renews its leaf key a day, or about 1000 messages, after its
-own last commit (SPEC [§3.1](../SPEC.md#31-mls)). The message count is
+Each instance renews its leaf key a day, or about 1000 messages, after the last
+of its commits that did (SPEC [§3.1](../SPEC.md#31-mls)). The message count is
 drawn per instance and per epoch between 900 and 1000, so the members of a
 busy group, which all count the same messages, don't all commit an update
 at once and conflict.

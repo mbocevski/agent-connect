@@ -2890,7 +2890,9 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
                 .await?;
         }
     }
-    if own {
+    // Both say when the leaf's key is to be renewed (SPEC 3.1).
+    let renewed = summary.get("leaf_kept") != Some(&Json::Bool(true));
+    if own && renewed {
         host.update_group(
             group_id,
             &[

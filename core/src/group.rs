@@ -204,6 +204,10 @@ pub struct CommitSummary {
     /// `added` and `removed` are empty then: the members are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resynced: Option<ResyncedMember>,
+    /// Whether the committer's leaf is the same as before: the commit had no
+    /// update path, which MLS allows for one that only adds members.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaf_kept: bool,
     /// Whether this commit (another member's, at the epoch of this
     /// instance's own pending commit) won the epoch: the pending commit was
     /// discarded and should be rebuilt if still needed (SPEC §8.3).
@@ -1942,6 +1946,8 @@ struct Inspection {
     own_request: bool,
     /// Whose succession votes it carried, sorted.
     voters: Vec<String>,
+    /// Whether it has no update path.
+    leaf_kept: bool,
 }
 
 /// Whose votes a succession commit carried, sorted, each once.
@@ -3535,6 +3541,7 @@ impl Group {
             resync,
             own_request,
             voters,
+            leaf_kept: staged.update_path_leaf_node().is_none(),
         })
     }
 
@@ -3596,6 +3603,7 @@ impl Group {
             policy,
             voters: inspection.voters,
             resynced,
+            leaf_kept: inspection.leaf_kept,
             discarded_own_pending,
         })
     }

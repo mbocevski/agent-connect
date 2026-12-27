@@ -48,6 +48,9 @@ fn summary(kind: &str, s: &CommitSummary) -> Map<String, Value> {
     if !s.voters.is_empty() {
         d.insert("voters".into(), s.voters.clone().into());
     }
+    if s.leaf_kept {
+        d.insert("leaf_kept".into(), true.into());
+    }
     d.insert(
         "discarded_own_pending".into(),
         s.discarded_own_pending.into(),
@@ -133,6 +136,7 @@ mod tests {
             policy,
             voters: Vec::new(),
             resynced: None,
+            leaf_kept: false,
             discarded_own_pending: false,
         }
     }

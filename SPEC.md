@@ -161,7 +161,7 @@ what it does not protect against.
 - **Update cadence:** a member instance SHOULD commit an empty-path Update (a
   commit with a path) once 24 hours or 1000 application messages (sent and
   received, both use the epoch's keys) have passed since its last own
-  commit, whichever comes first. The instance does this
+  commit that renewed its leaf, whichever comes first. The instance does this
   immediately before its next send. This renews post-quantum forward secrecy and
   post-compromise security. If the stored time of its last own commit lies in
   the future, the 24 hours count as passed: its clock was ahead. A ceremony message (§11.2) is not a send that

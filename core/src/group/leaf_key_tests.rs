@@ -824,7 +824,15 @@ fn an_add_renews_the_leaf_until_there_are_64_keys() {
         let mut w = World::of(&["a", "b", "c"]);
         w.fill(before);
         let public = w.public(0, 0);
-        w.add("d");
+        let (_, out) = w.commit_add(&client("d", &Arc::new(FakeClock::default())));
+        let own = w.gs[0].confirm_pending_commit(&w.cs[0], &out.msg_id);
+        assert_eq!(own.unwrap().leaf_kept, !renews, "{before}");
+        for by in 1..w.gs.len() {
+            let Event::Commit(seen) = w.gs[by].process(&w.cs[by], &out.commit).unwrap() else {
+                panic!("not a commit");
+            };
+            assert_eq!(seen.leaf_kept, !renews, "{before}");
+        }
         assert_eq!(w.public(0, 0) != public, renews, "{before}");
         assert_eq!(w.kept(0), before + usize::from(renews));
         for by in 1..w.gs.len() {

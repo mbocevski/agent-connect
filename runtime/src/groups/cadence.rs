@@ -3,12 +3,12 @@
 
 use crate::pyjson::Json;
 
-/// Seconds after this instance's last own commit that its leaf is renewed
-/// (`UPDATE_AFTER_SECS`).
+/// Seconds after this instance's last own commit with a new leaf key that it
+/// renews the key again (`UPDATE_AFTER_SECS`).
 pub const UPDATE_AFTER_SECS: i64 = 24 * 3600;
 
-/// Messages after this instance's last own commit that its leaf is renewed,
-/// at most (`UPDATE_AFTER_MESSAGES`).
+/// Messages after this instance's last own commit with a new leaf key that it
+/// renews the key again, at most (`UPDATE_AFTER_MESSAGES`).
 pub const UPDATE_AFTER_MESSAGES: i64 = 1000;
 
 /// How far below [`UPDATE_AFTER_MESSAGES`] the threshold is drawn
@@ -51,7 +51,7 @@ pub fn has_passed(since: i64, secs: i64, now: i64) -> bool {
 
 /// Whether this instance renews its leaf before its next send
 /// (`GroupService.update_due`, SPEC 3.1): a day, or its drawn number of
-/// messages, after its last own commit.
+/// messages, after its last own commit that renewed it.
 #[must_use]
 pub fn update_due(group: &crate::store::GroupRow, instance_id: &str, now: i64) -> bool {
     has_passed(group.last_own_commit_at, UPDATE_AFTER_SECS, now)
