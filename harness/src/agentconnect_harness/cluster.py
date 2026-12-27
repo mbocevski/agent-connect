@@ -478,6 +478,10 @@ class Cluster:
             if not self.in_a_browser:
                 raise BrowserRuntimeMissingError
             if self.nodes:
+                given = (identity_of, make_adapters, options, data_dir)
+                if python_adapter or any(g is not None for g in given):
+                    msg = "a browser member is no replica, and has no adapter or directory"
+                    raise TypeError(msg)
                 return await self._browser_node(name, overrides)
             # A browser member creates no group: the first one is native.
             host = "rust"

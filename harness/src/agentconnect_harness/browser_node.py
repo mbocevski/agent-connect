@@ -65,13 +65,17 @@ class BrowserNode(RustNode):
         if self._process is None:
             await self._spawn(seed)
         else:
-            await self._ask("start", seed=seed)
+            await self._ask("start", seed=seed, now=self._now())
         self._up = True
         self.starts += 1
         self._identity = str((await self.status())["identity"])
         self._recording = asyncio.ensure_future(self._take())
         if not offline:
             await self.connected()
+
+    def _now(self) -> float:
+        """The time the member opens at, in Unix ms."""
+        return (self.clock.now().timestamp() + self.ahead) * 1000
 
     async def _spawn(self, seed: str) -> None:
         where = bindings()
@@ -91,13 +95,14 @@ class BrowserNode(RustNode):
                 "name": self.name,
                 "settings": self.tables,
                 "seed": seed,
-                "now": (self.clock.now().timestamp() + self.ahead) * 1000,
+                "now": self._now(),
                 "relay": self.proxy.url.replace("ws://", "http://", 1),
                 "rest": self.rest_url,
                 **self._tokens,
             }
         )
-        await self._answered(0)
+        ready = await self._answered(0)
+        self._human_events = frozenset(ready["human_events"])
 
     async def _tell(self, line: dict[str, Any]) -> None:
         assert self._process is not None  # noqa: S101 - its callers started it
@@ -105,14 +110,15 @@ class BrowserNode(RustNode):
         self._process.stdin.write(json.dumps(line).encode() + b"\n")
         await self._process.stdin.drain()
 
-    async def _answered(self, asked: int) -> None:
+    async def _answered(self, asked: int) -> dict[str, Any]:
         assert self._process is not None  # noqa: S101
         assert self._process.stdout is not None  # noqa: S101
         line = await limited(self._process.stdout.readline(), _wait())
         answer = json.loads(line) if line else {"error": "its process ended"}
-        if answer != {"id": asked, "ok": True}:
+        if (answer.get("id"), answer.get("ok")) != (asked, True):
             msg = f"browser member {self.name}: {answer.get('error', answer)}"
             raise RuntimeError(msg)
+        return answer
 
     async def _ask(self, act: str, **fields: Any) -> None:
         self._asked += 1
@@ -200,6 +206,21 @@ class BrowserNode(RustNode):
             msg = f"the core holds no group {group_id}"
             raise LookupError(msg)
         return str(answer["state"])
+
+    @override
+    def human_events(self, group_id: str, kind: str) -> list[dict[str, Any]]:
+        """Only of a kind that the agent sees too: a browser member's person
+        reads none of the others, which must not look as if none was there."""
+        if kind in self._human_events:
+            msg = f"a browser member shows nobody its {kind} events"
+            raise RuntimeError(msg)
+        rows = super().event_rows(group_id)
+        return [dict(e["data"]) for e in rows if e["type"] == kind]
+
+    @override
+    def event_rows(self, group_id: str) -> list[dict[str, Any]]:
+        msg = "a browser member doesn't show all of a group's events"
+        raise RuntimeError(msg)
 
     @property
     @override

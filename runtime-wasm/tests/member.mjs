@@ -15,7 +15,8 @@
 // human}: `now` in Unix ms, `relay` the proxy's http URL, whose REST
 // calls go to `rest`, the last two the tokens. Each line after it is
 // {id, do: "stop" | "start", ...}, answered on stdout with {id, ok} or
-// {id, error}. It ends with its stdin. A read a scenario's wait may make, and
+// {id, error}; the first answer, {id: 0, ok, human_events}, says that it is
+// ready and which events only the human sees. It ends with its stdin. A read a scenario's wait may make, and
 // the clock's moves, are paths under `/_test` on the socket.
 
 import { readFileSync } from "node:fs";
@@ -74,7 +75,7 @@ compileFunction(
   ["module", "exports", "require", "__filename", "__dirname", ...Object.keys(own)],
   { filename: file },
 )(module, module.exports, createRequire(file), file, dirname(file), ...Object.values(own));
-const { TestMember } = module.exports;
+const { TestMember, nodeSurface } = module.exports;
 const settings = JSON.stringify(given.settings);
 let member, agent, human;
 const take = (opened) => {
@@ -116,14 +117,16 @@ createServer(async (request, response) => {
   // With a length: the harness reads no chunks.
   const headers = { "content-type": "application/json", "content-length": text.length, connection: "close" };
   response.writeHead(status, headers).end(text);
-}).listen(socket, () => console.log(JSON.stringify({ id: 0, ok: true })));
+}).listen(socket, () => console.log(JSON.stringify({ id: 0, ok: true, human_events: JSON.parse(nodeSurface()).human_events })));
 
 for await (const line of lines) {
-  const { id, do: act, seed } = JSON.parse(line);
+  const { id, do: act, seed, now: at } = JSON.parse(line);
   try {
     if (act === "stop") await member.stop();
-    else if (act === "start") take(await member.reopen(settings, true, false, BigInt(seed)));
-    else throw new Error(`no ${act}`);
+    else if (act === "start") {
+      now = at; // It went on while the member was stopped.
+      take(await member.reopen(settings, true, false, BigInt(seed)));
+    } else throw new Error(`no ${act}`);
     console.log(JSON.stringify({ id, ok: true }));
   } catch (e) {
     console.log(JSON.stringify({ id, error: String(e?.message ?? e) }));
