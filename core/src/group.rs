@@ -4711,6 +4711,8 @@ mod resync_commit;
 mod resync_commit_tests;
 pub use resync_ask::{LastConfirmed, LastKnown, NotedRemoval, ResyncOut, Resynced};
 pub use resync_commit::{OpenedResync, ResyncedMember};
+#[cfg(test)]
+pub(crate) use resync_commit::{open_welcome, seal_welcome, split_welcome, welcome_info};
 
 #[cfg(test)]
 mod add_lifetime_tests;

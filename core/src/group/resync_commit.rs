@@ -71,18 +71,48 @@ pub(super) struct ToLeaf {
 impl ToLeaf {
     /// `enc ‖ ct` of the HPKE seal.
     pub(super) fn seal(&self, welcome: &[u8]) -> Result<Vec<u8>> {
-        let crypto = openmls_libcrux_crypto::CryptoProvider::new().map_err(|_| Error::Rng)?;
-        let sealed = guard(|| {
-            crypto
-                .hpke_seal(CS.hpke_config(), &self.public, &self.info, b"", welcome)
-                .map_err(mls)
-        })?;
-        Ok([sealed.kem_output.as_slice(), sealed.ciphertext.as_slice()].concat())
+        seal_welcome(&self.public, &self.info, welcome)
     }
 }
 
+pub(crate) fn seal_welcome(public: &[u8], info: &[u8], welcome: &[u8]) -> Result<Vec<u8>> {
+    let crypto = openmls_libcrux_crypto::CryptoProvider::new().map_err(|_| Error::Rng)?;
+    let sealed = guard(|| {
+        crypto
+            .hpke_seal(CS.hpke_config(), public, info, b"", welcome)
+            .map_err(mls)
+    })?;
+    Ok([sealed.kem_output.as_slice(), sealed.ciphertext.as_slice()].concat())
+}
+
+/// The two parts of what [`seal_welcome`] made.
+pub(crate) fn split_welcome(wrapped: &[u8]) -> Result<HpkeCiphertext> {
+    let Some((enc, ct)) = wrapped.split_at_checked(KEM_CIPHERTEXT_LEN) else {
+        return Err(Error::Malformed("wrapped welcome"));
+    };
+    Ok(HpkeCiphertext {
+        kem_output: enc.to_vec().into(),
+        ciphertext: ct.to_vec().into(),
+    })
+}
+
+/// Opens it with the private key of the leaf it was sealed to.
+pub(crate) fn open_welcome(
+    private: &[u8],
+    info: &[u8],
+    sealed: &HpkeCiphertext,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let crypto = openmls_libcrux_crypto::CryptoProvider::new().map_err(|_| Error::Rng)?;
+    let opened = guard(|| {
+        crypto
+            .hpke_open(CS.hpke_config(), sealed, private, info, b"")
+            .map_err(mls)
+    });
+    opened.map(Zeroizing::new).map_err(|_| Error::WelcomeAuth)
+}
+
 /// What the Welcome's seal is bound to.
-pub(super) fn welcome_info(group_id: &[u8], request: &ResyncRequest) -> Vec<u8> {
+pub(crate) fn welcome_info(group_id: &[u8], request: &ResyncRequest) -> Vec<u8> {
     [WELCOME_LABEL, group_id, &request.digest()].concat()
 }
 

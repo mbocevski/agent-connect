@@ -697,13 +697,7 @@ impl Group {
         client: &Client<S>,
         wrapped: &[u8],
     ) -> Result<(Asked, Zeroizing<Vec<u8>>)> {
-        let Some((enc, ct)) = wrapped.split_at_checked(KEM_CIPHERTEXT_LEN) else {
-            return Err(Error::Malformed("wrapped welcome"));
-        };
-        let sealed = HpkeCiphertext {
-            kem_output: enc.to_vec().into(),
-            ciphertext: ct.to_vec().into(),
-        };
+        let sealed = resync_commit::split_welcome(wrapped)?;
         let mut asked = client.asked(self.group_id())?;
         // Oldest first: the kept ones, the current one, the requests' own.
         let mut keys: Vec<([u8; 32], HpkePrivateKey)> = Vec::new();
@@ -717,20 +711,14 @@ impl Group {
                 keys.push((a.leaf, key));
             }
         }
-        let crypto = client.provider.crypto();
         while let Some(a) = asked.pop() {
             let info = resync_commit::welcome_info(self.group_id(), &a.request);
             for (hash, key) in keys.iter().rev() {
                 if a.request.leaves.binary_search(hash).is_err() {
                     continue;
                 }
-                let opened = guard(|| {
-                    crypto
-                        .hpke_open(CS.hpke_config(), &sealed, key, &info, b"")
-                        .map_err(mls)
-                });
-                if let Ok(welcome) = opened {
-                    return Ok((a, Zeroizing::new(welcome)));
+                if let Ok(welcome) = resync_commit::open_welcome(key, &info, &sealed) {
+                    return Ok((a, welcome));
                 }
             }
         }

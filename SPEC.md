@@ -3074,7 +3074,8 @@ the version that uses it.
 `testdata/resync.json` has the vectors of the request,
 `testdata/resync-request.schema.json` its JSON schema, and
 `testdata/resync-seal.json` the vectors of the seal and of the two rules for
-epochs.
+epochs. `testdata/resync-commit.json` has those of the commit's
+`authenticated_data` and of the Welcome.
 
 ## 10. Endpoint policy (normative minimums)
 

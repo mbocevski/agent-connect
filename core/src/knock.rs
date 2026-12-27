@@ -114,6 +114,11 @@ impl Door {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn private_for_vectors(&self) -> &[u8] {
+        &self.private
+    }
+
     /// `door_id`.
     #[must_use]
     pub fn id(&self) -> &[u8; 16] {
