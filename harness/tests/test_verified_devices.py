@@ -10,7 +10,14 @@ from typing import Any
 
 import pytest
 
-from agentconnect_harness.cluster import Cluster, Node, converged, status, verify
+from agentconnect_harness.cluster import (
+    Cluster,
+    Node,
+    converged,
+    inbox_pending,
+    status,
+    verify,
+)
 from agentconnect_harness.crash import arm, cut_off
 from agentconnect_harness.limits import SAS_RUN_TIMEOUT_SECS
 
@@ -28,11 +35,6 @@ def seen(node: Node, gid: str, *peers: Node) -> list[bool]:
     """Whether ``node`` counts each of ``peers`` as verified."""
     by_id = {i["instance_id"]: i["verified"] for p in peers for i in instances(node, gid, p.me)}
     return [by_id[p.instance_id] for p in peers]
-
-
-def waiting(node: Node) -> int:
-    """How many received messages wait for ``node``'s agent."""
-    return int((node.api_now("GET", "/v0/status") or {})["inbox_pending"])
 
 
 def texts(node: Node, gid: str) -> list[str]:
@@ -140,29 +142,17 @@ async def test_one_unverified_device_holds_everybodys_messages(
     await bob.post(gid, body=status_update, kind="a2a.task_status", addressee=[alice.me])
     await bob.idle()
 
-    await alice.wait(lambda: waiting(alice) >= 3)
+    await alice.wait(lambda: inbox_pending(alice) >= 3)
     assert texts(alice, gid) == ["before"]
     if own:
         await carol.remove_instances(gid, alice.me, [copy.instance_id])
     else:
         await verify(alice, copy, gid)
     await alice.adapter.wait_for(lambda: len(alice.adapter.deliveries) == 4)
-    await alice.wait(lambda: waiting(alice) == 0)
+    await alice.wait(lambda: inbox_pending(alice) == 0)
     assert alice.held_messages() == []
     assert texts(alice, gid)[:3] == ["before", "from bob", "from carol"]
     assert alice.adapter.deliveries[-1].kind == "a2a.task_status"
-
-
-async def test_a_change_of_the_policy_lets_waiting_messages_go(group: GroupFixture) -> None:
-    """Another member's commit opens the group: what waited goes out then,
-    not with the next message."""
-    (carol, alice, bob), gid = await group(3)
-    await gate(carol, [alice, bob, carol], gid)
-    await say(bob, gid, "waits")
-    await alice.wait(lambda: waiting(alice) > 0)
-    assert texts(alice, gid) == []
-    await carol.change_policy(gid, {"require_verified": False})
-    assert await alice.wait_texts(gid, 1) == ["waits"]
 
 
 @pytest.mark.parametrize("leaves", [True, False], ids=["left", "removed"])

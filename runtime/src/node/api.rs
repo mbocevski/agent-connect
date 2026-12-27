@@ -282,6 +282,18 @@ const NOBODY_VERIFIED: &str = " The list of this group's devices couldn't be rea
     of it counts as verified any more: compare codes with each.";
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The part of the update to admissions that needs this instance's
+    /// identity. One that fails leaves its other instances unconfirmed, and
+    /// is tried again by the next start.
+    pub(super) fn confirm_own_instances(&self) {
+        let own = self.transact(None, |t| {
+            t.stored(|tx| crate::store::admissions::confirm_own(tx, &self.me()))
+        });
+        if let Err(failure) = own {
+            tracing::warn!(reason = %failure.reason, "own_instances_unconfirmed");
+        }
+    }
+
     /// Tell the human once, for each group with a member that was verified,
     /// which devices keep the mark since the update that keeps it for each
     /// device (SPEC 11.5). The update left the notices; each goes in the

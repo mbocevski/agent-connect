@@ -993,15 +993,6 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Start the workers on `spawn`, each under the supervisor
     /// (`Engine.start`).
     pub fn start(self: &Arc<Self>, spawn: &dyn Spawn) {
-        // Before a commit is handled again: the update's part that needs this
-        // instance's identity. One that fails leaves its other instances
-        // unconfirmed, and is tried again by the next start.
-        let own = self.transact(None, |t| {
-            t.stored(|tx| crate::store::admissions::confirm_own(tx, &self.me()))
-        });
-        if let Err(failure) = own {
-            tracing::warn!(reason = %failure.reason, "own_instances_unconfirmed");
-        }
         // Before anything is built, sent or received: what a crash left half
         // done.
         self.recover();
