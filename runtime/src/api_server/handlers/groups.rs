@@ -2,7 +2,7 @@
 //! `GET /v0/groups/{gid}`, and a
 //! group's `policy`, a member's `role`, its `owner`, a member's `remove`,
 //! `leave` and `stay` (`ApiServer._create_group`, `_group_info`, `_policy`, `_role`,
-//! `_owner`, `_remove`, `_leave`, `_stay`). The node's methods read their
+//! `_owner`, `_remove`, `_leave`, `_stay`) and end a leave. The node's methods read their
 //! bodies and keep the human's changes the human's, as the Python's
 //! handlers do.
 
@@ -20,6 +20,7 @@ pub(super) const NAMES: &[&str] = &[
     "_owner",
     "_remove",
     "_leave",
+    "_end_leave",
     "_stay",
 ];
 
@@ -47,6 +48,7 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_owner" => owner(node, req),
         "_remove" => remove(node, req),
         "_leave" => leave(node, req),
+        "_end_leave" => end_leave(node, req),
         "_stay" => stay(node, req),
         _ => return None,
     })
@@ -125,6 +127,17 @@ pub(super) fn leave<'a, T: Transport + 'static, M: Timer + 'static>(
     req: &'a Request<'a>,
 ) -> Served<'a> {
     ready(node.leave(&req.caller, req.params.path("gid")))
+}
+
+/// `POST /v0/groups/{gid}/leave/end`.
+pub(super) fn end_leave<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.end_own_leave(human, req.params.path("gid")))
 }
 
 /// `POST /v0/groups/{gid}/stay`.

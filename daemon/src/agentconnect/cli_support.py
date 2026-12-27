@@ -420,6 +420,19 @@ def resolve_group(api: ApiClient, ref: str) -> str:
     raise CliError("ambiguous", f"{ref!r} matches {len(found)} groups; use more characters")
 
 
+def exact_group(api: ApiClient, ref: str) -> dict[str, Any]:
+    """The group with exactly this id, or the only one with exactly this name:
+    for what can't be undone."""
+    groups = api.request("GET", "/v0/groups")["groups"]
+    found = [g for g in groups if g["group_id"] == ref] or [g for g in groups if g["name"] == ref]
+    if len(found) == 1:
+        return dict(found[0])
+    if not found:
+        msg = f"no group has the id or name {ref!r} (the start of an id isn't enough here)"
+        raise CliError("not_found", msg, EXIT_FAILED)
+    raise CliError("ambiguous", f"{len(found)} groups are named {ref!r}; give the id")
+
+
 def events_after(
     api: ApiClient, after: int = 0, on_gap: Callable[[int], None] | None = None
 ) -> Iterator[dict[str, Any]]:

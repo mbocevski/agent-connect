@@ -269,6 +269,30 @@ pub fn open_commit(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
     }))
 }
 
+/// Whether the relay has taken this instance's leave proposal of `epoch`, and
+/// none waits to be sent. What the proposal's row says of an earlier epoch
+/// doesn't count: a commit ended that proposal.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn leave_sent(tx: &dyn Tx, group_id: &str, epoch: i64) -> Result<bool, StorageError> {
+    let rows = tx.query(
+        "SELECT state, payload FROM outbox WHERE group_id = ? AND kind = 'proposal'",
+        &[t(group_id)],
+    )?;
+    let state = |r: &[SqlValue], want: &str| matches!(&r[0], SqlValue::Text(s) if s == want);
+    if rows.iter().any(|r| state(r, "queued")) {
+        return Ok(false);
+    }
+    Ok(rows.iter().filter(|r| state(r, "done")).any(|r| {
+        payload(&r[1]).is_ok_and(|p| {
+            // One that found this epoch's proposal made already has none.
+            p.get("epoch").and_then(crate::groups::py_int) == Some(epoch)
+        })
+    }))
+}
+
 /// The state of a commit row whose change failed because the relay refused
 /// its commit, which is still pending in the core: the relay may deliver it
 /// all the same. The row isn't sent, and keeps its content.
@@ -451,7 +475,8 @@ fn truthy(v: &Json) -> bool {
 
 /// What an answered row keeps: its ids, never message content
 /// (`_scrubbed`). Its `msg_id`, or its envelope's when it has none (or a
-/// false one), and its frame's type.
+/// false one), its frame's type, and the epoch of a leave proposal, for
+/// [`leave_sent`].
 #[must_use]
 pub fn scrubbed(payload: &Json) -> Json {
     let mut out = Vec::new();
@@ -467,6 +492,12 @@ pub fn scrubbed(payload: &Json) -> Json {
         && let Some(kind) = frame.get("t")
     {
         out.push(("t".to_owned(), kind.clone()));
+    }
+    if let Some(env @ Json::Object(_)) = payload.get("env")
+        && matches!(env.get("kind"), Some(Json::String(kind)) if kind == "proposal")
+        && let Some(epoch) = env.get("epoch")
+    {
+        out.push(("epoch".to_owned(), epoch.clone()));
     }
     Json::Object(out)
 }

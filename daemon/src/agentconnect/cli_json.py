@@ -450,6 +450,7 @@ SCHEMAS: dict[str, Any] = {
         "mismatch_leave": Opt({"state": "str", "until": "int"}),
     },
     "leave": {"group_id": "str", "status": "str", "waiting?": "bool"},
+    "end-leave": {"group_id": "str", "status": "str"},
     "stay": {"group_id": "str", "status": "str"},
     "send": {"msg_id": "str", "group_id": "str", "hint": Opt("str")},
     "close": {"msg_id": "str", "group_id": "str"},
@@ -597,6 +598,7 @@ NOTES: dict[str, str] = {
         "check, are there only when the daemon was gone before the hand-over could be read."
     ),
     "leave": "`status` is `left` or `leaving`.",
+    "end-leave": "`status` is `left`.",
     "stay": "`status` is `staying`.",
     "listing publish": (
         "`state` is `published`. `owner_state` is what the directory reported, for "

@@ -63,6 +63,7 @@ from agentconnect.cli_support import (
     connect_preferring_human,
     emit_json,
     events_after,
+    exact_group,
     group_view,
     guard,
     load,
@@ -2070,7 +2071,14 @@ def _echo_own_leave(view: dict[str, Any]) -> None:
             typer.echo(
                 "  Another member has to complete it. If nobody does, it ends here once this"
             )
-            typer.echo(f"  daemon has run for {_running(left)} more.")
+            if left:
+                typer.echo(f"  daemon has run for {_running(left)} more.")
+            elif view["out_of_sync"]:
+                typer.echo("  group is in sync again. Its time is up.")
+            else:
+                typer.echo("  daemon is connected and has handled what waits at the relay. Its")
+                typer.echo("  time is up.")
+            typer.echo("  To end it now: `agentconnect end-leave <group>`.")
     if view["mismatch_leave"] is not None:
         typer.echo(f"Mismatch  {_mismatch_leave(view['mismatch_leave'])}")
 
@@ -2193,6 +2201,60 @@ def leave(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> Non
             typer.echo(WAITING)
         else:
             typer.echo("Leaving: the proposal is sent; the other members complete it.")
+
+
+@app.command(
+    "end-leave",
+    cls=IdArgsCommand,
+    help="End a leave now that no other member completes. Deletes this daemon's keys and "
+    "state of the group, which can't be undone; the others list you as a member until one "
+    "of them completes the leave or removes you. Takes a group's whole id or exact name. "
+    f"{HUMAN_ONLY_HELP}",
+)
+def end_leave(
+    group: str, yes: YesOpt = False, config: ConfigOpt = None, as_json: JsonOpt = False
+) -> None:
+    with guard(as_json):
+        _require_yes(as_json, yes, "end the leave")
+        api = connect(config, human=True)
+        found = exact_group(api, group)
+        gid = str(found["group_id"])
+        path = f"/v0/groups/{gid}"
+        if api.request("GET", path)["leaving"] is None:
+            raise _not_leaving(api, path)
+        _say(f"Group     {clean(found['name'])} ({gid})", as_json=as_json)
+        _say(
+            "Ending the leave deletes this daemon's keys and state of the group. That can't be",
+            as_json=as_json,
+        )
+        _say(
+            "undone: to be in the group again, you need a new invite. The other members list",
+            as_json=as_json,
+        )
+        _say(
+            "you until one of them completes the leave or removes you. If one of them will",
+            as_json=as_json,
+        )
+        _say("be online soon, you only need to wait.", as_json=as_json)
+        if not _confirm("End the leave now?", yes=yes, as_json=as_json):
+            raise CliError("declined", "the leave goes on", EXIT_REFUSED)
+        try:
+            state = api.request("POST", f"{path}/leave/end")["status"]
+        except ApiClientError as e:
+            # It may have gone through meanwhile, or an earlier answer was lost.
+            if e.code not in {"not_leaving", "not_found"}:
+                raise
+            raise _not_leaving(api, path) from None
+        if as_json:
+            emit_json({"group_id": gid, "status": state})
+        else:
+            typer.echo("Left the group. The others list you until one completes the leave.")
+
+
+def _not_leaving(api: ApiClient, path: str) -> CliError:
+    status = clean(api.request("GET", path)["status"])
+    message = f"no leave of this group is under way; the group's status here is `{status}`"
+    return CliError("not_leaving", message, EXIT_FAILED)
 
 
 @app.command(

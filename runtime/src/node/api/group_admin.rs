@@ -20,7 +20,7 @@ use crate::group_routes::{
     LeavePlan, PolicyCall, leave_plan, owner_request, policy_request, remove_request, role_request,
 };
 use crate::groups;
-use crate::groups::{FollowupHost as _, GroupError};
+use crate::groups::{FollowupHost as _, GroupError, LeaveKept, MemberHost as _};
 use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport};
 use crate::pyjson::Json;
@@ -290,6 +290,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         })
     }
 
+    /// `POST /v0/groups/{gid}/leave/end`: end a leave that nobody commits now,
+    /// as its timeout would: this instance's state of the group is deleted,
+    /// and the others list it until one of them removes it. Everything is read
+    /// and done in one transaction, so a commit that carries the leave comes
+    /// before it or finds the group gone.
+    ///
+    /// # Errors
+    ///
+    /// `404 not_found` for a group that isn't active, `409 not_leaving`,
+    /// `409 leave_not_ended` with the reason in words, or `500 internal`.
+    ///
+    /// The human's only: it takes the [`Human`] that admitted the request.
+    ///
+    /// ```compile_fail,E0061
+    /// use agentconnect_runtime::node::Node;
+    /// use agentconnect_runtime::platform::{Timer, Transport};
+    ///
+    /// fn agent<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>) {
+    ///     let _ = node.end_own_leave("gA");
+    /// }
+    /// ```
+    pub fn end_own_leave(&self, _human: &Human<'_>, group_id: &str) -> Result<Json, ApiError> {
+        self.route(|t| {
+            let host = GroupsHost::new(t);
+            (end_leave_on(t, &host, group_id), host.seam())
+        })
+    }
+
     fn leave_on(
         &self,
         t: &InTx<'_, T, M>,
@@ -373,6 +401,76 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .map_err(|f| Stop::Storage(StorageError::Backend(f.reason)))?;
         waiting(t, group_id, json_object! {"status": status})
     }
+}
+
+fn end_leave_on<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    host: &GroupsHost<'_, '_, T, M>,
+    group_id: &str,
+) -> Result<Json, Stop> {
+    let failed = |f: crate::inbound::Failure| Stop::Storage(StorageError::Backend(f.reason));
+    let kept = |message: &str| {
+        let refused = ApiError::new(409, "leave_not_ended", message);
+        Err(Stop::Refused(refused))
+    };
+    let active = t
+        .stored(|tx| group_rows::get(tx, group_id))
+        .map_err(failed)?
+        .is_some_and(|g| g.status == "active");
+    if !active {
+        return Err(not_shown());
+    }
+    if !groups::leaving(host, group_id)? {
+        let refused = ApiError::new(409, "not_leaving", "this instance isn't leaving the group");
+        return Err(Stop::Refused(refused));
+    }
+    match groups::leave_kept(host, group_id)? {
+        None => {}
+        Some(LeaveKept::OutOfSync) => {
+            return kept("the group is out of sync, so who owns it may have changed");
+        }
+        Some(LeaveKept::Owner) => {
+            return kept(
+                "this is an instance of the group's owner: hand ownership over, or remove \
+                 it from another instance of yours",
+            );
+        }
+        Some(LeaveKept::Behind) => {
+            return kept(
+                "the daemon isn't connected to the relay, or hasn't handled everything \
+                 that waited there: try again once it has",
+            );
+        }
+        Some(LeaveKept::NotMember) => {
+            return kept(
+                "the group has removed this instance already; the daemon is finishing that",
+            );
+        }
+    }
+    let epoch = host.epoch(group_id)?;
+    let (open, sent) = t
+        .stored(|tx| {
+            let open = outbox::open_commit(tx, group_id)?;
+            Ok((open, outbox::leave_sent(tx, group_id, epoch)?))
+        })
+        .map_err(failed)?;
+    if open {
+        return kept("a change of yours to this group still waits for the relay's answer");
+    }
+    if !sent {
+        return kept(
+            "the relay hasn't taken the leave yet, so the others may not know of it: \
+             try again once it is sent",
+        );
+    }
+    let since = t
+        .stored(|tx| kv::get(tx, &format!("leaving_since/{group_id}")))
+        .map_err(failed)?
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_else(|| t.now_secs());
+    super::super::apply::run_to_end(groups::end_leave(host, group_id, since))
+        .ok_or_else(|| Stop::Storage(StorageError::Backend("suspended".into())))??;
+    Ok(json_object! {"status": "left"})
 }
 
 /// `answer` to a change that was queued, with `waiting` if an earlier commit of

@@ -525,6 +525,19 @@
   },
   {
     "method": "POST",
+    "path": "/v0/groups/{gid}/leave/end",
+    "handler": "_end_leave",
+    "summary": "End a leave that nobody commits now, instead of at its timeout: this instance's state of the group is deleted and can't be brought back, and the others list it as a member until one of them removes it. `status` is `left`. `409 not_leaving` if no leave is under way; `409 leave_not_ended` for an instance of the owner, while the relay hasn't taken the leave, and while the view of the group isn't current; the message says which.",
+    "request": null,
+    "response": {
+      "status": "str"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
     "path": "/v0/groups/{gid}/stay",
     "handler": "_stay",
     "summary": "Answer the owner's `control.close` (a `close_requested` event) by staying in the group. The agent may leave on its own judgement again.",

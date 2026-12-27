@@ -775,6 +775,212 @@ pub(super) mod tests {
         node.stop().await;
     }
 
+    /// The human ends this instance's leave of `group`: its status or code.
+    fn end<T: Transport + 'static, M: Timer + 'static>(node: &Node<T, M>, group: &str) -> String {
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let answer = node.end_own_leave(&proof.admit("human token").unwrap(), group);
+        match answer {
+            Ok(answer) => serde_json::Value::from(&answer)["status"]
+                .as_str()
+                .unwrap()
+                .into(),
+            Err(refused) => {
+                assert_eq!(
+                    refused.status,
+                    if refused.code == "not_found" {
+                        404
+                    } else {
+                        409
+                    }
+                );
+                refused.code
+            }
+        }
+    }
+
+    /// A node connected and up to date, its leave begun just now, its proposal
+    /// queued; the relay's end.
+    async fn leave_queued() -> (
+        tempfile::TempDir,
+        crate::node::outbox::tests::Memory,
+        String,
+        crate::platform::Peer,
+    ) {
+        let (dir, node, group, peer) = crate::node::outbox::tests::connected().await;
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+        leaving_overdue(&node, &group, false);
+        let now = node.now_secs().to_string();
+        node.stored(|tx| {
+            kv::delete(tx, "leaves-ran")?;
+            kv::set(tx, &format!("leaving_since/{group}"), &now)
+        })
+        .unwrap();
+        propose(&node, &group);
+        (dir, node, group, peer)
+    }
+
+    fn propose(node: &crate::node::outbox::tests::Memory, group: &str) {
+        node.transact(None, |t| {
+            let empty = Json::Object(Vec::new());
+            crate::groups::FollowupHost::enqueue(
+                &GroupsHost::new(t),
+                "proposal",
+                Some(group),
+                &empty,
+            )
+            .map_err(|e| GroupsHost::new(t).failure(group, e))
+        })
+        .unwrap();
+    }
+
+    /// The queued proposal is sent, and the relay takes it or refuses it.
+    async fn relay_answers(
+        node: &crate::node::outbox::tests::Memory,
+        peer: &mut crate::platform::Peer,
+        taken: bool,
+    ) {
+        use crate::node::outbox::tests::{next, say, step};
+        use serde_json::json;
+        let relay = async {
+            let env = next(peer).await["env"].clone();
+            assert_eq!(env["kind"], "proposal");
+            let id = &env["msg_id"];
+            say(
+                peer,
+                &if taken {
+                    json!({"t": "accepted", "msg_id": id})
+                } else {
+                    json!({"t": "error", "msg_id": id, "code": "bad_request", "detail": ""})
+                },
+            );
+        };
+        tokio::join!(step(node), relay);
+    }
+
+    /// The human ends a leave nobody commits, long before its timeout, once the
+    /// relay has taken it: the group is left as at the timeout, once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_human_ends_a_leave_that_nobody_commits() {
+        let (_dir, node, group, mut peer) = leave_queued().await;
+        assert_eq!(end(&node, &group), "leave_not_ended", "not sent yet");
+        relay_answers(&node, &mut peer, true).await;
+        // Its row stays as long as the leave does, however old it gets.
+        let later = node.now_secs() + 400 * 86_400;
+        node.stored(|tx| crate::store::settled::purge(tx, later))
+            .unwrap();
+        assert_eq!(end(&node, &group), "left");
+        assert_eq!(group_status(&node, &group), "left");
+        let once = [vec![SqlValue::Text(r#"{"confirmed": false}"#.into())]];
+        assert_eq!(told(&node, "left"), once);
+        assert_eq!(end(&node, &group), "not_found", "a second time");
+        assert_eq!(told(&node, "left"), once);
+        node.stored(|tx| crate::store::settled::purge(tx, later))
+            .unwrap();
+        let rows = crate::node::outbox::tests::query(&node, "SELECT * FROM outbox");
+        assert!(rows.is_empty(), "it goes with the leave");
+        node.stop().await;
+    }
+
+    /// Nothing ends that the others may not know of: a proposal the relay
+    /// refused, one that waits again after a commit, or one of an earlier epoch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leave_the_relay_has_not_taken_does_not_end() {
+        let (_dir, node, group, mut peer) = leave_queued().await;
+        relay_answers(&node, &mut peer, false).await;
+        assert_eq!(end(&node, &group), "leave_not_ended", "refused");
+        node.stop().await;
+
+        let (_dir, node, group, mut peer) = leave_queued().await;
+        relay_answers(&node, &mut peer, true).await;
+        propose(&node, &group);
+        assert_eq!(end(&node, &group), "leave_not_ended", "one waits again");
+        node.stored(|tx| {
+            tx.execute("DELETE FROM outbox WHERE state = 'queued'", &[])?;
+            tx.execute(
+                "UPDATE outbox SET payload = json_set(payload, '$.epoch', \
+                 json_extract(payload, '$.epoch') - 1)",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        assert_eq!(end(&node, &group), "leave_not_ended", "of an old epoch");
+        assert_eq!(group_status(&node, &group), "active");
+        node.stop().await;
+    }
+
+    /// Nothing ends on a view that may be old, for an instance of the owner,
+    /// without a leave, or while a commit of its own is with the relay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leave_the_human_may_not_end_keeps_its_group() {
+        let sql = |node: &crate::node::outbox::tests::Memory, text: &str| {
+            node.stored(|tx| tx.execute(text, &[]).map(drop)).unwrap();
+        };
+        for (what, want) in [
+            ("nothing", "left"),
+            ("behind", "leave_not_ended"),
+            ("out of sync", "leave_not_ended"),
+            ("own commit", "leave_not_ended"),
+            ("not leaving", "not_leaving"),
+        ] {
+            let (_dir, node, group, mut peer) = leave_queued().await;
+            relay_answers(&node, &mut peer, true).await;
+            match what {
+                "behind" => crate::receive::Dispatching::caught_up(&node, 0),
+                "out of sync" => sql(&node, "UPDATE groups SET out_of_sync = 1"),
+                "own commit" => sql(
+                    &node,
+                    "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                     SELECT 'commit', group_id, '{\"intent\": {}, \"env\": {}}', 'queued', 0 \
+                     FROM groups",
+                ),
+                "not leaving" => sql(&node, "DELETE FROM kv WHERE key LIKE 'leaving/%'"),
+                _ => {}
+            }
+            assert_eq!(end(&node, &group), want, "{what}");
+            let status = if want == "left" { "left" } else { "active" };
+            assert_eq!(group_status(&node, &group), status, "{what}");
+            node.stop().await;
+        }
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+        leaving_overdue(&node, &group, true);
+        assert_eq!(end(&node, &group), "leave_not_ended", "the owner");
+        assert_eq!(group_status(&node, &group), "active");
+        assert_eq!(told(&node, "left").len(), 0);
+        node.stop().await;
+    }
+
+    /// The timeout itself ends no out-of-sync group, whoever calls it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_timeout_ends_no_group_that_is_out_of_sync() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        crate::receive::Dispatching::caught_up(&node, node.link.connections());
+        leaving_overdue(&node, &group, false);
+        let timeout = |node: &crate::node::outbox::tests::Memory| {
+            node.transact(None, |t| {
+                let groups = GroupsHost::new(t);
+                crate::node::apply::run_to_end(crate::groups::leave_timeout(&groups, &group))
+                    .unwrap()
+                    .map_err(|e| groups.failure(&group, e))
+            })
+            .unwrap();
+            group_status(node, &group)
+        };
+        let set = |n: i64| {
+            node.stored(|tx| {
+                tx.execute("UPDATE groups SET out_of_sync = ?", &[SqlValue::Integer(n)])
+                    .map(drop)
+            })
+            .unwrap();
+        };
+        set(1);
+        assert_eq!(timeout(&node), "active");
+        set(0);
+        assert_eq!(timeout(&node), "left");
+        node.stop().await;
+    }
+
     /// Only the running time ends a leave, whatever the clock does: ahead, back,
     /// or ahead already when the leave began. One from before anything was
     /// counted, overdue by the clock, begins at zero.
