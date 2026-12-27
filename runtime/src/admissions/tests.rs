@@ -399,15 +399,124 @@ fn a_chain_beyond_the_limit_ends_unconfirmed() {
     v.confirmed(&["a1", "b9"]);
     assert_eq!(gone(&v), MAX_GONE);
     let kept = |id: i64| v.0.all().iter().any(|a| a.id == id);
-    assert!(v.0.all().iter().filter_map(|a| a.let_in_by).all(kept));
+    let by = |a: &Admission| match a.origin {
+        Origin::By(id) => Some(id),
+        Origin::Before | Origin::Unknown => None,
+    };
+    assert!(v.0.all().iter().filter_map(by).all(kept));
+    let last = last(MAX_GONE + 1);
+    let asked = v.0.let_in_by(&i(last), &all(&["c1"]));
+    assert_eq!(asked, LetIn::Unknown, "the chain was cut");
+}
+
+/// X lets in C, C lets in another of X's identity: that one came from X,
+/// also once C is gone. So did C, and nobody else.
+#[test]
+fn who_let_whom_in_is_known_through_other_identities() {
+    let mut v = View::of(&["b1", "d1"]);
+    v.add("b1", "c1");
+    v.add("c1", "b2");
+    v.add("d1", "b3");
+    v.leaves("c1");
+    let from = |v: &View, who: &str, barred: &[&str]| v.0.let_in_by(&i(who), &all(barred));
+    assert_eq!(from(&v, "b2", &["b1"]), LetIn::Yes);
+    assert_eq!(from(&v, "b3", &["b1"]), LetIn::No);
+    assert_eq!(from(&v, "b3", &["b1", "d1"]), LetIn::Yes);
+    assert_eq!(from(&v, "b1", &["b1"]), LetIn::Yes, "itself");
+    assert_eq!(from(&v, "c1", &["b1"]), LetIn::Unknown, "not in the group");
+    // It changes nothing about who counts as verified: C can't vouch for B.
+    v.compare("b2");
+    v.remove("a1", "b1");
+    v.confirmed(&["a1", "b2"]);
+    assert_eq!(from(&v, "b2", &["b1"]), LetIn::Yes, "after its removal too");
+    // Another instance with the id of one that is barred isn't that one.
+    let copy = Instance {
+        mailbox_id: "other".to_owned(),
+        ..i("d1")
+    };
+    assert_eq!(v.0.let_in_by(&i("b3"), &[copy]), LetIn::No);
+}
+
+/// What was there before this instance joined may have been let in by one
+/// that was there too, and by nobody that came later. That holds for one
+/// that left since and joined again.
+#[test]
+fn before_this_instance_joined_only_those_there_can_have_let_in() {
+    let start = || {
+        View(Admissions::welcomed(
+            &all(&["a1", "b1", "b2", "c1"]),
+            &i("a1"),
+            0,
+        ))
+    };
+    let mut v = start();
+    let from = |v: &View, who: &str, barred: &str| v.0.let_in_by(&i(who), &all(&[barred]));
+    assert_eq!(from(&v, "b2", "b1"), LetIn::Unknown);
+    v.add("c1", "b3");
+    assert_eq!(from(&v, "b2", "b3"), LetIn::No, "it came later");
+    assert_eq!(from(&v, "b3", "b1"), LetIn::Unknown, "through C, maybe");
+    v.leaves("b1");
+    v.add("c1", "b1");
+    assert_eq!(from(&v, "b2", "b1"), LetIn::Unknown, "it was there before");
+    v.returns("c1", "b2");
+    assert_eq!(from(&v, "b2", "b3"), LetIn::No, "a return is no admission");
+}
+
+/// An Add by somebody who isn't in the record says nothing of who let it in.
+#[test]
+fn an_add_by_somebody_unknown_is_unknown() {
+    let mut v = View::of(&["b1"]);
+    v.add("z1", "b2");
+    let asked = v.0.let_in_by(&i("b2"), &all(&["b1"]));
+    assert_eq!(asked, LetIn::Unknown);
+}
+
+/// Members come and go, each let in by the one before. Beyond the limit the
+/// record of them is cut, and nobody loses "verified" by that.
+#[test]
+fn others_that_come_and_go_push_nobodys_vouching_out() {
+    let mut v = View::of(&["b1", "d1"]);
+    v.compare("b1");
+    v.add("b1", "b2");
+    v.leaves("b1");
+    let who = |n: usize| match n {
+        0 => i("d1"),
+        n => Instance {
+            identity: format!("guest-{n}"),
+            ..i("g1")
+        },
+    };
+    let long = MAX_GONE_OTHERS + 20;
+    for n in 1..=long {
+        for (committer, added, removed) in [
+            (who(n - 1), vec![who(n)], vec![]),
+            (i("a1"), vec![], vec![who(n - 1)]),
+        ] {
+            let change = Change {
+                epoch: 1,
+                committer: &committer,
+                added: &added,
+                removed: &removed,
+                left: &[],
+                returned: &[],
+            };
+            v.0.settle(&change, &i("a1"));
+        }
+    }
+    let gone = v.0.all().iter().filter(|a| !a.in_group).count();
+    assert_eq!(gone, MAX_GONE_OTHERS + 1, "and b1, which vouches for b2");
+    v.confirmed(&["a1", "b2"]);
+    let asked = |who: &Instance, barred: &[&str]| v.0.let_in_by(who, &all(barred));
+    assert_eq!(asked(&who(long), &["d1"]), LetIn::Unknown);
+    assert_eq!(asked(&i("b2"), &["b1"]), LetIn::Yes);
 }
 
 /// The whole history, and the rule read from it word by word.
 #[derive(Default)]
 struct History {
     now: usize,
-    /// Who was let in, by which earlier entry of this list, and whether
-    /// each is in the group.
+    /// Who was let in, by which earlier entry of this list (none for those
+    /// that were there before), and whether each is in the group.
     let_in: Vec<(Instance, Option<usize>, bool)>,
     /// When each entry of `let_in` was confirmed.
     confirmed: Vec<(usize, usize)>,
@@ -422,6 +531,32 @@ impl History {
         self.let_in
             .iter()
             .position(|(i, _, there)| *there && i == who)
+    }
+
+    /// The entry that let this one in, if it is of the same identity.
+    fn vouching(&self, entry: usize) -> Option<usize> {
+        let (who, by, _) = &self.let_in[entry];
+        by.filter(|by| self.let_in[*by].0.identity == who.identity)
+    }
+
+    /// Whether `barred` let `who` in, which is in the group.
+    fn let_in_by(&self, who: &Instance, barred: &Instance) -> LetIn {
+        let mut at = self.present(who).unwrap();
+        loop {
+            if self.let_in[at].0 == *barred {
+                return LetIn::Yes;
+            }
+            let Some(by) = self.let_in[at].1 else {
+                break;
+            };
+            at = by;
+        }
+        let before = |(i, by, _): &(Instance, Option<usize>, bool)| by.is_none() && i == barred;
+        if self.let_in.iter().any(before) {
+            LetIn::Unknown
+        } else {
+            LetIn::No
+        }
     }
 
     /// Confirmed at some time, not in doubt since, and since then neither it
@@ -439,7 +574,7 @@ impl History {
             if after(&self.removed, &self.let_in[e].0) {
                 return false;
             }
-            at = self.let_in[e].1;
+            at = self.vouching(e);
         }
         !after(&self.doubted, &self.let_in[entry].0)
     }
@@ -474,7 +609,7 @@ impl History {
         self.now += 1;
         for who in c.added.iter().filter(|i| !back(i)) {
             let same = who.identity == c.committer.identity;
-            self.let_in.push((who.clone(), same.then_some(by), true));
+            self.let_in.push((who.clone(), Some(by), true));
             if same && vouches {
                 self.confirmed.push((self.now, self.let_in.len() - 1));
             }
@@ -494,12 +629,15 @@ proptest! {
     #[test]
     fn any_history_leaves_confirmed_what_the_rule_says(
         limit in prop_oneof![Just(MAX_GONE), 0..4_usize],
+        others in prop_oneof![Just(MAX_GONE_OTHERS), 0..4_usize],
+        there in prop::sample::subsequence(&NAMES[1..], 0..4),
         steps in prop::collection::vec((0..9_u8, any::<[prop::sample::Index; 3]>()), 1..60)
     ) {
         let me = i("a1");
-        let mut state = Admissions::welcomed(std::slice::from_ref(&me), &me, 0);
+        let there = [vec!["a1"], there].concat();
+        let mut state = Admissions::welcomed(&all(&there), &me, 0);
         let mut history = History::default();
-        history.let_in.push((me.clone(), None, true));
+        history.let_in.extend(all(&there).into_iter().map(|i| (i, None, true)));
         history.confirm(&me);
         for (kind, pick) in steps {
             let (there, away): (Vec<Instance>, Vec<Instance>) =
@@ -522,7 +660,7 @@ proptest! {
                     // a beginning once it is compared anew. The history has
                     // no such cut, so only beginnings are compared there.
                     let entry = history.present(&other).unwrap();
-                    if limit < MAX_GONE && history.let_in[entry].1.is_some() {
+                    if limit < MAX_GONE && history.vouching(entry).is_some() {
                         continue;
                     }
                     state.confirm(&other);
@@ -540,7 +678,7 @@ proptest! {
                 _ => continue,
             };
             let change = Change { epoch: 1, committer: &by, added: &added, removed, left, returned };
-            state.settle_within(&change, &me, limit);
+            state.settle_within(&change, &me, Limits { gone: limit, others });
             history.commit(&change, &me);
             for name in all(&NAMES) {
                 let want = history.present(&name).is_some_and(|e| history.holds(e));
@@ -548,12 +686,24 @@ proptest! {
                 prop_assert!(want || !got, "{:?} after {:?}", name, change);
                 prop_assert!(limit < MAX_GONE || got == want, "{:?} after {:?}", name, change);
             }
-            for identity in ["a", "b", "c"] {
-                let of = |a: &&Admission| !a.in_group && a.instance.identity == identity;
-                prop_assert!(state.all().iter().filter(of).count() <= limit);
+            for (name, barred) in all(&NAMES).iter().flat_map(|n| all(&NAMES).into_iter().map(move |b| (n.clone(), b))) {
+                if history.present(&name).is_none() {
+                    continue;
+                }
+                let (got, want) = (state.let_in_by(&name, std::slice::from_ref(&barred)), history.let_in_by(&name, &barred));
+                let cut = limit < MAX_GONE || others < MAX_GONE_OTHERS;
+                prop_assert!(got == want || (cut && got == LetIn::Unknown), "{:?} by {:?}: {:?}", name, barred, got);
             }
+            let vouching = state.reached(|a| state.vouching(a));
+            let kept = |a: &&Admission| !a.in_group && a.origin != Origin::Before;
+            for identity in ["a", "b", "c"] {
+                let of = |a: &&Admission| vouching.contains(&a.id) && a.instance.identity == identity;
+                prop_assert!(state.all().iter().filter(kept).filter(of).count() <= limit);
+            }
+            let rest = |a: &&Admission| !vouching.contains(&a.id);
+            prop_assert!(state.all().iter().filter(kept).filter(rest).count() <= others);
             for a in state.all() {
-                prop_assert!(a.let_in_by.is_none_or(|by| by < a.id));
+                prop_assert!(!matches!(a.origin, Origin::By(by) if by >= a.id || state.get(by).is_none()));
                 prop_assert!(a.in_group || !a.confirmed);
             }
         }

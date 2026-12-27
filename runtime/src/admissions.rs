@@ -17,11 +17,15 @@
 //! summary alone and with no I/O. The caller stores the outcome in the
 //! transaction of the commit, before anything of an instance is delivered.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// How many admissions of instances that are gone are kept for each identity.
-/// They are kept only while one that is in the group leads to them.
+/// How many admissions of instances that are gone are kept for each identity,
+/// for those in the group that they vouch for.
 pub const MAX_GONE: usize = 64;
+/// How many more are kept for the whole group, for the question who let whom
+/// in ([`Admissions::let_in_by`]). They have a limit of their own, so nobody
+/// can push out what somebody else's instances count as verified by.
+pub const MAX_GONE_OTHERS: usize = 256;
 
 /// One instance: the `instance_id` alone says nothing, since whoever holds
 /// the identity key can choose it.
@@ -44,18 +48,50 @@ pub struct Admission {
     pub instance: Instance,
     /// Whether it counts as verified.
     pub confirmed: bool,
-    /// Who added it, for the human to see: `None` if this instance didn't
-    /// see the commit. An instance that came back keeps who added it first.
-    pub added_by: Option<Instance>,
-    /// The admission of the instance that let it in, if that is one of the
-    /// same identity. Always a smaller id, so no chain is a circle.
-    pub let_in_by: Option<i64>,
+    /// How it got in. An instance that came back keeps how it got in first.
+    pub origin: Origin,
     /// Whether it is in the group.
     pub in_group: bool,
     /// The epoch since which its leaf is there: that of the commit that let
     /// it in, or brought it back.
     pub since: i64,
 }
+
+/// How an instance got into the group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// It was there before this instance joined, or before the update that
+    /// began to keep this.
+    Before,
+    /// The admission of the instance that let it in, of any identity. Always
+    /// a smaller id, so no chain is a circle.
+    By(i64),
+    /// It came later, and who let it in isn't known (any more).
+    Unknown,
+}
+
+/// Whether some instances let another one in, directly or through others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetIn {
+    /// One of them did.
+    Yes,
+    /// None of them did, or the instance was in the group before them.
+    No,
+    /// The record doesn't say.
+    Unknown,
+}
+
+/// The limits of what is kept ([`MAX_GONE`], [`MAX_GONE_OTHERS`]).
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    gone: usize,
+    others: usize,
+}
+
+const LIMITS: Limits = Limits {
+    gone: MAX_GONE,
+    others: MAX_GONE_OTHERS,
+};
 
 /// What a commit did to the group's instances.
 #[derive(Clone, Copy, Debug)]
@@ -127,7 +163,41 @@ impl Admissions {
     /// Who added `instance`, which is in the group, if this instance saw it.
     #[must_use]
     pub fn added_by(&self, instance: &Instance) -> Option<&Instance> {
-        self.present(instance)?.added_by.as_ref()
+        match self.present(instance)?.origin {
+            Origin::By(id) => self.get(id).map(|a| &a.instance),
+            Origin::Before | Origin::Unknown => None,
+        }
+    }
+
+    /// Whether one of `barred` let `instance` in, directly or through others
+    /// of any identity. `instance` is in the group; one of `barred` itself
+    /// counts as let in by them.
+    ///
+    /// The admissions of all that were there when this instance joined are
+    /// kept for this ([`Origin::Before`]): one of `barred` without such an
+    /// entry came later than they, so it let none of them in.
+    #[must_use]
+    pub fn let_in_by(&self, instance: &Instance, barred: &[Instance]) -> LetIn {
+        let mut at = self.present(instance);
+        while let Some(a) = at {
+            if barred.contains(&a.instance) {
+                return LetIn::Yes;
+            }
+            at = match a.origin {
+                Origin::By(id) => self.get(id),
+                Origin::Unknown => None,
+                Origin::Before => {
+                    let before =
+                        |a: &Admission| a.origin == Origin::Before && barred.contains(&a.instance);
+                    return if self.0.iter().any(before) {
+                        LetIn::Unknown
+                    } else {
+                        LetIn::No
+                    };
+                }
+            };
+        }
+        LetIn::Unknown
     }
 
     /// Whether `identity` has an instance in the group, and all of those it
@@ -148,17 +218,17 @@ impl Admissions {
     pub fn welcomed(members: &[Instance], me: &Instance, epoch: i64) -> Self {
         let mut new = Self::default();
         for instance in members {
-            new.admit(instance, instance == me, None, None, epoch);
+            new.admit(instance, instance == me, Origin::Before, epoch);
         }
         new
     }
 
     /// What `change` does. Removals count before Adds.
     pub fn settle(&mut self, change: &Change<'_>, me: &Instance) {
-        self.settle_within(change, me, MAX_GONE);
+        self.settle_within(change, me, LIMITS);
     }
 
-    fn settle_within(&mut self, change: &Change<'_>, me: &Instance, max_gone: usize) {
+    fn settle_within(&mut self, change: &Change<'_>, me: &Instance, limits: Limits) {
         let returned: BTreeSet<&Instance> = change
             .removed
             .iter()
@@ -178,7 +248,7 @@ impl Admissions {
         for instance in &returned {
             self.unconfirm(instance);
             if self.present(instance).is_none() {
-                self.admit(instance, false, None, None, change.epoch);
+                self.admit(instance, false, Origin::Unknown, change.epoch);
             }
             for a in &mut self.0 {
                 if a.in_group && a.instance == **instance {
@@ -192,22 +262,16 @@ impl Admissions {
             .present(change.committer)
             .map(|a| (a.id, a.confirmed && returned.is_empty()));
         for instance in change.added.iter().filter(|i| !returned.contains(i)) {
-            let same = instance.identity == change.committer.identity;
-            let by = by.filter(|_| same);
             if self.present(instance).is_some() {
                 continue; // a group's first entries were made from its leaves
             }
-            let (by, vouched) = by.unzip();
-            self.admit(
-                instance,
-                vouched == Some(true),
-                by,
-                Some(change.committer),
-                change.epoch,
-            );
+            let vouched = by.is_some_and(|(_, vouches)| vouches)
+                && instance.identity == change.committer.identity;
+            let origin = by.map_or(Origin::Unknown, |(id, _)| Origin::By(id));
+            self.admit(instance, vouched, origin, change.epoch);
         }
         self.confirm(me);
-        self.forget(max_gone);
+        self.forget(limits);
     }
 
     /// Confirms `instance`, as a comparison made with it does; whether it is
@@ -271,73 +335,111 @@ impl Admissions {
         }
     }
 
-    /// Unconfirms the admissions `of` and all that lead to them. One pass is
-    /// enough: whoever was let in has a greater id than whoever let it in.
+    /// The admission `id`. They are in the order of their ids.
+    fn get(&self, id: i64) -> Option<&Admission> {
+        let at = self.0.binary_search_by_key(&id, |a| a.id).ok()?;
+        self.0.get(at)
+    }
+
+    /// The admission that vouches for `a`: the one that let it in, if it is
+    /// of the same identity.
+    fn vouching(&self, a: &Admission) -> Option<i64> {
+        let Origin::By(id) = a.origin else {
+            return None;
+        };
+        let by = self.get(id)?;
+        (by.instance.identity == a.instance.identity).then_some(id)
+    }
+
+    /// Unconfirms the admissions `of` and all that they vouch for. One pass
+    /// is enough: whoever was let in has a greater id than whoever let it in.
     fn distrust_from(&mut self, mut of: BTreeSet<i64>) {
-        for a in &mut self.0 {
-            if a.let_in_by.is_some_and(|by| of.contains(&by)) {
+        for at in 0..self.0.len() {
+            let a = &self.0[at];
+            if self.vouching(a).is_some_and(|by| of.contains(&by)) {
                 of.insert(a.id);
             }
+            let a = &mut self.0[at];
             a.confirmed &= !of.contains(&a.id);
         }
     }
 
-    fn admit(
-        &mut self,
-        instance: &Instance,
-        confirmed: bool,
-        let_in_by: Option<i64>,
-        added_by: Option<&Instance>,
-        since: i64,
-    ) {
+    fn admit(&mut self, instance: &Instance, confirmed: bool, origin: Origin, since: i64) {
         let id = self.0.last().map_or(1, |a| a.id + 1);
         self.0.push(Admission {
             id,
             instance: instance.clone(),
             confirmed,
-            added_by: added_by.cloned(),
-            let_in_by,
+            origin,
             in_group: true,
             since,
         });
     }
 
-    /// Drops the admissions of those that are gone and that nobody in the
-    /// group leads to. Over `max_gone` of an identity its oldest goes too,
-    /// and whatever hung on it is unconfirmed.
-    fn forget(&mut self, max_gone: usize) {
-        let mut needed = BTreeSet::new();
+    /// The admissions of those in the group, and all that `parent` leads to
+    /// from them.
+    fn reached(&self, parent: impl Fn(&Admission) -> Option<i64>) -> BTreeSet<i64> {
+        let mut found = BTreeSet::new();
         for a in self.0.iter().rev() {
-            if a.in_group || needed.contains(&a.id) {
-                needed.insert(a.id);
-                needed.extend(a.let_in_by);
+            if a.in_group || found.contains(&a.id) {
+                found.insert(a.id);
+                found.extend(parent(a));
             }
         }
-        self.0.retain(|a| needed.contains(&a.id));
-        let identities: BTreeSet<String> =
-            self.0.iter().map(|a| a.instance.identity.clone()).collect();
-        for identity in identities {
-            let gone: Vec<i64> = self
-                .0
-                .iter()
-                .filter(|a| !a.in_group && a.instance.identity == identity)
-                .map(|a| a.id)
-                .collect();
-            let over: BTreeSet<i64> = gone[..gone.len().saturating_sub(max_gone)]
-                .iter()
-                .copied()
-                .collect();
-            if !over.is_empty() {
-                self.distrust_from(over.clone());
-                self.0.retain(|a| !over.contains(&a.id));
+        found
+    }
+
+    /// Drops the admissions of those that are gone and that nobody in the
+    /// group leads to. Beyond a limit the oldest go too: whatever they vouch
+    /// for is unconfirmed, and who let it in isn't known any more. Those of
+    /// [`Origin::Before`] always stay. There are never more of them than the
+    /// group had members when this instance joined.
+    fn forget(&mut self, limits: Limits) {
+        let vouching = self.reached(|a| self.vouching(a));
+        let mut gone: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+        for a in &self.0 {
+            if !a.in_group && vouching.contains(&a.id) {
+                gone.entry(&a.instance.identity).or_default().push(a.id);
             }
         }
-        // The one left without its own is a beginning, like one a Welcome
-        // showed.
-        let kept: BTreeSet<i64> = self.0.iter().map(|a| a.id).collect();
+        let over: BTreeSet<i64> = gone
+            .values()
+            .flat_map(|ids| &ids[..ids.len().saturating_sub(limits.gone)])
+            .copied()
+            .collect();
+        self.distrust_from(over.clone());
+        self.cut(&over);
+
+        let vouching = self.reached(|a| self.vouching(a));
+        let leading = self.reached(|a| match a.origin {
+            Origin::By(id) => Some(id),
+            Origin::Before | Origin::Unknown => None,
+        });
+        self.0
+            .retain(|a| a.origin == Origin::Before || leading.contains(&a.id));
+        let others: Vec<i64> = self
+            .0
+            .iter()
+            .filter(|a| a.origin != Origin::Before && !vouching.contains(&a.id))
+            .map(|a| a.id)
+            .collect();
+        let over = &others[..others.len().saturating_sub(limits.others)];
+        self.cut(&over.iter().copied().collect());
+    }
+
+    /// Drops the admissions `over`, or only what they lead to if they are of
+    /// [`Origin::Before`].
+    fn cut(&mut self, over: &BTreeSet<i64>) {
+        if over.is_empty() {
+            return;
+        }
         for a in &mut self.0 {
-            a.let_in_by = a.let_in_by.filter(|by| kept.contains(by));
+            if matches!(a.origin, Origin::By(id) if over.contains(&id)) {
+                a.origin = Origin::Unknown;
+            }
         }
+        self.0
+            .retain(|a| a.origin == Origin::Before || !over.contains(&a.id));
     }
 }
 

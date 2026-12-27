@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::{bad, flag, int, kv, members, opt_int, opt_text, t, text};
-use crate::admissions::{Admission, Admissions, Change, Instance};
+use super::{bad, flag, int, kv, members, opt_int, t, text};
+use crate::admissions::{Admission, Admissions, Change, Instance, Origin};
 use crate::platform::{SqlValue, StorageError, Tx};
 use crate::pyjson::Json;
 
@@ -24,7 +24,7 @@ use crate::pyjson::Json;
 pub fn load(tx: &dyn Tx, group_id: &str) -> Result<Admissions, StorageError> {
     let rows = tx.query(
         "SELECT id, identity, instance_id, mailbox_id, confirmed, let_in_by, in_group, \
-         since, added_by          FROM admissions WHERE group_id = ? ORDER BY id",
+         since, before FROM admissions WHERE group_id = ? ORDER BY id",
         &[t(group_id)],
     )?;
     let stored: Result<Vec<Admission>, StorageError> = rows
@@ -38,23 +38,22 @@ pub fn load(tx: &dyn Tx, group_id: &str) -> Result<Admissions, StorageError> {
                     mailbox_id: text(&r[3], "admissions.mailbox_id")?,
                 },
                 confirmed: flag(&r[4], "admissions.confirmed")?,
-                let_in_by: opt_int(&r[5], "admissions.let_in_by")?,
+                origin: origin(&r[5], &r[8])?,
                 in_group: flag(&r[6], "admissions.in_group")?,
                 since: int(&r[7], "admissions.since")?,
-                added_by: added_by(&r[8])?,
             })
         })
         .collect();
     Ok(Admissions::new(stored?))
 }
 
-fn added_by(v: &SqlValue) -> Result<Option<Instance>, StorageError> {
-    let Some(stored) = opt_text(v, "admissions.added_by")? else {
-        return Ok(None);
-    };
-    let by: Value = serde_json::from_str(&stored).map_err(|_| bad("admissions.added_by"))?;
-    let identity = by.get("identity").and_then(Value::as_str);
-    instance(identity.ok_or_else(|| bad("admissions.added_by"))?, &by).map(Some)
+fn origin(let_in_by: &SqlValue, before: &SqlValue) -> Result<Origin, StorageError> {
+    let before = flag(before, "admissions.before")?;
+    Ok(match opt_int(let_in_by, "admissions.let_in_by")? {
+        Some(id) => Origin::By(id),
+        None if before => Origin::Before,
+        None => Origin::Unknown,
+    })
 }
 
 /// Keep `now` as the group's admissions, and what follows for its members.
@@ -78,7 +77,7 @@ pub fn save(tx: &mut dyn Tx, group_id: &str, now: &Admissions) -> Result<(), Sto
             tx.execute(
                 "INSERT OR REPLACE INTO admissions (group_id, id, identity, instance_id, \
                  mailbox_id, confirmed, let_in_by, in_group, since, \
-                 added_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 before) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     t(group_id),
                     SqlValue::Integer(a.id),
@@ -86,17 +85,13 @@ pub fn save(tx: &mut dyn Tx, group_id: &str, now: &Admissions) -> Result<(), Sto
                     t(&a.instance.instance_id),
                     t(&a.instance.mailbox_id),
                     SqlValue::Integer(i64::from(a.confirmed)),
-                    a.let_in_by.map_or(SqlValue::Null, SqlValue::Integer),
+                    match a.origin {
+                        Origin::By(id) => SqlValue::Integer(id),
+                        Origin::Before | Origin::Unknown => SqlValue::Null,
+                    },
                     SqlValue::Integer(i64::from(a.in_group)),
                     SqlValue::Integer(a.since),
-                    a.added_by.as_ref().map_or(SqlValue::Null, |by| {
-                        t(&serde_json::json!({
-                            "identity": by.identity,
-                            "instance_id": by.instance_id,
-                            "mailbox_id": by.mailbox_id,
-                        })
-                        .to_string())
-                    }),
+                    SqlValue::Integer(i64::from(a.origin == Origin::Before)),
                 ],
             )?;
         }
@@ -280,8 +275,7 @@ fn from_identities_in(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageErro
                 id: i64::try_from(all.len()).map_or(i64::MAX, |n| n + 1),
                 instance,
                 confirmed: there,
-                added_by: None,
-                let_in_by: None,
+                origin: Origin::Before,
                 in_group: true,
                 since: joined.unwrap_or(0),
             });
