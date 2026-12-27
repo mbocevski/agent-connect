@@ -234,7 +234,12 @@ async def test_what_a_member_sends_after_its_return_arrives(cluster: Cluster) ->
         )
         # And as a member's: its task stays open.
         assert not open_tasks.departed(gid, c.me)
-        await cluster.until_passing(lambda: len(open_tasks._counted) == 1, WAIT)
+        try:
+            await cluster.until_passing(lambda: len(open_tasks._counted) == 1, WAIT)
+        except TimeoutError as e:  # say which messages the agent holds
+            got = [r.message.parts[-1].text for r in executor.received]
+            msg = f"{len(open_tasks._counted)} open, {len(open_tasks._waiting)} waiting; got {got}"
+            raise AssertionError(msg) from e
         assert len(executor.received) == PER_PEER + 1
     finally:
         await agent.stop()
