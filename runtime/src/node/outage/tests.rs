@@ -1163,8 +1163,11 @@ shared_out!(a_replayed_long_message_outlasts_each_damaged_page_of_the_core: a b 
 /// and the database can't be opened again, all at once. What is cached of the
 /// page doesn't pass for the entry, which would be told as lost: it waits,
 /// and is finished once the file is right again.
-#[test]
-fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again() {
+/// Gives how many pages left the database broken.
+fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again(
+    pages: Pages,
+    enough: usize,
+) -> usize {
     use std::os::unix::fs::FileExt as _;
 
     const PAGE: usize = 4096;
@@ -1193,11 +1196,13 @@ fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again() {
     let away = dir.path().join("away.sqlite3");
     let mut peers = (dir, ann, cat);
     let mut stuck = 0;
-    for page in 1..bytes.len() / PAGE {
+    for page in pages {
+        let Some(right) = bytes.get(page * PAGE..(page + 1) * PAGE) else {
+            return stuck;
+        };
         for (path, bytes) in &files {
             std::fs::write(path, bytes).unwrap();
         }
-        let right = &bytes[page * PAGE..(page + 1) * PAGE];
         let put = |bytes: &[u8]| {
             let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
             file.write_all_at(bytes, (page * PAGE) as u64).unwrap();
@@ -1250,60 +1255,95 @@ fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again() {
         assert!(w.node.acks_sent() > 0, "{at}");
         handled_once(&w, &at);
         peers = (w.dir, w.ann, w.cat);
+        if stuck >= enough {
+            return stuck;
+        }
     }
-    assert!(stuck > 0, "no database stayed broken");
+    stuck
 }
+shared_out!(a_replayed_message_outlasts_a_database_that_cant_be_opened_again: a b c d; one_is_needed);
 
 /// The core's step for what comes from the relay fails at each of its points,
 /// and can't be undone, for a moment or as long as the database fails. The step
 /// isn't taken for one that was saved: it is done once, the core and the runtime
 /// agree on the group's epoch, and what comes after it is handled.
-#[test]
-fn a_step_that_cant_be_undone_is_done_again() {
-    let kinds: [fn(&mut World, &str) -> Value; 3] =
-        [World::message, World::proposal, World::commit];
-    let points = [
-        "process.before_mls",
-        "process.after_mls",
-        "process.after_merge",
-        "process.before_commit",
-        "consume.before_commit",
-    ];
-    for (kind, make) in kinds.into_iter().enumerate() {
-        for point in points {
-            if point == "process.after_merge" && kind != 2 {
-                continue;
-            }
-            for undos in [1, 2, 3, usize::MAX] {
-                let at = format!("kind {kind}, {point}, {undos}");
-                let mut w = world();
-                let frame = make(&mut w, "m-1");
-                let databases = w.node.databases().unwrap();
-                let core = databases.client().lock().unwrap();
-                let error = agentconnect_core::failpoint::Action::Error;
-                core.failpoints().arm(point, error, 1).unwrap();
-                drop(core);
-                databases.core_faults().fail_some(UNDO, IOERR, 0, undos);
-                w.take(&frame);
+fn a_step_that_cant_be_undone_is_done_again(make: fn(&mut World, &str) -> Value, points: &[&str]) {
+    for point in points {
+        for undos in [1, 2, 3, usize::MAX] {
+            let at = format!("{point}, {undos}");
+            let mut w = world();
+            let frame = make(&mut w, "m-1");
+            let databases = w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            let error = agentconnect_core::failpoint::Action::Error;
+            core.failpoints().arm(point, error, 1).unwrap();
+            drop(core);
+            databases.core_faults().fail_some(UNDO, IOERR, 0, undos);
+            w.take(&frame);
+            w.later(5);
+            w.heal();
+            w.later(120);
+            // The relay's copy, which comes again if it wasn't acked.
+            w.take(&frame);
+            assert!(w.node.acks_sent() > 0, "{at}");
+            handled_once(&w, &at);
+            for id in ["m-2", "m-3"] {
+                let next = w.message(id);
+                w.take(&next);
                 w.later(5);
-                w.heal();
-                w.later(120);
-                // The relay's copy, which comes again if it wasn't acked.
-                w.take(&frame);
-                assert!(w.node.acks_sent() > 0, "{at}");
-                handled_once(&w, &at);
-                for id in ["m-2", "m-3"] {
-                    let next = w.message(id);
-                    w.take(&next);
-                    w.later(5);
-                    assert_eq!(w.state(id), Some(SqlValue::Text("pending".into())), "{at}");
-                }
-                let gid = w.ann.group.group_id();
-                let core = databases.client().lock().unwrap();
-                let group = core.load_group(gid).unwrap().unwrap();
-                assert_eq!(group.epoch(), w.ann.group.epoch(), "{at}");
-                assert!(core.journal_pending().unwrap().is_empty(), "{at}");
+                assert_eq!(w.state(id), Some(SqlValue::Text("pending".into())), "{at}");
             }
+            let gid = w.ann.group.group_id();
+            let core = databases.client().lock().unwrap();
+            let group = core.load_group(gid).unwrap().unwrap();
+            assert_eq!(group.epoch(), w.ann.group.epoch(), "{at}");
+            assert!(core.journal_pending().unwrap().is_empty(), "{at}");
         }
     }
+}
+
+#[test]
+fn a_message_that_cant_be_undone_is_done_again() {
+    a_step_that_cant_be_undone_is_done_again(
+        World::message,
+        &[
+            "process.before_mls",
+            "process.after_mls",
+            "process.before_commit",
+            "consume.before_commit",
+        ],
+    );
+}
+
+#[test]
+fn a_proposal_that_cant_be_undone_is_done_again() {
+    a_step_that_cant_be_undone_is_done_again(
+        World::proposal,
+        &[
+            "process.before_mls",
+            "process.after_mls",
+            "process.before_commit",
+            "consume.before_commit",
+        ],
+    );
+}
+
+#[test]
+fn a_commit_that_cant_be_undone_before_it_is_merged_is_done_again() {
+    a_step_that_cant_be_undone_is_done_again(
+        World::commit,
+        &["process.before_mls", "process.after_mls"],
+    );
+}
+
+#[test]
+fn a_commit_that_cant_be_undone_once_it_is_merged_is_done_again() {
+    a_step_that_cant_be_undone_is_done_again(
+        World::commit,
+        &[
+            "process.after_merge",
+            "process.before_commit",
+            "consume.before_commit",
+        ],
+    );
 }
