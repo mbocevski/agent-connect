@@ -1,0 +1,211 @@
+"""Which devices count as verified, on the real relay (SPEC 11.5): only the
+one compared, those a verified one of the same identity let in, and only
+until that one is removed; what `require_verified` holds because of one that
+isn't, and what becomes of a message whose device is gone."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import pytest
+
+from agentconnect_harness.cluster import Cluster, Node, converged, status, verify
+from agentconnect_harness.crash import arm, cut_off
+from agentconnect_harness.limits import SAS_RUN_TIMEOUT_SECS
+
+GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
+Advance = Callable[[float], Awaitable[None]]
+
+
+def instances(node: Node, gid: str, identity: str) -> list[dict[str, Any]]:
+    info = node.group_info(gid)
+    assert info is not None
+    return [i for m in info["members"] if m["identity"] == identity for i in m["instances"]]
+
+
+def seen(node: Node, gid: str, *peers: Node) -> list[bool]:
+    """Whether ``node`` counts each of ``peers`` as verified."""
+    by_id = {i["instance_id"]: i["verified"] for p in peers for i in instances(node, gid, p.me)}
+    return [by_id[p.instance_id] for p in peers]
+
+
+def waiting(node: Node) -> int:
+    """How many received messages wait for ``node``'s agent."""
+    return int((node.api_now("GET", "/v0/status") or {})["inbox_pending"])
+
+
+def texts(node: Node, gid: str) -> list[str]:
+    return node.adapter.texts(gid)
+
+
+async def say(node: Node, gid: str, text: str) -> None:
+    await node.send(gid, {"parts": [{"text": text}]})
+    await node.idle()
+
+
+async def gate(owner: Node, nodes: list[Node], gid: str) -> None:
+    """``require_verified``, in force for everyone."""
+    await owner.change_policy(gid, {"require_verified": True})
+    await converged(nodes, gid)
+
+
+async def _two_devices(cluster: Cluster) -> tuple[Node, Node, Node, str]:
+    """Bob's group with Alice, who compared codes with his device; that one
+    let in a second."""
+    bob = await cluster.node("bob")
+    gid = await bob.create_group("Phones")
+    await bob.idle()
+    alice = await cluster.node("alice")
+    await cluster.invite(bob, alice, gid)
+    await verify(alice, bob, gid)
+    phone = await cluster.node("phone", identity_of=bob)
+    await cluster.invite(bob, phone, gid)
+    await converged([alice, bob, phone], gid)
+    return alice, bob, phone, gid
+
+
+async def test_a_device_counts_while_the_one_that_let_it_in_does(cluster: Cluster) -> None:
+    """A verified device adds another, which then removes it: the new one
+    isn't verified any more, and the human hears why."""
+    alice, bob, phone, gid = await _two_devices(cluster)
+    assert seen(alice, gid, bob, phone) == [True, True]
+    (added,) = [i for i in instances(alice, gid, bob.me) if i["instance_id"] == phone.instance_id]
+    assert added["added_by"] == {"identity": bob.me, "instance_id": bob.instance_id}
+    assert alice.human_events(gid, "devices_unverified") == []
+    await phone.remove_instances(gid, bob.me, [bob.instance_id])
+    await bob.wait(lambda: status(bob, gid) == "removed")
+    await converged([alice, phone], gid)
+    assert seen(alice, gid, phone) == [False]
+    (told,) = alice.human_events(gid, "devices_unverified")
+    assert (told["by"], told["returned"]) == (bob.me, [])
+    assert told["devices"] == [{"identity": bob.me, "instance_id": phone.instance_id}]
+    assert told["removed"] == [{"identity": bob.me, "instance_id": bob.instance_id}]
+    # The agent hears nothing of it.
+    assert "devices_unverified" not in [e.type for e in alice.adapter.unique_events()]
+    await verify(alice, phone, gid)
+    assert seen(alice, gid, phone) == [True]
+
+
+async def test_a_device_still_counts_when_the_one_that_let_it_in_leaves(cluster: Cluster) -> None:
+    alice, bob, phone, gid = await _two_devices(cluster)
+    await bob.leave(gid)
+    await bob.wait(lambda: status(bob, gid) == "left")
+    await converged([alice, phone], gid)
+    assert seen(alice, gid, phone) == [True]
+    assert alice.human_events(gid, "devices_unverified") == []
+
+
+async def test_a_copied_identity_let_in_by_another_member_counts_nowhere(
+    cluster: Cluster, group: GroupFixture, advance: Advance
+) -> None:
+    """Whoever copied Bob's key gets in by Carol's `auto_approve`: nobody
+    takes it for the Bob they compared with, Bob's own device included, and
+    comparing with him again changes nothing."""
+    (carol, alice, bob), gid = await group(3)
+    await verify(alice, bob, gid)
+    await verify(carol, bob, gid)
+    copy = await cluster.node("copy", identity_of=bob)
+    await cluster.invite(carol, copy, gid)
+    await converged([alice, bob, carol, copy], gid)
+    for node in (alice, carol):
+        assert seen(node, gid, bob, copy) == [True, False]
+    assert seen(bob, gid, copy) == [False]
+    await verify(alice, bob, gid)
+    assert seen(alice, gid, bob, copy) == [True, False]
+    # Another device of an identity can compare 600 s after the first (SPEC 11.3).
+    await advance(SAS_RUN_TIMEOUT_SECS + 1)
+    await verify(alice, copy, gid)
+    assert seen(alice, gid, bob, copy) == [True, True]
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["a contact's", "one's own"])
+async def test_one_unverified_device_holds_everybodys_messages(
+    cluster: Cluster, group: GroupFixture, own: bool
+) -> None:
+    """With `require_verified`, a device nobody confirmed holds the messages
+    and task updates of all, until it is gone or compared."""
+    (carol, alice, bob), gid = await group(3)
+    await verify(alice, bob, gid)
+    await verify(alice, carol, gid)
+    await gate(carol, [alice, bob, carol], gid)
+    await say(bob, gid, "before")
+    assert await alice.wait_texts(gid, 1) == ["before"]
+    copy = await cluster.node("copy", identity_of=alice if own else bob)
+    await cluster.invite(carol, copy, gid)
+    await converged([alice, bob, carol, copy], gid)
+    await say(bob, gid, "from bob")
+    await say(carol, gid, "from carol")
+    status_update = {"taskId": "t1", "contextId": gid, "status": {"state": "TASK_STATE_WORKING"}}
+    await bob.post(gid, body=status_update, kind="a2a.task_status", addressee=[alice.me])
+    await bob.idle()
+
+    await alice.wait(lambda: waiting(alice) >= 3)
+    assert texts(alice, gid) == ["before"]
+    if own:
+        await carol.remove_instances(gid, alice.me, [copy.instance_id])
+    else:
+        await verify(alice, copy, gid)
+    await alice.adapter.wait_for(lambda: len(alice.adapter.deliveries) == 4)
+    await alice.wait(lambda: waiting(alice) == 0)
+    assert alice.held_messages() == []
+    assert texts(alice, gid)[:3] == ["before", "from bob", "from carol"]
+    assert alice.adapter.deliveries[-1].kind == "a2a.task_status"
+
+
+async def test_a_change_of_the_policy_lets_waiting_messages_go(group: GroupFixture) -> None:
+    """Another member's commit opens the group: what waited goes out then,
+    not with the next message."""
+    (carol, alice, bob), gid = await group(3)
+    await gate(carol, [alice, bob, carol], gid)
+    await say(bob, gid, "waits")
+    await alice.wait(lambda: waiting(alice) > 0)
+    assert texts(alice, gid) == []
+    await carol.change_policy(gid, {"require_verified": False})
+    assert await alice.wait_texts(gid, 1) == ["waits"]
+
+
+@pytest.mark.parametrize("leaves", [True, False], ids=["left", "removed"])
+async def test_what_a_device_that_is_gone_had_sent_waits_for_the_human(
+    group: GroupFixture, leaves: bool
+) -> None:
+    """A verified device sends and is gone before the group opens: the
+    message behind it goes out, and its own becomes a held one."""
+    (alice, bob, carol, dave), gid = await group(4)
+    await verify(alice, bob, gid)
+    await verify(alice, carol, gid)
+    await gate(alice, [alice, bob, carol, dave], gid)
+    await say(carol, gid, "from a device that goes")
+    if leaves:
+        await carol.leave(gid)
+    else:
+        await alice.remove_instances(gid, carol.me, [carol.instance_id])
+    await carol.wait(lambda: status(carol, gid) in ("left", "removed"))
+    await converged([alice, bob, dave], gid)
+    await say(bob, gid, "behind it")
+    assert texts(alice, gid) == []
+    assert alice.held_messages() == []
+    await verify(alice, dave, gid)
+    assert await alice.wait_texts(gid, 1) == ["behind it"]
+    (held,) = alice.held_messages()
+    assert (held["sender"], held["reason"]) == (carol.me, "device_gone")
+    (told,) = alice.human_events(gid, "message_held")
+    assert (told["hold_id"], told["reason"]) == (held["hold_id"], "device_gone")
+    await alice.approve_message(held["hold_id"])
+    assert await alice.wait_texts(gid, 2) == ["behind it", "from a device that goes"]
+    assert alice.adapter.deliveries[-1].sender.verified is False
+    assert alice.held_messages() == []
+
+
+@pytest.mark.parametrize("point", ["after_core", "in_tx", "after_tx"])
+async def test_a_crash_around_the_commit_keeps_who_counts(cluster: Cluster, point: str) -> None:
+    """The commit's step is cut off, also between the core's transaction and
+    the runtime's: after the restart the device isn't verified, and the human
+    heard it once."""
+    alice, bob, phone, gid = await _two_devices(cluster)
+    arm(alice, f"receive.{point}", "crash")
+    await phone.remove_instances(gid, bob.me, [bob.instance_id])
+    await cut_off(alice, f"receive.{point}")
+    await converged([alice, phone], gid)
+    assert seen(alice, gid, phone) == [False]
+    assert len(alice.human_events(gid, "devices_unverified")) == 1

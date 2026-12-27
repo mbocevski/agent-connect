@@ -33,7 +33,7 @@ def member(identity: str, *, me: bool = False, verified: bool = False) -> dict[s
         "display_name": identity[-3:],
         "display_name_verified": False,
         "role": "owner" if me else "member",
-        "verified": verified,
+        "verified": me or verified,
         "instances": [
             {
                 "instance_id": ("0" if me else "1") * 16,
@@ -505,6 +505,8 @@ def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
     out = fake.run("groups", "show", GID).stdout
     assert f"instance {'0' * 16}  leaf 0  since epoch 0  (this one)" in out
     assert f"instance {'1' * 16}  leaf 1  since epoch 1" in out
+    # Your own row says so, whatever its devices are.
+    assert f"  :me  owner  1 instance(s)  you  fp-{ME[-3:]}" in out
     assert "Policy    invite owner, remove owner, at most 50 instances, 20 agent turns" in out
     assert "Floor     free, moderator none" in out
     assert "Leaving" not in out

@@ -27,6 +27,7 @@ from agentconnect_harness.cluster import (
     unpaired,
     verify,
 )
+from agentconnect_harness.limits import SAS_RUN_TIMEOUT_SECS
 from agentconnect_harness.proxy import Frame, RelayProxy
 from agentconnect_harness.rust_node import ApiCallError
 from agentconnect_harness.stored import kept_until, stored
@@ -580,8 +581,8 @@ async def test_a_removed_member_closes_its_invites(cluster: Cluster) -> None:
 
 async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cluster) -> None:
     """G12 and G8: the policy summary and the floor; each instance's first
-    epoch; a new instance of a verified member flagged, the flag kept (SPEC
-    11); pending leaves."""
+    epoch; an instance of a verified member that another member let in flagged,
+    until it is compared itself (SPEC 11.5); pending leaves."""
     a = await cluster.node()
     gid = await a.create_group("View", "What the human sees", {"floor": "mention"})
     await a.idle()
@@ -606,7 +607,7 @@ async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cl
         "holder": None,
     }
     bob = next(m for m in view["members"] if m["identity"] == b.me)
-    assert bob["verified"] is True
+    assert bob["verified"] is False
     first = b.instance_id
     second = b2.instance_id
     epochs = {i["instance_id"]: i["joined_epoch"] for i in bob["instances"]}
@@ -621,16 +622,20 @@ async def test_the_view_shows_the_policy_the_floor_and_new_instances(cluster: Cl
             await node.send(gid, {"parts": [{"text": "hi"}]})
             await a.adapter.wait_for(lambda seen=seen: len(a.adapter.deliveries) > seen)
             sender = a.adapter.deliveries[-1].sender
-            assert (sender.identity, sender.verified) == (b.me, True)
+            assert sender.identity == b.me
+            assert sender.verified is not sender.new_since_verified
             got[sender.instance_id] = sender.new_since_verified
         return got
 
     # Its messages say the same.
     assert await marks() == {first: False, second: True}
-    # The verification is per epoch: verifying again covers the new instance.
+    # Only a comparison with that very instance clears it.
     await verify(a, b, gid)
+    assert await marks() == {first: False, second: True}
+    await cluster.advance(SAS_RUN_TIMEOUT_SECS + 1)  # one device at a time (SPEC 11.3)
+    await verify(a, b2, gid)
     bob = next(m for m in info(a, gid)["members"] if m["identity"] == b.me)
-    assert bob["instances_since_verified"] == []
+    assert (bob["verified"], bob["instances_since_verified"]) == (True, [])
     assert await marks() == {first: False, second: False}
     assert view["pending_leaves"] == []
     me = next(m for m in view["members"] if m["self"])

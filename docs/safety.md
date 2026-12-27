@@ -787,6 +787,7 @@ go to your agent.
 At most `max_held_per_sender` of them are held for an identity,
 and `max_held_per_group` messages and `max_held_bytes` for a group. They count apart
 from the messages that wait for `require_approval` and take no place from them.
+Control messages and Agent Cards of such a device are dropped without asking you.
 More are dropped, and `held_dropped` (`count`, `reason`) says how many.
 
 A held message waits `approval_ttl_secs` (default one hour; for a clock that was

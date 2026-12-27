@@ -151,6 +151,34 @@ async fn a_message_of_a_device_that_is_gone_is_held_and_the_next_goes_out() {
     assert_eq!(events(&node, "message_held").len(), 1);
 }
 
+/// A control of a device that is gone, or its card, isn't put before the
+/// human: it goes with an audit row, and takes no place from its messages.
+#[tokio::test(flavor = "current_thread")]
+async fn a_control_of_a_device_that_is_gone_is_dropped() {
+    let (_dir, node, group, _timer) = verified_group();
+    let gone = device(PEER, "mb-gone");
+    for n in 0..21 {
+        let id = format!("c-{n}");
+        waits_as(&node, &group, &gone, &id, ("control.leave", "{}"));
+    }
+    waits_as(&node, &group, &gone, "card", ("a2a.agent_card", "{}"));
+    let cancel = ("a2a.task_cancel", r#"{"id": "t"}"#);
+    waits_as(&node, &group, &gone, "m-cancel", cancel);
+    waits(&node, &group, &device(PEER, STAYS), "m-next", "{}");
+    let a = Recorder::new("a", Mode::Ack);
+    start(&node, &[&a], &["a"]);
+    settle().await;
+    assert_eq!(a.msg_ids(), ["m-next"]);
+    for id in ["c-0", "c-20", "card"] {
+        assert_eq!(state(&node, id), "dropped");
+    }
+    assert_eq!(state(&node, "m-cancel"), "held");
+    assert_eq!(events(&node, "message_held").len(), 1);
+    assert_eq!(events(&node, "held_dropped"), NONE);
+    let audited = "SELECT COUNT(*) FROM audit WHERE reason = 'device_gone' AND decision = 'drop'";
+    assert_eq!(number(&node, audited), 22);
+}
+
 /// Without `require_verified`, a device may leave before its message is
 /// handed out, as before.
 #[tokio::test(flavor = "current_thread")]

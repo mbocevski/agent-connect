@@ -1431,8 +1431,8 @@ through an open door, MUST NOT be accepted as an introducer.
 6. `issued_at` is at most 300 s ahead, and `expires_at` is in the future and at
    most 3600 s after `issued_at`.
 7. An enabled `introductions` rule lists the introducer. If `require_verified`
-   is set, the instance that signed it is `verified` in this group (§11.5). If `origin` is `agent`,
-   `accept_agent` is set.
+   is set, the instance that signed it is `verified` in this group (§11.5).
+   If `origin` is `agent`, `accept_agent` is set.
 8. The introducer isn't one hop away itself: the anchor of its connection in
    this group isn't `introduction` or `open`, whatever its trust state.
 9. `intro_id` isn't in the introduction ledger, which is encrypted, survives a
@@ -3230,7 +3230,9 @@ delivered with its sender not verified; all other checks still apply,
 §10.4's for the instances in the group included. A receiver MUST bound how
 many messages it holds this way, for one sender and for the group: instances
 that are gone don't count against `max_members`, so a member could add one,
-send and remove it again without end. It tells its human how many it dropped.
+send and remove it again without end. A control message or an Agent Card of
+such an instance (§7.3, §10.5) is dropped: there is nothing in it for the
+human to decide. It tells its human how many it dropped.
 
 ### 10.3 Loop guard
 
@@ -3268,7 +3270,8 @@ verified (§11.5), those of its own identity included. An instance that joins
 later and isn't verified re-gates the deliveries of every sender. When it
 hands out a message, it MUST also check the instance that sent it: one that
 isn't in the group any more is not verified (§10.2). This holds for task
-updates and introductions too. A member in the local state `auto` is not verified for this
+updates too. An introduction isn't delivered to an adapter: the instance that
+signed it decides (§6.6.5). A member in the local state `auto` is not verified for this
 purpose.
 
 ### 10.5 Agent Cards

@@ -28,6 +28,7 @@ use crate::admissions::Instance;
 use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{StorageError, Timer, Transport, Tx};
+use crate::policy::HOLDABLE_KINDS;
 use crate::pyjson::Json;
 use crate::store::held::{self as table, HeldPartial, HeldRow};
 use crate::store::policy::{AuditRow, audit_add};
@@ -505,7 +506,8 @@ pub(super) fn hold_inbound<T: Transport + 'static, M: Timer + 'static>(
 
 /// Every message of `group_id` that waits for the agent and whose sender's
 /// device is gone becomes a held one (SPEC §10.4), except one the human
-/// released already. What is over the limits is dropped, with one
+/// released already. A control or an Agent Card is dropped: it gives the
+/// human nothing to decide. What is over the limits is dropped too, with one
 /// `held_dropped` that says how many. Whether the inbox row `asked` was one
 /// of either.
 ///
@@ -532,12 +534,16 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
     for g in &gone {
         let inner = g.delivery.get("inner").unwrap_or(&Json::Null);
         let size = i64::try_from(crate::pyjson::dumps(inner).len()).unwrap_or(i64::MAX);
+        let kind = text_of(inner.get("kind"));
+        let content = HOLDABLE_KINDS.contains(&kind);
         let (items, ours, bytes) =
             host.stored(|tx| table::gone_load(tx, group_id, &g.from.identity))?;
         let full = items >= knob("max_held_per_group")
             || ours >= knob("max_held_per_sender")
             || bytes.saturating_add(size) > knob("max_held_bytes");
-        let (state, decision, reason) = if full {
+        let (state, decision, reason) = if !content {
+            ("dropped", "drop", "device_gone")
+        } else if full {
             ("dropped", "drop", "hold_overflow")
         } else {
             ("held", "hold_for_approval", "device_gone")
@@ -548,7 +554,7 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
             direction: "in",
             sender: &g.from.identity,
             msg_id: &g.msg_id,
-            kind: text_of(inner.get("kind")),
+            kind,
             size,
             decision,
             reason,
@@ -557,8 +563,8 @@ pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
             inbox::set_state(tx, g.seq, state)?;
             audit_add(tx, &audited, t.node.kept.audit)
         })?;
-        if full {
-            dropped += 1;
+        if state == "dropped" {
+            dropped += i64::from(content);
             continue;
         }
         let m = ToHold {

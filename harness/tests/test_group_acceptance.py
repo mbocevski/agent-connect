@@ -644,7 +644,7 @@ async def lifecycle(  # noqa: PLR0915
     assert await a.api("POST", path, {"run": run["run"]}, human=True) == {"verified": True}
     shown = await a.cli("groups", "show", gid)
     assert shown["verified_summary"] == "1 of 4 verified"
-    assert {m["identity"] for m in shown["members"] if m["verified"]} == {c.me}
+    assert {m["identity"] for m in shown["members"] if m["verified"]} == {a.me, c.me}
     assert (await b.cli("groups", "show", gid))["verified_summary"] == "4 of 4 verified"
     await saw(gid, {m: [] for m in founders})  # verifying is the human's alone: no event
 
@@ -689,15 +689,18 @@ async def lifecycle(  # noqa: PLR0915
         {m: [new_instance] for m in founders}
         | {c: [asked_in, new_instance], c2: [("joined", {"invite_id": replica["invite_id"]})]},
     )
-    # a's human verified c before it had this instance: it shows as new.
+    # a's human verified c, whose instance let this one in: it counts too.
     (shown_c,) = [
         m for m in (await a.cli("groups", "show", gid))["members"] if m["identity"] == c.me
     ]
     assert shown_c["verified"] is True
     assert {i["instance_id"]: i["new_since_verified"] for i in shown_c["instances"]} == {
         c.instance: False,
-        c2.instance: True,
+        c2.instance: False,
     }
+    (added,) = [i for i in shown_c["instances"] if i["instance_id"] == c2.instance]
+    by = {"identity": c.me, "instance_id": c.instance}
+    assert (added["verified"], added["added_by"]) == (True, by)
 
     # 6. a's human makes b an admin.
     changed = await a.cli("group", "role", gid, b.me, "admin")

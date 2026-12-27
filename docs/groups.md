@@ -434,8 +434,8 @@ clears it for messages handed over after that; one already in an agent's queue
 or the event stream keeps the mark it got, as it does `verified`.
 
 With `require_verified` on, one instance that isn't verified, of your own
-identity too, holds back **everybody's** messages, task updates and
-introductions for your agent. So a contact's new phone that somebody else let
+identity too, holds back **everybody's** messages and task updates for your
+agent. So a contact's new phone that somebody else let
 in stops the group for your agent until you compare with it or remove it. A
 message from an instance that is gone by then can't be compared any more: it
 waits for you as a held message
@@ -487,7 +487,9 @@ takes the human token, and no operation that an agent can call does it.
   since the code appeared (`sas_mismatch`). Answering that they match marks
   the instance you compared with as verified, and only that one, within 600 s
   of the code appearing, also when the epoch moved on meanwhile. For a member
-  with several instances, name each in turn with `--instance`.
+  with several instances, name each in turn with `--instance`. The member's next
+  device can start 10 minutes after the last one did, or once the group has
+  changed: until then its daemon answers `409 conflict`.
 - Your daemon reveals its part of the code only once the other daemon has said
   which of your comparisons it answers, so it never reveals to one that is
   over. After 60 s without the other side, or without that answer, `verify`

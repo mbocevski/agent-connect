@@ -1381,7 +1381,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
         _echo_unsealed_succession(view)
         typer.echo("Members (names are claimed by each member, not verified):")
         for m in view["members"]:
-            mark = "verified" if m["verified"] else ("you" if m["self"] else "not verified")
+            mark = "you" if m["self"] else ("verified" if m["verified"] else "not verified")
             if m["trust"] == "auto":
                 mark = f"auto ({m['anchor']}), not verified"
             typer.echo(
