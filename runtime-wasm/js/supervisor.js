@@ -52,8 +52,18 @@ export class CallError extends Error {
 //   {state: "restarting", why, inMs}
 //   {state: "gave_up", why, help}             until `restart()`
 // `why` and `help` are a word and its sentence of HELP.
+//
+// `human(handle)` is given only by an application that lets a person compare
+// codes. It gets the person's handle for each node that opened, before
+// `running` is told: `handle.call(name, ...args)`, over a port that nothing else
+// here holds, and `handle.close()`. A handle is over with its worker, and the
+// next worker's comes only to this function. So nobody gets one from the
+// supervisor, but give an agent no more than a function for its own calls.
+// Closing it, or the page, answers no comparison: one that is under way times
+// out, or is gone with the worker, and nobody is verified.
 export class Supervisor {
-  #start; #open; #tell; #time;
+  #start; #open; #tell; #time; #human;
+  #port = null;
   #worker = null;
   #calls = new Map();
   #next = 1;
@@ -64,8 +74,8 @@ export class Supervisor {
   #slow = null;
   #stopped = false;
 
-  constructor({ start, open, tell, time = {} }) {
-    [this.#start, this.#open, this.#tell] = [start, open, tell];
+  constructor({ start, open, tell, human = null, time = {} }) {
+    [this.#start, this.#open, this.#tell, this.#human] = [start, open, tell, human];
     this.#time = {
       now: () => performance.now(),
       after: (ms, f) => setTimeout(f, ms),
@@ -140,22 +150,51 @@ export class Supervisor {
       }
       if (what === "ready") {
         ready = true;
+        // Its first message: the worker takes no port later.
+        const person = this.#human && this.#person(worker);
         return this.#open((name, ...args) => this.#send(worker, name, args)).then(
           () => {
             if (worker !== this.#worker) return;
             this.#settled();
             this.#running = true;
+            if (person) this.#human(person);
+            // The application may have stopped it as it heard.
+            if (worker !== this.#worker) return;
             this.#tell({ state: "running" });
           },
           (e) => failed(e.why),
         );
       }
-      const call = this.#calls.get(what);
-      this.#calls.delete(what);
-      const [done, said, why] = rest;
-      if (done) call?.resolve(said);
-      else call?.reject(Object.assign(new Error(said), { why }));
+      this.#answered([what, ...rest], worker);
     });
+  }
+
+  // The person's handle: a channel of its own to this worker.
+  #person(worker) {
+    const { port1: port, port2 } = new MessageChannel();
+    worker.postMessage(["human"], [port2]);
+    port.onmessage = ({ data }) => this.#answered(data, port);
+    this.#port = port;
+    return Object.freeze({
+      call: (name, ...args) => (this.#running && port === this.#port
+        ? this.#post(port, name, args)
+        : Promise.reject(new CallError("not_running"))),
+      close: () => {
+        if (port !== this.#port) return;
+        port.close();
+        this.#port = null;
+        this.#interrupt((to) => to === port);
+      },
+    });
+  }
+
+  // An answer counts only on the channel that its call went through.
+  #answered([id, done, said, why], from) {
+    const call = this.#calls.get(id);
+    if (call?.to !== from) return;
+    this.#calls.delete(id);
+    if (done) call.resolve(said);
+    else call.reject(Object.assign(new Error(said), { why }));
   }
 
   // The start is over: nothing more to say about how long it takes.
@@ -166,11 +205,24 @@ export class Supervisor {
 
   #send(worker, name, args) {
     if (worker !== this.#worker) return Promise.reject(new CallError("not_running"));
+    return this.#post(worker, name, args);
+  }
+
+  #post(to, name, args) {
     return new Promise((resolve, reject) => {
       const id = this.#next++;
-      this.#calls.set(id, { resolve, reject });
-      worker.postMessage([id, name, args]);
+      this.#calls.set(id, { to, resolve, reject });
+      to.postMessage([id, name, args]);
     });
+  }
+
+  // Nobody knows what became of the calls to these.
+  #interrupt(which) {
+    for (const [id, { to, reject }] of [...this.#calls]) {
+      if (!which(to)) continue;
+      this.#calls.delete(id);
+      reject(new CallError("interrupted"));
+    }
   }
 
   // The browser ends a worker even in the middle of a loop, and only then
@@ -183,9 +235,9 @@ export class Supervisor {
     this.#worker = null;
     this.#settled();
     this.#running = false;
-    const calls = [...this.#calls.values()];
-    this.#calls.clear();
-    for (const { reject } of calls) reject(new CallError("interrupted"));
+    this.#port?.close();
+    this.#port = null;
+    this.#interrupt(() => true);
   }
 
   #failed(why) {

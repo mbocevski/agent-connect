@@ -8,7 +8,7 @@ import { serve } from "../js/worker.js";
 
 const settled = () => new Promise((done) => setImmediate(done));
 
-function made({ open = async () => {}, tell = () => {}, refuse = () => false } = {}) {
+function made({ open = async () => {}, tell = () => {}, refuse = () => false, human } = {}) {
   // `slow` are the timers of a start that takes long, `timers` all others.
   const workers = [], told = [], timers = [], slow = [];
   const time = { at: 0 };
@@ -19,7 +19,10 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false } =
       Object.assign(worker, {
         sent: [],
         ended: false,
-        postMessage: (m) => worker.sent.push(m),
+        postMessage: (m, ports) => {
+          worker.sent.push(m);
+          if (ports) worker.port = ports[0];
+        },
         terminate: () => (worker.ended = true),
         say: async (...data) => {
           worker.dispatchEvent(new MessageEvent("message", { data }));
@@ -30,6 +33,7 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false } =
       return worker;
     },
     open,
+    human,
     tell: (state) => {
       told.push(state);
       tell(state, supervisor);
@@ -305,6 +309,76 @@ assert.match(HELP.storage, /may be full, or the data may be damaged/);
   }
 }
 
+// The person's handle: a channel of its own, opened before anything else is
+// sent, given only once the node is open and only to the one who asked at the
+// start. Another at each worker; the old one is over with its worker.
+{
+  const got = [];
+  let opened;
+  const { supervisor, workers, told, next } = made({
+    open: (call) => { call("open").catch(() => {}); return new Promise((done) => (opened = done)); },
+    human: (handle) => got.push([handle, told.length]),
+  });
+  await workers[0].say("ready");
+  assert.deepEqual(workers[0].sent.map((m) => m[0]), ["human", 1], "the port goes first");
+  assert.deepEqual(got, [], "no handle of a node that isn't open");
+  opened();
+  await settled();
+  assert.equal(got.length, 1);
+  const [[first, before]] = got;
+  assert.equal(before, 0, "it is there when the application hears of the start");
+  assert.deepEqual(Reflect.ownKeys(first), ["call", "close"]);
+  assert.ok(Object.isFrozen(first));
+  // Nothing of it goes through the worker's own channel, either way.
+  const heard = new Promise((done) => (workers[0].port.onmessage = (e) => done(e.data)));
+  let done = false;
+  const code = first.call("compare", "a").then((said) => { done = true; return said; });
+  const [id, ...asked] = await heard;
+  assert.deepEqual(asked, ["compare", ["a"]]);
+  assert.equal(workers[0].sent.length, 2);
+  await workers[0].say(id, true, "from another channel");
+  assert.ok(!done);
+  workers[0].port.postMessage([id, true, "the code"]);
+  assert.equal(await code, "the code");
+  // What the supervisor shows has no way to it.
+  const shown = Reflect.ownKeys(Object.getPrototypeOf(supervisor));
+  assert.deepEqual([Reflect.ownKeys(supervisor), shown.sort()], [[], ["call", "constructor", "restart", "stop"]]);
+
+  const open = refused(first.call("compare"), "interrupted");
+  await workers[0].say("ended", "panicked");
+  await open;
+  await refused(first.call("compare"), "not_running");
+  await next();
+  await workers[1].say("ready");
+  opened();
+  await settled();
+  assert.equal(got.length, 2);
+  await refused(first.call("compare"), "not_running");
+  // Closed: over for good, the calls under way too, and the agent goes on.
+  const [second] = got[1];
+  const under = refused(second.call("compare"), "interrupted");
+  const agents = supervisor.call("agent");
+  second.close();
+  second.close();
+  await under;
+  await refused(second.call("compare"), "not_running");
+  const [agent] = workers[1].sent.at(-1);
+  await workers[1].say(agent, true, "yes");
+  assert.equal(await agents, "yes");
+  assert.equal(got.length, 2, "no other one for this worker");
+  supervisor.stop();
+}
+// One whose node doesn't open, as in a second tab, gets none.
+{
+  const got = [];
+  const { workers } = made({
+    open: async () => { throw Object.assign(new Error("no"), { why: "held" }); },
+    human: (handle) => got.push(handle),
+  });
+  await workers[0].say("ready");
+  assert.deepEqual([workers[0].ended, got], [true, []]);
+}
+
 // The worker's side.
 {
   const scope = new EventTarget(), said = [];
@@ -345,6 +419,35 @@ assert.match(HELP.storage, /may be full, or the data may be damaged/);
   assert.deepEqual(said, [["ready"],
     ...["constructor", "valueOf", "toString", "missing"].map((n) => [n, false, "no such call", undefined]),
     ["unsendable", false, "the answer can't be sent"], ["add", true, 3]]);
+}
+// The person's functions have no name on the worker's own channel, and only the
+// first message can open the port for them.
+for (const inTime of [true, false]) {
+  const scope = new EventTarget(), said = [];
+  scope.postMessage = (m) => said.push(structuredClone(m));
+  serve({ add: (a, b) => a + b }, scope, { compare: () => "the code" });
+  const ask = async (data, ports = []) => {
+    scope.dispatchEvent(new MessageEvent("message", { data, ports }));
+    await settled();
+  };
+  const opened = async () => {
+    const { port1, port2 } = new MessageChannel(), heard = [];
+    port1.onmessage = (e) => heard.push(e.data);
+    await ask(["human"], [port2]);
+    for (const name of ["compare", "add", "constructor"]) port1.postMessage([name, name, [1, 2]]);
+    await new Promise((done) => setTimeout(done, 20));
+    port1.close();
+    port2.close();
+    return heard;
+  };
+  if (!inTime) await ask([1, "add", [1, 2]]);
+  const no = "no such call";
+  assert.deepEqual(await opened(), inTime
+    ? [["compare", true, "the code"], ["add", false, no, undefined], ["constructor", false, no, undefined]] : []);
+  assert.deepEqual(await opened(), [], "a second one is never served");
+  said.length = 0;
+  await ask([2, "compare", []]);
+  assert.deepEqual(said, [[2, false, no, undefined]]);
 }
 // In a page, other sites could call.
 {

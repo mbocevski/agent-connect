@@ -307,3 +307,65 @@ async fn a_human_streams_any_group_the_node_has() {
     let unknown = node.stream_group(&human, "no-such-group").unwrap_err();
     assert_eq!((unknown.status, unknown.code.as_str()), (404, "not_found"));
 }
+
+/// The human's handle in a browser gets a comparison's events and no other,
+/// also none of a kind that nobody has listed. It marks nothing read: what
+/// the person wasn't shown stays, up to the newest `MAX_EVENT_ROWS`.
+#[tokio::test(flavor = "current_thread")]
+async fn the_browsers_human_gets_a_comparisons_events_and_marks_nothing_read() {
+    use crate::sas::{COMPARISON_EVENTS, SAS_EVENTS};
+
+    let (_dir, node, group) = node();
+    let every = crate::emit::HUMAN_EVENTS.iter().copied();
+    for kind in every.chain(["member_joined", "a_kind_of_next_year"]) {
+        node.emit_event(Some(&group), kind, None, &Json::Object(Vec::new()))
+            .unwrap();
+    }
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let read = |after: Option<&str>| {
+        let got = Value::from(&node.comparison_events(&human, after).unwrap());
+        let mut events: Vec<(String, i64)> = got["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap().into(),
+                    e["seq"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(events.is_sorted_by_key(|(_, seq)| *seq));
+        events.sort();
+        events
+    };
+    let got = read(None);
+    let kinds: Vec<&str> = got.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, COMPARISON_EVENTS);
+    let mut expected = SAS_EVENTS.to_vec();
+    expected.push("mismatch_leave");
+    expected.sort_unstable();
+    assert_eq!(kinds, expected, "a new kind is a decision of its own");
+    let last = got.iter().map(|(_, seq)| *seq).max().unwrap();
+    assert_eq!(read(Some(&last.to_string())), []);
+    let bad = node.comparison_events(&human, Some("x")).unwrap_err();
+    assert_eq!((bad.status, bad.code.as_str()), (400, "bad_request"));
+
+    let stored = || {
+        node.tx(|tx| crate::store::events::all(&*tx, 0, 1000, None))
+            .unwrap()
+            .len()
+    };
+    let purge = |keep| {
+        node.tx(|tx| crate::store::events::purge(tx, i64::MAX, keep))
+            .unwrap();
+    };
+    purge(crate::retention::MAX_EVENT_ROWS);
+    assert!(
+        stored() >= crate::emit::HUMAN_EVENTS.len(),
+        "no age takes what wasn't read"
+    );
+    purge(5);
+    assert!(stored() <= 6, "but the bound does: {}", stored());
+}

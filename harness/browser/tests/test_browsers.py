@@ -116,19 +116,25 @@ window.scanOpfs = async (marker) => {
 // The member `main`, kept running by the shipped supervisor. `told` is all it
 // said, with its delays cut short so that a test needn't wait for them. The
 // time after which a start is slow stays.
-window.supervise = (settings) => {
+// With `human` it asks for the person's handles too, and keeps each it gets.
+window.supervise = (settings, human = false) => {
   window.told = [];
+  window.people = [];
   window.member = new Supervisor({
     start: () => new Worker("./member.js", { type: "module" }),
-    open: (call) => call("memberOpen", "main", settings, false),
+    open: (call) => call("memberOpen", "main", settings, false, human),
+    human: human ? (handle) => window.people.push(handle) : null,
     tell: (state) => window.told.push(state),
     time: { after: (ms, f) => setTimeout(f, ms === SLOW_MS ? ms : 20) },
   });
 };
-window.supervised = (name, ...args) => window.member.call(name, ...args).then(
+const answered = (call) => call.then(
   (said) => { try { return [true, JSON.parse(said)]; } catch { return [true, said]; } },
   (e) => [false, e.code ?? String(e)],
 );
+window.supervised = (name, ...args) => answered(window.member.call(name, ...args));
+// The same through the nth handle for the person.
+window.asPerson = (n, name, ...args) => answered(window.people[n].call(name, ...args));
 window.ready = true;
 </script>
 """
@@ -293,7 +299,9 @@ const overflow = (inTask) => {
   queueMicrotask(endless);
   return new Promise(() => {});
 };
-wasm.moduleOnEnd(serve({ ...wasm, overflow }));
+// The person's function is served on the person's port, and nowhere else.
+const { memberHuman, ...rest } = wasm;
+wasm.moduleOnEnd(serve({ ...rest, overflow }, globalThis, { memberHuman }));
 """
 )
 
@@ -783,7 +791,7 @@ class Member:
         )
 
     async def open(self) -> None:
-        await self.worker("memberOpen", self.name, self.settings, self.name != "main")
+        await self.worker("memberOpen", self.name, self.settings, self.name != "main", False)
         await self.until("GET", "/v0/status", lambda s: s["relay"]["connected"])
 
     async def call(self, method: str, path: str, body: object = None) -> tuple[int, Any]:
@@ -936,6 +944,7 @@ class Supervised(Member):
     def __init__(self, page: Page, relay: RelayProcess) -> None:
         super().__init__(page, relay, "main")
         self.starts = 0
+        self.human = False
 
     async def said(self, call: str, *args: object) -> tuple[bool, Any]:
         """The call's answer, or why there is none."""
@@ -950,7 +959,9 @@ class Supervised(Member):
         return said
 
     async def open(self) -> None:
-        await self.page.evaluate("(settings) => window.supervise(settings)", self.settings)
+        await self.page.evaluate(
+            "([settings, human]) => window.supervise(settings, human)", [self.settings, self.human]
+        )
         await self.running()
 
     async def running(self) -> None:
@@ -962,6 +973,27 @@ class Supervised(Member):
         )
         print(f"start {self.starts}: open after {asyncio.get_running_loop().time() - began:.1f} s")
         await self.until("GET", "/v0/status", lambda s: s["relay"]["connected"])
+
+    async def person(
+        self, method: str, path: str, body: object = None, *, handle: int = -1
+    ) -> tuple[int | str, Any]:
+        """A call through the person's handle, the newest unless `handle` says
+        which: its status and body, or why there is no answer."""
+        text = "" if body is None else json.dumps(body)
+        n = handle if handle >= 0 else self.starts - 1
+        done, said = await self.page.evaluate(
+            "([n, ...args]) => window.asPerson(n, 'memberHuman', ...args)", [n, method, path, text]
+        )
+        return (said["status"], said["body"]) if done else (said, None)
+
+    async def call(self, method: str, path: str, body: object = None) -> tuple[int, Any]:
+        """With the person's handle there is no test's human: through the
+        agent's handle then."""
+        if not self.human:
+            return await super().call(method, path, body)
+        text = "" if body is None else json.dumps(body)
+        said = await self.worker("memberAgent", method, path, text)
+        return said["status"], said["body"]
 
     async def ends(self) -> list[str]:
         """Why each worker that ended did."""
@@ -1052,6 +1084,148 @@ async def texts(member: Member, count: int) -> list[str]:
         ids = [d["delivery_id"] for d in batch["deliveries"]]
         await member.done("POST", "/v0/deliveries/ack", {"lease": batch["lease"], "ids": ids})
     return got
+
+
+# -- the person compares codes -------------------------------------------------
+
+
+class Comparing(NamedTuple):
+    main: Supervised
+    other: Member
+    group: str
+    # Each one's identity.
+    mine: str
+    theirs: str
+
+    async def start(self) -> tuple[str, str]:
+        """Both start a comparison: the run of each, the person's first."""
+        path = f"/v0/groups/{self.group}/members"
+        status, said = await self.main.person("POST", f"{path}/{self.theirs}/sas", {})
+        assert status == 200, said
+        theirs = await self.other.done("POST", f"{path}/{self.mine}/sas", {})
+        return said["run"], theirs["run"]
+
+    async def code(self, run: str) -> Any:
+        """The code the person sees."""
+        async with asyncio.timeout(30):
+            while True:
+                path = f"/v0/groups/{self.group}/sas/runs/{run}"
+                status, said = await self.main.person("GET", path)
+                assert status == 200, said
+                if "sas" in said:
+                    return said["sas"]
+                await asyncio.sleep(0.05)
+
+    async def verified(self) -> bool:
+        """Whether `other` is verified at the person's member."""
+        got = await self.main.done("GET", f"/v0/groups/{self.group}")
+        return next(m["verified"] for m in got["members"] if not m["self"])
+
+
+async def comparing(page: Page, relay: RelayProcess) -> Comparing:
+    """Two in a group, one with nothing but the two handles of the product."""
+    main, other = Supervised(page, relay), Member(page, relay, "other")
+    main.human = True
+    await main.open()
+    await other.open()
+    group = (await other.done("POST", "/v0/groups", {"name": "Compared"}))["group_id"]
+    url = (await other.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await main.done("POST", "/v0/invites/accept", {"url": url})
+    await joined(other, group, main)
+    members = (await main.done("GET", f"/v0/groups/{group}"))["members"]
+    mine, theirs = (
+        next(m["identity"] for m in members if m["self"] is who) for who in (True, False)
+    )
+    return Comparing(main, other, group, mine, theirs)
+
+
+@pytest.mark.timeout(240)
+async def test_a_person_compares_codes_and_the_agent_cant(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """Through the person's port, both get the same code, and "same code"
+    verifies. On the worker's own channel nothing leads there, whatever
+    anybody calls or posts, and the agent's handle refuses."""
+    it = await comparing(page, listed_relay)
+    run, theirs = await it.start()
+    code = await it.code(run)
+    runs = f"/v0/groups/{it.group}/sas/runs"
+    assert await it.other.until("GET", f"{runs}/{theirs}", lambda r: r.get("sas")) == code
+
+    said = await it.main.said("memberHuman", "GET", f"{runs}/{run}", "")
+    assert said == (False, "Error: no such call")
+    said = await it.main.said("human", "GET", f"{runs}/{run}", "")
+    assert said == (False, "Error: no such call")
+    verify = f"/v0/groups/{it.group}/members/{it.theirs}/verify"
+    same = {"verified": True, "run": run}
+    for method, path, body in (("GET", f"{runs}/{run}", None), ("POST", verify, same)):
+        status, refused = await it.main.call(method, path, body)
+        assert (status, refused["code"]) == (403, "human_only")
+    status, events = await it.main.call("GET", "/v0/events")
+    assert status == 200
+    assert not [e for e in events["events"] if e["type"].startswith("sas_")]
+    status, refused = await it.main.person("GET", "/v0/approvals")
+    assert (status, refused["code"]) == (403, "human_only")
+
+    assert not await it.verified()
+    assert (await it.main.person("POST", verify, same))[0] == 200
+    assert await it.verified()
+
+
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("ends", [False, True], ids=["port", "worker"])
+async def test_a_comparison_whose_person_is_gone_verifies_nobody(
+    page: Page, listed_relay: RelayProcess, ends: bool
+) -> None:
+    """The person's port is closed in the middle of a comparison, or the whole
+    worker goes, as with the page. Nobody is verified, the old handle is over,
+    and the agent goes on without one. Only the next worker brings a handle,
+    and the run is gone with the old one: the person starts anew."""
+    it = await comparing(page, listed_relay)
+    run, _ = await it.start()
+    await it.code(run)
+    path = f"/v0/groups/{it.group}/sas/runs/{run}"
+    if not ends:
+        await page.evaluate("() => window.people[0].close()")
+        assert await it.main.person("GET", path) == ("not_running", None)
+        status, refused = await it.main.call("GET", path)
+        assert (status, refused["code"]) == (403, "human_only")
+        assert await page.evaluate("() => window.people.length") == 1
+        assert not await it.verified()
+    await page.evaluate("() => window.member.restart()")
+    await it.main.running()
+    assert await page.evaluate("() => window.people.length") == 2
+    assert await it.main.person("GET", path, handle=0) == ("not_running", None)
+    status, gone = await it.main.person("GET", path)
+    assert (status, gone["code"]) == (404, "not_found")
+    verify = f"/v0/groups/{it.group}/members/{it.theirs}/verify"
+    status, _ = await it.main.person("POST", verify, {"verified": True, "run": run})
+    assert isinstance(status, int)
+    assert status >= 400
+    assert not await it.verified()
+
+
+@pytest.mark.timeout(240)
+async def test_a_second_tab_gets_no_handle_for_the_person(
+    page: Page, listed_relay: RelayProcess, site: str
+) -> None:
+    """A second tab that asks for it hears that the member runs elsewhere, and
+    gets no handle; the first one's still works. Nothing of it is stored where
+    another tab could find it."""
+    main = Supervised(page, listed_relay)
+    main.human = True
+    await main.open()
+    second = await page.context.new_page()
+    await second.goto(site)
+    await second.wait_for_function("() => window.ready")
+    await second.evaluate("(settings) => window.supervise(settings, true)", main.settings)
+    await second.wait_for_function("() => window.told.some((t) => t.why === 'held')")
+    assert await second.evaluate("() => window.people.length") == 0
+    stored = "() => [localStorage.length, sessionStorage.length, document.cookie, location.hash]"
+    for tab in (page, second):
+        assert await tab.evaluate(stored) == [0, 0, "", ""]
+    await second.close()
+    assert (await main.person("GET", "/v0/events"))[0] == 200
 
 
 @pytest.mark.timeout(240)
