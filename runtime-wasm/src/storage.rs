@@ -35,6 +35,7 @@ use sqlite_wasm_rs::vfs::VfsFilesManager;
 use sqlite_wasm_rs::vfs::transfer::DbTransfer;
 
 use crate::browser::DateClock;
+use crate::host::HostError;
 use crate::keystore::{BrowserKeyStore, check_randomness};
 use crate::transport::BrowserTimer;
 /// The SQLite VFS of OPFS's SAH pool.
@@ -130,14 +131,15 @@ impl OpfsStorage {
     ///
     /// # Errors
     ///
-    /// [`StorageError::Backend`] if another worker or tab owns the storage,
-    /// outside a dedicated worker, or if OPFS refuses.
-    pub async fn install() -> Result<Self, StorageError> {
+    /// [`HostError::Held`] if another worker or tab owns the storage or still
+    /// has its files; [`HostError::Storage`] outside a dedicated worker, or
+    /// if OPFS refuses.
+    pub async fn install() -> Result<Self, HostError> {
         let release = storage_lock(OWNER_LOCK, HANDLE_WAIT.as_secs_f64() * 1000.0)
             .await
             .map_err(|e| backend(js_text(&e)))?;
         if release.is_null() {
-            return Err(StorageError::Backend(
+            return Err(HostError::Held(
                 "another worker or tab owns this member's storage".into(),
             ));
         }
@@ -159,7 +161,7 @@ impl OpfsStorage {
                 }) => {
                     if DateClock.now() >= deadline {
                         let _ = release.call0(&wasm_bindgen::JsValue::NULL);
-                        return Err(StorageError::Backend(format!(
+                        return Err(HostError::Held(format!(
                             "the storage's files are still held after {} s, by a worker or \
                              tab that went away: try again",
                             HANDLE_WAIT.as_secs()
@@ -171,7 +173,7 @@ impl OpfsStorage {
                 }
                 Err(e) => {
                     let _ = release.call0(&wasm_bindgen::JsValue::NULL);
-                    return Err(backend(e));
+                    return Err(backend(e).into());
                 }
             }
         };

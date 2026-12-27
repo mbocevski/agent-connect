@@ -182,7 +182,7 @@ impl Relayed {
             } else {
                 databases.store().faults()
             };
-            faults.ask_after_commits();
+            faults.set_lone();
             let commit = if saved {
                 COMMIT_UNREADABLE
             } else {

@@ -712,7 +712,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
         match self.0.keys().delete(name) {
             Ok(_) => Ok(()),
             Err(KeyStoreError::Name) => Err(Undeleted::Refused),
-            Err(KeyStoreError::Backend(_)) => Err(Undeleted::Deferred),
+            Err(KeyStoreError::Backend(_) | KeyStoreError::Unwritten) => Err(Undeleted::Deferred),
         }
     }
 
@@ -720,7 +720,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Expiring for Housekeeper<'_, T,
         match self.0.delete_ended(name) {
             Ok(Ok(deleted)) => Ok(deleted),
             Ok(Err(KeyStoreError::Name)) => Err(Undeleted::Refused),
-            Ok(Err(KeyStoreError::Backend(_))) => Err(Undeleted::Deferred),
+            Ok(Err(KeyStoreError::Backend(_) | KeyStoreError::Unwritten)) => {
+                Err(Undeleted::Deferred)
+            }
             Err(_) => {
                 // Not known whether a join needs it: it stays on the list.
                 tracing::warn!(error = "StorageError", "kept_secret_not_deleted");

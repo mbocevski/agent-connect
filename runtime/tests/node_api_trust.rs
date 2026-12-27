@@ -2340,7 +2340,7 @@ async fn a_revoke_whose_commit_was_saved_clears_the_adapter() {
             revoking(vec![Arc::clone(&keeper) as Arc<dyn Adapter>]).await;
         keeper.keep(&group, PEER, BROUGHT, "k-brought");
         let faults = node.databases().unwrap().store().faults().clone();
-        faults.ask_after_commits();
+        faults.set_lone();
         let (presented, access, peer) = human!(node, token);
         let Ok(Caller::Human(human)) = node.admit(Some(&presented), access, peer) else {
             panic!("the human");

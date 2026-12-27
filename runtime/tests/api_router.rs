@@ -739,7 +739,7 @@ async fn a_request_of_unknown_outcome_answers_interrupted() {
                 databases.store().faults().clone()
             }
         };
-        faults.ask_after_commits();
+        faults.set_lone();
         faults.fail(COMMIT_UNREADABLE, 10);
         for code in ["interrupted", "busy"] {
             let request = format!(

@@ -397,7 +397,7 @@ impl Walk {
                 ""
             }
             _ => {
-                faults.ask_after_commits();
+                faults.set_lone();
                 let commit = [COMMIT_LOST, COMMIT_UNREADABLE][any(2)];
                 faults.fail_some(commit, IOERR, any(6), 1);
                 ""

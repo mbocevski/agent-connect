@@ -237,7 +237,7 @@ impl Shared {
     fn flush_soon(&self) -> oneshot::Receiver<Result<(), KeyStoreError>> {
         let (tx, rx) = oneshot::channel();
         let shared = self.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        crate::end::spawn(async move {
             let _ = tx.send(shared.flush().await);
         });
         rx
@@ -424,7 +424,7 @@ impl KeyStore for BrowserKeyStore {
             // too late to say here.
             drop(self.shared.flush_soon());
             if ENDS.iter().any(|kind| name.starts_with(kind)) {
-                return Err(backend("the deletion isn't written yet"));
+                return Err(KeyStoreError::Unwritten);
             }
         }
         Ok(had)
