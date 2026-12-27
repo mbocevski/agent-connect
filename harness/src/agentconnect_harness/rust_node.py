@@ -266,6 +266,8 @@ class RustNode:
     #: starting now: clients check the certificate's dates on the system's.
     drive_api_clock: bool = False
     api_clock: ApiClock | None = field(default=None, repr=False)
+    #: How far its clock is ahead of the cluster's (:meth:`advance_alone`).
+    ahead: float = 0
     #: Run in the separate-OS-user mode, with the open's checks as they are:
     #: agents under a UID that isn't this process's, in its own group, and a
     #: config file the host vouches is root's, as standing rules need.
@@ -321,7 +323,7 @@ class RustNode:
             # A fresh seed per start, as the Python host's: a restarted node
             # must not draw its first run's ids and nonces again.
             seed=self.seed + self.starts,
-            now_secs=self.clock.now().timestamp(),
+            now_secs=self.clock.now().timestamp() + self.ahead,
             relay_rest_url=self.rest_url,
         )
         if self.drive_api_clock:
@@ -403,6 +405,14 @@ class RustNode:
         """Move the node's clock, as the cluster moves its own."""
         if self.native is not None:
             self.native._advance_for_testing(seconds)
+
+    def advance_alone(self, seconds: float) -> None:
+        """Move this node's clock and nobody else's, for good. A day that
+        passes for one member makes its next message begin with a key update.
+        If it passed for all, the owner and the admins would renew their keys
+        as well (SPEC 3.1), up to an hour later or at once."""
+        self.ahead += seconds
+        self.advance(seconds)
 
     def token(self, scope: str = "human") -> str:
         name = HUMAN_TOKEN_FILE if scope == "human" else API_TOKEN_FILE

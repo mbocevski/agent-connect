@@ -843,7 +843,7 @@ async def test_a_fallback_reply_doesnt_bind_a_bystanders_request_to_the_task(
 
 
 async def test_a_long_tasks_requester_can_still_cancel_it(
-    group: GroupFixture, advance: Advance
+    group: GroupFixture,
 ) -> None:
     """Each update of a live task keeps its requester remembered, so a task
     that runs past the hop memory can still be cancelled by its requester."""
@@ -852,10 +852,11 @@ async def test_a_long_tasks_requester_can_still_cancel_it(
     assert await handled(b, a, request) == "done"
     started = await honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
     assert await handled(a, b, started) == "done"
-    await advance(HOP_MEMORY_SECS - 3600)
+    # Its own clock: b is the one that remembers.
+    b.advance_alone(HOP_MEMORY_SECS - 3600)
     still = await honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
     assert await handled(a, b, still) == "done"
-    await advance(2 * 3600)
+    b.advance_alone(2 * 3600)
     still = await honest(b, gid, "job", "TASK_STATE_WORKING", a, [request])
     assert await handled(a, b, still) == "done"
     real = await a.post(gid, body=convert.cancel_body("job"), kind="a2a.task_cancel", to=[b.me])

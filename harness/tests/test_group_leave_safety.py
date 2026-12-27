@@ -242,7 +242,7 @@ async def test_a_leave_goes_before_a_due_update(
     """The leaver's key is due to be renewed with its next message, the
     notice: it leaves without that, and every member reports the leave once."""
     (a, b, c), gid = await cluster.group(3)
-    await advance(UPDATE_AFTER_SECS)
+    c.advance_alone(UPDATE_AFTER_SECS)
     epoch = c.epoch(gid)
     commits, proposals = sent(malicious_relay(c), "commit"), sent(malicious_relay(c), "proposal")
     await c.leave(gid)
@@ -260,7 +260,7 @@ async def test_a_leave_proposes_once_behind_an_update_that_was_sent(
     """The leaver's Update is with the relay, and unanswered, when it asks to
     leave: the leave waits for it and is proposed once, in the new epoch."""
     (a, b, c), gid = await cluster.group(3)
-    await advance(UPDATE_AFTER_SECS)  # c's next send renews its leaf first
+    c.advance_alone(UPDATE_AFTER_SECS)  # c's next send renews its leaf first
     epoch = c.epoch(gid)
     relay = malicious_relay(c)
     commits, proposals = sent(relay, "commit"), sent(relay, "proposal")

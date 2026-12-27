@@ -186,7 +186,8 @@ async def test_fork_in_a_five_member_group_shows_in_sas_runs(
     shared = a.state(gid)
     # A day later each member renews its leaf before its next message: only
     # those that send one commit (SPEC 3.1).
-    await advance(UPDATE_AFTER_SECS)
+    for n in (b, c):
+        n.advance_alone(UPDATE_AFTER_SECS)
 
     for n in minority:
         malicious_relay(n).drop_deliveries(lambda env: env.get("kind") == "commit")

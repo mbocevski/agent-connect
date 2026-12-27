@@ -19,6 +19,7 @@ from agentconnect_harness.cluster import (
     WAIT,
     Cluster,
     Node,
+    advance_until,
     converged,
     core_of,
     send_as,
@@ -190,18 +191,18 @@ async def test_other_commits_keep_votes_and_the_owners_end_them(
     (o, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
-    # A day later each member renews its leaf by a commit before its next
-    # message (SPEC 3.1). Another admin's commit leaves the round alone.
-    await advance(UPDATE_AFTER_SECS)
+    # A day later the admins renew their leaves by themselves, up to an hour
+    # after a time that they missed (SPEC 3.1). The owner doesn't while a vote
+    # is open. An admin's commit leaves the round alone.
     epoch = c.epoch(gid)
-    await b.post(gid, text="b renews its leaf")
+    await advance(UPDATE_AFTER_SECS)
+    await advance_until(advance, 600, lambda: c.epoch(gid) > epoch)
     await converged([o, a, b, c], gid)
-    assert c.epoch(gid) == epoch + 1
     assert kept(c, gid) == [(a.me, c.me)]
-    # The owner's commit ends the round: the vote is void.
+    # The owner's commit ends the round: the vote is void. Its message begins
+    # with one (SPEC 3.1).
     await o.post(gid, text="o renews its leaf")
     await converged([o, a, b, c], gid)
-    assert c.epoch(gid) == epoch + 2
     assert kept(c, gid) == []
     await b.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
