@@ -294,8 +294,8 @@ const OWN_DEVICES: &str = " The devices under `own` have your own identity and c
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The part of the update to admissions that needs this instance's
-    /// identity. One that fails leaves its other instances unconfirmed, and
-    /// is tried again by the next start.
+    /// identity. One that fails leaves its other instances unconfirmed. The
+    /// next start tries again, unless something changed in a group since.
     pub(super) fn confirm_own_instances(&self) {
         let own = self.transact(None, |t| {
             t.stored(|tx| crate::store::admissions::confirm_own(tx, &self.me(), &self.mailbox()))

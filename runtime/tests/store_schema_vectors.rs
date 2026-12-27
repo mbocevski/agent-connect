@@ -13,14 +13,14 @@ use std::path::Path;
 
 use agentconnect_core::DbKey;
 use agentconnect_core::encoding::b64;
-use agentconnect_runtime::admissions::{Change, Instance};
+use agentconnect_runtime::admissions::{Admissions, Change, Instance};
 use agentconnect_runtime::platform::{
-    MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError,
+    MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError, Tx,
 };
 use agentconnect_runtime::store::schema::{
     self, ADMISSIONS_MARKER, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER, SCHEMA, SCHEMA_VERSION,
 };
-use agentconnect_runtime::store::{admissions, members, sas};
+use agentconnect_runtime::store::{admissions, kv, members, sas};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -522,29 +522,6 @@ fn a_version_6_files_verified_members_are_kept_by_instance() {
         })
     );
     // This instance's own identity follows once it is known, and only once.
-    // One that somebody added since the update isn't confirmed by it.
-    db.transaction(|tx| {
-        let mut known = admissions::load(tx, "g")?;
-        let named = |id: &str| known.all().iter().find(|a| a.instance.instance_id == id);
-        let me = named("1").unwrap().instance.clone();
-        let by = named("a").unwrap().instance.clone();
-        let copy = Instance {
-            instance_id: "b".into(),
-            mailbox_id: "mb-b".into(),
-            ..me.clone()
-        };
-        let change = Change {
-            epoch: 9,
-            committer: &by,
-            added: &[copy],
-            removed: &[],
-            left: &[],
-            returned: &[],
-        };
-        known.settle(&change, &me);
-        admissions::save(tx, "g", &known)
-    })
-    .unwrap();
     let own = || {
         db.transaction(|tx| admissions::confirm_own(tx, "me", "mb-1"))
             .unwrap()
@@ -565,6 +542,86 @@ fn a_version_6_files_verified_members_are_kept_by_instance() {
     schema::prepare(&db).unwrap();
     own();
     assert_eq!(confirmed(), ["5"], "neither is done again");
+}
+
+/// The update confirms one's own other instances as the first start finds
+/// them. If that start couldn't, and anything has changed in a group since,
+/// none of them is confirmed any more: not a copy of the key that came
+/// later, nor one that the human stopped trusting.
+#[test]
+fn a_change_before_the_update_is_done_leaves_ones_own_instances_unconfirmed() {
+    let of = |id: &str| Instance {
+        identity: "me".into(),
+        instance_id: id.into(),
+        mailbox_id: format!("mb-{id}"),
+    };
+    type Between = fn(&mut dyn Tx, &Instance, &Instance) -> Result<(), StorageError>;
+    let cases: [(&str, Between, &[&str]); 4] = [
+        ("nothing", |_, _, _| Ok(()), &["1", "2"]),
+        (
+            "a copy is added",
+            |tx, me, copy| {
+                let mut known = admissions::load(tx, "g")?;
+                let other = Instance {
+                    identity: "p".into(),
+                    ..copy.clone()
+                };
+                let change = Change {
+                    epoch: 9,
+                    committer: &other,
+                    added: std::slice::from_ref(copy),
+                    removed: &[],
+                    left: &[],
+                    returned: &[],
+                };
+                known.settle(&change, me);
+                admissions::save(tx, "g", &known)
+            },
+            &["1"],
+        ),
+        (
+            "a group with a copy is joined",
+            |tx, me, copy| {
+                let there = [me.clone(), copy.clone()];
+                admissions::save(tx, "h", &Admissions::welcomed(&there, me, 0))
+            },
+            &["1"],
+        ),
+        (
+            "the codes differed",
+            |tx, _, _| admissions::mismatch(tx, "g", "me").map(drop),
+            &[],
+        ),
+    ];
+    for (what, between, want) in cases {
+        let db = MemoryStorage::new();
+        schema::prepare(&db).unwrap();
+        db.transaction(|tx| {
+            let there = [of("1"), of("2")];
+            admissions::save(tx, "g", &Admissions::welcomed(&there, &of("1"), 0))?;
+            // As the update leaves it.
+            tx.execute("UPDATE admissions SET confirmed = 0", &[])?;
+            kv::set(tx, "schema/admissions_own", "1")
+        })
+        .unwrap();
+        db.transaction(|tx| between(tx, &of("1"), &of("3")))
+            .unwrap();
+        for start in ["the next start", "the one after"] {
+            db.transaction(|tx| admissions::confirm_own(tx, "me", "mb-1"))
+                .unwrap();
+            let confirmed: std::collections::BTreeSet<_> = query(
+                &db,
+                "SELECT instance_id FROM admissions WHERE confirmed = 1",
+            )
+            .iter()
+            .map(|r| r[0].as_str().unwrap().to_owned())
+            .collect();
+            assert!(confirmed.iter().eq(want), "{what}, {start}: {confirmed:?}");
+            let told = "SELECT value FROM kv WHERE key LIKE 'notice/admissions/%'";
+            let told = query(&db, told).len();
+            assert_eq!(told, usize::from(what == "nothing"), "{what}, {start}");
+        }
+    }
 }
 
 /// A file from before owner checks were kept to one domain and key may hold a

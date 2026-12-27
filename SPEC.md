@@ -4215,7 +4215,10 @@ Implementations in this repository MUST have:
   and names the members that had several instances then, since only one of
   them was compared. The other instances of its own identity that are in the
   group at the conversion stay verified as well, since nothing told them
-  apart before. It names them too, so that its human can take that back.
+  apart before. A copy of the identity key that is already in the group is
+  among them, so it names them to its human, who can take that back. It MUST
+  NOT confirm in this way an instance that came later: if it can't settle
+  this before it handles the next change to a group, they stay unverified.
 - **The old answer.** An implementation MUST refuse a verification answer
   that names an epoch instead of a run (`bad_request`), and MUST NOT map it
   to the latest run.

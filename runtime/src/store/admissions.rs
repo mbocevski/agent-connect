@@ -57,6 +57,8 @@ fn origin(let_in_by: &SqlValue, before: &SqlValue) -> Result<Origin, StorageErro
 }
 
 /// Keep `now` as the group's admissions, and what follows for its members.
+/// It ends what the update may still confirm ([`confirm_own`]): nobody could
+/// tell what the update found from what came after it.
 ///
 /// # Errors
 ///
@@ -95,7 +97,8 @@ pub fn save(tx: &mut dyn Tx, group_id: &str, now: &Admissions) -> Result<(), Sto
                 ],
             )?;
         }
-        mark(tx, group_id, now)
+        mark(tx, group_id, now)?;
+        kv::delete(tx, OWN_PENDING)
     })
 }
 
@@ -378,9 +381,10 @@ pub fn noticed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
 /// The part of the update that needs to know this instance, `mailbox` of the
 /// identity `me`: the instances of `me` that were there at the update are
 /// confirmed, as nothing told them apart before, and the group's notice
-/// names those other than this one. Done once, before any commit is handled.
-/// If a start couldn't do it, the next one does, and leaves out an instance
-/// that came in between.
+/// names those other than this one. Done once, by the first start, before it
+/// handles a commit. If that start couldn't do it, a later one does only if
+/// no group's admissions changed since ([`save`]). Otherwise they stay
+/// unconfirmed.
 ///
 /// # Errors
 ///
@@ -395,7 +399,7 @@ pub fn confirm_own(tx: &mut dyn Tx, me: &str, mailbox: &str) -> Result<(), Stora
     )? {
         let group_id = text(&r[0], "admissions.group_id")?;
         let mut known = load(tx, &group_id)?;
-        let own = |a: &&Admission| a.instance.identity == me && a.origin == Origin::Before;
+        let own = |a: &&Admission| a.instance.identity == me;
         let own: Vec<Instance> = known
             .all()
             .iter()

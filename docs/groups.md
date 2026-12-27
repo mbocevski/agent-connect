@@ -421,8 +421,9 @@ doesn't, and `verified_by_device` tells you which, once for each group. It also
 names the members that had several instances then: only one was compared, so
 compare with each. Other instances of your own identity that were in the group
 then stay verified too, since nothing told them apart before. The event lists
-them under `own`. If you don't know one, somebody may have copied your key:
-take the mark back with `agentconnect unverify <group> <your identity>
+them under `own`. A device of somebody who copied your key is among them if it
+was already in the group. So check that you know each one, and if you don't, take
+the mark back with `agentconnect unverify <group> <your identity>
 --instance <instance>`, and remove it.
 
 Each message says the same of the instance that sent it, in
