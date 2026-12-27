@@ -291,6 +291,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         "resync_not_possible"
                     );
                     super::lock(&self.unanswerable).insert(group_id.to_owned());
+                    // The messages that waited for it fail now.
+                    self.wake_outbox();
                     return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
                 }
             };

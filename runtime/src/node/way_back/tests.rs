@@ -361,6 +361,39 @@ async fn messages_wait_while_the_node_may_come_back() {
     }
 }
 
+/// A message waits until it turns out that nobody can let the node back in,
+/// and fails then, not at the worker's next look.
+#[tokio::test]
+async fn a_waiting_message_fails_once_no_request_can_be_made() {
+    let mut w = world();
+    w.group.clone_from(&w.old);
+    let to_old = format!("UPDATE groups SET group_id = '{}'", w.old);
+    write(&w.node, &to_old);
+    let mut peer = w.connect(taken()).await;
+    held_since_now(&w.node);
+    w.clock.advance(Duration::from_secs(61));
+    write(&w.node, "DELETE FROM outbox");
+    let payload = json!({"inner": {"kind": "a2a.message", "body": {}}, "msg_id": "m-1"});
+    let row = format!(
+        "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+         VALUES ('app', '{}', '{payload}', 'queued', 0)",
+        w.group
+    );
+    write(&w.node, &row);
+    w.node.wake_outbox();
+    let mut worker = std::pin::pin!(w.node.outbox_worker());
+    for expected in ["queued", "failed"] {
+        for _ in 0..50 {
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            tokio::task::yield_now().await;
+        }
+        let rows = query(&w.node, "SELECT state FROM outbox WHERE created_at = 0");
+        assert_eq!(rows, [[SqlValue::Text(expected.into())]]);
+        let (_, sent) = w.pass(&mut peer, false, accepted).await;
+        assert!(sent.is_none());
+    }
+}
+
 /// What a node's leaf and its core say of coming back: whether the leaf lists
 /// it, and whether the keys for it are kept.
 fn prepared(node: &Memory, group: &str) -> (bool, bool, bool) {
