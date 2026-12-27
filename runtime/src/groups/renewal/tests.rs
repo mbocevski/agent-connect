@@ -414,7 +414,8 @@ fn an_upgraded_instance_that_lost_waits_as_long_again() {
         longest.1 = longest.1.max(one.due() - now);
         assert!((now..=now + within).contains(&one.due()));
         let due = one.due();
-        if due > now {
+        // Once it is due the look starts it, which draws the next time.
+        if due > now + 1 {
             one.step(now + 1);
             assert_eq!(one.due(), due);
         }
