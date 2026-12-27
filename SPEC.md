@@ -3050,9 +3050,11 @@ group:
 - *Whom it tried to remove.* A removal is noted when the person asks for it,
   whatever becomes of it: the relay may refuse the commit, or it may never be
   built. It bars the instances it is for, or all instances of the identity if it
-  is for the identity. It ends when neither the last shared epoch nor the current
-  one has such an instance, when the person withdraws it, and for an instance
-  that this one adds again. While the group is unconfirmed none ends by itself.
+  is for the identity. A succession (§9.2) that this instance commits removes the
+  old owner, so building that commit notes their identity too. A note ends when
+  neither the last shared epoch nor the current one has such an instance, when the
+  person withdraws it, and for an instance that this one adds again. While the
+  group is unconfirmed none ends by itself.
 - *The requests it made*, with their KeyPackages, expired or not, since a commit
   isn't checked against a clock. One goes when the group is confirmed and can't
   hold a leaf that it names. A request names every leaf the group may hold: the

@@ -25,7 +25,7 @@ const INFO: &[u8] = b"leaf key test";
 /// No column of any table.
 const NOWHERE: [String; 0] = [];
 
-fn identity(label: &str) -> Identity {
+pub(super) fn identity(label: &str) -> Identity {
     Identity::generate(&Rng::for_test(&format!("leaf-key-{label}-ik"))).unwrap()
 }
 

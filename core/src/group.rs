@@ -4235,10 +4235,12 @@ impl Group {
         let exts = group_context_extensions(&ctx.meta_bytes, &succeeded.to_json()?)?;
         let aad = self.votes_aad(client, &set.to_json())?;
         self.mls.set_aad(aad);
-        commit!(self, client, None, |b| b
+        let out = commit!(self, client, None, |b| b
             .propose_group_context_extensions(exts)
             .map_err(mls)?
-            .propose_removals(removals))
+            .propose_removals(removals))?;
+        self.note_inner(client, &old_owner, None)?;
+        Ok(out)
     }
 
     fn commit_pending_proposals_inner<S: Store>(

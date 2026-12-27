@@ -574,9 +574,21 @@ when the instance adds exactly that one again. Confirming the group ends none wh
 instance is still there. Otherwise the relay would only have to force a second
 re-sync.
 
-It then replaces what it held of the group, except for one record. Until the
-new group is confirmed, it keeps the epoch, the roster and the leaf's keys of
-the last confirmed one. A further request, and the check of its answer, use
+An owner succession removes someone as well: the old owner. It counts for the
+instance that commits it, from the moment the commit is built. Before that it is
+a wish that needs the other admins, and no member can have the commit. Without
+the entry, the old owner could stay in the old epoch, and there, still as the
+owner, let that instance back in.
+
+If the succession fails and the old owner stays, the entry stays too: the
+instance can't tell an owner who was faster from a relay that holds the
+succession back. The person withdraws it, as for a removal. An admin who only
+voted has no entry. If their instance saw enough votes, it commits the succession
+itself; if not, the old owner is still the owner to it.
+
+The instance then replaces what it held of the group, except for one record.
+Until the new group is confirmed, it keeps the epoch, the roster and the leaf's
+keys of the last confirmed one. A further request, and the check of its answer, use
 those. Otherwise a fork could decide who may answer the next one.
 
 A Welcome it refuses changes nothing and, unlike an invite's (SPEC §6.3),
