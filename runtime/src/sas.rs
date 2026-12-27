@@ -87,6 +87,20 @@ pub const SAS_EVENTS: [&str; 7] = [
     "verifications_reset",
 ];
 
+/// The events a human's handle for comparing codes gives, and no other
+/// (ADR-011 §7): [`SAS_EVENTS`], and what became of the leave after "the
+/// codes differ".
+pub const COMPARISON_EVENTS: [&str; 8] = [
+    "mismatch_leave",
+    "sas_aborted",
+    "sas_code",
+    "sas_paired",
+    "sas_requested",
+    "sas_stopped",
+    "sas_unpaired",
+    "verifications_reset",
+];
+
 /// Aborts that are warnings at any time (SPEC §11.3, "Warnings and the
 /// abort count"); after this instance's reveal every abort but
 /// [`OWN_ENDS`] is one.

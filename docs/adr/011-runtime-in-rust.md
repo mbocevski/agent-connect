@@ -479,10 +479,29 @@ calling:
   - **Why it opens.** Keeping it closed doesn't stop a script in the page, but
     takes away the person's only check against somebody in the middle.
   - **The channel says who is calling,** never a field in a message: one port for
-    the agent and one for the human. A second tab gets the agent's handle only.
+    the agent and one for the human. A second tab never gets the human's.
+    The page's script (`js/supervisor.js`) sends the worker the human's port
+    before anything else, and the worker takes none later. After a restart the
+    new port goes only to the function the application named for it at the start.
+  - **Closed unless listed.** The handle answers the seven routes of a
+    comparison and `GET /v0/events`, by a list in `runtime-wasm/src/node.rs`. A
+    new route is refused until someone adds it there.
   - **Events for the human** go to the human's handle only, and so does the code.
     "Same code" names the run it was compared in, with the limits every host has.
-  - **Not built yet:** until it is, the human's handle refuses every call.
+    `GET /v0/events` gives this handle the eight event types of a comparison
+    (`COMPARISON_EVENTS`) and no others, new ones neither. Unlike on other hosts,
+    reading them marks nothing as read: the person didn't see the others.
+    Its answer also says how far it read, past the others too (`read_to`). The
+    application passes that as the next `after`, so nothing is read again at each
+    call. `gap` is about every event, not only a comparison's: it says that
+    something after `after` is gone, which may be one that isn't shown here.
+  - **Those others stay, up to a bound.** An event only the human sees is kept
+    until the human reads it. No browser does, so only the bound of 100,000 events
+    (`MAX_EVENT_ROWS`) removes them, the oldest first. A browser that shows them
+    has to mark them read.
+  - **A person who goes away confirms nothing.** With the port closed, a run under
+    way times out; with the page or the worker gone, the run is gone too. Nobody
+    is verified by either.
 - **The handles hold against an agent and against an application's mistake,
   not against a script in the page.** A script in the page's own origin can
   do whatever the page can: use the keys, open the databases, and write

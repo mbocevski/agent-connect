@@ -580,6 +580,46 @@ pub fn all(
     by(tx, "seq", after, limit, group_id)
 }
 
+/// The events of these `kinds` after `after`, by the human's sequence, oldest
+/// first.
+///
+/// # Errors
+///
+/// As [`all`].
+#[cfg(all(feature = "sqlite", any(test, not(feature = "native"))))]
+pub(crate) fn of_kinds(
+    tx: &dyn Tx,
+    after: i64,
+    limit: i64,
+    kinds: &[&str],
+) -> Result<Vec<Event>, StorageError> {
+    let marks = vec!["?"; kinds.len()].join(", ");
+    let mut values = vec![SqlValue::Integer(after)];
+    values.extend(kinds.iter().copied().map(t));
+    values.push(SqlValue::Integer(limit));
+    select(
+        tx,
+        &format!(
+            "SELECT seq, {COLUMNS} FROM events WHERE seq > ? AND type IN ({marks}) \
+             ORDER BY seq LIMIT ?"
+        ),
+        &values,
+    )
+}
+
+/// The `seq` of the newest event there is (0: none).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+#[cfg(all(feature = "sqlite", any(test, not(feature = "native"))))]
+pub(crate) fn newest(tx: &dyn Tx) -> Result<i64, StorageError> {
+    let rows = tx.query("SELECT MAX(seq) FROM events", &[])?;
+    // An aggregate: always one row.
+    let row = rows.first().ok_or_else(|| bad("events"))?;
+    Ok(opt_int(&row[0], "events.seq")?.unwrap_or(0))
+}
+
 /// The events the agent may see, as it gets them, by its own gap-free
 /// sequence.
 ///

@@ -1,8 +1,8 @@
 // The node in the browser host, in Node (ADR-011 phase 4): it opens on the
 // browser's keystore and SQLite's memory VFS, runs against the relay's own
 // server, and exchanges messages with another. Its agent's handle does
-// nothing of the human's, its human's handle refuses everything, and it owns
-// no group. The shipped module opens no node yet: only these test exports do.
+// nothing of the human's, its human's handle compares short codes and does
+// nothing else, and it owns no group. The shipped module opens no node yet: only these test exports do.
 //
 // Each member has a module instance of its own, as two browsers would.
 //
@@ -31,7 +31,7 @@ function instance() {
 }
 
 const before = new Set(Reflect.ownKeys(globalThis));
-const { routes, human_events: humanEvents } = JSON.parse(instance().nodeSurface());
+const { routes, human_events: humanEvents, comparison_events: comparisonEvents } = JSON.parse(instance().nodeSurface());
 const seen = []; // every event the agents' streams gave
 
 /** What `f` answers once it answers anything but nothing. */
@@ -182,10 +182,31 @@ try {
     const target = path.replaceAll(/[{}]/g, "");
     assert.equal((await bob.agent(method, target)).code, "human_only", `agent: ${method} ${path}`);
   }
+  const open = [];
   for (const { method, path } of routes) {
     const said = await bob.human(method, path.replaceAll(/[{}]/g, ""));
-    assert.equal(said.http, 403, `human: ${method} ${path}`);
-    assert.equal(said.code, "human_only", `human: ${method} ${path}`);
+    if (said.code !== "human_only") open.push(`${method} ${path}`);
+    else assert.equal(said.http, 403, `human: ${method} ${path}`);
+  }
+  assert.deepEqual(open.sort(), [
+    "GET /v0/events", // a comparison's only, below
+    "GET /v0/groups/{gid}/sas/runs/{run}",
+    "POST /v0/groups/{gid}/members/{identity}/sas",
+    "POST /v0/groups/{gid}/members/{identity}/verify",
+    "POST /v0/groups/{gid}/sas/mismatch",
+    "POST /v0/groups/{gid}/sas/runs/{run}/cancel",
+    "POST /v0/groups/{gid}/sas/runs/{run}/labels",
+    "POST /v0/groups/{gid}/sas/runs/{run}/peer-started",
+  ]);
+  // No other method or spelling of a path gets round the list.
+  for (const [method, target] of [
+    ["POST", "/v0/groups/g/sas/runs/r"],
+    ["GET", "/v0/status"],
+    ["GET", "//v0/groups/g/sas/runs/r"],
+    ["POST", "/v0/groups/g/members/m/sas/../remove"],
+    ["POST", "/v0/groups/g%2Fmembers%2Fm%2Fremove"],
+  ]) {
+    assert.equal((await bob.human(method, target)).code, "human_only", `${method} ${target}`);
   }
   // A handle can't be told who is calling.
   const { http } = await bob.agent("GET", "/v0/status?caller=human&token=human");
@@ -217,24 +238,60 @@ try {
   await done(bob.agent("POST", `/v0/groups/${group}/messages`, { text: "hello alice" }));
   assert.match(await alice.next(), /hello alice/);
 
-  // -- comparing codes with a browser member --------------------------------
+  // -- comparing codes in a browser -----------------------------------------
   const others = async (m) => (await m.agent("GET", `/v0/groups/${group}`)).members.filter((x) => !x.self);
-  const [{ identity }] = await others(alice);
-  const run = await done(alice.tester("POST", `/v0/groups/${group}/members/${identity}/sas`, {}));
-  // A message sent after the commitment: once it is here, so is that.
-  await done(alice.agent("POST", `/v0/groups/${group}/messages`, { text: "after it" }));
-  assert.match(await bob.next(), /after it/);
-  const now = await alice.tester("GET", `/v0/groups/${group}/sas/runs/${run.run}`);
-  assert.notEqual(now.state, "done");
-  assert.ok(!now.code, "no code");
-  for (const m of [alice, bob]) {
-    const [other] = await others(m);
-    assert.equal(other.verified, false);
-    assert.equal(other.trust, "unverified");
-  }
+  const [[bobs], [alices]] = [await others(alice), await others(bob)];
+  const start = (call, identity) => done(call("POST", `/v0/groups/${group}/members/${identity}/sas`, {}));
+  const asked = async () =>
+    (await done(bob.human("GET", "/v0/events"))).events.filter((e) => e.type === "sas_requested");
+  let requests = 0;
+  /** Alice starts, then bob; each reads its code. */
+  const compare = async () => {
+    const a = await start(alice.tester, bobs.identity);
+    // Bob's human hears of it, through the human's handle, and starts too.
+    await until("the request", async () => (await asked()).length > requests);
+    requests = (await asked()).length;
+    const b = await start(bob.human, alices.identity);
+    const code = (call, { run }) =>
+      until("the code", async () => {
+        const now = await done(call("GET", `/v0/groups/${group}/sas/runs/${run}`));
+        return now.sas && now;
+      });
+    return [await code(alice.tester, a), await code(bob.human, b)];
+  };
+  const trust = async (m) => (await others(m))[0].verified;
+  const [ofAlice, ofBob] = await compare();
+  assert.deepEqual(ofBob.sas, ofAlice.sas);
+  assert.deepEqual([ofBob.labels.self, ofBob.labels.peer], [ofAlice.labels.peer, ofAlice.labels.self]);
+  assert.deepEqual([await trust(alice), await trust(bob)], [false, false]);
+  const verify = `/v0/groups/${group}/members/${alices.identity}/verify`;
+  assert.equal((await bob.agent("POST", verify, { verified: true, run: ofBob.run })).code, "human_only");
+  assert.ok((await bob.human("POST", verify, { verified: true })).http >= 400, "no run named");
+  await done(bob.human("POST", verify, { verified: true, run: ofBob.run }));
+  // On the instance that answered, and nowhere else.
+  assert.deepEqual([await trust(alice), await trust(bob)], [false, true]);
+  await done(bob.human("POST", verify, { verified: false }));
+  assert.equal(await trust(bob), false);
 
-  // No agent saw an event that is the human's: bob's node was just asked to
-  // compare codes, and alice's human approved a join.
+  // The human's handle gives a comparison's events and no other of the
+  // human's, though the node has some.
+  const { events: told, read_to: readTo } = await done(bob.human("GET", "/v0/events?after=0"));
+  const comparison = new Set(comparisonEvents);
+  assert.ok(told.some((e) => e.type === "sas_code"), JSON.stringify(told));
+  assert.deepEqual(told.filter((e) => !comparison.has(e.type)), []);
+  assert.ok(bob.made.recorded().some((kind) => !comparison.has(kind)), "others were recorded");
+  assert.ok(readTo >= told.at(-1).seq);
+  assert.deepEqual((await done(bob.human("GET", `/v0/events?after=${readTo}`))).events, []);
+
+  // "The codes differ" does what it does on any host: this instance leaves.
+  const [, second] = await compare();
+  assert.equal((await bob.agent("POST", `/v0/groups/${group}/sas/mismatch`, {})).code, "human_only");
+  const left = await done(bob.human("POST", `/v0/groups/${group}/sas/mismatch`, { run: second.run }));
+  assert.equal(left.status, "left");
+  await until("bob gone", async () => (await others(alice)).length === 0);
+
+  // No agent saw an event that is the human's: both nodes compared codes, and
+  // alice's human approved a join.
   assert.ok(bob.made.recorded().includes("sas_requested"), "bob's node holds the request");
   await alice.events();
   await bob.events();
@@ -247,7 +304,7 @@ try {
   await bob.made.stop();
   assert.ok((await bob.agent("GET", "/v0/groups")).http >= 500);
   console.log(
-    `node: two browser members exchanged messages through the relay; ${humans.length} routes of the human's refused on both handles`,
+    `node: two browser members exchanged messages through the relay; only ${open.length} of ${routes.length} routes are open on the human's handle`,
   );
 } finally {
   relay.removeAllListeners("exit");

@@ -6,9 +6,8 @@
 //! calling: nothing in a call can. The agent's ([`AgentHandle`]) reaches
 //! the local API's routes as the agent. The human's ([`HumanHandle`]) exists
 //! only if the application asks for it when it opens the node, and only from
-//! there: neither handle leads to the other. **For now the human's refuses
-//! every call:** it is meant for comparing short codes and for nothing else
-//! (ADR-011, decision 7; SPEC §11.5), and that isn't built yet.
+//! there: neither handle leads to the other. It is for comparing short codes
+//! and for nothing else ([`COMPARISON`]; ADR-011, decision 7; SPEC §11.5).
 //!
 //! The handles keep an agent, and an application's mistake, from acting as
 //! the human. They are no boundary against code that runs in the page's
@@ -21,10 +20,12 @@ use agentconnect_core::encoding::b64;
 use agentconnect_core::{Rng, VfsFiles};
 use agentconnect_runtime::api_server::head::Head;
 use agentconnect_runtime::api_server::router::Router;
+use agentconnect_runtime::api_server::routes::{self, Found};
 use agentconnect_runtime::api_server::{Answer, Conn, Routes as _, Watch};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::delivery::Settings;
 use agentconnect_runtime::delivery_queue;
+use agentconnect_runtime::node::api::{Access, Caller, Peer};
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::Spawn;
 use agentconnect_runtime::tokens::Presented;
@@ -128,13 +129,19 @@ impl BrowserHost {
         self.open_once()?;
         let databases = self.data_dir(vfs, files).await?;
         let random = |e: agentconnect_core::Error| HostError::Randomness(e.to_string());
-        // The agent's token, for this node's own router only: made anew at
-        // each open, and never stored.
-        let mut raw = Zeroizing::new([0u8; 32]);
-        Rng::os()
-            .and_then(|rng| rng.fill(raw.as_mut()))
-            .map_err(random)?;
-        let token = Zeroizing::new(b64(raw.as_ref()));
+        // Each handle's token, for this node's own router only: made anew at
+        // each open, and never stored. Without a human's no caller is the
+        // human.
+        let fresh = || {
+            let mut raw = Zeroizing::new([0u8; 32]);
+            Rng::os()
+                .and_then(|rng| rng.fill(raw.as_mut()))
+                .map_err(random)?;
+            Ok::<_, HostError>(Zeroizing::new(b64(raw.as_ref())))
+        };
+        let token = fresh()?;
+        let human = human.then(fresh).transpose()?;
+        let presented = |token: &Zeroizing<String>| Presented::new(token.to_string());
         let node = Arc::new(Inner::open_on(
             &config,
             self.shared_keys(),
@@ -146,7 +153,7 @@ impl BrowserHost {
                 ..options
             },
             databases,
-            &Presented::new(token.to_string()),
+            (&presented(&token), human.as_ref().map(presented).as_ref()),
         )?);
         // The identity and the instance, new at a first start, before
         // anything of them reaches the relay.
@@ -170,12 +177,14 @@ impl BrowserHost {
             &spawn,
         )
         .unwrap_or_else(|e| unreachable!("one adapter, constant settings: {e}"));
+        let router = Router::new(Arc::clone(&node));
         Ok(OpenedNode {
-            agent: AgentHandle {
-                router: Router::new(Arc::clone(&node)),
+            human: human.map(|token| HumanHandle {
+                node: Arc::clone(&node),
+                router: router.clone(),
                 token,
-            },
-            human: human.then_some(HumanHandle { _made: () }),
+            }),
+            agent: AgentHandle { router, token },
             node: BrowserNode {
                 node,
                 keys: self.shared_keys(),
@@ -248,60 +257,138 @@ impl AgentHandle {
     /// that streams isn't served: messages come from `GET /v0/deliveries`,
     /// events from `GET /v0/events`.
     pub async fn call(&self, method: String, target: String, body: String) -> String {
-        let head = Head {
-            method,
-            target,
-            headers: vec![(
-                "authorization".to_owned(),
-                format!("Bearer {}", self.token.as_str()),
-            )],
-            length: body.len(),
-        };
         if end::ended().is_some() {
             return shown(&Answer::error(503, "not_running", ENDED));
         }
         // Neither the human nor the restricted tier comes through here.
-        let conn = Conn {
-            restricted: false,
-            peer: None,
-            human_allowed: false,
-            restricted_allowed: false,
-        };
-        let answer = match self.router.route(&head, &conn) {
-            Err(refused) => refused,
-            // Without an answer if the module ends meanwhile: nobody knows
-            // then, and the page says so (`js/supervisor.js`).
-            Ok(route) => guarded(self.router.run(route, body.into_bytes(), Watch::detached()))
-                .await
-                .unwrap_or_else(|| {
-                    Answer::error(400, "bad_request", "streams aren't served in a browser")
-                }),
-        };
+        let answer = called(&self.router, &self.token, false, (method, target, body)).await;
         shown(&answer)
+    }
+}
+
+/// What the router answers a handle's call, made with its `token`; whether
+/// the handle is the `human`'s. The call says neither.
+async fn called(
+    router: &Router<BrowserTransport, BrowserTimer>,
+    token: &str,
+    human: bool,
+    (method, target, body): (String, String, String),
+) -> Answer {
+    let head = Head {
+        method,
+        target,
+        headers: vec![("authorization".to_owned(), format!("Bearer {token}"))],
+        length: body.len(),
+    };
+    let conn = Conn {
+        restricted: false,
+        peer: None,
+        human_allowed: human,
+        restricted_allowed: false,
+    };
+    match router.route(&head, &conn) {
+        Err(refused) => refused,
+        // Without an answer if the module ends meanwhile: nobody knows
+        // then, and the page says so (`js/supervisor.js`).
+        Ok(route) => guarded(router.run(route, body.into_bytes(), Watch::detached()))
+            .await
+            .unwrap_or_else(|| {
+                Answer::error(400, "bad_request", "streams aren't served in a browser")
+            }),
     }
 }
 
 /// Why no handle answers once the module has ended ([`crate::end`]).
 const ENDED: &str = "this node has ended: open it again in a new worker";
 
-/// Why the human's handle refuses.
-const CLOSED: &str = "not in the browser yet: compare short codes, approve and remove \
-                      with a native AgentConnect. Until then members stay not verified here";
+/// What the human's handle opens: a comparison of short codes, "same code"
+/// and "the codes differ" (method, path as in the route table). A route that
+/// isn't here is refused, a new one too. It looks at the route and not at
+/// the body: what a person may not do here needs a route of its own, never a
+/// new field in one of these.
+const COMPARISON: [(&str, &str); 7] = [
+    ("POST", "/v0/groups/{gid}/members/{identity}/sas"),
+    ("GET", "/v0/groups/{gid}/sas/runs/{run}"),
+    ("POST", "/v0/groups/{gid}/sas/runs/{run}/peer-started"),
+    ("POST", "/v0/groups/{gid}/sas/runs/{run}/labels"),
+    ("POST", "/v0/groups/{gid}/sas/runs/{run}/cancel"),
+    ("POST", "/v0/groups/{gid}/members/{identity}/verify"),
+    ("POST", "/v0/groups/{gid}/sas/mismatch"),
+];
 
-/// The human's handle. It refuses every call (see the module).
+/// Why the human's handle refuses the rest.
+const CLOSED: &str = "not in a browser: this handle only compares short codes. Approve, remove \
+                      and change settings with a native AgentConnect";
+
+/// The human's handle: it compares short codes, and refuses everything else
+/// ([`COMPARISON`]).
 #[cfg_attr(feature = "testing", wasm_bindgen)]
-#[derive(Debug)]
 pub struct HumanHandle {
-    _made: (),
+    node: Arc<Inner>,
+    router: Router<BrowserTransport, BrowserTimer>,
+    token: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for HumanHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HumanHandle")
+    }
 }
 
 #[cfg_attr(feature = "testing", wasm_bindgen)]
 impl HumanHandle {
-    /// Call `method` on `target` with `body`, as [`AgentHandle::call`]:
-    /// `403 human_only` for every one.
-    #[allow(clippy::unused_async, clippy::unused_self)] // as the agent's
-    #[allow(clippy::needless_pass_by_value, unused_variables)]
+    /// Call `method` on `target` with `body`, as [`AgentHandle::call`].
+    /// `GET /v0/events?after=` gives a comparison's events and no others, and
+    /// in `read_to` the next `after`.
+    /// Any route but these answers `403 human_only`.
     pub async fn call(&self, method: String, target: String, body: String) -> String {
-        shown(&Answer::error(403, "human_only", CLOSED))
+        shown(&self.answer(method, target, body).await)
+    }
+}
+
+impl HumanHandle {
+    async fn answer(&self, method: String, target: String, body: String) -> Answer {
+        let closed = || Answer::error(403, "human_only", CLOSED);
+        let Found::Route(entry, _, query) = routes::find(&method, &target) else {
+            return closed();
+        };
+        let named = (entry.method.as_str(), entry.path.as_str());
+        let events = named == ("GET", "/v0/events");
+        if !events && !COMPARISON.contains(&named) {
+            return closed();
+        }
+        if end::ended().is_some() {
+            return Answer::error(503, "not_running", ENDED);
+        }
+        if events {
+            return self.events(&query);
+        }
+        called(&self.router, &self.token, true, (method, target, body)).await
+    }
+
+    fn events(&self, query: &[(String, String)]) -> Answer {
+        // As the router lets a caller in.
+        let access = Access {
+            human: true,
+            restricted: false,
+        };
+        let peer = Peer {
+            restricted_socket: false,
+            human_allowed: true,
+            restricted_allowed: false,
+        };
+        let after = query.iter().find(|(k, _)| k == "after");
+        let token = Presented::new(self.token.to_string());
+        match self.node.admit(Some(&token), access, peer) {
+            Ok(Caller::Human(human)) => self
+                .node
+                .comparison_events(&human, after.map(|(_, v)| v.as_str()))
+                .map_or_else(Answer::from, |payload| Answer {
+                    status: 200,
+                    payload,
+                }),
+            Ok(_) => Answer::error(403, "human_only", CLOSED),
+            Err(refused) => refused.into(),
+        }
     }
 }

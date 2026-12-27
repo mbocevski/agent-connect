@@ -1,6 +1,7 @@
 //! How a host without the native parts opens a node (the browser's): on
 //! databases it opened itself ([`crate::vfs_data_dir`]), which are its to
-//! lock, with the agent's token alone.
+//! lock, with the agent's token and, if its application asks for the human's
+//! handle, one for that.
 
 use std::sync::Arc;
 
@@ -13,9 +14,10 @@ use crate::vfs_data_dir::VfsDataDir;
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Open the node on `databases`, its keys in `keys`. A caller that
-    /// presents `agent` is the agent; nobody is the human, so every route
-    /// reserved for the human refuses, and it creates no group
-    /// (ADR-011 §7).
+    /// presents `agent` is the agent, and one that presents `human` the
+    /// human: every route is open to that token, so its host decides what it
+    /// passes on. Without one nobody is the human. It creates no group either
+    /// way (ADR-011 §7).
     ///
     /// # Errors
     ///
@@ -30,7 +32,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         transport: Arc<T>,
         options: Options,
         databases: VfsDataDir,
-        agent: &Presented,
+        (agent, human): (&Presented, Option<&Presented>),
     ) -> Result<Self, NodeError> {
         // Refused, not ignored: each is a protection its user counts on.
         if config.isolation {
@@ -57,6 +59,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let instance = load_instance(keys.as_ref(), &identity, options.testing, clock.as_ref())?;
         let VfsDataDir { mls, daemon } = databases;
         let tokens = Tokens::agent_only(agent);
+        let tokens = match human {
+            Some(human) => tokens.with_human(human),
+            None => tokens,
+        };
         let may_own = false;
         #[cfg(feature = "testing")]
         let (tokens, may_own) = match &options.testing_human {

@@ -15,20 +15,27 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Open member `name` with `settings` and a test's human: on OPFS and
-/// IndexedDB, or `in_memory`, gone with its worker.
+/// Open member `name` with `settings`: on OPFS and IndexedDB, or `in_memory`,
+/// gone with its worker. `human` asks for the human's handle, and then there
+/// is no test's human: a node has one token for its human.
 #[wasm_bindgen(js_name = memberOpen)]
-pub async fn member_open(name: String, settings: String, in_memory: bool) -> Result<(), JsValue> {
+pub async fn member_open(
+    name: String,
+    settings: String,
+    in_memory: bool,
+    human: bool,
+) -> Result<(), JsValue> {
     let keys = BrowserKeyStore::open_in(&name, in_memory)
         .await
         .map_err(|e| HostError::Storage(crate::storage::backend(e)))?;
     let (member, files) = if in_memory {
-        let member = TestMember::open_on(keys, MEMORY_VFS, &Empty, &settings, false, true).await?;
+        let member =
+            TestMember::open_on(keys, MEMORY_VFS, &Empty, &settings, human, !human).await?;
         (member, None)
     } else {
         let opfs = OpfsStorage::install().await?;
         let member =
-            TestMember::open_on(keys, OPFS_VFS, &opfs.files, &settings, false, true).await?;
+            TestMember::open_on(keys, OPFS_VFS, &opfs.files, &settings, human, !human).await?;
         (member, Some(opfs))
     };
     MEMBER.set(Some((Rc::new(member), files)));
@@ -38,9 +45,29 @@ pub async fn member_open(name: String, settings: String, in_memory: bool) -> Res
 /// A call as the member's test human ([`TestMember::as_test_human`]).
 #[wasm_bindgen(js_name = memberCall)]
 pub async fn member_call(method: String, target: String, body: String) -> Result<String, JsError> {
-    let member = MEMBER.with_borrow(|m| m.as_ref().map(|(member, _)| Rc::clone(member)));
-    let member = member.ok_or_else(|| JsError::new("not open"))?;
-    member.as_test_human(method, target, body).await
+    member()?.as_test_human(method, target, body).await
+}
+
+/// A call through the agent's handle.
+#[wasm_bindgen(js_name = memberAgent)]
+pub async fn member_agent(method: String, target: String, body: String) -> Result<String, JsError> {
+    let member = member()?;
+    let agent = member
+        .agent
+        .as_ref()
+        .ok_or_else(|| JsError::new("no handle"))?;
+    Ok(agent.call(method, target, body).await)
+}
+
+/// A call through the human's handle, for the human's port only.
+#[wasm_bindgen(js_name = memberHuman)]
+pub async fn member_human(method: String, target: String, body: String) -> Result<String, JsError> {
+    let member = member()?;
+    let human = member
+        .human
+        .as_ref()
+        .ok_or_else(|| JsError::new("no handle"))?;
+    Ok(human.call(method, target, body).await)
 }
 
 fn member() -> Result<Rc<TestMember>, JsError> {
