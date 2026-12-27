@@ -1070,6 +1070,68 @@ fn what_found_no_room_before_a_welcome_comes_after_it() {
     r.has_all(&group, &sent, "in order");
 }
 
+/// Messages of groups the node has no record of take every place, or all the
+/// room, that a first join's early messages could be held in. Nothing is lost
+/// and the group isn't out of sync: they come again after the Welcome.
+#[test]
+fn others_messages_cost_a_first_join_nothing() {
+    for flood in ["groups", "bytes"] {
+        let mut r = Relayed::new();
+        let mut group = r.w.ann.client.create_group("Trip", "Plan").unwrap();
+        let welcome = r.joins(&mut group, "w-1", false);
+        let sender = r.w.ann.client.instance().mailbox_id();
+        let unknown = |n: usize, group: usize, ct: usize| {
+            json!({"t": "deliver", "env": {"v": 0, "kind": "application", "epoch": 1,
+                "msg_id": named_id(&format!("x-{n}")), "sender": sender,
+                "group_id": b64(&[u8::try_from(group).unwrap(); 16]), "ct": "A".repeat(ct)}})
+        };
+        if flood == "groups" {
+            for n in 0..crate::welcome::MAX_PARKED_GROUPS {
+                r.send(unknown(n, n, 4));
+            }
+        } else {
+            // Handled like the first, the others would take seconds.
+            let half = crate::relay::MAX_FRAME / 8 * 4 - 1024;
+            r.send(unknown(0, 1, half));
+            let of = b64(&[1; 16]);
+            let mut n = 1;
+            for ct in [half, 4096, 4] {
+                loop {
+                    let next = unknown(n, 1, ct);
+                    r.w.node.park(&of, &next["env"]);
+                    n += 1;
+                    if !r.w.node.is_held(&of, &next) {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                n < crate::welcome::MAX_PARKED_PER_GROUP,
+                "no room for bytes"
+            );
+        }
+        while r.deliver() {}
+        let early = [
+            r.w.message_in(&mut group, "m-1"),
+            r.w.commit_in(&mut group, "c-1"),
+            r.w.message_in(&mut group, "m-2"),
+        ];
+        let id = b64(group.group_id());
+        for frame in &early {
+            r.send(frame.clone());
+            while r.deliver() {}
+            assert!(!r.w.node.is_held(&id, frame), "{flood}: no room");
+        }
+        r.send(welcome);
+        let last = r.w.message_in(&mut group, "m-3");
+        r.send(last.clone());
+        // The others stay at the relay as long as they are held.
+        r.settle_for(120);
+        r.has_all(&group, &ids(&[&early[0], &early[2], &last]), flood);
+        assert_eq!(r.told("application_gap"), 0, "{flood}");
+    }
+}
+
 /// Messages are held for a join, then one more fails, then the Welcome comes.
 /// The held ones go first, also those that found no room and come again, and
 /// also if one of them fails when it is released.
