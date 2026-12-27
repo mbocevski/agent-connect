@@ -139,8 +139,9 @@ impl Returning {
     }
 
     /// The group's creator is the one on record, the Welcome is newer than
-    /// what was confirmed, in an epoch that a request can name, and `sender` was in the last confirmed epoch and
-    /// isn't one this instance tried to remove.
+    /// what was confirmed, in an epoch that a request can name, and `sender`
+    /// was in the last confirmed epoch and isn't one this instance tried to
+    /// remove.
     pub(super) fn check(&self, created_by: &str, epoch: u64, sender: &LeafInfo) -> Result<()> {
         if created_by != self.created_by {
             return Err(Error::RejoinMismatch("created_by"));
@@ -360,7 +361,7 @@ impl<S: Store> Client<S> {
     /// request goes by.
     fn resync_key_package(&self, now: u64) -> Result<KeyPackage> {
         let end = now.saturating_add(ENDS_AFTER);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let end = self.resync_ends.unwrap_or(end);
         let start = now.saturating_sub(STARTS_BEFORE);
         let lifetime = openmls::key_packages::Lifetime::init(start, end);

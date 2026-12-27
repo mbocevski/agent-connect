@@ -77,7 +77,7 @@ pub(crate) fn capabilities() -> Capabilities {
 }
 
 /// [`capabilities`] with `ac_resync`, which no release lists yet.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn capabilities_with_resync() -> Capabilities {
     let mut types = capabilities().extensions().to_vec();
     types.push(ExtensionType::Unknown(EXT_RESYNC));

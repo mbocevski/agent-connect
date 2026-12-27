@@ -87,7 +87,7 @@ pub struct Client<S: Store> {
     capabilities: Capabilities,
     /// When the KeyPackage of a request to come back ends, instead of by the
     /// clock: OpenMLS checks it against the machine's as it is added.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     resync_ends: Option<u64>,
 }
 
@@ -431,7 +431,7 @@ impl<S: Store> Client<S> {
             keeps_leaf_keys: false,
             keeps_epoch_keys: false,
             capabilities: capabilities(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             resync_ends: None,
         })
     }
@@ -445,15 +445,18 @@ impl<S: Store> Client<S> {
     }
 
     /// Requests to come back from now on have a KeyPackage that ends then.
-    /// **Tests only.**
-    #[cfg(test)]
-    pub(crate) fn end_resync_at_for_testing(&mut self, end: u64) {
+    /// **Tests only**: only with the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn end_resync_at_for_testing(&mut self, end: u64) {
         self.resync_ends = Some(end);
     }
 
-    /// From now on this instance's leaves list `ac_resync` too. **Tests only.**
-    #[cfg(test)]
-    pub(crate) fn list_resync_for_testing(&mut self) {
+    /// From now on this instance's leaves list `ac_resync` too.
+    /// **Tests only**: only with the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn list_resync_for_testing(&mut self) {
         self.capabilities = crate::mls::capabilities_with_resync();
     }
 
@@ -473,15 +476,19 @@ impl<S: Store> Client<S> {
             .build()
     }
 
-    /// Switches the keeping of old leaf keys. **Tests only.**
-    #[cfg(test)]
-    pub(crate) fn keep_leaf_keys_for_testing(&mut self, on: bool) {
+    /// Switches the keeping of old leaf keys.
+    /// **Tests only**: only with the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn keep_leaf_keys_for_testing(&mut self, on: bool) {
         self.keeps_leaf_keys = on;
     }
 
-    /// Switches the keeping of each epoch's re-sync key. **Tests only.**
-    #[cfg(test)]
-    pub(crate) fn keep_epoch_keys_for_testing(&mut self, on: bool) {
+    /// Switches the keeping of each epoch's re-sync key.
+    /// **Tests only**: only with the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn keep_epoch_keys_for_testing(&mut self, on: bool) {
         self.keeps_epoch_keys = on;
     }
 
