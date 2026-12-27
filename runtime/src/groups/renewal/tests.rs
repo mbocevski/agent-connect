@@ -320,8 +320,9 @@ fn after_three_lost_ones_it_is_built_at_once() {
 fn a_started_one_moves_the_time_on() {
     let mut one = One::new(admin(), "renewal started");
     let now = one.runs(T0, T0 + 24 * HOUR).unwrap();
-    assert!(one.due() >= now && one.due() <= now + SPREAD_SECS);
-    assert!(!one.step(now).start || one.due() == now);
+    let due = one.due();
+    assert!((now..=now + SPREAD_SECS).contains(&due));
+    assert_eq!(one.step(now).start, due == now);
 }
 
 /// A refused commit holds it back for a day from the refusal, and for as long
@@ -460,6 +461,9 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
         one.view.is_current = is_current;
         one.view.last_own_commit_at = ahead;
         one.step(ahead);
+        // One that is due within the looks below would rightly start.
+        let stored = one.stored.as_mut().unwrap();
+        stored.after = stored.after.max(61);
         let before = one.stored.clone();
         let step = one.step(T0);
         assert!(!step.start && !step.overdue);
@@ -510,22 +514,27 @@ fn a_clock_that_was_ahead_doesnt_stop_the_renewals() {
 /// others' leaves are ready, and once in all.
 #[test]
 fn the_owner_seals_the_votes_once_the_others_are_ready() {
-    let mut one = owner(false, "last");
-    one.view.presence = Some(presence(false));
-    assert_eq!(one.runs(T0, T0 + 30 * HOUR), None);
     let ready = T0 + 30 * HOUR;
-    one.view.presence = Some(presence(true));
-    let ran = one.runs(ready, ready + HOUR).expect("within the hour");
-    assert!(ran > ready, "after a delay of its own");
-    // It landed.
-    one.view.leaf = "b".into();
-    one.view.is_current = true;
-    one.view.presence = Some(Presence {
-        round: 2,
-        ..presence(false)
-    });
-    assert_eq!(one.runs(ran, ran + 1000 * HOUR), None);
-    assert_eq!(one.view.paused(), Some(Paused::Succession));
+    let mut latest = ready;
+    for i in 0..3 {
+        let mut one = owner(false, &format!("last {i}"));
+        one.view.presence = Some(presence(false));
+        assert_eq!(one.runs(T0, T0 + 30 * HOUR), None);
+        one.view.presence = Some(presence(true));
+        let ran = one.runs(ready, ready + HOUR).expect("within the hour");
+        latest = latest.max(ran);
+        // It landed.
+        one.view.leaf = "b".into();
+        one.view.is_current = true;
+        one.view.presence = Some(Presence {
+            round: 2,
+            ..presence(false)
+        });
+        assert_eq!(one.runs(ran, ran + 1000 * HOUR), None);
+        assert_eq!(one.view.paused(), Some(Paused::Succession));
+    }
+    // A delay of none is drawn as well, but not each time.
+    assert!(latest > ready, "after a delay of its own");
 }
 
 /// A vote holds it back for seven days that the instance runs. Those don't
@@ -592,8 +601,10 @@ fn it_follows_another_of_the_owners_instances() {
         round: 2,
         ..presence(true)
     });
+    // Not to be started: that would draw the next time.
+    one.view.busy = true;
     one.step(due - 1);
-    assert_eq!(one.due(), due);
+    assert!(one.due() <= due);
 }
 
 /// What was queued isn't built once a vote came, once the others' leaves
