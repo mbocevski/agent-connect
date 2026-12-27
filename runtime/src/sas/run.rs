@@ -2198,7 +2198,8 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
 
 /// [`step`], and when to run it next: also every minute while a
 /// comparison is under way or its code can still be answered, as only a look at
-/// the clock finds that it was put back.
+/// the clock finds that it was put back. A code whose time is over stays so,
+/// whatever the clock says later.
 ///
 /// # Errors
 ///
@@ -2206,6 +2207,9 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
 pub fn step_in_time(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     let due = step(h, runs)?;
     let now = h.now();
+    for run in &mut runs.all {
+        run.same_closed |= run.shown_at.is_some_and(|at| now - at > SAME_WINDOW_SECS);
+    }
     let timed = |run: &Run| run.under_way() || answerable(run, now);
     let look = runs.all.iter().any(timed).then_some(now + CLOCK_LOOK_SECS);
     Ok(due.into_iter().chain(look).min())

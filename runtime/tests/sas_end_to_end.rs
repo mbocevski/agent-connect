@@ -2027,12 +2027,14 @@ fn a_clock_put_back_leaves_a_code_no_longer_to_answer() {
     assert_eq!(step(&mut a), Some(now + ENDED_KEEP_SECS));
 }
 
-/// The code is on the screen when the clock is put back, and nothing but the
-/// steps that are due looks at it: they notice within a minute.
+/// The clock is put back `before` seconds after a code came on the screen, and
+/// nothing but the steps that are due looks at it. They notice within a minute,
+/// and a code whose time is over stays so.
 #[test]
 fn a_clock_put_back_under_a_shown_code_is_noticed_within_a_minute() {
-    for back in [0, 3600] {
-        for (after, accepted) in [(599, true), (661, false), (2_300, false)] {
+    for (before, back) in [(0, 0), (0, 3600), (661, 3600), (1_181, 16_339)] {
+        for (after, in_time) in [(1, true), (599, true), (661, false), (2_300, false)] {
+            let accepted = in_time && before == 0;
             let (a, b, clock) = pair_of_sides();
             let (_dir, store) = open();
             let (digest, token) = human_token();
@@ -2047,19 +2049,27 @@ fn a_clock_put_back_under_a_shown_code_is_noticed_within_a_minute() {
                 (due.unwrap() - now).unsigned_abs()
             };
             let mut wait = step(&mut a);
+            let mut pass = |a: &mut Side, mut left: u64| {
+                while wait <= left {
+                    clock.advance(Duration::from_secs(wait));
+                    left -= wait;
+                    wait = step(a);
+                }
+                clock.advance(Duration::from_secs(left));
+                wait -= left;
+            };
+            pass(&mut a, before);
             let back = Duration::from_secs(back);
             clock.set(clock.now().checked_sub(back).unwrap());
-            let mut left: u64 = after;
-            while wait <= left {
-                clock.advance(Duration::from_secs(wait));
-                left -= wait;
-                wait = step(&mut a);
-            }
-            clock.advance(Duration::from_secs(left));
+            pass(&mut a, after);
             let got = on_runs(&store, &mut a, |h, runs| {
                 run::confirm(&human, h, runs, &group_id, run_id, &b_id)
             });
-            assert_eq!(got.is_ok(), accepted, "{back:?} back, {after} s: {got:?}");
+            assert_eq!(
+                got.is_ok(),
+                accepted,
+                "{back:?} back at {before} s, {after} s: {got:?}"
+            );
         }
     }
 }
