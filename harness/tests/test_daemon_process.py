@@ -385,24 +385,25 @@ async def _damage_one_group(
     """Damages, on the disk, a page of the core's database that the second of
     ``groups`` can't send without, and leaves ``me`` running on it: which page,
     and its bytes. The first group sends and receives without it: a write can
-    need a page close to its own, as SQLite moves rows between them.
+    need a page close to its own, as SQLite moves rows between them. Nor is it a
+    page that only the second group's timer needs: its messages go out then.
     ``heard`` is what the agents of ``me`` and ``peer`` were told. ``me`` isn't
     running before."""
     mine, theirs = heard
     mls = me.config.parent / "data" / "mls.sqlite3"
     good, bad = groups
     for page in pages:
+        bad_text = f"bad-{page}."
         lost = _write(mls, page * PAGE + 100, LOST)
         await me.start()
-        await _say(me, bad, f"bad-{page}.")
+        await _say(me, bad, bad_text)
         await _say(me, good, f"good-{page}.")
         for _ in range(int(2 / POLL)):
             named = (await me.call("GET", "/v0/status")).get("databases_unusable")
             if named and theirs.times(f"good-{page}."):
-                assert theirs.times(f"bad-{page}.") == 0
                 await _say(peer, good, f"back-{page}.")
-                if await _soon(lambda text=f"back-{page}.": mine.times(text) > 0):
-                    assert theirs.times(f"bad-{page}.") == 0
+                back = await _soon(lambda text=f"back-{page}.": mine.times(text) > 0)
+                if back and theirs.times(bad_text) == 0:
                     return page, lost
                 break
             await asyncio.sleep(POLL)
