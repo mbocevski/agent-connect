@@ -507,7 +507,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             return Ok(()); // they tell their failure and their success themselves
         }
         let cause = format!("outbox/{seq}");
-        let failed = crate::emit::caused_id(Some(&group.group_id), "commit_failed", &cause);
+        let failed = super::outbox::commit_failed_id(Some(&group.group_id), seq);
         let data = Json::Object(vec![
             ("intent".into(), kind.into()),
             ("commit_failed_event_id".into(), failed.as_str().into()),
@@ -515,8 +515,12 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         let gid = Some(group.group_id.as_str());
         self.node
             .transact(None, |t| {
-                // The key update a message begins with fails silently.
-                if !t.stored(|tx| events::recorded(tx, &failed))? {
+                // Some fail silently, as the key update a message begins with.
+                // A row from before the mark has only its event to go by.
+                let told = |tx: &mut dyn Tx| {
+                    Ok(outbox::was_told(tx, seq)? || events::recorded(tx, &failed)?)
+                };
+                if !t.stored(told)? {
                     return Ok(());
                 }
                 t.emit(gid, "change_landed", Some(&cause), &data)
@@ -2363,6 +2367,40 @@ mod tests {
         assert_eq!(ran, Ok(Ran::Done));
         let told = query(&node, "SELECT 1 FROM events WHERE type = 'change_landed'");
         assert_eq!(told, Vec::<Vec<SqlValue>>::new());
+    }
+
+    /// The failure is corrected however late the commit lands: also once the
+    /// event that told of it has expired.
+    #[tokio::test]
+    async fn a_late_landing_corrects_a_failure_whose_event_has_expired() {
+        use super::super::outbox::tests::step;
+        let (_dir, node, group, mut peer) = connected().await;
+        let other = super::super::group_timer::tests::core_peer(&node, &group);
+        queue_read(&node);
+        let remove = json!({"type": "remove", "identity": other}).to_string();
+        let seq = queue_commit(&node, &group, &remove);
+        let relay = async {
+            let frame = next(&mut peer).await;
+            say(&peer, &refused("bad_request")(&frame));
+            frame["env"].clone()
+        };
+        let ((), env) = tokio::join!(step(&node), relay);
+        assert_eq!(text_state(&node, seq), "refused");
+        let id = crate::emit::caused_id(Some(&group), "commit_failed", &format!("outbox/{seq}"));
+        let told = "SELECT event_id FROM events WHERE type = 'commit_failed'";
+        assert_eq!(query(&node, told), [[SqlValue::Text(id.clone())]]);
+        write(&node, "DELETE FROM events");
+
+        own_copy(&node, &group, &env).await;
+        step(&node).await;
+        assert_eq!(text_state(&node, seq), "done");
+        let landed = "SELECT json_extract(data, '$.intent'), \
+             json_extract(data, '$.commit_failed_event_id') \
+             FROM events WHERE type = 'change_landed'";
+        assert_eq!(
+            query(&node, landed),
+            [[SqlValue::Text("remove".into()), SqlValue::Text(id)]]
+        );
     }
 
     /// A change that landed after its failure is told once, by the failure it
