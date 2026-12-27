@@ -351,7 +351,8 @@ fn a_browser_is_told_nothing_of_disks_and_directories() {
             trouble,
         };
         let help = unusable.help(Place::Browser);
-        let said = format!("{}. {help}", unusable.problem(Place::Browser)).to_lowercase();
+        let over = Over::help(trouble, Place::Browser);
+        let said = format!("{}. {help} {over}", unusable.problem(Place::Browser)).to_lowercase();
         for word in [
             "disk",
             "director",
@@ -374,5 +375,12 @@ fn a_browser_is_told_nothing_of_disks_and_directories() {
             "{trouble:?}"
         );
         assert_ne!(help, unusable.help(Place::Native));
+        // Once it is over, a tip to make room is the one that leads there.
+        assert!(over.starts_with("It works again"));
+        assert_eq!(
+            over.contains("Don't clear this site's data"),
+            matches!(trouble, Trouble::Full | Trouble::Io),
+            "{trouble:?}"
+        );
     }
 }

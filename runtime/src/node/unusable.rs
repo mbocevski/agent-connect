@@ -182,11 +182,18 @@ impl Over {
     }
 
     /// What to do about `trouble` now.
-    fn help(trouble: Trouble) -> &'static str {
-        match trouble {
-            Trouble::Full => "It works again. See that the disk doesn't fill up once more.",
-            Trouble::Io | Trouble::Damaged => {
+    fn help(trouble: Trouble, place: Place) -> &'static str {
+        match (place, trouble) {
+            (Place::Native, Trouble::Full) => {
+                "It works again. See that the disk doesn't fill up once more."
+            }
+            (Place::Native, Trouble::Io | Trouble::Damaged) => {
                 "It works again. Check the disk, so that it doesn't come back."
+            }
+            (Place::Browser, Trouble::Full | Trouble::Io) => {
+                "It works again. If the device is nearly full, free some space elsewhere on it. \
+                 Don't clear this site's data: that deletes your identity and groups on this \
+                 device for good."
             }
             _ => "It works again: there is nothing to do now.",
         }
@@ -318,7 +325,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let mut data = unusable.fields();
             data.push(("failures".into(), Json::Number(failures.into())));
             if let Some(over) = over {
-                let help = Json::String(Over::help(unusable.trouble).into());
+                let help = Json::String(Over::help(unusable.trouble, HERE).into());
                 if let Some((_, said)) = data.iter_mut().find(|(k, _)| k == "help") {
                     *said = help;
                 }
