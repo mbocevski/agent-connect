@@ -567,9 +567,9 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         self.stored(|tx| outbox::asked_change(tx, group_id))
     }
 
-    fn renewal_held(&self, group_id: &str) -> Result<bool, Stop> {
+    fn renewal_held(&self, group_id: &str, renews: Option<&str>) -> Result<bool, Stop> {
         self.node
-            .transact(None, |t| super::renewal::held(t, group_id))
+            .transact(None, |t| super::renewal::held(t, group_id, renews))
             .map_err(stop_of)
     }
 
