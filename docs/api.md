@@ -476,7 +476,8 @@ Response:
   },
   "leaving": {
     "since": int,
-    "blocked": bool
+    "blocked": bool,
+    "seconds_left": int | null
   } | null,
   "mismatch_leave": {
     "state": str,

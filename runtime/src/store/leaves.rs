@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{kv, text};
-use crate::platform::{StorageError, Tx};
+use super::kv;
+use crate::platform::{SqlValue, StorageError, Tx};
 
 /// The `kv` key of what is counted; there is none while no group is left.
 const COUNTED: &str = "leaves-ran";
@@ -50,8 +50,8 @@ fn save(tx: &mut dyn Tx, counted: &Counted) -> Result<(), StorageError> {
 
 /// Count the `ran` seconds that the runtime has been running since the last
 /// pass for each leave under way. What was counted goes with its leave. One whose
-/// beginning isn't text (a damaged database) is left out, so that it holds up no
-/// other count.
+/// beginning isn't text, or isn't UTF-8 (a damaged database), is left out, so
+/// that it holds up no other count.
 ///
 /// # Errors
 ///
@@ -60,13 +60,15 @@ pub fn pass(tx: &mut dyn Tx, ran: i64) -> Result<(), StorageError> {
     let before = load(tx)?;
     let mut counted = Counted::new();
     for r in tx.query(
-        "SELECT substr(l.key, 9), s.value FROM kv l \
+        "SELECT CAST(substr(l.key, 9) AS BLOB), CAST(s.value AS BLOB) FROM kv l \
          JOIN kv s ON s.key = 'leaving_since/' || substr(l.key, 9) \
          WHERE l.key LIKE 'leaving/%' AND l.value = '1' AND s.value <> '' \
          AND typeof(l.key) = 'text' AND typeof(s.value) = 'text'",
         &[],
     )? {
-        let (group_id, since) = (text(&r[0], "kv.leaving")?, text(&r[1], "kv.leaving_since")?);
+        let (Some(group_id), Some(since)) = (utf8(&r[0]), utf8(&r[1])) else {
+            continue;
+        };
         let so_far = before.get(&group_id).filter(|l| l.since == since);
         let ran = so_far.map_or(0, |l| l.ran.saturating_add(ran.max(0)));
         counted.insert(group_id, Leave { since, ran });
@@ -75,6 +77,14 @@ pub fn pass(tx: &mut dyn Tx, ran: i64) -> Result<(), StorageError> {
         return Ok(());
     }
     save(tx, &counted)
+}
+
+/// The text in the bytes `v`, if it is any.
+fn utf8(v: &SqlValue) -> Option<String> {
+    match v {
+        SqlValue::Blob(b) => String::from_utf8(b.clone()).ok(),
+        _ => None,
+    }
 }
 
 /// How many seconds are counted for the leave of `group_id` that began at

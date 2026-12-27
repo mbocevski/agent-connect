@@ -715,8 +715,10 @@ running counts, so a clock that jumps ahead ends no leave early. On a computer
 that is on for 8 hours a day, the 7 days take three weeks. Any other member that
 is online, and isn't leaving itself, completes the leave sooner. If your daemon only
 ever runs for a short time, say a minute a day, and no other member comes
-online, the leave in practice never ends: it stays in `groups show` as `Leaving`. The other members still list its
-leaf until one of them removes it.
+online, the leave in practice never ends. `agentconnect groups show` says how much
+longer the daemon has to run (`leaving.seconds_left` in the API, as last counted:
+about every hour, and when the daemon starts or stops). The other members still
+list its leaf until one of them removes it.
 
 However a group ends, if its state can't be deleted at once (a full disk, for
 example), the Rust node logs `group_delete_failed` and tries again after a

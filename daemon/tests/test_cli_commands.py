@@ -464,6 +464,31 @@ def test_groups_show_json_hint_only_while_unverified(fake: Fake) -> None:
     assert fake.json("groups", "show", GID)[1]["hint"] is None
 
 
+@pytest.mark.parametrize(
+    ("seconds", "said"),
+    [
+        (604_800, "7 days"),
+        (604_799, "7 days"),
+        (90_001, "1 day 2 hours"),
+        (86_400, "1 day"),
+        (86_399, "1 day"),
+        (3_661, "1 hour 2 minutes"),
+        (60, "1 minute"),
+        (0, "1 minute"),
+    ],
+)
+def test_groups_show_says_what_is_left_of_a_leave(fake: Fake, seconds: int, said: str) -> None:
+    info = group_info()
+    info["leaving"] = {"since": 1_700_000_000, "blocked": False, "seconds_left": seconds}
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    out = fake.run("groups", "show", GID).stdout
+    assert f"daemon has run for {said} more." in out
+    assert "hand ownership over" not in out
+    _, view = fake.json("groups", "show", GID)
+    assert conforms(view, SCHEMAS["groups show"])
+    assert view["leaving"]["seconds_left"] == seconds
+
+
 def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
     out = fake.run("groups", "show", GID).stdout
     assert f"instance {'0' * 16}  leaf 0  since epoch 0  (this one)" in out
@@ -472,14 +497,14 @@ def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
     assert "Floor     free, moderator none" in out
     assert "Leaving" not in out
     info = group_info()
-    info["leaving"] = {"since": 1_700_000_000, "blocked": True}
+    info["leaving"] = {"since": 1_700_000_000, "blocked": True, "seconds_left": None}
     fake.routes[f"GET /v0/groups/{GID}"] = info
     out = fake.run("groups", "show", GID).stdout
     assert "Leaving   since 2023-11-14 22:13 UTC" in out
     assert "hand ownership over" in out
     _, view = fake.json("groups", "show", GID)
     assert conforms(view, SCHEMAS["groups show"])
-    assert view["leaving"] == {"since": 1_700_000_000, "blocked": True}
+    assert view["leaving"] == {"since": 1_700_000_000, "blocked": True, "seconds_left": None}
     assert view["members"][0]["instances"] == [
         {
             "instance_id": "0" * 16,

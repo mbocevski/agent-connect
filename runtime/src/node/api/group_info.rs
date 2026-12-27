@@ -24,7 +24,7 @@ use crate::floor::register;
 use crate::freshness;
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
-use crate::store::{groups, kv, members, membership};
+use crate::store::{groups, kv, leaves, members, membership};
 use crate::trust::identity_fingerprint;
 use agentconnect_core::group::MemberInfo;
 use std::time::Duration;
@@ -186,14 +186,18 @@ fn since_verified(member: &crate::store::MemberRow, instances: &[Json]) -> Resul
     Ok(Json::Array(newer.into_iter().map(Json::String).collect()))
 }
 
-/// `{since, blocked}` while this instance is leaving the group
-/// (`leave_state`), else `null`.
-fn leave_state(tx: &dyn Tx, group_id: &str) -> Result<Json, Stop> {
+/// `{since, blocked, seconds_left}` while this instance is leaving the group
+/// (`leave_state`), else `null`. `seconds_left` is what the leave's `timeout`
+/// has left of running time, as last counted. It is `null` while the leave is
+/// blocked, as the time begins again then, and without a timeout, as for an
+/// instance of the owner.
+fn leave_state(tx: &dyn Tx, group_id: &str, timeout: Option<i64>) -> Result<Json, Stop> {
     let kv = |key: String| kv::get(tx, &key).map_err(stored);
     if kv(format!("leaving/{group_id}"))?.as_deref() != Some("1") {
         return Ok(Json::Null);
     }
     let since = kv(format!("leaving_since/{group_id}"))?.unwrap_or_default();
+    let ran = leaves::ran(tx, group_id, &since).map_err(stored)?;
     let since: i64 = if since.is_empty() {
         0
     } else {
@@ -202,10 +206,17 @@ fn leave_state(tx: &dyn Tx, group_id: &str) -> Result<Json, Stop> {
             .parse()
             .map_err(|_| corrupt("kv.leaving_since"))?
     };
-    let blocked = kv(format!("leave_blocked/{group_id}"))?.unwrap_or_default();
+    let blocked = !kv(format!("leave_blocked/{group_id}"))?
+        .unwrap_or_default()
+        .is_empty();
+    let left = match timeout {
+        Some(timeout) if !blocked => Json::Number(timeout.saturating_sub(ran).max(0).into()),
+        _ => Json::Null,
+    };
     Ok(Json::Object(vec![
         ("since".into(), Json::Number(since.into())),
-        ("blocked".into(), Json::Bool(!blocked.is_empty())),
+        ("blocked".into(), Json::Bool(blocked)),
+        ("seconds_left".into(), left),
     ]))
 }
 
@@ -443,7 +454,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .is_some();
         let me = self.me();
         let trust = trust_state(&**tx, group_id, &me).map_err(stored)?;
-        let leaving = leave_state(&**tx, group_id)?;
+        // As the timeout itself has it (`groups::leave_timeout`).
+        let mine = matches!(policy.get("owner"), Some(Json::String(o)) if *o == me);
+        let timeout = (!mine).then_some(t.node.leave_timeout_secs);
+        let leaving = leave_state(&**tx, group_id, timeout)?;
         let mismatch_leave = crate::node::mismatch_leave::view(&**tx, group_id).map_err(stored)?;
         let summary = policy_summary(&policy);
         let listed = member_views(&**tx, group_id, &me, &self.mailbox())?;
@@ -623,11 +637,50 @@ mod tests {
             &node,
             &format!("INSERT INTO kv (key, value) VALUES ('leaving/{group}', '1')"),
         );
-        let state = read(&node, |tx| leave_state(tx, &group)).ok().unwrap();
+        let state = read(&node, |tx| leave_state(tx, &group, Some(100)))
+            .ok()
+            .unwrap();
         assert_eq!(
             Value::from(&state),
-            serde_json::json!({"since": 0, "blocked": false})
+            serde_json::json!({"since": 0, "blocked": false, "seconds_left": 100})
         );
+    }
+
+    /// What is left of a leave goes by the running time that was counted for
+    /// this very leave, never below 0; a blocked one has none.
+    #[tokio::test]
+    async fn a_leave_shows_what_its_timeout_has_left() {
+        let (_dir, node, group) = node();
+        exec(
+            &node,
+            &format!(
+                "INSERT INTO kv (key, value) VALUES \
+                 ('leaving/{group}', '1'), ('leaving_since/{group}', '7')"
+            ),
+        );
+        let left = |timeout| {
+            let state = read(&node, |tx| leave_state(tx, &group, Some(timeout)));
+            Value::from(&state.ok().unwrap())["seconds_left"].clone()
+        };
+        let ran = |since: &str, secs| {
+            node.stored(|tx| {
+                leaves::set_for_test(tx, &group, since, secs);
+                Ok(())
+            })
+            .unwrap();
+        };
+        ran("7", 30);
+        assert_eq!(
+            (left(100), left(30), left(29)),
+            (70.into(), 0.into(), 0.into())
+        );
+        ran("6", 30);
+        assert_eq!(left(100), 100, "counted for an earlier leave");
+        exec(
+            &node,
+            &format!("INSERT INTO kv (key, value) VALUES ('leave_blocked/{group}', '1')"),
+        );
+        assert_eq!(left(100), Value::Null);
     }
 
     /// A group the agent's knock was approved into, with no listed peer
@@ -715,7 +768,7 @@ mod tests {
             let me = node.me();
             let failed = read(&node, |tx| {
                 stored_policy_and_origin(tx, &group)?;
-                leave_state(tx, &group)?;
+                leave_state(tx, &group, None)?;
                 listed_peer(tx, &group)?;
                 member_views(tx, &group, &me, "")
             });
@@ -872,6 +925,27 @@ mod tests {
             }
         }
         (dir, node, timer, group)
+    }
+
+    /// A leave never times out for an instance of the owner, so the view gives
+    /// none a time; anyone else's has the whole timeout at first.
+    #[tokio::test]
+    async fn a_leave_of_the_owners_shows_no_time_left() {
+        let (_dir, node, _timer, group) = with_a_pending_leave();
+        let run = |sql: &str| node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+        run(&format!(
+            "INSERT INTO kv (key, value) VALUES \
+                 ('leaving/{group}', '1'), ('leaving_since/{group}', '7')"
+        ));
+        let left = async || {
+            let info = node.group_info(&Caller::Agent, &group).await.unwrap();
+            Value::from(&info)["leaving"].clone()
+        };
+        let leaving =
+            |left: Value| serde_json::json!({"since": 7, "blocked": false, "seconds_left": left});
+        assert_eq!(left().await, leaving(Value::Null));
+        run("UPDATE groups SET policy = json_set(policy, '$.owner', 'ac:v0:other')");
+        assert_eq!(left().await, leaving(node.leave_timeout_secs.into()));
     }
 
     /// A member's leave that isn't committed yet shows in the view, by its

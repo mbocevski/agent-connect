@@ -121,7 +121,10 @@
       "leaving": {
         "$opt": {
           "since": "int",
-          "blocked": "bool"
+          "blocked": "bool",
+          "seconds_left": {
+            "$opt": "int"
+          }
         }
       },
       "mismatch_leave": {

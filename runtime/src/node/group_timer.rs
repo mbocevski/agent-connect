@@ -894,7 +894,10 @@ pub(super) mod tests {
         }
         // A beginning that can't be read isn't counted, and holds up no count.
         let spoilt = "INSERT OR REPLACE INTO kv (key, value) \
-                      VALUES ('leaving/g2', '1'), ('leaving_since/g2', x'ff')";
+                      VALUES ('leaving/g2', '1'), ('leaving_since/g2', x'ff'), \
+                      ('leaving/g3', '1'), ('leaving_since/g3', CAST(x'ff' AS TEXT)), \
+                      (CAST(x'6c656176696e672fff' AS TEXT), '1'), \
+                      (CAST(x'6c656176696e675f73696e63652fff' AS TEXT), '7')";
         node.stored(|tx| tx.execute(spoilt, &[])).unwrap();
         node.timer.advance(Duration::from_secs(60));
         node.count_running();

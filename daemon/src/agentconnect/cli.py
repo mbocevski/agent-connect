@@ -2045,6 +2045,19 @@ def _echo_unsealed_succession(view: dict[str, Any]) -> None:
     typer.echo("  This ends once each is upgraded and has renewed its key (docs/groups.md).")
 
 
+def _running(seconds: int) -> str:
+    """A length of running time in words, to the hour, or to the minute if it is
+    less than a day; rounded up."""
+    minutes = max(1, -(-seconds // 60))
+    if minutes < 24 * 60:
+        hours, rest = divmod(minutes, 60)
+        parts = [(hours, "hour"), (rest, "minute")]
+    else:
+        days, rest = divmod(-(-minutes // 60), 24)
+        parts = [(days, "day"), (rest, "hour")]
+    return " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n)
+
+
 def _echo_own_leave(view: dict[str, Any]) -> None:
     """This instance's own leave: an ordinary one, or after a mismatch."""
     if view["leaving"] is not None:
@@ -2053,6 +2066,11 @@ def _echo_own_leave(view: dict[str, Any]) -> None:
             typer.echo("  This is the owner's last instance: hand ownership over to another")
             typer.echo("  member first (`agentconnect group transfer`), and the leave goes on.")
             typer.echo("  Your agent gets and sends nothing new in the group meanwhile.")
+        elif (left := view["leaving"].get("seconds_left")) is not None:
+            typer.echo(
+                "  Another member has to complete it. If nobody does, it ends here once this"
+            )
+            typer.echo(f"  daemon has run for {_running(left)} more.")
     if view["mismatch_leave"] is not None:
         typer.echo(f"Mismatch  {_mismatch_leave(view['mismatch_leave'])}")
 
