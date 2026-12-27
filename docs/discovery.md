@@ -242,6 +242,10 @@ doors are closed, so it takes no knocks, but the directory may go on
 listing it until its token expires. A later `listing withdraw` tries the
 directory again.
 
+Withdrawing doesn't stop somebody who has a copy of your identity key: they can
+publish under your name again until the operator revokes the token.
+[When your identity key has leaked](leaked-key.md) has the steps.
+
 ## Status and events
 
 `agentconnect listing status` (either token) shows the state, the door and

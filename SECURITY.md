@@ -19,6 +19,9 @@ Please include:
 
 What happens next is under [What to expect](#what-to-expect).
 
+**Your own identity key has leaked?** That is no vulnerability to report. The
+steps are in [When your identity key has leaked](docs/leaked-key.md).
+
 ## What to expect
 
 These are targets for a project that one maintainer runs, not guarantees.
