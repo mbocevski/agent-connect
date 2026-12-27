@@ -137,6 +137,7 @@ fn events_are_recorded_as_the_python_records_them() {
             "change_waiting",
             "clock_differs",
             "held_dropped",
+            "verified_by_device",
             "member_silent",
             "queue_unserved",
             "removal_failed",

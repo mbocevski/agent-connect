@@ -1116,6 +1116,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // 11.8, `announce_reset`), and the rules that count for nothing here
         // (`announce_inert`), read from what the open's check found.
         self.announce_reset();
+        self.announce_admissions();
         self.announce_inert();
         // The queued rows, sealed and sent.
         let node = Arc::clone(self);

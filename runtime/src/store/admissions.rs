@@ -224,7 +224,8 @@ pub fn follow(tx: &mut dyn Tx, group_id: &str, mailbox: &str) -> Result<(), Stor
 
 /// Where the update leaves what it did in a group, for the human's notice: a
 /// JSON object of its once verified members, each with the instances that are
-/// `confirmed` and those that are `unconfirmed`.
+/// `confirmed` and those that are `unconfirmed`. Empty for a group whose
+/// members can't be read, in which nobody is confirmed any more.
 pub const NOTICE: &str = "notice/admissions";
 /// Set by the update until this instance's own identity is confirmed
 /// ([`confirm_own`]).
@@ -244,10 +245,14 @@ pub fn from_identities(tx: &mut dyn Tx) -> Result<(), StorageError> {
         let group_id = text(&r[0], "members.group_id")?;
         match super::savepoint(tx, |tx| from_identities_in(tx, &group_id)) {
             Err(StorageError::Corrupt(_)) => {
-                tx.execute(
-                    "UPDATE members SET verified = 0 WHERE group_id = ?",
+                let reset = tx.execute(
+                    "UPDATE members SET verified = 0 WHERE group_id = ? AND verified = 1",
                     &[t(&group_id)],
                 )?;
+                if reset.changes > 0 {
+                    // Nobody keeps the mark, and nobody can be named.
+                    kv::set(tx, &format!("{NOTICE}/{group_id}"), "{}")?;
+                }
             }
             done => done?,
         }
@@ -292,6 +297,40 @@ fn from_identities_in(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageErro
         kv::set(tx, &format!("{NOTICE}/{group_id}"), &told)?;
     }
     Ok(())
+}
+
+/// The groups whose notice ([`NOTICE`]) the human hasn't seen, with it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`], or a notice that can't be read.
+pub fn notices(tx: &dyn Tx) -> Result<Vec<(String, Value)>, StorageError> {
+    let prefix = format!("{NOTICE}/");
+    let rows = tx.query(
+        "SELECT key, value FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key",
+        &[
+            SqlValue::Integer(i64::try_from(prefix.len()).unwrap_or(i64::MAX)),
+            t(&prefix),
+        ],
+    )?;
+    rows.iter()
+        .map(|r| {
+            let told = serde_json::from_str(&text(&r[1], "kv.value")?);
+            Ok((
+                text(&r[0], "kv.key")?[prefix.len()..].to_owned(),
+                told.map_err(|_| bad("the update's notice"))?,
+            ))
+        })
+        .collect()
+}
+
+/// Ends the notice of `group_id`, once the human was told.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn noticed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    kv::delete(tx, &format!("{NOTICE}/{group_id}"))
 }
 
 /// The part of the update that needs this instance's identity, `me`: its

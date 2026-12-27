@@ -506,10 +506,11 @@ fn a_version_6_files_verified_members_are_kept_by_instance() {
     assert!(verified("h").is_empty());
     let notice = query(
         &db,
-        "SELECT key, value FROM kv WHERE key LIKE 'notice/admissions/%'",
+        "SELECT key, value FROM kv WHERE key LIKE 'notice/admissions/%' ORDER BY key",
     );
-    assert_eq!(notice.len(), 1);
+    assert_eq!(notice.len(), 2);
     assert_eq!(notice[0][0], "notice/admissions/g");
+    assert_eq!(notice[1], [json!("notice/admissions/h"), json!("{}")]);
     assert_eq!(
         serde_json::from_str::<Value>(notice[0][1].as_str().unwrap()).unwrap(),
         json!({

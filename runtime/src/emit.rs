@@ -95,6 +95,7 @@ pub const HUMAN_EVENTS: [&str; 49] = [
     "succession_vote_void",
     "tier_budget_exhausted",
     "verifications_reset",
+    "verified_by_device",
 ];
 
 /// The data fields an event's cause is read from, in order, when it has
