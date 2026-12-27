@@ -155,6 +155,10 @@ pub enum Error {
     /// doesn't carry a succession (ADR-008, SPEC §9.2).
     #[error("invalid succession vote: {0}")]
     InvalidSuccessionVote(&'static str),
+    /// A malformed or unacceptable request to be let back into a group
+    /// (ADR-014, SPEC §9.6).
+    #[error("invalid resync request: {0}")]
+    InvalidResyncRequest(&'static str),
     /// A Welcome that unwrapped under a knock's `welcome_key` but is not
     /// the group the knock asked for (SPEC §6.6.5): the wrong owner, name
     /// or members. Only the knock's two ends know the key, so raise
@@ -369,7 +373,8 @@ impl Error {
             | Self::InvalidOwnerFile(r)
             | Self::InvalidKnock(r)
             | Self::InvalidIntroduction(r)
-            | Self::InvalidSuccessionVote(r) => reason_kind(r),
+            | Self::InvalidSuccessionVote(r)
+            | Self::InvalidResyncRequest(r) => reason_kind(r),
             Self::Malformed(_)
             | Self::InvalidInviteUrl(_)
             | Self::InvalidKeyPackage(_)

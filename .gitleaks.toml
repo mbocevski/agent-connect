@@ -43,6 +43,28 @@ regexTarget = "match"
 regexes = ['''^invite_secret": "[A-Za-z0-9_-]{43}"?$''']
 paths = ['''^testdata/sealed-join-requests\.json$''']
 
+# The re-sync request's vectors name a leaf by its public signature key and the
+# hash of its public encryption key, both derived from the seed in the file
+# (core/src/vectors.rs). Only those two fields, in this file and for that rule.
+[[allowlists]]
+description = "re-sync request vectors: a leaf's public key and key hash"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''^(sig_key|key_hash)": "[A-Za-z0-9_-]{43}"?$''']
+paths = ['''^testdata/resync\.json$''']
+
+# The seal's vectors give the keys of the epochs a request is sealed for, all
+# derived from the seed in the file (core/src/vectors.rs): test inputs, not
+# credentials. Only that field, in this file and for that rule.
+[[allowlists]]
+description = "re-sync seal vectors: the epochs' keys"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''^key": "[A-Za-z0-9_-]{43}"?$''']
+paths = ['''^testdata/resync-seal\.json$''']
+
 # The listing drafts', steps', rounds', worker's and publish's vectors, and the
 # knocker's lookups, hold signed listing tokens, issued by a directory key and
 # with token ids from the seeds the files record

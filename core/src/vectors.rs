@@ -3812,3 +3812,500 @@ fn succession_vote_vectors() {
         .into();
     check_or_write(name, &out);
 }
+
+/// `resync.json` (ADR-014, SPEC §9.6): a request to be let back into a group,
+/// the leaf it would replace, and a case for each way a request fails.
+/// `where` says which check refuses it: `parse` (the object) or `check` (the
+/// clock-free checks every member makes).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn resync_request_vectors() {
+    use crate::resync::tests::{anyones_request, key_package, key_package_from};
+    use crate::resync::{
+        KEY_PACKAGE_SECS_AFTER, MAX_LEAVES, MAX_REQUEST_SECS, ReplacedLeaf, RequestFields,
+        ResyncRequest,
+    };
+
+    let name = "resync.json";
+    let (seed, rng) = vector_rng(name);
+    let clock = FakeClock::default();
+    let now = crate::clock::Clock::unix_millis(&clock) / 1000;
+    let ident = || Identity::from_secret_bytes(&rng.array().unwrap());
+    let identity = ident();
+    let instance = |id: &Identity| id.create_instance(&rng, &clock).unwrap();
+    let (asking, sibling, stranger) =
+        (instance(&identity), instance(&identity), instance(&ident()));
+    let expires_at = now + MAX_REQUEST_SECS;
+    let kp_end = expires_at + KEY_PACKAGE_SECS_AFTER;
+    let (_, held) = key_package(&asking, &rng, now);
+    let (kp, own_leaf) = key_package(&asking, &rng, kp_end);
+    let (kp_short, _) = key_package(&asking, &rng, kp_end - 1);
+    let (kp_other, _) = key_package(&asking, &rng, kp_end);
+    let (kp_late, _) = key_package_from(&asking, &rng, now + 1, kp_end);
+    let (kp_sibling, _) = key_package(&sibling, &rng, kp_end);
+    let (kp_stranger, _) = key_package(&stranger, &rng, kp_end);
+    let group_id: [u8; 16] = rng.array().unwrap();
+    let other_group: [u8; 16] = rng.array().unwrap();
+    let hash = || -> [u8; 32] { rng.array().unwrap() };
+    let commit_epoch = 9;
+    let fields = RequestFields {
+        group_id,
+        epoch: 7,
+        last_sent: 5,
+        leaves: vec![held, hash(), hash()],
+        key_package: kp,
+        issued_at: now,
+        lifetime_secs: MAX_REQUEST_SECS,
+    };
+    let request = ResyncRequest::sign(&asking, fields.clone()).unwrap();
+    let text = |r: &ResyncRequest| s(&r.to_json());
+    let edited = |edit: &dyn Fn(&mut ResyncRequest)| {
+        let mut r = request.clone();
+        edit(&mut r);
+        r
+    };
+    let resigned = |edit: &dyn Fn(&mut ResyncRequest)| {
+        let mut r = edited(edit);
+        r.sig = asking.sign(&r.signing_input());
+        text(&r)
+    };
+    let by = |signer: &crate::Instance| {
+        let mut r = request.clone();
+        r.sig = signer.sign(&r.signing_input());
+        text(&r)
+    };
+    let theirs = |signer: &crate::Instance, key_package: &[u8]| {
+        let fields = RequestFields {
+            key_package: key_package.to_vec(),
+            ..fields.clone()
+        };
+        text(&ResyncRequest::sign(signer, fields).unwrap())
+    };
+    let push = |r: &mut ResyncRequest, leaf: [u8; 32]| {
+        r.leaves.push(leaf);
+        r.leaves.sort_unstable();
+    };
+    let more = hash();
+    let full: Vec<[u8; 32]> = {
+        let mut all: Vec<_> = (1..MAX_LEAVES).map(|_| hash()).collect();
+        all.push(held);
+        all.sort_unstable();
+        all
+    };
+
+    let cert = asking.cert().to_json().unwrap();
+    let sig_key = asking.public_key();
+    let leaf = ReplacedLeaf {
+        cert: &cert,
+        sig_key: &sig_key,
+        key_hash: &held,
+    };
+    let valid = [
+        ("three leaves", text(&request)),
+        ("256 leaves", resigned(&|r| r.leaves.clone_from(&full))),
+    ];
+    for (case, t) in &valid {
+        let r = ResyncRequest::from_json(t.as_bytes()).expect(case);
+        r.check(&group_id, commit_epoch, &leaf).expect(case);
+    }
+
+    // Whether the JSON schema refuses the case as well: it can't say what
+    // depends on two fields, on order or on the spelling of the whole.
+    let t = text(&request);
+    let group = b64(&group_id);
+    let loose = {
+        let last = u8::try_from(group.chars().last().unwrap()).unwrap();
+        format!("{}{}", &group[..group.len() - 1], char::from(last + 1))
+    };
+    let parse_cases: Vec<(&str, bool, String)> = vec![
+        (
+            "an unsupported version",
+            true,
+            t.replacen("\"v\":0", "\"v\":1", 1),
+        ),
+        (
+            "an unknown field",
+            true,
+            t.replacen("\"v\":0", "\"v\":0,\"x\":1", 1),
+        ),
+        (
+            "a missing last_sent",
+            true,
+            t.replacen("\"last_sent\":5,", "", 1),
+        ),
+        ("not canonical", false, t.replacen('{', "{ ", 1)),
+        (
+            "a group_id with loose bits",
+            true,
+            t.replacen(&group, &loose, 1),
+        ),
+        (
+            "an epoch out of range",
+            true,
+            resigned(&|r| r.epoch = crate::encoding::MAX_SAFE_INTEGER + 1),
+        ),
+        (
+            "a lifetime over 7 days",
+            false,
+            resigned(&|r| r.expires_at = r.issued_at + MAX_REQUEST_SECS + 1),
+        ),
+        (
+            "no lifetime",
+            false,
+            resigned(&|r| r.expires_at = r.issued_at),
+        ),
+        ("no leaf", true, resigned(&|r| r.leaves.clear())),
+        (
+            "257 leaves",
+            true,
+            resigned(&|r| {
+                r.leaves.clone_from(&full);
+                push(r, more);
+            }),
+        ),
+        (
+            "a leaf twice",
+            true,
+            resigned(&|r| r.leaves.insert(1, r.leaves[0])),
+        ),
+        (
+            "leaves out of order",
+            false,
+            resigned(&|r| r.leaves.reverse()),
+        ),
+    ];
+    let check_cases: Vec<(&str, String)> = vec![
+        ("epoch changed", text(&edited(&|r| r.epoch -= 1))),
+        ("last_sent changed", text(&edited(&|r| r.last_sent += 1))),
+        ("a leaf added", text(&edited(&|r| push(r, more)))),
+        (
+            "the KeyPackage replaced",
+            text(&edited(&|r| r.key_package.clone_from(&kp_other))),
+        ),
+        ("issued_at changed", text(&edited(&|r| r.issued_at += 1))),
+        ("expires_at changed", text(&edited(&|r| r.expires_at -= 1))),
+        ("a wrong signature", text(&edited(&|r| r.sig[0] ^= 1))),
+        ("signed by another instance", by(&sibling)),
+        ("signed by another identity's instance", by(&stranger)),
+        (
+            "another instance's request for this leaf",
+            theirs(&sibling, &kp_sibling),
+        ),
+        (
+            "another identity's request for this leaf",
+            theirs(&stranger, &kp_stranger),
+        ),
+        (
+            "its own KeyPackage's leaf among the leaves",
+            resigned(&|r| push(r, own_leaf)),
+        ),
+        (
+            "a KeyPackage that ends a second too soon",
+            resigned(&|r| r.key_package.clone_from(&kp_short)),
+        ),
+        (
+            "a KeyPackage that starts after issued_at",
+            resigned(&|r| r.key_package.clone_from(&kp_late)),
+        ),
+        (
+            "another instance's KeyPackage",
+            resigned(&|r| r.key_package.clone_from(&kp_sibling)),
+        ),
+        (
+            "another identity's KeyPackage",
+            resigned(&|r| r.key_package.clone_from(&kp_stranger)),
+        ),
+        (
+            "a KeyPackage with a wrong signature",
+            resigned(&|r| *r.key_package.last_mut().unwrap() ^= 1),
+        ),
+        ("another group", resigned(&|r| r.group_id = other_group)),
+        (
+            "the commit's own epoch",
+            resigned(&|r| r.epoch = commit_epoch),
+        ),
+        (
+            "a leaf that isn't named",
+            resigned(&|r| r.leaves.retain(|l| *l != held)),
+        ),
+    ];
+
+    let mut out = header(
+        "ADR-014, SPEC 9.6: a ResyncRequest is JCS with exactly v, group_id, epoch, last_sent, leaves (1 to 256 SHA-256 hashes of a leaf's encryption_key, strictly ascending by their bytes), key_package, issued_at, expires_at (1 s to 7 days after issued_at) and sig; sig = Ed25519(the instance's SK, 'agentconnect/v0/resync-request' || JCS(without sig)). `group_id`, `commit_epoch` and `leaf` are the group, the epoch of the commit that would answer, and the leaf it would replace: its ac_instance_cert (text), signature_key and the SHA-256 of its encryption_key. Each `valid` request passes; `digest` is the hex SHA-256 of the whole request. Each `invalid` case fails at `where` (parse or check) with `error` and `kind`, under its own `leaf` where it has one. In a parse case, `schema` says whether resync-request.schema.json refuses the request too.",
+        &seed,
+    );
+    let leaf_json = |key_hash: &[u8; 32]| json!({"cert": s(&cert), "sig_key": b64(&sig_key), "key_hash": b64(key_hash)});
+    out["group_id"] = json!(b64(&group_id));
+    out["commit_epoch"] = json!(commit_epoch);
+    out["leaf"] = leaf_json(&held);
+    out["valid"] = json!(
+        valid
+            .iter()
+            .map(|(case, t)| {
+                let digest = ResyncRequest::from_json(t.as_bytes()).unwrap().digest();
+                json!({"name": case, "request": t, "digest": hex(&digest)})
+            })
+            .collect::<Vec<_>>()
+    );
+    let failed = |case: &str, at: &str, t: &str, e: &Error| json!({"name": case, "where": at, "request": t, "error": e.to_string(), "kind": e.kind().as_str()});
+    let mut invalid: Vec<Value> = parse_cases
+        .iter()
+        .map(|(case, by_schema, t)| {
+            let e = ResyncRequest::from_json(t.as_bytes()).expect_err(case);
+            let mut v = failed(case, "parse", t, &e);
+            v["schema"] = json!(by_schema);
+            v
+        })
+        .collect();
+    invalid.extend(check_cases.iter().map(|(case, t)| {
+        let r = ResyncRequest::from_json(t.as_bytes()).expect(case);
+        let e = r.check(&group_id, commit_epoch, &leaf).expect_err(case);
+        failed(case, "check", t, &e)
+    }));
+    // A replay after the answer: the group holds the request's own leaf.
+    let answered = ReplacedLeaf {
+        key_hash: &own_leaf,
+        ..leaf
+    };
+    let e = request
+        .check(&group_id, commit_epoch, &answered)
+        .unwrap_err();
+    let mut replay = failed("a replay after the answer", "check", &t, &e);
+    replay["leaf"] = leaf_json(&own_leaf);
+    invalid.push(replay);
+    // Plain Ed25519 verification accepts this signature, for any message.
+    let (weak, weak_cert) = anyones_request(&identity, &rng, &fields);
+    let weak_cert_json = weak_cert.to_json().unwrap();
+    let weak_leaf = ReplacedLeaf {
+        cert: &weak_cert_json,
+        sig_key: &weak_cert.sig_key,
+        key_hash: &held,
+    };
+    let e = weak.check(&group_id, commit_epoch, &weak_leaf).unwrap_err();
+    let mut weak = failed("a small-order signature key", "check", &text(&weak), &e);
+    weak["leaf"] = json!({"cert": s(&weak_cert_json), "sig_key": b64(&weak_cert.sig_key), "key_hash": b64(&held)});
+    invalid.push(weak);
+    out["invalid"] = json!(invalid);
+    check_or_write(name, &out);
+}
+
+/// `resync-seal.json` (ADR-014, SPEC §9.6): a request sealed for an envelope
+/// and for the commit that answers it, what doesn't open or is refused, and
+/// which keys are kept and which epochs are named.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn resync_seal_vectors() {
+    use crate::resync::seal::{
+        Outer, ResyncKey, epochs_to_name, keeps, open_from_commit, open_request, seal_for_commit,
+        seal_request,
+    };
+    use crate::resync::tests::key_package;
+    use crate::resync::{
+        KEY_PACKAGE_SECS_AFTER, MAX_LEAVES, MAX_REQUEST_SECS, RequestFields, ResyncRequest,
+    };
+
+    let name = "resync-seal.json";
+    let (seed, rng) = vector_rng(name);
+    let clock = FakeClock::default();
+    let now = crate::clock::Clock::unix_millis(&clock) / 1000;
+    let identity = Identity::from_secret_bytes(&rng.array().unwrap());
+    let instance = || identity.create_instance(&rng, &clock).unwrap();
+    let (asking, sibling) = (instance(), instance());
+    let kp_end = now + MAX_REQUEST_SECS + KEY_PACKAGE_SECS_AFTER;
+    let hash = || -> [u8; 32] { rng.array().unwrap() };
+    let group_id: [u8; 16] = rng.array().unwrap();
+    let other_group: [u8; 16] = rng.array().unwrap();
+    let request = |epoch, leaves: usize| {
+        let fields = RequestFields {
+            group_id,
+            epoch,
+            last_sent: 5,
+            leaves: (0..leaves).map(|_| hash()).collect(),
+            key_package: key_package(&asking, &rng, kp_end).0,
+            issued_at: now,
+            lifetime_secs: MAX_REQUEST_SECS,
+        };
+        ResyncRequest::sign(&asking, fields).unwrap()
+    };
+    let sender = asking.mailbox_id();
+    let outer = |epoch| Outer {
+        group_id: &group_id,
+        epoch,
+        sender: &sender,
+    };
+    let raw_keys =
+        |epochs: &[u64]| -> Vec<(u64, [u8; 32])> { epochs.iter().map(|e| (*e, hash())).collect() };
+    let as_keys = |raw: &[(u64, [u8; 32])]| -> Vec<(u64, ResyncKey)> {
+        raw.iter().map(|(e, k)| (*e, ResyncKey::new(k))).collect()
+    };
+    let seal = |raw: &[(u64, [u8; 32])], r: &ResyncRequest| {
+        seal_request(&rng, &outer(r.epoch), &as_keys(raw), r).unwrap()
+    };
+    let open = |outer: &Outer<'_>, raw: &[(u64, [u8; 32])], ct: &[u8]| {
+        let key_of = |epoch| {
+            let found = raw.iter().find(|(e, _)| *e == epoch)?;
+            Some(ResyncKey::new(&found.1))
+        };
+        open_request(outer, key_of, ct)
+    };
+    let keys_json = |raw: &[(u64, [u8; 32])]| -> Value {
+        raw.iter()
+            .map(|(e, k)| json!({"epoch": e, "key": b64(k)}))
+            .collect()
+    };
+
+    let small = request(1000, 3);
+    let raw = raw_keys(&epochs_to_name(37, 1000, |_| true));
+    let ct = seal(&raw, &small);
+    let large = request(47, MAX_LEAVES);
+    let raw_large = raw_keys(&(0..48).rev().collect::<Vec<_>>());
+    let ct_large = seal(&raw_large, &large);
+    let sealed: Vec<Value> = [
+        ("three leaves", &small, &raw, &ct),
+        ("256 leaves, 48 epochs", &large, &raw_large, &ct_large),
+    ]
+    .iter()
+    .map(|(case, r, raw, ct)| {
+        for only in *raw {
+            let read = open(&outer(r.epoch), &[*only], ct).unwrap();
+            assert_eq!(read.as_ref(), Some(*r), "{case}");
+        }
+        json!({"name": case, "epoch": r.epoch, "keys": keys_json(raw), "request": s(&r.to_json()), "ct": b64(ct)})
+    })
+    .collect();
+
+    let changed = |at: usize| {
+        let mut c = ct.clone();
+        c[at] ^= 1;
+        c
+    };
+    let fork = raw_keys(&raw.iter().map(|(e, _)| *e).collect::<Vec<_>>());
+    let older = raw_keys(&[990, 48, 1]);
+    let at = outer(1000);
+    let sibling_mailbox = sibling.mailbox_id();
+    let of_group = Outer {
+        group_id: &other_group,
+        ..at
+    };
+    let of_sender = Outer {
+        sender: &sibling_mailbox,
+        ..at
+    };
+    let first = raw[..1].to_vec();
+    let last_entry = 2 + 68 * (raw.len() - 1);
+    // A list in the right order still, with another epoch in it.
+    let moved = {
+        let mut c = ct.clone();
+        c[2 + 68 * 9 + 7] ^= 4;
+        c
+    };
+    let unopened: Vec<Value> = [
+        ("the keys of a fork", at, &fork, ct.clone()),
+        ("keys of epochs it isn't sealed for, or of others", at, &older, ct.clone()),
+        ("no key", at, &vec![], ct.clone()),
+        ("another group", of_group, &raw, ct.clone()),
+        ("another sender", of_sender, &raw, ct.clone()),
+        ("another epoch in the list", at, &first, moved),
+        ("a changed nonce of a sealed key", at, &first, changed(10)),
+        ("a changed sealed key", at, &first, changed(22)),
+    ]
+    .into_iter()
+    .map(|(case, o, raw, ct)| {
+        assert_eq!(open(&o, raw, &ct), Ok(None), "{case}");
+        json!({"name": case, "group_id": b64(o.group_id), "sender": o.sender, "epoch": o.epoch, "keys": keys_json(raw), "ct": b64(&ct)})
+    })
+    .collect();
+    let with = |at: usize, byte: u8| {
+        let mut c = ct.clone();
+        c[at] = byte;
+        c
+    };
+    let swapped = {
+        let mut c = ct.clone();
+        c[2..2 + 2 * 68].rotate_left(68);
+        c
+    };
+    let refused: Vec<Value> = [
+        ("another version", 1000, with(0, 1)),
+        ("a byte too few", 1000, ct[..ct.len() - 1].to_vec()),
+        ("no epoch", 1000, with(1, 0)),
+        ("49 epochs", 1000, with(1, 49)),
+        ("epochs out of order", 1000, swapped),
+        ("another epoch than the envelope's", 999, ct.clone()),
+        (
+            "a changed nonce of the request",
+            1000,
+            changed(last_entry + 68),
+        ),
+        ("a changed request", 1000, changed(ct.len() - 1)),
+    ]
+    .into_iter()
+    .map(|(case, epoch, ct)| {
+        let e = open(&outer(epoch), &raw, &ct).expect_err(case);
+        json!({"name": case, "epoch": epoch, "ct": b64(&ct), "error": e.to_string(), "kind": e.kind().as_str()})
+    })
+    .collect();
+
+    let (commit_epoch, commit_key) = (1007, hash());
+    let key = ResyncKey::new(&commit_key);
+    let in_commit = seal_for_commit(&rng, &group_id, commit_epoch, &key, &small).unwrap();
+    let read = open_from_commit(&group_id, commit_epoch, &key, &in_commit);
+    assert_eq!(read.as_ref(), Ok(&small));
+    let other_key = hash();
+    let mut tampered = in_commit.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    let mut version = in_commit.clone();
+    version[0] = 1;
+    let short = &in_commit[..in_commit.len() - 1];
+    let commit_invalid: Vec<Value> = [
+        ("another group", &other_group, commit_epoch, &commit_key, in_commit.as_slice()),
+        ("another epoch", &group_id, commit_epoch - 1, &commit_key, &in_commit),
+        ("another key", &group_id, commit_epoch, &other_key, &in_commit),
+        ("a changed byte", &group_id, commit_epoch, &commit_key, &tampered),
+        ("another version", &group_id, commit_epoch, &commit_key, &version),
+        ("a byte too few", &group_id, commit_epoch, &commit_key, short),
+    ]
+    .into_iter()
+    .map(|(case, group, epoch, key, sealed)| {
+        let e = open_from_commit(group, epoch, &ResyncKey::new(key), sealed).expect_err(case);
+        json!({"name": case, "group_id": b64(group), "epoch": epoch, "key": b64(key), "sealed": b64(sealed), "error": e.to_string(), "kind": e.kind().as_str()})
+    })
+    .collect();
+
+    let mut out = header(
+        "ADR-014, SPEC 9.6: a ResyncRequest sealed for the envelope that carries it, and for the commit that answers it. All of `sealed` have the same `group_id` and `sender`; `ct` opens with each one of its `keys` alone and gives `request`. `unopened`: nothing opens, which is no error. `refused`: with the keys of the first case, the form is wrong or a key opens and the request doesn't; `error` and `kind` say which. `commit` has the request `request` of the first case under the key of the commit's epoch, and `invalid` ones that are errors. `keeps`: whether a member at epoch `current` still has the key of `epoch`. `names`: the epochs an instance names that was in the group from `first` on and shared `epoch` last, if it has all their keys.",
+        &seed,
+    );
+    out["group_id"] = json!(b64(&group_id));
+    out["sender"] = json!(sender);
+    out["sealed"] = json!(sealed);
+    out["unopened"] = json!(unopened);
+    out["refused"] = json!(refused);
+    out["commit"] = json!({"epoch": commit_epoch, "key": b64(&commit_key), "sealed": b64(&in_commit), "invalid": commit_invalid});
+    out["keeps"] = [
+        (0, 1 << 40),
+        (1, 4096),
+        (1, 4097),
+        (6, 6 + 8191),
+        (6, 6 + 8192),
+        (4096, 4096 + 4096 * 4096 - 1),
+        (4096, 4096 + 4096 * 4096),
+    ]
+    .iter()
+    .map(|&(epoch, current)| json!({"epoch": epoch, "current": current, "kept": keeps(epoch, current)}))
+    .collect();
+    out["names"] = [
+        (0, 0),
+        (5, 5),
+        (3, 9),
+        (37, 1000),
+        (0, 1300),
+        (0, 4096),
+        (1, 20_000_001),
+        (1, crate::encoding::MAX_SAFE_INTEGER),
+    ]
+    .iter()
+    .map(|&(first, epoch)| json!({"first": first, "epoch": epoch, "named": epochs_to_name(first, epoch, |_| true)}))
+    .collect();
+    check_or_write(name, &out);
+}

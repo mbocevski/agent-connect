@@ -313,6 +313,11 @@ Other labels:
 | `agentconnect/v0/listing-token-revoke` | Prefix of a `TokenRevocation` signature input, signed by `DK` (§13.2) |
 | `agentconnect/v0/join-request-sig` | Prefix of a JoinRequest's signature input, signed by the joiner's `SK` (§6.1) |
 | `agentconnect/v0/join-seal` ‖ invite_id | AAD of a sealed JoinRequest (§6.1) |
+| `agentconnect/v0/resync-request` | Prefix of a `ResyncRequest` signature input, signed by the asking instance's `SK` (§9.6) |
+| `agentconnect/v0/resync` | MLS exporter label of an epoch's `resync_key` (§9.6) |
+| `agentconnect/v0/resync-key` | Prefix of the AAD of a re-sync request's key, sealed for one epoch (§9.6) |
+| `agentconnect/v0/resync-body` | Prefix of the AAD of a sealed re-sync request (§9.6) |
+| `agentconnect/v0/resync-commit` | Prefix of the AAD of the re-sync request in the commit that answers it (§9.6) |
 | `agentconnect/v0/identity-export` | AAD of an identity export, which provisions a replica (§9.4) |
 
 Every signature by an identity key `IK` is an instance certificate (§3.3),
@@ -2830,6 +2835,147 @@ members are added to `A` first and removed from `A` first. The group's
 protection unseen. Implementations SHOULD tell the human why the group is
 stale, naming the instances that aren't in `A`, and SHOULD refuse to set an
 anchor that is itself anchored.
+
+### 9.6 Re-sync
+
+An instance that is out of sync (§8.3) can ask its group to replace its leaf
+(ADR-014). This section defines the signed request, the checks on it and its
+seal. The relay forwards the envelope that carries one (`resync_request`, §7.1
+and §8.3), but no member sends or answers a request yet: until then the way back
+is a rejoin (§9.2).
+
+```text
+ResyncRequest = {
+  "v": 0,
+  "group_id": "<b64url>",
+  "epoch": <u53>,
+  "last_sent": <u53>,
+  "leaves": ["<b64url SHA-256 of a leaf's encryption_key>", …],
+  "key_package": "<b64url KeyPackage>",
+  "issued_at": <unix seconds>,
+  "expires_at": <unix seconds>,
+  "sig": "<b64url Ed25519(SK, "agentconnect/v0/resync-request" || JCS(request without "sig"))>"
+}
+```
+
+- `epoch` is the last epoch the instance shared with another member: the
+  latest in which it merged another member's commit or authenticated another
+  member's message, or the one it joined in.
+- `last_sent` is the latest epoch in which the instance sealed a message or a
+  commit, or 0 if there is none. It may be before or after `epoch`.
+- `leaves` names every leaf the group may hold for the instance: 1 to 256
+  hashes, strictly ascending when compared as bytes. So a set of leaves has
+  one spelling, and the order doesn't show which leaf is the newest.
+- `key_package` is a fresh KeyPackage of the instance, for the leaf that is to
+  replace the old one.
+- `expires_at` is 1 s to 7 days after `issued_at`.
+
+A request is JCS of at most 32 KiB with exactly these fields, and every
+integer is at most 2^53 − 1. A receiver MUST refuse any other form. A request
+shows no message and no key that opens one, but it does show whose instance
+asks, so it only leaves the instance sealed ("The seal" below).
+
+**Checks without a clock.** They need the request, the group's id, the epoch
+of the commit that would answer, and the leaf that commit would replace.
+Members process a commit at different times, so none of these checks may
+depend on the time, and `issued_at` and `expires_at` aren't compared with a
+clock here:
+
+1. `group_id` is the group's, and `epoch` is before the commit's.
+2. `leaves` has the SHA-256 of the replaced leaf's `encryption_key`.
+3. `sig` verifies under the replaced leaf's `signature_key` (strict Ed25519
+   verification). This comes before anything of the KeyPackage is read.
+4. The KeyPackage passes §6.2 step 3, except that its `lifetime` isn't compared
+   with a clock. Whether it is unused is for each member to check against its
+   own record (§6.2, "KeyPackage reuse").
+5. The KeyPackage's `ac_instance_cert` equals the replaced leaf's, byte for
+   byte.
+6. `leaves` doesn't have the hash of the KeyPackage's own leaf. A request that
+   was answered therefore can't be used again: the group holds that leaf now.
+7. The KeyPackage's `lifetime` starts at `issued_at` or before, and ends at
+   least 28 days after `expires_at`.
+
+**The seal.** The relay carries a request, and the commit that answers it, and
+MUST NOT learn from them which identity asks. It does see the mailbox that sent
+the request, and the epochs it names. The key of an epoch for this is
+
+```text
+resync_key = MLS-Exporter("agentconnect/v0/resync", group_id, 32)
+```
+
+A member at epoch `current` keeps the `resync_key` of `epoch` while
+`current − epoch < 4096 · 2^t`, with 2^`t` the largest power of two that
+divides `epoch`, and that of epoch 0 for as long as it is in the group. It
+deletes the others, and all of them when it leaves, is removed or deletes the
+group. No request is sealed or opened with any other key.
+
+The `ct` of a request's envelope, with all integers big-endian:
+
+```text
+ct = version (1 byte, 0)
+  || n (1 byte, 1 to 48)
+  || n entries of 68 bytes, each
+       epoch (8) || nonce (12)
+       || ChaCha20-Poly1305(resync_key of epoch, nonce, key_aad, request_key) (48)
+  || nonce (12)
+  || ChaCha20-Poly1305(request_key, nonce, body_aad, padded)
+
+padded   = length of the request (4 bytes) || request || zeros
+bound    = group_id (16) || envelope epoch (8) || envelope sender (22 ASCII characters)
+           || n (1) || the epoch of each entry (8 each)
+key_aad  = "agentconnect/v0/resync-key" || bound || the entry's epoch (8)
+body_aad = "agentconnect/v0/resync-body" || bound
+```
+
+- `request_key` is 32 random bytes, new for every seal, and each nonce is
+  random.
+- `ct` has exactly 8,192 bytes if the request fits, and otherwise 24,576.
+  Both sizes are normal. A request that fits neither can't be sent.
+- The entries' epochs descend strictly, and the first is the envelope's
+  `epoch`. The first epoch an instance derived a `resync_key` in is the one it
+  joined in, or the one it was in when it began to keep keys; it stays the
+  same when keys are deleted. A sender names the epochs below in this order,
+  each once and only if it was in the group then and still has the key, until
+  it has 48:
+  1. `epoch` and the 7 before it, and that first epoch;
+  2. for each power of two from 8 on, its two newest multiples up to `epoch`;
+  3. for each power of two, from the largest down, the first multiple after
+     that first epoch, up to `epoch`.
+- A receiver MUST check the version, the size, `n` and the order of the epochs
+  before it decrypts anything, and refuse a `ct` that fails.
+- It then tries every entry whose key it has, until one gives a `request_key`
+  that opens the request: after a fork, both sides have epochs of the same
+  number with different keys. If no entry opens, it MUST drop the request and
+  MUST NOT count it against the sender, since an honest instance may have no
+  key in common with it. If an entry opened and the request didn't, it is a bad
+  request.
+- A receiver MUST refuse a request with padding other than zeros, or whose
+  `group_id` or `epoch` isn't the envelope's.
+
+The seal doesn't show who made a request, since whoever was in the group in one
+of its epochs can seal one. `sig` shows it. Nor does the seal stop a relay from
+sending the same `ct` again, or a member that opened a request from sealing it
+once more. So a request is known by the SHA-256 of its own JCS, never by a hash
+of the `ct`.
+
+MLS doesn't encrypt a commit's `authenticated_data`, so the request is sealed
+there too, for the epoch `commit_epoch` that the commit is made in:
+
+```text
+sealed = version (1 byte, 0) || nonce (12)
+      || ChaCha20-Poly1305(resync_key of commit_epoch, nonce,
+           "agentconnect/v0/resync-commit" || group_id (16) || commit_epoch (8), padded)
+```
+
+It has one of the same two sizes. A member that checks the commit MUST derive
+this key from the group at `commit_epoch`, and not use one it kept: it may have
+kept none, for example if it began to keep keys only later. Every member can
+derive it, so one that can't open the request with it MUST refuse the commit.
+
+`testdata/resync.json` has the vectors of the request,
+`testdata/resync-request.schema.json` its JSON schema, and
+`testdata/resync-seal.json` the vectors of the seal and of the two rules for
+epochs.
 
 ## 10. Endpoint policy (normative minimums)
 

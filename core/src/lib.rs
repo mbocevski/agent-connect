@@ -65,6 +65,7 @@ pub mod provider;
 mod records;
 #[cfg(all(feature = "sqlite", unix))]
 pub mod reopen;
+pub mod resync;
 pub mod rng;
 pub mod sas;
 mod sealed;

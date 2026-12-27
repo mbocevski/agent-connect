@@ -940,6 +940,21 @@ def verify_introduction(
     sig_key: bytes,
     now: int,
 ) -> dict[str, Any]: ...
+def verify_resync_request(
+    data: bytes,
+    *,
+    group_id: bytes,
+    commit_epoch: int,
+    cert: bytes,
+    sig_key: bytes,
+    key_hash: bytes,
+) -> dict[str, Any]: ...
+def open_resync_request(
+    ct: bytes, *, group_id: bytes, epoch: int, sender: str, keys: dict[int, bytes]
+) -> bytes | None: ...
+def open_resync_commit(
+    sealed: bytes, *, group_id: bytes, commit_epoch: int, key: bytes
+) -> bytes: ...
 def verify_succession_vote(
     data: bytes, *, policy: bytes, group_id: bytes, now: int | None = None
 ) -> dict[str, Any]: ...

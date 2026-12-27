@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResyncRequest",
+  "description": "The request of an instance that is out of sync to be let back into its group (ADR-014, SPEC section 9.6). The request must also be JCS (RFC 8785) of at most 32768 bytes, with expires_at 1 to 604800 seconds after issued_at and leaves strictly ascending by their bytes: a schema can't say that.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "group_id", "epoch", "last_sent", "leaves", "key_package", "issued_at", "expires_at", "sig"],
+  "properties": {
+    "v": {"const": 0},
+    "group_id": {
+      "description": "16 bytes.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{21}[AQgw]$"
+    },
+    "epoch": {
+      "description": "The last epoch the instance shared with another member.",
+      "$ref": "#/$defs/uint53"
+    },
+    "last_sent": {
+      "description": "The latest epoch the instance sent or committed in, 0 if none.",
+      "$ref": "#/$defs/uint53"
+    },
+    "leaves": {
+      "description": "The SHA-256 of the encryption_key of each leaf the group may hold for the instance.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"}
+    },
+    "key_package": {
+      "description": "The TLS bytes of the KeyPackage for the new leaf.",
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048]|[A-Za-z0-9_-][AQgw])?$"
+    },
+    "issued_at": {"description": "Unix seconds.", "$ref": "#/$defs/uint53"},
+    "expires_at": {"description": "Unix seconds.", "$ref": "#/$defs/uint53"},
+    "sig": {
+      "description": "Ed25519 by the instance's SK, 64 bytes.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{85}[AQgw]$"
+    }
+  },
+  "$defs": {
+    "uint53": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+  }
+}

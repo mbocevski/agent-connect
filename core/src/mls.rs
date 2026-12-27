@@ -4,6 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use openmls::group::LeafNodeLifetimePolicy;
 use openmls::messages::group_info::GroupInfo;
 use openmls::prelude::tls_codec::{Deserialize as _, VLBytes};
 use openmls::prelude::{
@@ -15,9 +16,11 @@ use openmls::prelude::{
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::types::SignatureScheme;
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::identity::{InstanceCert, mailbox_id, parse_identity};
+use crate::leaf_keys::public_of;
 use crate::policy::{GroupMeta, GroupPolicy};
 
 /// The only v0 ciphersuite (SPEC §3.1), OpenMLS provisional codepoint 0x004F.
@@ -360,6 +363,12 @@ pub(crate) fn instance_cert_bytes(leaf: &LeafNode) -> Option<&[u8]> {
     })
 }
 
+/// The SHA-256 of the leaf's `encryption_key`, which names the leaf in a
+/// request to be let back into the group (ADR-014).
+pub(crate) fn leaf_key_hash(leaf: &LeafNode) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(public_of(leaf)?).into())
+}
+
 /// Validates a leaf against SPEC §3.1/§3.3: key lengths, basic credential
 /// with an `ac:v0:` identity, capabilities, exactly one leaf extension
 /// (`ac_instance_cert`), and the certificate binding.
@@ -411,11 +420,21 @@ pub(crate) fn validate_key_package(
     crypto: &impl OpenMlsCrypto,
     bytes: &[u8],
 ) -> Result<(KeyPackage, LeafInfo)> {
+    validate_key_package_with(crypto, bytes, LeafNodeLifetimePolicy::Verify)
+}
+
+/// [`validate_key_package`], with the KeyPackage's lifetime checked under
+/// `lifetime`.
+pub(crate) fn validate_key_package_with(
+    crypto: &impl OpenMlsCrypto,
+    bytes: &[u8],
+    lifetime: LeafNodeLifetimePolicy,
+) -> Result<(KeyPackage, LeafInfo)> {
     precheck_key_package(bytes)?;
     let kp = guard(|| {
         KeyPackageIn::tls_deserialize_exact(bytes)
             .map_err(|_| Error::InvalidKeyPackage("encoding"))?
-            .validate(crypto, ProtocolVersion::Mls10)
+            .validate_with_lifetime_policy(crypto, ProtocolVersion::Mls10, lifetime)
             .map_err(|_| Error::InvalidKeyPackage("signature or lifetime"))
     })?;
     // `precheck_key_package` already checked the ciphersuite and the init key

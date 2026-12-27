@@ -1,0 +1,4 @@
+{
+  "description": "The JSON schema of a ResyncRequest, SPEC section 9.6. Written by hand; core-py/tests/test_resync_vectors.py holds it against every request in resync.json.",
+  "suites": ["python"]
+}
