@@ -382,6 +382,12 @@ contract.
     databases, and neither do two tabs. A start that takes longer than 30 s
     is told to the page with what helps, but not ended: on a slow device the
     next one would take as long.
+    A node whose storage fails without breaking its connection, such as for
+    want of room, stays. It goes on by itself once the storage works, and
+    until then says so (`runtime/src/node/unusable.rs`) in words of its own for
+    a browser: nothing of disks or directories, and with the advice not to
+    clear the site's data. A broken connection isn't opened again inside the
+    node, as it is natively: the node ends, and the next worker opens it.
     WebKit may not end a loop that never leaves the module: that worker then
     keeps the databases, and a processor busy, until the whole browser is
     closed. No other opens

@@ -331,3 +331,48 @@ fn each_problem_has_a_sentence() {
         }
     }
 }
+
+/// In a browser every problem has words for a web page. Whoever is told of
+/// storage or damage is told as well not to clear the site's data, which is
+/// how one frees storage there, and which deletes the member.
+#[test]
+fn a_browser_is_told_nothing_of_disks_and_directories() {
+    for trouble in [
+        Trouble::Full,
+        Trouble::Io,
+        Trouble::Damaged,
+        Trouble::Refused,
+        Trouble::Busy,
+        Trouble::Moved,
+        Trouble::Other,
+    ] {
+        let unusable = Unusable {
+            file: FILES[0],
+            trouble,
+        };
+        let help = unusable.help(Place::Browser);
+        let said = format!("{}. {help}", unusable.problem(Place::Browser)).to_lowercase();
+        for word in [
+            "disk",
+            "director",
+            "permission",
+            "owner",
+            "program",
+            "runtime",
+        ] {
+            assert!(!said.contains(word), "{trouble:?}: {said}");
+        }
+        assert_eq!(
+            help.contains("Don't clear this site's data"),
+            trouble != Trouble::Busy,
+            "{trouble:?}"
+        );
+        // Only of what a node in a browser gets over, as its tests show.
+        assert_eq!(
+            help.contains("by itself"),
+            matches!(trouble, Trouble::Full | Trouble::Io),
+            "{trouble:?}"
+        );
+        assert_ne!(help, unusable.help(Place::Native));
+    }
+}
