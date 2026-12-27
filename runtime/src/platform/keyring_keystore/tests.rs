@@ -172,24 +172,24 @@ fn put_new_refuses_an_existing_entry() {
 #[test]
 fn a_keyring_failure_is_told_by_its_kind() {
     let leak = "user-and-secret-text";
-    let platform = || -> keyring::Error { keyring::Error::PlatformFailure(leak.into()) };
+    let platform = || -> keyring_core::Error { keyring_core::Error::PlatformFailure(leak.into()) };
     let cases = [
         (platform(), "the keyring failed"),
         (
-            keyring::Error::NoStorageAccess(leak.into()),
+            keyring_core::Error::NoStorageAccess(leak.into()),
             "the keyring is locked or unavailable",
         ),
         (
-            keyring::Error::BadEncoding(leak.as_bytes().to_vec()),
+            keyring_core::Error::BadEncoding(leak.as_bytes().to_vec()),
             "an entry isn't text",
         ),
         (
-            keyring::Error::Ambiguous(Vec::new()),
+            keyring_core::Error::Ambiguous(Vec::new()),
             "an entry is ambiguous",
         ),
-        (keyring::Error::NoDefaultStore, "no usable keyring"),
+        (keyring_core::Error::NoDefaultStore, "no usable keyring"),
         (
-            keyring::Error::TooLong(leak.into(), 1),
+            keyring_core::Error::TooLong(leak.into(), 1),
             "the keyring refused the request",
         ),
     ];
@@ -212,15 +212,15 @@ fn the_keyrings_answers_are_taken_by_kind() {
         got(Ok(password.clone())).unwrap().as_deref(),
         Some(&password)
     );
-    assert_eq!(got(Err(keyring::Error::NoEntry)), Ok(None));
+    assert_eq!(got(Err(keyring_core::Error::NoEntry)), Ok(None));
     assert_eq!(
-        got(Err(keyring::Error::NoDefaultStore)),
+        got(Err(keyring_core::Error::NoDefaultStore)),
         Err(KeyStoreError::Backend("keyring: no usable keyring".into()))
     );
     assert_eq!(deleted(Ok(())), Ok(true));
-    assert_eq!(deleted(Err(keyring::Error::NoEntry)), Ok(false));
+    assert_eq!(deleted(Err(keyring_core::Error::NoEntry)), Ok(false));
     assert_eq!(
-        deleted(Err(keyring::Error::NoDefaultStore)),
+        deleted(Err(keyring_core::Error::NoDefaultStore)),
         Err(KeyStoreError::Backend("keyring: no usable keyring".into()))
     );
 }
@@ -358,6 +358,79 @@ fn the_os_keyring_shares_entries_with_the_python_runtime() {
     }
 }
 
+/// An entry as 0.2 files it in the Secret Service is found, overwritten where it
+/// is and deleted, and a new one is filed in the same way: never a second one
+/// beside it, which would make both unreadable. Only where a keyring is set up
+/// for it, as for the test above.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_secret_services_entries_are_filed_as_0_2_filed_them() {
+    if std::env::var_os("AC_KEYRING_TEST").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = KeyringKeyStore::open(dir.path()).unwrap();
+    let _cleanup = Cleanup(&store);
+    let user = format!("{}/identity", scope_of(dir.path()).unwrap());
+    let [first, second, third] = [1, 2, 3].map(|n| {
+        agentconnect_core::rng::Rng::for_test(&format!("keyring-filed-{n}"))
+            .array::<32>()
+            .unwrap()
+    });
+    let python = |code: &str, args: &[&str]| {
+        let open = "import sys, secretstorage; user = sys.argv[1]; \
+                    c = secretstorage.get_default_collection(secretstorage.dbus_init()); \
+                    a = {'service': 'agentconnect', 'username': user};";
+        let out = std::process::Command::new("uv")
+            .args(["run", "--quiet", "--all-packages", "python", "-c"])
+            .arg(format!("{open} {code}"))
+            .arg(&user)
+            .args(args)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Each entry in the default collection: what it is called and filed under.
+    let filed = |secret: &[u8]| {
+        let listed = python(
+            "[print(i.get_label(), sorted((k, v) for k, v in i.get_attributes().items() \
+             if k != 'xdg:schema'), i.get_secret().decode()) for i in c.search_items(a)]",
+            &[],
+        );
+        let password = Base64::encode_string(secret);
+        let want = format!(
+            "keyring:{user}@agentconnect \
+             [('service', 'agentconnect'), ('username', '{user}')] {password}"
+        );
+        assert_eq!(listed.trim(), want);
+    };
+    python(
+        "c.create_item(f'keyring:{user}@agentconnect', a, sys.argv[2].encode(), \
+         content_type='application/octet-stream')",
+        &[&Base64::encode_string(&first)],
+    );
+    filed(&first);
+    assert_eq!(store.get("identity").unwrap().unwrap()[..], first);
+    assert!(!store.put_new("identity", &second).unwrap());
+    store.put("identity", &second).unwrap();
+    filed(&second);
+    assert!(store.delete("identity").unwrap());
+    assert_eq!(store.get("identity").unwrap(), None);
+    assert!(store.put_new("identity", &third).unwrap());
+    filed(&third);
+    // Two that match stay an error, never "no entry".
+    python(
+        "c.create_item('another', {**a, 'extra': 'x'}, b'eA==')",
+        &[],
+    );
+    let refused = store.get("identity").unwrap_err().to_string();
+    python("[i.delete() for i in list(c.search_items(a))]", &[]);
+    assert_eq!(refused, "keystore: keyring: an entry is ambiguous");
+}
+
 /// The scope comes from the data directory's resolved path: opened through
 /// a symlink, with a trailing slash or not, it is the real directory's, so the Python's entries are found
 /// (and no second identity is made beside them).
@@ -386,10 +459,10 @@ fn a_keyring_failure_carries_none_of_the_entry() {
     let secret = agentconnect_core::rng::Rng::for_test("keyring-bad-encoding")
         .array::<32>()
         .unwrap();
-    let text = failed(keyring::Error::BadEncoding(secret.to_vec())).to_string();
+    let text = failed(keyring_core::Error::BadEncoding(secret.to_vec())).to_string();
     assert_eq!(text, "keystore: keyring: an entry isn't text");
     assert_eq!(
-        failed(keyring::Error::NoEntry).to_string(),
+        failed(keyring_core::Error::NoEntry).to_string(),
         "keystore: keyring: the keyring refused the request"
     );
 }

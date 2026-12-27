@@ -11,7 +11,7 @@
 //!
 //! A failure says what kind it was, never a user name, a password or a
 //! secret. The secret and its base64 are zeroized here; the copies the
-//! `keyring` crate and the platform's client make on the way are theirs.
+//! keyring crates and the platform's client make on the way are theirs.
 //!
 //! A password is decoded strictly (padding, no whitespace, canonical
 //! bits), where the Python's `b64decode` skips characters outside the
@@ -149,10 +149,10 @@ impl KeyStore for KeyringKeyStore {
 /// Whether the OS keyring can be used (`keyring_usable`): its store opened.
 #[must_use]
 pub fn keyring_usable() -> bool {
-    keyring::Entry::store_status().is_ok()
+    store::usable()
 }
 
-/// The OS keyring, through the `keyring` crate's platform store.
+/// The OS keyring, through its platform's store ([`store`]).
 struct Native;
 
 /// What a refused access to an entry says: the Keychain would ask the human
@@ -198,9 +198,10 @@ fn no_prompt<R>(call: impl FnOnce() -> Result<R, KeyStoreError>) -> Result<R, Ke
 /// The Keychain's status code (`OSStatus`) a failure carries, if it is one
 /// of the Keychain's: a number, never the entry's content.
 #[cfg(target_os = "macos")]
-fn keychain_status(e: &keyring::Error) -> Option<i32> {
+fn keychain_status(e: &keyring_core::Error) -> Option<i32> {
     match e {
-        keyring::Error::PlatformFailure(source) | keyring::Error::NoStorageAccess(source) => source
+        keyring_core::Error::PlatformFailure(source)
+        | keyring_core::Error::NoStorageAccess(source) => source
             .downcast_ref::<security_framework::base::Error>()
             .map(|e| e.code()),
         _ => None,
@@ -208,7 +209,7 @@ fn keychain_status(e: &keyring::Error) -> Option<i32> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_status(_: &keyring::Error) -> Option<i32> {
+fn keychain_status(_: &keyring_core::Error) -> Option<i32> {
     None
 }
 
@@ -220,13 +221,13 @@ const ASKS: [i32; 3] = [-25308, -25315, -25293];
 
 /// Whether `e` is the Keychain refusing a call that would have asked the
 /// human: to allow this program access to the entry, or to unlock it.
-fn access_refused(e: &keyring::Error) -> bool {
+fn access_refused(e: &keyring_core::Error) -> bool {
     keychain_status(e).is_some_and(|code| ASKS.contains(&code))
 }
 
 /// A keyring failure by its kind only: some carry the entry's bytes.
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
-fn failed(e: keyring::Error) -> KeyStoreError {
+fn failed(e: keyring_core::Error) -> KeyStoreError {
     if access_refused(&e) {
         return KeyStoreError::Backend(format!("keyring: {ACCESS_REFUSED}"));
     }
@@ -234,11 +235,11 @@ fn failed(e: keyring::Error) -> KeyStoreError {
         return KeyStoreError::Backend(format!("keyring: the Keychain failed (OSStatus {code})"));
     }
     let kind = match e {
-        keyring::Error::PlatformFailure(_) => "the keyring failed",
-        keyring::Error::NoStorageAccess(_) => "the keyring is locked or unavailable",
-        keyring::Error::BadEncoding(_) => "an entry isn't text",
-        keyring::Error::Ambiguous(_) => "an entry is ambiguous",
-        keyring::Error::NoDefaultStore => "no usable keyring",
+        keyring_core::Error::PlatformFailure(_) => "the keyring failed",
+        keyring_core::Error::NoStorageAccess(_) => "the keyring is locked or unavailable",
+        keyring_core::Error::BadEncoding(_) => "an entry isn't text",
+        keyring_core::Error::Ambiguous(_) => "an entry is ambiguous",
+        keyring_core::Error::NoDefaultStore => "no usable keyring",
         _ => "the keyring refused the request",
     };
     KeyStoreError::Backend(format!("keyring: {kind}"))
@@ -246,20 +247,20 @@ fn failed(e: keyring::Error) -> KeyStoreError {
 
 /// A password read, as the keystore takes it: none for no entry, a
 /// failure by its kind.
-fn got(read: keyring::Result<String>) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
+fn got(read: keyring_core::Result<String>) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
     match read {
         Ok(password) => Ok(Some(Zeroizing::new(password))),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
         Err(e) => Err(failed(e)),
     }
 }
 
 /// A deletion, as the keystore takes it: whether there was an entry, a
 /// failure by its kind.
-fn deleted(deletion: keyring::Result<()>) -> Result<bool, KeyStoreError> {
+fn deleted(deletion: keyring_core::Result<()>) -> Result<bool, KeyStoreError> {
     match deletion {
         Ok(()) => Ok(true),
-        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(keyring_core::Error::NoEntry) => Ok(false),
         Err(e) => Err(failed(e)),
     }
 }
@@ -267,23 +268,23 @@ fn deleted(deletion: keyring::Result<()>) -> Result<bool, KeyStoreError> {
 /// Each call runs with no Keychain prompt ([`no_prompt`]).
 impl Credentials for Native {
     fn get(&self, service: &str, user: &str) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
-        no_prompt(|| got(keyring::Entry::new(service, user).and_then(|e| e.get_password())))
+        no_prompt(|| got(store::entry(service, user).and_then(|e| e.get_password())))
     }
 
     fn set(&self, service: &str, user: &str, password: &str) -> Result<(), KeyStoreError> {
         no_prompt(|| {
-            keyring::Entry::new(service, user)
+            store::entry(service, user)
                 .and_then(|entry| entry.set_password(password))
                 .map_err(failed)
         })
     }
 
     fn delete(&self, service: &str, user: &str) -> Result<bool, KeyStoreError> {
-        no_prompt(|| {
-            deleted(keyring::Entry::new(service, user).and_then(|e| e.delete_credential()))
-        })
+        no_prompt(|| deleted(store::entry(service, user).and_then(|e| e.delete_credential())))
     }
 }
+
+mod store;
 
 #[cfg(test)]
 mod tests;
