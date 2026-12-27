@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use openmls::prelude::{Capabilities, CredentialType, ExtensionType};
+use openmls::prelude::{
+    Capabilities, CredentialType, ExtensionType, KeyPackageIn, ProtocolVersion,
+};
 
 use super::*;
 use crate::clock::FakeClock;
@@ -472,6 +474,41 @@ fn an_add_renews_the_leaf_of_the_one_who_commits_it() {
     for by in 0..w.gs.len() {
         assert_eq!(w.public(0, by), w.public(0, 1));
     }
+}
+
+/// Every commit this version builds carries an update path. One without, which
+/// only a test builds, leaves the leaf as it is, so no old key is kept.
+#[test]
+fn an_own_commit_without_a_path_replaces_no_key() {
+    let mut w = World::of(&["a", "b"]);
+    w.cs[0].keep_leaf_keys_for_testing(true);
+    let before = w.public(0, 0);
+    // As `commit!` builds it, but without `force_self_update`.
+    let (c, g) = (&w.cs[0], &mut w.gs[0]);
+    let joiner = client("c", &Arc::new(FakeClock::default()));
+    let inv = Invite::create(c.rng(), c.clock(), "r.example", Duration::from_mins(1)).unwrap();
+    let request = joiner.create_join_request(inv.secret(), "j").unwrap();
+    let added = KeyPackageIn::tls_deserialize_exact(request.key_package.as_slice())
+        .unwrap()
+        .validate(c.provider.crypto(), ProtocolVersion::Mls10)
+        .unwrap();
+    g.handshake_padding(c).unwrap();
+    g.mls
+        .commit_builder()
+        .propose_adds([added])
+        .load_psks(c.provider.storage())
+        .unwrap()
+        .build(c.provider.rand(), c.provider.crypto(), &c.signer(), |_| {
+            true
+        })
+        .unwrap()
+        .stage_commit(&c.provider)
+        .unwrap();
+    let staged = g.mls.pending_commit().unwrap();
+    assert!(staged.update_path_leaf_node().is_none());
+    g.merge_own(c).unwrap();
+    assert_eq!(w.public(0, 0), before);
+    assert_eq!(w.kept(0), 0);
 }
 
 /// What an instance knows of its own leaf before it renews the key.
