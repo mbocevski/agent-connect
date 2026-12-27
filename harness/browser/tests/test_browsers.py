@@ -1301,10 +1301,11 @@ async def test_a_worker_that_hangs_is_gone_before_the_next_one_opens(
 async def test_a_second_tab_waits_its_turn_and_starts_on_request(
     page: Page, listed_relay: RelayProcess
 ) -> None:
-    """One tab runs the member. Another gets nothing of it, says what helps,
-    and changes nothing for the first. While the first's worker hangs and is
-    replaced, both ask for the databases and one has them. Once the first tab
-    has let go, the second starts when the person asks, without a reload."""
+    """One tab runs the member. Another gets nothing of it, however often it
+    tries, and changes nothing for the first. While the first's worker hangs and
+    is replaced, both ask for the databases: one has them, the other gives up and
+    says what helps. Once the first tab has let go, the second starts when the
+    person asks, without a reload."""
     main, other, group = await in_a_group(page, listed_relay)
     path = f"/v0/groups/{group}/messages"
     words = await other.worker("endWords")
@@ -1315,12 +1316,12 @@ async def test_a_second_tab_waits_its_turn_and_starts_on_request(
     tab = await page.context.new_page()
     await tab.goto(page.url)
     await tab.wait_for_function("() => window.ready")
-    gave_up = "() => window.told.at(-1)?.state === 'gave_up'"
     await tab.evaluate("(settings) => window.supervise(settings)", main.settings)
-    await tab.wait_for_function(gave_up, timeout=60_000)
-    last = await tab.evaluate("() => window.told.at(-1)")
-    assert last["why"] == "held"
-    assert "Another tab" in last["help"]
+    # Each try waits for the databases for a while. All of them, until it gives
+    # up, come once below.
+    await tab.wait_for_function("() => window.told.length >= 2", timeout=60_000)
+    told = await tab.evaluate("() => window.told")
+    assert {(t["state"], t["why"]) for t in told} == {("restarting", "held")}
     await main.done("POST", path, {"text": "text 1"})
     assert await texts(other, 1) == ["text 1"]
 
@@ -1330,11 +1331,14 @@ async def test_a_second_tab_waits_its_turn_and_starts_on_request(
     # What it said before doesn't count.
     await tab.evaluate("() => { window.told.length = 0; window.member.restart(); }")
     settled = "() => ['running', 'gave_up'].includes(window.told.at(-1)?.state)"
-    states = []
+    ends = []
     for one in (page, tab):
         await one.wait_for_function(settled, timeout=60_000)
-        states.append(await one.evaluate("() => window.told.at(-1).state"))
-    assert sorted(states) == ["gave_up", "running"]
+        ends.append(await one.evaluate("() => window.told.at(-1)"))
+    ends.sort(key=lambda end: end["state"])
+    assert [end["state"] for end in ends] == ["gave_up", "running"]
+    assert ends[0]["why"] == "held"
+    assert "Another tab" in ends[0]["help"]
 
     await page.evaluate("() => window.member.stop()")
     await tab.evaluate("() => window.member.restart()")
