@@ -814,6 +814,8 @@ def test_a_release_tag_on_the_tip_of_its_release_branch_skips_from_a_checkout_of
     assert result.returncode == 0, result.stdout + result.stderr
     assert not pushed.tested()
     assert "the tip of origin/release/1" in result.stdout
+    log = (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8")
+    assert "skipped=tag-on-release" in log
 
 
 def test_a_release_tag_behind_its_release_branch_is_refused(pushed: Pushed) -> None:
@@ -821,6 +823,14 @@ def test_a_release_tag_behind_its_release_branch_is_refused(pushed: Pushed) -> N
     _release_branch(pushed, pushed.commit("w.txt", "w\n", "fix: w"))
     pushed.git("switch", "-q", "--detach", "origin/main")
     _refused(pushed, _tag_hook(pushed, behind))
+
+
+def test_a_longer_branch_name_is_not_the_release_branch(pushed: Pushed) -> None:
+    """`ls-remote` lists `x/refs/heads/release/1` when asked for `refs/heads/release/1`."""
+    other = pushed.commit("v.txt", "1\n", "chore: not a release")
+    pushed.git("push", "-q", "origin", f"{other}:refs/heads/x/refs/heads/release/1")
+    pushed.git("switch", "-q", "--detach", "origin/main")
+    _refused(pushed, _tag_hook(pushed, other))
 
 
 def test_a_trains_push_of_its_head_to_a_branch_of_another_name_runs_the_fast_tier(

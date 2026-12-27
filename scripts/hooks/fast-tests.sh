@@ -176,20 +176,22 @@ sha='^[0-9a-f]{40}$'
 # earlier, and a tag anywhere else, or a remote that doesn't answer, runs the tests.
 if [[ "$target" == refs/tags/* && "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     tagged="$(git rev-parse --quiet --verify "$new^{commit}" 2>/dev/null)" || tagged=""
-    tip="$(git ls-remote "$remote" refs/heads/main 2>/dev/null | cut -f1)" || tip=""
+    tip="$(git ls-remote "$remote" refs/heads/main 2>/dev/null | awk -v ref="refs/heads/main" '$2 == ref { print $1 }')" || tip=""
     on="$remote/main"
+    reason=tag-on-main
     # A release's tag is on the head of its release branch, which is not on main:
     # `just release-tag` pushes it from a checkout of main, after it checked that
     # branch's CI run and the nightly.
     if [[ "$tagged" =~ $sha && "$tagged" != "$tip" && "$target" =~ ^refs/tags/v([0-9][0-9A-Za-z.]*)$ ]]; then
         version="${BASH_REMATCH[1]}"
-        tip="$(git ls-remote "$remote" "refs/heads/release/$version" 2>/dev/null | cut -f1)" || tip=""
+        tip="$(git ls-remote "$remote" "refs/heads/release/$version" 2>/dev/null | awk -v ref="refs/heads/release/$version" '$2 == ref { print $1 }')" || tip=""
         on="$remote/release/$version"
+        reason=tag-on-release
     fi
     if [[ "$tagged" =~ $sha && "$tagged" == "$tip" ]]; then
         {
-            printf '%s\tskipped=tag-on-main\tcwd=%s\tcommand=just test\n' \
-                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PWD" >>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"
+            printf '%s\tskipped=%s\tcwd=%s\tcommand=just test\n' \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" "$PWD" >>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"
         } 2>/dev/null || true
         echo "fast-tests: skipped the fast tier: $target is on ${tagged:0:12}, the tip of $on, which CI has run."
         exit 0
