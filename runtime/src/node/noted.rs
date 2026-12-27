@@ -16,7 +16,8 @@ use crate::store::{kv, outbox};
 /// # Errors
 ///
 /// The store's, or [`StorageError::Backend`] if the note couldn't be kept:
-/// nothing is queued then.
+/// nothing is queued then. Where that must not undo the rest of the
+/// transaction, call [`note`] by itself first.
 pub(in crate::node) fn enqueue_commit(
     databases: &Databases,
     tx: &mut dyn Tx,
@@ -67,9 +68,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 }
 
-/// Notes whom `intent` removes; nothing for any other commit, nor for a group
-/// that the core doesn't have.
-fn note(databases: &Databases, group_id: &str, intent: &Json) -> Result<(), StorageError> {
+/// Notes whom `intent` removes; nothing for any other commit, for a group that
+/// the core doesn't have, or while the core keeps no notes.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`]: the core couldn't keep the note.
+pub(in crate::node) fn note(
+    databases: &Databases,
+    group_id: &str,
+    intent: &Json,
+) -> Result<(), StorageError> {
     let text = |key: &str| match intent.get(key) {
         Some(Json::String(value)) => Some(value.as_str()),
         _ => None,
@@ -86,6 +95,9 @@ fn note(databases: &Databases, group_id: &str, intent: &Json) -> Result<(), Stor
         .client()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !client.keeps_removals() {
+        return Ok(());
+    }
     let noted = || -> agentconnect_core::Result<()> {
         let Some(mut group) = client.load_group(&gid)? else {
             return Ok(());

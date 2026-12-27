@@ -496,7 +496,8 @@ impl<S: Store> Client<S> {
         self.keeps_epoch_keys = on;
     }
 
-    /// Whether this client keeps what [`Group::note_removal`] is told.
+    /// Whether this client keeps what [`Group::note_removal`] is told. While
+    /// it doesn't, that call stores nothing.
     #[must_use]
     pub fn keeps_removals(&self) -> bool {
         self.keeps_epoch_keys

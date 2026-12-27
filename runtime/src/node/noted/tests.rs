@@ -17,7 +17,7 @@ const TOKEN: &str = "human token";
 /// A node whose core keeps what a re-sync needs, and a member of its group:
 /// identity, instance id and mailbox.
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     node: Native,
     group: String,
     peer: String,
@@ -48,7 +48,7 @@ fn world() -> World {
     })
     .unwrap();
     World {
-        _dir: dir,
+        dir,
         node,
         group,
         peer,
@@ -266,4 +266,141 @@ async fn what_removes_nobody_is_queued_without_a_note() {
         .unwrap();
     let (noted, queued) = w.state();
     assert_eq!((noted, queued.len()), (vec![], 3));
+}
+
+/// Two groups, each with a connection whose lifetime is over; `damage` runs on
+/// the core's store, and with `refused` the first one can't be ended. After one pass of the knock timer: which connections
+/// stopped, how many removals are queued, and the codes that the human is told.
+fn two_due_connections(
+    keeps: bool,
+    damage: Option<&str>,
+    refused: bool,
+) -> (Vec<bool>, usize, Vec<Value>) {
+    use crate::knocks::owner::KnockOwnerHost as _;
+    use crate::node::test_support::{core_store, node_on_keys};
+
+    let keys = std::sync::Arc::new(crate::platform::MemoryKeyStore::new());
+    let clock = agentconnect_core::clock::FakeClock::new(std::time::Duration::from_hours(482_136));
+    let timer = std::sync::Arc::new(crate::platform::TokioTimer);
+    let (dir, node, group) = node_on_keys(std::sync::Arc::new(clock), timer, keys.clone());
+    let peer = core_peer(&node, &group);
+    let w = World {
+        instance: String::new(),
+        mailbox: String::new(),
+        dir,
+        node,
+        group,
+        peer,
+    };
+    w.keep_notes(true);
+    let instance = in_core(&w.node, &w.group, |g, c| {
+        // So that there is a record to damage.
+        g.note_removal(c, "ac:v0:someone", None).unwrap();
+        let members = g.members().unwrap();
+        let m = members.iter().find(|m| m.identity == w.peer).unwrap();
+        m.instance_id_hex()
+    });
+    let instances = json!([{"instance_id": instance, "mailbox_id": "mb-k"}]).to_string();
+    let other = "bm9uZW5vbmVub25lbm9uZQ".to_owned();
+    w.node
+        .tx(|tx| {
+            let texts = |v: &[&String]| -> Vec<SqlValue> {
+                v.iter().map(|v| SqlValue::Text((*v).clone())).collect()
+            };
+            let columns = tx.query(
+                "SELECT group_concat(name, ', ') FROM pragma_table_info('groups') \
+                 WHERE name != 'group_id'",
+                &[],
+            )?;
+            let SqlValue::Text(columns) = &columns[0][0] else {
+                panic!("{columns:?}")
+            };
+            tx.execute(
+                &format!(
+                    "INSERT INTO groups (group_id, {columns}) SELECT ?, {columns} FROM groups \
+                     WHERE group_id = ?"
+                ),
+                &texts(&[&other, &w.group]),
+            )?;
+            for (group, request) in [(&w.group, "kn-0"), (&other, "kn-1")] {
+                tx.execute(
+                    "INSERT INTO members (group_id, identity, instances) VALUES (?, ?, ?)",
+                    &texts(&[group, &w.peer, &instances]),
+                )?;
+                tx.execute(
+                    "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, \
+                     request_id, rule_hash, approved_at, expires_at, mailbox_id) \
+                     VALUES (?, ?, 'od', 'owner_domain', 'knock', ?, 'h-od', 0, 1, 'mb-k')",
+                    &texts(&[group, &w.peer, &request.to_owned()]),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    if let Some(damage) = damage {
+        let core = core_store(w.dir.path(), keys.as_ref());
+        assert_ne!(core.execute(damage, []).unwrap(), 0);
+    }
+    w.keep_notes(keeps);
+    let host = crate::node::knocks::NodeKnockHost::new(&w.node).unwrap();
+    if refused {
+        let stuck = format!(
+            "CREATE TRIGGER stuck BEFORE UPDATE ON auto_connections WHEN old.group_id = '{}' \
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+            w.group
+        );
+        w.node.tx(|tx| tx.execute(&stuck, &[])).unwrap();
+    }
+    assert_eq!(host.end_due().is_err(), refused);
+    let ending = "SELECT ending IS NOT NULL FROM auto_connections ORDER BY rowid";
+    let stopped = query(&w.node, ending)
+        .iter()
+        .map(|r| r[0] == SqlValue::Integer(1))
+        .collect();
+    let queued = query(&w.node, "SELECT 1 FROM outbox WHERE kind = 'commit'").len();
+    let told = "SELECT json_extract(data, '$.code') FROM events \
+         WHERE type = 'auto_connection_end_failed'";
+    let told = query(&w.node, told)
+        .into_iter()
+        .map(|mut r| match r.remove(0) {
+            SqlValue::Text(code) => code.into(),
+            other => panic!("{other:?}"),
+        });
+    (stopped, queued, told.collect())
+}
+
+/// Whom the removal is for can't be noted: delivery stops all the same, no
+/// removal is queued without a note, and the human hears it. The connections
+/// after that one end as ever.
+#[tokio::test]
+async fn a_connection_stops_also_if_its_removal_cant_be_noted() {
+    let damage = "UPDATE agentconnect_records SET value = 'x' \
+         WHERE instr(CAST(key AS TEXT), 'resync-standing') > 0";
+    assert_eq!(
+        two_due_connections(true, None, false),
+        (vec![true, true], 2, vec![])
+    );
+    assert_eq!(
+        two_due_connections(true, Some(damage), false),
+        (vec![true, true], 1, vec![json!("not_noted")])
+    );
+}
+
+/// The store refuses to end one connection: the pass fails and is tried again,
+/// but the connections after that one have ended.
+#[tokio::test]
+async fn a_connection_that_cant_be_ended_keeps_no_other() {
+    let ended = two_due_connections(true, None, true);
+    assert_eq!(ended, (vec![false, true], 1, vec![]));
+}
+
+/// While the core keeps no notes, a removal is queued whatever state the group
+/// is in there.
+#[tokio::test]
+async fn without_notes_a_removal_doesnt_need_the_core() {
+    let damage = "UPDATE openmls_group_data SET group_data = 'x'";
+    assert_eq!(
+        two_due_connections(false, Some(damage), false),
+        (vec![true, true], 2, vec![])
+    );
 }

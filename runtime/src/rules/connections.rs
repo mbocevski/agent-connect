@@ -150,6 +150,8 @@ pub trait ConnectionsHost {
     fn queued_commits(&self, tx: &dyn Tx) -> Result<Vec<(String, Json)>, StorageError>;
 
     /// Queue a commit for `group_id` (`Engine._enqueue("commit", ...)`).
+    /// `false`: nothing is queued, because the core couldn't note whom it
+    /// removes; the caller's transaction goes on.
     ///
     /// # Errors
     ///
@@ -159,7 +161,7 @@ pub trait ConnectionsHost {
         tx: &mut dyn Tx,
         group_id: &str,
         intent: &Json,
-    ) -> Result<(), StorageError>;
+    ) -> Result<bool, StorageError>;
 
     /// Drop what `identity`'s instances (`held`; `None`: all of them) sent to
     /// the group that still waits (`Engine.drop_pending_from`).
@@ -454,8 +456,10 @@ pub fn end_now(
         .queued_commits(tx)?
         .iter()
         .any(|(group, intent)| group == group_id && Value::from(intent) == wanted);
-    if !queued {
-        h.enqueue_commit(tx, group_id, &removal)?;
+    if !queued && !h.enqueue_commit(tx, group_id, &removal)? {
+        // Delivery stops all the same: only the removal waits for the human,
+        // who revokes it again.
+        return removal_failed(h, tx, group_id, identity, "not_noted");
     }
     Ok(())
 }

@@ -1501,7 +1501,9 @@ Everything here is the human token's. The agent hears of a connection only from
   connection's instances are out the connection has ended and your sends go
   to the group again. If that removal fails for good, you hear
   `auto_connection_end_failed`, sends stay refused, and revoking it again
-  queues the removal again. When the daemon doesn't know which instances the
+  queues the removal again. The event's `code` is `not_noted` if the daemon
+  couldn't record whom the removal is for: delivery has stopped, and the
+  removal wasn't queued. When the daemon doesn't know which instances the
   connection brought in (the event's `code` is `no_instance`), revoking again
   can't help: `agentconnect trust revoke <group> <member> --all-instances`
   removes the member as a whole, including instances of it you approved
