@@ -3134,6 +3134,14 @@ impl Group {
         };
         let standing = self.standing(client)?;
         let unconfirmed = standing.is_some_and(|s| s.before.is_some());
+        // Noted in an unconfirmed group too: it counts once that is confirmed.
+        let members = self.members()?;
+        for m in &members {
+            let is_m = |a: &LeafInfo| a.identity == m.identity && a.instance_id == m.instance_id;
+            if added.iter().any(is_m) {
+                kept.join(m, self.epoch());
+            }
+        }
         if !kept.is_empty() && !unconfirmed {
             let k = self
                 .policy()?
@@ -3142,14 +3150,6 @@ impl Group {
                 .map_or(FOLLOWERS, |f| f.identities);
             let me = self.member_info(self.mls.own_leaf_index())?;
             let k = usize::try_from(k).map_err(|_| Error::Internal("freshness identities"))?;
-            let members = self.members()?;
-            for m in &members {
-                let is_m =
-                    |a: &LeafInfo| a.identity == m.identity && a.instance_id == m.instance_id;
-                if added.iter().any(is_m) {
-                    kept.join(m, self.epoch());
-                }
-            }
             kept.erase_followed(&me, &members, k);
         }
         if self.mls.is_active() {

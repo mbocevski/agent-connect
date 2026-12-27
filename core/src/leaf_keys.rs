@@ -356,10 +356,11 @@ impl KeptKeys {
     }
 
     /// The instance came back in `epoch`: that is the first one of its view
-    /// without any of these leaves. Who was heard before may have been on
-    /// another branch, with the same numbers.
+    /// without any of these leaves. Who was heard or joined before may have
+    /// done so on another branch, with the same numbers.
     pub fn come_back(&mut self, epoch: u64) {
         self.heard.clear();
+        self.joined.clear();
         for k in &mut self.keys {
             k.until = epoch;
         }
@@ -627,6 +628,22 @@ mod tests {
         assert_eq!(kept.keys.len(), 1);
         // The numbers go from the epoch it came back in.
         kept.hear(&members[1], 10);
+        kept.erase_followed(&members[0], &members, 2);
+        assert_eq!(kept.keys.len(), 0);
+    }
+
+    /// Nor did an epoch of the other branch in which somebody joined.
+    #[test]
+    fn who_joined_before_the_return_was_there_at_it() {
+        let members = [member(0, "a"), member(1, "b"), member(2, "c")];
+        let mut kept = KeptKeys::default();
+        kept.keep(key(1), 20, Some(0));
+        kept.join(&members[2], 22);
+        kept.come_back(9);
+        kept.hear(&members[1], 9);
+        kept.erase_followed(&members[0], &members, 2);
+        assert_eq!(kept.keys.len(), 1, "the other one hasn't followed");
+        kept.hear(&members[2], 9);
         kept.erase_followed(&members[0], &members, 2);
         assert_eq!(kept.keys.len(), 0);
     }
