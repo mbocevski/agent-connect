@@ -554,8 +554,25 @@ days it would block every Welcome.
 The instance accepts the Welcome only if it opens so, passes SPEC §6.3's checks
 and a rejoin's (the group it named, the recorded `created_by`), and the member
 that sent it had the same identity and `signature_key` in the instance's last
-epoch. It refuses one from an identity it tried to remove since. The roster
-must hold the instance itself, and nobody twice.
+confirmed epoch. The roster must hold the instance itself, and nobody twice. And
+the member that sent it isn't one that the instance tried to remove.
+
+**The last confirmed epoch** is the last one that the instance shared with another
+member, not the newest of its own view: own commits may have reached nobody.
+
+**Whom it tried to remove.** Removing an identity bars all its instances.
+Removing single instances bars only those. Otherwise a person who removed one
+lost device of their own couldn't be let back in by their other one. A thief gains
+nothing by it: whoever answers needs a `signature_key` from that roster.
+
+A removal counts from the moment the person asks for it, before it is queued, so
+that a crash can leave an entry too many, but never one too few. It counts also if
+the relay refuses the commit, or its attempts run out: the relay and the member
+to be removed can bring that about together. It ends when neither the last shared
+epoch nor the current one has such an instance, when the person withdraws it, or
+when the instance adds exactly that one again. Confirming the group ends none whose
+instance is still there. Otherwise the relay would only have to force a second
+re-sync.
 
 It then replaces what it held of the group, except for one record. Until the
 new group is confirmed, it keeps the epoch, the roster and the leaf's keys of
@@ -577,9 +594,25 @@ group starts **unconfirmed**.
 `control.beacon` in the new epoch, after a random 0 to 10 seconds, whether or
 not the policy sets `freshness`. The group is confirmed once the instance has
 authenticated a beacon, sealed in the Welcome's epoch or a later one, from `k`
-identities that were members in its last epoch. `k` is the policy's
+identities of its last confirmed epoch. `k` is the policy's
 `identities` if it sets an interval, and 2 otherwise. The instance's own
-identity doesn't count, nor one it tried to remove since. The committer's does.
+identity doesn't count. The committer's does.
+
+**Whose beacon counts.** Only that of an instance in the last confirmed roster,
+by its `signature_key`, that the instance didn't try to remove. That goes for an
+anchor too. A new instance of a known identity doesn't count: whoever has a
+removed device may also have the identity's key, and can certify another one in a
+fork. An `instance_id` proves nothing for the same reason. Nor does an instance
+count that one the instance tried to remove let in, directly or through others.
+The price: a person who has replaced their only device meanwhile doesn't count,
+and the human may have to confirm.
+
+**Own changes that nobody saw.** The instance may have taken away an anchor or an
+admin's role in a commit that the relay accepted and showed to nobody. The older
+policy would then let that anchor confirm. So it keeps the policy of its own
+newest view as well. An anchor confirms only if both policies name it, and for
+`k` and `require_verified` the stricter one counts. The human is told which own
+changes didn't survive.
 
 An instance whose group is unconfirmed says so: its beacons carry
 `"unconfirmed": true`. Such a beacon confirms nothing, and doesn't count for
@@ -599,8 +632,7 @@ starts stale. Elsewhere it is today's risk of a commit withheld.
 They may also be honest and held back themselves, in the epoch before a
 removal, with the removed member still in their view. Then the instance ends
 where it would have been without a re-sync: in that same view. And identities
-count, not instances: a removed instance of a known identity counts as that
-identity.
+count, not instances: several instances of one identity are one voice.
 
 **When there aren't `k` such identities:**
 
@@ -612,7 +644,7 @@ identity.
     leaves by identity, `instance_id` and `signature_key`, so neither side had
     a second instance;
   - the roles and the policy are the same;
-  - the instance didn't try to remove the other one since.
+  - the instance didn't try to remove the other one.
 
   The only one who could answer is the instance it was already talking to.
 
@@ -1028,7 +1060,9 @@ feature is off until slice 7.
    fails check 4, from a committer that skipped it; a commit whose seal doesn't
    open; one that opens for a member that stored no key; a leaf without the
    capability; an old copy that can't open the Welcome; a Welcome from a member
-   the instance didn't know, or from one it tried to remove. **An unanswered
+   the instance didn't know, or from one it tried to remove, also after that
+   member's own commits and after a confirmed return; another key under a known
+   `instance_id`; an expired request that is committed all the same. **An unanswered
    request after the instance is back:** a second request that names the first
    one's KeyPackage is committed before and after the second one's expiry.
    Before the instance's Update it can join; after it, every member rejects the
@@ -1101,6 +1135,8 @@ security review each.
 
 | ADR-013 C | Here | Why |
 |---|---|---|
+| Any committer the instance knew in its last epoch | One of the last epoch it shared with another member, and none it tried to remove | Its own newest epoch may be one that nobody else saw |
+| (a) Beacons from identities that were countable before the re-sync, or the anchor | From their instances in that roster, by `signature_key`, and none that was to be removed. The same goes for the anchor | A removed device's identity can certify a new one in a fork |
 | The Welcome is wrapped as in a rejoin | Sealed to the replaced leaf's key | An old copy of the keys |
 | "It gains nothing it doesn't already have" | Corrected | As above |
 | Receivers refuse a request from a leaf heard from later | Only a would-be committer does | Members saw different messages, so a check on receipt would split the group |
