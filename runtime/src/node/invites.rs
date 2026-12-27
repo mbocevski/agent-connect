@@ -20,7 +20,7 @@ use crate::platform::{Timer, Transport};
 use crate::pyjson::Json;
 use crate::relay::RelayError;
 use crate::store::invites::{self, InviteRow, NewInvite};
-use crate::store::{kv, members};
+use crate::store::{GroupRow, groups, kv, members};
 
 /// What the invites' host keeps on the node: what it reads of the
 /// configuration, and the invites being registered in this run
@@ -50,13 +50,15 @@ pub(super) struct InviteState {
 
 /// Test hooks into the join secrets' steps: `between` runs once inside
 /// [`InviteApiHost::start_join`], after the secret is kept and before the
-/// join is added; `blocked` hears when a sweep of the join secrets waits
+/// join is added; `adding` runs once before an invite's row is stored;
+/// `blocked` hears when a sweep of the join secrets waits
 /// for a join being started.
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct JoinSecretHooks {
     pub(super) between: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) blocked: std::sync::Mutex<Option<std::sync::mpsc::Sender<&'static str>>>,
+    pub(super) adding: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(test)]
@@ -184,9 +186,22 @@ impl<T: Transport + 'static, M: Timer + 'static> InviteApiHost for NodeInvites<'
         crate::platform::in_transaction()
     }
 
-    fn add_invite(&self, invite: &NewInvite<'_>) -> Result<(), GroupError> {
+    fn add_invite(
+        &self,
+        invite: &NewInvite<'_>,
+        allowed: &dyn Fn(Option<&GroupRow>) -> Result<(), GroupError>,
+    ) -> Result<(), GroupError> {
+        #[cfg(test)]
+        if let Some(adding) = super::lock(&self.node.invites.hooks.adding).take() {
+            adding();
+        }
         let now = self.node.now_secs();
-        self.node.stored(|tx| invites::add_invite(tx, invite, now))
+        self.node.stored(|tx| {
+            if let Err(refused) = allowed(groups::get(&*tx, invite.group_id)?.as_ref()) {
+                return Ok(Err(refused));
+            }
+            invites::add_invite(tx, invite, now).map(Ok)
+        })?
     }
 
     fn delete_invite(&self, invite_id: &str) -> Result<(), GroupError> {
@@ -1762,6 +1777,47 @@ mod tests {
             .transaction(|tx| tx.query("SELECT 1 FROM invites", &[]))
             .unwrap();
         assert_eq!(rows.len(), 0);
+    }
+
+    /// A commit followed once the call has checked its group closes the invites
+    /// that it finds. The new one isn't there yet, so the group is checked again
+    /// where it is stored: it is refused, with no row and no word to
+    /// the relay. An invite for another instance of its own needs no permission.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_right_withdrawn_as_an_invite_is_made_leaves_none_open() {
+        let withdrawn = "policy = json_set(policy, '$.owner', 'ac:v0:other', '$.invite', 'owner')";
+        let digest = HumanDigest::for_tests("t");
+        for (change, replica, want) in [
+            (withdrawn, false, Some((403, "forbidden"))),
+            (withdrawn, true, None),
+            ("status = 'left'", false, Some((404, "not_found"))),
+            ("status = 'left'", true, Some((404, "not_found"))),
+            ("out_of_sync = 1", false, Some((409, "out_of_sync"))),
+        ] {
+            let w = world();
+            let node = Arc::new(w.node);
+            let committing = Arc::clone(&node);
+            let sql = format!("UPDATE groups SET {change}");
+            *crate::node::lock(&node.invites.hooks.adding) = Some(Box::new(move || {
+                committing
+                    .stored(|tx| tx.execute(&sql, &[]).map(drop))
+                    .unwrap();
+            }));
+            let human = Caller::Human(digest.admit("t").unwrap());
+            let made = node
+                .create_invite(&human, &w.group, &body(&json!({"replica": replica})))
+                .await;
+            let refused = made.err().map(|e| (e.status, e.code));
+            let want = want.map(|(status, code): (u16, &str)| (status, code.to_owned()));
+            assert_eq!(refused, want, "{change} {replica}");
+            let rows = node
+                .stored(|tx| tx.query("SELECT 1 FROM invites", &[]))
+                .unwrap();
+            let one = usize::from(want.is_none());
+            assert_eq!(rows.len(), one, "{change} {replica}");
+            let posts = w.relay.requests();
+            assert_eq!(posts.len(), one, "{change} {replica}");
+        }
     }
 
     /// A replica invite is pinned to a device key, another host's: anything
