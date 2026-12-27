@@ -124,7 +124,10 @@ where
 }
 
 /// The close frame that ends the connection, skipping anything before it.
-async fn close_frame(ws: &mut common::Ws) -> (CloseCode, String) {
+async fn close_frame<S>(ws: &mut WebSocketStream<S>) -> (CloseCode, String)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     loop {
         let msg = tokio::time::timeout(GUARD, ws.next())
             .await
@@ -665,6 +668,105 @@ async fn acks_over_the_rate_wait_for_a_token_instead_of_being_dropped() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// One frame a second, so that a client that sent many acks always has the next
+/// frame waiting.
+fn one_frame_a_second() -> WsLimits {
+    WsLimits {
+        frames_per_sec: 1,
+        frame_burst: 1,
+        ..test_ws_limits()
+    }
+}
+
+/// Send 50 acks at once.
+async fn acks<S>(ws: &mut WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    for _ in 0..50 {
+        let ack = json!({"t": "ack", "msg_id": fresh_id()}).to_string();
+        ws.send(Message::text(ack)).await.unwrap();
+    }
+}
+
+/// Send 50 acks, of which the second is waiting for its token now.
+async fn busy<S>(h: &Harness, ws: &mut WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    acks(ws).await;
+    settle(h, "agentconnect_relay_frames_rate_limited_total", 1).await;
+}
+
+/// The reason a connection ends with once the ack that waits is handled, and
+/// before the next one is.
+async fn ended<S>(h: &Harness, ws: &mut WebSocketStream<S>) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    h.timer.advance(Duration::from_secs(1));
+    let reason = close_frame(ws).await.1;
+    assert_eq!(
+        metric(h, "agentconnect_relay_frames_rate_limited_total"),
+        1,
+        "no frame after that one"
+    );
+    reason
+}
+
+#[tokio::test]
+async fn a_client_that_never_stops_sending_is_replaced() {
+    let h = Harness::with_ws_limits(WsLimits {
+        max_per_mailbox: 1,
+        ..one_frame_a_second()
+    })
+    .await;
+    let mut old = h.client(1).await;
+    busy(&h, &mut old.ws).await;
+    let _new = h.client(1).await;
+    assert_eq!(ended(&h, &mut old.ws).await, "replaced");
+}
+
+#[tokio::test]
+async fn a_client_that_never_stops_sending_makes_room_when_the_relay_is_full() {
+    let h = Harness::with_ws_limits(WsLimits {
+        max_connections: 2,
+        ..one_frame_a_second()
+    })
+    .await;
+    let src =
+        |ip: &str| agentconnect_relay::conn::SourceKey::of(ip.parse::<std::net::IpAddr>().unwrap());
+    let (many, other) = (src("192.0.2.1"), src("198.51.100.1"));
+    let mut oldest = duplex_authed(&h, many, 1).await;
+    let _second = duplex_authed(&h, many, 2).await;
+    busy(&h, &mut oldest).await;
+    let _newcomer = duplex_authed(&h, other, 3).await;
+    assert_eq!(ended(&h, &mut oldest).await, "relay_full");
+}
+
+#[tokio::test]
+async fn a_client_that_never_stops_sending_is_closed_when_the_relay_stops() {
+    let h = Harness::with_ws_limits(one_frame_a_second()).await;
+    let mut client = h.client(1).await;
+    busy(&h, &mut client.ws).await;
+    h.relay.stop();
+    assert_eq!(ended(&h, &mut client.ws).await, "shutting_down");
+}
+
+#[tokio::test]
+async fn a_client_that_never_stops_sending_is_shed_past_the_read_budget() {
+    let h = Harness::with_ws_limits(WsLimits {
+        read_buffer_bytes: 1000,
+        ..one_frame_a_second()
+    })
+    .await;
+    // The acks themselves are past the budget: told to go before the second
+    // one is handled, so nothing waits for a token.
+    let mut ws = duplex_authed(&h, agentconnect_relay::conn::SourceKey::unknown(), 1).await;
+    acks(&mut ws).await;
+    assert_eq!(close_frame(&mut ws).await.1, "read_budget");
 }
 
 #[tokio::test]

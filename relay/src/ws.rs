@@ -866,11 +866,14 @@ impl<'r, S: Store> Conn<'r, S> {
             let next_ping = self.next_ping;
             let flow = tokio::select! {
                 biased;
-                incoming = self.socket.recv() => self.on_message(incoming, Some(registration)).await,
+                // The reasons to end come before the socket: a client that
+                // always has a frame waiting would hide them. The rest comes
+                // after it: a readable frame shows that the client is alive.
                 () = registration.replaced.notified() => self.replaced(),
                 () = self.kick.notified() => self.evicted(),
                 () = self.rx.evict.notified() => self.shed(),
                 () = crate::relay::until_true(&mut self.stop) => self.stopping(),
+                incoming = self.socket.recv() => self.on_message(incoming, Some(registration)).await,
                 () = registration.notify.notified() => {
                     if self.flush(registration).await { Flow::Continue } else { Flow::Stop }
                 }

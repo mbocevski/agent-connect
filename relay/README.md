@@ -151,7 +151,8 @@ proxy has no per-source share there, only the total.
   and go at the auth deadline. Authenticated connections are capped per
   source, and at the total a newcomer takes the place of the oldest
   connection of the source holding the most, so free mailboxes from a few
-  sources can't take every slot.
+  sources can't take every slot. A connection that has to end
+  ends after the frame being handled, whatever its client has sent since.
 - **Liveness.** The relay pings every connection. Only a whole message or
   the answer to the relay's own ping counts as activity; while a client is
   in the middle of a message, the bytes must keep arriving at the minimum
