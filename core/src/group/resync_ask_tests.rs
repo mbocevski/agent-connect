@@ -1195,3 +1195,71 @@ fn keys_of_confirmed_epochs_stay_in_a_fork_far_ahead() {
     confirm(&mut w, 0);
     assert!(up_to_shared(&w).len() < before.len());
 }
+
+/// The leaf of a member that joined long ago and never committed is no reason
+/// to refuse the Welcome.
+#[test]
+fn an_instance_comes_back_to_a_group_with_an_expired_leaf() {
+    use super::super::leaf_lifetime_tests::{add_long_ago, client};
+    let mut w = group_of("reader", 3);
+    let mut reader = client("reader", &Arc::new(crate::clock::FakeClock::default()));
+    reader.list_resync_for_testing();
+    let commit = add_long_ago(&w.cs[0], &mut w.gs[0], &reader);
+    for i in [1, 2] {
+        w.gs[i].process(&w.cs[i], &commit).unwrap();
+    }
+    fall_behind(&mut w, 2);
+    let_in(&mut w, 2, 1, "k");
+    assert_eq!(w.gs[2].members().unwrap().len(), 4);
+    w.all_heard();
+}
+
+/// Whoever copied the store before the instance's last commit can't come back
+/// in its place: the group's leaf isn't the one the copy has the key of.
+#[test]
+fn an_old_copy_cant_ask_nor_open_the_welcome() {
+    use super::super::leaf_key_tests::{World, opened};
+    use crate::provider::DbKey;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stolen) = (dir.path().join("own.db"), dir.path().join("copy.db"));
+    let db = DbKey::generate(&Rng::for_test("old-copy-db")).unwrap();
+    let mut w = World::with_file(&["copied-0", "copied-1", "copied-2"], &path, &db);
+    for i in 0..3 {
+        super::super::resync_commit_tests::list(&mut w, i);
+    }
+    w.all_heard();
+    // It has a request too, that nobody answered yet.
+    let earlier = ask(&mut w, 2);
+    std::fs::copy(&path, &stolen).unwrap();
+    let clock = Arc::new(crate::clock::FakeClock::default());
+    let mut copy = opened("copied-2", &stolen, &db, &clock);
+    copy.list_resync_for_testing();
+    let gid = w.gs[2].group_id().to_vec();
+    let mut held = copy.load_group(&gid).unwrap().unwrap();
+    assert_eq!(held.epoch(), w.gs[2].epoch());
+
+    let out = w.update(2);
+    w.accept(2, &out);
+    fall_behind(&mut w, 2);
+    let sender = mailbox(&w, 2);
+    let theirs = held.request_resync(&copy, 7 * DAY).unwrap();
+    for made in [&earlier, &theirs] {
+        let refused = w.gs[1].open_resync(&w.cs[1], &sender, made.epoch, &made.ct);
+        let not_named = Error::InvalidResyncRequest("leaf not named");
+        assert_eq!(refused.map(|_| ()), Err(not_named));
+    }
+    let asked = ask(&mut w, 2);
+    let welcome = answered(&mut w, 1, 2, &asked);
+    let refused = copy.join_resynced(&gid, &welcome, "k", b"").unwrap_err();
+    assert_eq!(refused, Error::WelcomeAuth);
+    // Nor would it if it knew the request: none of its keys opens it.
+    let label = &b"agentconnect/v0/resync-welcome"[..];
+    let info = [label, &gid, &asked.digest].concat();
+    let (enc, ct) = welcome.split_at(KEM_CIPHERTEXT_LEN);
+    let none = held.open_sealed_to_leaf(&copy, &info, enc, ct);
+    assert_eq!(none, Err(Error::WelcomeAuth));
+    let own = w.gs[2].open_sealed_to_leaf(&w.cs[2], &info, enc, ct);
+    assert!(own.is_ok());
+    back(&mut w, 2, &welcome, "k");
+    w.all_heard();
+}
