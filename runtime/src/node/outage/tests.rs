@@ -852,17 +852,61 @@ fn a_notice_of_a_loss_that_is_passed_is_told_all_the_same() {
 /// join lose it; not what is held here for that join.
 #[test]
 fn what_is_held_for_a_join_isnt_noted_as_refused() {
-    let w = world();
-    let (_, mut frame) = message_of("g", "m-1");
+    let mut w = world();
+    let mut frame = w.message("m-1");
+    let group = group_of(&frame).unwrap().to_owned();
     frame[CONNECTION_KEY] = json!(w.node.link.connections());
-    w.node.outage.refuse("g", w.node.link.connections());
-    w.node.park("g", &frame["env"]);
-    let noted = || w.node.outage.state().groups["g"].refused.len();
+    w.node.outage.refuse(&group, w.node.link.connections());
+    w.node.park(&group, &frame["env"]);
+    let noted = || w.node.outage.state().groups[&group].refused.len();
     assert!(w.node.waits_behind(&frame).is_err());
     assert_eq!(noted(), 0);
     frame["env"]["msg_id"] = json!(named_id("m-2"));
     assert!(w.node.waits_behind(&frame).is_err());
     assert_eq!(noted(), 1);
+}
+
+/// A message whose envelope is malformed is dropped once it is handled, so a
+/// join doesn't lose it, and what a relay wrote into it isn't kept. A notice of
+/// a loss has no envelope and is noted.
+#[test]
+fn a_malformed_message_isnt_noted_as_refused() {
+    let mut w = world();
+    let sound = w.message("m-1");
+    let group = group_of(&sound).unwrap().to_owned();
+    let mut malformed = sound.clone();
+    malformed["env"]["epoch"] = json!("e".repeat(200_000));
+    let notice = marker(&sound["env"], "application");
+    let on = w.node.link.connections();
+    // Without room for a copy, a message that fails is noted too.
+    for n in 0..MAX_KEPT {
+        let now = Moment::of(SystemTime::UNIX_EPOCH);
+        w.node
+            .outage
+            .keep((None, &format!("k-{n}")), &json!({}), on, now, 1);
+    }
+    for (what, frame, expected) in [
+        ("malformed", malformed, 0),
+        ("sound", sound, 1),
+        ("a notice", notice, 1),
+    ] {
+        let key = subject(&frame).unwrap().1;
+        for fails in [false, true] {
+            w.node.outage.state().groups.clear();
+            if fails {
+                let now = Moment::of(SystemTime::UNIX_EPOCH);
+                w.node.outage.begin(Some(&key), Some(on), None);
+                w.node.outage.keep((Some(&group), &key), &frame, on, now, 1);
+            } else {
+                let mut frame = frame.clone();
+                frame[CONNECTION_KEY] = json!(on);
+                w.node.outage.refuse(&group, on);
+                assert!(w.node.waits_behind(&frame).is_err(), "{what}");
+            }
+            let noted = w.node.outage.state().groups[&group].refused.len();
+            assert_eq!(noted, expected, "{what}, fails: {fails}");
+        }
+    }
 }
 
 /// While nobody can tell whether refused messages are safe, each is noted, up

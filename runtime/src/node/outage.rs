@@ -378,11 +378,7 @@ impl State {
         }
         let env = frame
             .get("env")
-            .filter(|_| !sure && shut.refused.len() + 1 < MAX_UNSURE)
-            .filter(|env| {
-                let fits = |id| text(env, id).is_some_and(|id| id.len() <= envelope::MAX_ID_LEN);
-                fits("sender") && fits("msg_id")
-            });
+            .filter(|_| !sure && shut.refused.len() + 1 < MAX_UNSURE);
         shut.refused.push(Refused {
             connection,
             arrival,
@@ -632,7 +628,9 @@ impl Outage {
         if !fits || state.kept.len() >= MAX_KEPT {
             if let Some(group) = group {
                 state.close(group, connection);
-                state.note_refused(group, frame, connection, false);
+                if well_formed(frame) {
+                    state.note_refused(group, frame, connection, false);
+                }
             }
             state.leave_welcome(connection);
             return None;
@@ -1067,6 +1065,14 @@ impl Outage {
     }
 }
 
+/// Whether `frame` has no envelope, or a sound one. A message with another is
+/// dropped once it is handled, so no join loses it, and what a relay may write
+/// into it has no limit.
+fn well_formed(frame: &Value) -> bool {
+    let env = frame.get("env");
+    env.is_none_or(|env| envelope::problem(env).is_none())
+}
+
 /// Whether `frame` delivers a Welcome.
 fn is_welcome(frame: &Value) -> bool {
     let env = frame
@@ -1329,7 +1335,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if self.outage.refuses(group, &key, marked, connections) {
             // What is journalled is no loss: the replay records it.
-            if !self.is_held(group, frame) {
+            if !self.is_held(group, frame) && well_formed(frame) {
                 let safety = self.safety(frame);
                 if safety != Some(true) {
                     let on = marked.unwrap_or(connections);
