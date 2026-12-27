@@ -486,7 +486,12 @@ impl<T: Transport + 'static, M: Timer + 'static> PolicyHost for GroupsHost<'_, '
     }
 
     fn enqueue_commit(&self, group_id: &str, payload: &Json) -> Result<(), GroupError> {
-        FollowupHost::enqueue(self, "commit", Some(group_id), payload)
+        let now = self.t.now_secs();
+        self.stored(|tx| {
+            super::noted::enqueue_commit(self.t.databases(), tx, group_id, payload, now)
+        })?;
+        self.t.wake_outbox();
+        Ok(())
     }
 }
 

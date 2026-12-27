@@ -1036,6 +1036,49 @@
   },
   {
     "method": "GET",
+    "path": "/v0/groups/{gid}/removals",
+    "handler": "_removals",
+    "summary": "The removals from this group that this instance noted and hasn't seen land, one that failed for good included. Whoever one is for can't let this instance back into the group if it falls out of sync. `mailbox_id` names one instance; it is `null` if the whole member is to go. `instance_id` is `null` too for an instance that the group's list no longer has. The list is empty while the daemon keeps no such notes.",
+    "request": null,
+    "response": {
+      "removals": [
+        {
+          "identity": "str",
+          "display_name": {
+            "$opt": "str"
+          },
+          "mailbox_id": {
+            "$opt": "str"
+          },
+          "instance_id": {
+            "$opt": "str"
+          }
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/removals/withdraw",
+    "handler": "_withdraw_removal",
+    "summary": "Take back one of the removals that `GET /v0/groups/{gid}/removals` lists, named by its `identity` and `mailbox_id` as they are there (no `mailbox_id`: the removal of the whole member). It is never sent if it wasn't yet, and this member may let your instance back into the group again. Taking back the removal of a member leaves one of a single instance as it is. `status` is `withdrawn`. `succession_waits` is true if admins voted to replace this member as the owner and that change still waits here: it goes on, and once this daemon commits it, the member is noted again. An admin who voted can take the vote back with `POST /v0/groups/{gid}/succession/withdraw`. `404 not_found` if no such removal is noted; `409 removal_in_flight` while it may still land (one that the relay refused can still land until the group's next change); `409 whole_member_noted`, `409 connection_ending` and `409 resync_unconfirmed` say what is in the way.",
+    "request": {
+      "identity": "str",
+      "mailbox_id?": "str"
+    },
+    "response": {
+      "status": "str",
+      "succession_waits": "bool"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "GET",
     "path": "/v0/groups/{gid}/safety",
     "handler": "_safety",
     "summary": "The group's safety policy: the effective `settings` (with per-sender `senders` overrides) and the group's own `overrides` of the defaults in `[policy]`.",
@@ -1328,7 +1371,7 @@
     "method": "POST",
     "path": "/v0/trust/rules/{name}/disable",
     "handler": "_rule_disable",
-    "summary": "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. `end_connections: true` is the kill switch: in the same transaction every live connection the rule made stops delivering both ways, and the removal of its peer's instances is queued. Sends to its group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed` and they stay refused until the human revokes the connection again. The rule's approvals not carried out yet go to the human at their next check, unless `withdraw: true`: then, in the same transaction, a knock it decided fails (`knock_approval_failed`, code `rule_disabled`) and a join's approval expires, giving back its invite use; an Add already built is removed again once the relay takes it. Later requests wait for the human, and a listing's door stays registered, unless `withdraw_listing: true` (an open rule only): once the rule is off its listing is withdrawn as with `POST /v0/listing/withdraw`, whose answer is `withdrawal` (`null` when this daemon's listing isn't the rule's), and the relay then answers knocks `door_not_open`.",
+    "summary": "Stop a rule at once. Takes no preview, and works outside the separate-OS-user mode. `end_connections: true` is the kill switch: in the same transaction every live connection the rule made stops delivering both ways, and the removal of its peer's instances is queued. Sends to its group are refused (`not_sent`) until that lands; if it fails for good, or can't be queued (`code` is `not_noted`), the human gets `auto_connection_end_failed` and they stay refused until the human revokes the connection again. The rule's approvals not carried out yet go to the human at their next check, unless `withdraw: true`: then, in the same transaction, a knock it decided fails (`knock_approval_failed`, code `rule_disabled`) and a join's approval expires, giving back its invite use; an Add already built is removed again once the relay takes it. Later requests wait for the human, and a listing's door stays registered, unless `withdraw_listing: true` (an open rule only): once the rule is off its listing is withdrawn as with `POST /v0/listing/withdraw`, whose answer is `withdrawal` (`null` when this daemon's listing isn't the rule's), and the relay then answers knocks `door_not_open`.",
     "request": {
       "end_connections?": "bool",
       "withdraw_listing?": "bool",
@@ -1495,7 +1538,7 @@
     "method": "POST",
     "path": "/v0/trust/connections/revoke",
     "handler": "_trust_revoke",
-    "summary": "End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `abandon: true` gives up on an ending connection whose removal can't be made: it ends (`human`), the peer stays in the group as an ordinary member under no rule, and sends go out again; a removal not sent yet is cancelled, and one in flight answers `409 removal_in_flight`. `may_still_land` is `true` if the relay refused the removal and it may take effect after all: `member_removed` and `change_landed` tell of that. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member.",
+    "summary": "End one connection a standing rule made: delivery stops both ways in this transaction, then the instances it brought in are removed. Sends to the group are refused (`not_sent`) until that lands; if it fails for good, or can't be queued (`code` is `not_noted`), the human gets `auto_connection_end_failed`, and revoking it again queues the removal again. `all_instances: true` removes the identity as a whole, instances the human approved included: the way out when no instance of it is known (`no_instance`). `abandon: true` gives up on an ending connection whose removal can't be made: it ends (`human`), the peer stays in the group as an ordinary member under no rule, and sends go out again; a removal not sent yet is cancelled, and one in flight answers `409 removal_in_flight`. `may_still_land` is `true` if the relay refused the removal and it may take effect after all: `member_removed` and `change_landed` tell of that. `identity` may be left out when the group has one such connection. It disables nothing: `rules_still_matching` names the enabled rules that would connect it again. `404 not_found` if there is no live connection with that member.",
     "request": {
       "group_id": "str",
       "identity?": "str",

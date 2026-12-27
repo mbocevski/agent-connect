@@ -192,17 +192,22 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
     }
 
     /// `Engine._enqueue("commit", …)`: queued, and the outbox woken once the
-    /// route commits.
+    /// route commits. Not queued if the core can't note whom it removes.
     fn enqueue_commit(
         &self,
         tx: &mut dyn Tx,
         group_id: &str,
         intent: &Json,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
+        if let Err(e) = crate::node::noted::note(self.t.databases(), group_id, intent) {
+            tracing::warn!(error = %e, "removal_not_queued");
+            return Ok(false);
+        }
         let payload = Json::Object(vec![("intent".into(), intent.clone())]);
-        outbox::enqueue(tx, "commit", Some(group_id), &payload, self.t.now_secs())?;
+        let (databases, now) = (self.t.databases(), self.t.now_secs());
+        crate::node::noted::enqueue_commit(databases, tx, group_id, &payload, now)?;
         self.t.wake_outbox();
-        Ok(())
+        Ok(true)
     }
 
     /// Drop what `identity` (only its `held` instances, when given) sent to
@@ -767,7 +772,7 @@ impl<T: Transport + 'static, M: Timer + 'static> crate::succession::SuccessionHo
         group_id: &str,
         intent: &Json,
     ) -> Result<(), StorageError> {
-        ConnectionsHost::enqueue_commit(self.host, tx, group_id, intent)
+        ConnectionsHost::enqueue_commit(self.host, tx, group_id, intent).map(drop)
     }
 
     /// Queued with the route's write (`Engine._enqueue("app", …)`): the

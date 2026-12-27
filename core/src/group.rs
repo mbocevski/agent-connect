@@ -496,6 +496,13 @@ impl<S: Store> Client<S> {
         self.keeps_epoch_keys = on;
     }
 
+    /// Whether this client keeps what [`Group::note_removal`] is told. While
+    /// it doesn't, that call stores nothing.
+    #[must_use]
+    pub fn keeps_removals(&self) -> bool {
+        self.keeps_epoch_keys
+    }
+
     /// This client's failpoints. **Tests only** (see [`crate::failpoint`]).
     #[doc(hidden)]
     #[must_use]
@@ -2797,6 +2804,22 @@ impl Group {
     #[must_use]
     pub fn has_pending_commit(&self) -> bool {
         self.mls.pending_commit().is_some()
+    }
+
+    /// Whom the commit that waits for the relay's confirmation removes, by the
+    /// identities of the removed leaves; empty without one.
+    ///
+    /// # Errors
+    ///
+    /// A leaf that can't be read.
+    pub fn pending_removals(&self) -> Result<BTreeSet<String>> {
+        let Some(staged) = self.mls.pending_commit() else {
+            return Ok(BTreeSet::new());
+        };
+        staged
+            .remove_proposals()
+            .map(|r| Ok(self.member_info(r.remove_proposal().removed())?.identity))
+            .collect()
     }
 
     /// Whether `commit`, byte for byte, is this instance's own commit that

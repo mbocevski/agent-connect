@@ -238,9 +238,9 @@ impl ConnectionsHost for Replay {
         _: &mut dyn Tx,
         group_id: &str,
         intent: &Json,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         self.call("enqueue_commit", json!([group_id, Value::from(intent)]));
-        Ok(())
+        Ok(true)
     }
 
     fn drop_pending_from(

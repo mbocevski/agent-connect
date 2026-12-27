@@ -2,7 +2,7 @@
 //! `GET /v0/groups/{gid}`, and a
 //! group's `policy`, a member's `role`, its `owner`, a member's `remove`,
 //! `leave` and `stay` (`ApiServer._create_group`, `_group_info`, `_policy`, `_role`,
-//! `_owner`, `_remove`, `_leave`, `_stay`) and end a leave. The node's methods read their
+//! `_owner`, `_remove`, `_leave`, `_stay`), end a leave and take a removal back. The node's methods read their
 //! bodies and keep the human's changes the human's, as the Python's
 //! handlers do.
 
@@ -19,6 +19,8 @@ pub(super) const NAMES: &[&str] = &[
     "_role",
     "_owner",
     "_remove",
+    "_removals",
+    "_withdraw_removal",
     "_leave",
     "_end_leave",
     "_stay",
@@ -47,6 +49,8 @@ pub(super) fn serve<'a, T: Transport + 'static, M: Timer + 'static>(
         "_role" => role(node, req),
         "_owner" => owner(node, req),
         "_remove" => remove(node, req),
+        "_removals" => removals(node, req),
+        "_withdraw_removal" => withdraw_removal(node, req),
         "_leave" => leave(node, req),
         "_end_leave" => end_leave(node, req),
         "_stay" => stay(node, req),
@@ -119,6 +123,28 @@ pub(super) fn remove<'a, T: Transport + 'static, M: Timer + 'static>(
         req.params.path("identity"),
         &req.body,
     ))
+}
+
+/// `GET /v0/groups/{gid}/removals`.
+pub(super) fn removals<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.removals(human, req.params.path("gid")))
+}
+
+/// `POST /v0/groups/{gid}/removals/withdraw`.
+pub(super) fn withdraw_removal<'a, T: Transport + 'static, M: Timer + 'static>(
+    node: &'a Node<T, M>,
+    req: &'a Request<'a>,
+) -> Served<'a> {
+    let Caller::Human(human) = &req.caller else {
+        return ready(Err(human_only()));
+    };
+    ready(node.withdraw_removal(human, req.params.path("gid"), &req.body))
 }
 
 /// `POST /v0/groups/{gid}/leave`.

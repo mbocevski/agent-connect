@@ -30,7 +30,7 @@ use crate::store::{groups as group_rows, kv};
 use crate::tokens::Human;
 
 /// A group's change asked for by the agent, in a group it doesn't see.
-fn not_shown() -> Stop {
+pub(super) fn not_shown() -> Stop {
     Stop::Refused(ApiError::new(404, "not_found", "no such active group"))
 }
 

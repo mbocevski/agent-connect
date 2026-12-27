@@ -533,6 +533,45 @@ fn a_removal_that_landed_bars_nobody() {
     assert!(!standing(&w, 0).bars(&gone));
 }
 
+/// Whom a commit of its own removes, for as long as it may still land.
+#[test]
+fn a_pending_commit_says_whom_it_removes() {
+    let mut w = group_of("whom", 4);
+    let (one, two) = (identity(&w, 1), identity(&w, 2));
+    let removes = |w: &World| -> Vec<String> {
+        let removed = w.gs[0].pending_removals().unwrap();
+        removed.into_iter().collect()
+    };
+    assert_eq!(removes(&w), Vec::<String>::new());
+    w.gs[0].update(&w.cs[0]).unwrap();
+    assert_eq!(removes(&w), Vec::<String>::new(), "it removes nobody");
+    w.gs[0].discard_pending_commit(&w.cs[0]).unwrap();
+
+    let leaves: Vec<u32> = w.gs[0].members().unwrap()[1..3]
+        .iter()
+        .map(|m| m.leaf_index)
+        .collect();
+    w.gs[0].remove_instances(&w.cs[0], &leaves).unwrap();
+    let mut both = vec![one, two];
+    both.sort();
+    assert_eq!(removes(&w), both);
+    w.gs[0].discard_pending_commit(&w.cs[0]).unwrap();
+    assert_eq!(removes(&w), Vec::<String>::new(), "it can't land any more");
+}
+
+#[test]
+fn a_client_says_whether_it_keeps_removals() {
+    let mut w = group_of("keeps", 2);
+    let target = identity(&w, 1);
+    for keeps in [false, true] {
+        w.cs[0].keep_epoch_keys_for_testing(keeps);
+        assert_eq!(w.cs[0].keeps_removals(), keeps);
+        w.gs[0].note_removal(&w.cs[0], &target, None).unwrap();
+        let noted = w.gs[0].noted_removals(&w.cs[0]).unwrap();
+        assert_eq!(noted.len(), usize::from(keeps));
+    }
+}
+
 #[test]
 fn a_member_added_again_is_not_barred() {
     let mut w = group_of("again", 3);

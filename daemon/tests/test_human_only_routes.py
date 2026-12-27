@@ -54,6 +54,9 @@ HUMAN = {
     "POST /v0/groups/{gid}/sas/runs/{run}/cancel",
     "POST /v0/groups/{gid}/sas/runs/{run}/labels",
     "POST /v0/groups/{gid}/members/{identity}/remove",
+    # Whoever is let off may let this instance back into the group.
+    "GET /v0/groups/{gid}/removals",
+    "POST /v0/groups/{gid}/removals/withdraw",
     "POST /v0/groups/{gid}/safety",
     "PUT /v0/groups/{gid}/adapters",
     "GET /v0/audit",

@@ -1,7 +1,8 @@
 //! What a crash left half done, settled at the start (`Engine._recover`),
 //! before the node connects, sends or builds anything: a commit the core
 //! built and the outbox never held, the core's state of a group that ended,
-//! and the secrets of joins that ended.
+//! and the secrets of joins that ended. The removals that wait are noted in the
+//! core too once, in case it kept no notes when they were queued.
 
 use std::collections::BTreeSet;
 
@@ -19,6 +20,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// the node starts either way.
     pub(super) fn recover(&self) {
         self.confirm_own_instances();
+        self.note_queued_removals();
         match self.tx(|tx| groups::all(tx)) {
             Ok(all) => {
                 let (active, ended): (Vec<_>, Vec<_>) =

@@ -591,7 +591,7 @@ pub(super) mod tests {
     }
 
     /// [`core_instance`]: its own client, and the group as it joined it.
-    fn core_member<T: Transport + 'static, M: Timer + 'static>(
+    pub(in crate::node) fn core_member<T: Transport + 'static, M: Timer + 'static>(
         node: &Node<T, M>,
         group: &str,
         id: &agentconnect_core::Identity,
@@ -611,7 +611,9 @@ pub(super) mod tests {
             MemoryStore::new(),
             Rng::for_test("node/timer peer client"),
             instance,
-            Arc::new(FakeClock::new(Duration::from_hours(482_136))),
+            Arc::new(FakeClock::new(Duration::from_millis(
+                client.clock().unix_millis(),
+            ))),
         )
         .unwrap();
         let invite = Invite::create(
