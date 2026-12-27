@@ -1306,3 +1306,80 @@ async fn a_leave_never_asked_for_again_holds_up_no_other() {
     }
     assert_eq!(w.theirs.members().unwrap().len(), 3, "the silent one is in");
 }
+
+/// The relay refuses the commit of a member's leave 20 times, past every limit on
+/// attempts, and gets the same one each time. The node had 250 keys, returned
+/// here with the commit: if each refusal cost one, the relay could push the
+/// oldest out.
+async fn refused_again_and_again(w: &mut World) -> (Vec<[u8; 32]>, Value) {
+    Leaver::leaving(w).await;
+    keeps(w, 249);
+    let before = keys(w);
+    assert_eq!(before.len(), 250);
+    let mut first = Value::Null;
+    for i in 0..20 {
+        // After everyone's turn, then 30 minutes after the last attempt.
+        let (seq, minutes) = waits(w);
+        assert_eq!(minutes, if i == 0 { 3 } else { 1 }, "attempt {i}");
+        let relay = async {
+            let sent = next(&mut w.peer).await;
+            say(&w.peer, &refused("bad_request")(&sent));
+            sent["env"].clone()
+        };
+        let ((), env) = tokio::join!(step(&w.node), relay);
+        if i == 0 {
+            first = env;
+        } else {
+            assert!(env == first, "attempt {i}: another commit");
+        }
+        let state = format!("SELECT state FROM outbox WHERE seq = {seq}");
+        let refused = [[SqlValue::Text("refused".into())]];
+        assert_eq!(query(&w.node, &state), refused, "{i}");
+        assert!(w.peer.from_runtime.try_recv().is_err(), "{i}: one frame");
+        w.node.timer.advance(Duration::from_mins(29));
+    }
+    assert!(keys(w) == before, "its key is still the commit's");
+    (before, first)
+}
+
+/// The leave is done for both, nothing more is sent for it, and all attempts
+/// have cost one key: the ones from `before`, and that one. The keys now.
+async fn cost_one_key(w: &World, before: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    assert_eq!(w.theirs.members().unwrap().len(), 2);
+    step(&w.node).await;
+    let open = "SELECT count(*) FROM outbox WHERE state IN ('queued', 'refused')";
+    assert_eq!(query(&w.node, open), [[SqlValue::Integer(0)]]);
+    w.node.timer.advance(Duration::from_hours(1));
+    assert_eq!((look(w), committing(w)), (None, None));
+    let after = keys(w);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(before.iter().all(|key| after.contains(key)));
+    after
+}
+
+/// The relay delivers the refused commit after all, and the node merges its own
+/// copy.
+#[tokio::test]
+async fn a_leaves_commit_refused_again_and_again_can_still_land() {
+    let mut w = admin().await;
+    let (before, env) = refused_again_and_again(&mut w).await;
+    arrives(&mut w, &env).await;
+    let commit = b64_decode(env["ct"].as_str().unwrap(), "ct").unwrap();
+    w.theirs.process(&w.them, &commit).unwrap();
+    let after = cost_one_key(&w, &before).await;
+    assert!(w.peer.from_runtime.try_recv().is_err());
+    assert!(after[0] != before[0], "on the new leaf");
+}
+
+/// Another member's commit comes instead, and the refused one's key is kept.
+#[tokio::test]
+async fn a_leaves_commit_refused_again_and_again_costs_one_key_if_another_wins() {
+    let mut w = admin().await;
+    let (before, _) = refused_again_and_again(&mut w).await;
+    let out = w.theirs.commit_pending_proposals(&w.them).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    let after = cost_one_key(&w, &before).await;
+    assert!(w.peer.from_runtime.try_recv().is_err());
+    assert!(after[0] == before[0], "on the old leaf");
+}
