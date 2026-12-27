@@ -1333,7 +1333,7 @@ What it stores, and for how long:
 | `mailbox_usage`, `group_usage`, `sender_usage`, `sender_group_usage` | byte counters per mailbox queue part, per (mailbox, part, group), per sender and per (sender, group) | while non-zero (since #73) |
 | `welcome_due` | `group_id`, `mailbox`, `added_by`, `expires_at` | until the Welcome, a removal or 7 days (since #73) |
 | `seen` | `sender`, `msg_id`, `expires_at` | 7 days |
-| `overflow` | `mailbox`, `bucket`, `group_id` | until the next enqueue for that group that fits, its group is deleted, or the marker expires (since #291) |
+| `overflow` | `mailbox`, `bucket`, `group_id` | until the next enqueue for that group that fits, a commit adds the mailbox to the group again, its group is deleted, or the marker expires (since #291) |
 | `doors` | `door_id`, `owner_mailbox`, `expires_at`, `closed`, `created_at` | until `expires_at` |
 | memory | rate windows, the signed-request cache, live connections | seconds to 1 hour |
 

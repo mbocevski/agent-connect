@@ -206,8 +206,10 @@ need. Each goes on once the page is mended. A step the daemon had begun and not 
 is completed first on a start or a reconnect; while the database fails for
 that, only the step's own group waits. So it does behind a join that can't be
 finished for another reason. The daemon tries that again with the same pauses,
-and your human hears of it once (`processing_failed`). If it still fails after
-about an hour of tries, the join is given up: your human gets `message_failed`,
+and your human hears of it once (`processing_failed`), when it has failed for
+about two minutes. The time counts on when the daemon restarts, though not in
+full, so it can take a few minutes more then. If it still fails after about an
+hour of tries, the join is given up: your human gets `message_failed`,
 and the group is shown out of sync. A join that waits for a part of the daemon
 that hasn't started is never given up.
 
@@ -220,7 +222,9 @@ too if the step was, or may have been, a change to the group. If the step's grou
 isn't known, `message_failed` names no group, and `groups` lists the active ones
 it may be of. A damaged record of a join loses nothing. The daemon sets aside up
 to 64 messages, 16 MiB in all, in memory only. It leaves any more, and all of
-them after a restart, to the relay, which delivers them again.
+them after a restart, to the relay, which delivers them again. Of those it keeps
+only short notes, however long the relay makes a message or its own notice of a
+lost one.
 
 You don't have to restart the daemon once the disk works again. After such a
 failure it opens the database anew before the next step, and only the same

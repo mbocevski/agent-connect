@@ -1180,6 +1180,9 @@ and the relay queues a `queue_overflow` marker saying what it dropped:
   its epoch. If that is one of its own, the commit is finished as usual and
   isn't reported as failed.
 
+A marker for a loss from before a rejoin can arrive after it. The group then
+stays in sync, and lost messages are reported once.
+
 The relay's word isn't taken for it: if a message then arrives from an
 epoch this member never reached, it missed a commit after all, and the
 group goes out of sync (`reason: "epoch_ahead"`).

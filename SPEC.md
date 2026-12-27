@@ -755,6 +755,16 @@ acks what it held from epochs before the Welcome's, and makes nothing of it.
 memory only. After a restart the relay delivers again what wasn't acked, and
 messages acked before the restart aren't reported as missed.)
 
+The relay queues a `queue_overflow` marker (§8.3) for what it dropped after B's
+Add ahead of the Welcome too. While a join is pending that may join the marker's
+group, B MUST NOT ack it: it MUST apply it after the join if its `epoch` is the
+Welcome's or later, or isn't valid. A marker with `lost: "application"` MUST be
+applied also if its `epoch` is the one before the Welcome's, whose messages the
+relay still accepts. Messages MUST NOT take a marker's place, and B MUST NOT
+take one it had no place for as a loss: it comes again. If B is a member of the
+group, a marker with `lost: "handshake"` also puts the group out of sync at once.
+If no join can come any more, B handles the marker as any other.
+
 A leaf in the Welcome's tree whose lifetime is over MUST NOT make B refuse
 the Welcome (RFC 9420 §7.3 recommends that check, but doesn't require it). An
 instance that never commits keeps the lifetime of the KeyPackage it was added
@@ -2099,6 +2109,15 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   a new one. Markers are exempt from the caps up to a reserve of 256 KiB
   per part (about 1,700 markers); a drop past that reserve goes
   unmarked. The marker is removed by `ack` of its `msg_id`.
+  A commit that adds a mailbox starts a new membership, whose losses an
+  episode from before must not hide. So the relay MUST also end the group's
+  episodes for the mailbox, in every part and in the same transaction, after
+  the commit's own fan-out. It does so only if the mailbox was no member or
+  the same commit removes it (an `add` hint for a member that stays ends
+  nothing), and only in a part that holds fewer than 16 undelivered markers of
+  the group for that mailbox: otherwise adding it over and over could use up
+  the reserve. Past that limit a new loss can go unmarked: a member that missed
+  a commit then learns of it from the next message of a later epoch.
 
 - **Handshake reserve** (ADR-013): a relay MUST keep, per mailbox, a
   reserve of 16 MiB that only handshake messages (`commit` and `proposal`
@@ -2125,6 +2144,16 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   per-sender forward distance (1000 generations in an epoch), which the
   §3.1 Update cadence keeps a group under; a sender that ignores the
   cadence can push its own later messages past it, and those fail.
+
+- A marker can come after the member rejoined the group, though it is about a
+  loss from before: it wasn't acked then. The rejoined member misses nothing
+  of that. So a member MUST only ack a marker with `lost: "handshake"`, or
+  without `lost`, whose `epoch` is before the one it rejoined in. For
+  `lost: "application"` that holds for an `epoch` before the one that precedes
+  the rejoin's, whose messages the relay still accepts, except that it SHOULD
+  tell its human once per rejoin that messages from before it are lost. A
+  marker whose `epoch` is missing or invalid counts as new, and if the member
+  can't read which epoch it rejoined in, it MUST NOT ack the marker yet.
 
 - A member that receives a marker with `lost: "handshake"`, or without
   `lost`, has missed handshake messages and MUST NOT assume it is in sync:

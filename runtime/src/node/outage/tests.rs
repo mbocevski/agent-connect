@@ -12,6 +12,8 @@ use agentconnect_core::{
 };
 use serde_json::{Value, json};
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::backoff::Backoff;
 use crate::envelope::named_id;
@@ -907,6 +909,81 @@ fn a_malformed_message_isnt_noted_as_refused() {
             assert_eq!(noted, expected, "{what}, fails: {fails}");
         }
     }
+}
+
+/// Of a notice of a loss only what it is known to say is noted, and only as far
+/// as that is well formed. It is noted all the same, also without room for a
+/// copy.
+#[test]
+fn a_relay_cant_make_the_note_of_a_loss_long() {
+    let long = "x".repeat(200_000);
+    let honest = json!({"t": "queue_overflow", "group_id": "g", "msg_id": named_id("o-1"),
+        "epoch": 3, "lost": "handshake"});
+    let mut frames = vec![(honest.clone(), honest.clone())];
+    for (field, value) in [
+        ("msg_id", json!(long)),
+        ("msg_id", json!([long])),
+        ("epoch", json!(long)),
+        ("epoch", json!({ "e": long })),
+        ("lost", json!(long)),
+        ("more", json!(long)),
+    ] {
+        let (mut frame, mut noted) = (honest.clone(), honest.clone());
+        frame[field] = value;
+        if field != "more" {
+            noted[field] = json!(null);
+        }
+        frames.push((frame, noted));
+    }
+    let line = Line {
+        group: "g".into(),
+        known: true,
+    };
+    for (frame, expected) in frames {
+        let now = Moment::of(SystemTime::UNIX_EPOCH);
+        let outage = Outage::default();
+        for n in 0..MAX_KEPT {
+            outage.keep((None, &format!("k-{n}")), &json!({}), 1, now, 1);
+        }
+        let key = subject(&frame).unwrap().1;
+        outage.begin(Some(&key), Some(1), None);
+        assert_eq!(outage.keep((Some("g"), &key), &frame, 1, now, 1), None);
+        outage.begin(Some("w"), Some(1), Some(line.clone()));
+        let state = outage.state();
+        let shut = &state.groups["g"];
+        assert!(shut.waiting.as_ref().unwrap().key.len() <= MAX_KEY);
+        assert_eq!(shut.refused.len(), 1);
+        assert_eq!(shut.refused[0].lost, expected);
+    }
+}
+
+/// What a relay writes into an envelope has no limit until it is checked, and
+/// the check may have to wait for a database: only a short key is kept of it,
+/// still one of its own, and no group with a name that can't be one.
+#[test]
+fn a_relay_cant_make_a_waiting_key_long() {
+    let w = world();
+    let long = |last: &str| "x".repeat(200_000) + last;
+    let with = |field: &str, last: &str| {
+        let (_, mut frame) = message_of("g", "m-1");
+        frame["env"][field] = json!(long(last));
+        frame
+    };
+    let mut frames = Vec::new();
+    for last in ["a", "b"] {
+        frames.extend([with("msg_id", last), with("sender", last)]);
+        let mut welcome = with("msg_id", last);
+        welcome["env"]["kind"] = json!("welcome_wrapped");
+        frames.push(welcome);
+        frames.push(json!({"t": "queue_overflow", "group_id": "g", "msg_id": long(last)}));
+    }
+    let keys: BTreeSet<_> = frames.iter().map(|f| subject(f).unwrap().1).collect();
+    assert_eq!(keys.len(), frames.len(), "each its own");
+    assert!(keys.iter().all(|key| key.len() <= MAX_KEY));
+    let mut welcome = with("group_id", "");
+    welcome["env"]["kind"] = json!("welcome_wrapped");
+    let key = subject(&welcome).unwrap().1;
+    assert!(w.node.line_of(&welcome, &key).is_none());
 }
 
 /// While nobody can tell whether refused messages are safe, each is noted, up

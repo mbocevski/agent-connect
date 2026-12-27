@@ -56,6 +56,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use agentconnect_core::encoding::b64;
 use agentconnect_core::journal::JournalEntry;
@@ -71,11 +72,11 @@ use crate::inbound::{
     Failure, FrameFailing, Kind, MAX_TRANSIENT_RETRIES, REPLAY_GROUP, REPLAY_REFUSED, STORE_FAILS,
 };
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
-use crate::receive::{Dispatching, text};
+use crate::receive::{Dispatching, known_id, text};
 use crate::relay::CONNECTION_KEY;
 use crate::retention::MAILBOX_TTL_SECS;
 use crate::store::kv;
-use crate::store::membership::REJOINED;
+use crate::store::membership::{REJOINED, UNFINISHED_STEP};
 use crate::welcome;
 
 /// Why a message waits behind an earlier one of its group.
@@ -111,8 +112,16 @@ const LATER_PAUSE: Duration = Duration::from_mins(1);
 /// for another reason than a database that fails.
 const UNFINISHED: &str = "unfinished";
 
+/// How long the node has a step it can't finish, in seconds, before the human is
+/// told: until the [`MAX_TRANSIENT_RETRIES`]th try, if it isn't started again.
+const TOLD_AFTER: u64 = 120;
+
 /// After the epoch of a rejoin ([`REJOINED`]): its loss was told.
 const LOSS_TOLD: &str = " told";
+
+/// The longest key of a frame ([`subject`]), several times what a sound one
+/// has.
+const MAX_KEY: usize = 512;
 
 /// How long a frame is kept: as long as the relay keeps a message. Nothing is
 /// expected to come later than that ([`crate::retention::HOP_MEMORY_SECS`]).
@@ -650,11 +659,7 @@ impl Outage {
             state.leave_welcome(connection);
             return None;
         }
-        let pause = if tries >= MAX_TRANSIENT_RETRIES {
-            LATER_PAUSE
-        } else {
-            LONGEST_PAUSE.min(Duration::from_secs(1 << tries.saturating_sub(1)))
-        };
+        let pause = pause_after(tries);
         state.bytes += size;
         state.kept.push(Kept {
             frame: frame.clone(),
@@ -1115,13 +1120,15 @@ fn group_of(frame: &Value) -> Option<&str> {
 }
 
 /// What tells of the loss of `frame`, as the relay does when its queue was
-/// full: of an application message, or of one that tells of a loss itself.
+/// full: of an application message, or of one that tells of a loss itself. Never
+/// long, whatever is in the frame.
 fn lost(frame: &Value) -> Option<Value> {
     if text(frame, "t") == Some("queue_overflow") {
-        return Some(frame.clone());
+        return Some(known_marker(frame));
     }
     let env = frame.get("env")?;
-    (text(env, "kind") == Some("application")).then(|| marker(env, "application"))
+    let application = text(env, "kind") == Some("application");
+    application.then(|| known_marker(&marker(env, "application")))
 }
 
 /// What tells of a message that the join of the journal entry with `context`
@@ -1135,6 +1142,33 @@ fn lost_before(context: &[u8]) -> Option<Value> {
 fn marker(env: &Value, lost: &str) -> Value {
     json!({"t": "queue_overflow", "group_id": env["group_id"], "msg_id": env["msg_id"],
         "epoch": env["epoch"], "lost": lost})
+}
+
+/// How long a frame waits after its `tries`th try.
+fn pause_after(tries: u32) -> Duration {
+    if tries >= MAX_TRANSIENT_RETRIES {
+        LATER_PAUSE
+    } else {
+        LONGEST_PAUSE.min(Duration::from_secs(1 << tries.saturating_sub(1)))
+    }
+}
+
+/// A step that the node can't finish yet, as it is stored, so that it counts on
+/// after a restart ([`UNFINISHED_STEP`]).
+#[derive(Default, serde::Deserialize)]
+struct Unfinished {
+    /// Which it is: a hash of its journal key.
+    step: String,
+    /// How long it is unfinished, in seconds: the pauses that its tries came
+    /// after, and one second for each start. So no clock changes it, the time
+    /// the node didn't run isn't in it, and it is rather too short than too long.
+    waited: u64,
+    /// Whether the human was told.
+    told: bool,
+}
+
+fn unfinished_key(group_id: &str) -> String {
+    format!("{UNFINISHED_STEP}/{group_id}")
 }
 
 fn rejoined_key(group_id: &str) -> String {
@@ -1187,10 +1221,29 @@ pub(super) fn rejoin_loss_told(tx: &mut dyn Tx, group_id: &str) -> Result<(), St
     }
 }
 
+/// The `queue_overflow` marker `frame` with only what one is known to say, each
+/// field as far as it is well formed: the relay wrote it, and it may be long.
+pub(super) fn known_marker(frame: &Value) -> Value {
+    let lost = text(frame, "lost").filter(|lost| ["application", "handshake"].contains(lost));
+    json!({"t": "queue_overflow", "group_id": frame["group_id"],
+        "msg_id": known_id(frame.get("msg_id")),
+        "epoch": frame.get("epoch").and_then(Value::as_u64), "lost": lost})
+}
+
 /// What a frame is of: its group, if it is a message of one or tells of one's
 /// lost messages, and a key of its own. `None` for a frame that is no
-/// delivery, or that names nothing.
+/// delivery, or that names nothing. The key is never long: it is kept for each
+/// group that waits, also of an envelope that wasn't checked yet.
 fn subject(frame: &Value) -> Option<(Option<&str>, String)> {
+    let (group, key) = named_by(frame)?;
+    if key.len() <= MAX_KEY {
+        return Some((group, key));
+    }
+    Some((group, format!("long/{}", b64(&Sha256::digest(key)))))
+}
+
+/// [`subject`], with the key as long as what the frame names.
+fn named_by(frame: &Value) -> Option<(Option<&str>, String)> {
     if text(frame, "t") == Some("queue_overflow") {
         let group = text(frame, "group_id").filter(|g| g.len() <= envelope::MAX_ID_LEN)?;
         let msg_id = text(frame, "msg_id").unwrap_or_default();
@@ -1441,9 +1494,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The line that `frame`, of `key`, stands in if it is a Welcome: the
     /// group's that its pending join is for, so that no name on the envelope
     /// lets it pass another. For a first join, or while the pending joins can't
-    /// be read, the one the envelope names.
+    /// be read, the one the envelope names. One that names what can't be a group
+    /// is dropped once it is handled, and stands in none.
     fn line_of(&self, frame: &Value, key: &str) -> Option<Line> {
-        let named = group_of(frame).filter(|_| is_welcome(frame))?;
+        let named = group_of(frame)
+            .filter(|group| is_welcome(frame) && group.len() <= envelope::MAX_ID_LEN)?;
         if let Some(line) = self.outage.known_line(key) {
             return Some(line);
         }
@@ -1636,20 +1691,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         );
         self.not_caught_up();
         match tries {
-            Some(tries) if tries < MAX_TRANSIENT_RETRIES => {}
             // Told once, as an outage is, also of what nothing serves yet: it
             // is a step of the node's own, and nobody can send any.
             Some(tries) if own_step && !failure.store_fails() => {
-                if tries == MAX_TRANSIENT_RETRIES {
-                    let kind = Kind::Transient;
-                    let (group_id, reason) = (failure.group_id.clone(), failure.reason.clone());
-                    self.tell_give_up(&Failure {
-                        kind,
-                        group_id,
-                        reason,
-                    });
+                let told = Failure {
+                    kind: Kind::Transient,
+                    group_id: failure.group_id.clone(),
+                    reason: failure.reason.clone(),
+                };
+                let counted = group.map(|group| self.tell_unfinished(group, tries, &told));
+                // Not stored, it counts in this run at least.
+                if !matches!(counted, Some(Ok(()))) && tries == MAX_TRANSIENT_RETRIES {
+                    self.tell_give_up(&told);
                 }
             }
+            Some(tries) if tries < MAX_TRANSIENT_RETRIES => {}
             Some(_) => self.tell_give_up(failure),
             None => {
                 self.tell_give_up(failure);
@@ -1657,6 +1713,42 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             }
         }
         true
+    }
+
+    /// The first step of `group` in the journal couldn't be finished at its
+    /// `tries`th try of this run, for `failure`: the human is told of it once,
+    /// when it has been so for [`TOLD_AFTER`], however often the node is started
+    /// meanwhile.
+    fn tell_unfinished(&self, group: &str, tries: u32, failure: &Failure) -> Result<(), Failure> {
+        let steps = self.journal_pending().map_err(|_| failure.clone())?;
+        let step = steps.iter().find(|entry| b64(&entry.group_id) == group);
+        let Some(step) = step.map(|entry| entry.key.as_bytes()) else {
+            return Err(failure.clone());
+        };
+        let step = b64(&Sha256::digest(step));
+        let key = unfinished_key(group);
+        let read = |tx: &mut dyn Tx| kv::get(tx, &key);
+        let kept: Option<String> = self.tx(read)?;
+        // One that doesn't read, or is another step's, counts as none.
+        let kept = kept.and_then(|kept| serde_json::from_str::<Unfinished>(&kept).ok());
+        let mut kept = match kept.filter(|kept| kept.step == step) {
+            Some(mut kept) => {
+                let since = pause_after(tries.saturating_sub(1).max(1)).as_secs();
+                kept.waited = kept.waited.saturating_add(since);
+                kept
+            }
+            None => Unfinished {
+                step,
+                ..Unfinished::default()
+            },
+        };
+        if !kept.told && kept.waited >= TOLD_AFTER {
+            // Told before it is noted: the event is recorded once for the step.
+            let cause = format!("{UNFINISHED_STEP}/{group}/{}", kept.step);
+            kept.told = self.tell_given_up(failure, Some(&cause));
+        }
+        let kept = json!({"step": kept.step, "waited": kept.waited, "told": kept.told}).to_string();
+        self.tx(|tx| kv::set(tx, &key, &kept))
     }
 
     /// The replay stopped at an entry of `group`, or for a database at the
@@ -1791,15 +1883,43 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // One that can't be looked up may be lost, so it is told of.
         let lost = !matches!(recorded, Ok(Some(_)));
         if lost && !told && text(env, "kind") == Some("application") {
-            // The rejoin's own: a message told of after an earlier one may come
-            // again, and its event would be no new one.
-            let cause = format!("{REJOINED}/{group}/{joined}");
-            self.transact(None, |t| {
-                let data = crate::receive::gap(env);
-                t.emit(Some(group), "application_gap", Some(&cause), &data)?;
-                t.stored(|tx| rejoin_loss_told(tx, group))
-            })?;
-            self.outage.rejoins_changed();
+            self.tell_rejoin_loss(group, joined, env)?;
+        }
+        Ok(true)
+    }
+
+    /// The human is told once that messages from before the rejoin of `group` in
+    /// the epoch `joined` are lost: `lost`, an envelope or a marker, is the first.
+    fn tell_rejoin_loss(&self, group: &str, joined: u64, lost: &Value) -> Result<(), Failure> {
+        // The rejoin's own: a message told of after an earlier one may come
+        // again, and its event would be no new one.
+        let cause = format!("{REJOINED}/{group}/{joined}");
+        self.transact(None, |t| {
+            let data = crate::receive::gap(lost);
+            t.emit(Some(group), "application_gap", Some(&cause), &data)?;
+            t.stored(|tx| rejoin_loss_told(tx, group))
+        })?;
+        self.outage.rejoins_changed();
+        Ok(())
+    }
+
+    /// [`Dispatching::marker_from_before`]. The relay takes a commit or a
+    /// proposal only in the group's epoch, but a message also in the one before:
+    /// a marker that names that epoch may be of a loss after the rejoin.
+    pub(super) fn marker_from_before(&self, group: &str, frame: &Value) -> Result<bool, Failure> {
+        let Some(epoch) = frame.get("epoch").and_then(Value::as_u64) else {
+            return Ok(false);
+        };
+        let kept: Option<String> = self.tx(|tx| kv::get(tx, &rejoined_key(group)))?;
+        let Some((joined, told)) = kept.as_deref().and_then(rejoin_of) else {
+            return Ok(false);
+        };
+        let application = crate::receive::lost_application(frame);
+        if epoch >= joined.saturating_sub(u64::from(application)) {
+            return Ok(false);
+        }
+        if application && !told {
+            self.tell_rejoin_loss(group, joined, frame)?;
         }
         Ok(true)
     }
@@ -1840,6 +1960,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return;
         };
         let connection = self.link.connections();
+        if let Some(group) = group.filter(|_| text(frame, "t") == Some(REPLAY_GROUP)) {
+            // Left there, it is no other step's.
+            let _ = self.tx(|tx| kv::delete(tx, &unfinished_key(group)));
+        }
         if self.outage.settled(group, &key, connection) {
             self.ask_reconnect();
         }

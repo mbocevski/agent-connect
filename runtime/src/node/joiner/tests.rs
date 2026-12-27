@@ -2156,6 +2156,327 @@ async fn what_the_new_membership_misses_is_told() {
     }
 }
 
+/// The relay's notice that `env` was dropped, the first of `lost`.
+fn notice(env: &Value, lost: &str) -> Value {
+    json!({"t": "queue_overflow", "group_id": env["group_id"], "msg_id": env["msg_id"],
+        "epoch": env["epoch"], "lost": lost})
+}
+
+/// The node started again on the same data, as after a crash: what it held is
+/// gone.
+fn restarted(w: World) -> World {
+    use crate::node::test_support::open_at_keys;
+    use crate::platform::NativeTransport;
+
+    let World {
+        dir,
+        node,
+        keys,
+        clock,
+    } = w;
+    drop(Arc::into_inner(node).expect("nothing else holds the node"));
+    let node = open_at_keys(
+        dir.path(),
+        Arc::clone(&clock),
+        Arc::new(TokioTimer),
+        Arc::clone(&keys) as Arc<dyn KeyStore>,
+        Arc::new(NativeTransport::new().unwrap()),
+        |_| {},
+    );
+    let node = Arc::new(node.unwrap());
+    node.recover();
+    World {
+        dir,
+        node,
+        keys,
+        clock,
+    }
+}
+
+/// How often the human was told of a gap, and whether the group is out of sync.
+fn told(w: &World, group_id: &str) -> (usize, i64) {
+    let gaps = events(&w.node, "application_gap").len();
+    (gaps, status_of(w, group_id).1)
+}
+
+/// A message or a commit sent after the Add is lost at the relay, whose notice
+/// of it comes before the Welcome. It waits, unacked, however the node has the
+/// group on record, also over a restart and behind more messages than are held,
+/// and counts once the node is in the group. Regression: it was acked at once, and
+/// the group seemed in sync without the commit.
+#[tokio::test]
+async fn a_notice_that_overtakes_a_welcome_counts_after_it() {
+    for had in ON_RECORD {
+        for lost in ["handshake", "application"] {
+            for again in [false, true] {
+                let what = format!("{had}, {lost}, restarted: {again}");
+                let mut w = world();
+                let mut ann = inviter(&w, "ann");
+                let (_, frames) = on_the_way_back(&w, &mut ann, had);
+                let dropped = &frames[if lost == "handshake" { 2 } else { 1 }];
+                let notice = notice(&dropped["env"], lost);
+                assert_eq!(take(&w, &notice), 0, "{what}: acked");
+                if had == "out_of_sync" && lost == "handshake" {
+                    for n in 0..=crate::welcome::MAX_PARKED_PER_GROUP {
+                        take(&w, &deliver(&ann.message(&format!("more-{n}"))));
+                    }
+                }
+                if again {
+                    w = restarted(w);
+                    assert_eq!(take(&w, &notice), 0, "{what}: acked");
+                }
+                assert_eq!(take(&w, &notice), 0, "{what}: held once");
+                let gaps = events(&w.node, "application_gap").len();
+                assert_eq!(gaps, 0, "{what}: told too early");
+                assert!(take(&w, &frames[0]) >= 2, "{what}");
+                // The oldest messages went for the newer ones, before a restart.
+                let gone = had == "out_of_sync" && !again;
+                let expected = if lost == "handshake" {
+                    (usize::from(gone), 1)
+                } else {
+                    (1, 0)
+                };
+                assert_eq!(told(&w, &ann.group_id()), expected, "{what}");
+            }
+        }
+    }
+}
+
+/// A notice from before the epoch that the Welcome gives changes nothing in the
+/// new membership, nor does one of an application message sent just before the
+/// Add stay untold: the relay may have dropped others since. One whose epoch
+/// isn't known counts as new. It is the same if the Welcome fails once the join
+/// is recorded, and housekeeping, which finds no join pending any more, comes
+/// before its next try.
+#[tokio::test]
+async fn a_held_notice_is_judged_by_its_epoch() {
+    let cases = ON_RECORD.map(|had| [(had, false), (had, true)]);
+    for (had, fails) in cases.into_iter().flatten() {
+        for (lost, back, expected) in [
+            ("handshake", Some(1), (0, 0)),
+            ("handshake", Some(0), (0, 1)),
+            ("handshake", None, (0, 1)),
+            ("application", Some(1), (1, 0)),
+            ("application", None, (1, 0)),
+        ] {
+            let what = format!("{had}, {lost}, {back:?}, fails: {fails}");
+            let w = world();
+            let mut ann = inviter(&w, "ann");
+            let (_, frames) = on_the_way_back(&w, &mut ann, had);
+            let mut notice = notice(&frames[1]["env"], lost);
+            let joined = notice["epoch"].as_u64().unwrap();
+            notice["epoch"] = back.map_or(json!("no epoch"), |back| json!(joined - back));
+            take(&w, &notice);
+            if fails {
+                w.node
+                    .failpoints_for_tests()
+                    .arm("welcome.after_tx", crate::platform::Action::Error, 1)
+                    .unwrap();
+                w.node.route_env(&frames[0]["env"]).await.unwrap_err();
+                w.node.housekeep().await;
+            }
+            take(&w, &frames[0]);
+            let (gaps, out_of_sync) = told(&w, &ann.group_id());
+            assert_eq!((gaps, out_of_sync), expected, "{what}");
+        }
+    }
+}
+
+/// A message that the old membership missed, sent after the epoch the node holds
+/// and well before the Add, is told once after the rejoin, however many notices
+/// there are. A lost commit of then changes nothing.
+#[tokio::test]
+async fn a_loss_of_the_old_membership_is_told_after_the_rejoin() {
+    for had in &ON_RECORD[1..] {
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        in_the_group_once(&w, &mut ann, had);
+        let invite = rejoins(&w, &ann);
+        let _ = ann.commit("missed-1");
+        let lost = [ann.message("lost-1"), ann.message("lost-2")];
+        let commit = ann.commit("missed-2");
+        let _ = ann.commit("missed-3");
+        let frames = the_add(&w, &mut ann, &invite);
+        for env in &lost {
+            assert_eq!(take(&w, &notice(env, "application")), 0, "{had}");
+        }
+        assert_eq!(take(&w, &notice(&commit, "handshake")), 0, "{had}");
+        assert_eq!(events(&w.node, "application_gap").len(), 0, "{had}");
+        assert_eq!(take(&w, &frames[0]), 4, "{had}: it and the notices");
+        assert_eq!(told(&w, &ann.group_id()), (1, 0), "{had}");
+    }
+}
+
+/// A notice of a loss from before the rejoin that comes after it, because it
+/// waited behind a message that failed, changes nothing: the new membership
+/// misses nothing. A lost message is told once, also over a restart.
+/// Regression: the group was out of sync again, and the loss told again.
+#[tokio::test]
+async fn a_notice_from_before_a_rejoin_changes_nothing_after_it() {
+    for had in &ON_RECORD[1..] {
+        let mut w = world();
+        let mut ann = inviter(&w, "ann");
+        let (_, frames) = on_the_way_back(&w, &mut ann, had);
+        let of = |back: u64, lost: Option<&str>, msg_id: &str| {
+            let mut old = notice(&frames[1]["env"], "handshake");
+            let joined = old["epoch"].as_u64().unwrap();
+            old["epoch"] = json!(joined - back);
+            old["msg_id"] = json!(named_id(msg_id));
+            old["lost"] = json!(lost);
+            old
+        };
+        take(&w, &frames[0]);
+        for again in [false, true] {
+            let what = format!("{had}, restarted: {again}");
+            assert_eq!(take(&w, &of(1, Some("handshake"), "h")), 1, "{what}");
+            assert_eq!(take(&w, &of(1, None, "n")), 1, "{what}");
+            assert_eq!(told(&w, &ann.group_id()), (usize::from(again), 0), "{what}");
+            for id in ["a-1", "a-2"] {
+                let old = of(2, Some("application"), id);
+                assert_eq!(take(&w, &old), 1, "{what}");
+                assert_eq!(told(&w, &ann.group_id()), (1, 0), "{what}");
+            }
+            if !again {
+                w = restarted(w);
+            }
+        }
+        // The relay takes a message in the epoch before the group's: this one
+        // may be from after the rejoin.
+        take(&w, &of(1, Some("application"), "late"));
+        assert_eq!(told(&w, &ann.group_id()), (2, 0), "{had}");
+    }
+}
+
+/// A notice that names the epoch of the rejoin, or none that is known, counts
+/// as new. So does one of an old epoch for a group that was joined only once.
+#[tokio::test]
+async fn a_notice_that_may_be_new_counts_after_a_rejoin() {
+    for (had, epoch) in [
+        ("removed", Some(0)),
+        ("removed", None),
+        ("out_of_sync", Some(0)),
+        ("out_of_sync", None),
+        ("none", Some(1)),
+    ] {
+        for lost in ["handshake", "application"] {
+            let what = format!("{had}, {epoch:?} before, {lost}");
+            let w = world();
+            let mut ann = inviter(&w, "ann");
+            let (_, frames) = on_the_way_back(&w, &mut ann, had);
+            let mut notice = notice(&frames[1]["env"], lost);
+            let joined = notice["epoch"].as_u64().unwrap();
+            notice["epoch"] = epoch.map_or(json!("no epoch"), |back| json!(joined - back));
+            take(&w, &frames[0]);
+            assert_eq!(take(&w, &notice), 1, "{what}");
+            let expected = if lost == "handshake" { (0, 1) } else { (1, 0) };
+            assert_eq!(told(&w, &ann.group_id()), expected, "{what}");
+        }
+    }
+}
+
+/// While it can't be read whether the group was rejoined, a notice isn't acked,
+/// nor taken for a new one.
+#[tokio::test]
+async fn a_notice_waits_while_the_rejoin_cant_be_read() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let (_, frames) = on_the_way_back(&w, &mut ann, "removed");
+    take(&w, &frames[0]);
+    let mut old = notice(&frames[1]["env"], "handshake");
+    old["epoch"] = json!(old["epoch"].as_u64().unwrap() - 1);
+    let sql = |sql: &str| w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    sql("ALTER TABLE kv RENAME TO kv_away");
+    let failed = crate::receive::dispatch_frame(&*w.node, &old).await;
+    assert!(failed.is_err());
+    sql("ALTER TABLE kv_away RENAME TO kv");
+    assert_eq!(told(&w, &ann.group_id()), (0, 0));
+    assert_eq!(take(&w, &old), 1);
+    assert_eq!(told(&w, &ann.group_id()), (0, 0));
+}
+
+/// While a rejoin is pending, a lost commit still puts the group out of sync at
+/// once. When no join can come any more, the notices are handled as those that
+/// come without one.
+#[tokio::test]
+async fn a_notice_is_handled_when_no_welcome_comes() {
+    for had in ON_RECORD {
+        for lost in ["handshake", "application"] {
+            let what = format!("{had}, {lost}");
+            let w = world();
+            let mut ann = inviter(&w, "ann");
+            let (invite, frames) = on_the_way_back(&w, &mut ann, had);
+            let sql = "UPDATE groups SET out_of_sync_reason = NULL";
+            w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+            assert_eq!(take(&w, &notice(&frames[2]["env"], lost)), 0, "{what}");
+            w.node.housekeep().await;
+            let acks = w.node.acks_sent();
+            let gaps = || events(&w.node, "application_gap").len();
+            assert_eq!(gaps(), 0, "{what}: it still waits");
+            let id = invite.secret().id_b64();
+            w.node
+                .tx(|tx| invites::finish_join(tx, &id, "failed", None))
+                .unwrap();
+            let tells = lost == "application" && had != "none";
+            if tells {
+                let sql = "CREATE TRIGGER no_gap BEFORE INSERT ON events \
+                           WHEN NEW.type = 'application_gap' \
+                           BEGIN SELECT RAISE(ABORT, 'no'); END";
+                w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+                w.node.housekeep().await;
+                assert_eq!(w.node.acks_sent(), acks, "{what}: untold, it waits");
+                let sql = "DROP TRIGGER no_gap";
+                w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+            }
+            w.node.housekeep().await;
+            assert_eq!(w.node.acks_sent(), acks + 1, "{what}");
+            assert_eq!(gaps(), usize::from(tells), "{what}");
+            w.node.housekeep().await;
+            assert_eq!(w.node.acks_sent(), acks + 1, "{what}: once");
+        }
+    }
+}
+
+/// Groups of strangers and a group's own notices fill the places. A notice
+/// without one isn't acked and comes again after the join, and isn't taken for a
+/// loss: a first join that lost nothing starts in sync.
+#[tokio::test]
+async fn a_notice_without_a_place_comes_again() {
+    use crate::welcome::{MAX_NOTICES, MAX_PARKED_GROUPS};
+    for lost in [false, true] {
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        let (_, frames) = on_the_way_back(&w, &mut ann, "none");
+        let group = ann.group_id();
+        for n in 0..MAX_PARKED_GROUPS {
+            let mut other = notice(&frames[2]["env"], "handshake");
+            other["group_id"] = json!(b64(&[u8::try_from(n).unwrap(); 16]));
+            assert_eq!(take(&w, &other), 0);
+        }
+        let notice = notice(&frames[2]["env"], "handshake");
+        if lost {
+            assert_eq!(take(&w, &notice), 0, "no place, no ack");
+        }
+        take(&w, &frames[0]);
+        assert_eq!(told(&w, &group), (0, 0));
+        let asked = std::mem::take(&mut super::super::lock(&w.node.inbound.reconnect).asked);
+        assert_eq!(asked, lost, "it has to come again");
+        if lost {
+            let mut again = notice.clone();
+            again[crate::relay::CONNECTION_KEY] = json!(1);
+            let _reconnected = w.node.link.connects_for_test();
+            // The others' too: no join can come for them any more.
+            assert_eq!(take(&w, &again), 1 + MAX_PARKED_GROUPS as u64);
+            assert_eq!(told(&w, &group), (0, 1));
+        }
+    }
+    let mut held = crate::welcome::Notices::default();
+    for n in 0..=MAX_NOTICES {
+        let kept = held.hold("g", true, json!({"msg_id": n}));
+        assert_eq!(kept, n < MAX_NOTICES);
+    }
+    assert!(held.hold("g", true, json!({"msg_id": 0})), "held already");
+}
+
 /// A join that the journal's replay finishes, since the node couldn't record it
 /// the first time, is followed by what was held and tells what is missed.
 #[tokio::test]

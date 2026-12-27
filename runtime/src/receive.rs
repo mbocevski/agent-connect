@@ -711,6 +711,26 @@ pub trait Dispatching: Sync {
         data: Json,
     ) -> BoxFuture<'a, Result<(), Failure>>;
 
+    /// Hold the `queue_overflow` marker `frame` of the group, unacked, for a
+    /// Welcome that may come: what was lost may be of the membership it gives,
+    /// which can't be told yet. Whether it waits so; if not, it is told and
+    /// acked now.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the marker is retried.
+    fn holds_marker(&self, group_id: &str, frame: &Value) -> Result<bool, Failure>;
+
+    /// Whether the `queue_overflow` marker `frame` is of a loss from before this
+    /// instance's rejoin of the group, which the new membership doesn't miss
+    /// (SPEC §8.3). A loss of application messages is told then, unless one from
+    /// before the rejoin was.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the marker is retried.
+    fn marker_from_before(&self, group_id: &str, frame: &Value) -> Result<bool, Failure>;
+
     /// Ack the relay's copy.
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
 }
@@ -722,7 +742,9 @@ pub trait Dispatching: Sync {
 /// mismatch woken), a queue overflow
 /// (SPEC §8.3: application messages lost raise `application_gap` once per
 /// group and epoch, anything else puts the group out of sync; acked either
-/// way), and anything else ignored.
+/// way, unless it waits for a Welcome, [`Dispatching::holds_marker`]; one from
+/// before a rejoin only acked, [`Dispatching::marker_from_before`]), and
+/// anything else ignored.
 ///
 /// # Errors
 ///
@@ -749,14 +771,24 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
         }
         Some("queue_overflow") => {
             let group_id = text(frame, "group_id").unwrap_or_default();
-            if let Some(epoch) = d.group_epoch(group_id) {
-                let data = gap(frame);
-                if frame.get("lost").and_then(Value::as_str) == Some("application") {
-                    let cause = format!("application_gap/{group_id}/{epoch}");
-                    d.emit(group_id, "application_gap", &cause, data).await?;
-                } else {
-                    d.out_of_sync(group_id, "queue_overflow", data).await?;
-                }
+            if d.marker_from_before(group_id, frame)? {
+                d.ack(&py_str(frame.get("msg_id"))).await;
+                return Ok(());
+            }
+            let epoch = d.group_epoch(group_id);
+            let application = lost_application(frame);
+            if epoch.is_some() && !application {
+                // Now, whatever comes: the join it may wait for may never.
+                d.out_of_sync(group_id, "queue_overflow", gap(frame))
+                    .await?;
+            }
+            if d.holds_marker(group_id, frame)? {
+                return Ok(());
+            }
+            if let Some(epoch) = epoch.filter(|_| application) {
+                let cause = format!("application_gap/{group_id}/{epoch}");
+                d.emit(group_id, "application_gap", &cause, gap(frame))
+                    .await?;
             }
             d.ack(&py_str(frame.get("msg_id"))).await;
             Ok(())
@@ -774,6 +806,12 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
     }
 }
 
+/// Whether the `queue_overflow` marker `frame` tells only of application
+/// messages: the group's commits all arrived.
+pub(crate) fn lost_application(frame: &Value) -> bool {
+    text(frame, "lost") == Some("application")
+}
+
 /// What an event tells of the loss the `queue_overflow` marker `frame` is for.
 pub(crate) fn gap(frame: &Value) -> Json {
     Json::Object(vec![
@@ -785,17 +823,17 @@ pub(crate) fn gap(frame: &Value) -> Json {
 /// The id a `queue_overflow` marker names, as an event may tell it: the
 /// relay wrote it, so anything that isn't an id's characters is `null`.
 fn marker_id(value: Option<&Value>) -> Json {
-    match value.and_then(Value::as_str) {
-        Some(id)
-            if (1..=envelope::MAX_ID_LEN).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
-        {
-            Json::String(id.into())
-        }
-        _ => Json::Null,
-    }
+    known_id(value).map_or(Json::Null, |id| Json::String(id.into()))
+}
+
+/// The text `value`, if it is an id's characters and no longer than one.
+pub(crate) fn known_id(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|id| {
+        (1..=envelope::MAX_ID_LEN).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
 }
 
 /// The epoch a `queue_overflow` marker names, if it is one.

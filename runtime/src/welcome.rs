@@ -385,6 +385,71 @@ impl Parked {
     }
 }
 
+/// The notices held for one group ([`Notices`]).
+pub const MAX_NOTICES: usize = 16;
+
+/// The relay's notices of lost messages (`queue_overflow`) of groups that a
+/// Welcome may be about to join: unacked, and handled once it joins. Apart from
+/// [`Parked`], so that no message pushes one out. Bounded by [`MAX_NOTICES`],
+/// and by [`MAX_PARKED_GROUPS`] for groups that aren't on record: anybody can add
+/// this instance to one. One past a bound isn't kept: the relay delivers it
+/// again.
+#[derive(Default)]
+pub struct Notices {
+    groups: Vec<HeldNotices>,
+}
+
+/// The notices of one group, in the order they came.
+pub struct HeldNotices {
+    group_id: String,
+    /// Whether the group is on record: a pending join rejoins it.
+    pub on_record: bool,
+    /// Each names another message.
+    pub notices: Vec<Value>,
+}
+
+impl Notices {
+    /// Hold `notice` of `group_id`; whether it is held, now or already.
+    pub fn hold(&mut self, group_id: &str, on_record: bool, notice: Value) -> bool {
+        let held = self.groups.iter().position(|g| g.group_id == group_id);
+        let index = if let Some(index) = held {
+            index
+        } else {
+            let unknown = self.groups.iter().filter(|g| !g.on_record).count();
+            if !on_record && unknown >= MAX_PARKED_GROUPS {
+                return false;
+            }
+            self.groups.push(HeldNotices {
+                group_id: group_id.to_owned(),
+                on_record,
+                notices: Vec::new(),
+            });
+            self.groups.len() - 1
+        };
+        let notices = &mut self.groups[index].notices;
+        if notices.iter().any(|n| n["msg_id"] == notice["msg_id"]) {
+            return true;
+        }
+        let room = notices.len() < MAX_NOTICES;
+        if room {
+            notices.push(notice);
+        }
+        room
+    }
+
+    /// The groups with a notice held.
+    #[must_use]
+    pub fn groups(&self) -> Vec<String> {
+        self.groups.iter().map(|g| g.group_id.clone()).collect()
+    }
+
+    /// The notices of `group_id`, no longer held.
+    pub fn release(&mut self, group_id: &str) -> Option<HeldNotices> {
+        let index = self.groups.iter().position(|g| g.group_id == group_id)?;
+        Some(self.groups.remove(index))
+    }
+}
+
 /// What a joined group's core metadata gives its row and records.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GroupMeta {
@@ -1144,7 +1209,8 @@ fn join_once<H: JoinerHost + ?Sized>(
             if let Some(lost) = lost {
                 let sent = lost.get("epoch").and_then(Value::as_i64);
                 let epoch = host.group_epoch(gid).map_err(core)?;
-                if sent.is_some_and(|sent| sent < epoch) {
+                // The relay may have written no epoch into its notice.
+                if sent.is_none_or(|sent| sent < epoch) {
                     t.emit(
                         Some(group_id),
                         "application_gap",
