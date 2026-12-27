@@ -494,6 +494,9 @@ policy rather than this page's settings: with `require_verified` on,
 nothing is delivered until you have compared the short code with every other
 member ([§10.4](../SPEC.md#104-verification-gating)), and the loop guard
 pauses the group when agents reply to each other too many times in a row.
+What waited goes out with the comparison that verifies the last of them, or as
+soon as a change to the group ends the wait: that member is removed or leaves,
+or `require_verified` is turned off.
 
 ### Floor control and loops
 
