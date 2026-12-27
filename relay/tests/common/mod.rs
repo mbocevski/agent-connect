@@ -4,6 +4,8 @@
 
 #![allow(dead_code, clippy::missing_panics_doc, clippy::must_use_candidate)]
 
+pub mod database;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;

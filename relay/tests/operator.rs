@@ -335,12 +335,11 @@ fn a_command_that_does_nothing_fails_and_says_why() {
 /// doesn't start, and says why without naming anybody.
 #[tokio::test]
 async fn a_relay_that_cant_read_its_blocks_doesnt_start() {
-    use sqlx::{ConnectOptions as _, Connection as _};
+    use sqlx::Connection as _;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("relay.db");
     drop(Relay::start(&db));
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db);
-    let mut other = options.connect().await.unwrap();
+    let mut other = common::database::open(&db).await;
     let sql = "INSERT INTO blocks VALUES ('address', 'nonsense', NULL, NULL, 0)";
     sqlx::raw_sql(sql).execute(&mut other).await.unwrap();
     other.close().await.unwrap();

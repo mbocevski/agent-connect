@@ -353,14 +353,13 @@ async fn a_blocked_members_queue_costs_a_sender_what_an_absent_ones_does() {
 /// If the blocks can't be read again, those read last stay in force.
 #[tokio::test]
 async fn a_failed_read_leaves_the_last_blocks() {
-    use sqlx::{ConnectOptions as _, Connection as _};
+    use sqlx::Connection as _;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("relay.db");
     let store = SqliteStore::open(db.to_str().unwrap()).await.unwrap();
     let h = Harness::with_store(store).await;
     block(&h, mailbox(1), None).await;
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db);
-    let mut other = options.connect().await.unwrap();
+    let mut other = common::database::open(&db).await;
     for (sql, readable) in [
         ("ALTER TABLE blocks_version RENAME TO away", false),
         ("ALTER TABLE away RENAME TO blocks_version", true),
