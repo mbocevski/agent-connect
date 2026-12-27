@@ -3059,6 +3059,11 @@ group:
   that makes more than 256, the instance MUST NOT make a request and MUST NOT
   drop a key to make room.
 
+A return is known by the SHA-256 of the request that was answered, since its epoch
+may have the number of another return's. When the instance returns it deletes, in
+the same step, each `resync_key` of an epoch after the last confirmed one. Whatever
+counts towards confirming the group counts for that return alone.
+
 While the group is unconfirmed, no leaf key goes, and the `resync_key`s up to the
 last confirmed epoch stay as in that epoch. The next request names that epoch
 and the ones before it. Once the group is confirmed, the first epoch the instance

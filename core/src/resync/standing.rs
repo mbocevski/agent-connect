@@ -64,6 +64,8 @@ pub(crate) struct Before {
 /// The last return by a Welcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Return {
+    /// The SHA-256 of the request it answered: no two returns have the same.
+    pub request: [u8; 32],
     /// The epoch of the Welcome.
     pub epoch: u64,
     /// Who answered.
@@ -231,12 +233,13 @@ impl Standing {
         self.removals = removals;
     }
 
-    /// The instance came back in `epoch`, let in by `by`. What was last
-    /// confirmed stays if it hasn't been confirmed since.
-    pub fn come_back(&mut self, before: Before, epoch: u64, by: MemberInfo) {
+    /// The instance came back. What was last confirmed stays if it hasn't
+    /// been confirmed since. So does `last_sent`, whatever group that was in:
+    /// members refuse a request of a leaf they heard later than it says.
+    pub fn come_back(&mut self, before: Before, returned: Return) {
         self.before.get_or_insert(before);
-        self.returned = Some(Return { epoch, by });
-        self.shared = epoch;
+        self.shared = returned.epoch;
+        self.returned = Some(returned);
         self.views.clear();
     }
 

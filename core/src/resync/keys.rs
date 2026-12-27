@@ -73,6 +73,17 @@ fn sweep<S: Store>(
     Ok(())
 }
 
+/// The instance is about to come back into the group. The keys after the last
+/// `confirmed` epoch are of the state it replaces.
+pub(crate) fn come_back<S: Store>(store: &S, group_id: &[u8], confirmed: u64) -> Result<()> {
+    for replaced in epochs(store, group_id)? {
+        if replaced > confirmed {
+            store.put_record(&key_of(group_id, replaced), None)?;
+        }
+    }
+    Ok(())
+}
+
 /// The group in which the instance came back in epoch `first` is confirmed,
 /// and now in `epoch`. That is the first epoch the members of today are known
 /// to share, and the older keys go by their age again.

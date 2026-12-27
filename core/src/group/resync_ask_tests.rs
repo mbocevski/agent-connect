@@ -91,6 +91,12 @@ fn fall_behind(w: &mut World, i: usize) {
     missed_by(w, i, other);
 }
 
+/// The group `i` came back to is confirmed.
+fn confirm(w: &mut World, i: usize) {
+    let request = standing(w, i).returned.unwrap().request;
+    w.gs[i].confirm_resync(&w.cs[i], &request).unwrap();
+}
+
 /// `i` asks, `by` answers, and `i` joins.
 fn let_in(w: &mut World, i: usize, by: usize, key: &str) {
     let asked = ask(w, i);
@@ -135,7 +141,7 @@ fn an_owner_an_admin_and_a_member_come_back() {
         assert!(w.kept(stale) > 0);
         assert_eq!(self::first(&w, stale), first);
 
-        w.gs[stale].confirm_resync(&w.cs[stale]).unwrap();
+        confirm(&mut w, stale);
         assert_eq!(w.gs[stale].unconfirmed(&w.cs[stale]).unwrap(), None);
         assert_eq!(w.kept(stale), 0, "all were heard since");
         assert_eq!(self::first(&w, stale), Some(last.returned_at));
@@ -185,7 +191,7 @@ fn an_instance_in_step_joins_by_the_answer_to_its_own_request() {
     // Before the Welcome comes it can ask again, naming the new leaf.
     let again = ask(&mut w, 2);
     assert_eq!(again.epoch, shared);
-    assert!(w.gs[2].confirm_resync(&w.cs[2]).is_err());
+    assert!(w.gs[2].confirm_resync(&w.cs[2], &asked.digest).is_err());
     back(&mut w, 2, &out.welcome.clone().unwrap(), "k");
     w.all_heard();
     // The second request can still be committed, and it is no lockout.
@@ -266,7 +272,7 @@ fn a_removal_stays_noted_until_the_group_is_confirmed() {
     assert!(standing(&w, 0).bars(&target));
     let last = w.gs[0].unconfirmed(&w.cs[0]).unwrap().unwrap();
     assert!(last.roster[1].barred);
-    w.gs[0].confirm_resync(&w.cs[0]).unwrap();
+    confirm(&mut w, 0);
     assert!(!standing(&w, 0).bars(&target), "it is gone");
 }
 
@@ -398,7 +404,7 @@ fn a_member_that_was_to_be_removed_cant_let_the_instance_back_in() {
 
         // Confirmed, and behind once more: it is still in the group, so it
         // still can't.
-        w.gs[0].confirm_resync(&w.cs[0]).unwrap();
+        confirm(&mut w, 0);
         fall_behind(&mut w, 0);
         let asked = ask(&mut w, 0);
         let welcome = answered(&mut w, 1, 0, &asked);
@@ -600,7 +606,8 @@ fn a_further_request_goes_by_what_was_confirmed() {
     fall_behind(&mut w, 3);
     let_in(&mut w, 3, 1, "k");
     let returned = w.gs[3].epoch();
-    let old = keys::epochs(w.cs[3].store(), &gid).unwrap();
+    let mut old = keys::epochs(w.cs[3].store(), &gid).unwrap();
+    old.retain(|e| *e <= shared);
     let kept = w.kept(3);
     // It hears the others there, and one of them commits.
     w.all_heard();
@@ -629,8 +636,8 @@ fn a_further_request_goes_by_what_was_confirmed() {
             .is_superset(&old)
     );
     w.all_heard();
-    w.gs[3].confirm_resync(&w.cs[3]).unwrap();
-    w.gs[3].confirm_resync(&w.cs[3]).unwrap();
+    confirm(&mut w, 3);
+    confirm(&mut w, 3);
     assert_eq!(first(&w, 3), Some(last.returned_at));
 }
 
@@ -792,7 +799,7 @@ fn requests_go_once_nobody_can_answer_them() {
     let opened = open_ask(&w, 2, 3, &two);
     let request = opened.request().clone();
     assert_eq!(open(&w), 2);
-    w.gs[3].confirm_resync(&w.cs[3]).unwrap();
+    confirm(&mut w, 3);
     assert!(has(&w, &two) && !has(&w, &one));
     let out = w.update(3);
     w.accept(3, &out);
@@ -819,18 +826,89 @@ fn a_request_committed_after_the_confirmation_is_no_lockout() {
     let welcome = answered(&mut w, 1, 0, &one);
     back(&mut w, 0, &welcome, "k");
     w.all_heard();
-    w.gs[0].confirm_resync(&w.cs[0]).unwrap();
+    confirm(&mut w, 0);
     // The first one's leaf is the current one, whoever was heard.
     let opened = open_ask(&w, 2, 0, &two);
     let out = answer(&mut w, 2, &opened).unwrap();
     w.accept_alone(2, &out);
     deliver(&mut w, &out, &[2, 0]);
+    let confirmed = w.gs[0].epoch();
     let Event::Removed(s) = w.gs[0].process(&w.cs[0], &out.commit).unwrap() else {
         panic!("still in");
     };
     assert!(s.resynced.unwrap().own_request);
     back(&mut w, 0, &out.welcome.unwrap(), "k2");
+    // It has to be confirmed again, and starts from what was confirmed.
+    let last = w.gs[0].unconfirmed(&w.cs[0]).unwrap().unwrap();
+    assert_eq!((last.epoch, last.request), (confirmed, two.digest));
+    assert_eq!(last.returned_at, confirmed + 1);
     w.all_heard();
+}
+
+/// Members in two forks answer a request each, in the same epoch. What is
+/// kept by an epoch's number must not pass from one fork to the other.
+#[test]
+fn each_return_has_to_be_confirmed_for_itself() {
+    let mut w = group_of("two-forks", 5);
+    let gid = w.gs[0].group_id().to_vec();
+    let shared = w.gs[0].epoch();
+    fall_behind(&mut w, 0);
+    let asked: Vec<_> = (0..3).map(|_| ask(&mut w, 0)).collect();
+    let mut welcomes = Vec::new();
+    for (by, to) in [(1, &[][..]), (2, &[3][..]), (4, &[][..])] {
+        let opened = open_ask(&w, by, 0, &asked[welcomes.len()]);
+        let out = answer(&mut w, by, &opened).unwrap();
+        w.accept_alone(by, &out);
+        for i in to {
+            w.gs[*i].process(&w.cs[*i], &out.commit).unwrap();
+        }
+        welcomes.push(out.welcome.unwrap());
+    }
+    let last = |w: &World| w.gs[0].unconfirmed(&w.cs[0]).unwrap().unwrap();
+    let keys_of = |w: &World| {
+        let (store, own) = (w.cs[0].store(), keys::epochs(w.cs[0].store(), &gid));
+        let one = |e| (e, *keys::get(store, &gid, e).unwrap().unwrap().as_bytes());
+        own.unwrap().into_iter().map(one).collect::<Vec<_>>()
+    };
+    let before: Vec<_> = keys_of(&w).into_iter().filter(|k| k.0 <= shared).collect();
+
+    back(&mut w, 0, &welcomes[0], "k1");
+    let first = last(&w);
+    let out = w.update(1);
+    w.accept_alone(1, &out);
+    w.gs[0].process(&w.cs[0], &out.commit).unwrap();
+    w.hear(0, 1);
+    let there = keys_of(&w);
+
+    back(&mut w, 0, &welcomes[1], "k2");
+    let second = last(&w);
+    assert_eq!(first.returned_at, second.returned_at);
+    assert_eq!(
+        (first.request, second.request),
+        (asked[0].digest, asked[1].digest)
+    );
+    assert_eq!((second.epoch, &second.roster), (shared, &first.roster));
+    let now = keys_of(&w);
+    assert_eq!(now[..now.len() - 1], before);
+    assert_eq!(now.last().unwrap().0, second.returned_at);
+    assert!(!there.contains(now.last().unwrap()));
+    assert_eq!(standing(&w, 0).shared, second.returned_at);
+
+    // What spoke for the first group doesn't for this one.
+    w.hear(0, 2);
+    let state = state(&w, 0);
+    let refused = w.gs[0].confirm_resync(&w.cs[0], &first.request);
+    assert_eq!(refused, Err(Error::RejoinMismatch("request")));
+    assert_eq!(self::state(&w, 0), state);
+    assert_eq!(last(&w), second);
+    let again = ask(&mut w, 0);
+    assert_eq!(again.epoch, shared);
+    open_ask(&w, 4, 0, &again);
+
+    // One from no later epoch than the confirmed one is too old.
+    w.gs[0].confirm_resync(&w.cs[0], &second.request).unwrap();
+    let late = join(&w, 0, &welcomes[2], "k3").unwrap_err();
+    assert_eq!(late, Error::RejoinMismatch("epoch"));
 }
 
 /// An instance that caught up without an answer.

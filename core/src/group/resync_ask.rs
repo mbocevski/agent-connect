@@ -45,6 +45,8 @@ pub struct Resynced {
     pub group: Group,
     /// Who let it back in, as the last confirmed epoch had it.
     pub answered_by: MemberInfo,
+    /// As [`LastConfirmed::request`].
+    pub request: [u8; 32],
 }
 
 /// A removal this instance asked for and hasn't seen to land
@@ -81,7 +83,11 @@ pub struct LastConfirmed {
     /// The policy of the newest epoch in this instance's own view: with own
     /// changes that maybe nobody else saw.
     pub own_policy: GroupPolicy,
-    /// The epoch of the Welcome it came back by.
+    /// The SHA-256 of the request that the Welcome it came back by answers.
+    /// Each return has another one, but maybe not another epoch. So count what
+    /// speaks for the group under it, and begin again when it changes.
+    pub request: [u8; 32],
+    /// The epoch of that Welcome.
     pub returned_at: u64,
     /// Who let it back in.
     pub answered_by: MemberInfo,
@@ -109,7 +115,9 @@ struct Asked {
 pub(super) struct Returning {
     group_id: Vec<u8>,
     created_by: String,
-    /// The leaf of the answered request's KeyPackage.
+    /// The SHA-256 of the answered request.
+    request: [u8; 32],
+    /// The leaf of its KeyPackage.
     leaf: [u8; 32],
     welcome: Zeroizing<Vec<u8>>,
     standing: Standing,
@@ -225,6 +233,7 @@ impl<S: Store> Client<S> {
             value: Resynced {
                 group,
                 answered_by: returned.by,
+                request: returned.request,
             },
             replayed,
         })
@@ -250,6 +259,7 @@ impl<S: Store> Client<S> {
         Ok(Returning {
             group_id: group_id.to_vec(),
             created_by: held.meta()?.created_by,
+            request: asked.request.digest(),
             leaf: asked.leaf,
             welcome,
             standing,
@@ -283,8 +293,14 @@ impl<S: Store> Client<S> {
         let by = returning.answerer(sender)?.clone();
         let (store, gid) = (self.provider.records(), group.group_id());
         let mut standing = returning.standing.clone();
-        standing.come_back(returning.before.clone(), group.epoch(), by);
+        let returned = Return {
+            request: returning.request,
+            epoch: group.epoch(),
+            by,
+        };
+        standing.come_back(returning.before.clone(), returned);
         standing.save(store, gid)?;
+        keys::come_back(store, gid, standing.confirmed_epoch())?;
         let mut kept = returning.kept.clone();
         kept.come_back(group.epoch());
         records::save_kept_leaf_keys(store, gid, &kept)
@@ -519,8 +535,7 @@ impl Group {
         let Some(standing) = standing else {
             return Ok(None);
         };
-        let (Some(before), Some(Return { epoch, by })) = (&standing.before, &standing.returned)
-        else {
+        let (Some(before), Some(returned)) = (&standing.before, &standing.returned) else {
             return Ok(None);
         };
         let known = before.view.members.iter().map(|m| LastKnown {
@@ -532,36 +547,45 @@ impl Group {
             roster: known.collect(),
             policy: before.view.policy.clone(),
             own_policy: before.own_policy.clone(),
-            returned_at: *epoch,
-            answered_by: by.clone(),
+            request: returned.request,
+            returned_at: returned.epoch,
+            answered_by: returned.by.clone(),
         }))
     }
 
-    /// The group this instance came back to is confirmed: from now on it goes
-    /// by this one, and old keys are erased as usual. Removals it asked for
-    /// stay noted while their instance is in the group. Does nothing for a
-    /// group that is confirmed.
+    /// The group this instance came back to by the answer to `request`
+    /// ([`LastConfirmed::request`]) is confirmed: from now on it goes by this
+    /// one, and old keys are erased as usual. Removals it asked for stay noted
+    /// while their instance is in the group. Does nothing if that was
+    /// confirmed before.
     ///
     /// # Errors
     ///
-    /// [`Error::NotMember`] once this instance was removed, or a storage
+    /// [`Error::NotMember`] once this instance was removed;
+    /// [`Error::RejoinMismatch`] (`request`) if it came back by another one
+    /// since: what spoke for that group doesn't for this one; or a storage
     /// error.
-    pub fn confirm_resync<S: Store>(&mut self, client: &Client<S>) -> Result<()> {
+    pub fn confirm_resync<S: Store>(
+        &mut self,
+        client: &Client<S>,
+        request: &[u8; 32],
+    ) -> Result<()> {
         self.atomically(client, |g| {
             if !g.is_active() {
                 return Err(Error::NotMember);
             }
             let (store, gid) = (client.provider.records(), g.group_id());
-            let Some(mut standing) = Standing::load(store, gid)? else {
-                return Ok(());
-            };
+            let mut standing = Standing::load(store, gid)?;
+            let (standing, returned) = standing
+                .as_mut()
+                .and_then(|s| s.returned.clone().map(|r| (s, r)))
+                .filter(|(_, r)| r.request == *request)
+                .ok_or(Error::RejoinMismatch("request"))?;
             if !standing.confirm(&g.view()?) {
                 return Ok(());
             }
             standing.save(store, gid)?;
-            if let Some(back) = &standing.returned {
-                keys::confirm(store, gid, back.epoch, g.epoch())?;
-            }
+            keys::confirm(store, gid, returned.epoch, g.epoch())?;
             g.settle_leaf_keys(client, g.kept_leaf_keys(client)?)
         })
     }
