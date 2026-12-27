@@ -100,6 +100,43 @@ pub const HUMAN_EVENTS: [&str; 52] = [
     "verified_by_device",
 ];
 
+/// Those of [`HUMAN_EVENTS`] that a browser member's person sees, through the
+/// human's handle there (ADR-011 §7). The rest are about what a browser
+/// member lacks: standing rules, listings and knocks, invites of its own. A
+/// new event is in neither list until somebody decides, and a test says so.
+pub const BROWSER_EVENTS: [&str; 30] = [
+    "adapter_available",
+    "adapter_unavailable",
+    "beacon_clock_ahead",
+    "change_waiting",
+    "clock_differs",
+    "close_requested",
+    "delivery_resumed",
+    "delivery_stalled",
+    "devices_unverified",
+    "group_rejoined",
+    "held_dropped",
+    "held_expired",
+    "held_set_aside",
+    "member_silent",
+    "message_failed",
+    "message_held",
+    "mismatch_leave",
+    "owner_succeeded",
+    "queue_unserved",
+    "removal_failed",
+    "repeated_violations",
+    "sas_aborted",
+    "sas_code",
+    "sas_paired",
+    "sas_requested",
+    "sas_stopped",
+    "sas_unpaired",
+    "succession_vote",
+    "succession_vote_void",
+    "verifications_reset",
+];
+
 /// The data fields an event's cause is read from, in order, when it has
 /// no other.
 const CAUSE_FIELDS: [&str; 5] = ["msg_id", "request_id", "invite_id", "knock_id", "epoch"];

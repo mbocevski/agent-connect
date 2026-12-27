@@ -478,42 +478,61 @@ calling:
 - The human's handle exists only if the application asks for it when it
   opens the node. It can't be had later, a second time, or from the agent's
   handle, and it is never stored.
-- **The human's handle is for comparing short codes, and for nothing else**
-  (decided 2026-12-26; amends ADR-005, decision 4, and SPEC §11.5). It opens a
-  run (start it, follow it, read its code, answer "same code", say that the
-  labels don't match or that the peer has started, cancel it) and "the codes
-  differ". Approvals, removals, roles, ownership, rules and settings stay
-  refused: an approval lets a new member read the group for everybody, while a
-  wrong "verified" counts only on that one instance.
-  - **Why it opens.** Keeping it closed doesn't stop a script in the page, but
-    takes away the person's only check against somebody in the middle.
+- **The human's handle opens the routes in this list and no others** (decided
+  2026-12-26 for comparing codes, widened 2026-12-27; amends ADR-005, decision
+  4, and SPEC §11.5). Each is there because the person needs it and nobody else
+  can do it for them. That a route gives nobody access is required, but isn't
+  enough.
+  - **Comparing codes:** a run (start it, follow it, read its code, cancel it,
+    say that the labels don't match or that the peer has started), "same code",
+    and "the codes differ". Keeping this closed doesn't stop a script in the
+    page, but takes away the person's only check against somebody in the middle.
+    A wrong "verified" counts only on that one instance.
+  - **Leaving a group** (`leave`), at any time, **and staying** (`stay`). When
+    the owner asks everyone to leave, the agent may not decide, so without the
+    handle nobody could, and the member would stay until somebody removed it.
+  - **The person's events** (`GET /v0/events`), below. A lost message is told to
+    the person only.
+  - **Refused:** approvals, removals, roles, ownership, invites, rules, settings
+    and the rest. An approval lets a new member read the group for everybody.
+    `leave/end` is refused too: a leave that nobody commits ends at its timeout,
+    so the person loses only time.
   - **The channel says who is calling,** never a field in a message: one port for
     the agent and one for the human. A second tab never gets the human's.
     The page's script (`js/supervisor.js`) sends the worker the human's port
     before anything else, and the worker takes none later. After a restart the
     new port goes only to the function the application named for it at the start.
-  - **Closed unless listed.** The handle answers the seven routes of a
-    comparison and `GET /v0/events`, by a list in `runtime-wasm/src/node.rs`. A
-    new route is refused until someone adds it there.
-  - **Events for the human** go to the human's handle only, and so does the code.
-    "Same code" names the run it was compared in, with the limits every host has.
-    `GET /v0/events` gives this handle the eight event types of a comparison
-    (`COMPARISON_EVENTS`) and no others, new ones neither. Unlike on other hosts,
-    reading them marks nothing as read: the person didn't see the others.
-    Its answer also says how far it read, past the others too (`read_to`). The
-    application passes that as the next `after`, so nothing is read again at each
-    call. `gap` is about every event, not only a comparison's: it says that
-    something after `after` is gone, which may be one that isn't shown here.
-  - **Those others stay, up to a bound.** An event only the human sees is kept
-    until the human reads it. No browser does, so only the bound of 100,000 events
-    (`MAX_EVENT_ROWS`) removes them, the oldest first. A browser that shows them
-    has to mark them read.
+  - **Closed unless listed** (`PERSONS` in `runtime-wasm/src/node.rs`). A new
+    route is refused until someone adds it there. Anything beyond this list is a
+    decision of its own.
   - **A person who goes away confirms nothing.** With the port closed, a run under
     way times out; with the page or the worker gone, the run is gone too. Nobody
     is verified by either.
+- **The person's events go to the human's handle only,** and so does the code.
+  "Same code" names the run it was compared in, with the limits every host has.
+  - **A closed list, by type** (`BROWSER_EVENTS`): a comparison and what ends its
+    result, messages lost or held, what waits, and what became of the group.
+    Not shown are the types about what a browser member lacks: standing rules and
+    the introductions they use, listings and knocks, invites of its own, the
+    restricted tier. A test fails for a type that is in neither list.
+  - **How far it read** (`read_to`): the newest event there is, or the last of a
+    full page, past the types that aren't shown too. The application passes it as
+    the next `after`, so nothing is read again at each call. `gap` is about every
+    event: it says that something after `after` is gone, which may be one that
+    isn't shown here.
+  - **The next `after` marks what came before it as read,** and retention may
+    take it, as on other hosts once it was answered. Here the answer still has to
+    get from the worker to the page. It marks no further than the greatest
+    `read_to` that this handle gave, so an `after` far ahead, given by mistake,
+    marks nothing that is still to come. The first call after a restart marks
+    nothing.
+  - **A message can be held without anybody to approve it:** one whose device has
+    left the group (`message_held` with `reason: "device_gone"`). It runs out at
+    `expires_at`, and `held_expired` says so.
 - **Without the human's handle nobody can compare codes there,** and the
   application gets a text for its person each time the node is open (`no_codes`,
-  `js/supervisor.js`). It asks them to tell the others so themselves, and for a
+  `js/supervisor.js`). It asks them to tell the others so themselves, says that
+  the notices meant only for them can't be shown, and for a
   group with `require_verified` it says why messages wait. Nothing of this goes
   to the other members: somebody in the middle could say it for both sides, and
   nobody would compare (SPEC §11.8). An application must show it to its person.
@@ -536,7 +555,20 @@ So an application on the browser host:
   frame-ancestors 'none'; require-trusted-types-for 'script'`;
 - gives the human's handle to its own interface only, never to an agent or
   a tool, and reckons with an agent that controls the browser: that one can
-  click whatever the person can.
+  click whatever the person can;
+- gives the agent nothing that the human's handle answered, its events
+  neither: some say what the policy did with a message, which a peer mustn't
+  learn (SPEC §10.2);
+- shows every text in an event as plain text, whoever it seems to come from:
+  names, and the reason an owner gave, are others' words. A `claimed_sender`
+  is shown as "claims to be", never as the sender: nobody checked it;
+- asks before it calls `leave`, which can't be taken back;
+- says of a message that is held that it can't be let through here, and when it
+  runs out;
+- says after "same code" which device was compared: other devices of the same
+  person don't count yet. `409 stale_epoch` or `404 not_found` means that the
+  device left or came back meanwhile. The person compares again; it doesn't mean
+  that the codes differ. When `devices_unverified` comes, they compare again too.
 
 **Creating a group is refused in a browser** (`403 not_permitted`), since its
 creator owns it.

@@ -3938,14 +3938,16 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   agent's code is given, not by a process boundary. An agent that reads
   the runtime's memory is a compromised host (§12).
 - **In a browser** there is no CLI and no local API. A runtime there MAY offer
-  the comparison and the mismatch action to the application through a handle
-  for the human. The handle MUST exist only if the application asks for it when
+  these to the application through a handle for the human: the comparison and
+  the mismatch action; leaving a group, and the answer to its owner's
+  `control.close` (§7.3); and the notices meant for the human only. The handle MUST exist only if the application asks for it when
   it opens the runtime, and MUST NOT be stored, given out a second time, given
   over a channel that other pages of the origin can open, or reachable from
   what the agent is given. Which handle a call comes through says who is
   calling; the runtime MUST NOT take that from the call itself.
   Codes and the other human-only results and events go to that handle only. No
-  other human-only operation is offered through it. This holds against an
+  other human-only operation is offered through it: an approval, a removal, or a
+  change of a role, a rule or a setting is not. This holds against an
   agent and against an application's mistake, not against code in the page's
   origin (§12, "Browser member's keys and databases at rest").
 - **What the human sees:**

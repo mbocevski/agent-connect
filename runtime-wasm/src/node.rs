@@ -6,8 +6,9 @@
 //! calling: nothing in a call can. The agent's ([`AgentHandle`]) reaches
 //! the local API's routes as the agent. The human's ([`HumanHandle`]) exists
 //! only if the application asks for it when it opens the node, and only from
-//! there: neither handle leads to the other. It is for comparing short codes
-//! and for nothing else ([`COMPARISON`]; ADR-011, decision 7; SPEC §11.5).
+//! there: neither handle leads to the other. It opens what the person needs
+//! and nobody else can do for them, by a closed list ([`PERSONS`]; ADR-011,
+//! decision 7; SPEC §11.5).
 //!
 //! The handles keep an agent, and an application's mistake, from acting as
 //! the human. They are no boundary against code that runs in the page's
@@ -25,7 +26,7 @@ use agentconnect_runtime::api_server::{Answer, Conn, Routes as _, Watch};
 use agentconnect_runtime::config::Config;
 use agentconnect_runtime::delivery::Settings;
 use agentconnect_runtime::delivery_queue;
-use agentconnect_runtime::node::api::{Access, Caller, Peer};
+use agentconnect_runtime::node::api::{Access, Caller, Peer, PersonsReading};
 use agentconnect_runtime::node::{Node, Options};
 use agentconnect_runtime::platform::Spawn;
 use agentconnect_runtime::tokens::Presented;
@@ -183,6 +184,7 @@ impl BrowserHost {
                 node: Arc::clone(&node),
                 router: router.clone(),
                 token,
+                read: PersonsReading::default(),
             }),
             agent: AgentHandle { router, token },
             node: BrowserNode {
@@ -301,12 +303,15 @@ async fn called(
 /// Why no handle answers once the module has ended ([`crate::end`]).
 const ENDED: &str = "this node has ended: open it again in a new worker";
 
-/// What the human's handle opens: a comparison of short codes, "same code"
-/// and "the codes differ" (method, path as in the route table). A route that
-/// isn't here is refused, a new one too. It looks at the route and not at
-/// the body: what a person may not do here needs a route of its own, never a
-/// new field in one of these.
-const COMPARISON: [(&str, &str); 7] = [
+/// What the human's handle opens, besides the person's events: a comparison
+/// of short codes, "same code" and "the codes differ", and the answer to an
+/// owner who asked everyone to leave (method, path as in the route table). A
+/// route that isn't here is refused, a new one too. Each is here because the
+/// person needs it and nobody else can do it for them; that a route gives
+/// nobody access is required, but isn't enough. It looks at the route and not
+/// at the body: what a person may not do here needs a route of its own, never
+/// a new field in one of these.
+const PERSONS: [(&str, &str); 9] = [
     ("POST", "/v0/groups/{gid}/members/{identity}/sas"),
     ("GET", "/v0/groups/{gid}/sas/runs/{run}"),
     ("POST", "/v0/groups/{gid}/sas/runs/{run}/peer-started"),
@@ -314,19 +319,23 @@ const COMPARISON: [(&str, &str); 7] = [
     ("POST", "/v0/groups/{gid}/sas/runs/{run}/cancel"),
     ("POST", "/v0/groups/{gid}/members/{identity}/verify"),
     ("POST", "/v0/groups/{gid}/sas/mismatch"),
+    ("POST", "/v0/groups/{gid}/leave"),
+    ("POST", "/v0/groups/{gid}/stay"),
 ];
 
 /// Why the human's handle refuses the rest.
-const CLOSED: &str = "not in a browser: this handle only compares short codes. Approve, remove \
-                      and change settings with a native AgentConnect";
+const CLOSED: &str = "not in a browser: this handle compares short codes, leaves a group or \
+                      stays in it, and gives the person's events. Approve, remove and change \
+                      settings with a native AgentConnect";
 
-/// The human's handle: it compares short codes, and refuses everything else
-/// ([`COMPARISON`]).
+/// The human's handle: it opens [`PERSONS`] and the person's events, and
+/// refuses everything else.
 #[cfg_attr(feature = "testing", wasm_bindgen)]
 pub struct HumanHandle {
     node: Arc<Inner>,
     router: Router<BrowserTransport, BrowserTimer>,
     token: Zeroizing<String>,
+    read: PersonsReading,
 }
 
 impl std::fmt::Debug for HumanHandle {
@@ -338,8 +347,9 @@ impl std::fmt::Debug for HumanHandle {
 #[cfg_attr(feature = "testing", wasm_bindgen)]
 impl HumanHandle {
     /// Call `method` on `target` with `body`, as [`AgentHandle::call`].
-    /// `GET /v0/events?after=` gives a comparison's events and no others, and
-    /// in `read_to` the next `after`.
+    /// `GET /v0/events?after=` gives the person's events
+    /// (`emit::BROWSER_EVENTS`), and in `read_to` the next `after`, which
+    /// marks them read.
     /// Any route but these answers `403 human_only`.
     pub async fn call(&self, method: String, target: String, body: String) -> String {
         shown(&self.answer(method, target, body).await)
@@ -354,7 +364,7 @@ impl HumanHandle {
         };
         let named = (entry.method.as_str(), entry.path.as_str());
         let events = named == ("GET", "/v0/events");
-        if !events && !COMPARISON.contains(&named) {
+        if !events && !PERSONS.contains(&named) {
             return closed();
         }
         if end::ended().is_some() {
@@ -382,7 +392,7 @@ impl HumanHandle {
         match self.node.admit(Some(&token), access, peer) {
             Ok(Caller::Human(human)) => self
                 .node
-                .comparison_events(&human, after.map(|(_, v)| v.as_str()))
+                .persons_events(&human, after.map(|(_, v)| v.as_str()), &self.read)
                 .map_or_else(Answer::from, |payload| Answer {
                     status: 200,
                     payload,

@@ -1,0 +1,4 @@
+{
+  "description": "Every event that only the human is told (HUMAN_EVENTS, runtime/src/emit.rs), sorted by hand: those that the human's handle gives in a browser (BROWSER_EVENTS, ADR-011 section 7) and those it does not, because a browser member lacks what they are about. runtime/src/node/api/events/tests.rs compares both lists with the code, and docs/api.md with them.",
+  "suites": ["rust"]
+}

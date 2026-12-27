@@ -33,13 +33,16 @@ export const HELP = {
 const HOPELESS = ["lost", "version", "settings"];
 
 // What a person reads whose application didn't ask for their handle (`human`
-// below), so that nobody can compare codes with them here. They tell the others
+// below), so that nobody can compare codes with them here, and nobody shows
+// them their notices. They tell the others
 // themselves: a member that said it to them would be believed, and somebody in
 // the middle could say the same. With a group's status (`GET /v0/groups/{gid}`)
 // it adds why messages wait there, if they do for want of a comparison (SPEC
 // §10.4).
 export function noCodes(group) {
-  const text = "This app can't compare codes. If somebody asks you to, tell them so, in person or on a call.";
+  const text =
+    "This app can't compare codes. If somebody asks you to, tell them so, in person or on a call. " +
+    "It also can't show you the notices meant only for you, such as that a message was lost.";
   const { self, members } = group?.trust_state ?? {};
   if (!group?.policy?.require_verified || self === "verified" || !(members > 1)) return text;
   return `${text} This group holds messages back until codes were compared with every device in it. This app can't do that, so messages don't arrive here. You can leave the group. If its owner has already asked everyone to leave, this app can't do that either: ask them to remove you.`;
@@ -68,12 +71,15 @@ export class CallError extends Error {
 //   {state: "gave_up", why, help}             until `restart()`
 // Else `why` and `help` are a word and its sentence of HELP.
 //
-// `human(handle)` is given only by an application that lets a person compare
-// codes. It gets the person's handle for each node that opened, before
+// `human(handle)` is given only by an application that lets a person act for
+// themselves: compare codes, leave a group or stay, and read the notices meant
+// only for them. It gets the person's handle for each node that opened, before
 // `running` is told: `handle.call(name, ...args)`, over a port that nothing else
 // here holds, and `handle.close()`. A handle is over with its worker, and the
 // next worker's comes only to this function. So nobody gets one from the
-// supervisor, but give an agent no more than a function for its own calls.
+// supervisor, but give an agent no more than a function for its own calls, and
+// nothing that the person's handle answered: some notices say what the policy
+// did with a message, which a peer must not learn (SPEC §10.2).
 // Closing it, or the page, answers no comparison: one that is under way times
 // out, or is gone with the worker, and nobody is verified.
 export class Supervisor {
