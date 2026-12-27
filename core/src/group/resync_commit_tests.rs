@@ -5,9 +5,9 @@ use openmls::key_packages::Lifetime;
 
 use super::leaf_key_tests::{C, World};
 use super::*;
-use crate::mls::{resync_aad, validate_key_package_with};
-use crate::resync::RequestFields;
+use crate::mls::{leaf_key_hash, resync_aad, validate_key_package_with};
 use crate::resync::seal::{Outer, seal_for_commit, seal_request};
+use crate::resync::{ReplacedLeaf, RequestFields};
 
 const DAY: u64 = 24 * 3600;
 /// How far the request's clock may be ahead.
@@ -27,7 +27,7 @@ pub(super) fn world(labels: &[&str]) -> World {
     w
 }
 
-fn list(w: &mut World, i: usize) {
+pub(super) fn list(w: &mut World, i: usize) {
     w.cs[i].list_resync_for_testing();
     w.cs[i].end_resync_at_for_testing(FAR);
     let out = w.update(i);
@@ -536,4 +536,225 @@ fn the_one_replaced_hears_that_it_is_out() {
     assert_eq!(back.new_leaf_index, None);
     assert!(s.added.is_empty() && s.removed.is_empty());
     assert!(!w.gs[2].is_active());
+}
+
+const NOT_NAMED: Error = Error::InvalidResyncRequest("leaf not named");
+
+/// The request is opened no more and answered no more, because of `why`, and
+/// a commit with it that replaces `leaf` is `refused`.
+#[track_caller]
+fn is_over(w: &mut World, asked: &OpenedResync, why: &Error, leaf: u32, refused: &Error) {
+    let request = asked.request().clone();
+    let ct = sent(w, 2, &request);
+    let sender = mailbox(w, 2);
+    let again = w.gs[1].open_resync(&w.cs[1], &sender, request.epoch, &ct);
+    assert_eq!(&again.map(|_| ()).unwrap_err(), why);
+    assert_eq!(&answer(w, 1, asked).unwrap_err(), why);
+    assert!(!w.gs[1].has_pending_commit());
+    let kp = request.key_package.clone();
+    let out = forged(w, 1, &request, &[kp], &[leaf], None);
+    all_refuse(w, 1, &out, refused);
+}
+
+/// The owner removes member 2.
+fn remove_2(w: &mut World) {
+    let who = w.cs[2].instance().identity().to_owned();
+    let out = w.gs[0].remove(&w.cs[0], &who).unwrap();
+    w.accept_alone(0, &out);
+    deliver(w, &out, &[0, 2]);
+}
+
+/// The leaf that a rejoin brought isn't named in a request from before it.
+#[test]
+fn a_request_from_before_a_rejoin_is_over() {
+    let (mut w, asked) = asked("rf-rejoin");
+    remove_2(&mut w);
+    let (c, g) = (&w.cs[0], &mut w.gs[0]);
+    let minute = std::time::Duration::from_mins(1);
+    let invite = Invite::create(c.rng(), c.clock(), "r.example", minute).unwrap();
+    let again = w.cs[2].create_join_request(invite.secret(), "c").unwrap();
+    let again = c.verify_join_request(&again, &invite, &again.mailbox_id);
+    let out = g.add_member(c, &again.unwrap(), &invite, true).unwrap();
+    w.accept_alone(0, &out);
+    deliver(&mut w, &out, &[0, 2]);
+    let members = w.gs[1].members().unwrap();
+    let now = members.iter().find(|m| m.mailbox_id == mailbox(&w, 2));
+    let leaf = now.unwrap().leaf_index;
+    is_over(&mut w, &asked, &NOT_NAMED, leaf, &REFUSED);
+}
+
+/// Nobody lets one back in that was removed since it asked, also not in
+/// another member's place.
+#[test]
+fn a_removed_instances_request_is_over() {
+    let (mut w, asked) = asked("rf-removed");
+    remove_2(&mut w);
+    is_over(&mut w, &asked, &Error::UnknownMember, 3, &ONE_LEAF);
+}
+
+/// Nor in the place of another instance of the same identity, which the policy
+/// has nothing against: the request doesn't name that one's leaf.
+#[test]
+fn a_removed_instance_doesnt_take_its_siblings_place() {
+    let mut w = world(&["rp-0", "rp-1", "rp-2"]);
+    w.add_instance("rp-2", "rp-2b");
+    list(&mut w, 3);
+    w.all_heard();
+    missed_by(&mut w, 2, 0);
+    let made = request(&w, 2);
+    let asked = opened(&w, 1, 2, &made);
+    let gone = asked.member().leaf_index;
+    let out = w.gs[0].remove_instances(&w.cs[0], &[gone]).unwrap();
+    w.accept_alone(0, &out);
+    deliver(&mut w, &out, &[0, 2]);
+    let members = w.gs[1].members().unwrap();
+    let sibling = members.iter().find(|m| m.mailbox_id == mailbox(&w, 3));
+    let sibling = sibling.unwrap();
+    assert_eq!(sibling.identity, asked.member().identity);
+    is_over(
+        &mut w,
+        &asked,
+        &Error::UnknownMember,
+        sibling.leaf_index,
+        &REFUSED,
+    );
+}
+
+/// A committer that skipped the check of the KeyPackage in the request.
+#[test]
+fn a_commit_with_an_unfit_key_package_is_refused() {
+    let (mut w, asked) = asked("rf-unfit");
+    let leaf = asked.member().leaf_index;
+    // The KeyPackage starts after the request, or ends too soon after it.
+    let start = asked.request().issued_at;
+    for (issued_at, why) in [
+        (start - DAY, "key package starts too late"),
+        (FAR - 7 * DAY, "key package ends too soon"),
+    ] {
+        let mut request = asked.request().clone();
+        request.issued_at = issued_at;
+        request.expires_at = issued_at + 7 * DAY;
+        request.sig = w.cs[2].instance.sign(&request.signing_input());
+        let replaced = w.gs[1].mls.public_group().leaf(LeafNodeIndex::new(leaf));
+        let replaced = replaced.unwrap();
+        let replaced = ReplacedLeaf {
+            cert: instance_cert_bytes(replaced).unwrap(),
+            sig_key: replaced.signature_key().as_slice().try_into().unwrap(),
+            key_hash: &leaf_key_hash(replaced).unwrap(),
+        };
+        let checked = request.check(w.gs[1].group_id(), w.gs[1].epoch(), &replaced);
+        assert_eq!(checked, Err(Error::InvalidResyncRequest(why)));
+        let kp = request.key_package.clone();
+        let out = forged(&mut w, 1, &request, &[kp], &[leaf], None);
+        all_refuse(&mut w, 1, &out, &REFUSED);
+    }
+}
+
+/// An instance can't answer its own request, and a commit in which the leaf's
+/// holder is the committer is refused.
+#[test]
+fn the_holder_of_the_leaf_doesnt_answer() {
+    let mut w = world(&["rh-0", "rh-1", "rh-2"]);
+    let made = request(&w, 2);
+    let ct = sent(&w, 2, &made);
+    let out = w.update(0);
+    w.accept(0, &out);
+    let open = |w: &World, by: usize| {
+        let opened = w.gs[by].open_resync(&w.cs[by], &mailbox(w, 2), made.epoch, &ct);
+        opened.unwrap().unwrap()
+    };
+    let own = open(&w, 2);
+    let refused = answer(&mut w, 2, &own).unwrap_err();
+    assert_eq!(refused, Error::NotPermitted("this instance's own request"));
+    assert!(!w.gs[2].has_pending_commit());
+
+    // OpenMLS builds no commit that removes its committer's leaf, so another's
+    // is checked as if the holder had made it.
+    let opened = open(&w, 1);
+    let out = answer(&mut w, 1, &opened).unwrap();
+    let message = MlsMessageIn::tls_deserialize_exact(&out.commit).unwrap();
+    let message = message.try_into_protocol_message().unwrap();
+    let (c, g) = (&w.cs[0], &mut w.gs[0]);
+    let read = g.mls.process_message(&c.provider, message).unwrap();
+    let ProcessedMessageContent::StagedCommitMessage(staged) = read.into_content() else {
+        panic!("not a commit");
+    };
+    let committer = |g: &Group, i: u32| g.member_info(LeafNodeIndex::new(i)).unwrap();
+    let by = w.gs[1].own_leaf_index();
+    let g = &w.gs[0];
+    g.check_answer(&staged, &committer(g, by), &made).unwrap();
+    let holder = committer(g, opened.member().leaf_index);
+    assert_eq!(g.check_answer(&staged, &holder, &made), Err(REFUSED));
+}
+
+type Step<'a> = dyn Fn(&mut World) -> Result<Journaled<CommitSummary>> + 'a;
+
+/// Who came back is journalled with the commit: a repeat after a crash says
+/// the same, for the one that answered and for the others.
+#[test]
+fn a_repeat_after_a_crash_names_the_same_member() {
+    use crate::failpoint::Action;
+    let (mut w, asked) = asked("rf-journal");
+    let out = answer(&mut w, 1, &asked).unwrap();
+    let epoch = w.gs[1].epoch();
+    let from = mailbox(&w, 1);
+    let own =
+        |w: &mut World| w.gs[1].confirm_pending_commit_journaled(&w.cs[1], &out.msg_id, "own", b"");
+    let others = |w: &mut World| {
+        let read = w.gs[3].process_journaled(&w.cs[3], "k", &from, b"", &out.commit)?;
+        let Event::Commit(s) = read.value else {
+            panic!("not a commit");
+        };
+        Ok(Journaled {
+            value: s,
+            replayed: read.replayed,
+        })
+    };
+    let steps: [(usize, &str, &Step<'_>); 2] = [
+        (1, "confirm.before_commit", &own),
+        (3, "process.before_commit", &others),
+    ];
+    for (i, point, step) in steps {
+        w.cs[i].failpoints().arm(point, Action::Error, 1).unwrap();
+        assert!(step(&mut w).is_err());
+        assert_eq!(w.gs[i].epoch(), epoch, "{point}");
+        let first = step(&mut w).unwrap();
+        // After a restart.
+        let gid = w.gs[i].group_id().to_vec();
+        w.gs[i] = w.cs[i].load_group(&gid).unwrap().unwrap();
+        let again = step(&mut w).unwrap();
+        assert_eq!((first.replayed, again.replayed), (false, true), "{point}");
+        assert_eq!(first.value, again.value);
+        let back = again.value.resynced.unwrap();
+        assert_eq!(&back.member, asked.member());
+        assert_eq!(back.request, asked.request().digest());
+        assert_eq!(back.new_leaf_index, Some(back.member.leaf_index));
+        assert!(!back.own_request);
+    }
+}
+
+/// An entry from before `resynced` existed still reads, and names nobody.
+#[test]
+fn an_entry_journalled_before_reads_without_a_member_that_came_back() {
+    use crate::journal::{Stored, encode};
+    let (mut w, asked) = asked("rf-old-entry");
+    let out = answer(&mut w, 1, &asked).unwrap();
+    let mut seen = deliver(&mut w, &out, &[1, 2]);
+    let summary = seen.pop().unwrap();
+    let event = Event::Commit(summary.clone());
+    let entry = encode(&Stored::Event { event }).unwrap();
+    let mut entry: serde_json::Value = serde_json::from_slice(&entry).unwrap();
+    let data = entry["event"]["data"].as_object_mut().unwrap();
+    assert!(data.remove("resynced").is_some());
+    let Stored::Event {
+        event: Event::Commit(read),
+    } = serde_json::from_value(entry).unwrap()
+    else {
+        panic!("not a commit");
+    };
+    let without = CommitSummary {
+        resynced: None,
+        ..summary
+    };
+    assert_eq!(read, without);
 }

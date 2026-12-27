@@ -1295,3 +1295,140 @@ fn keys_of_confirmed_epochs_stay_in_a_fork_far_ahead() {
     confirm(&mut w, 0);
     assert!(up_to_shared(&w).len() < before.len());
 }
+
+/// The leaf of a member that joined long ago and never committed is no reason
+/// to refuse the Welcome.
+#[test]
+fn an_instance_comes_back_to_a_group_with_an_expired_leaf() {
+    use super::super::leaf_lifetime_tests::{add_long_ago, client};
+    let mut w = group_of("reader", 3);
+    let mut reader = client("reader", &Arc::new(crate::clock::FakeClock::default()));
+    reader.list_resync_for_testing();
+    let commit = add_long_ago(&w.cs[0], &mut w.gs[0], &reader);
+    for i in [1, 2] {
+        w.gs[i].process(&w.cs[i], &commit).unwrap();
+    }
+    fall_behind(&mut w, 2);
+    let_in(&mut w, 2, 1, "k");
+    assert_eq!(w.gs[2].members().unwrap().len(), 4);
+    w.all_heard();
+}
+
+/// Whoever copied the store before the instance's last commit can't come back
+/// in its place: the group's leaf isn't the one the copy has the key of.
+#[test]
+fn an_old_copy_cant_ask_nor_open_the_welcome() {
+    use super::super::leaf_key_tests::{World, opened};
+    use crate::provider::DbKey;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stolen) = (dir.path().join("own.db"), dir.path().join("copy.db"));
+    let db = DbKey::generate(&Rng::for_test("old-copy-db")).unwrap();
+    let mut w = World::with_file(&["copied-0", "copied-1", "copied-2"], &path, &db);
+    for i in 0..3 {
+        super::super::resync_commit_tests::list(&mut w, i);
+    }
+    w.all_heard();
+    // It has a request too, that nobody answered yet.
+    let earlier = ask(&mut w, 2);
+    std::fs::copy(&path, &stolen).unwrap();
+    let clock = Arc::new(crate::clock::FakeClock::default());
+    let mut copy = opened("copied-2", &stolen, &db, &clock);
+    copy.list_resync_for_testing();
+    let gid = w.gs[2].group_id().to_vec();
+    let mut held = copy.load_group(&gid).unwrap().unwrap();
+    assert_eq!(held.epoch(), w.gs[2].epoch());
+
+    let out = w.update(2);
+    w.accept(2, &out);
+    fall_behind(&mut w, 2);
+    let sender = mailbox(&w, 2);
+    let theirs = held.request_resync(&copy, 7 * DAY).unwrap();
+    for made in [&earlier, &theirs] {
+        let refused = w.gs[1].open_resync(&w.cs[1], &sender, made.epoch, &made.ct);
+        let not_named = Error::InvalidResyncRequest("leaf not named");
+        assert_eq!(refused.map(|_| ()), Err(not_named));
+    }
+    let asked = ask(&mut w, 2);
+    let welcome = answered(&mut w, 1, 2, &asked);
+    let refused = copy.join_resynced(&gid, &welcome, "k", b"").unwrap_err();
+    assert_eq!(refused, Error::WelcomeAuth);
+    // Nor would it if it knew the request: none of its keys opens it.
+    let label = &b"agentconnect/v0/resync-welcome"[..];
+    let info = [label, &gid, &asked.digest].concat();
+    let (enc, ct) = welcome.split_at(KEM_CIPHERTEXT_LEN);
+    let none = held.open_sealed_to_leaf(&copy, &info, enc, ct);
+    assert_eq!(none, Err(Error::WelcomeAuth));
+    let own = w.gs[2].open_sealed_to_leaf(&w.cs[2], &info, enc, ct);
+    assert!(own.is_ok());
+    back(&mut w, 2, &welcome, "k");
+    w.all_heard();
+}
+
+/// The next Welcome opens after a refused one and a restart, with the leaf
+/// key and the request that the store kept.
+#[test]
+fn a_refused_welcome_and_a_restart_leave_the_way_back() {
+    use super::super::leaf_key_tests::{World, opened};
+    use crate::provider::DbKey;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("own.db");
+    let db = DbKey::generate(&Rng::for_test("refused-welcome-db")).unwrap();
+    let mut w = World::with_file(&["again-0", "again-1", "again-2"], &path, &db);
+    for i in 0..3 {
+        super::super::resync_commit_tests::list(&mut w, i);
+    }
+    w.all_heard();
+    fall_behind(&mut w, 2);
+    let asked = ask(&mut w, 2);
+    let welcome = answered(&mut w, 1, 2, &asked);
+    let mut flipped = welcome.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    let before = state(&w, 2);
+    assert_eq!(join(&w, 2, &flipped, "k").unwrap_err(), Error::WelcomeAuth);
+
+    let gid = w.gs[2].group_id().to_vec();
+    let clock = Arc::new(crate::clock::FakeClock::default());
+    // The file is closed before it is opened again.
+    let elsewhere = dir.path().join("elsewhere.db");
+    w.cs[2] = opened("again-2", &elsewhere, &db, &clock);
+    w.cs[2] = opened("again-2", &path, &db, &clock);
+    w.cs[2].list_resync_for_testing();
+    w.gs[2] = w.cs[2].load_group(&gid).unwrap().unwrap();
+    assert_eq!(state(&w, 2), before);
+    back(&mut w, 2, &welcome, "k2");
+    w.all_heard();
+}
+
+/// Its own return is no commit of the owner's: the round, and with it the
+/// votes, stay as they were.
+#[test]
+fn an_owner_comes_back_while_succession_is_set() {
+    let mut w = group_of("succession", 3);
+    let policy = w.gs[0].policy().unwrap();
+    let on = GroupPolicy {
+        succession: Some(crate::policy::Succession { quorum: 1 }),
+        succession_round: policy.succession_round + 1,
+        admins: vec![identity(&w, 1)],
+        ..policy
+    };
+    let out = w.gs[0].set_policy(&w.cs[0], &on).unwrap();
+    w.accept(0, &out);
+    w.all_heard();
+    // By the admin, and by a plain member.
+    for (by, key) in [(1, "k1"), (2, "k2")] {
+        fall_behind(&mut w, 0);
+        let_in(&mut w, 0, by, key);
+        for g in &w.gs {
+            assert_eq!(g.policy().unwrap(), on);
+        }
+        w.all_heard();
+        confirm(&mut w, 0);
+    }
+    // It is the owner still.
+    let out = w.update(0);
+    w.accept(0, &out);
+    assert_eq!(
+        w.gs[2].policy().unwrap().succession_round,
+        on.succession_round + 1
+    );
+}

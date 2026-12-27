@@ -17,7 +17,7 @@ type C = Client<MemoryStore>;
 
 const LIFETIME: Error = Error::InvalidKeyPackage("signature or lifetime");
 
-fn client(name: &str, clock: &Arc<FakeClock>) -> C {
+pub(super) fn client(name: &str, clock: &Arc<FakeClock>) -> C {
     let rng = Rng::for_test(&format!("leaf-lifetime/{name}"));
     let id = Identity::generate(&rng).unwrap();
     let inst = id.create_instance(&rng, clock.as_ref()).unwrap();
@@ -26,9 +26,9 @@ fn client(name: &str, clock: &Arc<FakeClock>) -> C {
 
 /// A KeyPackage of `c`'s that is right but for its lifetime, over long ago.
 /// OpenMLS checks it against the system's time.
-fn expired(c: &C) -> KeyPackage {
+fn expired<S: Store>(c: &Client<S>) -> KeyPackage {
     KeyPackage::builder()
-        .leaf_node_capabilities(capabilities())
+        .leaf_node_capabilities(c.capabilities.clone())
         .leaf_node_extensions(leaf_extensions(c.instance.cert()).unwrap())
         .key_package_lifetime(Lifetime::init(1, 2))
         .build(CS, &c.provider, &c.signer(), c.credential())
@@ -39,7 +39,7 @@ fn expired(c: &C) -> KeyPackage {
 
 /// A commit of `a`'s that adds `key_package` as if its lifetime weren't over
 /// yet; pending in `ga`.
-fn add_unchecked(a: &C, ga: &mut Group, key_package: KeyPackage) -> Vec<u8> {
+fn add_unchecked<S: Store>(a: &Client<S>, ga: &mut Group, key_package: KeyPackage) -> Vec<u8> {
     let signer = a.signer();
     let bundle = ga
         .mls
@@ -55,10 +55,11 @@ fn add_unchecked(a: &C, ga: &mut Group, key_package: KeyPackage) -> Vec<u8> {
     wire(bundle.commit()).unwrap()
 }
 
-/// A adds `member`, as if long ago; it never commits.
-pub(super) fn add_long_ago(a: &C, ga: &mut Group, member: &C) {
-    add_unchecked(a, ga, expired(member));
+/// A adds `member`, as if long ago; it never commits. The commit, for the others.
+pub(super) fn add_long_ago<S: Store>(a: &Client<S>, ga: &mut Group, member: &C) -> Vec<u8> {
+    let commit = add_unchecked(a, ga, expired(member));
     ga.mls.merge_pending_commit(&a.provider).unwrap();
+    commit
 }
 
 /// A's group, with a member that joined long ago and never committed.

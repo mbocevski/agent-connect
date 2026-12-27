@@ -3,6 +3,7 @@
 //! is there; and once the group is seen to have moved on, no old key is.
 #![allow(clippy::many_single_char_names)]
 
+use std::path::Path;
 use std::time::Duration;
 
 use openmls::prelude::{
@@ -47,6 +48,12 @@ fn client(label: &str, clock: &Arc<FakeClock>) -> C {
     open(&identity(label), label, store, clock)
 }
 
+/// The instance `label` over the store in the file `path`.
+pub(super) fn opened(label: &str, path: &Path, db: &DbKey, clock: &Arc<FakeClock>) -> C {
+    let store = SqliteStore::open(path, db).unwrap();
+    open(&identity(label), label, store, clock)
+}
+
 /// The members of one group, each with its own store and view.
 pub(super) struct World {
     pub cs: Vec<C>,
@@ -75,6 +82,23 @@ impl World {
         }
         w.all_heard();
         assert_eq!(w.kept(0), 0);
+        w
+    }
+
+    /// Member 0 adds `label`, another instance of the identity of `of`.
+    pub fn add_instance(&mut self, of: &str, label: &str) -> CommitOut {
+        let clock = Arc::new(FakeClock::default());
+        let store = SqliteStore::open_in_memory().unwrap();
+        self.join(open(&identity(of), label, store, &clock))
+    }
+
+    /// [`World::of`] with the store of the last member in the file `path`.
+    pub fn with_file(labels: &[&str], path: &Path, db: &DbKey) -> Self {
+        let clock = Arc::new(FakeClock::default());
+        let (last, others) = labels.split_last().unwrap();
+        let mut w = Self::of(others);
+        w.join(opened(last, path, db, &clock));
+        w.all_heard();
         w
     }
 
