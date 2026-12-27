@@ -66,6 +66,7 @@ A pull request runs only the jobs its changed paths can affect. The first job,
 |---|---|
 | rust | `core/`, `core-py/`, `relay/`, `directory/`, `runtime/`, `runtime-wasm/` (their fuzz workspaces, tests and Markdown too), `Cargo.toml`, `Cargo.lock`, `deny.toml`, `clippy.toml`, `.cargo/`, `.config/`, `testdata/`, `web/` |
 | python | `daemon/`, `sdk/`, `harness/`, `examples/`, `packaging/`, `pyproject.toml`, `uv.lock`, `licences-py.toml`, `conftest.py`, `testdata/`, `README.md` (the harness runs its quickstart) |
+| harness | `harness/`, which is in python too |
 | images | `demo/`, `integration/`, `compose.test.yaml`, `.dockerignore`, `web/` (the `relay/` and `directory/` Dockerfiles are in rust, which also runs the `image` job) |
 | docs | `docs/`, `styles/`, `changelog.d/`, and Markdown, `LICENSE` and `NOTICE` in the repository root; `docs/cli.md`, `docs/api.md`, `docs/config.md` and `docs/safety.md` also count as python, because their generated sections are checked against the code by a test in the python job |
 | ci | `.github/`, `scripts/`, `justfile`, `rust-toolchain.toml`, `coverage-baseline.json`, and the lint and hook configuration in the root |
@@ -87,7 +88,7 @@ doesn't start the heavy jobs.
 | `python` (ty, tests, coverage) | rust or python: the harness tests drive the native module and the relay binary |
 | `quick-checks`, step `licences` | python |
 | `quick-checks`, step `contract` | rust or python |
-| `quick-checks`, step `wasm` (`just wasm`: the core and the runtime built for `wasm32-unknown-unknown`, the module's brotli size against its budget, its tests in Node, and the harness scenarios that a browser member runs) | rust |
+| `quick-checks`, step `wasm` (`just wasm`: the core and the runtime built for `wasm32-unknown-unknown`, the module's brotli size against its budget, its tests in Node, and the harness scenarios that a browser member runs) | rust or harness |
 | `platforms` (Linux arm64, and macOS where it runs: see below) | rust or python |
 | `image` | rust or images: the images build the core |
 | `integration` | rust, python or images |
