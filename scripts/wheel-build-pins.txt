@@ -9,9 +9,9 @@
 #   docker buildx imagetools inspect quay.io/pypa/manylinux_2_28_x86_64:latest
 #   (and _aarch64), record each "Digest:" below, then run `repro.yml` on the
 #   change: the build must still be reproducible.
-# Taken 2026-12-02 (tag `latest`).
-manylinux_2_28_x86_64 sha256:13fcfc34ebda190dc5781b8abef30bb4ebd41b947cc9e48af93a21ce73492fd4
-manylinux_2_28_aarch64 sha256:05d90f7f4d0ebc1992532a5da93eaf1e513356ce6c43eed885faf773e41583d5
+# Taken 2026-12-27 (tag `latest`, which was also `2026.12.26-1`).
+manylinux_2_28_x86_64 sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+manylinux_2_28_aarch64 sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
 #
 # rustup-init: a release from https://static.rust-lang.org/rustup/release-stable.toml
 # (the archive keeps every version). To move it to X.Y.Z:
@@ -21,6 +21,6 @@ manylinux_2_28_aarch64 sha256:05d90f7f4d0ebc1992532a5da93eaf1e513356ce6c43eed885
 #   2. check it against the published
 #      https://static.rust-lang.org/rustup/archive/X.Y.Z/<triple>/rustup-init.sha256,
 #   3. record the version and both hashes below.
-rustup-version 1.29.3
-x86_64-unknown-linux-gnu b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
-aarch64-unknown-linux-gnu 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+rustup-version 1.29.4
+x86_64-unknown-linux-gnu dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+aarch64-unknown-linux-gnu 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
