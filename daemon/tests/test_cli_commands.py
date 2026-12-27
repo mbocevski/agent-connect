@@ -855,6 +855,25 @@ def sas_routes(fake: Fake, *views: dict[str, Any], gid: str = GID) -> None:
     fake.routes[f"GET /v0/groups/{gid}/sas/runs/{RUN}"] = list(views or (run_view(),))
     fake.routes[f"POST /v0/groups/{gid}/members/{BOB}/verify"] = {"verified": True}
     fake.routes[f"POST /v0/groups/{gid}/sas/mismatch"] = {"status": "left"}
+    fake.routes[f"GET /v0/groups/{gid}/members/{BOB}/devices"] = {
+        "devices": [device("1" * 16, verified=True)]
+    }
+
+
+def device(instance: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "instance_id": instance,
+        "device_key": f"device:v0:{instance}",
+        "joined_epoch": 1,
+        "verified": False,
+        "self": False,
+        "added_by": None,
+        "added_here": False,
+    } | extra
+
+
+def devices_routes(fake: Fake, who: str, *devices: dict[str, Any]) -> None:
+    fake.routes[f"GET /v0/groups/{GID}/members/{who}/devices"] = {"devices": list(devices)}
 
 
 def test_verify_runs_a_comparison_and_marks_the_member(fake: Fake) -> None:
@@ -872,7 +891,6 @@ def test_verify_runs_a_comparison_and_marks_the_member(fake: Fake) -> None:
     # The answer names the run whose code was shown (SPEC 11.5).
     assert fake.posts("/verify")[0] == (True, {"verified": True, "run": RUN})
     assert "Marked bob's instance 11111111 as verified.\n" in out
-    assert "Only that one" not in out
     assert fake.pauses == [0.5, 0.5]  # waiting, exchanging, done
     sas_routes(fake)
     code, out_json = fake.json("verify", GID, input="y\ny\n")
@@ -929,14 +947,124 @@ def test_verify_names_a_member_and_an_instance(fake: Fake) -> None:
     assert fake.run("verify", GID, BOB, input="y\ny\n").exit_code == 0
 
 
-def test_verify_says_that_only_the_compared_instance_is_marked(fake: Fake) -> None:
-    info = group_info()
-    bob = info["members"][1]
-    bob["instances"].append(bob["instances"][0] | {"instance_id": "2" * 16})
-    fake.routes[f"GET /v0/groups/{GID}"] = info
+def test_verify_asks_about_each_other_device(fake: Fake) -> None:
+    sas_routes(fake)
+    known, new = "2" * 16, "2" * 8 + "3" * 8
+    devices_routes(
+        fake,
+        BOB,
+        device("1" * 16, verified=True),
+        device(known),
+        device(new, joined_epoch=4),
+        device("4" * 16),
+    )
+    route = f"/v0/groups/{GID}/sas/runs/{RUN}/devices"
+    fake.routes[f"POST {route}"] = {"verified": True}
+    # The code and the labels; then yes, no, and an answer left at its default.
+    result = fake.run("verify", GID, input="y\ny\ny\nn\n\n")
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert "bob has 4 devices in this group, 3 of them not verified." in out
+    assert "Two of these ids start with the same 8 characters" in out
+    for one in (known, new, "4" * 16):
+        assert f"Does bob's human say that {one} is theirs? (No, if they don't know) [y/N]" in out
+    assert f"Marked {known} as verified." in out
+    assert "2 of bob's devices not verified." in out
+    assert f"`agentconnect remove {GID} {BOB} --instance <id>`" in out
+    named = {"device_key": f"device:v0:{known}", "joined_epoch": 1}
+    assert fake.posts(route) == [(True, named)]  # the human token, and that one alone
+    code, data = fake.json("verify", GID, input="y\ny\ny\nn\n\n")
+    assert (code, data["devices"]) == (0, [known])
+    assert conforms(data, SCHEMAS["verify (verified)"])
+
+
+def test_verify_asks_nothing_more_when_there_is_nothing_to_ask(fake: Fake) -> None:
     sas_routes(fake)
     out = fake.run("verify", GID, input="y\ny\n").stdout
-    assert "Marked bob's instance 11111111 as verified.\nOnly that one: bob has 2." in out
+    assert "devices" not in out
+    # And not after codes that differ, or labels that don't mirror.
+    devices_routes(fake, BOB, device("1" * 16), device("2" * 16))
+    fake.run("verify", GID, input="n\n")
+    assert not any(k.endswith("/devices") for _, k, _ in fake.calls[-3:])
+
+
+def test_verify_goes_on_when_a_device_cant_be_confirmed(fake: Fake) -> None:
+    sas_routes(fake)
+    devices_routes(fake, BOB, device("1" * 16, verified=True), device("2" * 16), device("3" * 16))
+    refused = ApiClientError(409, "stale_epoch", "compare again")
+    fake.routes[f"POST /v0/groups/{GID}/sas/runs/{RUN}/devices"] = [refused, {"verified": True}]
+    result = fake.run("verify", GID, input="y\ny\ny\ny\n")
+    assert result.exit_code == 0, result.output
+    assert "Not verified: compare again" in result.stdout
+    assert f"Marked {'3' * 16} as verified." in result.stdout
+    # No answer at all: the device compared stays verified, and no other.
+    confirms = f"/sas/runs/{RUN}/devices"
+    before = len(fake.posts(confirms))
+    result = fake.run("verify", GID, input="y\ny\n")
+    assert result.exit_code == 0, result.output
+    assert "Marked bob's instance 11111111 as verified." in result.stdout
+    assert "2 of bob's devices not verified." in result.stdout
+    assert len(fake.posts(confirms)) == before == 2
+
+
+def test_verify_shows_ones_own_devices_to_read_out(fake: Fake) -> None:
+    info = group_info()
+    me = info["members"][0]
+    me["instances"].append(me["instances"][0] | {"instance_id": "5" * 16, "self": False})
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    sas_routes(fake)
+    by = {"identity": ME, "instance_id": "7" * 16}
+    devices_routes(
+        fake,
+        ME,
+        device("0" * 16, self=True, verified=True),
+        device("5" * 16, added_here=True, joined_epoch=3, added_by=by),
+        device("6" * 16),
+        device("8" * 16, added_by=by),
+    )
+    out = fake.run("verify", GID, input="y\ny\n").stdout
+    assert "You have 4 devices in this group. Tell bob's human which are yours:" in out
+    assert f"  {'0' * 16}  this device\n" in out
+    assert f"  {'5' * 16}  added by this device, in the group since epoch 3\n" in out
+    assert f"  {'6' * 16}  NOT added by this device, as far as it knows\n" in out
+    assert f"  {'8' * 16}  NOT added by this device, but by {ME} ({'7' * 16})\n" in out
+
+
+def test_confirm_device_shows_the_key_first(fake: Fake) -> None:
+    phone = "5" * 16
+    devices_routes(fake, ME, device("0" * 16, self=True, verified=True), device(phone))
+    route = f"/v0/groups/{GID}/own-devices"
+    fake.routes[f"POST {route}"] = {"verified": True}
+    for answer, code in (("n\n", 3), ("\n", 3), ("", 3)):
+        result = fake.run("confirm-device", GID, phone, input=answer)
+        assert result.exit_code == code, result.output
+        assert f"device key   device:v0:{phone}\n" in result.stdout
+    assert not fake.posts(route)
+    result = fake.run("confirm-device", GID, phone, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert f"Your device {phone} counts as verified here." in result.stdout
+    named = {"device_key": f"device:v0:{phone}", "joined_epoch": 1}
+    assert fake.posts(route) == [(True, named)]
+    code, data = fake.json("confirm-device", GID, phone, input="y\n")
+    assert (code, data["instance"], data["verified"]) == (0, phone, True)
+    assert conforms(data, SCHEMAS["confirm-device"])
+    # Another member's device isn't one, and one that is verified asks nothing.
+    code, data = fake.json("confirm-device", GID, "1" * 16)
+    assert (code, data["error"]["code"]) == (1, "not_found")
+    assert fake.run("confirm-device", GID, "0" * 16, input="").exit_code == 0
+
+
+def test_remove_names_what_the_device_let_in(fake: Fake) -> None:
+    let_in = [{"identity": BOB, "instance_id": "9" * 16}]
+    fake.routes[f"POST /v0/groups/{GID}/members/{BOB}/remove"] = {
+        "status": "removing",
+        "let_in": let_in,
+    }
+    called = ("remove", GID, BOB, "--instance", "1" * 16, "--yes")
+    assert f"  {BOB} instance {'9' * 16}\n" in fake.run(*called).stdout
+    code, data = fake.json(*called)
+    assert (code, data["let_in"]) == (0, let_in)
+    assert conforms(data, SCHEMAS["remove"])
 
 
 def test_unverify_takes_back_a_member_or_one_instance(fake: Fake) -> None:
@@ -2421,14 +2549,20 @@ def test_safety_show_and_set(held: Fake) -> None:
 
 
 def test_remove_confirms_and_uses_the_human_token(held: Fake) -> None:
-    held.routes[f"POST /v0/groups/{GID}/members/{BOB}/remove"] = {"status": "removing"}
+    held.routes[f"POST /v0/groups/{GID}/members/{BOB}/remove"] = {
+        "status": "removing",
+        "let_in": [],
+    }
     assert held.run("remove", GID, BOB, input="n\n").exit_code == 3
     assert not held.posts("/remove")
     result = held.run("remove", GID, BOB, input="y\n")
     assert result.exit_code == 0
     assert "member_removed" in result.stdout
     code, out = held.json("remove", GID, BOB, "--yes")
-    assert (code, out) == (0, {"group_id": GID, "identity": BOB, "status": "removing"})
+    assert (code, out) == (
+        0,
+        {"group_id": GID, "identity": BOB, "status": "removing", "let_in": []},
+    )
     assert conforms(out, SCHEMAS["remove"])
     assert all(human for human, _ in held.posts("/remove"))
     assert held.json("remove", GID, BOB)[1]["error"]["code"] == "needs_yes"

@@ -710,7 +710,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// ([`Node::with_runs`]) on the route's transaction: the run's refusal
     /// is the route's, a failure the store's. A route that rolls back puts
     /// the runs back with it ([`Node::transact`]).
-    fn sas_on_route(
+    pub(super) fn sas_on_route(
         &self,
         t: &InTx<'_, T, M>,
         group_id: &str,

@@ -225,7 +225,12 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let answer =
                 groups::remove(&host, group_id, identity, instances.as_deref(), &me, &mine)
                     .map_err(Stop::from)
-                    .and_then(|()| waiting(t, group_id, json_object! {"status": "removing"}));
+                    .and_then(|()| {
+                        let of = (identity, instances.as_deref());
+                        let let_in = super::devices::let_in_by(t, group_id, of)?;
+                        let answer = json_object! {"status": "removing", "let_in": let_in};
+                        waiting(t, group_id, answer)
+                    });
             (answer, host.seam())
         })
     }

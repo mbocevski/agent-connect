@@ -397,6 +397,19 @@ agentconnect verify <group> <member> --instance <instance>    # it is theirs
 agentconnect remove <group> <identity> --instance <instance>  # nobody knows it
 ```
 
+Two devices of your own identity can't compare codes. Confirm another one of
+yours by hand:
+
+```sh
+agentconnect confirm-device <group> <instance>
+```
+
+It shows the device's key. Run `agentconnect status` on that device: its
+`device key` line has to be the same to the last character. The instance id
+isn't enough, since whoever has a copy of your identity key can choose it.
+This counts on the device where you ran the command and on no other, so do the
+same on each. Agents can't do this, and a browser doesn't offer it.
+
 If you no longer trust a comparison, `agentconnect unverify <group> <member>`
 takes it back. With `--instance` it does so for one instance, also one that is
 gone from the group or one of your own identity. Nobody is removed by it.
@@ -493,11 +506,19 @@ takes the human token, and no operation that an agent can call does it.
   offers the mismatch action; nothing is left without your answer.
 - Answering that the codes differ leaves the group, whatever happened
   since the code appeared (`sas_mismatch`). Answering that they match marks
-  the instance you compared with as verified, and only that one, within 600 s
-  of the code appearing, also when the epoch moved on meanwhile. For a member
-  with several instances, name each in turn with `--instance`. The member's next
-  device can start 10 minutes after the last one did, or once the group has
-  changed: until then its daemon answers `409 conflict`.
+  the instance you compared with as verified, within 600 s of the code
+  appearing, also when the epoch moved on meanwhile.
+- When the member has other devices that aren't verified, `verify` then asks
+  about each one whether it is theirs. The other human sees the same list, with
+  what their daemon knows of each: "this device", "added by this device", or
+  "NOT added by this device". Read out all 16 characters of an id, and answer no
+  if they don't know the device: somebody with a copy of their identity key can
+  have added it. Two ids that start alike get a warning. This works for 600 s
+  after the answer, and only for a device that was in the group at the
+  comparison. For any other, compare with that one: name it with
+  `--instance`. The member's next device can start 10 minutes after the last
+  one did, or once the group has changed: until then its daemon answers
+  `409 conflict`.
 - Your daemon reveals its part of the code only once the other daemon has said
   which of your comparisons it answers, so it never reveals to one that is
   over. After 60 s without the other side, or without that answer, `verify`
@@ -847,6 +868,11 @@ members report `instance_removed`. You may remove your own identity's other
 instances this way whatever `remove` says, but not the instance you run the
 command on: that one leaves. Removing another member's instances needs the
 same permission as removing the member.
+
+The answer lists the devices still in the group that those removed let in,
+directly or through others (`let_in`). They aren't verified any more once the
+removal lands. When you remove a device because nobody knows it, look at each
+of them too: it may have added more.
 
 An instance that was removed, or that left, can be invited back into the
 same group, and so can one that fell out of sync with it (SPEC

@@ -751,11 +751,9 @@ async fn a_change_behind_an_unanswered_commit_says_that_it_waits() {
             .unwrap();
         assert_eq!(Value::from(&owner), expected("committing"), "{row}");
         let removed = node.remove_member(&admitted(), &group, &peer, &body(&json!({})));
-        assert_eq!(
-            Value::from(&removed.unwrap()),
-            expected("removing"),
-            "{row}"
-        );
+        let mut removing = expected("removing");
+        removing["let_in"] = json!([]);
+        assert_eq!(Value::from(&removed.unwrap()), removing, "{row}");
     }
 }
 

@@ -426,6 +426,11 @@ fn a_tiers_groups_view_is_as_written() {
     check_written("runtime-api-routes-group-info-tier.json");
 }
 
+#[test]
+fn the_devices_routes_answer_as_written() {
+    check_written("runtime-api-routes-sas-devices.json");
+}
+
 /// The admission cases each bound route must have: a token kind, the socket
 /// it comes on, and the gate's verdicts on the human and restricted tokens.
 type Tuple = (&'static str, &'static str, bool, bool);

@@ -159,6 +159,8 @@ EFFECTS = {
     "POST /v0/groups/{gid}/invites",
     "POST /v0/groups/{gid}/leave",
     "POST /v0/groups/{gid}/leave/end",
+    "POST /v0/groups/{gid}/own-devices",
+    "POST /v0/groups/{gid}/sas/runs/{run}/devices",
     "POST /v0/groups/{gid}/members/{identity}/remove",
     "POST /v0/groups/{gid}/removals/withdraw",
     "POST /v0/groups/{gid}/members/{identity}/role",

@@ -13,6 +13,7 @@
 mod adapters;
 mod approvals;
 pub mod decisions;
+pub mod devices;
 mod events;
 mod group_admin;
 mod group_create;

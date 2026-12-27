@@ -3982,6 +3982,15 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   - A run whose codes the human confirmed marks the one instance it was
     with, if that instance has been in the group since. The result is
     dropped if a commit removed or added it after the code appeared.
+  - Right after that answer, the other human MAY say, over the same channel,
+    which other instances of their identity are theirs. An implementation MAY
+    then mark each one that the human confirms, never all at once and never by
+    default. It MUST do so only within 600 s of the answer, while the instance
+    of the run is still `verified`, and only for an instance that has been in
+    the group since the run's epoch: the code shows that both saw the same
+    group then, so an `instance_id` named the same leaf to both. It MUST show
+    the whole `instance_id`, and SHOULD show each human their own instances
+    with who added them, since a copy of the `IK` can add one.
   - An instance that a commit adds is `verified` if a verified instance of
     the **same identity** made the commit. Added by anybody else, or by an
     instance that isn't verified, it is not, whoever approved the join. So
@@ -4008,13 +4017,15 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   - An instance that a re-sync brought back (ADR-014) is not verified at
     any other instance, whatever the flag of its identity says. This ends
     when a human confirms the code of a run with that very instance, or
-    when a confirmed instance of the same identity adds it anew after a
-    removal. The commit of the re-sync isn't such an Add, nor is any
+    marks it right after a run (above), or when a confirmed instance of the
+    same identity adds it anew after a removal. The commit of the re-sync isn't such an Add, nor is any
     commit that removes and adds the same instance. Two instances of one
     identity can't compare codes (§11.1), so for an instance of its own
-    identity a human MAY confirm it by hand. That holds at this instance
-    only, is human-only, and MUST NOT be offered to an agent or through the
-    human's handle in a browser. Implementations MUST
+    identity a human MAY confirm it by hand. The implementation MUST show the
+    whole signature key for it, to be compared with what that instance shows,
+    since whoever holds the `IK` can choose the `instance_id`. That holds at
+    this instance only, is human-only, and MUST NOT be offered to an agent or
+    through the human's handle in a browser. Implementations MUST
     record this together with the commit, before they deliver anything the
     instance sends. It is a warning, not a barrier: the instance keeps its
     role and reads the group.

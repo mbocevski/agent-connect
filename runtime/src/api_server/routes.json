@@ -1017,10 +1017,70 @@
     "restricted": false
   },
   {
+    "method": "GET",
+    "path": "/v0/groups/{gid}/members/{identity}/devices",
+    "handler": "_devices",
+    "summary": "The devices a member has in the group, your own identity's too: each with its `device_key`, the epoch it is in the group since, whether it counts as verified, and who let it in (`added_by`, `null` if this daemon didn't see it). `added_here` says that this device did. `409 conflict` while a change to the group is being applied.",
+    "request": null,
+    "response": {
+      "devices": [
+        {
+          "instance_id": "str",
+          "device_key": "str",
+          "joined_epoch": "int",
+          "verified": "bool",
+          "self": "bool",
+          "added_by": {
+            "$opt": {
+              "identity": "str",
+              "instance_id": "str"
+            }
+          },
+          "added_here": "bool"
+        }
+      ]
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/sas/runs/{run}/devices",
+    "handler": "_confirm_compared",
+    "summary": "After \"same code\": the other human says that this device is theirs too (SPEC 11.5), and it counts as verified. Within 600 s of the answer, if no newer run or warning with the member came since, while the device compared still counts as verified, and only for a device that was in the group at the comparison: otherwise `409 stale_epoch` (or `409 not_done`), compare again. The device is named as `GET /v0/groups/{gid}/members/{identity}/devices` shows it: `409 device_changed` if it left or came back since.",
+    "request": {
+      "device_key": "str",
+      "joined_epoch": "int"
+    },
+    "response": {
+      "verified": "bool"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
+    "method": "POST",
+    "path": "/v0/groups/{gid}/own-devices",
+    "handler": "_confirm_own",
+    "summary": "The human says that this device of their own identity is theirs (SPEC 11.5): it counts as verified, at this instance only. Two devices of one identity can't compare codes, so compare `device_key` with the `device key` line of `agentconnect status` on that device first. The device is named as `GET /v0/groups/{gid}/members/{identity}/devices` shows it: `409 device_changed` if it left or came back since.",
+    "request": {
+      "device_key": "str",
+      "joined_epoch": "int"
+    },
+    "response": {
+      "verified": "bool"
+    },
+    "query": "",
+    "human": true,
+    "restricted": false
+  },
+  {
     "method": "POST",
     "path": "/v0/groups/{gid}/members/{identity}/remove",
     "handler": "_remove",
-    "summary": "Remove a member, every instance of it (an MLS commit; the group policy decides whether this instance may). For a member the safety policy reported with `repeated_violations`; the daemon never removes anyone on its own. With `instances` (instance ids, 16 hex characters), only those instances go, such as a dead replica; this way you may also remove your own identity's other instances, but never this one (leave instead). The result is a `member_removed` or `instance_removed` event, or `commit_failed`.",
+    "summary": "Remove a member, every instance of it (an MLS commit; the group policy decides whether this instance may). For a member the safety policy reported with `repeated_violations`; the daemon never removes anyone on its own. With `instances` (instance ids, 16 hex characters), only those instances go, such as a dead replica; this way you may also remove your own identity's other instances, but never this one (leave instead). `let_in` lists the devices in the group that those let in, directly or through others: they aren't verified any more once the removal lands, so look at each and remove those nobody knows. The result is a `member_removed` or `instance_removed` event, or `commit_failed`.",
     "request": {
       "instances?": [
         "str"
@@ -1028,6 +1088,12 @@
     },
     "response": {
       "status": "str",
+      "let_in": [
+        {
+          "identity": "str",
+          "instance_id": "str"
+        }
+      ],
       "waiting?": "bool"
     },
     "query": "",

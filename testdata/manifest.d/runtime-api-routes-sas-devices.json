@@ -1,0 +1,7 @@
+{
+  "description": "What the local API answers the human's routes for devices (GET /v0/groups/{gid}/members/{identity}/devices, POST /v0/groups/{gid}/sas/runs/{run}/devices, POST /v0/groups/{gid}/own-devices) on a copy of testdata/data-dir with no relay, after the setup rows of runtime-api-routes-sas.json: each case's token by kind only, its socket, the separate-OS-user gate's verdicts and its body, and the status and JSON answered. The Python runtime had none of these routes; runtime/tests/api_routes_vectors.rs replays them through the router and writes the answer of a case that is new or changed (TESTING.md).",
+  "suites": [
+    "rust"
+  ],
+  "written_by": "runtime/tests/api_routes_vectors.rs"
+}

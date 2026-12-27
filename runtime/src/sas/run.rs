@@ -293,6 +293,8 @@ struct Run {
     unpaired_told: bool,
     same_closed: bool,
     answered: bool,
+    /// When the human answered "same", if they did.
+    same_at: Option<i64>,
     next: Option<String>,
     acknowledged: bool,
     /// A step's tries that met a core failure that may pass
@@ -332,6 +334,7 @@ crate::redact::redacting_debug!(Run {
         unpaired_told,
         same_closed,
         answered,
+        same_at,
         next,
         acknowledged,
         begin_tries,
@@ -387,6 +390,7 @@ impl Run {
             unpaired_told: self.unpaired_told,
             same_closed: self.same_closed,
             answered: self.answered,
+            same_at: self.same_at,
             next: self.next.clone(),
             acknowledged: self.acknowledged,
             begin_tries: self.begin_tries,
@@ -1187,6 +1191,7 @@ fn start_run(
         unpaired_told: false,
         same_closed: false,
         answered: false,
+        same_at: None,
         next: None,
         acknowledged: acknowledge,
         begin_tries: 0,
@@ -1406,7 +1411,57 @@ pub fn confirm(
     }
     store::sas::set_warnings(h.tx(), &group, &who, 0, &[])?;
     runs.all[i].answered = true;
+    runs.all[i].same_at = Some(h.now());
     Ok(())
+}
+
+/// A comparison that the human answered "same".
+#[derive(Clone, Debug)]
+pub struct Compared {
+    /// The member it was made with.
+    pub peer: String,
+    /// Its instance (hex).
+    pub instance: String,
+    /// The epoch of which the code showed that both see the same group.
+    pub epoch: i64,
+}
+
+/// **Human-only.** What the run compared, if the human answered "same" not
+/// long ago and no newer run or warning with the member came since. Until
+/// then its human can say which of its other devices are theirs.
+///
+/// # Errors
+///
+/// [`RunError::Refused`]: `not_found`, `not_done` (not answered "same"),
+/// `stale_epoch` (too long ago, or not the last any more).
+pub fn compared(
+    _human: &Human<'_>,
+    h: &mut dyn Host,
+    runs: &Runs,
+    group_id: &str,
+    run_id: &str,
+) -> Result<Compared, RunError> {
+    group_or_refuse(h, group_id)?;
+    let run = &runs.all[lookup(runs, group_id, run_id, "no such comparison")?];
+    let (Some(at), Some((instance, _)), Some(epoch)) = (run.same_at, &run.paired, run.epoch) else {
+        return Err(refused(
+            "not_done",
+            "this comparison wasn't answered with the same code",
+        ));
+    };
+    // Put back, the clock doesn't make this last longer.
+    if run.same_closed || !(0..=SAME_WINDOW_SECS).contains(&(h.now() - at)) {
+        return Err(refused(
+            "stale_epoch",
+            "that comparison doesn't count any more (too long ago, or a newer one with this \
+             member started): compare again",
+        ));
+    }
+    Ok(Compared {
+        peer: run.peer.clone(),
+        instance: instance.clone(),
+        epoch: i64::try_from(epoch).unwrap_or(i64::MAX),
+    })
 }
 
 /// **Human-only.** The other human reads the same code but labels that
@@ -2398,6 +2453,7 @@ pub(crate) mod tests {
             unpaired_told: false,
             same_closed: false,
             answered: false,
+            same_at: None,
             next: None,
             acknowledged: false,
             begin_tries: 0,
