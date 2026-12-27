@@ -69,6 +69,10 @@ case "$1 $2" in
                     exit 1
                 fi
                 printf '%s\\n' "${FAKE_ENQUEUE_JSON:-{}}" ;;
+            *reviewThreads*)
+                [ -z "${FAKE_THREADS_UNREADABLE:-}" ] || exit 1
+                none='{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'
+                printf '%s\\n' "${FAKE_THREADS_JSON:-$none}" ;;
             *) printf '%s\\n' "$FAKE_SIG_JSON" ;;
         esac ;;
     *) echo "unexpected gh call: $*" >&2; exit 99 ;;
@@ -1109,3 +1113,44 @@ def test_main_is_never_deleted_even_when_it_isnt_the_base(tmp_path: Path) -> Non
 
 def test_on_its_own_the_function_leaves_a_forks_branch(tmp_path: Path) -> None:
     assert _delete_merged_branch(tmp_path, "feat/x", "main", fork=True) == ""
+
+
+def _threads(*nodes: dict[str, object]) -> str:
+    threads = {"nodes": list(nodes)}
+    return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}})
+
+
+def test_an_unresolved_review_thread_is_refused_naming_file_and_line(tmp_path: Path) -> None:
+    threads = _threads(
+        {"isResolved": True, "path": "done.rs", "line": 1, "originalLine": 1},
+        {"isResolved": False, "path": "src/a.rs", "line": 7, "originalLine": 7},
+        {"isResolved": False, "path": "src/whole.rs", "line": None, "originalLine": None},
+    )
+    result = _run(tmp_path, _pr(), _sigs(("aaa1111", GOOD)), FAKE_THREADS_JSON=threads)
+    assert result.returncode == 1
+    assert "  src/a.rs:7\n  src/whole.rs\n" in result.stderr
+    assert "done.rs" not in result.stderr
+    assert "#7 has unresolved review threads" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+
+
+def test_a_resolved_thread_doesnt_refuse(tmp_path: Path) -> None:
+    threads = _threads({"isResolved": True, "path": "done.rs", "line": 1, "originalLine": 1})
+    result = _run(tmp_path, _pr(), _sigs(("aaa1111", GOOD)), FAKE_THREADS_JSON=threads)
+    assert "review threads" not in result.stderr
+    # The next gate that stops this PR: its title.
+    assert "Conventional Commit" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"FAKE_THREADS_UNREADABLE": "1"},
+        {"FAKE_THREADS_JSON": "{}"},
+        {"FAKE_THREADS_JSON": '{"errors":[{"message":"no"}]}'},
+    ],
+)
+def test_threads_that_cant_be_read_refuse(tmp_path: Path, extra: dict[str, str]) -> None:
+    result = _run(tmp_path, _pr(), _sigs(("aaa1111", GOOD)), **extra)
+    assert result.returncode == 1
+    assert "couldn't read the review threads of #7" in result.stderr

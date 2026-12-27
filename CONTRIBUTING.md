@@ -51,7 +51,10 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    itself is for a PR no batch takes (one that changes `.github/`, a bot's,
    a fork's), whose own run includes macOS, and for a change that needs no
    platform job, such as documents alone. It refuses any other PR and names
-   the batch command. It checks the PR and
+   the batch command. It, and `just merge-train` before it rebases or builds
+   anything, also refuses a PR with an unresolved review thread, a code
+   scanning comment included, and names each one's file and line; `gh pr
+   checks` doesn't show them. It checks the PR and
    squash-merges it with the PR title and an empty body, bound to the head it
    checked. It then deletes the PR's branch on GitHub and nothing on your
    machine: your local branch, and a worktree that has it checked out, stay

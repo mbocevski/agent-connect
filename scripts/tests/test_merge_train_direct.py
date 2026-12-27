@@ -141,6 +141,11 @@ elif tool == "just":
         sys.exit(99)
 elif args[:2] == ["repo", "view"]:
     print("octo/repo")
+elif args[:2] == ["api", "graphql"] and "reviewThreads(" in " ".join(args):
+    n = [a.split("=", 1)[1] for a in args if a.startswith("pr=")][0]
+    nodes = state[n].get("threads", [])
+    threads = {"nodes": nodes}
+    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}))
 elif args[:2] == ["api", "graphql"] and "mergeQueue(branch" in " ".join(args):
     log("gh api graphql mergeQueue")
     mode = os.environ.get("FAKE_QUEUE", "none")
@@ -1941,3 +1946,16 @@ def test_a_name_counts_as_passed_only_when_every_check_of_it_passed(
     checks: str, answer: str
 ) -> None:
     assert _all_passed("a", checks) == answer
+
+
+def test_an_unresolved_review_thread_stops_the_train_before_any_rebase(train: Train) -> None:
+    train.prs(p1={}, p2={"behind": [3]})
+    state = train.state()
+    thread = {"isResolved": False, "path": "a.py", "line": None, "originalLine": 4}
+    state["2"]["threads"] = [thread]
+    train.state_path.write_text(json.dumps(state), encoding="utf-8")
+    result = train.run("1", "2")
+    assert result.returncode == 1
+    assert "  a.py:4" in result.stderr
+    assert "stopped: #2 is refused; nothing was done" in result.stderr
+    assert train.recipes() == []
