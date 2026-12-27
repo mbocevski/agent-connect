@@ -30,8 +30,9 @@
 # A push of a commit that isn't checked out is refused: the tests would run on
 # another one. The exception is the tag below.
 # The third is a tag whose commit is the tip of the remote's main as the remote
-# says right now (`git ls-remote`): that commit passed CI when it landed, and the
-# release script checks the run before it tags. A tag anywhere else, or a remote
+# says right now (`git ls-remote`), or, for a tag v<version>, of its release/<version>:
+# that commit passed CI when it landed, and the release script checks the run
+# before it tags. A tag anywhere else, or a remote
 # that doesn't answer, runs the tests if the tag is on what is checked out.
 # Any other commit, a changed tree, or a marker that isn't one id runs the tests.
 # It says what it did either way, and notes a skip in the suite lock's log.
@@ -176,12 +177,21 @@ sha='^[0-9a-f]{40}$'
 if [[ "$target" == refs/tags/* && "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     tagged="$(git rev-parse --quiet --verify "$new^{commit}" 2>/dev/null)" || tagged=""
     tip="$(git ls-remote "$remote" refs/heads/main 2>/dev/null | cut -f1)" || tip=""
+    on="$remote/main"
+    # A release's tag is on the head of its release branch, which is not on main:
+    # `just release-tag` pushes it from a checkout of main, after it checked that
+    # branch's CI run and the nightly.
+    if [[ "$tagged" =~ $sha && "$tagged" != "$tip" && "$target" =~ ^refs/tags/v([0-9][0-9A-Za-z.]*)$ ]]; then
+        version="${BASH_REMATCH[1]}"
+        tip="$(git ls-remote "$remote" "refs/heads/release/$version" 2>/dev/null | cut -f1)" || tip=""
+        on="$remote/release/$version"
+    fi
     if [[ "$tagged" =~ $sha && "$tagged" == "$tip" ]]; then
         {
             printf '%s\tskipped=tag-on-main\tcwd=%s\tcommand=just test\n' \
                 "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PWD" >>"${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.log"
         } 2>/dev/null || true
-        echo "fast-tests: skipped the fast tier: $target is on ${tagged:0:12}, the tip of $remote/main, which CI has run."
+        echo "fast-tests: skipped the fast tier: $target is on ${tagged:0:12}, the tip of $on, which CI has run."
         exit 0
     fi
 fi

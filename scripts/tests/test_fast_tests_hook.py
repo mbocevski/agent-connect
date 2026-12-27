@@ -799,6 +799,47 @@ def test_a_tag_on_the_tip_main_had_when_it_was_fetched_but_not_now_runs_the_fast
     assert "skipped" not in result.stdout
 
 
+def _release_branch(pushed: Pushed, commit: str) -> None:
+    pushed.git("push", "-q", "origin", f"{commit}:refs/heads/release/1")
+
+
+def test_a_release_tag_on_the_tip_of_its_release_branch_skips_from_a_checkout_of_main(
+    pushed: Pushed,
+) -> None:
+    """As `just release-tag` pushes it: main is checked out, the tag is elsewhere."""
+    release = pushed.commit("v.txt", "1\n", "chore: release 1")
+    _release_branch(pushed, release)
+    pushed.git("switch", "-q", "--detach", "origin/main")
+    result = _tag_hook(pushed, release)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not pushed.tested()
+    assert "the tip of origin/release/1" in result.stdout
+
+
+def test_a_release_tag_behind_its_release_branch_is_refused(pushed: Pushed) -> None:
+    behind = pushed.commit("v.txt", "1\n", "chore: release 1")
+    _release_branch(pushed, pushed.commit("w.txt", "w\n", "fix: w"))
+    pushed.git("switch", "-q", "--detach", "origin/main")
+    _refused(pushed, _tag_hook(pushed, behind))
+
+
+def test_a_trains_push_of_its_head_to_a_branch_of_another_name_runs_the_fast_tier(
+    pushed: Pushed,
+) -> None:
+    """`merge-train.sh` builds in a worktree and pushes `HEAD:refs/heads/train/...`."""
+    pushed.git("switch", "-q", "--detach", "origin/main")
+    tip = pushed.commit("t.txt", "t\n", "feat: t (#1)")
+    result = pushed.hook(new=tip, PRE_COMMIT_REMOTE_BRANCH="refs/heads/train/1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pushed.tested()
+
+
+def test_a_deletion_is_not_refused(pushed: Pushed) -> None:
+    result = pushed.hook(new="0" * 40)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "fast-tests: refused" not in result.stdout
+
+
 def test_a_tag_when_the_remote_cannot_be_asked_runs_the_fast_tier(pushed: Pushed) -> None:
     pushed.git("remote", "rename", "origin", "elsewhere")
     pushed.git("remote", "add", "origin", str(pushed.tmp / "nowhere.git"))
