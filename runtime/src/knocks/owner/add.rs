@@ -11,6 +11,7 @@
 
 use agentconnect_core::encoding::b64;
 
+use super::approve::landed_after_failure;
 use super::{
     ADD_MARGIN_SECS, Abort, GIVE_UP_SECS, KnockOwnerHost, OwnerKnocks, add_failed, expired, in_tx,
     n, obj, rule_stands, s,
@@ -126,7 +127,8 @@ pub fn build_add<H: KnockOwnerHost + ?Sized>(
 /// or a rule's knock that may no longer be shown, is removed again.
 /// Each step is recorded in row `seq`'s payload, so a retry repeats
 /// neither. If a step fails for good, nothing tries it again: the approval
-/// ends here, as one that can't be completed ([`super::add_failed`]).
+/// ends here, as one that can't be completed ([`super::add_failed`]). If it had
+/// failed before the Add was in, the knocker is removed again too.
 ///
 /// # Errors
 ///
@@ -142,9 +144,29 @@ pub async fn after_add<H: KnockOwnerHost + ?Sized>(
     let done = follow_up(host, seq, group, intent, payload).await;
     if let Err(Stop::Error(reason)) = &done {
         tracing::warn!(reason = %reason, "knock_add_unfinished");
-        failed(host, &py_str(intent.get("request_id")), "failed")?;
+        let rid = py_str(intent.get("request_id"));
+        failed(host, &rid, "failed")?;
+        landed_late(host, &rid, group)?;
     }
     done
+}
+
+/// [`landed_after_failure`] in a transaction of its own.
+fn landed_late<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    request_id: &str,
+    group: &GroupRow,
+) -> Result<(), Stop> {
+    in_tx(host, |tx, batch| {
+        Ok(landed_after_failure(
+            host,
+            tx,
+            batch,
+            request_id,
+            &group.group_id,
+        )?)
+    })
+    .map_err(stop)
 }
 
 /// [`after_add`]'s steps.
@@ -159,7 +181,7 @@ async fn follow_up<H: KnockOwnerHost + ?Sized>(
     let rid = request_id.as_str();
     let req = in_tx(host, |tx, _| Ok(knocks::get(tx, rid)?)).map_err(stop)?;
     let Some(req) = req.filter(|r| r.status == "approving") else {
-        return Ok(());
+        return landed_late(host, rid, group);
     };
     let mut payload = payload.clone();
     if payload.get("welcome").is_some() && !truthy(payload.get("welcome_sent")) {

@@ -456,34 +456,58 @@ pub fn ids_in_states(tx: &dyn Tx, statuses: &[&str]) -> Result<Vec<String>, Stor
     Ok(ids.filter_map(Result::ok).collect())
 }
 
-/// The knocker and the group of a request whose row [`get`] can't read, each if
-/// it can be told; the group also by the Add that is queued for it.
+/// One column of a request, also if [`get`] can't read its row; `None` if the
+/// column itself doesn't read.
+fn column(
+    tx: &dyn Tx,
+    request_id: &str,
+    column: &'static str,
+) -> Result<Option<String>, StorageError> {
+    let rows = tx.query(
+        &format!("SELECT {column} FROM knock_requests WHERE request_id = ?"),
+        &[t(request_id)],
+    )?;
+    Ok(rows.first().and_then(|r| text(&r[0], column).ok()))
+}
+
+/// The knocker of a request whose row [`get`] can't read, if it can be told.
 ///
 /// # Errors
 ///
 /// [`StorageError::Backend`].
-pub fn whom_and_where(
-    tx: &dyn Tx,
-    request_id: &str,
-) -> Result<(Option<String>, Option<String>), StorageError> {
-    let rows = tx.query(
-        "SELECT identity, group_id FROM knock_requests WHERE request_id = ?",
+pub fn knocker_of(tx: &dyn Tx, request_id: &str) -> Result<Option<String>, StorageError> {
+    column(tx, request_id, "identity")
+}
+
+/// Whether the approval of a request failed, also if [`get`] can't read its row.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn failed(tx: &dyn Tx, request_id: &str) -> Result<bool, StorageError> {
+    Ok(column(tx, request_id, "status")?.as_deref() == Some("failed"))
+}
+
+/// The group of a request whose row [`get`] can't read, if it can be told: also
+/// by the Add that is queued for it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn group_of(tx: &dyn Tx, request_id: &str) -> Result<Option<String>, StorageError> {
+    if let Some(group_id) = column(tx, request_id, "group_id")? {
+        return Ok(Some(group_id));
+    }
+    let adds = tx.query(
+        "SELECT group_id FROM outbox WHERE kind = 'commit' AND \
+         CASE WHEN json_valid(payload) THEN \
+         json_extract(payload, '$.intent.type') = 'knock_add' AND \
+         json_extract(payload, '$.intent.request_id') = ? END",
         &[t(request_id)],
     )?;
-    let read = |v: Option<&SqlValue>| v.and_then(|v| text(v, "knock_requests").ok());
-    let row = rows.first();
-    let mut group = read(row.and_then(|r| r.get(1)));
-    if group.is_none() {
-        let adds = tx.query(
-            "SELECT group_id FROM outbox WHERE kind = 'commit' AND \
-             CASE WHEN json_valid(payload) THEN \
-             json_extract(payload, '$.intent.type') = 'knock_add' AND \
-             json_extract(payload, '$.intent.request_id') = ? END",
-            &[t(request_id)],
-        )?;
-        group = read(adds.first().and_then(|r| r.first()));
-    }
-    Ok((read(row.and_then(|r| r.first())), group))
+    Ok(adds
+        .first()
+        .and_then(|r| text(&r[0], "outbox.group_id").ok()))
 }
 
 /// How many requests are in `status` (`len(knock_requests(status))`), no

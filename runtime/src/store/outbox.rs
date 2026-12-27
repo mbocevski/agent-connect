@@ -278,6 +278,22 @@ pub const REFUSED: &str = "refused";
 /// ([`landed`]).
 pub const LANDED_LATE: &str = "landed_late";
 
+/// Whether `identity`'s removal from `group_id` is queued.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn removes(tx: &dyn Tx, group_id: &str, identity: &str) -> Result<bool, StorageError> {
+    let rows = tx.query(
+        "SELECT 1 FROM outbox WHERE kind = 'commit' AND state = 'queued' AND group_id = ? AND \
+         CASE WHEN json_valid(payload) THEN \
+         json_extract(payload, '$.intent.type') = 'remove' AND \
+         json_extract(payload, '$.intent.identity') = ? END LIMIT 1",
+        &[t(group_id), t(identity)],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// The group's row in the state [`REFUSED`], if one is.
 ///
 /// # Errors
