@@ -1,6 +1,7 @@
 //! A member answers, and the node is back in the group, once, whatever fails
 //! meanwhile.
 
+use agentconnect_core::policy::Succession;
 use agentconnect_core::{
     Identity, Instance, Invite, InviteLink, InviteMeta, JoinRequest, MemoryStore, Store,
 };
@@ -227,10 +228,13 @@ impl Trip {
         let handled = "SELECT state FROM inbox WHERE group_id IS NOT NULL";
         assert_eq!(self.texts(handled), ["done"]);
         assert_eq!(self.node.journal_pending().unwrap().len(), 0);
+        assert_eq!(self.texts(RENEWS), [r#"{"intent": {"type": "update"}}"#]);
         self.talks();
     }
 }
 
+/// The node's own commits since the fixture's.
+const RENEWS: &str = "SELECT payload FROM outbox WHERE kind = 'commit' AND created_at != 0";
 const STATES: &str = "SELECT kind || ' ' || state FROM outbox WHERE created_at = 0 ORDER BY seq";
 
 #[tokio::test]
@@ -464,4 +468,65 @@ async fn a_late_notice_of_the_loss_isnt_told_again() {
         .unwrap();
     let gaps = "SELECT COUNT(*) FROM events WHERE type = 'application_gap'";
     assert_eq!(w.texts(gaps), ["1"]);
+}
+
+/// An owner's commit would void the votes that stand for another owner: its
+/// instance makes none by itself on coming back.
+#[tokio::test]
+async fn an_owner_that_can_be_replaced_makes_no_commit_on_coming_back() {
+    for (replaceable, commits) in [(true, 0), (false, 1)] {
+        let mut w = trip();
+        let ann = &mut w.ann;
+        let mut policy = ann.group.policy().unwrap();
+        policy.admins = vec![policy.owner.clone()];
+        policy.owner = w.node.me();
+        policy.succession = replaceable.then_some(Succession { quorum: 1 });
+        let out = ann.group.set_policy(&ann.client, &policy).unwrap();
+        ann.group
+            .confirm_pending_commit(&ann.client, &out.msg_id)
+            .unwrap();
+        w.cat.group.process(&w.cat.client, &out.commit).unwrap();
+        {
+            let databases = w.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            let gid = b64_decode(&w.group, "group_id").unwrap();
+            let mut own = core.load_group(&gid).unwrap().unwrap();
+            own.process(&core, &out.commit).unwrap();
+        }
+        w.missed();
+        let asked = w.asks();
+        let welcome = w.answer(&asked);
+        w.node.on_welcome_env(&welcome).unwrap();
+        assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["0"]);
+        assert_eq!(w.texts(RENEWS).len(), commits, "{replaceable}");
+    }
+}
+
+/// No join is pending, so held messages go. Those of a group that can still
+/// answer stay, for the return, but not those of another.
+#[tokio::test]
+async fn what_the_group_sent_is_held_while_it_can_answer() {
+    let mut w = trip();
+    w.missed();
+    let asked = w.asks();
+    let welcome = w.answer(&asked);
+    let ann = &mut w.ann;
+    let hello = saying(ann.client.instance());
+    let ct = ann.group.seal(&ann.client, &hello).unwrap();
+    let id: [u8; 16] = ann.client.rng().array().unwrap();
+    let message = json!({"v": 0, "kind": "application", "msg_id": b64(&id),
+        "group_id": w.group, "epoch": ann.group.epoch(),
+        "sender": ann.client.instance().mailbox_id(), "ct": b64(&ct)});
+    w.node.route_env(&message).await.unwrap();
+    w.node.hold("other", &message, false);
+    let held = |w: &Trip| w.node.held_groups();
+    assert_eq!(held(&w), [w.group.clone(), "other".into()]);
+    w.node.clear_parked();
+    assert_eq!(held(&w), [w.group.clone()]);
+    w.node.on_welcome_env(&welcome).unwrap();
+    assert_eq!(held(&w), Vec::<String>::new(), "followed after the return");
+    // Nobody waits for the group any more.
+    w.node.hold(&w.group, &message, false);
+    w.node.clear_parked();
+    assert_eq!(held(&w), Vec::<String>::new());
 }

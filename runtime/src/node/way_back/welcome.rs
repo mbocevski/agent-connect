@@ -7,15 +7,20 @@
 
 use agentconnect_core::Error as CoreError;
 use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::policy::Role;
 use serde_json::{Value, json};
 
 use super::Node;
 use crate::emit::{Scope, Step};
 use crate::envelope;
+use crate::groups::PolicyHost as _;
 use crate::inbound::{Failure, Kind};
 use crate::journal;
+use crate::json_object;
+use crate::node::groups::GroupsHost;
 use crate::node::inbound::stopped;
 use crate::node::joiner::{NodeJoinTx, NodeJoiner};
+use crate::node::tx::InTx;
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::receive::gap;
 use crate::store::{admissions, inbox, membership, resyncs};
@@ -184,9 +189,33 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             join.wake_freshness_later();
             join.send_capabilities(group_id)?;
             join.send_card(group_id, &["*"])?;
+            renew_key(t, group_id)?;
             t.failpoints("welcome")
         })
     }
+}
+
+/// Queue a commit of this instance's own, so that it needn't keep the key of
+/// the leaf it came back with. The owner's would void the votes of a
+/// succession: it keeps the key until its next commit.
+fn renew_key<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+) -> Result<(), Failure> {
+    let host = GroupsHost::new(t);
+    let me = t.node.me();
+    let voids_votes = host.active_or_applying(group_id, |group, _| {
+        let policy = group.policy()?;
+        Ok(policy.role_of(&me) == Role::Owner && policy.succession.is_some())
+    });
+    let queued = voids_votes.and_then(|voids| match voids {
+        Some(false) => {
+            let update = json_object! {"intent": json_object! {"type": "update"}};
+            host.enqueue_commit(group_id, &update)
+        }
+        _ => Ok(()),
+    });
+    queued.map_err(|e| host.failure(group_id, e))
 }
 
 /// The name this instance has in the group, if it was given one.
