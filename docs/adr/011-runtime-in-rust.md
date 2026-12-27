@@ -485,6 +485,10 @@ calling:
     `GET /v0/events` gives this handle the eight event types of a comparison
     (`COMPARISON_EVENTS`) and no others, new ones neither. Unlike on other hosts,
     reading them marks nothing as read: the person didn't see the others.
+    Its answer also says how far it read, past the others too (`read_to`). The
+    application passes that as the next `after`, so nothing is read again at each
+    call. `gap` is about every event, not only a comparison's: it says that
+    something after `after` is gone, which may be one that isn't shown here.
   - **Those others stay, up to a bound.** An event only the human sees is kept
     until the human reads it. No browser does, so only the bound of 100,000 events
     (`MAX_EVENT_ROWS`) removes them, the oldest first. A browser that shows them

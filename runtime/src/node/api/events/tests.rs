@@ -369,3 +369,75 @@ async fn the_browsers_human_gets_a_comparisons_events_and_marks_nothing_read() {
     purge(5);
     assert!(stored() <= 6, "but the bound does: {}", stored());
 }
+
+/// A page for the browser's human says how far it read, also past events it
+/// doesn't show. Whoever goes on from there reads none of them again, and
+/// hears of a gap only if something went since.
+#[tokio::test(flavor = "current_thread")]
+async fn the_browsers_human_goes_on_past_events_it_isnt_shown() {
+    let (_dir, node, group) = node();
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let emit = |kind| {
+        node.emit_event(Some(&group), kind, None, &Json::Object(Vec::new()))
+            .unwrap();
+    };
+    let read = |after: i64| {
+        let got = node.comparison_events(&human, Some(&after.to_string()));
+        let got = Value::from(&got.unwrap());
+        let seqs = got["events"].as_array().unwrap().iter();
+        let seqs: Vec<i64> = seqs.map(|e| e["seq"].as_i64().unwrap()).collect();
+        (seqs, got["read_to"].as_i64().unwrap(), got["gap"] == true)
+    };
+    let newest = || {
+        node.tx(|tx| crate::store::events::all(&*tx, 0, 1000, None))
+            .unwrap()
+            .last()
+            .map_or(0, |e| e.seq)
+    };
+
+    let start = newest();
+    assert_eq!(read(start), (vec![], start, false));
+    emit("sas_requested");
+    emit("member_joined");
+    emit("member_joined");
+    let (seqs, to, _) = read(start);
+    assert_eq!((seqs, to), (vec![start + 1], start + 3));
+    // What it has read past may go: from its last event that was a gap.
+    node.tx(|tx| crate::store::events::purge(tx, i64::MAX, 1))
+        .unwrap();
+    assert!(read(start + 1).2);
+    assert_eq!(read(to), (vec![], to, false));
+    // Never back, whatever it is asked.
+    assert_eq!(read(to + 50).1, to + 50);
+
+    // A full page goes no further than its last event.
+    for _ in 0..super::PAGE {
+        emit("sas_code");
+    }
+    emit("sas_aborted");
+    emit("member_joined");
+    let (seqs, next, _) = read(to);
+    assert_eq!((seqs.len(), next), (200, to + super::PAGE));
+    assert_eq!(read(next), (vec![next + 1], next + 2, false));
+}
+
+/// A database that fails is told as on any other call: which one, and what
+/// helps. The call tells the log and the events as well.
+#[tokio::test(flavor = "current_thread")]
+async fn the_browsers_human_hears_of_a_database_that_fails() {
+    let (_dir, node, _group) = node();
+    let digest = HumanDigest::for_tests("human token");
+    let human = digest.admit("human token").unwrap();
+    let store = node.databases().unwrap().store().faults().clone();
+    store.fail("query", 10);
+    let e = node.comparison_events(&human, None).unwrap_err();
+    assert_eq!((e.status, e.code.as_str()), (503, "database_unusable"));
+    assert!(e.message.contains("daemon.sqlite3"), "{}", e.message);
+    store.heal();
+    assert!(node.comparison_events(&human, None).is_ok());
+    // Nobody else has told of it: it could still be written, only not read.
+    let all = node.tx(|tx| crate::store::events::all(&*tx, 0, 1000, None));
+    let all = all.unwrap();
+    assert!(all.iter().any(|e| e.kind == "database_unusable"));
+}

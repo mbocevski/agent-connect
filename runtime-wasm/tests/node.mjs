@@ -275,13 +275,13 @@ try {
 
   // The human's handle gives a comparison's events and no other of the
   // human's, though the node has some.
-  const { events: told } = await done(bob.human("GET", "/v0/events?after=0"));
+  const { events: told, read_to: readTo } = await done(bob.human("GET", "/v0/events?after=0"));
   const comparison = new Set(comparisonEvents);
   assert.ok(told.some((e) => e.type === "sas_code"), JSON.stringify(told));
   assert.deepEqual(told.filter((e) => !comparison.has(e.type)), []);
   assert.ok(bob.made.recorded().some((kind) => !comparison.has(kind)), "others were recorded");
-  const last = told.at(-1).seq;
-  assert.deepEqual((await done(bob.human("GET", `/v0/events?after=${last}`))).events, []);
+  assert.ok(readTo >= told.at(-1).seq);
+  assert.deepEqual((await done(bob.human("GET", `/v0/events?after=${readTo}`))).events, []);
 
   // "The codes differ" does what it does on any host: this instance leaves.
   const [, second] = await compare();

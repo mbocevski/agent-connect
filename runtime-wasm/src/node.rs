@@ -303,7 +303,9 @@ const ENDED: &str = "this node has ended: open it again in a new worker";
 
 /// What the human's handle opens: a comparison of short codes, "same code"
 /// and "the codes differ" (method, path as in the route table). A route that
-/// isn't here is refused, a new one too.
+/// isn't here is refused, a new one too. It looks at the route and not at
+/// the body: what a person may not do here needs a route of its own, never a
+/// new field in one of these.
 const COMPARISON: [(&str, &str); 7] = [
     ("POST", "/v0/groups/{gid}/members/{identity}/sas"),
     ("GET", "/v0/groups/{gid}/sas/runs/{run}"),
@@ -336,7 +338,8 @@ impl std::fmt::Debug for HumanHandle {
 #[cfg_attr(feature = "testing", wasm_bindgen)]
 impl HumanHandle {
     /// Call `method` on `target` with `body`, as [`AgentHandle::call`].
-    /// `GET /v0/events?after=` gives a comparison's events and no others.
+    /// `GET /v0/events?after=` gives a comparison's events and no others, and
+    /// in `read_to` the next `after`.
     /// Any route but these answers `403 human_only`.
     pub async fn call(&self, method: String, target: String, body: String) -> String {
         shown(&self.answer(method, target, body).await)

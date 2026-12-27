@@ -607,6 +607,19 @@ pub(crate) fn of_kinds(
     )
 }
 
+/// The `seq` of the newest event there is (0: none).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+#[cfg(all(feature = "sqlite", any(test, not(feature = "native"))))]
+pub(crate) fn newest(tx: &dyn Tx) -> Result<i64, StorageError> {
+    let rows = tx.query("SELECT MAX(seq) FROM events", &[])?;
+    // An aggregate: always one row.
+    let row = rows.first().ok_or_else(|| bad("events"))?;
+    Ok(opt_int(&row[0], "events.seq")?.unwrap_or(0))
+}
+
 /// The events the agent may see, as it gets them, by its own gap-free
 /// sequence.
 ///

@@ -208,12 +208,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// What the human's handle in a browser gets as `GET /v0/events`: the
     /// events of comparing codes ([`crate::sas::COMPARISON_EVENTS`]) after
-    /// `after`, as [`Node::events`] answers. The human's other events stay
-    /// unread: whoever reads here doesn't see them.
+    /// `after`, as [`Node::events`] answers, and `read_to`: how far it read,
+    /// also past events of other kinds. That is the next `after`, so nobody
+    /// reads those again each time. `gap` is about every event, as there: it
+    /// may be one of those that went. The human's other events stay unread:
+    /// whoever reads here doesn't see them.
     ///
     /// # Errors
     ///
-    /// As [`Node::events`].
+    /// As [`Node::events`], and as a call through the router if a database
+    /// fails: `503 database_unusable`, told as there.
     #[cfg(any(test, not(feature = "native")))]
     pub fn comparison_events(
         &self,
@@ -226,9 +230,25 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         else {
             return Err(refuse(400, "bad_request", "malformed request"));
         };
+        let outcome = self.outcome();
         self.api_tx(|tx| {
             let rows = events::of_kinds(&*tx, after, PAGE, &crate::sas::COMPARISON_EVENTS)?;
-            Ok(page(rows, after, events::purged(&*tx)?.0))
+            let read_to = match rows.last() {
+                Some(last) if i64::try_from(rows.len()) == Ok(PAGE) => last.seq,
+                _ => events::newest(&*tx)?.max(after),
+            };
+            let mut page = page(rows, after, events::purged(&*tx)?.0);
+            if let Json::Object(fields) = &mut page {
+                fields.push(("read_to".into(), Json::Number(read_to.into())));
+            }
+            Ok(page)
+        })
+        .map_err(|e| {
+            let e = outcome.of(e, true);
+            if e.code == "database_unusable" {
+                self.tell_unusable();
+            }
+            e
         })
     }
 
