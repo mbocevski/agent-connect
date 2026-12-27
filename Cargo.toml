@@ -30,9 +30,13 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = [
 ] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 js-sys = "0.3.106"
-keyring = "=4.2.0"
+# The OS keyring's stores, without the crate `keyring` that picks one: its
+# Secret Service store has zbus 5. Pinned: they decide how entries are filed.
+apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
+keyring-core = "1.1.0"
+zbus-secret-service-keyring-store = { version = "=2.0.0", features = ["crypto-rust"] }
 # The Keychain's prompt switch on macOS, for the keyring keystore: the
-# crate keyring's macOS store calls the Keychain through.
+# crate that apple-native-keyring-store calls the Keychain through.
 security-framework = "3.7.0"
 libc = "0.2.191"
 # getpwnam_r and getgrnam_r for the separate-OS-user mode's names, without
