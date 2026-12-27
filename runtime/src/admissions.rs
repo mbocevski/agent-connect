@@ -336,8 +336,8 @@ impl Admissions {
     }
 
     /// Takes back what is known of `instance`, in the group or gone: neither
-    /// it nor anything it ever let in, directly or through others, is
-    /// confirmed any more.
+    /// it nor any instance of the same identity that it ever let in, directly
+    /// or through others of that identity, is confirmed any more.
     pub fn distrust(&mut self, instance: &Instance) {
         let of: BTreeSet<i64> = self
             .0

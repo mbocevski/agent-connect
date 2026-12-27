@@ -2008,6 +2008,18 @@ def _devices(api: ApiClient, gid: str, identity: str) -> list[dict[str, Any]]:
     return list(api.request("GET", f"/v0/groups/{gid}/members/{identity}/devices")["devices"])
 
 
+def _devices_shown(
+    api: ApiClient, gid: str, identity: str, whose: str, as_json: bool
+) -> list[dict[str, Any]]:
+    """Those devices, or none and why: a comparison that is recorded stands
+    without them."""
+    try:
+        return _devices(api, gid, identity)
+    except ApiClientError as e:
+        _say(f"{whose} other devices can't be shown: {clean(e.message)}", as_json=as_json)
+        return []
+
+
 def _let_in(device: dict[str, Any]) -> str:
     if device["self"]:
         return "this device"
@@ -2044,15 +2056,16 @@ def _other_devices(  # noqa: PLR0913, PLR0917
     name = clean(peer["display_name"] or peer["identity"])
     own = next((m for m in info["members"] if m["self"]), None)
     if own is not None and len(own["instances"]) > 1:
-        mine = _devices(api, gid, own["identity"])
-        _say(
-            f"You have {len(mine)} devices in this group. Tell {name}'s human which are yours:",
-            as_json=as_json,
-        )
+        mine = _devices_shown(api, gid, own["identity"], "Your", as_json)
+        if mine:
+            _say(
+                f"You have {len(mine)} devices in this group. Tell {name}'s human which are yours:",
+                as_json=as_json,
+            )
         for d in mine:
             _say(f"  {clean(d['instance_id'])}  {_let_in(d)}", as_json=as_json)
         _warn_alike(mine, as_json)
-    theirs = _devices(api, gid, peer["identity"])
+    theirs = _devices_shown(api, gid, peer["identity"], f"{name}'s", as_json)
     waiting = [d for d in theirs if not d["verified"]]
     if not waiting:
         return []
@@ -2189,9 +2202,11 @@ def unverify(
                 {"group_id": gid, "identity": identity, "instance": instance, "verified": False}
             )
             return
-        what = "No instance" if instance is None else f"Instance {instance}"
-        rest = "is verified" if instance is None else "isn't verified"
-        typer.echo(f"{what} of {clean(identity)} {rest} any more, nor what it let in.")
+        if instance is None:
+            typer.echo(f"No instance of {clean(identity)} is verified any more.")
+            return
+        typer.echo(f"Instance {instance} of {clean(identity)} isn't verified any more,")
+        typer.echo("nor is any other of theirs that it let in.")
 
 
 #: SPEC 11.5: a SAS run on a member a standing rule connected changes its
@@ -2789,8 +2804,9 @@ def remove(  # noqa: PLR0913, PLR0917
             if out.get("waiting"):
                 typer.echo(WAITING)
             if out.get("let_in"):
-                typer.echo("It let these in. They aren't verified any more once it is gone, so")
-                typer.echo("remove those that nobody knows:")
+                typer.echo("It let these in: remove those that nobody knows. Its own other devices")
+                typer.echo("aren't verified any more once it is gone. The others keep the state")
+                typer.echo("they have.")
                 for d in out["let_in"]:
                     typer.echo(f"  {clean(d['identity'])} instance {clean(d['instance_id'])}")
 

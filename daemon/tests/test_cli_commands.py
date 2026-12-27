@@ -1007,6 +1007,31 @@ def test_verify_goes_on_when_a_device_cant_be_confirmed(fake: Fake) -> None:
     assert len(fake.posts(confirms)) == before == 2
 
 
+@pytest.mark.parametrize("who", [ME, BOB])
+def test_verify_stands_when_the_devices_cant_be_listed(fake: Fake, who: str) -> None:
+    info = group_info()
+    me = info["members"][0]
+    me["instances"].append(me["instances"][0] | {"instance_id": "5" * 16, "self": False})
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    sas_routes(fake)
+    mine = (device("0" * 16, self=True, verified=True), device("5" * 16))
+    devices_routes(fake, ME, *mine)
+    devices_routes(fake, BOB, device("1" * 16, verified=True), device("2" * 16))
+    fake.routes[f"POST /v0/groups/{GID}/sas/runs/{RUN}/devices"] = {"verified": True}
+    # Any member who commits at that moment causes this.
+    busy = ApiClientError(409, "conflict", "a change to the group is being applied: try again")
+    fake.routes[f"GET /v0/groups/{GID}/members/{who}/devices"] = busy
+    result = fake.run("verify", GID, input="y\ny\ny\n")
+    assert result.exit_code == 0, result.output
+    whose = "Your" if who == ME else "bob's"
+    assert f"{whose} other devices can't be shown: a change to the group" in result.stdout
+    assert "Marked bob's instance 11111111 as verified." in result.stdout
+    code, data = fake.json("verify", GID, input="y\ny\ny\n")
+    # Theirs are still asked about when only one's own can't be shown.
+    assert (code, data["outcome"]) == (0, "verified")
+    assert data["devices"] == (["2" * 16] if who == ME else [])
+
+
 def test_verify_shows_ones_own_devices_to_read_out(fake: Fake) -> None:
     info = group_info()
     me = info["members"][0]
@@ -1061,7 +1086,9 @@ def test_remove_names_what_the_device_let_in(fake: Fake) -> None:
         "let_in": let_in,
     }
     called = ("remove", GID, BOB, "--instance", "1" * 16, "--yes")
-    assert f"  {BOB} instance {'9' * 16}\n" in fake.run(*called).stdout
+    out = fake.run(*called).stdout
+    assert f"  {BOB} instance {'9' * 16}\n" in out
+    assert "aren't verified any more once it is gone. The others keep the state" in out
     code, data = fake.json(*called)
     assert (code, data["let_in"]) == (0, let_in)
     assert conforms(data, SCHEMAS["remove"])
@@ -1073,12 +1100,13 @@ def test_unverify_takes_back_a_member_or_one_instance(fake: Fake) -> None:
     for who in (BOB, ME, gone):
         fake.routes[f"POST /v0/groups/{GID}/members/{who}/verify"] = {"verified": False}
     out = fake.run("unverify", GID, "bob").stdout
-    assert out == f"No instance of {BOB} is verified any more, nor what it let in.\n"
+    assert out == f"No instance of {BOB} is verified any more.\n"
     assert fake.posts(f"/members/{BOB}/verify")[-1] == (True, {"verified": False})
     one = "2" * 16
     named = {"verified": False, "instance": one}
     out = fake.run("unverify", GID, "bob", "--instance", one).stdout
-    assert out == f"Instance {one} of {BOB} isn't verified any more, nor what it let in.\n"
+    assert f"Instance {one} of {BOB} isn't verified any more" in out
+    assert "nor is any other of theirs that it let in" in out
     assert fake.posts(f"/members/{BOB}/verify")[-1] == (True, named)
     # One of your own, by name too, and one of a member that is gone.
     for who, ref in ((ME, ":me"), (ME, ME), (gone, gone)):

@@ -379,10 +379,10 @@ let it in:
 | You compare short codes with it, and they match | Only the instance you compared with is verified. The member's others keep the state they had. |
 | A verified instance of the same identity adds it | Verified, without another comparison. |
 | Anybody else adds it, by `auto_approve` too, or an instance that isn't verified | Not verified. |
-| It is removed | Not verified any more, and neither is any instance it ever let in. |
+| It is removed | Not verified any more, and neither is any instance of the same identity that it ever let in. An instance of somebody else keeps the state it has. |
 | It leaves by itself | Those it let in stay verified. |
 | One change removes it and adds it again | Not verified. Those it let in stay verified. |
-| The short codes differ, or you take it back | None of the member's instances is verified, or not the one you name, nor what they let in. |
+| The short codes differ, or you take it back | None of the member's instances is verified, or not the one you name, nor those of the same identity that it let in. |
 
 A member is `verified` while all its instances in the group are. In the group
 view, each instance has `verified`, `added_by` (who let it in, `null` if your
@@ -870,8 +870,9 @@ command on: that one leaves. Removing another member's instances needs the
 same permission as removing the member.
 
 The answer lists the devices still in the group that those removed let in,
-directly or through others (`let_in`). They aren't verified any more once the
-removal lands. When you remove a device because nobody knows it, look at each
+directly or through others (`let_in`). Those of the same identity, let in
+without anybody else in between, aren't verified any more once the removal
+lands. The others keep the state they have. When you remove a device because nobody knows it, look at each
 of them too: it may have added more.
 
 An instance that was removed, or that left, can be invited back into the

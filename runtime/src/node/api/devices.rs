@@ -64,8 +64,8 @@ fn named(instance: &Instance) -> Json {
 }
 
 /// The devices in the group that one of `identity`'s `instances` (`None`: any
-/// of them) let in, directly or through others: not verified any more once
-/// those are removed.
+/// of them) let in, directly or through others. Not all of them lose
+/// "verified" once those are removed ([`Admissions::distrust`]).
 pub(super) fn let_in_by<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
@@ -306,8 +306,51 @@ mod tests {
         }
     }
 
-    /// What a removal takes "verified" from: all that the device let in, also
-    /// through others, of any identity; not those removed with it.
+    /// The list is longer than what loses "verified": somebody else, and what
+    /// they let in, was confirmed on its own and keeps that.
+    #[test]
+    fn a_removal_leaves_others_verified_that_the_device_let_in() {
+        let [me, phone, tablet, dan, laptop] = [
+            ("me", "0"),
+            ("ann", "a"),
+            ("ann", "b"),
+            ("dan", "d"),
+            ("ann", "c"),
+        ]
+        .map(|(who, id)| of(who, id));
+        let mut known = Admissions::default();
+        let settle = |known: &mut Admissions, epoch, by, added: &[Instance], removed: &[_]| {
+            let change = Change {
+                epoch,
+                committer: by,
+                added,
+                removed,
+                left: &[],
+                returned: &[],
+            };
+            known.settle(&change, &me);
+        };
+        for (epoch, by, new) in [
+            (1, &me, &me),
+            (2, &me, &phone),
+            (3, &phone, &tablet),
+            (4, &phone, &dan),
+            (5, &dan, &laptop),
+        ] {
+            settle(&mut known, epoch, by, std::slice::from_ref(new), &[]);
+        }
+        let others = [&tablet, &dan, &laptop];
+        for i in [&phone, &tablet, &dan, &laptop] {
+            known.confirm(i);
+        }
+        let one = ["a".to_owned()];
+        assert_eq!(let_in(&known, "ann", Some(&one)), others.map(Clone::clone));
+        settle(&mut known, 6, &me, &[], std::slice::from_ref(&phone));
+        assert_eq!(others.map(|i| known.confirmed(i)), [false, true, true]);
+    }
+
+    /// What a removal names: all that the device let in, also through others,
+    /// of any identity; not those removed with it.
     #[test]
     fn a_removal_names_all_that_the_device_let_in() {
         let [me, phone, tablet, laptop, dan, eve] = [

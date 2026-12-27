@@ -3996,9 +3996,11 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
     instance that isn't verified, it is not, whoever approved the join. So
     it isn't if the receiver doesn't know who added it. The implementation
     MUST record who added whom, from the committer of each Add.
-  - An instance that is **removed** loses it, and so do all it ever added,
-    those that they added, and so on, also over instances that are gone and
-    over earlier stays of the same instance. An instance that leaves by
+  - An instance that is **removed** loses it, and so do all of the same
+    identity that it ever added, those of that identity that they added, and
+    so on, also over instances that are gone and over earlier stays of the
+    same instance. An instance of another identity, and what that one added,
+    was confirmed without it and keeps its state. An instance that leaves by
     itself takes nothing from those it added.
   - In one commit, removals count before Adds. A commit that removes and
     adds the same instance vouches for nothing: the instance is not

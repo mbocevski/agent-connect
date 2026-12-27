@@ -590,8 +590,9 @@ NOTES: dict[str, str] = {
     ),
     "remove": (
         "`status` is `removing`: the commit is queued. `instances` is there with `--instance`. "
-        "`let_in` lists the devices that those removed let in, directly or through others: they "
-        "aren't verified any more once the removal lands."
+        "`let_in` lists the devices that those removed let in, directly or through others. Those "
+        "of the same identity, let in without anybody else in between, aren't verified any more "
+        "once the removal lands. The others keep the state they have."
     ),
     "audit": (
         "`decision` is `deliver`, `deliver_as_context`, `hold_for_approval`, `drop`, "

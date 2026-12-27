@@ -117,7 +117,7 @@
   {
     "status": 409,
     "code": "device_changed",
-    "meaning": "The device to confirm isn't in the group any more, or it came back since it was shown. For a member's further device: it joined after the comparison. Look at the list again."
+    "meaning": "The device to confirm isn't in the group any more, or it came back since it was shown. Look at the list again."
   },
   {
     "status": 409,

@@ -248,7 +248,7 @@ pub fn mismatch(tx: &mut dyn Tx, group_id: &str, identity: &str) -> Result<bool,
 }
 
 /// The human takes back what was confirmed of one instance of `identity`, in
-/// the group or gone, and with it all it ever let in. Whether the record
+/// the group or gone, and with it those of `identity` that it ever let in. Whether the record
 /// has one of that id other than this instance's own, at `mailbox`.
 ///
 /// # Errors

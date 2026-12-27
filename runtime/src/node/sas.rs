@@ -150,6 +150,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         self.t.now_secs()
     }
 
+    fn running(&self) -> Duration {
+        self.t.node.timer.running()
+    }
+
     fn me(&self) -> &str {
         &self.me
     }
@@ -633,7 +637,7 @@ pub(super) mod tests {
     use crate::node::test_support::{Native, node};
     use crate::node::tx::InTx;
     use crate::node::tx::step_tests::then_panic;
-    use crate::platform::{NativeTransport, SqlValue, Storage as _, TokioTimer};
+    use crate::platform::{ManualTimer, NativeTransport, SqlValue, Storage as _, TokioTimer};
     use crate::sas::run::RunError;
     use crate::tokens::HumanDigest;
 
@@ -1038,7 +1042,7 @@ pub(super) mod tests {
     async fn the_timer_steps_the_runs_when_due() {
         use std::sync::Arc;
 
-        use crate::platform::{FakeClock, ManualTimer};
+        use crate::platform::FakeClock;
         let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
         let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
         let (_dir, node, group) = crate::node::test_support::node_on(clock, Arc::clone(&timer));
@@ -1124,7 +1128,10 @@ pub(super) mod tests {
 
     /// The `sas` meta and the inner body of the queued ceremony message of
     /// `kind`, the latest.
-    fn queued(node: &Native, kind: &str) -> (Value, Value) {
+    fn queued<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
+        kind: &str,
+    ) -> (Value, Value) {
         let rows = node
             .databases()
             .unwrap()
@@ -1153,8 +1160,8 @@ pub(super) mod tests {
     }
 
     /// A ceremony message from `(identity, instance, epoch)`.
-    fn receive_from(
-        node: &Native,
+    fn receive_from<T: Transport + 'static, M: Timer + 'static>(
+        node: &Node<T, M>,
         group: &str,
         (sender, instance, epoch): (&str, &str, u64),
         kind: &str,
@@ -1970,8 +1977,8 @@ pub(super) mod tests {
     /// `method` on `target` through `router` with `token` and `body`: the
     /// answer's status and JSON; for a refusal before the route, its status
     /// and `null`.
-    async fn route_call(
-        router: &crate::api_server::router::Router<NativeTransport, TokioTimer>,
+    async fn route_call<M: Timer + 'static>(
+        router: &crate::api_server::router::Router<NativeTransport, M>,
         conn: &crate::api_server::Conn,
         token: &str,
         method: &str,
@@ -2005,11 +2012,14 @@ pub(super) mod tests {
 
     /// The routes of a node, as its human calls them.
     struct Humans {
-        node: std::sync::Arc<Native>,
-        router: crate::api_server::router::Router<NativeTransport, TokioTimer>,
+        node: std::sync::Arc<Node<NativeTransport, ManualTimer>>,
+        router: crate::api_server::router::Router<NativeTransport, ManualTimer>,
         token: String,
         group: String,
+        /// Its clock can be set, and a sleep of the machine moves it alone.
         clock: std::sync::Arc<crate::platform::FakeClock>,
+        /// Time that passes, on the clock too.
+        timer: std::sync::Arc<ManualTimer>,
         dir: tempfile::TempDir,
     }
 
@@ -2018,9 +2028,10 @@ pub(super) mod tests {
             let clock = std::sync::Arc::new(crate::platform::FakeClock::new(Duration::from_hours(
                 482_136,
             )));
+            let timer = std::sync::Arc::new(ManualTimer::new(std::sync::Arc::clone(&clock)));
             let (dir, node, group) = crate::node::test_support::node_on(
                 std::sync::Arc::clone(&clock),
-                std::sync::Arc::new(TokioTimer),
+                std::sync::Arc::clone(&timer),
             );
             let token = std::fs::read_to_string(dir.path().join(crate::tokens::HUMAN_TOKEN_FILE))
                 .unwrap()
@@ -2033,6 +2044,7 @@ pub(super) mod tests {
                 token,
                 group,
                 clock,
+                timer,
                 dir,
             }
         }
@@ -2334,6 +2346,77 @@ pub(super) mod tests {
         }
     }
 
+    /// The time for the further devices is 600 s from the answer, however late
+    /// after the code that came, and whether or not the timer ran meanwhile.
+    /// Neither a clock that is put back nor a sleep of the machine makes it
+    /// longer.
+    #[tokio::test]
+    async fn further_devices_have_600_seconds_from_the_answer() {
+        #[derive(Clone, Copy)]
+        enum Then {
+            Pass(u64),
+            Sleep(u64),
+            Back(u64),
+            Look,
+        }
+        use Then::{Back, Look, Pass, Sleep};
+        use agentconnect_core::clock::Clock as _;
+
+        for (shown, then, counts) in [
+            (590, &[Pass(20)][..], true),
+            (590, &[Pass(20), Look], true),
+            (590, &[Pass(600), Look], true),
+            (590, &[Pass(601)], false),
+            (590, &[Pass(601), Look], false),
+            (0, &[Pass(590), Look], true),
+            (0, &[Sleep(601)], false),
+            (0, &[Sleep(601), Look, Back(601)], false),
+            (0, &[Back(3600), Pass(590), Look], true),
+            (0, &[Back(3600), Pass(601)], false),
+            (0, &[Pass(590), Back(590), Pass(590), Back(590)], false),
+            (0, &[Pass(590), Back(590), Look, Pass(590), Look], false),
+        ] {
+            let humans = Humans::new();
+            let (them, _, run) = humans.compared().await;
+            let (_, key) = humans.device(&them, "a further device", 1);
+            humans.timer.advance(Duration::from_secs(shown));
+            humans.same(&them, &run).await;
+            for step in then {
+                match *step {
+                    Pass(secs) => humans.timer.advance(Duration::from_secs(secs)),
+                    Sleep(secs) => humans.clock.advance(Duration::from_secs(secs)),
+                    Back(secs) => humans
+                        .timer
+                        .set_clock(humans.clock.now() - Duration::from_secs(secs)),
+                    Look => {
+                        humans.node.sas_step().unwrap();
+                    }
+                }
+            }
+            let path = format!("/sas/runs/{run}/devices");
+            let refused = humans.confirm(&path, &key, 1).await;
+            let expected = (!counts).then_some("stale_epoch");
+            assert_eq!(refused.as_deref(), expected, "{shown} {}", then.len());
+        }
+    }
+
+    /// Only a look at the clock finds that it was set, so it is looked at every
+    /// minute while the further devices can be confirmed, and then no more.
+    #[tokio::test]
+    async fn the_clock_is_looked_at_while_further_devices_can_be_confirmed() {
+        let humans = Humans::new();
+        let (them, _, run) = humans.compared().await;
+        humans.timer.advance(Duration::from_secs(590));
+        humans.same(&them, &run).await;
+        let wait = || humans.node.sas_step().unwrap().unwrap() - humans.node.now_secs();
+        for _ in 0..10 {
+            assert_eq!(wait(), 60);
+            humans.timer.advance(Duration::from_secs(60));
+        }
+        humans.timer.advance(Duration::from_secs(1));
+        assert!(wait() > 60);
+    }
+
     /// A device of one's own identity is confirmed by its key, by a route of
     /// its own: another's isn't, nor one of the same id with another key, nor
     /// one that came back since it was shown. `verify` never takes one.
@@ -2484,7 +2567,7 @@ pub(super) mod tests {
     async fn the_timer_logs_a_failed_pass_and_tries_again_later_and_later() {
         use std::sync::{Arc, Mutex};
 
-        use crate::platform::{FakeClock, ManualTimer};
+        use crate::platform::FakeClock;
         let records = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&records);
         let collector =

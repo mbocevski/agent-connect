@@ -34,6 +34,7 @@
 //! names, and shows its answer unchanged ([`Host`]).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use agentconnect_core::encoding::b64;
 use agentconnect_core::sas::SasNonce;
@@ -119,6 +120,9 @@ pub trait Host {
     fn tx(&mut self) -> &mut dyn Tx;
     /// Now, in unix seconds.
     fn now(&self) -> i64;
+    /// How long the process has been running, by a clock that nobody sets
+    /// ([`crate::platform::Timer::running`]).
+    fn running(&self) -> Duration;
     /// This instance's identity.
     fn me(&self) -> &str;
     /// This instance's id (hex).
@@ -293,8 +297,9 @@ struct Run {
     unpaired_told: bool,
     same_closed: bool,
     answered: bool,
-    /// When the human answered "same", if they did.
-    same_at: Option<i64>,
+    /// When the human answered "same", if they did: by the clock, and by
+    /// [`Host::running`].
+    same_at: Option<(i64, Duration)>,
     next: Option<String>,
     acknowledged: bool,
     /// A step's tries that met a core failure that may pass
@@ -562,6 +567,7 @@ impl Runs {
         for run in &mut self.all {
             run.started_at = run.started_at.min(now);
             run.shown_at = run.shown_at.map(|at| at.min(now));
+            run.same_at = run.same_at.map(|(at, ran)| (at.min(now), ran));
         }
         let siblings = self.siblings.values_mut().map(|(_, at)| at);
         let ended = self.ended.values_mut().map(|(_, at)| at);
@@ -1225,6 +1231,17 @@ fn answerable(run: &Run, now: i64) -> bool {
         && !run.answered
 }
 
+/// Whether its human can still confirm further devices by `run`: for as long
+/// after the answer "same" as either clock says. The one that is shown may be
+/// put back, and the other may stand still while the machine sleeps.
+fn vouches(run: &Run, now: i64, running: Duration) -> bool {
+    !run.same_closed
+        && run.same_at.is_some_and(|(at, ran)| {
+            now - at <= SAME_WINDOW_SECS
+                && running.saturating_sub(ran).as_secs() <= SAME_WINDOW_SECS.unsigned_abs()
+        })
+}
+
 fn view_of(h: &mut dyn Host, runs: &Runs, i: usize) -> Result<Json, Error> {
     let run = &runs.all[i];
     let now = h.now();
@@ -1411,7 +1428,7 @@ pub fn confirm(
     }
     store::sas::set_warnings(h.tx(), &group, &who, 0, &[])?;
     runs.all[i].answered = true;
-    runs.all[i].same_at = Some(h.now());
+    runs.all[i].same_at = Some((h.now(), h.running()));
     Ok(())
 }
 
@@ -1437,20 +1454,20 @@ pub struct Compared {
 pub fn compared(
     _human: &Human<'_>,
     h: &mut dyn Host,
-    runs: &Runs,
+    runs: &mut Runs,
     group_id: &str,
     run_id: &str,
 ) -> Result<Compared, RunError> {
     group_or_refuse(h, group_id)?;
+    runs.none_later(h.now());
     let run = &runs.all[lookup(runs, group_id, run_id, "no such comparison")?];
-    let (Some(at), Some((instance, _)), Some(epoch)) = (run.same_at, &run.paired, run.epoch) else {
+    let (Some(_), Some((instance, _)), Some(epoch)) = (run.same_at, &run.paired, run.epoch) else {
         return Err(refused(
             "not_done",
             "this comparison wasn't answered with the same code",
         ));
     };
-    // Put back, the clock doesn't make this last longer.
-    if run.same_closed || !(0..=SAME_WINDOW_SECS).contains(&(h.now() - at)) {
+    if !vouches(run, h.now(), h.running()) {
         return Err(refused(
             "stale_epoch",
             "that comparison doesn't count any more (too long ago, or a newer one with this \
@@ -2263,9 +2280,9 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
 }
 
 /// [`step`], and when to run it next: also every minute while a
-/// comparison is under way or its code can still be answered, as only a look at
-/// the clock finds that it was put back. A code whose time is over stays so,
-/// whatever the clock says later.
+/// comparison is under way, or its code can still be answered or its further
+/// devices confirmed, as only a look at the clock finds that it was put back.
+/// What is over by then stays so, whatever the clock says later.
 ///
 /// # Errors
 ///
@@ -2273,10 +2290,16 @@ pub fn step(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
 pub fn step_in_time(h: &mut dyn Host, runs: &mut Runs) -> Result<Option<i64>, Error> {
     let due = step(h, runs)?;
     let now = h.now();
+    let running = h.running();
     for run in &mut runs.all {
-        run.same_closed |= run.shown_at.is_some_and(|at| now - at > SAME_WINDOW_SECS);
+        // An answer "same" has a time of its own, from then on.
+        run.same_closed |= if run.same_at.is_some() {
+            !vouches(run, now, running)
+        } else {
+            run.shown_at.is_some_and(|at| now - at > SAME_WINDOW_SECS)
+        };
     }
-    let timed = |run: &Run| run.under_way() || answerable(run, now);
+    let timed = |run: &Run| run.under_way() || answerable(run, now) || vouches(run, now, running);
     let look = runs.all.iter().any(timed).then_some(now + CLOCK_LOOK_SECS);
     Ok(due.into_iter().chain(look).min())
 }
@@ -2292,6 +2315,10 @@ fn forget(runs: &mut Runs, now: i64) -> Vec<i64> {
             return true;
         }
         let end = r.started_at + 2 * RUN_TIMEOUT_SECS + SAME_WINDOW_SECS;
+        // After a late answer, until no further device can be confirmed.
+        let end = r
+            .same_at
+            .map_or(end, |(at, _)| end.max(at + SAME_WINDOW_SECS + 1));
         let keep = now < end;
         if keep {
             due.push(end);
@@ -2509,6 +2536,21 @@ pub(crate) mod tests {
         assert_eq!(runs.active.get(&key).map(String::as_str), Some("new"));
         end(h, &mut runs, 1, "failed").unwrap();
         assert!(runs.active.is_empty());
+    }
+
+    /// A comparison that took long and was answered late is kept while its
+    /// human may still go through the further devices.
+    #[test]
+    fn an_answered_run_is_kept_for_its_further_devices() {
+        let mut runs = Runs::new();
+        let mut late = run("late", "p1");
+        (late.state, late.shown_at) = ("done", Some(1190));
+        (late.answered, late.same_at) = (true, Some((1780, Duration::ZERO)));
+        runs.all = vec![late];
+        assert_eq!(forget(&mut runs, 2380), [2381]);
+        assert_eq!(runs.len(), 1);
+        forget(&mut runs, 2381);
+        assert_eq!(runs.len(), 0);
     }
 
     /// Two runs under way, `a` with a nonce and `b` without.
