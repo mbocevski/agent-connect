@@ -4774,7 +4774,8 @@ Both are JCS objects with exactly these fields (`owner_domain` optional),
 and receivers MUST reject them otherwise (§3.2).
 
 - **Issuer.** `DK` is the directory operator's Ed25519 token key, held by
-  the operator's offline tool and never by the directory server. Daemons
+  the operator's offline tool (`agentconnect-directory-token`) and never by
+  the directory server. Daemons
   pin its public key per directory in their configuration and MUST NOT
   fetch it from a URL a listing names (§10.5). The directory is configured
   with the same public key and MAY publish it at
