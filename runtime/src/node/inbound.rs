@@ -623,12 +623,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             if !matches!(self.marker_waits(&group_id, None), Ok((_, false))) {
                 continue;
             }
-            let Some(held) = lock(&self.inbound.notices).release(&group_id) else {
+            // The group may just have been joined, its Welcome not handled to the
+            // end.
+            let Ok(group) = self.tx(|tx| groups::get(tx, &group_id)) else {
                 continue;
             };
-            for notice in &held.notices {
-                if receive::dispatch_frame(self, notice).await.is_err() {
-                    self.hold_notice(&group_id, held.on_record, notice);
+            let joined = group.as_ref().and_then(|g| u64::try_from(g.epoch).ok());
+            for notice in &self.release_notices(&group_id, joined.unwrap_or(0)) {
+                let handled = match self.loss_can_be_told(notice) {
+                    Ok(()) => receive::dispatch_frame(self, notice).await,
+                    failed => failed,
+                };
+                if handled.is_err() {
+                    self.hold_notice(&group_id, group.is_some(), notice);
                     tracing::warn!("held_notice_failed");
                 }
             }

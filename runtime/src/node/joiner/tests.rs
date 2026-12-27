@@ -2245,10 +2245,13 @@ async fn a_notice_that_overtakes_a_welcome_counts_after_it() {
 /// A notice from before the epoch that the Welcome gives changes nothing in the
 /// new membership, nor does one of an application message sent just before the
 /// Add stay untold: the relay may have dropped others since. One whose epoch
-/// isn't known counts as new.
+/// isn't known counts as new. It is the same if the Welcome fails once the join
+/// is recorded, and housekeeping, which finds no join pending any more, comes
+/// before its next try.
 #[tokio::test]
 async fn a_held_notice_is_judged_by_its_epoch() {
-    for had in ON_RECORD {
+    let cases = ON_RECORD.map(|had| [(had, false), (had, true)]);
+    for (had, fails) in cases.into_iter().flatten() {
         for (lost, back, expected) in [
             ("handshake", Some(1), (0, 0)),
             ("handshake", Some(0), (0, 1)),
@@ -2256,7 +2259,7 @@ async fn a_held_notice_is_judged_by_its_epoch() {
             ("application", Some(1), (1, 0)),
             ("application", None, (1, 0)),
         ] {
-            let what = format!("{had}, {lost}, {back:?}");
+            let what = format!("{had}, {lost}, {back:?}, fails: {fails}");
             let w = world();
             let mut ann = inviter(&w, "ann");
             let (_, frames) = on_the_way_back(&w, &mut ann, had);
@@ -2264,10 +2267,43 @@ async fn a_held_notice_is_judged_by_its_epoch() {
             let joined = notice["epoch"].as_u64().unwrap();
             notice["epoch"] = back.map_or(json!("no epoch"), |back| json!(joined - back));
             take(&w, &notice);
+            if fails {
+                w.node
+                    .failpoints_for_tests()
+                    .arm("welcome.after_tx", crate::platform::Action::Error, 1)
+                    .unwrap();
+                w.node.route_env(&frames[0]["env"]).await.unwrap_err();
+                w.node.housekeep().await;
+            }
             take(&w, &frames[0]);
             let (gaps, out_of_sync) = told(&w, &ann.group_id());
             assert_eq!((gaps, out_of_sync), expected, "{what}");
         }
+    }
+}
+
+/// A message that the old membership missed, sent after the epoch the node holds
+/// and well before the Add, is told once after the rejoin, however many notices
+/// there are. A lost commit of then changes nothing.
+#[tokio::test]
+async fn a_loss_of_the_old_membership_is_told_after_the_rejoin() {
+    for had in &ON_RECORD[1..] {
+        let w = world();
+        let mut ann = inviter(&w, "ann");
+        in_the_group_once(&w, &mut ann, had);
+        let invite = rejoins(&w, &ann);
+        let _ = ann.commit("missed-1");
+        let lost = [ann.message("lost-1"), ann.message("lost-2")];
+        let commit = ann.commit("missed-2");
+        let _ = ann.commit("missed-3");
+        let frames = the_add(&w, &mut ann, &invite);
+        for env in &lost {
+            assert_eq!(take(&w, &notice(env, "application")), 0, "{had}");
+        }
+        assert_eq!(take(&w, &notice(&commit, "handshake")), 0, "{had}");
+        assert_eq!(events(&w.node, "application_gap").len(), 0, "{had}");
+        assert_eq!(take(&w, &frames[0]), 4, "{had}: it and the notices");
+        assert_eq!(told(&w, &ann.group_id()), (1, 0), "{had}");
     }
 }
 
