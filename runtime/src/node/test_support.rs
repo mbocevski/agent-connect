@@ -317,3 +317,37 @@ pub(crate) fn invite_meta(made: &serde_json::Value, status: &str) -> serde_json:
         "protocol": 0,
     })
 }
+
+/// `instance` as let into the group by this node's own, and `confirmed` as a
+/// comparison does it. Its member's row is the caller's.
+pub(in crate::node) fn let_in<
+    T: crate::platform::Transport + 'static,
+    M: crate::platform::Timer + 'static,
+>(
+    node: &Node<T, M>,
+    group: &str,
+    instance: &crate::admissions::Instance,
+    confirmed: bool,
+) {
+    let databases = node.databases().unwrap();
+    databases
+        .store()
+        .transaction(|tx| {
+            let mut known = crate::store::admissions::load(tx, group)?;
+            let me = known.all()[0].instance.clone();
+            let change = crate::admissions::Change {
+                epoch: 0,
+                committer: &me,
+                added: std::slice::from_ref(instance),
+                removed: &[],
+                left: &[],
+                returned: &[],
+            };
+            known.settle(&change, &me);
+            if confirmed {
+                known.confirm(instance);
+            }
+            crate::store::admissions::save(tx, group, &known)
+        })
+        .unwrap();
+}

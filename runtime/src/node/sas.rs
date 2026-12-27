@@ -669,27 +669,16 @@ pub(super) mod tests {
                         SqlValue::Text(identity.into()),
                         SqlValue::Text(instances.to_string()),
                     ],
-                )?;
-                // Let in by this instance, with the epoch the group is in.
-                let mut known = store::admissions::load(tx, group)?;
-                let me = known.all()[0].instance.clone();
-                let new = crate::admissions::Instance {
-                    identity: identity.to_owned(),
-                    instance_id: instance.to_owned(),
-                    mailbox_id: "mb-peer".to_owned(),
-                };
-                let change = crate::admissions::Change {
-                    epoch: 0,
-                    committer: &me,
-                    added: &[new],
-                    removed: &[],
-                    left: &[],
-                    returned: &[],
-                };
-                known.settle(&change, &me);
-                store::admissions::save(tx, group, &known)
+                )
+                .map(drop)
             })
             .unwrap();
+        let new = crate::admissions::Instance {
+            identity: identity.to_owned(),
+            instance_id: instance.to_owned(),
+            mailbox_id: "mb-peer".to_owned(),
+        };
+        crate::node::test_support::let_in(node, group, &new, false);
     }
 
     fn count(node: &Native, sql: &str) -> i64 {

@@ -39,6 +39,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::admissions::Instance;
 use crate::backoff::Backoff;
 use crate::inbound::{BoxFuture, Failure, Kind};
 use crate::json_object;
@@ -72,6 +73,8 @@ use crate::schemas::MAX_CARD_NAME;
 pub struct Row {
     /// Its place in the inbox.
     pub seq: i64,
+    /// The mailbox id of the instance that sent it.
+    pub sender: String,
     /// Its message id.
     pub msg_id: String,
     /// The group it came in, if any.
@@ -81,17 +84,17 @@ pub struct Row {
 }
 
 crate::redact::redacting_debug!(Row {
-    shown: [seq, msg_id, group_id],
+    shown: [seq, sender, msg_id, group_id],
     hidden: [delivery],
 });
 
-/// A member of the group, as framing reads it.
+/// A message's sender as a member of the group, as framing reads it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Member {
-    /// Whether a human verified it.
+    /// Whether the instance asked about counts as verified (SPEC §11.5).
     pub verified: bool,
-    /// Whether the instance asked about joined after that (`None`: unknown).
-    /// `false` for a member that isn't verified.
+    /// Whether it doesn't, though another instance of its identity does
+    /// (`None`: unknown).
     pub new_since_verified: Option<bool>,
     /// Its display name, if known.
     pub display_name: Option<String>,
@@ -341,18 +344,14 @@ pub trait Host: Sync {
     /// The store's failure.
     fn view(&self, group: &str) -> Result<Option<Json>, Failure>;
 
-    /// `identity` as a member of the group, if it is one, with what is known
-    /// of its `instance`: one reading, so the two never contradict each other.
+    /// The identity of `sender` as a member of the group, if it is one, with
+    /// what is known of that instance: one reading, so the two never
+    /// contradict each other.
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn member(
-        &self,
-        group: &str,
-        identity: &str,
-        instance: &str,
-    ) -> Result<Option<Member>, Failure>;
+    fn member(&self, group: &str, sender: &Instance) -> Result<Option<Member>, Failure>;
 
     /// A member's trust state and the anchor of the rule that connected
     /// it (`groups.trust_of`, ADR-007 Decision 2).
@@ -716,10 +715,21 @@ fn drop_if_ending(host: &dyn Host, row: &Row, stored: &Stored) -> Result<bool, F
     Ok(true)
 }
 
-/// The stored delivery as `adapter` gets it now (`_framed`).
-fn framed(host: &dyn Host, stored: &Stored, adapter: &str) -> Result<Stored, Failure> {
+/// The stored delivery from the instance at `mailbox`, as `adapter` gets it
+/// now (`_framed`).
+fn framed(
+    host: &dyn Host,
+    stored: &Stored,
+    mailbox: &str,
+    adapter: &str,
+) -> Result<Stored, Failure> {
     let group = &stored.group_id;
-    let known = host.member(group, &stored.identity, &stored.instance_id)?;
+    let sender = Instance {
+        identity: stored.identity.clone(),
+        instance_id: stored.instance_id.clone(),
+        mailbox_id: mailbox.to_owned(),
+    };
+    let known = host.member(group, &sender)?;
     let verified = known.as_ref().is_some_and(|m| m.verified);
     let (trust, anchor) = host.trust_of(group, &stored.identity, verified)?;
     let mut delivery = stored.clone();
@@ -1148,7 +1158,7 @@ async fn batch(
         if drop_if_ending(host, &row, &stored)? {
             continue;
         }
-        let delivery = framed(host, &stored, adapter)?;
+        let delivery = framed(host, &stored, &row.sender, adapter)?;
         let Some(view) = host.view(&delivery.group_id)? else {
             continue;
         };

@@ -36,6 +36,7 @@ impl Fake {
             rows: (1..=n)
                 .map(|seq| Row {
                     seq,
+                    sender: "mb-peer".into(),
                     msg_id: format!("m{seq}"),
                     group_id: Some("g".into()),
                     delivery: Some(delivery(seq)),
@@ -150,7 +151,7 @@ impl Host for Fake {
     fn view(&self, _: &str) -> Result<Option<Json>, Failure> {
         ok(Some(Json::Null))
     }
-    fn member(&self, _: &str, _: &str, _: &str) -> Result<Option<Member>, Failure> {
+    fn member(&self, _: &str, _: &crate::admissions::Instance) -> Result<Option<Member>, Failure> {
         ok(None)
     }
     fn trust_of(&self, _: &str, _: &str, _: bool) -> Result<(String, Option<String>), Failure> {

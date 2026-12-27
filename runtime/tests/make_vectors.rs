@@ -7,6 +7,7 @@
 
 use std::sync::Mutex;
 
+use agentconnect_runtime::admissions::Instance;
 use agentconnect_runtime::inbound::{Failure, Kind};
 use agentconnect_runtime::make::{Made, Making, TaskFacts, make};
 use agentconnect_runtime::policy::{Decision, Inbound, Verdict};
@@ -173,11 +174,11 @@ impl Making for Runtime<'_> {
         ));
         Ok(())
     }
-    fn verified(&self, identity: &str) -> bool {
+    fn verified(&self, sender: &Instance) -> bool {
         // The Python's stand-in lists one member, `ac:v0:p`.
-        identity == "ac:v0:p" && self.a["verified"].as_bool().unwrap()
+        sender.identity == "ac:v0:p" && self.a["verified"].as_bool().unwrap()
     }
-    fn new_since_verified(&self, _: &str, _: &str) -> Option<bool> {
+    fn new_since_verified(&self, _: &Instance) -> Option<bool> {
         Some(false)
     }
     fn display_name(&self, _: &str) -> Option<String> {

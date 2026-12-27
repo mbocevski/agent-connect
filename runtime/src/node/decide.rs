@@ -33,6 +33,7 @@ use super::inbound::storage;
 use super::introductions::instance_id;
 use super::tier::tier_profile;
 use super::tx::InTx;
+use crate::admissions::Instance;
 use crate::floor::addressed_to_me;
 use crate::inbound::Failure;
 use crate::limits::{DRAIN_RATE_MULTIPLE, TASK_UPDATE_KINDS, U32_MAX, valid_hop};
@@ -42,7 +43,9 @@ use crate::policy::{Decision, Inbound, acts_on, task_of, task_state};
 use crate::pyjson::{self, Json};
 use crate::rules::connections::auto_instances;
 use crate::send::{Admission, Admitted, MAX_REPLY_TO, Stop};
-use crate::store::{self, GroupRow, MemberRow, groups, inbox, members, membership, tasks, trust};
+use crate::store::{
+    self, GroupRow, MemberRow, admissions, groups, inbox, members, membership, tasks, trust,
+};
 use crate::tier;
 
 /// The loop guard's limit when the group's policy names none
@@ -414,7 +417,11 @@ pub(super) fn trust_state(tx: &dyn Tx, group_id: &str, me: &str) -> Result<Json,
         .iter()
         .filter(|m| !m.verified && auto.contains_key(&m.identity))
         .count();
-    let me = if !others.is_empty() && verified == others.len() {
+    // Another instance of one's own identity has to be confirmed too: whoever
+    // copied the identity key could have added it.
+    let own = all.iter().find(|m| m.identity == me);
+    let own_unconfirmed = own.is_some_and(|m| m.instances.len() > 1 && !m.verified);
+    let me = if !others.is_empty() && !own_unconfirmed && verified == others.len() {
         "verified"
     } else {
         "unverified"
@@ -725,16 +732,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Making for Deciding<'_, '_, T, 
         })
     }
 
-    fn verified(&self, identity: &str) -> bool {
+    fn verified(&self, sender: &Instance) -> bool {
         self.or_strict(false, |tx| {
-            Ok(Self::member(tx, self.group_id_(), identity)?.is_some_and(|m| m.verified))
+            Ok(admissions::load(tx, self.group_id_())?.confirmed(sender))
         })
     }
 
-    fn new_since_verified(&self, identity: &str, instance: &str) -> Option<bool> {
+    fn new_since_verified(&self, sender: &Instance) -> Option<bool> {
         self.or_strict(None, |tx| {
-            Ok(Self::member(tx, self.group_id_(), identity)?
-                .map_or(Some(false), |m| m.instance_new(instance)))
+            Ok(admissions::load(tx, self.group_id_())?.unconfirmed_beside(sender))
         })
     }
 
@@ -949,40 +955,44 @@ mod tests {
         assert!(polled.is_ready());
     }
 
-    /// The recorded delivery says whether the sending instance joined after
-    /// the human verified its identity: true, false, or unknown (`null`).
+    /// The recorded delivery says whether the sending instance is confirmed,
+    /// whatever the member's others are, and whether another one is.
     #[tokio::test]
-    async fn a_recorded_message_says_whether_its_instance_is_new() {
+    async fn a_recorded_message_says_whether_its_instance_is_confirmed() {
         let (_dir, node, group) = node();
+        peer_member(&node, &group, false);
+        let sent = async |msg_id: &str| {
+            receive(&node, &group, msg_id, &event_of(&message(), false), true)
+                .await
+                .unwrap();
+            let sender = &delivery_of(&node, msg_id)["sender"];
+            (
+                sender["verified"].clone(),
+                sender["new_since_verified"].clone(),
+            )
+        };
+        let (yes, no) = (json!(true), json!(false));
+        assert_eq!(sent("m-0").await, (no.clone(), no.clone()));
         write(
             &node,
             &format!(
-                "INSERT INTO members (group_id, identity, verified, instances) VALUES \
-                 ('{group}', '{PEER}', 0, '[{{\"instance_id\": \"00\", \"joined_epoch\": 5}}]')"
+                "UPDATE members SET instances = \
+                 '[{{\"instance_id\": \"00\", \"mailbox_id\": \"mb-peer\"}}, \
+                 {{\"instance_id\": \"01\", \"mailbox_id\": \"mb-other\"}}]' \
+                 WHERE identity = '{PEER}'"
             ),
         );
-        let cases = [
-            ("verified = 1, verified_epoch = 4", json!([true, true])),
-            ("verified = 1, verified_epoch = 5", json!([true, false])),
-            ("verified = 1, verified_epoch = NULL", json!([true, null])),
-            ("verified = 0", json!([false, false])),
-        ];
-        for (n, (set, want)) in cases.iter().enumerate() {
-            write(
-                &node,
-                &format!("UPDATE members SET {set} WHERE identity = '{PEER}'"),
-            );
-            let msg_id = format!("m-{n}");
-            receive(&node, &group, &msg_id, &event_of(&message(), false), true)
-                .await
-                .unwrap();
-            let sender = &delivery_of(&node, &msg_id)["sender"];
-            assert_eq!(
-                json!([sender["verified"], sender["new_since_verified"]]),
-                *want,
-                "{set}"
-            );
-        }
+        let other = Instance {
+            instance_id: "01".into(),
+            mailbox_id: "mb-other".into(),
+            ..peer_instance()
+        };
+        crate::node::test_support::let_in(&node, &group, &other, true);
+        assert_eq!(sent("m-1").await, (no.clone(), yes), "the other one is");
+        assert!(store(&node, |tx| admissions::confirm(
+            tx, &group, PEER, "00", 9
+        )));
+        assert_eq!(sent("m-2").await, (json!(true), no));
     }
 
     /// The kind an audit row names: a kind the protocol defines, else
@@ -1571,16 +1581,26 @@ mod tests {
         node.databases().unwrap().store().transaction(f).unwrap()
     }
 
+    /// The peer's one instance.
+    fn peer_instance() -> Instance {
+        Instance {
+            identity: PEER.into(),
+            instance_id: "00".into(),
+            mailbox_id: "mb-peer".into(),
+        }
+    }
+
     /// The peer as a member of the group, with its one instance.
     fn peer_member(node: &Native, group: &str, verified: bool) {
         write(
             node,
             &format!(
-                "INSERT INTO members (group_id, identity, display_name, verified, instances) \
-                 VALUES ('{group}', '{PEER}', 'Peer', {}, '[{{\"instance_id\": \"00\"}}]')",
-                i32::from(verified)
+                "INSERT INTO members (group_id, identity, display_name, instances) VALUES \
+                 ('{group}', '{PEER}', 'Peer', \
+                 '[{{\"instance_id\": \"00\", \"mailbox_id\": \"mb-peer\"}}]')"
             ),
         );
+        crate::node::test_support::let_in(node, group, &peer_instance(), verified);
     }
 
     /// A standing rule's connection of the peer, anchored on `anchor`.
@@ -1857,7 +1877,11 @@ mod tests {
         );
         peer_member(&node, &group, false);
         let state = decided(&node, &group, |d| {
-            (d.trust_state(), d.verified(PEER), d.display_name(PEER))
+            (
+                d.trust_state(),
+                d.verified(&peer_instance()),
+                d.display_name(PEER),
+            )
         });
         assert_eq!(
             pyjson::dumps(&state.0),
@@ -1868,12 +1892,11 @@ mod tests {
         // stays under its rule, as it was.
         let connection = || query(&node, "SELECT * FROM auto_connections");
         let before = connection();
-        write(
-            &node,
-            &format!("UPDATE members SET verified = 1 WHERE identity = '{PEER}'"),
-        );
+        store(&node, |tx| admissions::confirm(tx, &group, PEER, "00", 9));
         assert_eq!(connection(), before);
-        let state = decided(&node, &group, |d| (d.trust_state(), d.verified(PEER)));
+        let state = decided(&node, &group, |d| {
+            (d.trust_state(), d.verified(&peer_instance()))
+        });
         assert_eq!(
             pyjson::dumps(&state.0),
             r#"{"self": "verified", "verified_members": 1, "auto_members": 0, "members": 2}"#

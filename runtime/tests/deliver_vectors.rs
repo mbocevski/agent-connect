@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use agentconnect_core::rng::Rng;
+use agentconnect_runtime::admissions::Instance;
 use agentconnect_runtime::backoff::Backoff;
 use agentconnect_runtime::deliver::{
     Cursors, Handed, Host, Member, Row, Settled, Workers, deliver_group, start,
@@ -185,6 +186,7 @@ impl Host for Fake<'_> {
                 let v = Value::from(r);
                 Row {
                     seq: v["seq"].as_i64().unwrap(),
+                    sender: String::new(),
                     msg_id: v["msg_id"].as_str().unwrap().into(),
                     group_id: v["group_id"].as_str().map(Into::into),
                     delivery: r.get("delivery").filter(|d| **d != Json::Null).cloned(),
@@ -298,13 +300,13 @@ impl Host for Fake<'_> {
         Ok(Some(got).filter(|g| *g != Json::Null))
     }
 
-    fn member(&self, group: &str, identity: &str, _: &str) -> Result<Option<Member>, Failure> {
+    fn member(&self, group: &str, sender: &Instance) -> Result<Option<Member>, Failure> {
         let got = self.ask(format!("members:{group}"), "members")?;
         Ok(got
             .as_array()
             .unwrap()
             .iter()
-            .rfind(|m| m["identity"] == identity)
+            .rfind(|m| m["identity"] == sender.identity)
             .map(|m| Member {
                 verified: m["verified"].as_bool().unwrap(),
                 new_since_verified: Some(false),

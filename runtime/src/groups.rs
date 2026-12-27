@@ -1726,7 +1726,11 @@ pub fn trust_state<H: MemberHost + ?Sized>(host: &H, group_id: &str) -> Result<J
         .iter()
         .filter(|m| !m.verified && auto.iter().any(|(i, _)| *i == m.identity))
         .count();
-    let me = if !others.is_empty() && verified == others.len() {
+    // Another instance of one's own identity has to be confirmed too: whoever
+    // copied the identity key could have added it.
+    let own = members.iter().find(|m| m.identity == host.me());
+    let own_unconfirmed = own.is_some_and(|m| m.instances.len() > 1 && !m.verified);
+    let me = if !others.is_empty() && !own_unconfirmed && verified == others.len() {
         "verified"
     } else {
         "unverified"

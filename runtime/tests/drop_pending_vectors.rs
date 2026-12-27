@@ -22,6 +22,7 @@ fn the_drops_are_the_pythons() {
             .iter()
             .map(|r| Row {
                 seq: r["seq"].as_i64().unwrap(),
+                sender: String::new(),
                 msg_id: r["msg_id"].as_str().unwrap().to_owned(),
                 group_id: r["group_id"].as_str().map(str::to_owned),
                 delivery: (!r["delivery"].is_null()).then(|| Json::from(&r["delivery"])),

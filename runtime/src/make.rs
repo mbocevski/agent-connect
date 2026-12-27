@@ -22,6 +22,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::admissions::Instance;
 use crate::inbound::Failure;
 use crate::limits::{self, KNOWN_KINDS, MAX_DEPTH, MAX_TASK_ID};
 use crate::policy::{Decision, HUMAN_ONLY_KINDS, Inbound, TERMINAL_STATES, Verdict};
@@ -150,11 +151,11 @@ pub trait Making {
         state: &str,
         terminal: bool,
     ) -> Result<(), Failure>;
-    /// Whether this instance's human verified the sender.
-    fn verified(&self, identity: &str) -> bool;
-    /// Whether the sending instance joined after the human verified the
-    /// sender (`None`: unknown). `false` for a sender that isn't verified.
-    fn new_since_verified(&self, identity: &str, instance: &str) -> Option<bool>;
+    /// Whether the sending instance counts as verified (SPEC §11.5).
+    fn verified(&self, sender: &Instance) -> bool;
+    /// Whether it doesn't, though another instance of its identity does
+    /// (`None`: unknown).
+    fn new_since_verified(&self, sender: &Instance) -> Option<bool>;
     /// The sender's display name.
     fn display_name(&self, identity: &str) -> Option<String>;
     /// The sender's trust state and the anchor that connected it.
@@ -364,7 +365,15 @@ pub fn make<M: Making + ?Sized>(
             }
         }
     }
-    let verified = m.verified(identity);
+    let sender = Instance {
+        identity: identity.to_owned(),
+        instance_id: instance.to_owned(),
+        mailbox_id: event["sender"]["mailbox_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    let verified = m.verified(&sender);
     let (trust, anchor) = m.trust_of(identity, verified);
     let to = match inner.get("to") {
         Some(Value::Array(to)) => to
@@ -394,8 +403,7 @@ pub fn make<M: Making + ?Sized>(
                 ("anchor".into(), opt(anchor)),
                 (
                     "new_since_verified".into(),
-                    m.new_since_verified(identity, instance)
-                        .map_or(Json::Null, Json::Bool),
+                    m.new_since_verified(&sender).map_or(Json::Null, Json::Bool),
                 ),
             ]),
         ),

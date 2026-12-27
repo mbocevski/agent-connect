@@ -123,6 +123,16 @@ fn only_a_confirmed_instance_of_the_same_identity_vouches() {
     v.confirmed(&["a1", "a2", "b1", "b3", "c1"]);
 }
 
+#[test]
+fn it_is_kept_who_added_an_instance() {
+    let mut v = View::of(&["b1"]);
+    v.add("b1", "b2");
+    v.returns("a1", "b2");
+    let by = |v: &View, who: &str| v.0.added_by(&i(who)).cloned();
+    assert_eq!((by(&v, "b1"), by(&v, "b2")), (Some(i("a1")), Some(i("b1"))));
+    assert_eq!((by(&v, "a1"), by(&v, "b3")), (None, None));
+}
+
 /// The same `instance_id` with another signing key is another instance.
 #[test]
 fn an_instance_is_its_signing_key_too() {

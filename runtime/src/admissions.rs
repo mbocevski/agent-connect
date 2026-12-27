@@ -44,6 +44,9 @@ pub struct Admission {
     pub instance: Instance,
     /// Whether it counts as verified.
     pub confirmed: bool,
+    /// Who added it, for the human to see: `None` if this instance didn't
+    /// see the commit. An instance that came back keeps who added it first.
+    pub added_by: Option<Instance>,
     /// The admission of the instance that let it in, if that is one of the
     /// same identity. Always a smaller id, so no chain is a circle.
     pub let_in_by: Option<i64>,
@@ -96,6 +99,31 @@ impl Admissions {
         self.present(instance).is_some_and(|a| a.confirmed)
     }
 
+    /// Whether `instance` isn't confirmed, but another one of its identity in
+    /// the group is: the short codes were compared with somebody, and nobody
+    /// has said yet whether this one is theirs. `None` for one that is gone,
+    /// with which nobody can compare any more.
+    #[must_use]
+    pub fn unconfirmed_beside(&self, instance: &Instance) -> Option<bool> {
+        let another = self.0.iter().any(|a| {
+            a.in_group
+                && a.confirmed
+                && a.instance.identity == instance.identity
+                && a.instance != *instance
+        });
+        match self.present(instance) {
+            Some(a) => Some(another && !a.confirmed),
+            None if another => None,
+            None => Some(false),
+        }
+    }
+
+    /// Who added `instance`, which is in the group, if this instance saw it.
+    #[must_use]
+    pub fn added_by(&self, instance: &Instance) -> Option<&Instance> {
+        self.present(instance)?.added_by.as_ref()
+    }
+
     /// Whether `identity` has an instance in the group, and all of those it
     /// has are confirmed.
     #[must_use]
@@ -114,7 +142,7 @@ impl Admissions {
     pub fn welcomed(members: &[Instance], me: &Instance, epoch: i64) -> Self {
         let mut new = Self::default();
         for instance in members {
-            new.admit(instance, instance == me, None, epoch);
+            new.admit(instance, instance == me, None, None, epoch);
         }
         new
     }
@@ -144,7 +172,7 @@ impl Admissions {
         for instance in &returned {
             self.unconfirm(instance);
             if self.present(instance).is_none() {
-                self.admit(instance, false, None, change.epoch);
+                self.admit(instance, false, None, None, change.epoch);
             }
             for a in &mut self.0 {
                 if a.in_group && a.instance == **instance {
@@ -164,7 +192,13 @@ impl Admissions {
                 continue; // a group's first entries were made from its leaves
             }
             let (by, vouched) = by.unzip();
-            self.admit(instance, vouched == Some(true), by, change.epoch);
+            self.admit(
+                instance,
+                vouched == Some(true),
+                by,
+                Some(change.committer),
+                change.epoch,
+            );
         }
         self.confirm(me);
         self.forget(max_gone);
@@ -242,12 +276,20 @@ impl Admissions {
         }
     }
 
-    fn admit(&mut self, instance: &Instance, confirmed: bool, let_in_by: Option<i64>, since: i64) {
+    fn admit(
+        &mut self,
+        instance: &Instance,
+        confirmed: bool,
+        let_in_by: Option<i64>,
+        added_by: Option<&Instance>,
+        since: i64,
+    ) {
         let id = self.0.last().map_or(1, |a| a.id + 1);
         self.0.push(Admission {
             id,
             instance: instance.clone(),
             confirmed,
+            added_by: added_by.cloned(),
             let_in_by,
             in_group: true,
             since,

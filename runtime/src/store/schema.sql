@@ -571,6 +571,7 @@ CREATE TABLE IF NOT EXISTS admissions (
     mailbox_id TEXT NOT NULL,
     confirmed INTEGER NOT NULL DEFAULT 0,
     let_in_by INTEGER,
+    added_by TEXT,
     in_group INTEGER NOT NULL DEFAULT 1,
     since INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, id)

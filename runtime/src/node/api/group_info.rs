@@ -20,11 +20,12 @@ use super::super::floor::FloorHost;
 use super::super::groups::GroupsHost;
 use super::super::tx::InTx;
 use super::{ApiError, Caller, Stop};
+use crate::admissions::{Admissions, Instance};
 use crate::floor::register;
 use crate::freshness;
 use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json};
-use crate::store::{groups, kv, leaves, members, membership};
+use crate::store::{admissions, groups, kv, leaves, members, membership};
 use crate::trust::identity_fingerprint;
 use agentconnect_core::group::MemberInfo;
 use std::time::Duration;
@@ -165,25 +166,31 @@ fn listed_peer(tx: &dyn Tx, group_id: &str) -> Result<Option<ListedPeer>, Stop> 
     }))
 }
 
-/// The member's instances that joined after the human verified it
-/// (`_since_verified`): none for a member not verified, and `null` for one
-/// verified by a daemon that didn't record the epoch.
-fn since_verified(member: &crate::store::MemberRow, instances: &[Json]) -> Result<Json, Stop> {
-    if member.verified && member.verified_epoch.is_none() {
-        return Ok(Json::Null);
-    }
+/// Of the member's `instances`, those that aren't confirmed though another
+/// one is (SPEC §11.5).
+fn since_verified(known: &Admissions, identity: &str, instances: &[Json]) -> Result<Json, Stop> {
     let mut newer = Vec::new();
     for i in instances {
-        if member.new_since_verified(joined_epoch(i)?) == Some(true) {
-            newer.push(match i.get("instance_id") {
-                Some(Json::String(s)) => s.clone(),
-                Some(other) => pyjson::dumps(other),
-                None => return Err(corrupt("members.instances")),
-            });
+        let instance = instance_of(identity, i)?;
+        if known.unconfirmed_beside(&instance) == Some(true) {
+            newer.push(instance.instance_id);
         }
     }
     newer.sort();
     Ok(Json::Array(newer.into_iter().map(Json::String).collect()))
+}
+
+/// An entry of `members.instances`.
+fn instance_of(identity: &str, i: &Json) -> Result<Instance, Stop> {
+    let field = |name: &str| match i.get(name) {
+        Some(Json::String(s)) => Ok(s.clone()),
+        _ => Err(corrupt("members.instances")),
+    };
+    Ok(Instance {
+        identity: identity.to_owned(),
+        instance_id: field("instance_id")?,
+        mailbox_id: field("mailbox_id")?,
+    })
 }
 
 /// `{since, blocked, seconds_left}` while this instance is leaving the group
@@ -278,6 +285,7 @@ pub(in crate::node) fn core_view<T: Transport + 'static, M: Timer + 'static>(
 /// verified it, and whether it is this identity.
 fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<Vec<Json>, Stop> {
     let rows = members::of(tx, group_id).map_err(stored)?;
+    let known = admissions::load(tx, group_id).map_err(stored)?;
     let mut instances = stored_instances(tx, group_id)?;
     let mut listed = Vec::new();
     for m in &rows {
@@ -302,6 +310,19 @@ fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<
             );
             let here = i.get("mailbox_id") == Some(&Json::String(mailbox.to_owned()));
             put(&mut object, "self", Json::Bool(here));
+            let instance = instance_of(&m.identity, i)?;
+            put(
+                &mut object,
+                "verified",
+                Json::Bool(known.confirmed(&instance)),
+            );
+            let by = known.added_by(&instance).map_or(Json::Null, |by| {
+                Json::Object(vec![
+                    ("identity".into(), Json::String(by.identity.clone())),
+                    ("instance_id".into(), Json::String(by.instance_id.clone())),
+                ])
+            });
+            put(&mut object, "added_by", by);
             shown.push(Json::Object(object));
         }
         let fingerprint =
@@ -316,7 +337,10 @@ fn member_views(tx: &dyn Tx, group_id: &str, me: &str, mailbox: &str) -> Result<
             ("trust".into(), Json::String(trust_now)),
             ("anchor".into(), text(anchor.as_deref())),
             ("instances".into(), Json::Array(shown)),
-            ("instances_since_verified".into(), since_verified(m, &own)?),
+            (
+                "instances_since_verified".into(),
+                since_verified(&known, &m.identity, &own)?,
+            ),
             ("self".into(), Json::Bool(m.identity == me)),
         ]));
     }
@@ -626,6 +650,68 @@ mod tests {
             (&"auto".into(), &"pinned".into())
         );
         assert!(!shown.to_string().contains("laptop"), "{shown}");
+    }
+
+    /// Each instance says whether it is confirmed and who added it. This
+    /// one's own is, and its member with it: this is what changed in the
+    /// recorded views.
+    #[tokio::test]
+    async fn the_view_says_of_each_instance_whether_it_is_confirmed_and_who_added_it() {
+        let (_dir, node, group) = node();
+        let me = node.me();
+        let bob = agentconnect_core::identity::identity_id(&[7; 32]);
+        exec(
+            &node,
+            &format!(
+                "INSERT INTO members (group_id, identity, instances) VALUES ('{group}', '{bob}', \
+                 '[{{\"instance_id\": \"0a\", \"mailbox_id\": \"mb-a\"}}, \
+                 {{\"instance_id\": \"0b\", \"mailbox_id\": \"mb-b\"}}]')"
+            ),
+        );
+        for (id, mailbox, confirmed) in [("0a", "mb-a", true), ("0b", "mb-b", false)] {
+            let instance = Instance {
+                identity: bob.clone(),
+                instance_id: id.into(),
+                mailbox_id: mailbox.into(),
+            };
+            crate::node::test_support::let_in(&node, &group, &instance, confirmed);
+        }
+        let views = read(&node, |tx| member_views(tx, &group, &me, &node.mailbox()))
+            .ok()
+            .unwrap();
+        let shown = Value::from(&Json::Array(views));
+        let of = |identity: &str| {
+            let all = shown.as_array().unwrap();
+            all.iter().find(|m| m["identity"] == identity).unwrap()
+        };
+        let own = of(&me);
+        assert_eq!(
+            (&own["verified"], &own["trust"]),
+            (&true.into(), &"verified".into())
+        );
+        assert_eq!(own["instances"][0]["verified"], true);
+        assert_eq!(
+            own["instances"][0]["added_by"],
+            Value::Null,
+            "it was here first"
+        );
+        assert_eq!(own["instances_since_verified"], serde_json::json!([]));
+        let theirs = of(&bob);
+        let by = serde_json::json!(
+            {"identity": me, "instance_id": own["instances"][0]["instance_id"]}
+        );
+        assert_eq!(
+            (&theirs["verified"], &theirs["trust"]),
+            (&false.into(), &"unverified".into())
+        );
+        for (n, confirmed) in [(0, true), (1, false)] {
+            assert_eq!(theirs["instances"][n]["verified"], confirmed);
+            assert_eq!(theirs["instances"][n]["added_by"], by);
+        }
+        assert_eq!(
+            theirs["instances_since_verified"],
+            serde_json::json!(["0b"])
+        );
     }
 
     /// A leave under way whose start time wasn't kept reads as started at
