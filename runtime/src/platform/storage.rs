@@ -663,6 +663,10 @@ impl Storage for MemoryStorage {
 #[cfg(feature = "sqlite")]
 pub struct SqlCipherStorage {
     sql: Sql,
+    /// **Tests only**: whether a simulated crash ended it
+    /// ([`Self::cut_off_for_tests`]).
+    #[cfg(any(test, feature = "testing"))]
+    cut_off: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "sqlite")]
@@ -751,7 +755,7 @@ impl SqlCipherStorage {
         let mut sql = Sql::new(conn);
         let again = agentconnect_core::reopen::Reopen::new(path, key, true, set_up_again);
         sql.reopen = Some(again.map_err(backend)?);
-        Ok(Self { sql })
+        Ok(Self::on(sql))
     }
 
     /// Opens the database at `path` under `key`, creating it first if it is
@@ -770,6 +774,23 @@ impl SqlCipherStorage {
 
 #[cfg(feature = "sqlite")]
 impl SqlCipherStorage {
+    fn on(sql: Sql) -> Self {
+        Self {
+            sql,
+            #[cfg(any(test, feature = "testing"))]
+            cut_off: false.into(),
+        }
+    }
+
+    /// **Tests only**: refuse every transaction from now on, as a crash ends
+    /// them for every worker, whoever still holds the store. One that has begun
+    /// goes on.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn cut_off_for_tests(&self) {
+        self.cut_off
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The failures of this store, counted as they happen.
     #[must_use]
     pub fn faults(&self) -> &StoreFaults {
@@ -837,7 +858,7 @@ impl SqlCipherStorage {
         let sql = Sql::new(conn);
         // Such a journal can report a saved commit as failed.
         sql.faults.ask_after_commits();
-        Ok(Self { sql })
+        Ok(Self::on(sql))
     }
 
     /// Runs `sql`, one statement or several, outside any transaction (the
@@ -926,7 +947,14 @@ impl Storage for SqlCipherStorage {
         &self,
         f: impl FnOnce(&mut dyn Tx) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        self.sql.transaction(f)
+        self.sql.transaction(|tx| {
+            // Not before: it may have waited for the store.
+            #[cfg(any(test, feature = "testing"))]
+            if self.cut_off.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StorageError::Backend("stopped".into()));
+            }
+            f(tx)
+        })
     }
 }
 
