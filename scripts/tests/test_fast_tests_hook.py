@@ -726,10 +726,17 @@ def test_anything_that_cant_be_established_runs_it(
     assert "skipped" not in result.stdout
 
 
-def test_a_push_of_something_other_than_what_is_checked_out_runs_it(pushed: Pushed) -> None:
+def _refused(pushed: Pushed, result: subprocess.CompletedProcess[str]) -> None:
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not what is checked out" in result.stdout
+    assert not pushed.tested()
+
+
+def test_a_push_of_something_other_than_what_is_checked_out_is_refused(pushed: Pushed) -> None:
+    """The tests would run on the checked-out tree, not on the commit pushed."""
     new = pushed.rebase()
     pushed.git("switch", "-q", "main")
-    _ran(pushed, pushed.hook(new=new), "what is pushed is not what is checked out")
+    _refused(pushed, pushed.hook(new=new))
 
 
 # -- a release tag --------------------------------------------------------------------
@@ -754,16 +761,19 @@ def test_a_tag_on_the_tip_of_the_remotes_main_skips_the_fast_tier_and_says_so(
     assert "skipped=tag-on-main" in (pushed.tmp / "suite.lock.log").read_text(encoding="utf-8")
 
 
-def test_a_tag_on_another_commit_runs_the_fast_tier(pushed: Pushed) -> None:
-    result = _tag_hook(pushed, pushed.git("rev-parse", "origin/main~1"))
+def test_a_tag_on_the_checked_out_commit_runs_the_fast_tier(pushed: Pushed) -> None:
+    result = _tag_hook(pushed, pushed.git("rev-parse", "HEAD"))
     assert pushed.tested(), result.stdout
     assert "skipped" not in result.stdout
 
 
-def test_a_tag_on_a_branch_that_is_not_main_runs_the_fast_tier(pushed: Pushed) -> None:
-    result = _tag_hook(pushed, pushed.old)
-    assert pushed.tested(), result.stdout
-    assert "skipped" not in result.stdout
+@pytest.mark.parametrize("commit", ["origin/main~1", "old"])
+def test_a_tag_on_a_commit_that_is_neither_checked_out_nor_mains_tip_is_refused(
+    pushed: Pushed, commit: str
+) -> None:
+    pushed.commit("c.txt", "c\n", "feat: c")
+    on = pushed.old if commit == "old" else pushed.git("rev-parse", commit)
+    _refused(pushed, _tag_hook(pushed, on))
 
 
 def test_a_tag_on_the_tip_main_had_when_it_was_fetched_but_not_now_runs_the_fast_tier(
@@ -783,6 +793,7 @@ def test_a_tag_on_the_tip_main_had_when_it_was_fetched_but_not_now_runs_the_fast
     subprocess.run(["git", "-C", str(other), "commit", "-qm", "feat: later"], check=True)
     subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
     assert pushed.git("rev-parse", "origin/main") == fetched  # this checkout hasn't fetched it
+    pushed.git("switch", "-q", "--detach", fetched)
     result = _tag_hook(pushed, fetched)
     assert pushed.tested(), result.stdout
     assert "skipped" not in result.stdout
@@ -791,6 +802,7 @@ def test_a_tag_on_the_tip_main_had_when_it_was_fetched_but_not_now_runs_the_fast
 def test_a_tag_when_the_remote_cannot_be_asked_runs_the_fast_tier(pushed: Pushed) -> None:
     pushed.git("remote", "rename", "origin", "elsewhere")
     pushed.git("remote", "add", "origin", str(pushed.tmp / "nowhere.git"))
+    pushed.git("switch", "-q", "--detach", "elsewhere/main")
     result = _tag_hook(pushed, pushed.git("rev-parse", "elsewhere/main"))
     assert pushed.tested(), result.stdout
     assert "skipped" not in result.stdout
@@ -1209,9 +1221,7 @@ def test_a_marker_never_skips_what_is_not_checked_out(pushed: Pushed) -> None:
     marked = pushed.head()
     _mark(pushed, marked + "\n")
     pushed.git("switch", "-q", "--detach", pushed.old)
-    result = pushed.hook(new=marked)
-    assert result.returncode == 0, result.stderr
-    assert pushed.tested()
+    _refused(pushed, pushed.hook(new=marked))
 
 
 def test_a_push_to_a_branch_that_is_not_one_is_never_skipped_by_a_marker(pushed: Pushed) -> None:

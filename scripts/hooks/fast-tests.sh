@@ -27,10 +27,12 @@
 # tested before the push (scripts/test-before-push.sh, which writes the commit's id
 # to <git dir>/ac-tested-push), as long as it is the commit pushed, what is checked
 # out, and the tree has no change or new file: the tests passed on exactly that.
+# A push of a commit that isn't checked out is refused: the tests would run on
+# another one. The exception is the tag below.
 # The third is a tag whose commit is the tip of the remote's main as the remote
 # says right now (`git ls-remote`): that commit passed CI when it landed, and the
 # release script checks the run before it tags. A tag anywhere else, or a remote
-# that doesn't answer, runs the tests.
+# that doesn't answer, runs the tests if the tag is on what is checked out.
 # Any other commit, a changed tree, or a marker that isn't one id runs the tests.
 # It says what it did either way, and notes a skip in the suite lock's log.
 # The tests' own output is shown when they fail.
@@ -183,11 +185,19 @@ if [[ "$target" == refs/tags/* && "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; 
         exit 0
     fi
 fi
+# The tests run on what is checked out: a push of any other commit (another branch,
+# a tag somewhere else) would pass them without having been tested, so it is refused.
+head="$(git rev-parse --quiet --verify 'HEAD^{commit}' 2>/dev/null)" || head=""
+pushed="$(git rev-parse --quiet --verify "$new^{commit}" 2>/dev/null)" || pushed=""
+if [[ -n "$pushed" && "$pushed" != "$head" ]]; then
+    echo "fast-tests: refused: ${pushed:0:12} is not what is checked out (${head:0:12}), and the fast tier tests only that. Push it from a checkout of its own."
+    exit 1
+fi
 [[ "$target" == refs/heads/* && "$target" != refs/heads/main ]] || run_tests "not a push to a branch"
 [[ "$remote" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || run_tests "the remote isn't known"
 main="refs/remotes/$remote/main"
 git rev-parse --quiet --verify "$main^{commit}" >/dev/null 2>&1 || run_tests "there is no $remote/main here"
-[[ "$(git rev-parse HEAD 2>/dev/null)" == "$new" ]] || run_tests "what is pushed is not what is checked out"
+[[ "$head" == "$new" ]] || run_tests "what is pushed is not what is checked out"
 
 # Tested before the push, by this very checkout, and nothing changed since.
 tested="$(git rev-parse --absolute-git-dir 2>/dev/null)/ac-tested-push"
