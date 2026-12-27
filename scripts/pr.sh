@@ -38,6 +38,22 @@ for label in ${labels[@]+"${labels[@]}"}; do
     esac
 done
 
+# A push that GitHub will refuse as non-fast-forward, said now and not after the
+# tests. The remote is asked: what was fetched may be old. This script never
+# forces; `just update-branch` refuses such a branch too.
+listed="$(git ls-remote origin "refs/heads/$branch")" \
+    || { echo "error: couldn't ask GitHub where $branch is" >&2; exit 1; }
+remote_head="$(awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }' <<<"$listed")"
+if [[ -n "$remote_head" ]] && ! git merge-base --is-ancestor "$remote_head" HEAD 2>/dev/null; then
+    printf '%s\n' \
+        "error: $branch on GitHub is at $remote_head, which HEAD doesn't contain, so the push would be refused." \
+        "If you rebased or amended the branch here, push it with the lease pinned to that commit:" \
+        "  GIT_SSH_COMMAND='ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=6' \\" \
+        "    git push --force-with-lease=refs/heads/$branch:$remote_head origin HEAD:refs/heads/$branch" \
+        "If someone else pushed it: git fetch origin, rebase your commits onto origin/$branch, and run this again." >&2
+    exit 1
+fi
+
 # The tests first, with no connection to GitHub open: waiting for the suite lock
 # with one open loses the push (scripts/test-before-push.sh).
 "$here/test-before-push.sh" origin "$branch"
