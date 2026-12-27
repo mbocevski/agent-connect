@@ -2307,6 +2307,93 @@ async fn a_loss_of_the_old_membership_is_told_after_the_rejoin() {
     }
 }
 
+/// A notice of a loss from before the rejoin that comes after it, because it
+/// waited behind a message that failed, changes nothing: the new membership
+/// misses nothing. A lost message is told once, also over a restart.
+/// Regression: the group was out of sync again, and the loss told again.
+#[tokio::test]
+async fn a_notice_from_before_a_rejoin_changes_nothing_after_it() {
+    for had in &ON_RECORD[1..] {
+        let mut w = world();
+        let mut ann = inviter(&w, "ann");
+        let (_, frames) = on_the_way_back(&w, &mut ann, had);
+        let of = |back: u64, lost: Option<&str>, msg_id: &str| {
+            let mut old = notice(&frames[1]["env"], "handshake");
+            let joined = old["epoch"].as_u64().unwrap();
+            old["epoch"] = json!(joined - back);
+            old["msg_id"] = json!(named_id(msg_id));
+            old["lost"] = json!(lost);
+            old
+        };
+        take(&w, &frames[0]);
+        for again in [false, true] {
+            let what = format!("{had}, restarted: {again}");
+            assert_eq!(take(&w, &of(1, Some("handshake"), "h")), 1, "{what}");
+            assert_eq!(take(&w, &of(1, None, "n")), 1, "{what}");
+            assert_eq!(told(&w, &ann.group_id()), (usize::from(again), 0), "{what}");
+            for id in ["a-1", "a-2"] {
+                let old = of(2, Some("application"), id);
+                assert_eq!(take(&w, &old), 1, "{what}");
+                assert_eq!(told(&w, &ann.group_id()), (1, 0), "{what}");
+            }
+            if !again {
+                w = restarted(w);
+            }
+        }
+        // The relay takes a message in the epoch before the group's: this one
+        // may be from after the rejoin.
+        take(&w, &of(1, Some("application"), "late"));
+        assert_eq!(told(&w, &ann.group_id()), (2, 0), "{had}");
+    }
+}
+
+/// A notice that names the epoch of the rejoin, or none that is known, counts
+/// as new. So does one of an old epoch for a group that was joined only once.
+#[tokio::test]
+async fn a_notice_that_may_be_new_counts_after_a_rejoin() {
+    for (had, epoch) in [
+        ("removed", Some(0)),
+        ("removed", None),
+        ("out_of_sync", Some(0)),
+        ("out_of_sync", None),
+        ("none", Some(1)),
+    ] {
+        for lost in ["handshake", "application"] {
+            let what = format!("{had}, {epoch:?} before, {lost}");
+            let w = world();
+            let mut ann = inviter(&w, "ann");
+            let (_, frames) = on_the_way_back(&w, &mut ann, had);
+            let mut notice = notice(&frames[1]["env"], lost);
+            let joined = notice["epoch"].as_u64().unwrap();
+            notice["epoch"] = epoch.map_or(json!("no epoch"), |back| json!(joined - back));
+            take(&w, &frames[0]);
+            assert_eq!(take(&w, &notice), 1, "{what}");
+            let expected = if lost == "handshake" { (0, 1) } else { (1, 0) };
+            assert_eq!(told(&w, &ann.group_id()), expected, "{what}");
+        }
+    }
+}
+
+/// While it can't be read whether the group was rejoined, a notice isn't acked,
+/// nor taken for a new one.
+#[tokio::test]
+async fn a_notice_waits_while_the_rejoin_cant_be_read() {
+    let w = world();
+    let mut ann = inviter(&w, "ann");
+    let (_, frames) = on_the_way_back(&w, &mut ann, "removed");
+    take(&w, &frames[0]);
+    let mut old = notice(&frames[1]["env"], "handshake");
+    old["epoch"] = json!(old["epoch"].as_u64().unwrap() - 1);
+    let sql = |sql: &str| w.node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    sql("ALTER TABLE kv RENAME TO kv_away");
+    let failed = crate::receive::dispatch_frame(&*w.node, &old).await;
+    assert!(failed.is_err());
+    sql("ALTER TABLE kv_away RENAME TO kv");
+    assert_eq!(told(&w, &ann.group_id()), (0, 0));
+    assert_eq!(take(&w, &old), 1);
+    assert_eq!(told(&w, &ann.group_id()), (0, 0));
+}
+
 /// While a rejoin is pending, a lost commit still puts the group out of sync at
 /// once. When no join can come any more, the notices are handled as those that
 /// come without one.

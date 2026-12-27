@@ -1186,6 +1186,10 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         Box::pin(async move { marked })
     }
 
+    fn marker_from_before(&self, group_id: &str, frame: &Value) -> Result<bool, Failure> {
+        Node::marker_from_before(self, group_id, frame)
+    }
+
     /// Held as `Node::marker_waits` says. One without an id of a message, or
     /// for a name that is no group's, is none of an honest relay's.
     fn holds_marker(&self, group_id: &str, frame: &Value) -> Result<bool, Failure> {

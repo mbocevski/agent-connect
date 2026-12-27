@@ -539,6 +539,166 @@ fn small_queues() -> Limits {
     }
 }
 
+/// Queues of 5 kB in either part and no handshake reserve, so a commit of 1 kB
+/// is dropped as a message is.
+fn no_reserve() -> Limits {
+    Limits {
+        queue_max_bytes: 5_000,
+        handshake_reserve_bytes: 0,
+        ..small_queues()
+    }
+}
+
+/// `adder` commits in [`GID`], 1 kB, with the hints `remove` and `add`; whether
+/// `victim` got a notice for it.
+async fn commits(
+    s: &SqliteStore,
+    (adder, victim): (&str, &str),
+    epoch: u64,
+    (remove, add): (&[String], &[String]),
+    limits: &Limits,
+) -> bool {
+    let mut send = Send::new(Kind::Commit, GID, adder, epoch);
+    send.remove = remove.to_vec();
+    send.add = add.to_vec();
+    let id = format!("commit-{epoch}");
+    let sent = send.go(s, &msg(adder, &id, 1000), limits, NOW).await;
+    // The adder's own copy, so that its queue stays empty.
+    s.ack(adder, &id).await.unwrap();
+    match sent {
+        GroupOutcome::Delivered { overflowed, .. } => overflowed.contains(&victim.to_owned()),
+        o => panic!("{o:?}"),
+    }
+}
+
+/// The epochs and kinds of the notices queued for `mailbox`, in their order.
+async fn notices_of(s: &SqliteStore, mailbox: &str) -> Vec<(u64, String)> {
+    let markers = markers_of(s, mailbox).await;
+    let markers = markers.iter().map(|m| {
+        let m: serde_json::Value = serde_json::from_str(m).unwrap();
+        let lost = m["lost"].as_str().unwrap().to_owned();
+        (m["epoch"].as_u64().unwrap(), lost)
+    });
+    markers.collect()
+}
+
+/// A mailbox that a commit adds again has a membership of its own: what it
+/// loses after that commit gets a notice, although an episode from before is
+/// still open, whether it left by an earlier commit or by the same.
+#[tokio::test]
+async fn an_added_mailbox_gets_a_notice_of_its_own_membership() {
+    for at_once in [true, false] {
+        let d = db().await;
+        let s = &d.store;
+        let limits = no_reserve();
+        let (adder, victim) = (mb(1), mb(2));
+        let both = (adder.as_str(), victim.as_str());
+        let who = std::slice::from_ref(&victim);
+        overflow(s, GID, &adder, &victim, &limits).await;
+        let mut epoch = notices_of(s, &victim).await[0].0;
+        if at_once {
+            commits(s, both, epoch, (who, who), &limits).await;
+        } else {
+            commits(s, both, epoch, (who, &[]), &limits).await;
+            epoch += 1;
+            commits(s, both, epoch, (&[], who), &limits).await;
+        }
+        epoch += 1;
+        let marked = commits(s, both, epoch, (&[], &[]), &limits).await;
+        assert!(marked, "at once: {at_once}");
+        let notices = notices_of(s, &victim).await;
+        let last = notices.last().unwrap();
+        assert_eq!(*last, (epoch, "handshake".to_owned()), "{notices:?}");
+        // The next one lost is of the same episode.
+        assert!(!commits(s, both, epoch + 1, (&[], &[]), &limits).await);
+        assert_counters(&inspect(&d.path).await).await;
+    }
+}
+
+/// The same with an episode in the part for the groups the mailbox has sent in:
+/// after it is added again its traffic counts there only once it sends.
+#[tokio::test]
+async fn an_added_mailbox_gets_a_notice_in_either_part() {
+    let d = db().await;
+    let s = &d.store;
+    let limits = no_reserve();
+    let (adder, victim) = (mb(1), mb(2));
+    let both = (adder.as_str(), victim.as_str());
+    let who = std::slice::from_ref(&victim);
+    let mut epoch = group(s, GID, &adder, who).await;
+    let says = async |epoch: u64, id: &str| {
+        let said = Send::new(Kind::Application, GID, &victim, epoch);
+        let said = said.go(s, &msg(&victim, id, 10), &limits, NOW).await;
+        assert!(delivered(&said), "{said:?}");
+    };
+    says(epoch, "one").await;
+    let send = Send::new(Kind::Application, GID, &adder, epoch);
+    for i in 0..5 {
+        let message = msg(&adder, &format!("m-{i}"), 1000);
+        assert!(delivered(&send.go(s, &message, &limits, NOW).await));
+    }
+    let before = notices_of(s, &victim).await;
+    assert_eq!(before, [(epoch, "application".to_owned())]);
+    commits(s, both, epoch, (who, who), &limits).await;
+    epoch += 1;
+    says(epoch, "two").await;
+    assert!(commits(s, both, epoch, (&[], &[]), &limits).await);
+    let notices = notices_of(s, &victim).await;
+    let last = notices.last().unwrap();
+    assert_eq!(*last, (epoch, "handshake".to_owned()), "{notices:?}");
+    assert_counters(&inspect(&d.path).await).await;
+}
+
+/// An `add` hint for a member that stays one ends no episode.
+#[tokio::test]
+async fn adding_a_member_that_stays_ends_no_episode() {
+    let d = db().await;
+    let s = &d.store;
+    let limits = no_reserve();
+    let (adder, victim) = (mb(1), mb(2));
+    let both = (adder.as_str(), victim.as_str());
+    let who = std::slice::from_ref(&victim);
+    overflow(s, GID, &adder, &victim, &limits).await;
+    let epoch = notices_of(s, &victim).await[0].0;
+    // The first lost commit tells more than the lost messages did.
+    assert!(commits(s, both, epoch, (&[], who), &limits).await);
+    for epoch in epoch + 1..epoch + 4 {
+        assert!(!commits(s, both, epoch, (&[], who), &limits).await);
+    }
+    assert_eq!(notices_of(s, &victim).await.len(), 2);
+}
+
+/// Adding a mailbox over and over queues no more notices of the group than the
+/// limit and the one episode then open: the space that all groups share for
+/// them stays, and another group's loss is still told.
+#[tokio::test]
+async fn adding_a_mailbox_again_and_again_leaves_room_for_other_notices() {
+    let d = db().await;
+    let s = &d.store;
+    let limits = no_reserve();
+    let (adder, victim) = (mb(1), mb(2));
+    let both = (adder.as_str(), victim.as_str());
+    let who = std::slice::from_ref(&victim);
+    overflow(s, GID, &adder, &victim, &limits).await;
+    let first = notices_of(s, &victim).await[0].0;
+    for epoch in first..first + 300 {
+        commits(s, both, epoch, (who, who), &limits).await;
+    }
+    let notices = notices_of(s, &victim).await.len();
+    assert!((16..=17).contains(&notices), "{notices}");
+    overflow(s, OTHER, &mb(3), &victim, &limits).await;
+    assert_counters(&inspect(&d.path).await).await;
+    // Once they are acked, a new membership gets a notice of its own again.
+    for m in s.pending(&victim, 0, 10_000, u64::MAX, NOW).await.unwrap() {
+        if m.marker {
+            s.ack(&victim, &m.msg_id).await.unwrap();
+        }
+    }
+    let epoch = first + 300;
+    commits(s, both, epoch, (who, who), &limits).await;
+    assert!(commits(s, both, epoch + 1, (&[], &[]), &limits).await);
+}
+
 /// T-43: an overflow episode's row goes with its group (the idle sweep here,
 /// and `group.delete` the same way); another group's stays.
 #[tokio::test]

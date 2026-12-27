@@ -721,6 +721,16 @@ pub trait Dispatching: Sync {
     /// The store's: the marker is retried.
     fn holds_marker(&self, group_id: &str, frame: &Value) -> Result<bool, Failure>;
 
+    /// Whether the `queue_overflow` marker `frame` is of a loss from before this
+    /// instance's rejoin of the group, which the new membership doesn't miss
+    /// (SPEC §8.3). A loss of application messages is told then, unless one from
+    /// before the rejoin was.
+    ///
+    /// # Errors
+    ///
+    /// The store's: the marker is retried.
+    fn marker_from_before(&self, group_id: &str, frame: &Value) -> Result<bool, Failure>;
+
     /// Ack the relay's copy.
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()>;
 }
@@ -732,7 +742,8 @@ pub trait Dispatching: Sync {
 /// mismatch woken), a queue overflow
 /// (SPEC §8.3: application messages lost raise `application_gap` once per
 /// group and epoch, anything else puts the group out of sync; acked either
-/// way, unless it waits for a Welcome, [`Dispatching::holds_marker`]), and
+/// way, unless it waits for a Welcome, [`Dispatching::holds_marker`]; one from
+/// before a rejoin only acked, [`Dispatching::marker_from_before`]), and
 /// anything else ignored.
 ///
 /// # Errors
@@ -760,6 +771,10 @@ pub async fn dispatch_frame<D: Dispatching + ?Sized>(d: &D, frame: &Value) -> Re
         }
         Some("queue_overflow") => {
             let group_id = text(frame, "group_id").unwrap_or_default();
+            if d.marker_from_before(group_id, frame)? {
+                d.ack(&py_str(frame.get("msg_id"))).await;
+                return Ok(());
+            }
             let epoch = d.group_epoch(group_id);
             let application = lost_application(frame);
             if epoch.is_some() && !application {

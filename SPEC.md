@@ -2095,6 +2095,14 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   a new one. Markers are exempt from the caps up to a reserve of 256 KiB
   per part (about 1,700 markers); a drop past that reserve goes
   unmarked. The marker is removed by `ack` of its `msg_id`.
+  A commit that adds a mailbox starts a new membership, whose losses an
+  episode from before must not hide. So the relay MUST also end the group's
+  episodes for the mailbox, in every part and in the same transaction, after
+  the commit's own fan-out. It does so only if the mailbox was no member or
+  the same commit removes it (an `add` hint for a member that stays ends
+  nothing), and only in a part that holds fewer than 16 undelivered markers of
+  the group for that mailbox: otherwise adding it over and over could use up
+  the reserve.
 
 - **Handshake reserve** (ADR-013): a relay MUST keep, per mailbox, a
   reserve of 16 MiB that only handshake messages (`commit` and `proposal`
@@ -2121,6 +2129,16 @@ The relay keeps, per group: `{current_epoch, members: set(mailbox_id)}`.
   per-sender forward distance (1000 generations in an epoch), which the
   §3.1 Update cadence keeps a group under; a sender that ignores the
   cadence can push its own later messages past it, and those fail.
+
+- A marker can come after the member rejoined the group, though it is about a
+  loss from before: it wasn't acked then. The rejoined member misses nothing
+  of that. So a member MUST only ack a marker with `lost: "handshake"`, or
+  without `lost`, whose `epoch` is before the one it rejoined in. For
+  `lost: "application"` that holds for an `epoch` before the one that precedes
+  the rejoin's, whose messages the relay still accepts, except that it SHOULD
+  tell its human once per rejoin that messages from before it are lost. A
+  marker whose `epoch` is missing or invalid counts as new, and if the member
+  can't read which epoch it rejoined in, it MUST NOT ack the marker yet.
 
 - A member that receives a marker with `lost: "handshake"`, or without
   `lost`, has missed handshake messages and MUST NOT assume it is in sync:

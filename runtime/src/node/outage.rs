@@ -1883,15 +1883,43 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // One that can't be looked up may be lost, so it is told of.
         let lost = !matches!(recorded, Ok(Some(_)));
         if lost && !told && text(env, "kind") == Some("application") {
-            // The rejoin's own: a message told of after an earlier one may come
-            // again, and its event would be no new one.
-            let cause = format!("{REJOINED}/{group}/{joined}");
-            self.transact(None, |t| {
-                let data = crate::receive::gap(env);
-                t.emit(Some(group), "application_gap", Some(&cause), &data)?;
-                t.stored(|tx| rejoin_loss_told(tx, group))
-            })?;
-            self.outage.rejoins_changed();
+            self.tell_rejoin_loss(group, joined, env)?;
+        }
+        Ok(true)
+    }
+
+    /// The human is told once that messages from before the rejoin of `group` in
+    /// the epoch `joined` are lost: `lost`, an envelope or a marker, is the first.
+    fn tell_rejoin_loss(&self, group: &str, joined: u64, lost: &Value) -> Result<(), Failure> {
+        // The rejoin's own: a message told of after an earlier one may come
+        // again, and its event would be no new one.
+        let cause = format!("{REJOINED}/{group}/{joined}");
+        self.transact(None, |t| {
+            let data = crate::receive::gap(lost);
+            t.emit(Some(group), "application_gap", Some(&cause), &data)?;
+            t.stored(|tx| rejoin_loss_told(tx, group))
+        })?;
+        self.outage.rejoins_changed();
+        Ok(())
+    }
+
+    /// [`Dispatching::marker_from_before`]. The relay takes a commit or a
+    /// proposal only in the group's epoch, but a message also in the one before:
+    /// a marker that names that epoch may be of a loss after the rejoin.
+    pub(super) fn marker_from_before(&self, group: &str, frame: &Value) -> Result<bool, Failure> {
+        let Some(epoch) = frame.get("epoch").and_then(Value::as_u64) else {
+            return Ok(false);
+        };
+        let kept: Option<String> = self.tx(|tx| kv::get(tx, &rejoined_key(group)))?;
+        let Some((joined, told)) = kept.as_deref().and_then(rejoin_of) else {
+            return Ok(false);
+        };
+        let application = crate::receive::lost_application(frame);
+        if epoch >= joined.saturating_sub(u64::from(application)) {
+            return Ok(false);
+        }
+        if application && !told {
+            self.tell_rejoin_loss(group, joined, frame)?;
         }
         Ok(true)
     }

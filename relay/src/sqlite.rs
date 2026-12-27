@@ -200,6 +200,11 @@ fn share(cap: u64) -> u64 {
 /// markers, one per group that lost messages.
 const MARKER_RESERVE: u64 = 256 * 1024;
 
+/// While fewer undelivered markers of a group are in a part of a mailbox's
+/// queue, adding the mailbox ends its episode there. So a member that adds and
+/// removes a mailbox over and over can't use up [`MARKER_RESERVE`].
+const MARKERS_PER_GROUP: i64 = 16;
+
 /// Members of a group, each with whether it has sent in the group.
 async fn members_of(
     tx: &mut SqliteConnection,
@@ -1107,8 +1112,26 @@ async fn apply_commit(
             .bind(due_until)
             .execute(&mut *tx)
             .await?;
+            end_episodes(tx, send.group_id, m).await?;
         }
     }
+    Ok(())
+}
+
+/// `mailbox` starts a new membership of the group: what it loses from here on
+/// gets a marker of its own, although an episode from before is still open in
+/// either part of its queue (SPEC §8.3). Not where [`MARKERS_PER_GROUP`] wait.
+async fn end_episodes(tx: &mut SqliteConnection, group_id: &str, mailbox: &str) -> StoreResult<()> {
+    sqlx::query(
+        "DELETE FROM overflow WHERE mailbox = ? AND group_id = ? AND ? > \
+         (SELECT COUNT(*) FROM messages m WHERE m.group_id = overflow.group_id \
+          AND m.mailbox = overflow.mailbox AND m.bucket = overflow.bucket AND m.marker = 1)",
+    )
+    .bind(mailbox)
+    .bind(group_id)
+    .bind(MARKERS_PER_GROUP)
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
