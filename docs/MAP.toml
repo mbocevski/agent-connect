@@ -178,6 +178,7 @@ code = [
     "runtime/src/forkwatch.rs",
     "runtime/src/groups.rs",
     "runtime/src/node/mismatch_leave.rs",
+    "runtime/src/node/noted.rs",
     "runtime/src/sas.rs",
     "runtime/src/silent.rs",
     "runtime/src/succession.rs",

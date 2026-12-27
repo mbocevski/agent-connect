@@ -125,6 +125,7 @@ mod leftover_tests;
 mod listing;
 mod mismatch;
 mod mismatch_leave;
+mod noted;
 mod notify;
 #[cfg(feature = "native")]
 mod open;

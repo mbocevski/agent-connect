@@ -200,7 +200,8 @@ impl<T: Transport + 'static, M: Timer + 'static> ConnectionsHost for ApiHost<'_,
         intent: &Json,
     ) -> Result<(), StorageError> {
         let payload = Json::Object(vec![("intent".into(), intent.clone())]);
-        outbox::enqueue(tx, "commit", Some(group_id), &payload, self.t.now_secs())?;
+        let (databases, now) = (self.t.databases(), self.t.now_secs());
+        crate::node::noted::enqueue_commit(databases, tx, group_id, &payload, now)?;
         self.t.wake_outbox();
         Ok(())
     }

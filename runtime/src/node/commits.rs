@@ -200,6 +200,19 @@ impl<'n, T: Transport + 'static, M: Timer + 'static> Committer<'n, T, M> {
         self.node.outbox_stored(f)
     }
 
+    /// Queues the removal that undoes a join.
+    fn queue_undo(
+        &self,
+        tx: &mut dyn Tx,
+        group_id: &str,
+        payload: &Json,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let databases = self.node.databases();
+        let databases = databases.ok_or_else(|| StorageError::Backend("stopped".into()))?;
+        super::noted::enqueue_commit(&databases, tx, group_id, payload, now)
+    }
+
     /// Run `f` on the group in the core, under the client lock alone.
     fn core<R>(
         &self,
@@ -937,7 +950,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                 return Ok(false);
             }
             let payload = removal(identity, instance);
-            outbox::enqueue(tx, "commit", Some(&group.group_id), &payload, now)?;
+            self.queue_undo(tx, &group.group_id, &payload, now)?;
             Ok(true)
         })?;
         if instance.is_none_or(str::is_empty) {
@@ -969,7 +982,7 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
             fail_add(tx, &approval.request_id)?;
             if let Some(instance) = instance {
                 let payload = removal(&approval.identity, instance);
-                outbox::enqueue(tx, "commit", Some(&group.group_id), &payload, now)?;
+                self.queue_undo(tx, &group.group_id, &payload, now)?;
             }
             Ok(())
         })?;
