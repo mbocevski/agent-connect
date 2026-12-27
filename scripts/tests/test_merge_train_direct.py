@@ -102,6 +102,11 @@ elif tool == "just":
     recipe, n = args
     pr = state[n]
     log(f"just {recipe} {n} {os.path.realpath(os.getcwd())}")
+    cleaned = f"{os.path.realpath(os.getcwd())}:{os.environ.get('CARGO_TARGET_DIR')}"
+    if recipe == "update-branch" and os.environ.get("AC_TARGET_CLEANED") != cleaned:
+        # The hook would build in a directory of this worktree's own, and the
+        # train would compile the workspace from nothing for every PR.
+        sys.exit("update-branch: the hook wasn't told the directory is cleaned")
     if recipe == "update-branch":
         if own is None or os.path.realpath(where) != os.path.realpath(os.getcwd()):
             # Plain `just update-branch` here is the branch's own copy of the
@@ -1327,7 +1332,7 @@ def test_the_workspace_is_cleaned_in_a_shared_target_before_each_rebase_and_only
     assert kinds == ["merge", "clean", "update-branch", "merge", "clean", "update-branch", "merge"]
     for call in _cleans(train):
         assert call.startswith("cargo clean -p alpha -p beta ")
-        assert call.endswith(f"target={shared}")
+        assert re.search(rf"target={re.escape(str(shared))}/train-\d+$", call), call
 
 
 def test_in_a_temporary_worktree_the_default_shared_target_is_cleaned(train: Train) -> None:

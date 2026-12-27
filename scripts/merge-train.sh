@@ -227,6 +227,22 @@ behind_by() { gh api "repos/{owner}/{repo}/compare/$base...$head" --jq .behind_b
 # checkout, which has to stay clean). What a train that was killed left behind
 # is removed only when it carries the mark; a branch or a directory of that name
 # that doesn't is someone's, and stops the train.
+# Where the train builds: a directory of its own, inside the one CARGO_TARGET_DIR
+# names if it does, so that cleaning it takes nothing from what checkouts keep in
+# theirs there (scripts/hooks/fast-tests.sh).
+train_target() {
+    local named="${CARGO_TARGET_DIR:-}" name
+    if [[ -z "$named" ]]; then
+        "$here/target-dir.sh" "$root" train
+        return
+    fi
+    name="$("$here/target-dir.sh" --name "$root" train)" || return 1
+    [[ "$named" == /* ]] || named="$root/$named"
+    named="${named%/}"
+    [[ "${named##*/}" == "$name" ]] || named="$named/$name"
+    printf '%s\n' "$named"
+}
+
 # The cargo target directory the train's worktrees go under: CARGO_TARGET_DIR if
 # it is set (a relative one is relative to the checkout the train runs in, as
 # cargo's is), else the checkout's own target/.
@@ -285,9 +301,12 @@ update_branch() {
     if ! (
         cd "$checkout"
         # shellcheck disable=SC2030  # meant for this subshell alone
-        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$("$here/target-dir.sh" "$root" train)}" || exit 1
+        CARGO_TARGET_DIR="$(train_target)" || exit 1
         [[ -n "$CARGO_TARGET_DIR" ]] || exit 1
         export CARGO_TARGET_DIR
+        # The hook builds in this directory itself: it is cleaned just below.
+        AC_TARGET_CLEANED="$(pwd -P):$CARGO_TARGET_DIR" || exit 1
+        export AC_TARGET_CLEANED
         # A target shared between checkouts keeps what other (maybe removed)
         # checkouts built there, and the push's tests would run it: forget the
         # workspace's own artifacts first (see the script).
@@ -873,7 +892,7 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
     # As for a rebase: the push's tests never run a binary another checkout
     # built in a shared target. (Chained: errexit is off inside this `if`.)
     # shellcheck disable=SC2031  # the caller's value, not the rebase subshell's
-    target="${CARGO_TARGET_DIR:-$("$here/target-dir.sh" "$root" train)}"
+    target="$(train_target)"
     [[ -n "$target" ]] || stop_batch "there is no safe build directory under /tmp (see above); set CARGO_TARGET_DIR"
     status=0
     (
@@ -884,6 +903,9 @@ Train-Head: $pin" >"$log" 2>&1 </dev/null; then
         # an hour with one open was lost after its tests passed. The hook then
         # skips the tier for exactly this commit (scripts/test-before-push.sh).
         # Its build waits for no other push's: a build lock of its own.
+        # The hook builds in the train's directory itself, which was just cleaned.
+        AC_TARGET_CLEANED="$(pwd -P):$target" || exit 1
+        export AC_TARGET_CLEANED
         CARGO_TARGET_DIR="$target" AC_BUILD_LOCK="${AC_SUITE_LOCK:-/tmp/ac-suite.lock}.build-train" \
             "$here/test-before-push.sh" "$remote" "$name" || exit 3
         # shellcheck source=scripts/ssh-keepalive.sh

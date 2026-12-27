@@ -90,32 +90,41 @@ run_tests() {
         export CARGO_TARGET_DIR
         echo "fast-tests: CARGO_TARGET_DIR is not set: building in $CARGO_TARGET_DIR (set it to build elsewhere)"
     fi
-    # Two checkouts building into one target directory share the artifacts of
-    # the workspace's packages, core-py's extension among them: the Python tests
-    # of one import the other's binding, and pass or fail for the wrong code.
-    # The directory records the checkout that last built in it; another one is
-    # warned (refused under AC_STRICT_TARGET). Cleaning the workspace's artifacts
-    # (scripts/clean-workspace-artifacts.sh) removes the record: one directory
-    # may serve several worktrees when it is cleaned each time it changes
-    # worktree, as the merge train does.
+    # Two checkouts that build into one directory run each other's binaries, and
+    # pass or fail for the wrong code: cargo judges the workspace's packages by
+    # file times and names them without the checkout's path. So unless the
+    # directory is this checkout's own already, by its name once links are
+    # followed, the build goes into one of that name inside it: also inside the
+    # checkout, whose target/ others may be told to build in. The exception is
+    # the merge train's, which removes the workspace's artifacts first and names
+    # this checkout and that directory in AC_TARGET_CLEANED. A build directory
+    # named apart from the target directory is shared the same way: not used.
+    unset CARGO_BUILD_BUILD_DIR
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-        checkout="$(cd "$root" && pwd -P)"
-        record="$CARGO_TARGET_DIR/ac-built-from"
-        built_from=""
-        [[ ! -f "$record" ]] || built_from="$(head -n 1 "$record" 2>/dev/null)"
-        if [[ -n "$built_from" && "$built_from" != "$checkout" ]]; then
-            echo "fast-tests: WARNING: $CARGO_TARGET_DIR was last built from $built_from, not from $checkout." \
-                "The Python tests may import that checkout's core-py binding, and pass or fail for its code." \
-                "Before building in a different worktree, run" \
-                "CARGO_TARGET_DIR=$CARGO_TARGET_DIR scripts/clean-workspace-artifacts.sh $checkout" \
-                "(or leave CARGO_TARGET_DIR unset, for a directory of this checkout's own)."
-            if [[ -n "${AC_STRICT_TARGET:-}" ]]; then
-                echo "fast-tests: AC_STRICT_TARGET is set: not running the tests"
-                exit 1
+        local own at here_now made
+        own="$("$root/scripts/target-dir.sh" --name "$root")" || exit 1
+        here_now="$(cd "$root" && pwd -P)" || exit 1
+        if [[ "${AC_TARGET_CLEANED:-}" != "$here_now:$CARGO_TARGET_DIR" ]]; then
+            at="${CARGO_TARGET_DIR%/}"
+            [[ "$at" == /* ]] || at="$root/$at"
+            made="$(cd "$at" 2>/dev/null && pwd -P)" || made="$at"
+            if [[ "${made##*/}" != "$own" ]]; then
+                at="$at/$own"
+                echo "fast-tests: building in $at, this checkout's own in the directory named"
             fi
-        fi
-        if mkdir -p "$CARGO_TARGET_DIR" 2>/dev/null; then
-            printf '%s\n' "$checkout" >"$record" 2>/dev/null || true
+            export CARGO_TARGET_DIR="$at"
+            if mkdir -p "$at" 2>/dev/null && made="$(cd "$at" && pwd -P)"; then
+                if [[ "${made##*/}" != "$own" ]]; then
+                    echo "fast-tests: refused: $at is a link to $made, where other checkouts may build"
+                    exit 1
+                fi
+                # Remembered in the worktree's git directory, so that
+                # `just clean-merged` can remove it with the worktree.
+                local list
+                if list="$(git rev-parse --absolute-git-dir 2>/dev/null)/ac-target-dirs"; then
+                    grep -qxF -- "$made" "$list" 2>/dev/null || { printf '%s\n' "$made" >>"$list"; } 2>/dev/null || true
+                fi
+            fi
         fi
     fi
     echo "fast-tests: running the fast tier: $1"

@@ -91,7 +91,7 @@ class Pushed:
             for k, v in os.environ.items()
             if not k.startswith(("GIT_", "PRE_COMMIT_"))
             # The outer run's own, when these tests run inside the hook.
-            and k not in ("CARGO_TARGET_DIR", "AC_BUILD_LOCK", "AC_STRICT_TARGET")
+            and k not in ("CARGO_TARGET_DIR", "AC_BUILD_LOCK", "AC_TARGET_CLEANED")
         }
         full |= {
             "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
@@ -249,87 +249,178 @@ def test_a_build_root_that_is_not_safe_stops_the_push_before_any_build(pushed: P
 # -- one checkout per target directory --------------------------------------------------
 
 
-def _record(directory: Path) -> Path:
-    return directory / "ac-built-from"
+def _built_in(pushed: Pushed) -> str:
+    return (pushed.tmp / "just.log.target").read_text(encoding="utf-8").strip()
 
 
-def test_a_target_directory_that_has_no_record_gets_one_naming_this_checkout(
-    pushed: Pushed,
-) -> None:
-    target = pushed.tmp / "shared-target"
-    result = pushed.hook(CARGO_TARGET_DIR=str(target))
+def _own_name() -> str:
+    return subprocess.run(
+        ["bash", str(REPO / "scripts" / "target-dir.sh"), "--name", str(REPO)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_a_named_target_directory_gets_one_for_this_checkout_inside(pushed: Pushed) -> None:
+    named = pushed.tmp / "shared-target"
+    result = pushed.hook(CARGO_TARGET_DIR=f"{named}/")
     assert pushed.tested(), result.stdout
-    assert "WARNING" not in result.stdout
-    assert _record(target).read_text(encoding="utf-8").strip() == str(REPO.resolve())
-
-
-def test_a_target_directory_built_from_this_checkout_is_not_warned_about(
-    pushed: Pushed,
-) -> None:
-    target = pushed.tmp / "shared-target"
-    target.mkdir()
-    _record(target).write_text(f"{REPO.resolve()}\n", encoding="utf-8")
-    result = pushed.hook(CARGO_TARGET_DIR=str(target))
-    assert pushed.tested(), result.stdout
-    assert "WARNING" not in result.stdout
-
-
-def test_a_target_directory_last_built_from_another_checkout_is_warned_about_and_used(
-    pushed: Pushed,
-) -> None:
-    """Warned, not refused: the tests still run, and the record names this checkout from now on."""
-    target = pushed.tmp / "shared-target"
-    target.mkdir()
-    _record(target).write_text("/home/someone/other-worktree\n", encoding="utf-8")
-    result = pushed.hook(CARGO_TARGET_DIR=str(target))
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert pushed.tested()
-    assert "WARNING" in result.stdout
-    assert "/home/someone/other-worktree" in result.stdout
-    assert "scripts/clean-workspace-artifacts.sh" in result.stdout
-    assert f"CARGO_TARGET_DIR={target}" in result.stdout
-    assert _record(target).read_text(encoding="utf-8").strip() == str(REPO.resolve())
-
-
-def test_under_ac_strict_target_another_checkouts_directory_is_refused_and_nothing_runs(
-    pushed: Pushed,
-) -> None:
-    target = pushed.tmp / "shared-target"
-    target.mkdir()
-    _record(target).write_text("/home/someone/other-worktree\n", encoding="utf-8")
-    result = pushed.hook(CARGO_TARGET_DIR=str(target), AC_STRICT_TARGET="1")
-    assert result.returncode == 1
-    assert "AC_STRICT_TARGET is set: not running the tests" in result.stdout
-    assert not (pushed.tmp / "just.log").exists(), "the tests did not start"
-    assert _record(target).read_text(encoding="utf-8").strip() == "/home/someone/other-worktree"
-
-
-def test_ac_strict_target_does_not_refuse_a_directory_built_from_this_checkout(
-    pushed: Pushed,
-) -> None:
-    target = pushed.tmp / "shared-target"
-    target.mkdir()
-    _record(target).write_text(f"{REPO.resolve()}\n", encoding="utf-8")
-    result = pushed.hook(CARGO_TARGET_DIR=str(target), AC_STRICT_TARGET="1")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert pushed.tested()
-
-
-def test_the_default_directory_of_a_checkout_is_never_warned_about(pushed: Pushed) -> None:
-    """Unset, the directory is the checkout's own: a record there names it."""
-    result = pushed.hook(CARGO_TARGET_DIR="<unset>", AC_TARGET_PARENT=str(pushed.tmp))
-    assert pushed.tested(), result.stdout
-    assert "WARNING" not in result.stdout
-    (record,) = pushed.tmp.glob("ac-target-*/*/ac-built-from")
-    assert record.read_text(encoding="utf-8").strip() == str(REPO.resolve())
-
-
-def test_a_named_target_directory_is_left_alone(pushed: Pushed) -> None:
-    named = str(pushed.tmp / "my-target")
-    result = pushed.hook(CARGO_TARGET_DIR=named)
-    assert pushed.tested(), result.stdout
-    assert (pushed.tmp / "just.log.target").read_text(encoding="utf-8").strip() == named
+    assert _built_in(pushed) == f"{named}/{_own_name()}"
     assert "CARGO_TARGET_DIR is not set" not in result.stdout
+
+
+def test_a_directory_that_is_this_checkouts_own_already_is_built_in_as_it_is(
+    pushed: Pushed,
+) -> None:
+    named = str(pushed.tmp / _own_name())
+    assert pushed.hook(CARGO_TARGET_DIR=named).returncode == 0
+    assert _built_in(pushed) == named
+
+
+def _hook_in(checkout: Path, **env: str) -> tuple[subprocess.CompletedProcess[str], str]:
+    """The hook of a checkout of its own, so that a directory named inside or beside
+    it is made there and not in this one. Returns the run and where the tests built."""
+    tools = checkout.parent / "tools"
+    tools.mkdir(exist_ok=True)
+    built = tools / "built-in"
+    built.unlink(missing_ok=True)
+    just = tools / "just"
+    just.write_text(f'#!/bin/sh\nprintf %s "$CARGO_TARGET_DIR" >"{built}"\n', encoding="utf-8")
+    just.chmod(0o755)
+    base = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("GIT_", "PRE_COMMIT_")) and k != "AC_TARGET_CLEANED"
+    }
+    base |= {
+        "PATH": f"{tools}{os.pathsep}{base['PATH']}",
+        "AC_SUITE_LOCK": str(tools / "suite.lock"),
+    }
+    done = subprocess.run(
+        ["bash", str(checkout / "scripts" / "hooks" / "fast-tests.sh")],
+        cwd=checkout,
+        env=base | env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done, built.read_text(encoding="utf-8") if built.exists() else ""
+
+
+def _name_in(checkout: Path) -> str:
+    return subprocess.run(
+        [str(checkout / "scripts" / "target-dir.sh"), "--name", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("named", ["target", "../beside"])
+def test_a_relative_directory_gets_one_for_this_checkout_inside(tmp_path: Path, named: str) -> None:
+    """Also inside the checkout: others may be told to build in its target/."""
+    checkout = tmp_path / "co"
+    _toy_checkout(checkout, "A")
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=named)
+    assert result.returncode == 0, result.stdout
+    assert built == f"{checkout}/{named}/{_name_in(checkout)}"
+
+
+def test_a_link_with_this_checkouts_name_to_a_shared_directory_is_not_built_in_as_it_is(
+    tmp_path: Path,
+) -> None:
+    checkout, shared = tmp_path / "co", tmp_path / "shared"
+    _toy_checkout(checkout, "A")
+    shared.mkdir()
+    link = tmp_path / _name_in(checkout)
+    link.symlink_to(shared)
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=str(link))
+    assert result.returncode == 0, result.stdout
+    assert built == f"{link}/{_name_in(checkout)}"
+
+
+def test_this_checkouts_directory_inside_the_named_one_may_not_be_a_link_elsewhere(
+    tmp_path: Path,
+) -> None:
+    checkout, shared, named = (tmp_path / n for n in ("co", "shared", "named"))
+    _toy_checkout(checkout, "A")
+    shared.mkdir()
+    named.mkdir()
+    (named / _name_in(checkout)).symlink_to(shared)
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=str(named))
+    assert result.returncode != 0
+    assert "fast-tests: refused:" in result.stdout
+    assert built == ""
+
+
+@pytest.mark.parametrize("cleaned", ["matching", "1", "another checkout"])
+def test_only_the_train_naming_this_checkout_and_directory_builds_in_it_as_it_is(
+    tmp_path: Path, cleaned: str
+) -> None:
+    """A value left in someone's environment matches nothing else."""
+    checkout, named = tmp_path / "co", tmp_path / "train"
+    _toy_checkout(checkout, "A")
+    value = {
+        "matching": f"{checkout.resolve()}:{named}",
+        "1": "1",
+        "another checkout": f"{tmp_path / 'other'}:{named}",
+    }[cleaned]
+    result, built = _hook_in(checkout, CARGO_TARGET_DIR=str(named), AC_TARGET_CLEANED=value)
+    assert result.returncode == 0, result.stdout
+    assert built == (str(named) if cleaned == "matching" else f"{named}/{_name_in(checkout)}")
+
+
+def _toy_checkout(at: Path, says: str) -> None:
+    """A one-crate workspace with the hook's scripts, whose test passes if it says "A"."""
+    (at / "src").mkdir(parents=True)
+    (at / "Cargo.toml").write_text(
+        '[package]\nname = "toy"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n',
+        encoding="utf-8",
+    )
+    (at / "src" / "lib.rs").write_text(
+        f'#[test]\nfn says_a() {{ assert_eq!("{says}", "A") }}\n', encoding="utf-8"
+    )
+    (at / "scripts" / "hooks").mkdir(parents=True)
+    for name in ("hooks/fast-tests.sh", "suite-lock.sh", "target-dir.sh"):
+        shutil.copy2(HOOK.parents[1] / name, at / "scripts" / name)
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
+@pytest.mark.timeout(90)
+def test_a_checkout_tests_its_own_code_after_another_built_in_the_same_directory(
+    tmp_path: Path,
+) -> None:
+    """Both checkouts are written before either is built, so cargo takes the second for
+    built. The first is built by hand in the directory named, as a developer would."""
+    a, b, shared, tools = (tmp_path / n for n in ("a", "b", "shared", "bin"))
+    _toy_checkout(a, "A")
+    _toy_checkout(b, "B")
+    tools.mkdir()
+    just = tools / "just"
+    just.write_text('#!/bin/sh\n[ "$1" = test ] || exit 0\nexec cargo test --offline -q\n')
+    just.chmod(0o755)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("GIT_", "PRE_COMMIT_")) and k != "AC_TARGET_CLEANED"
+    }
+    env |= {
+        "PATH": f"{tools}{os.pathsep}{env['PATH']}",
+        "CARGO_TARGET_DIR": str(shared),
+        "AC_SUITE_LOCK": str(tmp_path / "suite.lock"),
+    }
+
+    def run(checkout: Path, *command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, cwd=checkout, env=env, capture_output=True, text=True, check=False
+        )
+
+    by_hand = run(a, "cargo", "test", "--offline", "-q")
+    assert by_hand.returncode == 0, by_hand.stdout + by_hand.stderr
+    pushed_b = run(b, "bash", str(b / "scripts" / "hooks" / "fast-tests.sh"))
+    assert pushed_b.returncode != 0, pushed_b.stdout
+    assert "says_a" in pushed_b.stdout
 
 
 # -- the push that skips ---------------------------------------------------------------
@@ -898,13 +989,13 @@ def test_nothing_in_the_environment_can_ask_for_the_skip() -> None:
     )
     read = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)[:}]", code)))
     # AC_SUITE_LOCK names where a skip is noted, after the decision is made;
-    # CARGO_TARGET_DIR is where the tests build, when they run, and
-    # AC_STRICT_TARGET only makes the hook refuse more: another checkout's target directory.
+    # CARGO_TARGET_DIR is where the tests build, when they run, and AC_TARGET_CLEANED
+    # says that directory is built in as it is.
     # AC_BUILD_LOCK names the lock a build takes, and CARGO_BUILD_JOBS how wide it is.
     assert read == [
         "AC_BUILD_LOCK",
-        "AC_STRICT_TARGET",
         "AC_SUITE_LOCK",
+        "AC_TARGET_CLEANED",
         "CARGO_BUILD_JOBS",
         "CARGO_TARGET_DIR",
         "PRE_COMMIT_REMOTE_BRANCH",
@@ -1238,20 +1329,6 @@ def test_only_the_script_writes_the_marker() -> None:
     for line in HOOK.read_text(encoding="utf-8").splitlines():
         if "ac-tested-push" in line and not line.lstrip().startswith("#"):
             assert ">" not in line.split("ac-tested-push")[1], line
-
-
-def test_a_directory_cleaned_for_this_checkout_has_no_record_and_is_not_warned_about(
-    pushed: Pushed,
-) -> None:
-    """One target directory for several worktrees is fine when it is cleaned each time it
-    changes worktree: the clean removes the record, so the hook finds none."""
-    target = pushed.tmp / "shared-target"
-    target.mkdir()
-    _record(target).write_text("/home/someone/other-worktree\n", encoding="utf-8")
-    _record(target).unlink()  # what scripts/clean-workspace-artifacts.sh does
-    result = pushed.hook(CARGO_TARGET_DIR=str(target), AC_STRICT_TARGET="1")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "WARNING" not in result.stdout
 
 
 # -- the build before the suite lock ---------------------------------------------------

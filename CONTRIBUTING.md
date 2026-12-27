@@ -127,8 +127,8 @@ own, its commit hooks when each commit is re-signed and its pre-push hook when
 the branch is pushed: they are the PR's code, run as you, so run the train only
 on PRs that have been reviewed. Run
 the train as the user whose signing key is unlocked, and expect the
-`pre-push` hook's test run for each PR it rebases (with a shared cargo target,
-`CARGO_TARGET_DIR`, unset meaning a directory of the train's own under that per-user root, it first cleans the workspace's own artifacts there, so the
+`pre-push` hook's test run for each PR it rebases (it builds in a directory of its own, inside `CARGO_TARGET_DIR` when
+that is set and under that per-user root when not, and first cleans the workspace's own artifacts there, so the
 tests never run a binary that another checkout built, perhaps one that has since
 been removed: `scripts/clean-workspace-artifacts.sh`); with a queue it rebases
 and pushes nothing and needs no signing key.
@@ -252,7 +252,7 @@ a GitHub ruleset on `main` and on the release branches (`release/<version>`):
 | No direct pushes to `main` | `pre-push` hook (`scripts/hooks/no-push-main.sh`) |
 | A push carries one ref (the hook runner shows each pre-push hook only the first) | `pre-push` hook (`scripts/hooks/one-ref-push.sh`) |
 | Every commit pushed is signed (a good signature, or a good one by a key this machine doesn't trust) | `pre-push` hook (`scripts/hooks/signed-commits.sh`) |
-| Fast test tier passes | `pre-push` hook (`scripts/hooks/fast-tests.sh`: `just test`, one run at a time on a machine; not run again for a branch only rebased onto `main` with every commit unchanged; builds in `/tmp/ac-target-<your user id>/<checkout name>-<checksum of its path>` when `CARGO_TARGET_DIR` is unset (the root is made private, and refused if it is a link, not yours or writable by others), so a push doesn't fill the home directory; `just clean-merged` removes that directory with the worktree; a named `CARGO_TARGET_DIR` last built from another checkout is warned about, because the Python tests may then import that checkout's core-py binding, and refused under `AC_STRICT_TARGET`) |
+| Fast test tier passes | `pre-push` hook (`scripts/hooks/fast-tests.sh`: `just test`, one run at a time on a machine; not run again for a branch only rebased onto `main` with every commit unchanged; builds in `/tmp/ac-target-<your user id>/<checkout name>-<checksum of its path>` when `CARGO_TARGET_DIR` is unset (the root is made private, and refused if it is a link, not yours or writable by others), so a push doesn't fill the home directory; `just clean-merged` removes that directory with the worktree; in a named `CARGO_TARGET_DIR` it builds in a directory of the checkout's own inside it, `<checkout name>-<checksum of its path>`, because checkouts that share a directory run each other's binaries; `just clean-merged` doesn't remove that one) |
 | Changelog fragment added (`changelog.d/`), every fragment well formed | `pre-push` hook and the CI `quick-checks` job, `changelog` step (`scripts/check-changelog.sh`) |
 | Docs changed with mapped code | `pre-push` hook, `just docs-check` and the CI `quick-checks` job, `docs` step (`scripts/check_docs.py`) |
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |

@@ -15,6 +15,8 @@
 #
 # usage: scripts/target-dir.sh [--no-create] <checkout> [name]
 #        scripts/target-dir.sh [--no-create] --root
+#        scripts/target-dir.sh --name <checkout> [name]
+# `--name` prints only <its directory's name>-<checksum>, and looks at no root.
 # `name` replaces the directory's name in the result (the merge train, whose
 # builds are shared by checkouts that come and go, uses "train"). `--root` prints
 # the root. `--no-create` doesn't make a missing root (clean-merged.sh deletes,
@@ -27,8 +29,21 @@ if [[ "${1:-}" == --no-create ]]; then
     create=0
     shift
 fi
-usage="usage: target-dir.sh [--no-create] <checkout> [name] | --root"
+usage="usage: target-dir.sh [--no-create] <checkout> [name] | --root | --name <checkout> [name]"
 arg="${1:?$usage}"
+
+# The leaf name of a checkout's directory: the path is in it, see above.
+leaf() {
+    local path sum
+    path="$(cd "$1" && pwd -P)" || return 1
+    sum="$(printf '%s' "$path" | cksum | cut -d' ' -f1)"
+    printf '%s-%s\n' "${2:-$(basename "$path")}" "$sum"
+}
+
+if [[ "$arg" == --name ]]; then
+    leaf "${2:?$usage}" "${3:-}"
+    exit 0
+fi
 
 uid="$(id -u)"
 root="${AC_TARGET_PARENT:-/tmp}/ac-target-$uid"
@@ -58,6 +73,5 @@ if [[ "$arg" == --root ]]; then
     printf '%s\n' "$root"
     exit 0
 fi
-path="$(cd "$arg" && pwd -P)"
-sum="$(printf '%s' "$path" | cksum | cut -d' ' -f1)"
-printf '%s/%s-%s\n' "$root" "${2:-$(basename "$path")}" "$sum"
+name="$(leaf "$arg" "${2:-}")"
+printf '%s/%s\n' "$root" "$name"
