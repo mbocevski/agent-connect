@@ -1138,12 +1138,16 @@ that never stop, can't hold a message for good:
 
 - Each wait lasts at most 60 seconds. If no commit came by then, the
   message is tried again, and that counts as one of its 8 tries.
-- A conflict that a commit follows doesn't count during the first 10
-  minutes after the message's first conflict. After that, each one does.
+- During the first 10 minutes after the message's first conflict, a commit
+  that comes starts the count again. After that, each conflict counts.
 
 The last try fails the message with `send_failed`
 (`code: "attempts_exhausted"`). With a relay that never delivers a commit,
-that takes about 7 minutes. So `send_failed` can come minutes after the
+that takes about 7 minutes, and it is one limit for the group's queue: the
+messages that were queued behind the failed one are then tried once each,
+and fail too if the relay refuses them. A commit that comes gives them all
+their tries again. A message sent after the failure has a limit of its own.
+So `send_failed` can come minutes after the
 send. Don't send the message again while it is queued: the group would get it
 twice.
 
