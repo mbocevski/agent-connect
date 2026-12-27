@@ -21,12 +21,15 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64ct::{Base64, Encoding as _};
+use keyring_core::Entry;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use super::keystore::{KeyStore, KeyStoreError, check_name};
+use crate::identity::DB_KEY;
 
 /// The keyring service every entry is under (`keystore.SERVICE`).
 pub(crate) const SERVICE: &str = "agentconnect";
@@ -50,7 +53,14 @@ pub struct KeyringKeyStore {
     /// The data directory's scope: 16 hex digits.
     scope: String,
     credentials: Arc<dyn Credentials>,
+    /// Whether this keystore has read or kept its database key, so the keyring
+    /// that holds the directory's entries has one ([`Self::is_ours`]).
+    knows_ours: AtomicBool,
 }
+
+/// What a call says of a keyring that lost the directory's keys.
+const NOT_OURS: &str = "keyring: the keys of this data directory aren't in the keyring any more, \
+     though they were: it may have restarted without its data, or be another one";
 
 impl fmt::Debug for KeyringKeyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,7 +107,36 @@ impl KeyringKeyStore {
 
     /// The keystore of `scope` over `credentials`.
     pub(crate) fn with(scope: String, credentials: Arc<dyn Credentials>) -> Self {
-        Self { scope, credentials }
+        Self {
+            scope,
+            credentials,
+            knows_ours: AtomicBool::new(false),
+        }
+    }
+
+    /// Fail if the keyring that answers now isn't the one whose database key
+    /// this keystore knows. A keyring can restart without its data, or another
+    /// one take its place, while the runtime runs. It holds none of the
+    /// directory's entries, so what it says of one means nothing: neither that
+    /// an invite's secret doesn't exist, nor that one is deleted. A keystore
+    /// that has seen no database key yet, as at a first start, takes any
+    /// keyring.
+    fn is_ours(&self) -> Result<(), KeyStoreError> {
+        if self.knows_ours.load(Ordering::SeqCst)
+            && self
+                .credentials
+                .get(SERVICE, &self.user(DB_KEY)?)?
+                .is_none()
+        {
+            return Err(backend(NOT_OURS));
+        }
+        Ok(())
+    }
+
+    fn saw(&self, name: &str) {
+        if name == DB_KEY {
+            self.knows_ours.store(true, Ordering::SeqCst);
+        }
     }
 
     fn user(&self, name: &str) -> Result<String, KeyStoreError> {
@@ -110,6 +149,7 @@ impl KeyStore for KeyringKeyStore {
     fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         let user = self.user(name)?;
         let Some(password) = self.credentials.get(SERVICE, &user)? else {
+            self.is_ours()?;
             return Ok(None);
         };
         // Into a zeroizing buffer, so a password that fails part way leaves
@@ -119,13 +159,17 @@ impl KeyStore for KeyringKeyStore {
             .map_err(|_| backend("keyring: an entry isn't base64"))?
             .len();
         secret.truncate(len);
+        self.saw(name);
         Ok(Some(secret))
     }
 
     fn put(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
         let user = self.user(name)?;
+        self.is_ours()?;
         let password = Zeroizing::new(Base64::encode_string(secret));
-        self.credentials.set(SERVICE, &user, &password)
+        self.credentials.set(SERVICE, &user, &password)?;
+        self.saw(name);
+        Ok(())
     }
 
     /// A read, then a write when nothing is there: the keyring has no
@@ -142,11 +186,20 @@ impl KeyStore for KeyringKeyStore {
 
     fn delete(&self, name: &str) -> Result<bool, KeyStoreError> {
         let user = self.user(name)?;
-        self.credentials.delete(SERVICE, &user)
+        let deleted = self.credentials.delete(SERVICE, &user)?;
+        if !deleted {
+            self.is_ours()?;
+        } else if name == DB_KEY {
+            self.knows_ours.store(false, Ordering::SeqCst);
+        }
+        Ok(deleted)
     }
 }
 
-/// Whether the OS keyring can be used (`keyring_usable`): its store opened.
+/// Whether the OS keyring can be used now (`keyring_usable`): its store is
+/// open, or opens. A keystore that was opened on the keyring stays on it
+/// whatever this says later: while the keyring is away its calls fail, and
+/// they work again once it is back.
 #[must_use]
 pub fn keyring_usable() -> bool {
     store::usable()
@@ -268,19 +321,17 @@ fn deleted(deletion: keyring_core::Result<()>) -> Result<bool, KeyStoreError> {
 /// Each call runs with no Keychain prompt ([`no_prompt`]).
 impl Credentials for Native {
     fn get(&self, service: &str, user: &str) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
-        no_prompt(|| got(store::entry(service, user).and_then(|e| e.get_password())))
+        no_prompt(|| got(store::with_entry(service, user, Entry::get_password)))
     }
 
     fn set(&self, service: &str, user: &str, password: &str) -> Result<(), KeyStoreError> {
         no_prompt(|| {
-            store::entry(service, user)
-                .and_then(|entry| entry.set_password(password))
-                .map_err(failed)
+            store::with_entry(service, user, |entry| entry.set_password(password)).map_err(failed)
         })
     }
 
     fn delete(&self, service: &str, user: &str) -> Result<bool, KeyStoreError> {
-        no_prompt(|| deleted(store::entry(service, user).and_then(|e| e.delete_credential())))
+        no_prompt(|| deleted(store::with_entry(service, user, Entry::delete_credential)))
     }
 }
 
