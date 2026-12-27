@@ -886,7 +886,15 @@ async def test_a_waiting_adapters_check_is_due_until_the_stop_and_then_raises(
     await a.send(gid, {"text": "hi b"}, to=[b.me])
     await adapter.wait_for(lambda: adapter.entered == 1)
     await asyncio.wait_for(b.stop(), WAIT)
-    assert adapter.answers == [True, "the delivery check failed: storage: the node is stopping"]
+    due, stopped = adapter.answers
+    assert due is True
+    # The handler asks as the node stops, or once it is gone: the stop gives
+    # up on a handler that doesn't end within the cancel grace, which a stalled
+    # event loop can't keep to. An adapter takes either error the same way.
+    assert stopped in (
+        "the delivery check failed: storage: the node is stopping",
+        "the node is stopped",
+    )
     assert adapter.texts(gid) == []
 
 
