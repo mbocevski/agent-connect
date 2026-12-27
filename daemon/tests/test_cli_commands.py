@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,13 @@ SAS = {"decimal": "1234-5678-9012", "emoji_indices": [0, 1, 2, 3, 4, 5, 6]}
 BIDI = chr(0x202E)  # right-to-left override
 UNSAFE = "\x7f" + chr(0x9B) + BIDI  # DEL, a C1 control, a format character
 URL = "https://relay.example/i/abc#v=0&s=xyz"  # not a secret: a fixture
+
+
+@pytest.fixture(autouse=True)
+def _no_agent_stays_selected() -> Iterator[None]:
+    """``--agent`` is kept in the process, and other tests run in it too."""
+    yield
+    cli_support.select_agent(None)
 
 
 def member(identity: str, *, me: bool = False, verified: bool = False) -> dict[str, Any]:
