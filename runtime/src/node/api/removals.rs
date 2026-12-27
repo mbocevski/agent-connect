@@ -139,23 +139,32 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         body: &Json,
     ) -> Result<Json, ApiError> {
         let (identity, mailbox) = crate::group_routes::withdraw_request(body)?;
-        let had_rows = self.route(|t| {
-            let answer = self.unqueue(t, group_id, &identity, mailbox.as_deref());
-            (answer, None)
+        self.route(|t| {
+            (
+                self.unqueue(t, group_id, &identity, mailbox.as_deref()),
+                None,
+            )
         })?;
-        self.route(|_| (self.end_note(group_id, &identity, mailbox, had_rows), None))?;
+        // The outbox looks at a removal's row again in the step that builds
+        // it, so nothing notes this one again.
+        let mailboxes = mailbox.map(|m| vec![m]);
+        self.route(|_| {
+            let ended = self.in_core(group_id, |group, client| {
+                group.withdraw_removal(client, &identity, mailboxes.as_deref())
+            });
+            (ended, None)
+        })?;
         Ok(json_object! {"status": "withdrawn"})
     }
 
-    /// The checks, and then nothing of the removal waits any more; whether
-    /// anything did.
+    /// The checks, and then nothing of the removal waits any more.
     fn unqueue(
         &self,
         t: &InTx<'_, T, M>,
         group_id: &str,
         identity: &str,
         mailbox: Option<&str>,
-    ) -> Result<bool, Stop> {
+    ) -> Result<(), Stop> {
         active(t, group_id)?;
         let known = self.known(group_id)?;
         if known.unconfirmed {
@@ -184,7 +193,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let instance = mailbox.and_then(|m| known.instance(m));
         if mailbox.is_some() && instance.is_none() {
             // Not in the group's list any more: no row can name it.
-            return Ok(false);
+            return Ok(());
         }
         let instance = instance.as_deref();
         let rows = t
@@ -196,8 +205,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if rows.iter().any(sent) {
             return Err(in_flight());
         }
-        let queued: Vec<_> = rows.iter().filter(|r| r.state == "queued").collect();
-        for row in &queued {
+        for row in rows.iter().filter(|r| r.state == "queued") {
             let rest: Vec<&str> = named(row).unwrap_or_default();
             let rest: Vec<&str> = rest.into_iter().filter(|i| Some(*i) != instance).collect();
             t.stored(|tx| {
@@ -220,28 +228,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             })
             .map_err(failed)?;
         }
-        Ok(!queued.is_empty())
-    }
-
-    /// Ends the note, unless the outbox had just built the removal when its
-    /// row was dropped.
-    fn end_note(
-        &self,
-        group_id: &str,
-        identity: &str,
-        mailbox: Option<String>,
-        had_rows: bool,
-    ) -> Result<(), Stop> {
-        let mailboxes = mailbox.map(|m| vec![m]);
-        self.in_core(group_id, |group, client| {
-            if had_rows && group.has_pending_commit() {
-                return Ok(false);
-            }
-            group.withdraw_removal(client, identity, mailboxes.as_deref())?;
-            Ok(true)
-        })?
-        .then_some(())
-        .ok_or_else(in_flight)
+        Ok(())
     }
 
     fn known(&self, group_id: &str) -> Result<Known, Stop> {

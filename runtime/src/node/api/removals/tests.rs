@@ -186,17 +186,48 @@ async fn a_removal_in_flight_cant_be_taken_back() {
     assert_eq!((w.noted(), w.rows()), (vec![], vec!["refused".to_owned()]));
 }
 
-/// The outbox built the commit just as its row was dropped: the note stays.
+/// Taken back after the outbox took up the row and before it built the commit:
+/// nothing is built or sent. If only one of its devices was taken back, the
+/// row's next turn removes the others.
 #[tokio::test]
-async fn a_commit_built_meanwhile_keeps_the_note() {
-    let w = world();
-    w.remove_one();
-    in_core(&w.node, &w.group, |g, c| g.update(c).map(drop)).unwrap();
-    assert_eq!(
-        w.withdraw(Some(&w.mailbox)),
-        refusal(409, "removal_in_flight")
-    );
-    assert_eq!(w.noted(), [Some(w.mailbox.clone())]);
+async fn a_removal_taken_back_before_its_build_isnt_built() {
+    use crate::node::commits::Committer;
+    use crate::send::{Ran, Stop as Stopped};
+
+    for others in [false, true] {
+        let w = world();
+        w.remove_one();
+        if others {
+            w.execute(&format!(
+                "UPDATE outbox SET payload = json_set(payload, '$.intent.instances', \
+                 json_array('{}', '00000000000000aa')) WHERE kind = 'commit'",
+                w.instance
+            ));
+        }
+        let (row, group) = w
+            .node
+            .tx(|tx| {
+                let row = outbox::queued_removals(tx, &w.group, &w.peer)?.remove(0);
+                Ok((row, groups::get(tx, &w.group)?.unwrap()))
+            })
+            .unwrap();
+        assert_eq!(w.withdraw(Some(&w.mailbox)), Ok(done()));
+        let commits = "SELECT state, payload FROM outbox WHERE kind = 'commit'";
+        let before = query(&w.node, commits);
+        let ran = Committer::new(&w.node).run(&row, &group).await;
+        if others {
+            assert!(matches!(ran, Err(Stopped::Transient)), "{ran:?}");
+        } else {
+            assert!(
+                matches!(&ran, Ok(Ran::Failed(code)) if code == "benign"),
+                "{ran:?}"
+            );
+        }
+        assert_eq!(w.noted(), []);
+        assert_eq!(query(&w.node, commits), before);
+        let pending = in_core(&w.node, &w.group, |g, _| g.has_pending_commit());
+        assert!(!pending, "nothing was built");
+    }
 }
 
 /// A rule's connection that is ending has its own way out.
