@@ -26,7 +26,7 @@ use agentconnect_runtime::platform::{
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
 use agentconnect_runtime::sas::{
-    BUDGET, MAX_EPOCH, SAS_PAIR, SAS_REVEAL, SIBLING_WINDOW_SECS, label,
+    BUDGET, BUDGET_WINDOW_SECS, MAX_EPOCH, SAS_PAIR, SAS_REVEAL, SIBLING_WINDOW_SECS, label,
 };
 use agentconnect_runtime::store::outbox::{Reveal, Unsealed};
 use agentconnect_runtime::store::{self, MemberRow, Store};
@@ -2547,6 +2547,32 @@ fn a_reveal_that_drops_a_commitment_uses_up_the_senders_budget() {
         }
     }
     assert_eq!(last.len(), BUDGET - 2, "two were used");
+}
+
+/// A sender that used its budget while the clock was an hour ahead gets no new
+/// one when that is put right, and has it again after the budget's window.
+#[test]
+fn a_clock_put_back_leaves_the_budget_spent_for_its_window() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let rng = Rng::for_test("sas-e2e/clock-put-back");
+    let taken = |a: &mut Side| {
+        let c = rng.array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &c);
+        hear(&store, a, (&b_id, &b_instance), &commit);
+        stored(&store) == [SqlValue::Blob(c.to_vec())]
+    };
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    assert!((0..BUDGET).all(|_| taken(&mut a)));
+    assert!(!taken(&mut a), "spent");
+    clock.set(right);
+    assert!(!taken(&mut a), "not reset");
+    clock.advance(Duration::from_secs(BUDGET_WINDOW_SECS.unsigned_abs() - 1));
+    assert!(!taken(&mut a));
+    clock.advance(Duration::from_secs(1));
+    assert!(taken(&mut a));
 }
 
 // -- which commitment a run answers -----------------------------------------------
