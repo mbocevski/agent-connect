@@ -2597,6 +2597,30 @@ mod tests {
         );
     }
 
+    /// The last outage is kept with its time once the store works again, until
+    /// the next one. Without a clock it has no time.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[test]
+    fn the_last_outage_is_kept_with_its_time() {
+        use rusqlite::ffi;
+        let secs = std::time::Duration::from_secs;
+        let failed = |trouble, at| Some(Failed { trouble, at });
+        let faults = StoreFaults::default();
+        assert_eq!(faults.last_failure(), None);
+        faults.note(&sqlite_failure(ffi::SQLITE_FULL));
+        assert_eq!(faults.last_failure(), failed(Trouble::Full, None));
+
+        let clock = Arc::new(crate::clock::FakeClock::new(secs(5000)));
+        faults.time_by(Arc::clone(&clock) as Arc<dyn crate::clock::Clock>);
+        faults.note(&sqlite_failure(ffi::SQLITE_FULL));
+        clock.advance(secs(60));
+        faults.works();
+        assert_eq!(faults.trouble(), None);
+        assert_eq!(faults.last_failure(), failed(Trouble::Full, Some(5000)));
+        faults.note(&sqlite_failure(ffi::SQLITE_LOCKED));
+        assert_eq!(faults.last_failure(), failed(Trouble::Busy, Some(5060)));
+    }
+
     /// Each statement of the store's own that SQLite refuses is a storage
     /// error and noted, so no step over a message takes it for the message's.
     /// A table that is gone isn't an outage: only what the machine does is.
