@@ -115,6 +115,7 @@ impl Windows {
             stamp,
         });
         window.stamp = stamp;
+        crate::limits::none_later(&mut window.times, now);
         while window.times.front().is_some_and(|&t| t <= now - self.span) {
             window.times.pop_front();
         }
@@ -1528,6 +1529,15 @@ mod tests {
         assert!(w.take("d", 160, 2));
         assert_eq!(w.count("d", 160), 2);
         assert_eq!(w.count("d", 1_000), 0);
+    }
+
+    #[test]
+    fn a_clock_put_back_keeps_a_window_for_its_span() {
+        let mut w = Windows::new(60, 10);
+        assert!(w.take("d", 3_700, 1));
+        assert!(!w.take("d", 100, 1));
+        assert!(!w.take("d", 159, 1));
+        assert!(w.take("d", 160, 1));
     }
 
     #[test]

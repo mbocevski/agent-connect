@@ -26,7 +26,8 @@ use agentconnect_runtime::platform::{
 use agentconnect_runtime::pyjson::Json;
 use agentconnect_runtime::sas::run::{self, Code, Error, Host, RunError, Runs};
 use agentconnect_runtime::sas::{
-    BUDGET, MAX_EPOCH, SAS_PAIR, SAS_REVEAL, SIBLING_WINDOW_SECS, label,
+    BUDGET, BUDGET_WINDOW_SECS, ENDED_KEEP_SECS, MAX_EPOCH, SAS_PAIR, SAS_REVEAL,
+    SIBLING_WINDOW_SECS, label,
 };
 use agentconnect_runtime::store::outbox::{Reveal, Unsealed};
 use agentconnect_runtime::store::{self, MemberRow, Store};
@@ -1965,6 +1966,138 @@ fn another_instances_comparison_holds_this_one_for_the_window() {
     assert_eq!(try_start(&store, &human, &mut a, &b_id), Ok(()));
 }
 
+/// The clock was an hour ahead and is put right: a run under way times out after
+/// its 10 minutes from then, and puts a key update off no longer either.
+#[test]
+fn a_clock_put_back_lets_a_run_time_out() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let group_id = a.group_id();
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    let run_id = start(&store, &human, &mut a, &b.identity());
+    let defers = |a: &mut Side| on_runs(&store, a, |h, runs| run::defer(h, runs, &group_id));
+    assert!(defers(&mut a));
+    clock.set(right);
+    let step = |a: &mut Side| on_runs(&store, a, |h, runs| run::step(h, runs).unwrap());
+    let now = on_runs(&store, &mut a, |h, _| h.now());
+    assert_eq!(step(&mut a), Some(now + 60), "the unpaired notice");
+    clock.advance(Duration::from_secs(599));
+    step(&mut a);
+    assert!(defers(&mut a));
+    assert_eq!(view(&store, &human, &mut a, &run_id)["state"], "waiting");
+    clock.advance(Duration::from_secs(1));
+    assert!(!defers(&mut a));
+    step(&mut a);
+    assert_eq!(view(&store, &human, &mut a, &run_id)["reason"], "timed_out");
+}
+
+/// So does the time in which a code can be answered with "same", and what is
+/// left of an ended run goes after its 7 days.
+#[test]
+fn a_clock_put_back_leaves_a_code_no_longer_to_answer() {
+    let (a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    let (done, _, mut a, b) = exchange_between(a, b, Tamper::None, Tamper::None);
+    let (group_id, b_id) = (a.group_id(), b.identity());
+    let run_id = done["run"].as_str().unwrap();
+    clock.set(right);
+    let step = |a: &mut Side| on_runs(&store, a, |h, runs| run::step(h, runs).unwrap());
+    step(&mut a);
+    clock.advance(Duration::from_secs(600));
+    assert_eq!(view(&store, &human, &mut a, run_id)["answerable"], true);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(view(&store, &human, &mut a, run_id)["answerable"], false);
+    let got = on_runs(&store, &mut a, |h, runs| {
+        run::confirm(&human, h, runs, &group_id, run_id, &b_id)
+    });
+    assert!(matches!(got, Err(RunError::Refused(_))), "{got:?}");
+    // Forgotten with the clock ahead once more.
+    clock.advance(Duration::from_hours(2));
+    let now = on_runs(&store, &mut a, |h, _| h.now());
+    assert_eq!(step(&mut a), Some(now + ENDED_KEEP_SECS));
+    clock.set(right);
+    let now = on_runs(&store, &mut a, |h, _| h.now());
+    assert_eq!(step(&mut a), Some(now + ENDED_KEEP_SECS));
+}
+
+/// The clock is put back `before` seconds after a code came on the screen, and
+/// nothing but the steps that are due looks at it. They notice within a minute,
+/// and a code whose time is over stays so.
+#[test]
+fn a_clock_put_back_under_a_shown_code_is_noticed_within_a_minute() {
+    for (before, back) in [(0, 0), (0, 3600), (661, 3600), (1_181, 16_339)] {
+        for (after, in_time) in [(1, true), (599, true), (661, false), (2_300, false)] {
+            let accepted = in_time && before == 0;
+            let (a, b, clock) = pair_of_sides();
+            let (_dir, store) = open();
+            let (digest, token) = human_token();
+            let human = digest.admit(&token).unwrap();
+            clock.advance(Duration::from_hours(5));
+            let (done, _, mut a, b) = exchange_between(a, b, Tamper::None, Tamper::None);
+            let (group_id, b_id) = (a.group_id(), b.identity());
+            let run_id = done["run"].as_str().unwrap();
+            let step = |a: &mut Side| {
+                let now = on_runs(&store, a, |h, _| h.now());
+                let due = on_runs(&store, a, |h, runs| run::step_in_time(h, runs).unwrap());
+                (due.unwrap() - now).unsigned_abs()
+            };
+            let mut wait = step(&mut a);
+            let mut pass = |a: &mut Side, mut left: u64| {
+                while wait <= left {
+                    clock.advance(Duration::from_secs(wait));
+                    left -= wait;
+                    wait = step(a);
+                }
+                clock.advance(Duration::from_secs(left));
+                wait -= left;
+            };
+            pass(&mut a, before);
+            let back = Duration::from_secs(back);
+            clock.set(clock.now().checked_sub(back).unwrap());
+            pass(&mut a, after);
+            let got = on_runs(&store, &mut a, |h, runs| {
+                run::confirm(&human, h, runs, &group_id, run_id, &b_id)
+            });
+            assert_eq!(
+                got.is_ok(),
+                accepted,
+                "{back:?} back at {before} s, {after} s: {got:?}"
+            );
+        }
+    }
+}
+
+/// And another instance's comparison holds this one for its window from then.
+#[test]
+fn a_clock_put_back_lets_another_instances_comparison_end() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (digest, token) = human_token();
+    let human = digest.admit(&token).unwrap();
+    let (a_id, b_id, replica) = (a.identity(), b.identity(), replica_of(&a));
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    let theirs = Rng::for_test("sas-e2e/sibling-ahead")
+        .array::<32>()
+        .unwrap();
+    let commit = from_instance(ceremony(&a, "control.sas_commit", &b_id, &theirs), &replica);
+    hear(&store, &mut a, (&a_id, &replica), &commit);
+    clock.set(right);
+    let conflict = Err("conflict".to_owned());
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), conflict);
+    clock.advance(Duration::from_secs(SIBLING_WINDOW_SECS.unsigned_abs() - 1));
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), conflict);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(try_start(&store, &human, &mut a, &b_id), Ok(()));
+}
+
 /// The last epoch a run's messages can name is still compared in; the one
 /// after it is refused.
 #[test]
@@ -2547,6 +2680,32 @@ fn a_reveal_that_drops_a_commitment_uses_up_the_senders_budget() {
         }
     }
     assert_eq!(last.len(), BUDGET - 2, "two were used");
+}
+
+/// A sender that used its budget while the clock was an hour ahead gets no new
+/// one when that is put right, and has it again after the budget's window.
+#[test]
+fn a_clock_put_back_leaves_the_budget_spent_for_its_window() {
+    let (mut a, b, clock) = pair_of_sides();
+    let (_dir, store) = open();
+    let (a_id, b_id, b_instance) = (a.identity(), b.identity(), b.instance());
+    let rng = Rng::for_test("sas-e2e/clock-put-back");
+    let taken = |a: &mut Side| {
+        let c = rng.array::<32>().unwrap();
+        let commit = ceremony(&b, "control.sas_commit", &a_id, &c);
+        hear(&store, a, (&b_id, &b_instance), &commit);
+        stored(&store) == [SqlValue::Blob(c.to_vec())]
+    };
+    let right = clock.now();
+    clock.advance(Duration::from_hours(1));
+    assert!((0..BUDGET).all(|_| taken(&mut a)));
+    assert!(!taken(&mut a), "spent");
+    clock.set(right);
+    assert!(!taken(&mut a), "not reset");
+    clock.advance(Duration::from_secs(BUDGET_WINDOW_SECS.unsigned_abs() - 1));
+    assert!(!taken(&mut a));
+    clock.advance(Duration::from_secs(1));
+    assert!(taken(&mut a));
 }
 
 // -- which commitment a run answers -----------------------------------------------

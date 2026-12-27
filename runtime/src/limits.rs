@@ -630,6 +630,15 @@ pub fn content_problem(
     None
 }
 
+/// Counts each of a window's `times`, oldest first, that is later than `now` as
+/// `now`: the clock was ahead then and was put back. So it stays counted, and
+/// for no longer than the window from now on.
+pub(crate) fn none_later<T: PartialOrd + Copy>(times: &mut VecDeque<T>, now: T) {
+    for t in times.iter_mut().rev().take_while(|t| **t > now) {
+        *t = now;
+    }
+}
+
 /// How many messages of a reconnect drain (SPEC §8.2/§10.2) skip the
 /// rates: at most `total` per connection, and per sender at most what
 /// [`DrainBudget::take`] is given within [`DRAIN_WINDOW_SECS`], across
@@ -679,8 +688,10 @@ impl DrainBudget {
         self.used = 0;
         if let Some(now) = now {
             let cutoff = now - DRAIN_WINDOW_SECS;
-            self.times
-                .retain(|_, times| times.back().is_some_and(|&t| t > cutoff));
+            self.times.retain(|_, times| {
+                none_later(times, now);
+                times.back().is_some_and(|&t| t > cutoff)
+            });
         }
     }
 
@@ -689,6 +700,7 @@ impl DrainBudget {
     /// total is spent.
     pub fn take(&mut self, sender: &str, cap: usize, now: i64) -> bool {
         let times = self.times.entry(sender.to_owned()).or_default();
+        none_later(times, now);
         while times.front().is_some_and(|&t| t <= now - DRAIN_WINDOW_SECS) {
             times.pop_front();
         }
@@ -817,6 +829,7 @@ impl RateLimiter {
         self.order.remove(old);
         *old = stamp;
         self.order.insert(stamp, key.clone());
+        none_later(times, now);
         while times.front().is_some_and(|&t| t <= now - WINDOW_SECS) {
             times.pop_front();
         }
@@ -826,6 +839,9 @@ impl RateLimiter {
     fn sweep(&mut self, now: f64) {
         if self.seen.len() <= self.sweep_at {
             return;
+        }
+        for (times, _) in self.seen.values_mut() {
+            none_later(times, now);
         }
         let stale: Vec<Key> = self
             .seen

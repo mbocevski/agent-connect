@@ -109,6 +109,7 @@ impl JoinFailures {
             .times
             .entry(key.clone())
             .or_insert_with(|| (limit, VecDeque::new()));
+        crate::limits::none_later(times, now);
         while times
             .front()
             .is_some_and(|t| *t <= now - JOIN_FAILURE_WINDOW_SECS)
@@ -125,7 +126,10 @@ impl JoinFailures {
         if times.len() < limit {
             return false;
         }
-        let told = self.told.get(&key).copied();
+        let told = self.told.get_mut(&key).map(|(at, interval)| {
+            *at = now.min(*at);
+            (*at, *interval)
+        });
         if let Some((at, interval)) = told
             && now - at < interval
         {
@@ -576,6 +580,18 @@ mod tests {
         // Another reason and another invite count on their own.
         assert!(failures.count(JOIN_FORGED, "inv1", 1, 1));
         assert!(failures.count(JOIN_FAILURES, "inv2", 1, 1));
+    }
+
+    /// The human was told while the clock was an hour ahead: the next notice
+    /// comes after its wait from when the clock was put right.
+    #[test]
+    fn a_clock_put_back_keeps_no_notice_waiting_longer() {
+        let mut failures = JoinFailures::default();
+        assert!(failures.count(JOIN_FAILURES, "inv1", 13_600, 1));
+        assert!(!failures.count(JOIN_FAILURES, "inv1", 10_000, 1));
+        let ends = 10_000 + JOIN_FAILURE_WINDOW_SECS;
+        assert!(!failures.count(JOIN_FAILURES, "inv1", ends - 1, 1));
+        assert!(failures.count(JOIN_FAILURES, "inv1", ends, 1));
     }
 
     /// One failed request a minute for three hours under a limit of three:

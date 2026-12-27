@@ -246,7 +246,8 @@ impl Reports {
     }
 
     /// After the failure committed (`_failed_counted`): one failure more,
-    /// or one `reported` now. The pair becomes the newest used.
+    /// or one `reported` now. The pair becomes the newest used. An event later
+    /// than now was raised while the clock was ahead, and counts as now.
     pub fn counted(&mut self, group: &str, identity: &str, now: i64, reported: bool) {
         let key = (group.to_owned(), identity.to_owned());
         let old = self.windows.remove(&key);
@@ -258,7 +259,7 @@ impl Reports {
                 last: Some(last),
                 since,
                 ..
-            }) if !reported => (Some(last), since + 1),
+            }) if !reported => (Some(last.min(now)), since + 1),
             _ => (Some(now), 0),
         };
         let stamp = self.next;
@@ -290,6 +291,22 @@ impl Reports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An event raised while the clock was an hour ahead holds the next one back
+    /// for a window from when the clock was put right, not for the hour.
+    #[test]
+    fn a_clock_put_back_holds_a_report_back_for_a_window() {
+        let mut reports = Reports::default();
+        let mut fail = |now| {
+            let told = reports.report("g", "s", now, 60);
+            reports.counted("g", "s", now, told.is_some());
+            told
+        };
+        assert_eq!(fail(3_700), Some(1));
+        assert_eq!(fail(100), None);
+        assert_eq!(fail(159), None);
+        assert_eq!(fail(160), Some(3));
+    }
 
     /// Neither the labels nor the report windows print what they hold in
     /// full: the inner message is decrypted content (only whether there is

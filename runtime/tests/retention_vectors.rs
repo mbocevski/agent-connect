@@ -152,6 +152,32 @@ fn the_tables_are_trimmed_as_the_python_trims_them() {
     assert!(failures > 10, "{failures}");
 }
 
+/// Trimmed while the clock was an hour ahead: the next time comes after the
+/// interval from when it was put right.
+#[test]
+fn a_clock_put_back_keeps_no_trim_waiting() {
+    let v = vectors();
+    let case = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            let steps = c["want"]["steps"].as_array().unwrap();
+            steps.iter().all(|s| s["failed"] == false)
+        })
+        .unwrap();
+    let fake = Fake {
+        case,
+        calls: Mutex::new(Vec::new()),
+    };
+    let mut trimmed = Trimmed::default();
+    let mut due = |now| trim(&fake, now, 30, &mut trimmed).unwrap();
+    assert!(due(1_000_000 + 3_600));
+    assert!(!due(1_000_000));
+    assert!(!due(999_999 + retention::RETENTION_EVERY_SECS));
+    assert!(due(1_000_000 + retention::RETENTION_EVERY_SECS));
+}
+
 fn cell(v: &SqlValue) -> Value {
     match v {
         SqlValue::Null => Value::Null,
