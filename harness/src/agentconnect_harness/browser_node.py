@@ -171,6 +171,9 @@ class BrowserNode(RustNode):
             status, answer = await self.request(
                 "POST", "/v0/deliveries/ack", ack, token=self.token("agent")
             )
+            if status != OK and self._running():
+                msg = f"the ack of deliveries answered {status}: {answer}"
+                raise RuntimeError(msg)
             # Recorded once acked: a node that stopped meanwhile refuses the
             # ack, keeps the messages and hands them over after its next start.
             gone = set(ack["ids"]) if status != OK else set(answer["refused"])
