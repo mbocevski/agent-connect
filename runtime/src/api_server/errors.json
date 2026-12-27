@@ -191,6 +191,16 @@
   },
   {
     "status": 409,
+    "code": "not_leaving",
+    "meaning": "End a leave: this instance isn't leaving the group. If its leave has gone through meanwhile, the group's `status` is `left`."
+  },
+  {
+    "status": 409,
+    "code": "leave_not_ended",
+    "meaning": "End a leave: it can't end here now; the message says why. This is an instance of the owner, the relay hasn't taken the leave, a change of this instance's waits for the relay's answer, or the view of the group isn't current. Nothing was deleted."
+  },
+  {
+    "status": 409,
     "code": "human_decides",
     "meaning": "Leave with the agent token: the owner asked everyone to leave and the human hasn't answered (`stay` or leave)."
   },

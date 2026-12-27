@@ -150,6 +150,32 @@ async def test_the_next_member_commits_a_leave_after_the_grace_period(
         assert data(n, "member_left") == [{"identity": c.me, "by": b.me}]
 
 
+async def test_the_human_ends_a_leave_while_nobody_else_is_online(
+    group: GroupFixture, partition: Cut, heal: Cut
+) -> None:
+    (a, b, c), gid = await group(3)
+    await partition(a)
+    await partition(b)
+    path = f"/v0/groups/{gid}/leave/end"
+    with pytest.raises(ApiCallError, match="isn't leaving"):
+        await c.api("POST", path, {})
+    await c.leave(gid)
+    await c.idle()
+    with pytest.raises(ApiCallError, match="human token"):
+        await c.api("POST", path, {}, scope="api")
+    assert status(c, gid) == "active"
+    assert await c.api("POST", path, {}) == {"status": "left"}
+    assert status(c, gid) == "left"
+    assert data(c, "left") == [{"confirmed": False}]
+    # The others got its leave from the relay all the same.
+    await heal(a)
+    await heal(b)
+    await b.wait(lambda: len(data(b, "member_left")) == 1)
+    await converged([a, b], gid)
+    assert data(b, "member_left") == [{"identity": c.me, "by": a.me}]
+    assert data(c, "left") == [{"confirmed": False}]
+
+
 async def test_owner_instances_leaving_at_once_keep_one_whose_leave_waits_for_a_transfer(
     cluster: Cluster, advance: Advance, malicious_relay: Proxy
 ) -> None:

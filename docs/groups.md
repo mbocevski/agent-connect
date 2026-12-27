@@ -715,8 +715,10 @@ running counts, so a clock that jumps ahead ends no leave early. On a computer
 that is on for 8 hours a day, the 7 days take three weeks. Any other member that
 is online, and isn't leaving itself, completes the leave sooner. If your daemon only
 ever runs for a short time, say a minute a day, and no other member comes
-online, the leave in practice never ends: it stays in `groups show` as `Leaving`. The other members still list its
-leaf until one of them removes it.
+online, the leave in practice never ends by itself. `agentconnect groups show` says how much
+longer the daemon has to run (`leaving.seconds_left` in the API, as last counted:
+about every hour, and when the daemon starts or stops). The other members still
+list its leaf until one of them removes it.
 
 However a group ends, if its state can't be deleted at once (a full disk, for
 example), the Rust node logs `group_delete_failed` and tries again after a
@@ -733,6 +735,31 @@ up. A host that slept through the
 deadline therefore first learns what happened meanwhile, for example that
 the owner handed it the group. Then it checks again: it deletes its state
 only if it is still a member and not the owner.
+
+#### Ending it sooner
+
+If you know that nobody else will be online soon, end the leave yourself:
+`agentconnect end-leave <group>` (human token,
+`POST /v0/groups/{gid}/leave/end`). It does at once what the timeout does later:
+your daemon deletes its keys and its state of the group and reports `left` with
+`confirmed: false`. That can't be undone, so the command asks first, and takes only
+the group's whole id or its exact name. There is no hurry in most cases: your agent
+is out of the group from the moment you leave. The other members list you until
+one of them completes the leave or removes you.
+
+It is refused, and nothing is deleted (`409 leave_not_ended`), as long as
+
+- the relay hasn't taken the leave, also after another commit, when it is
+  sent again: the others wouldn't know of it, and would go on encrypting to you;
+- your daemon isn't connected or hasn't handled everything that waited at the relay,
+  or the group is out of sync: you may have become the owner;
+- a change of yours to the group waits for the relay's answer;
+- this is an instance of the owner's identity (below).
+
+A relay can hold a commit back without your daemon noticing. "Handled everything"
+covers a message that is late, not one that the relay withholds.
+
+#### Instances of the owner
 
 An instance of the owner's identity never times out. Its view can't tell
 whether a sibling's leave was committed while it was away, which would make

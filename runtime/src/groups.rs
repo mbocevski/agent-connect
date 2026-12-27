@@ -650,7 +650,7 @@ fn departed_from(raw: Option<String>) -> Result<Vec<(String, i64)>, GroupError> 
 }
 
 /// Python's `int()` of a stored value, where it has one.
-fn py_int(value: &Json) -> Option<i64> {
+pub(crate) fn py_int(value: &Json) -> Option<i64> {
     match value {
         Json::Bool(b) => Some(i64::from(*b)),
         #[allow(clippy::cast_possible_truncation)] // int() truncates a float
@@ -2529,15 +2529,72 @@ pub trait LeaveTimeoutHost: FollowupHost {
     fn leave_ran(&self, group_id: &str, since: &str) -> Result<i64, GroupError>;
 }
 
+/// Why a leave may not end here now, whatever its timeout or the human says:
+/// what is deleted doesn't come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaveKept {
+    /// The group is out of sync: an old view may name an old owner.
+    OutOfSync,
+    /// This is an instance of the owner, as the core holds the policy: a
+    /// sibling's leave, or the commit that made it the owner's only instance,
+    /// may not have reached it.
+    Owner,
+    /// The view isn't current ([`LeaveTimeoutHost::caught_up`]): a transfer to
+    /// this instance may be on its way.
+    Behind,
+    /// This instance isn't a member: a commit has removed it already.
+    NotMember,
+}
+
+/// What keeps this instance's leave from ending here, for the timeout and the
+/// human's word alike, or `None`.
+///
+/// # Errors
+///
+/// The store's or the core's.
+pub fn leave_kept<H: LeaveTimeoutHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+) -> Result<Option<LeaveKept>, GroupError> {
+    if PolicyHost::group(host, group_id)?.is_none_or(|g| g.out_of_sync) {
+        return Ok(Some(LeaveKept::OutOfSync));
+    }
+    // Before the policy is read: what arrives after it can't make it current.
+    let current = host.caught_up();
+    if is(host.policy(group_id)?.get("owner"), host.me()) {
+        return Ok(Some(LeaveKept::Owner));
+    }
+    if !current {
+        return Ok(Some(LeaveKept::Behind));
+    }
+    let own = own_leaf(&host.leaves(group_id)?, host.mailbox());
+    Ok(own.is_none().then_some(LeaveKept::NotMember))
+}
+
+/// End this instance's leave here, unconfirmed: its state is deleted, and the
+/// others see it as a member until one of them removes it. The caller has
+/// checked [`leave_kept`] in the same transaction. Once per leave, which began
+/// at `since`.
+///
+/// # Errors
+///
+/// The store's.
+pub async fn end_leave<H: FollowupHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    since: i64,
+) -> Result<(), GroupError> {
+    let cause = format!("left/{group_id}/{since}");
+    let data = object(vec![("confirmed", Json::Bool(false))]);
+    gone(host, group_id, "left", Some(&cause), data).await
+}
+
 /// A leave no commit completes ends here once the runtime has been running for
 /// its timeout (`_leave_timeout`, D10): the clock may have jumped, and what is
-/// deleted doesn't come back. Never for an instance of the owner, as the
-/// core holds the policy: a sibling's leave, or the commit that made it the
-/// owner's only instance, may not have reached it, so it keeps its state
-/// and tells the human (`leave_blocked`, timed out). Anyone else ends the
-/// group only once its view is current and it is still a member: a
-/// transfer to an instance that slept through its deadline reaches it
-/// first. When to check again, or `None`.
+/// deleted doesn't come back. Not while [`leave_kept`] names a reason: an
+/// instance of the owner keeps its state and tells the human
+/// (`leave_blocked`, timed out), any other waits. When to check again, or
+/// `None`.
 ///
 /// # Errors
 ///
@@ -2567,23 +2624,21 @@ pub async fn leave_timeout<H: LeaveTimeoutHost + ?Sized>(
     if left > 0 {
         return Ok(Some(now.saturating_add(left)));
     }
-    let current = host.caught_up();
-    if is(host.policy(group_id)?.get("owner"), host.me()) {
-        let reason = if owner_must_transfer(host, group_id)? {
-            OWNER_MUST_TRANSFER
-        } else {
-            OWNER_INSTANCE
-        };
-        blocked_with(host, group_id, true, reason).await?;
-        return Ok(None);
+    match leave_kept(host, group_id)? {
+        Some(LeaveKept::Owner) => {
+            let reason = if owner_must_transfer(host, group_id)? {
+                OWNER_MUST_TRANSFER
+            } else {
+                OWNER_INSTANCE
+            };
+            blocked_with(host, group_id, true, reason).await?;
+        }
+        Some(_) => {} // catching up wakes the timer
+        None => {
+            tracing::info!(group = %crate::log::hid_str(Some(group_id)), "leave_timed_out");
+            end_leave(host, group_id, since).await?;
+        }
     }
-    if !current || own_leaf(&host.leaves(group_id)?, host.mailbox()).is_none() {
-        return Ok(None); // catching up wakes the timer
-    }
-    tracing::info!(group = %crate::log::hid_str(Some(group_id)), "leave_timed_out");
-    let cause = format!("left/{group_id}/{since}");
-    let data = object(vec![("confirmed", Json::Bool(false))]);
-    gone(host, group_id, "left", Some(&cause), data).await?;
     Ok(None)
 }
 

@@ -31,7 +31,7 @@ GROUP_VIEW: dict[str, Any] = {
         "members": "int",
     },
     "verified_summary": "str",
-    "leaving": Opt({"since": "int", "blocked": "bool"}),
+    "leaving": Opt({"since": "int", "blocked": "bool", "seconds_left": Opt("int")}),
     "mismatch_leave": Opt({"state": "str", "until": "int"}),
     "own_key": Opt({"renewed_at": Opt("int"), "overdue": "bool", "paused": Opt("str")}),
     "policy_summary": {
@@ -450,6 +450,7 @@ SCHEMAS: dict[str, Any] = {
         "mismatch_leave": Opt({"state": "str", "until": "int"}),
     },
     "leave": {"group_id": "str", "status": "str", "waiting?": "bool"},
+    "end-leave": {"group_id": "str", "status": "str"},
     "stay": {"group_id": "str", "status": "str"},
     "send": {"msg_id": "str", "group_id": "str", "hint": Opt("str")},
     "close": {"msg_id": "str", "group_id": "str"},
@@ -552,7 +553,9 @@ NOTES: dict[str, str] = {
         "`agentconnect verify` (SPEC 11). `hint` is set "
         "while the group is unverified: relay it to the human, don't act on it. "
         "`leaving` is set while this instance leaves the group; `blocked` means it is the "
-        "owner's last instance, which must hand ownership over first. Each member lists "
+        "owner's last instance, which must hand ownership over first; "
+        "`seconds_left` is how long the daemon must still run until the leave ends here "
+        "without a commit, `null` if it doesn't, as for the owner. Each member lists "
         "its `instances`; `self` marks this one."
     ),
     "approvals list": (
@@ -595,6 +598,7 @@ NOTES: dict[str, str] = {
         "check, are there only when the daemon was gone before the hand-over could be read."
     ),
     "leave": "`status` is `left` or `leaving`.",
+    "end-leave": "`status` is `left`.",
     "stay": "`status` is `staying`.",
     "listing publish": (
         "`state` is `published`. `owner_state` is what the directory reported, for "

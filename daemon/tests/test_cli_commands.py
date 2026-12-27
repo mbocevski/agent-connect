@@ -464,6 +464,41 @@ def test_groups_show_json_hint_only_while_unverified(fake: Fake) -> None:
     assert fake.json("groups", "show", GID)[1]["hint"] is None
 
 
+@pytest.mark.parametrize(
+    ("seconds", "said"),
+    [
+        (604_800, "7 days"),
+        (604_799, "7 days"),
+        (90_001, "1 day 2 hours"),
+        (86_400, "1 day"),
+        (86_399, "1 day"),
+        (3_661, "1 hour 2 minutes"),
+        (60, "1 minute"),
+    ],
+)
+def test_groups_show_says_what_is_left_of_a_leave(fake: Fake, seconds: int, said: str) -> None:
+    info = group_info()
+    info["leaving"] = {"since": 1_700_000_000, "blocked": False, "seconds_left": seconds}
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    out = fake.run("groups", "show", GID).stdout
+    assert f"daemon has run for {said} more." in out
+    assert "hand ownership over" not in out
+    _, view = fake.json("groups", "show", GID)
+    assert conforms(view, SCHEMAS["groups show"])
+    assert view["leaving"]["seconds_left"] == seconds
+
+
+def test_groups_show_says_what_an_overdue_leave_waits_for(fake: Fake) -> None:
+    for out_of_sync, said in ((False, "daemon is connected"), (True, "group is in sync again")):
+        info = {**group_info(), "out_of_sync": out_of_sync}
+        info["leaving"] = {"since": 1_700_000_000, "blocked": False, "seconds_left": 0}
+        fake.routes[f"GET /v0/groups/{GID}"] = info
+        out = fake.run("groups", "show", GID).stdout
+        assert said in out
+        assert "time is up" in out
+        assert "agentconnect end-leave" in out
+
+
 def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
     out = fake.run("groups", "show", GID).stdout
     assert f"instance {'0' * 16}  leaf 0  since epoch 0  (this one)" in out
@@ -472,14 +507,14 @@ def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
     assert "Floor     free, moderator none" in out
     assert "Leaving" not in out
     info = group_info()
-    info["leaving"] = {"since": 1_700_000_000, "blocked": True}
+    info["leaving"] = {"since": 1_700_000_000, "blocked": True, "seconds_left": None}
     fake.routes[f"GET /v0/groups/{GID}"] = info
     out = fake.run("groups", "show", GID).stdout
     assert "Leaving   since 2023-11-14 22:13 UTC" in out
     assert "hand ownership over" in out
     _, view = fake.json("groups", "show", GID)
     assert conforms(view, SCHEMAS["groups show"])
-    assert view["leaving"] == {"since": 1_700_000_000, "blocked": True}
+    assert view["leaving"] == {"since": 1_700_000_000, "blocked": True, "seconds_left": None}
     assert view["members"][0]["instances"] == [
         {
             "instance_id": "0" * 16,
@@ -1258,6 +1293,62 @@ def test_leave(fake: Fake) -> None:
     assert "Leaving" in fake.run("leave", GID).stdout
     fake.routes[f"POST /v0/groups/{GID}/leave"] = ApiClientError(403, "forbidden", "transfer first")
     assert fake.run("leave", GID).exit_code == 3
+
+
+def _leaving(fake: Fake, **more: object) -> None:
+    fake.routes["GET /v0/groups"] = {
+        "groups": [{"group_id": GID, "name": "Trip\x1b[2J", "status": "active"}]
+    }
+    leaving = {"since": 1_700_000_000, "blocked": False, "seconds_left": 3600}
+    fake.routes[f"GET /v0/groups/{GID}"] = {"status": "active", "leaving": leaving, **more}
+    fake.routes[f"POST /v0/groups/{GID}/leave/end"] = {"status": "left"}
+
+
+def test_end_leave_asks_first_and_names_the_group(fake: Fake) -> None:
+    _leaving(fake)
+    declined = fake.run("end-leave", GID, input="n\n")
+    assert declined.exit_code == 3
+    assert f"Trip?[2J ({GID})" in declined.stdout
+    assert "can't be" in declined.stdout
+    assert "\x1b" not in declined.stdout
+    assert fake.posts("/leave/end") == []
+    assert "Left the group" in fake.run("end-leave", GID, input="y\n").stdout
+    assert {human for human, _ in fake.posts("/leave/end")} == {True}
+    assert fake.run("end-leave", GID, "--json").exit_code == 2  # it can't ask
+    out = fake.json("end-leave", GID, "--yes")
+    assert out == (0, {"group_id": GID, "status": "left"})
+    assert conforms(out[1], SCHEMAS["end-leave"])
+
+
+def test_end_leave_takes_a_whole_id_or_a_name_of_one_group(fake: Fake) -> None:
+    _leaving(fake)
+    fake.routes["GET /v0/groups"]["groups"] += [
+        {"group_id": f"other{n}", "name": "Twice", "status": "active"} for n in (1, 2)
+    ]
+    for ref, code in ((GID[:-1], "not_found"), ("Twice", "ambiguous")):
+        status, out = fake.json("end-leave", ref, "--yes")
+        assert (status != 0, out["error"]["code"]) == (True, code)
+    assert fake.posts("/leave/end") == []
+    assert fake.run("end-leave", "Trip\x1b[2J", "--yes").exit_code == 0
+
+
+@pytest.mark.parametrize("code", ["not_leaving", "not_found"])
+def test_end_leave_shows_the_status_if_the_leave_is_over(fake: Fake, code: str) -> None:
+    _leaving(fake)
+    view = fake.routes[f"GET /v0/groups/{GID}"]
+    over = {"status": "left", "leaving": None}
+    fake.routes[f"POST /v0/groups/{GID}/leave/end"] = ApiClientError(409, code, "no")
+    fake.routes[f"GET /v0/groups/{GID}"] = [view, over]
+    late = fake.run("end-leave", GID, "--yes")
+    assert late.exit_code == 1
+    assert "status here is `left`" in late.output
+    fake.routes[f"GET /v0/groups/{GID}"] = over
+    before = len(fake.posts("/leave/end"))
+    assert "status here is `left`" in fake.run("end-leave", GID, "--yes").output
+    assert len(fake.posts("/leave/end")) == before
+    _leaving(fake)
+    fake.routes[f"POST /v0/groups/{GID}/leave/end"] = ApiClientError(409, "leave_not_ended", "why")
+    assert "why" in fake.run("end-leave", GID, "--yes").output
 
 
 def test_stay(fake: Fake) -> None:
