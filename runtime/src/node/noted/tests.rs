@@ -16,16 +16,16 @@ const TOKEN: &str = "human token";
 
 /// A node whose core keeps what a re-sync needs, and a member of its group:
 /// identity, instance id and mailbox.
-struct World {
+pub(in crate::node) struct World {
     dir: tempfile::TempDir,
-    node: Native,
-    group: String,
-    peer: String,
-    instance: String,
-    mailbox: String,
+    pub node: Native,
+    pub group: String,
+    pub peer: String,
+    pub instance: String,
+    pub mailbox: String,
 }
 
-fn world() -> World {
+pub(in crate::node) fn world() -> World {
     let (dir, node, group) = node();
     node.databases()
         .unwrap()
@@ -57,7 +57,7 @@ fn world() -> World {
     }
 }
 
-fn in_core<R>(
+pub(in crate::node) fn in_core<R>(
     node: &Native,
     group: &str,
     f: impl FnOnce(
@@ -73,7 +73,7 @@ fn in_core<R>(
 
 impl World {
     /// The core's notes, and the removals in the outbox.
-    fn state(&self) -> (Vec<(String, Option<String>)>, Vec<Value>) {
+    pub fn state(&self) -> (Vec<(String, Option<String>)>, Vec<Value>) {
         let noted = in_core(&self.node, &self.group, |g, c| g.noted_removals(c).unwrap());
         let rows = query(
             &self.node,
@@ -89,11 +89,11 @@ impl World {
         )
     }
 
-    fn one(&self) -> Value {
+    pub fn one(&self) -> Value {
         json!({"type": "remove_instances", "identity": self.peer, "instances": [self.instance]})
     }
 
-    fn all(&self) -> Value {
+    pub fn all(&self) -> Value {
         json!({"type": "remove", "identity": self.peer})
     }
 
@@ -205,7 +205,7 @@ impl World {
         client.keep_epoch_keys_for_testing(on);
     }
 
-    fn noted(&self) -> Vec<Option<String>> {
+    pub fn noted(&self) -> Vec<Option<String>> {
         let noted = in_core(&self.node, &self.group, |g, c| g.noted_removals(c).unwrap());
         noted.into_iter().map(|n| n.mailbox).collect()
     }

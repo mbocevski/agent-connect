@@ -122,4 +122,4 @@ pub(in crate::node) fn note(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::node) mod tests;

@@ -122,6 +122,21 @@ pub fn remove_request(body: &Json) -> Result<Option<Vec<String>>, ApiError> {
     }
 }
 
+/// `POST /v0/groups/{gid}/removals/withdraw`'s request: whose removal, and
+/// the mailbox of one instance, or `None` for the whole member.
+///
+/// # Errors
+///
+/// `400 bad_request` for an `identity` or a `mailbox_id` that isn't a string.
+pub fn withdraw_request(body: &Json) -> Result<(String, Option<String>), ApiError> {
+    let mailbox = match body.get("mailbox_id") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(mailbox)) => Some(mailbox.clone()),
+        Some(_) => return Err(bad("mailbox_id must be a string")),
+    };
+    Ok((string(body, "identity", None)?, mailbox))
+}
+
 /// What a leave does (`GroupService.leave`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeavePlan {
