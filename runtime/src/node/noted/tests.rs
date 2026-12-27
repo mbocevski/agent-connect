@@ -100,6 +100,11 @@ impl World {
         json!({"type": "remove", "identity": self.peer})
     }
 
+    /// The peer owned the group, and is voted out.
+    pub fn succession(&self) -> Value {
+        json!({"type": "succession", "old_owner": self.peer, "new_owner": self.node.me()})
+    }
+
     /// Exactly this instance is noted, and its removal queued.
     fn one_is_noted(&self) {
         let noted = vec![(self.peer.clone(), Some(self.mailbox.clone()))];
@@ -195,7 +200,7 @@ async fn a_crash_leaves_a_note_too_many() {
 
 impl World {
     /// A commit's row as an earlier version left it, with no note.
-    fn old_row(&self, payload: &str, state: &str) {
+    pub fn old_row(&self, payload: &str, state: &str) {
         let row = [&self.group, payload, state].map(|v: &str| SqlValue::Text(v.to_owned()));
         let queue = "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
              VALUES ('commit', ?, ?, ?, 0)";
@@ -229,6 +234,26 @@ async fn removals_from_before_the_notes_are_noted_at_the_start() {
         assert_eq!(w.noted(), [], "{state}: nothing is kept yet");
         w.node.recover();
         assert_eq!(w.noted(), [Some(w.mailbox.clone())], "{state}");
+    }
+}
+
+/// The core notes the old owner as it builds a succession. One that was built
+/// before the notes began is noted at the start; one that isn't built yet is
+/// noted when it is.
+#[tokio::test]
+async fn a_succession_built_before_the_notes_is_noted_at_the_start() {
+    for state in ["queued", "refused"] {
+        for built in [false, true] {
+            let w = world();
+            let mut row = json!({"intent": w.succession()});
+            if built {
+                row["env"] = json!({});
+            }
+            w.old_row(&row.to_string(), state);
+            w.node.recover();
+            let noted = if built { vec![None] } else { vec![] };
+            assert_eq!(w.noted(), noted, "{state}, built: {built}");
+        }
     }
 }
 
@@ -347,8 +372,8 @@ async fn the_removal_after_a_failed_approval_is_noted() {
 
 /// Only this module queues a removal that a person asked for, or that undoes
 /// what this instance added. A commit that is queued elsewhere is neither, and
-/// is listed here with its kind: a succession does remove the old owner, but by
-/// the votes of the group.
+/// is listed here with its kind: the core notes the old owner of a succession
+/// when it builds the commit.
 #[test]
 fn every_removal_is_queued_through_its_note() {
     let known = [

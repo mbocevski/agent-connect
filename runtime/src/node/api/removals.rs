@@ -75,6 +75,30 @@ fn rows_of(
     Ok(rows)
 }
 
+/// The successions that remove `identity` as the owner, that the relay hasn't
+/// answered or has refused.
+fn successions_of(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<Vec<outbox::OutboxRow>, StorageError> {
+    let mut rows = outbox::successions_in(tx, "queued", group_id, identity)?;
+    rows.extend(outbox::successions_in(
+        tx,
+        outbox::REFUSED,
+        group_id,
+        identity,
+    )?);
+    Ok(rows)
+}
+
+/// Whether the commit of `row` may still land, with `pending` for a commit
+/// that is built in the core. A succession is built there before its row has
+/// the commit, a removal in the same step.
+fn sent(row: &outbox::OutboxRow, pending: bool) -> bool {
+    pending || (row.state == "queued" && row.payload.get("env").is_some())
+}
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `GET /v0/groups/{gid}/removals`: the removals that count although they
     /// haven't landed: whoever they are for can't let this instance back into
@@ -112,7 +136,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// `POST /v0/groups/{gid}/removals/withdraw`: the human no longer wants
     /// one of [`Node::removals`]. What of it waits in the outbox is never sent,
     /// and then the note ends: in that order, so that a crash in between
-    /// leaves a note too many and no removal without one.
+    /// leaves a note too many and no removal without one. A succession that
+    /// waits stays, as it is the votes of the group: once it is built, its old
+    /// owner is noted again.
     ///
     /// # Errors
     ///
@@ -145,15 +171,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 None,
             )
         })?;
-        // The outbox looks at a removal's row again in the step that builds
-        // it, so nothing notes this one again.
-        let mailboxes = mailbox.map(|m| vec![m]);
-        self.route(|_| {
-            let ended = self.in_core(group_id, |group, client| {
-                group.withdraw_removal(client, &identity, mailboxes.as_deref())
-            });
-            (ended, None)
-        })?;
+        self.route(|t| (self.end_note(t, group_id, &identity, mailbox), None))?;
         Ok(json_object! {"status": "withdrawn"})
     }
 
@@ -196,13 +214,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             return Ok(());
         }
         let instance = instance.as_deref();
-        let rows = t
-            .stored(|tx| rows_of(tx, group_id, identity, instance))
+        let (rows, successions) = t
+            .stored(|tx| {
+                let rows = rows_of(tx, group_id, identity, instance)?;
+                let successions = match instance {
+                    None => successions_of(tx, group_id, identity)?,
+                    Some(_) => Vec::new(),
+                };
+                Ok((rows, successions))
+            })
             .map_err(failed)?;
-        let sent = |r: &outbox::OutboxRow| {
-            r.payload.get("env").is_some() && (r.state == "queued" || known.pending)
-        };
-        if rows.iter().any(sent) {
+        let in_flight_now =
+            |r: &outbox::OutboxRow| r.payload.get("env").is_some() && sent(r, known.pending);
+        if rows.iter().any(in_flight_now) || successions.iter().any(|r| sent(r, known.pending)) {
             return Err(in_flight());
         }
         for row in rows.iter().filter(|r| r.state == "queued") {
@@ -229,6 +253,35 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             .map_err(failed)?;
         }
         Ok(())
+    }
+
+    /// Ends the note, once nothing of the removal waits. The outbox looks at a
+    /// removal's row again in the step that builds it, so nothing notes that
+    /// one again. A succession's row stays queued, and may have been built since
+    /// [`Node::unqueue`]: then the note stays too.
+    fn end_note(
+        &self,
+        t: &InTx<'_, T, M>,
+        group_id: &str,
+        identity: &str,
+        mailbox: Option<String>,
+    ) -> Result<(), Stop> {
+        let successions = match &mailbox {
+            None => t
+                .stored(|tx| successions_of(tx, group_id, identity))
+                .map_err(failed)?,
+            Some(_) => Vec::new(),
+        };
+        let mailboxes = mailbox.map(|m| vec![m]);
+        let ended = self.in_core(group_id, |group, client| {
+            let pending = group.has_pending_commit();
+            if successions.iter().any(|r| sent(r, pending)) {
+                return Ok(false);
+            }
+            group.withdraw_removal(client, identity, mailboxes.as_deref())?;
+            Ok(true)
+        })?;
+        if ended { Ok(()) } else { Err(in_flight()) }
     }
 
     fn known(&self, group_id: &str) -> Result<Known, Stop> {

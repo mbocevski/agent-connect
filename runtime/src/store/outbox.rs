@@ -852,6 +852,46 @@ pub fn removals_in(
     group_id: &str,
     identity: &str,
 ) -> Result<Vec<OutboxRow>, StorageError> {
+    commits_against(tx, state, group_id, |intent| {
+        let removal = matches!(
+            intent.get("type"),
+            Some(Json::String(k)) if k == "remove" || k == "remove_instances"
+        );
+        removal && intent.get("identity") == Some(&Json::String(identity.to_owned()))
+    })
+}
+
+/// The successions in `state` that take the group from `old_owner`, in order.
+///
+/// # Errors
+///
+/// As [`queued_removals`].
+pub fn successions_in(
+    tx: &dyn Tx,
+    state: &str,
+    group_id: &str,
+    old_owner: &str,
+) -> Result<Vec<OutboxRow>, StorageError> {
+    commits_against(tx, state, group_id, |intent| {
+        succession_from(intent) == Some(old_owner)
+    })
+}
+
+/// The owner that the commit of `intent` replaces, if it is a succession.
+#[must_use]
+pub fn succession_from(intent: &Json) -> Option<&str> {
+    match (intent.get("type"), intent.get("old_owner")) {
+        (Some(Json::String(kind)), Some(Json::String(old))) if kind == "succession" => Some(old),
+        _ => None,
+    }
+}
+
+fn commits_against(
+    tx: &dyn Tx,
+    state: &str,
+    group_id: &str,
+    wanted: impl Fn(&Json) -> bool,
+) -> Result<Vec<OutboxRow>, StorageError> {
     let mut out = Vec::new();
     for r in in_state(tx, state)? {
         if r.kind != "commit" || r.group_id.as_deref() != Some(group_id) {
@@ -860,11 +900,7 @@ pub fn removals_in(
         let Some(intent @ Json::Object(_)) = r.payload.get("intent") else {
             return Err(bad("outbox.payload intent"));
         };
-        let removal = matches!(
-            intent.get("type"),
-            Some(Json::String(k)) if k == "remove" || k == "remove_instances"
-        );
-        if removal && intent.get("identity") == Some(&Json::String(identity.to_owned())) {
+        if wanted(intent) {
             out.push(r);
         }
     }

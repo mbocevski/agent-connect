@@ -5,6 +5,7 @@
 use agentconnect_core::encoding::b64_decode;
 
 use super::{Databases, Node};
+use crate::json_object;
 use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
 use crate::store::{kv, outbox};
@@ -55,8 +56,17 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 return Ok(());
             }
             for (group_id, payload) in outbox::open_commits(tx)? {
-                if let Some(intent) = payload.get("intent") {
-                    note(&databases, &group_id, intent)?;
+                let Some(intent) = payload.get("intent") else {
+                    continue;
+                };
+                match outbox::succession_from(intent) {
+                    // Removes the old owner. The core notes that as it builds
+                    // the commit, so only one that is built already is left.
+                    Some(old) if payload.get("env").is_some() => {
+                        let whole = json_object! {"type": "remove", "identity": old};
+                        note(&databases, &group_id, &whole)?;
+                    }
+                    _ => note(&databases, &group_id, intent)?,
                 }
             }
             kv::set(tx, NOTED, "1")

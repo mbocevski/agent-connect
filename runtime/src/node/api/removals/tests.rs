@@ -1,11 +1,16 @@
 //! The human sees the noted removals and takes one back.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentconnect_core::{Identity, Rng};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::node::group_timer::tests::core_member;
 use crate::node::noted::tests::{World, in_core, world};
-use crate::node::test_support::query;
-use crate::platform::SqlValue;
+use crate::node::test_support::{node_on, query};
+use crate::platform::{FakeClock, SqlValue, TokioTimer};
 use crate::tokens::HumanDigest;
 
 const TOKEN: &str = "human token";
@@ -186,6 +191,74 @@ async fn a_removal_in_flight_cant_be_taken_back() {
     assert_eq!((w.noted(), w.rows()), (vec![], vec!["refused".to_owned()]));
 }
 
+/// A succession removes the old owner. Once its commit is built it may land
+/// unseen, so the note stays; one that isn't built yet is no removal, and
+/// taking the note back leaves it waiting.
+#[tokio::test]
+async fn a_built_succession_is_in_flight_too() {
+    let cases = [
+        ("queued", true, false, true),
+        ("refused", true, true, true),
+        ("refused", true, false, false),
+        ("queued", false, false, false),
+        // Built in the core, and its row doesn't have the commit yet.
+        ("queued", false, true, true),
+    ];
+    for (state, built, pending, stays) in cases {
+        let w = world();
+        let mut row = json!({"intent": w.succession()});
+        if built {
+            row["env"] = json!({});
+        }
+        w.old_row(&row.to_string(), state);
+        in_core(&w.node, &w.group, |g, c| {
+            g.note_removal(c, &w.peer, None).unwrap();
+            if pending {
+                g.update(c).unwrap();
+            }
+        });
+        let (answer, left) = if stays {
+            (refusal(409, "removal_in_flight"), vec![None])
+        } else {
+            (Ok(done()), vec![])
+        };
+        let what = format!("{state}, built: {built}, pending: {pending}");
+        assert_eq!(w.withdraw(None), answer, "{what}");
+        assert_eq!(
+            (w.noted(), w.rows()),
+            (left, vec![state.to_owned()]),
+            "{what}"
+        );
+    }
+}
+
+/// Built just after the check found nothing of it: the note stays.
+#[tokio::test]
+async fn a_succession_built_as_its_note_is_taken_back_keeps_it() {
+    let w = world();
+    let row = json!({"intent": w.succession()}).to_string();
+    w.old_row(&row, "queued");
+    in_core(&w.node, &w.group, |g, c| {
+        g.note_removal(c, &w.peer, None).unwrap();
+    });
+    let step = |built: bool| {
+        w.node
+            .route(|t| {
+                let done = if built {
+                    w.node.end_note(t, &w.group, &w.peer, None)
+                } else {
+                    w.node.unqueue(t, &w.group, &w.peer, None)
+                };
+                (done, None)
+            })
+            .map_err(|e| (e.status, e.code.as_str().to_owned()))
+    };
+    assert_eq!(step(false), Ok(()));
+    in_core(&w.node, &w.group, |g, c| g.update(c).map(drop)).unwrap();
+    assert_eq!(step(true), refusal(409, "removal_in_flight"));
+    assert_eq!(w.noted(), [None]);
+}
+
 /// Taken back after the outbox took up the row and before it built the commit:
 /// nothing is built or sent. If only one of its devices was taken back, the
 /// row's next turn removes the others.
@@ -267,4 +340,66 @@ async fn only_an_active_group_has_removals() {
     gone("not base64!");
     w.execute("UPDATE groups SET status = 'left'");
     gone(&w.group);
+}
+
+/// Until a group that this device came back to is confirmed, whoever let it in
+/// may be the one that a removal was for: nothing is taken back.
+#[tokio::test]
+async fn nothing_is_taken_back_before_the_group_is_confirmed() {
+    // When the group was made: its leaf has the certificate of that second.
+    let clock = Arc::new(FakeClock::new(Duration::from_secs(1_796_216_536)));
+    let (_dir, node, group) = node_on(clock, Arc::new(TokioTimer));
+    let id = Identity::generate(&Rng::for_test("removals/peer")).unwrap();
+    let peer = id.id();
+    {
+        let databases = node.databases().unwrap();
+        let mut client = databases.client().lock().unwrap();
+        client.keep_epoch_keys_for_testing(true);
+        client.keep_leaf_keys_for_testing(true);
+        client.list_resync_for_testing();
+    }
+    let (mut theirs, mut there) = core_member(&node, &group, &id);
+    theirs.keep_epoch_keys_for_testing(true);
+    theirs.keep_leaf_keys_for_testing(true);
+    theirs.list_resync_for_testing();
+    // Both leaves say that they take a re-sync.
+    let out = there.update(&theirs).unwrap();
+    there.confirm_pending_commit(&theirs, &out.msg_id).unwrap();
+    let ours = in_core(&node, &group, |g, c| {
+        g.process(c, &out.commit).unwrap();
+        let ours = g.update(c).unwrap();
+        g.confirm_pending_commit(c, &ours.msg_id).unwrap();
+        ours
+    });
+    there.process(&theirs, &ours.commit).unwrap();
+    // The peer goes on alone, and lets this device back in.
+    let missed = there.update(&theirs).unwrap();
+    there
+        .confirm_pending_commit(&theirs, &missed.msg_id)
+        .unwrap();
+    let (asked, mailbox) = in_core(&node, &group, |g, c| {
+        let own = agentconnect_core::identity::mailbox_id(&c.instance().public_key());
+        (g.request_resync(c, 3600).unwrap(), own)
+    });
+    let opened = there.open_resync(&theirs, &mailbox, asked.epoch, &asked.ct);
+    let answer = there
+        .answer_resync(&theirs, &opened.unwrap().unwrap())
+        .unwrap();
+    in_core(&node, &group, |g, c| {
+        c.join_resynced(g.group_id(), &answer.welcome.unwrap(), "k", b"")
+            .unwrap();
+    });
+    in_core(&node, &group, |g, c| {
+        g.note_removal(c, &peer, None).unwrap();
+        assert!(g.unconfirmed(c).unwrap().is_some());
+    });
+
+    let body = Json::from(&json!({"identity": peer, "mailbox_id": null}));
+    let taken = human(|h| node.withdraw_removal(h, &group, &body)).unwrap_err();
+    assert_eq!(
+        (taken.status, taken.code.as_str()),
+        (409, "resync_unconfirmed")
+    );
+    let noted = in_core(&node, &group, |g, c| g.noted_removals(c).unwrap());
+    assert_eq!(noted.len(), 1);
 }
