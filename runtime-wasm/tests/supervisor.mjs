@@ -2,7 +2,7 @@
 // (js/worker.js), with made-up workers and a made-up time.
 import assert from "node:assert/strict";
 
-import { CallError, DELAYS_MS, HELP, SLOW_MS, SOUND_MS, Supervisor } from "../js/supervisor.js";
+import { CallError, DELAYS_MS, HELP, SLOW_MS, SOUND_MS, Supervisor, noCodes } from "../js/supervisor.js";
 import { storageLock } from "../js/storage.js";
 import { serve } from "../js/worker.js";
 
@@ -57,6 +57,9 @@ function made({ open = async () => {}, tell = () => {}, refuse = () => false, hu
   return { supervisor, workers, told, timers, slow, time, next };
 }
 
+// What an application without the person's handle hears once the node is open.
+const RUNNING = { state: "running", why: "no_codes", help: noCodes() };
+
 const refused = (call, code) =>
   assert.rejects(call, (e) => e instanceof CallError && e.code === code);
 
@@ -66,7 +69,7 @@ const refused = (call, code) =>
   await refused(supervisor.call("early"), "not_running");
   assert.deepEqual(w.sent, []);
   await w.say("ready");
-  assert.deepEqual(told, [{ state: "running" }]);
+  assert.deepEqual(told, [RUNNING]);
   const good = supervisor.call("a", 1);
   const bad = assert.rejects(supervisor.call("b"), /^Error: no$/);
   const [[one, ...first], [two]] = w.sent;
@@ -93,7 +96,7 @@ const refused = (call, code) =>
   assert.equal(workers.length, 1);
   await next();
   await workers[1].say("ready");
-  assert.deepEqual(told.at(-1), { state: "running" });
+  assert.deepEqual(told.at(-1), RUNNING);
   assert.deepEqual(workers[1].sent, [], "nothing is sent again");
 }
 
@@ -122,7 +125,7 @@ const refused = (call, code) =>
   supervisor.restart();
   assert.equal(workers.length, before + 1);
   await workers.at(-1).say("ready");
-  assert.deepEqual(told.at(-1), { state: "running" });
+  assert.deepEqual(told.at(-1), RUNNING);
 }
 
 // What no other try changes is told at once, and a word nobody knows is
@@ -154,7 +157,7 @@ const refused = (call, code) =>
   assert.deepEqual(timers, []);
   assert.deepEqual(workers.map((w) => w.ended), [true, true, false]);
   await workers[2].say("ready");
-  assert.deepEqual(told.at(-1), { state: "running" });
+  assert.deepEqual(told.at(-1), RUNNING);
 }
 
 // A start that takes long, in loading or in opening: the page hears what helps
@@ -173,7 +176,7 @@ for (const loaded of [false, true]) {
   if (!loaded) await workers[0].say("ready");
   opened();
   await settled();
-  assert.deepEqual(told.at(-1), { state: "running" });
+  assert.deepEqual(told.at(-1), RUNNING);
   supervisor.restart();
   assert.ok(workers[0].ended);
   assert.equal(slow.length, 1, "the new one's");
@@ -259,7 +262,7 @@ for (const [loaded, why] of [[false, "worker"], [true, "panicked"]]) {
   no = false;
   await next();
   await workers[1].say("ready");
-  assert.deepEqual(told.at(-1), { state: "running" });
+  assert.deepEqual(told.at(-1), RUNNING);
 }
 
 // One that ran for long starts the row anew. One that was stopped stays so.
@@ -367,6 +370,40 @@ assert.match(HELP.storage, /may be full, or the data may be damaged/);
   assert.equal(await agents, "yes");
   assert.equal(got.length, 2, "no other one for this worker");
   supervisor.stop();
+}
+// Codes can't be compared without the person's handle. The application hears
+// so for its person each time the node is open, and nothing of it with the
+// handle. The text has more for a group whose messages wait for a comparison,
+// and never anything that the group says.
+{
+  const without = made();
+  await without.workers[0].say("ready");
+  assert.deepEqual(without.told, [{ state: "running", why: "no_codes", help: noCodes() }]);
+  await without.workers[0].say("ended", "panicked");
+  await without.next();
+  await without.workers[1].say("ready");
+  assert.deepEqual(without.told.at(-1), without.told[0]);
+  const withIt = made({ human: () => {} });
+  await withIt.workers[0].say("ready");
+  assert.deepEqual(withIt.told, [{ state: "running" }]);
+  withIt.supervisor.stop();
+
+  assert.match(noCodes(), /can't compare codes.*tell them so/);
+  // As `GET /v0/groups/{gid}` has it. Receivers that are missing
+  // (`delivery_held`) are another matter.
+  const group = (require_verified, self, members = 2) => ({
+    name: "Kept", purpose: "Kept", policy: { require_verified }, delivery_held: self === "verified",
+    trust_state: { self, verified_members: 0, auto_members: 0, members },
+  });
+  const waits = noCodes(group(true, "unverified"));
+  assert.ok(waits.startsWith(noCodes()) && waits.length > noCodes().length);
+  // Not after the owner's request: that answer is only the person's.
+  assert.match(waits, /You can leave the group\. If its owner .* ask them to remove you\.$/);
+  assert.ok(!waits.includes("Kept"));
+  const others = [group(true, "verified"), group(true, "unverified", 1), group(false, "unverified"),
+    group(undefined, "unverified"), {}];
+  for (const other of others)
+    assert.equal(noCodes(other), noCodes());
 }
 // One whose node doesn't open, as in a second tab, gets none.
 {

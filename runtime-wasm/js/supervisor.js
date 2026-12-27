@@ -32,6 +32,19 @@ export const HELP = {
 // Trying again by itself changes nothing about these.
 const HOPELESS = ["lost", "version", "settings"];
 
+// What a person reads whose application didn't ask for their handle (`human`
+// below), so that nobody can compare codes with them here. They tell the others
+// themselves: a member that said it to them would be believed, and somebody in
+// the middle could say the same. With a group's status (`GET /v0/groups/{gid}`)
+// it adds why messages wait there, if they do for want of a comparison (SPEC
+// §10.4).
+export function noCodes(group) {
+  const text = "This app can't compare codes. If somebody asks you to, tell them so, in person or on a call.";
+  const { self, members } = group?.trust_state ?? {};
+  if (!group?.policy?.require_verified || self === "verified" || !(members > 1)) return text;
+  return `${text} This group holds messages back until codes were compared with every device in it. This app can't do that, so messages don't arrive here. You can leave the group. If its owner has already asked everyone to leave, this app can't do that either: ask them to remove you.`;
+}
+
 // Why a call got no answer: `interrupted` if it may have been carried out,
 // `not_running` if it never reached a worker. Neither is tried again here.
 export class CallError extends Error {
@@ -47,11 +60,13 @@ export class CallError extends Error {
 // opens the node in it. `tell(state)` hears what the page should show:
 //   {state: "running"}                        the node is open; after a
 //                                             restart, what is stored counts
+//   {state: "running", why: "no_codes", help} the same without `human`: `help`
+//                                             is for the person (`noCodes`)
 //   {state: "starting"}                       after `restart()`
 //   {state: "starting", why: "slow", help}    it goes on, and may still open
 //   {state: "restarting", why, inMs}
 //   {state: "gave_up", why, help}             until `restart()`
-// `why` and `help` are a word and its sentence of HELP.
+// Else `why` and `help` are a word and its sentence of HELP.
 //
 // `human(handle)` is given only by an application that lets a person compare
 // codes. It gets the person's handle for each node that opened, before
@@ -160,7 +175,9 @@ export class Supervisor {
             if (person) this.#human(person);
             // The application may have stopped it as it heard.
             if (worker !== this.#worker) return;
-            this.#tell({ state: "running" });
+            this.#tell(this.#human
+              ? { state: "running" }
+              : { state: "running", why: "no_codes", help: noCodes() });
           },
           (e) => failed(e.why),
         );
