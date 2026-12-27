@@ -32,7 +32,9 @@ Python workspace (`uv sync --all-packages`), and all git hooks via prek.
    squash commit. Labels go on the command line: `just pr skip-changelog`. For a
    branch stacked on another open PR's branch, the title and body come from the
    branch's own first commit (the one after the base PR's head), and
-   `just merge` refuses a PR whose title another open PR also has.
+   `just merge` refuses a PR whose title another open PR also has. On a branch
+   you rebased or amended after pushing it, `just pr` stops before the tests
+   and prints the push that replaces it.
 5. If `main` moved on (`just merge` refuses a branch behind `main`, unless
    it is part of a tested batch or there is a merge queue), or the branch has conflicts, run
    `just update-branch <pr-number>` from the branch's checkout. It rebases

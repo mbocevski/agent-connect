@@ -328,11 +328,51 @@ def test_pr_pushes_nothing_when_the_tests_fail(checkout: Checkout) -> None:
     assert checkout.git("ls-remote", "origin", "refs/heads/feat") == ""
 
 
+def _just_pr(checkout: Checkout) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPTS / "pr.sh")],
+        cwd=checkout.work,
+        env=checkout.env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_pr_stops_on_a_rewritten_branch_before_the_tests(checkout: Checkout) -> None:
+    checkout.git("push", "-q", "origin", "feat")
+    pushed = checkout.head()
+    checkout.git("commit", "-q", "--amend", "-m", "feat: a, reworded")
+    result = _just_pr(checkout)
+    assert result.returncode == 1
+    lease = f"git push --force-with-lease=refs/heads/feat:{pushed} origin HEAD:refs/heads/feat"
+    assert lease in result.stderr
+    assert checkout.calls() == []
+    assert checkout.git("ls-remote", "origin", "refs/heads/feat").split()[0] == pushed
+
+
+def test_pr_goes_on_when_the_push_only_adds_commits(checkout: Checkout) -> None:
+    checkout.git("push", "-q", "origin", "feat")
+    checkout.commit("b.txt", "b\n", "feat: b")
+    result = _just_pr(checkout)
+    assert result.returncode == 0, result.stderr
+    assert checkout.calls() == ["tests", "push"]
+
+
+def test_pr_stops_when_the_remote_cant_be_asked(checkout: Checkout) -> None:
+    checkout.git("remote", "set-url", "origin", str(checkout.tmp / "gone.git"))
+    result = _just_pr(checkout)
+    assert result.returncode == 1
+    assert "couldn't ask GitHub where feat is" in result.stderr
+    assert checkout.calls() == []
+
+
 def test_pr_and_update_branch_run_the_tests_before_the_push() -> None:
     for name in ("pr.sh", "update-branch.sh"):
         text = (SCRIPTS / name).read_text(encoding="utf-8")
         code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-        assert code.index("test-before-push.sh") < code.index("git push"), name
+        # The command, at the start of its line: not one a message prints.
+        assert code.index("test-before-push.sh") < code.index("\ngit push "), name
         assert code.index("test-before-push.sh") < code.index("ssh-keepalive.sh"), name
 
 
