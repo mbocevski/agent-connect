@@ -1055,6 +1055,44 @@ async def texts(member: Member, count: int) -> list[str]:
 
 
 @pytest.mark.timeout(240)
+async def test_a_member_that_joined_goes_on_in_a_new_worker(
+    page: Page, listed_relay: RelayProcess
+) -> None:
+    """A member on the browser's own storage joins a group and talks in it, and
+    its worker ends. The next one has the group in the epoch it was in, the
+    message that had arrived and wasn't dealt with, and the one sent
+    meanwhile, each once and in order. The one it was done with stays away."""
+    main, other = Member(page, listed_relay, "main"), Member(page, listed_relay, "other")
+    await main.open()
+    await other.open()
+    group = (await other.done("POST", "/v0/groups", {"name": "Kept"}))["group_id"]
+    url = (await other.done("POST", f"/v0/groups/{group}/invites", {}))["url"]
+    await main.done("POST", "/v0/invites/accept", {"url": url})
+    await joined(other, group, main)
+    path = f"/v0/groups/{group}/messages"
+    await main.done("POST", path, {"text": "text 1"})
+    assert await texts(other, 1) == ["text 1"]
+    await other.done("POST", path, {"text": "text 2"})
+    assert await texts(main, 1) == ["text 2"]
+
+    await other.done("POST", path, {"text": "text 3"})
+    # It has arrived, and the agent gives it back unanswered.
+    batch = await main.until("GET", "/v0/deliveries", lambda b: b["deliveries"] and b)
+    ids = [d["delivery_id"] for d in batch["deliveries"]]
+    await main.done("POST", "/v0/deliveries/release", {"lease": batch["lease"], "ids": ids})
+    before = await main.done("GET", f"/v0/groups/{group}")
+    await page.evaluate("() => window.endWorker('main')")
+    await other.done("POST", path, {"text": "text 4"})
+    await main.open()
+    after = await main.done("GET", f"/v0/groups/{group}")
+    kept = ("epoch", "name", "status", "members")
+    assert [after[k] for k in kept] == [before[k] for k in kept]
+    assert await texts(main, 2) == ["text 3", "text 4"]
+    await main.done("POST", path, {"text": "text 5"})
+    assert await texts(other, 1) == ["text 5"]
+
+
+@pytest.mark.timeout(240)
 @pytest.mark.parametrize("in_transaction", [False, True], ids=["outside", "inside"])
 @pytest.mark.parametrize("in_task", [False, True], ids=["call", "task"])
 async def test_a_module_that_panicked_is_replaced(
