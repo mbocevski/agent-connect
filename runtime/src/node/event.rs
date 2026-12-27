@@ -132,6 +132,7 @@ mod tests {
             previous_policy: None,
             policy,
             voters: Vec::new(),
+            resynced: None,
             discarded_own_pending: false,
         }
     }

@@ -35,11 +35,12 @@ use crate::knock::{KNOCK_FUTURE_SECS, Knock, KnockExpectation, KnockSecret, Veri
 use crate::leaf_keys::{self, KeptKeys};
 use crate::ledger::{LEDGER_GRACE_SECS, ReplayLedger, remember_once};
 use crate::mls::{
-    CS, CommitAad, EXT_SEALED_VOTES, GroupContextInfo, InstanceSigner, KEM_CIPHERTEXT_LEN,
-    KEPT_CAPABILITIES, LeafInfo, MAX_PAST_EPOCHS, capabilities, check_group_context,
-    check_group_info_extensions, check_tree_keys, check_welcome_kem_outputs, commit_aad,
-    group_context_extensions, guard, instance_cert_bytes, join_config, join_config_with_padding,
-    leaf_extensions, leaf_mailbox, lists, parse_commit_aad, validate_key_package, validate_leaf,
+    CS, CommitAad, EXT_RESYNC, EXT_SEALED_VOTES, GroupContextInfo, InstanceSigner,
+    KEM_CIPHERTEXT_LEN, KEPT_CAPABILITIES, LeafInfo, MAX_PAST_EPOCHS, capabilities,
+    check_group_context, check_group_info_extensions, check_tree_keys, check_welcome_kem_outputs,
+    commit_aad, group_context_extensions, guard, instance_cert_bytes, join_config,
+    join_config_with_padding, leaf_extensions, leaf_mailbox, lists, parse_commit_aad,
+    parse_resync_aad, validate_key_package, validate_leaf,
 };
 use crate::padding::bucket_for;
 use crate::policy::{
@@ -48,8 +49,8 @@ use crate::policy::{
 };
 use crate::provider::{Provider, Store, StoreFaults};
 use crate::records::{self, OwnCommits, PendingRecord, PreviousMembers, wire_hash};
-use crate::resync::keys;
 use crate::resync::seal::{ResyncKey, epochs_to_name};
+use crate::resync::{ResyncRequest, keys};
 use crate::rng::Rng;
 use crate::sas::{self, Participant, Sas, SasNonce};
 use crate::sealed::EpochKey;
@@ -195,6 +196,10 @@ pub struct CommitSummary {
     /// carried, sorted; empty for any other commit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voters: Vec<String>,
+    /// For a commit that let an instance back in (SPEC §9.6), who came back.
+    /// `added` and `removed` are empty then: the members are the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resynced: Option<ResyncedMember>,
     /// Whether this commit (another member's, at the epoch of this
     /// instance's own pending commit) won the epoch: the pending commit was
     /// discarded and should be rebuilt if still needed (SPEC §8.3).
@@ -206,9 +211,14 @@ impl CommitSummary {
     /// the envelope's `routing` (SPEC §7.1, `relay_misbehaviour`).
     #[must_use]
     pub fn routing(&self) -> Routing {
+        let back = self.resynced.as_ref().map(|r| &r.member);
+        let mailboxes = |of: &[MemberInfo]| {
+            let all = of.iter().chain(back);
+            all.map(|m| m.mailbox_id.clone()).collect()
+        };
         Routing {
-            add: self.added.iter().map(|m| m.mailbox_id.clone()).collect(),
-            remove: self.removed.iter().map(|m| m.mailbox_id.clone()).collect(),
+            add: mailboxes(&self.added),
+            remove: mailboxes(&self.removed),
         }
     }
 }
@@ -426,6 +436,12 @@ impl<S: Store> Client<S> {
     #[doc(hidden)]
     pub fn list_as_0_2_0_for_testing(&mut self) {
         self.capabilities = crate::mls::capabilities_of_0_2_0();
+    }
+
+    /// From now on this instance's leaves list `ac_resync` too. **Tests only.**
+    #[cfg(test)]
+    pub(crate) fn list_resync_for_testing(&mut self) {
+        self.capabilities = crate::mls::capabilities_with_resync();
     }
 
     /// From now on this instance's leaves list what this version lists, as after
@@ -1808,6 +1824,8 @@ enum WelcomeWrap<'a> {
     Invite(&'a Invite),
     /// Under the knock's `welcome_key` (SPEC §6.6.4 step 4).
     Knock(KnockSecret),
+    /// To the leaf that the commit replaces (SPEC §9.6).
+    Resync(resync_commit::ToLeaf),
 }
 
 impl WelcomeWrap<'_> {
@@ -1815,6 +1833,7 @@ impl WelcomeWrap<'_> {
         match self {
             Self::Invite(invite) => invite.secret().wrap_welcome(rng, welcome),
             Self::Knock(secret) => secret.wrap_welcome(rng, welcome),
+            Self::Resync(leaf) => leaf.seal(welcome),
         }
     }
 }
@@ -1863,6 +1882,8 @@ struct Inspection {
     left: Vec<MemberInfo>,
     /// The policy before and after, if the commit changes it.
     policy_change: Option<(GroupPolicy, GroupPolicy)>,
+    /// The request that the commit answers, by its SHA-256.
+    resync: Option<[u8; 32]>,
     /// Whose succession votes it carried, sorted.
     voters: Vec<String>,
 }
@@ -2286,6 +2307,7 @@ impl Group {
                 identities_after: staying.iter().map(|m| m.identity.clone()).collect(),
                 identities_kept: staying.iter().map(|m| m.identity.clone()).collect(),
                 succession: None,
+                resync: false,
             },
         )
     }
@@ -3279,18 +3301,14 @@ impl Group {
         commit_aad(&CommitAad::SealedVotes(sealed))
     }
 
-    /// A commit's `authenticated_data`: empty, or a succession commit's
-    /// votes (SPEC §9.2). Which of the two forms they must have follows from
+    /// The votes in a succession commit's `authenticated_data` (SPEC §9.2). Which of the two forms they must have follows from
     /// the leaves of the epoch the commit is made in, so every member decides
     /// alike, and nobody can choose the readable one.
     fn succession_facts<S: Store>(
         &self,
         client: &Client<S>,
-        aad: &[u8],
-    ) -> Result<Option<SuccessionFacts>> {
-        let Some(carried) = parse_commit_aad(aad)? else {
-            return Ok(None);
-        };
+        carried: CommitAad,
+    ) -> Result<SuccessionFacts> {
         let must_seal = self.members_without_sealed_votes()?.is_empty();
         let json = match carried {
             CommitAad::Votes(json) if !must_seal => Zeroizing::new(json),
@@ -3302,10 +3320,25 @@ impl Group {
         };
         let votes = SuccessionVotes::from_json(&json)
             .map_err(|_| Error::Unauthorized("succession votes"))?;
-        Ok(Some(SuccessionFacts {
+        Ok(SuccessionFacts {
             votes,
             group_id: self.group_id().to_vec(),
-        }))
+        })
+    }
+
+    /// What a commit carries in its `authenticated_data`: the request to come
+    /// back that it answers (SPEC §9.6), or succession votes (§9.2).
+    fn carried<S: Store>(
+        &self,
+        client: &Client<S>,
+        aad: &[u8],
+    ) -> Result<(Option<ResyncRequest>, Option<SuccessionFacts>)> {
+        if let Some(sealed) = parse_resync_aad(aad)? {
+            return Ok((Some(self.open_answered(client, &sealed)?), None));
+        }
+        let votes = parse_commit_aad(aad)?;
+        let succession = votes.map(|v| self.succession_facts(client, v));
+        Ok((None, succession.transpose()?))
     }
 
     fn inspect_commit<S: Store>(
@@ -3316,7 +3349,7 @@ impl Group {
         aad: &[u8],
     ) -> Result<Inspection> {
         let current = check_group_context(self.mls.extensions())?;
-        let succession = self.succession_facts(client, aad)?;
+        let (request, succession) = self.carried(client, aad)?;
         let committer = self.member_info(committer)?;
         let mut added = Vec::new();
         let mut added_refs = Vec::new();
@@ -3371,18 +3404,7 @@ impl Group {
             }
         }
         let updated = self.updated_leaf(staged, &committer)?;
-        if let Some(tree) = staged
-            .export_ratchet_tree(client.provider.crypto(), self.mls.export_ratchet_tree())
-            .map_err(mls)?
-        {
-            check_tree_keys(
-                tree.leaves()
-                    .filter_map(|l| l.tls_serialize_detached().ok()),
-                tree.parents()
-                    .filter_map(|p| p.tls_serialize_detached().ok()),
-            )?;
-        }
-
+        self.check_new_tree(client, staged)?;
         let removed_leaves: BTreeSet<u32> = removed.iter().map(|m| m.leaf_index).collect();
         let members = self.members()?;
         check_unique_instances(&members, &removed_leaves, updated.as_ref(), &added)?;
@@ -3405,9 +3427,13 @@ impl Group {
             identities_after,
             identities_kept,
             succession,
+            resync: request.is_some(),
         };
         authorize(&current.policy, &facts)?;
-        if let Some(p) = facts.new_policy.as_ref() {
+        if let Some(request) = &request {
+            self.check_answer(staged, &committer, request)?;
+        }
+        if let Some(p) = &facts.new_policy {
             check_anchor(p, self.group_id())?;
         }
         Ok(Inspection {
@@ -3417,8 +3443,23 @@ impl Group {
             removed,
             left,
             policy_change,
+            resync: request.map(|r| r.digest()),
             voters,
         })
+    }
+
+    /// The key lengths in the tree that a commit leads to (SPEC §3.1).
+    fn check_new_tree<S: Store>(&self, client: &Client<S>, staged: &StagedCommit) -> Result<()> {
+        let tree = staged
+            .export_ratchet_tree(client.provider.crypto(), self.mls.export_ratchet_tree())
+            .map_err(mls)?;
+        let Some(tree) = tree else { return Ok(()) };
+        check_tree_keys(
+            tree.leaves()
+                .filter_map(|l| l.tls_serialize_detached().ok()),
+            tree.parents()
+                .filter_map(|p| p.tls_serialize_detached().ok()),
+        )
     }
 
     fn summary(
@@ -3427,8 +3468,22 @@ impl Group {
         discarded_own_pending: bool,
     ) -> Result<CommitSummary> {
         let members = self.members().unwrap_or_default();
-        let added = inspection
-            .added
+        let (mut inspected_added, mut removed) = (inspection.added, inspection.removed);
+        let resynced = match inspection.resync {
+            Some(request) => {
+                inspected_added.clear();
+                let member = removed.pop().ok_or(Error::Internal("nobody came back"))?;
+                let new = (members.iter()).find(|m| m.mailbox_id == member.mailbox_id);
+                let new_leaf_index = new.filter(|_| self.is_active()).map(|m| m.leaf_index);
+                Some(ResyncedMember {
+                    member,
+                    new_leaf_index,
+                    request: request.to_vec(),
+                })
+            }
+            None => None,
+        };
+        let added = inspected_added
             .iter()
             .map(|a| {
                 members
@@ -3443,12 +3498,13 @@ impl Group {
             epoch: self.epoch(),
             committer: inspection.committer,
             added,
-            removed: inspection.removed,
+            removed,
             left: inspection.left,
             policy_changed: policy.is_some(),
             previous_policy,
             policy,
             voters: inspection.voters,
+            resynced,
             discarded_own_pending,
         })
     }
@@ -4539,6 +4595,11 @@ fn delete_mls_group<S: Store>(client: &Client<S>, mls: &mut MlsGroup) -> Result<
     mls.delete(client.provider.storage()).map_err(storage)?;
     client.store().delete_group_mls_rows(&group_id)
 }
+
+mod resync_commit;
+#[cfg(test)]
+mod resync_commit_tests;
+pub use resync_commit::{OpenedResync, ResyncedMember};
 
 #[cfg(test)]
 mod add_lifetime_tests;

@@ -479,6 +479,9 @@ pub(crate) struct CommitFacts {
     /// The votes a succession commit carries in its `authenticated_data`
     /// (SPEC §9.2), with the group they must name.
     pub succession: Option<SuccessionFacts>,
+    /// The commit answers a request to come back (SPEC §9.6). What the
+    /// request itself has to be is checked with the group's leaves.
+    pub resync: bool,
 }
 
 /// A succession commit's votes and the group it is in.
@@ -537,6 +540,9 @@ pub(crate) fn authorize(policy: &GroupPolicy, facts: &CommitFacts) -> Result<()>
     // its reset of every `vote_seq` entry included (never "lowered").
     if let Some(succession) = &facts.succession {
         return authorize_succession(policy, facts, succession);
+    }
+    if facts.resync {
+        return authorize_resync(policy, facts);
     }
     let committer = facts.committer.as_str();
     for added in &facts.adds {
@@ -646,8 +652,32 @@ pub fn authorize_facts_for_testing(
         identities_after: texts("identities_after")?.into_iter().collect(),
         identities_kept: texts("identities_kept")?.into_iter().collect(),
         succession: None,
+        resync: false,
     };
     authorize(in_force, &facts)
+}
+
+/// The commit that lets an instance back in (SPEC §9.6, ADR-014): any member,
+/// since the membership stays the same. It replaces one leaf of one identity
+/// and does nothing else, but that an owner's commit raises the round while
+/// succession is set, as every owner's commit does.
+fn authorize_resync(policy: &GroupPolicy, facts: &CommitFacts) -> Result<()> {
+    let refused = || Error::Unauthorized("a re-sync commit replaces one leaf and nothing else");
+    let ([added], [removed]) = (facts.adds.as_slice(), facts.removes.as_slice()) else {
+        return Err(refused());
+    };
+    if removed.self_proposed || removed.identity != *added {
+        return Err(refused());
+    }
+    let raises = policy.succession.is_some() && policy.role_of(&facts.committer) == Role::Owner;
+    let expected = raises.then(|| GroupPolicy {
+        succession_round: policy.succession_round + 1,
+        ..policy.clone()
+    });
+    if facts.new_policy != expected {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// The succession commit (SPEC §9.2, ADR-008): any admin, with votes that
@@ -902,6 +932,7 @@ mod tests {
             identities_after: BTreeSet::new(),
             identities_kept: BTreeSet::new(),
             succession: None,
+            resync: false,
         }
     }
 
