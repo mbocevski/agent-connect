@@ -1,14 +1,46 @@
 //! The cadence Update (SPEC 3.1, `GroupService.update_due`): when this
 //! instance renews its leaf before its next send.
 
+use agentconnect_core::group::QUIET_AT_KEYS;
+use agentconnect_core::resync::MAX_LEAVES;
+
 use crate::pyjson::Json;
 
-/// Seconds after this instance's last own commit that its leaf is renewed
-/// (`UPDATE_AFTER_SECS`).
+/// How often this instance renews its leaf by itself, by how many leaf keys it
+/// has: each renewal adds one until the others are seen to have followed, and a
+/// request to come back names at most [`MAX_LEAVES`] (ADR-014).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// About once a day, or after about 1000 messages.
+    Daily,
+    /// About once a week, from [`QUIET_AT_KEYS`] on.
+    Weekly,
+    /// Never: each further one would push out a kept key.
+    Never,
+}
+
+impl Pace {
+    /// With `kept_keys` old keys beside the current one.
+    #[must_use]
+    pub const fn of(kept_keys: usize) -> Self {
+        match kept_keys + 1 {
+            ..QUIET_AT_KEYS => Self::Daily,
+            QUIET_AT_KEYS..MAX_LEAVES => Self::Weekly,
+            _ => Self::Never,
+        }
+    }
+}
+
+/// [`UPDATE_AFTER_SECS`] at [`Pace::Weekly`]. The messages don't count then: a
+/// busy group would use up the keys' places quickly.
+pub const WEEKLY_UPDATE_AFTER_SECS: i64 = 7 * 24 * 3600;
+
+/// Seconds after this instance's last own commit with a new leaf key that it
+/// renews the key again (`UPDATE_AFTER_SECS`).
 pub const UPDATE_AFTER_SECS: i64 = 24 * 3600;
 
-/// Messages after this instance's last own commit that its leaf is renewed,
-/// at most (`UPDATE_AFTER_MESSAGES`).
+/// Messages after this instance's last own commit with a new leaf key that it
+/// renews the key again, at most (`UPDATE_AFTER_MESSAGES`).
 pub const UPDATE_AFTER_MESSAGES: i64 = 1000;
 
 /// How far below [`UPDATE_AFTER_MESSAGES`] the threshold is drawn
@@ -51,16 +83,36 @@ pub fn has_passed(since: i64, secs: i64, now: i64) -> bool {
 
 /// Whether this instance renews its leaf before its next send
 /// (`GroupService.update_due`, SPEC 3.1): a day, or its drawn number of
-/// messages, after its last own commit.
+/// messages, after its last own commit that renewed it.
 #[must_use]
 pub fn update_due(group: &crate::store::GroupRow, instance_id: &str, now: i64) -> bool {
     has_passed(group.last_own_commit_at, UPDATE_AFTER_SECS, now)
         || group.msgs_since_commit >= update_threshold(&group.group_id, group.epoch, instance_id)
 }
 
+/// [`update_due`] at [`Pace::Weekly`].
+#[must_use]
+pub fn weekly_update_due(group: &crate::store::GroupRow, now: i64) -> bool {
+    has_passed(group.last_own_commit_at, WEEKLY_UPDATE_AFTER_SECS, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pace_goes_by_the_number_of_keys() {
+        for (kept, pace) in [
+            (0, Pace::Daily),
+            (62, Pace::Daily),
+            (63, Pace::Weekly),
+            (254, Pace::Weekly),
+            (255, Pace::Never),
+            (256, Pace::Never),
+        ] {
+            assert_eq!(Pace::of(kept), pace, "{kept}");
+        }
+    }
 
     const NOW: i64 = 1_800_000_000;
 

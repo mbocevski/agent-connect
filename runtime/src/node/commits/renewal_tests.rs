@@ -625,7 +625,7 @@ async fn the_details_show_the_age_of_the_key() {
         let details = w.node.transact(None, |t| renewal::details(t, &w.id));
         Value::from(&details.unwrap().unwrap())
     };
-    let shown = |at: Option<i64>, overdue: bool, paused: Option<&str>| json!({"renewed_at": at, "overdue": overdue, "paused": paused});
+    let shown = |at: Option<i64>, overdue: bool, paused: Option<&str>| json!({"renewed_at": at, "overdue": overdue, "weekly": false, "paused": paused});
     let now = w.node.now_secs();
     assert_eq!(details(&w), shown(Some(now), false, None));
     change(&w, |r| r.renewed_at = None);
@@ -636,6 +636,15 @@ async fn the_details_show_the_age_of_the_key() {
     // Renewed, and not looked at since.
     change(&w, |r| r.leaf = "another".into());
     assert_eq!(details(&w), shown(Some(now), false, None));
+    for (old, weekly, paused) in [(63, true, Value::Null), (255, false, json!("kept_keys"))] {
+        let w = admin().await;
+        keeps(&w, old);
+        let shown = details(&w);
+        assert_eq!(
+            (&shown["weekly"], &shown["paused"]),
+            (&json!(weekly), &paused)
+        );
+    }
 
     // The owner with `succession` set, whose key is overdue all the same.
     let mut policy = w.theirs.policy().unwrap();
@@ -830,4 +839,235 @@ async fn each_of_the_keys_times_is_counted() {
         query(&w.node, "SELECT 1 FROM kv WHERE key = 'future-times'").len(),
         0
     );
+}
+
+/// Lets the node keep old keys, and has it drop updates of its own until it
+/// keeps `n`, besides its current one.
+fn keeps(w: &World, n: usize) {
+    let databases = w.node.databases().unwrap();
+    let mut client = databases.client().lock().unwrap();
+    client.keep_leaf_keys_for_testing(true);
+    let gid = b64_decode(&w.id, "group_id").unwrap();
+    let mut group = client.load_group(&gid).unwrap().unwrap();
+    while group.own_leaf(&client).unwrap().kept_keys < n {
+        group.update(&client).unwrap();
+        group.discard_pending_commit(&client).unwrap();
+    }
+}
+
+/// The other member's next two commits: by the second it has followed.
+async fn follows(w: &mut World) {
+    for _ in 0..2 {
+        let commit = w.update();
+        arrives(w, &commit).await;
+    }
+}
+
+const DAY: i64 = 86_400;
+
+/// With 64 keys, the current one counted, the next update is due 6 to 8 days
+/// after the last, and is built then. With 256 there is none, until the others
+/// are seen to have followed.
+#[tokio::test]
+async fn updates_come_once_a_week_from_64_keys_on_and_stop_at_256() {
+    let mut w = admin().await;
+    keeps(&w, 63);
+    due(&w);
+    let renewed = stored(&w).renewed_at.unwrap();
+    let next_look = check(&w).unwrap();
+    assert_eq!(started(&w), None);
+    let week = renewed + 6 * DAY..=renewed + 8 * DAY;
+    assert!(week.contains(&stored(&w).due()), "{:?}", stored(&w));
+    assert!(
+        next_look <= w.node.now_secs() + 3600,
+        "others may have followed"
+    );
+    due(&w);
+    check(&w);
+    let seq = started(&w).expect("a week later");
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+    ended(&w, seq);
+    let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+    w.theirs.process(&w.them, &commit).unwrap();
+
+    keeps(&w, 255);
+    check(&w);
+    due(&w);
+    check(&w);
+    assert_eq!(started(&w), None, "256 keys");
+    follows(&mut w).await;
+    check(&w);
+    let daily = stored(&w);
+    let day = daily.renewed_at.unwrap() + 18 * 3600..=daily.renewed_at.unwrap() + 22 * 3600;
+    assert!(day.contains(&daily.due()), "{daily:?}");
+    due(&w);
+    check(&w);
+    assert!(started(&w).is_some());
+}
+
+/// Before a message one goes 7 days after the last from 64 keys on, however many
+/// messages there were, and none at 256. With fewer than 64 it is a day.
+#[tokio::test]
+async fn an_update_before_a_message_is_as_rare_as_the_keys_ask() {
+    let mut w = admin().await;
+    let both = &["commit", "application"][..];
+    let alone = &["application"][..];
+    for (old, ago, kinds) in [
+        (62, DAY, both),
+        (63, 7 * DAY - 60, alone),
+        (63, 7 * DAY, both),
+        (255, 400 * DAY, alone),
+        (0, DAY, both),
+    ] {
+        if old == 0 {
+            follows(&mut w).await;
+        } else {
+            keeps(&w, old);
+        }
+        let last = w.node.now_secs() - ago;
+        write(
+            &w.node,
+            &format!("UPDATE groups SET last_own_commit_at = {last}, msgs_since_commit = 5000"),
+        );
+        crate::node::outbox::tests::queue(&w.node, &w.id);
+        let relay = async {
+            for kind in kinds {
+                let sent = next(&mut w.peer).await;
+                assert_eq!(sent["env"]["kind"], *kind, "{old} old keys, {ago} s");
+                say(&w.peer, &accepted(&sent));
+                if *kind == "commit" {
+                    let commit = sent["env"]["ct"].as_str().unwrap();
+                    let commit = b64_decode(commit, "ct").unwrap();
+                    w.theirs.process(&w.them, &commit).unwrap();
+                }
+            }
+        };
+        tokio::join!(step(&w.node), relay);
+    }
+}
+
+/// With 256 keys an update that was queued before is dropped, and nothing is
+/// said of it. A change that a person made is built all the same, and with
+/// fewer keys the update is, too.
+#[tokio::test]
+async fn a_queued_update_is_dropped_once_there_are_256_keys() {
+    let update = r#"{"type": "update"}"#;
+    let floor = r#"{"type": "policy", "changes": {"floor": "moderated"}}"#;
+    let dropped = Ran::Failed(BENIGN.into());
+    for (old, intent, ends, commits) in [
+        (254, update, Ran::Done, 1),
+        (255, update, dropped, 0),
+        (255, floor, Ran::Done, 1),
+    ] {
+        let mut w = admin().await;
+        let seq = queue_commit(&w.node, &w.id, intent);
+        keeps(&w, old);
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!((ran, sent.len()), (Ok(ends), commits), "{old} old keys");
+    }
+}
+
+/// An update of a group that the core doesn't have ends, and isn't tried again
+/// and again.
+#[tokio::test]
+async fn a_queued_update_of_a_group_the_core_doesnt_have_ends() {
+    let mut w = admin().await;
+    let seq = queue_commit(&w.node, &w.id, r#"{"type": "update"}"#);
+    {
+        let databases = w.node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let gid = b64_decode(&w.id, "group_id").unwrap();
+        let group = client.load_group(&gid).unwrap().unwrap();
+        group.delete(&client).unwrap();
+    }
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert!(matches!(ran, Ok(Ran::Failed(_))), "{ran:?}");
+    assert_eq!(sent.len(), 0);
+}
+
+/// An approved join request of a new identity, whose Add can be queued.
+fn approved(w: &World, label: &str) {
+    use agentconnect_core::clock::SystemClock;
+    use agentconnect_core::invite::InviteSecret;
+    use agentconnect_core::{Identity, MemoryStore, Rng};
+    let rng = Rng::for_test(&format!("quiet-add/{label}"));
+    let clock = std::sync::Arc::new(SystemClock);
+    let instance = Identity::generate(&rng)
+        .unwrap()
+        .create_instance(&rng, clock.as_ref())
+        .unwrap();
+    let secret = InviteSecret::generate(&rng).unwrap();
+    let invite_id = secret.id_b64();
+    let joiner = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+    let request = joiner.create_join_request(&secret, "Jo").unwrap();
+    w.node
+        .keys()
+        .put(&format!("invite/{invite_id}"), secret.secret())
+        .unwrap();
+    let now = w.node.now_secs();
+    let invite = invites::NewInvite {
+        invite_id: &invite_id,
+        group_id: &w.id,
+        expires_at: now + 3600,
+        max_uses: 1,
+        status: "open",
+        replica: false,
+        instance: None,
+        pinned_only: false,
+        no_fallback: false,
+        or_introduced: false,
+    };
+    let approval = invites::NewApproval {
+        request_id: "r1",
+        invite_id: &invite_id,
+        group_id: &w.id,
+        request: &agentconnect_core::encoding::b64(&request.to_json().unwrap()),
+        identity: joiner.instance().identity(),
+        display_name: "Jo",
+        mailbox_id: &request.mailbox_id,
+        received_at: now,
+        kp_ref: Some("kp1"),
+        instance_id: None,
+    };
+    w.node
+        .outbox_stored(|tx| {
+            invites::add_invite(tx, &invite, now)?;
+            invites::add_approval(tx, &approval)?;
+            invites::set_approval_status(tx, "r1", "approving")?;
+            let asked = json!({"kind": "join_request", "sender": request.mailbox_id});
+            let sender = crate::envelope::inbox_sender(&asked);
+            inbox::record(tx, &sender, "r1", None, "done", now, None, None)
+        })
+        .unwrap();
+}
+
+/// The update before a message is due by the age of the leaf's key: an Add that
+/// left the leaf as it was doesn't put it off.
+#[tokio::test]
+async fn an_add_that_keeps_the_leaf_doesnt_put_the_next_update_off() {
+    for (old, renews) in [(62, true), (63, false)] {
+        let mut w = admin().await;
+        let mut policy = w.theirs.policy().unwrap();
+        policy.invite = agentconnect_core::policy::InvitePermission::Admins;
+        // Or the Add would change it, and so have a path.
+        policy.floor_pinned = true;
+        let out = w.theirs.set_policy(&w.them, &policy).unwrap();
+        let commit = w.commit(&out);
+        arrives(&mut w, &commit).await;
+        keeps(&w, old);
+        approved(&w, &old.to_string());
+        write(
+            &w.node,
+            "UPDATE groups SET last_own_commit_at = 7, msgs_since_commit = 5000",
+        );
+        let seq = queue_commit(&w.node, &w.id, r#"{"type": "add", "request_id": "r1"}"#);
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!(ran, Ok(Ran::Done));
+        assert_eq!(sent[0]["env"]["kind"], "commit");
+        let times = "SELECT last_own_commit_at = 7, msgs_since_commit FROM groups";
+        let (kept, messages) = if renews { (0, 0) } else { (1, 5000) };
+        let want = [[SqlValue::Integer(kept), SqlValue::Integer(messages)]];
+        assert_eq!(query(&w.node, times), want, "{old} old keys");
+    }
 }

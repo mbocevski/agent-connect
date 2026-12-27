@@ -235,6 +235,11 @@ impl KeptKeys {
         }
     }
 
+    /// How many are kept.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
     /// Notes that `member` sealed something in `epoch`; whether that is news
     /// for a key kept here.
     pub fn hear(&mut self, member: &MemberInfo, epoch: u64) -> bool {

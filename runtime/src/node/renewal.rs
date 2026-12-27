@@ -206,7 +206,8 @@ fn view<T: Transport + 'static, M: Timer + 'static>(
 }
 
 /// The instance's own key in the group's details: when it came, whether that is
-/// too long ago, and why it isn't renewed daily. `null` before the first look,
+/// too long ago, whether it is renewed once a week only, and why it isn't
+/// renewed. `null` before the first look,
 /// and in a group that isn't active or is out of sync. `None` while the group's
 /// row is behind the core.
 ///
@@ -237,6 +238,7 @@ pub(super) fn details<T: Transport + 'static, M: Timer + 'static>(
     Ok(Some(json_object! {
         "renewed_at": renewed_at.map_or(Json::Null, |at| Json::Number(at.into())),
         "overdue": same && stored.overdue(&view, &|time, at| ages.of(time, at)),
+        "weekly": view.weekly(),
         "paused": view.paused().map_or(Json::Null, |p| Json::from(p.name())),
     }))
 }

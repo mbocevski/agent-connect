@@ -18,7 +18,9 @@ pub mod proposal;
 pub mod rejoin;
 pub mod renewal;
 pub mod roles;
-pub use cadence::{UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold};
+pub use cadence::{
+    Pace, UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold, weekly_update_due,
+};
 
 /// The fields a policy change may set (`POLICY_FIELDS`), as a request
 /// names them.
@@ -2890,7 +2892,9 @@ pub async fn after_commit<H: FollowupHost + ?Sized>(
                 .await?;
         }
     }
-    if own {
+    // Both say when the leaf's key is to be renewed (SPEC 3.1).
+    let renewed = summary.get("leaf_kept") != Some(&Json::Bool(true));
+    if own && renewed {
         host.update_group(
             group_id,
             &[

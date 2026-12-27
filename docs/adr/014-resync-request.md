@@ -304,7 +304,7 @@ to remove someone in a hurry, after a theft for instance.
 
 | Own commit | Adds a key |
 |---|---|
-| Automatic Update | Yes. None is made while 64 keys are kept |
+| Automatic Update | Yes. About one a week is made while 64 keys or more are kept, and none at 256 |
 | Add | Yes, up to 64 keys. After that it goes without an Update, as today, and adds none |
 | Add that also changes the policy, removal, policy change, owner transfer | Yes, always |
 | Commit of other members' leaves, answer to a re-sync | Yes. While 64 keys are kept, this instance goes last: it commits only if no other member has after everyone's turn |
@@ -378,10 +378,15 @@ An ordinary group stays far below that. A joining instance sends
 identities are enough for the keys before them to go. Setting up a group for 30
 agents never gets near 64. Neither do holidays: if every other member is
 offline, an owner that stays online makes one Update a day, and reaches 64
-after two months. The Updates then pause until members are back.
+after two months. From then on it makes one a week. One member that stays silent has
+the same effect in a larger group, even if all others follow: a key goes only once
+`k` members were heard after it. Stopping there would leave an owner's key as it is
+for as long as that member is silent. Once a week it takes 192 weeks, more than three
+and a half years, from 64 to 256 keys. At 256 the automatic Updates stop, since each
+further one would push out a key that the way back may need.
 
-From 64 to 256 it takes about 190 more commits without a sign of life from the
-group. They are changes made by a human, or leaves, of which each instance has
+Otherwise it takes about 190 more commits without a sign of life to get from 64 to
+256. They are changes made by a human, or leaves, of which each instance has
 one, or answers to re-syncs, of which there are at most 3 a day for each
 instance.
 
@@ -796,8 +801,9 @@ or an admin commits an Update [about once a day](#the-daily-update) while it is
 connected, also when it sends nothing. So a copy is of use for about a day while the
 instance is connected. Up to an hour is added if the Update couldn't start on time, and up to an hour
 for each of at most three lost tries. It is longer if the instance was offline or
-out of sync, if its Updates were held back, or if they have paused after 64 days in
-a silent group. The group's details show how old the instance's own key is.
+out of sync, if its Updates were held back, or if
+members aren't heard: it is about a week once 64 keys are kept, and has no limit at
+256. The group's details show how old the instance's own key is.
 
 An instance of the owner doesn't do this while `succession` is set. Each commit
 of the owner ends the round and voids every vote (ADR-008), so a lost device
@@ -842,7 +848,12 @@ about every day:
    time is drawn at random once for each such commit, and stored. Every member could
    calculate one that comes from the group, the epoch and the instance, and a dishonest
    admin could commit right before it. Drawn again in every epoch, one Update would set
-   off others.
+   off others. While 64 keys or more are kept, it is due after 6 to 8 days instead. A
+   new time is drawn when the number of keys passes that limit, from the same commit.
+   Since a message can clear old keys too, the instance looks once an hour meanwhile.
+   The Update before a message is due after 7 days then, however many messages there
+   were: a plain member has no other regular one, and a busy group would fill the 256
+   places quickly.
 2. **When it couldn't start on time,** because the instance was offline or rule 4 or 5
    held it back. Only once the queue is read and nothing holds it back any more, and
    then after a random delay of up to 60 minutes. What held it back often did so for
@@ -853,7 +864,7 @@ about every day:
    new random delay of up to 60 minutes, which is stored too. After three lost
    tries in a row it is built again at once, as any commit is.
 4. **What holds it back.** None starts while another commit of the group waits or is
-   open, a leave is pending, a refused commit is kept, or 64 old leaf keys are kept.
+   open, a leave is pending, a refused commit is kept, or 256 leaf keys are kept.
    A refused commit does so for at most 24 hours after its refusal. It can stay
    pending for good in a quiet group, and a single refusal would then end the
    Updates. After that the Update takes its place, as one of the
@@ -872,7 +883,8 @@ about every day:
    included, also if the instance turns out to be out of sync.
 6. **When it never succeeds.** After 72 hours without an own commit that renewed the
    leaf, the group's status and the log say so. If the Updates pause for a known reason,
-   such as `succession` or 64 kept keys, the status names it. No event goes to the human.
+   such as `succession` or 256 kept keys, the status names it. With the weekly Updates
+   it is 11 days, also for that same leaf once they are daily again. No event goes to the human.
 
 Rules 2 to 4 hold for the Update after an upgrade too, as a whole group may upgrade
 together. With 49 Updates spread over 60 minutes, a removal lost one epoch in 2.7%
@@ -1009,8 +1021,8 @@ feature is off until slice 7.
    fewer than `k` identities, or of an unconfirmed one; no `init_key` is left
    after a join, and a store copied then doesn't open the recorded Welcome;
    nothing is left once it is, or after a leave or a removal; a removal is
-   still made at 64 keys and at 256; at 257 the oldest stays; at 64 no
-   automatic Update is made, and an Add adds no key; a relay that refuses the
+   still made at 64 keys and at 256; at 257 the oldest stays; from 64 on
+   an automatic Update is made once a week, at 256 none, and an Add adds no key; a relay that refuses the
    commit of a leave 300 times and delivers the third costs one key, and the
    instance merges its own copy, or comes back if that is withheld; a leave and
    an Update that are refused in turn cost at most four keys an epoch.
@@ -1041,7 +1053,9 @@ feature is off until slice 7.
    *Tests:* no daily Update by a
    plain member, by the owner while `succession` is set, during a short-code run
    or while leaving; 49 daily Updates due when the relay comes back don't make a
-   removal fail, and another member's commit draws no new time; a connection that
+   removal fail, and another member's commit draws no new time; in a group
+   of three with one silent member the Updates are daily, then weekly, then none, and
+   daily again once it is heard; a connection that
    drops every few minutes doesn't put the Update off for good; an Add without an
    Update doesn't count as a renewal; after three lost tries the fourth goes at once; a refused commit holds the Update back for 24
    hours if its key is kept, and for as long as it is pending if not, with the keeping

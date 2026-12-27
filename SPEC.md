@@ -150,13 +150,24 @@ what it does not protect against.
   carry an update path, although MLS doesn't ask for one. Without it the
   committer's leaf keeps its key, and a member that adds others but writes
   nothing could have an old one for long.
+- **An instance that keeps many old leaf keys** adds none by itself. It can keep
+  the keys of its earlier leaves until the others are seen to have followed
+  its commits, to have a way back if the relay lied about one
+  ([ADR-014](docs/adr/014-resync-request.md)). With 64 leaf keys, the current one
+  counted, it SHOULD commit Updates by itself only about once a week (below), and
+  with 256, as many as a request can name, none. From 64 on its Adds SHOULD carry
+  an update path only where MLS asks for one, as with a policy change or a
+  removal. Every other commit is made as before. The daily Updates and those
+  in Adds go on once the old keys are gone.
 - **Update cadence:** a member instance SHOULD commit an empty-path Update (a
   commit with a path) once 24 hours or 1000 application messages (sent and
   received, both use the epoch's keys) have passed since its last own
-  commit, whichever comes first. The instance does this
+  commit that renewed its leaf, whichever comes first. The instance does this
   immediately before its next send. This renews post-quantum forward secrecy and
   post-compromise security. If the stored time of its last own commit lies in
-  the future, the 24 hours count as passed: its clock was ahead. A ceremony message (§11.2) is not a send that
+  the future, the 24 hours count as passed: its clock was ahead. With 64 to 255
+  leaf keys (above) it does this once 7 days have passed instead, however many
+  messages there were, and with 256 not at all. A ceremony message (§11.2) is not a send that
   triggers it. While the instance takes part in a SAS run it defers a due
   Update, but for at most 600 s in total (§11.3). An instance that is leaving
   after a SAS mismatch commits no Update (§11.5): the `control.leave` it sends
@@ -166,7 +177,9 @@ what it does not protect against.
     the leaf (an Add with no path doesn't), or after its join. Whoever has an old
     copy of its keys can use them until then. It draws the time at random once
     for each such commit and stores it: other members could predict one that is
-    calculated from the group's state.
+    calculated from the group's state. With 64 to 255 leaf keys (above) it is 6 to
+    8 days instead, and with 256 there is none. When the number of keys passes 64
+    in either direction, it draws a new time that runs from the same commit.
     - Any instance, a plain member's too, SHOULD commit one Update in each group
       where its leaf doesn't list all the capabilities it could (§3.2), as after
       an upgrade that brought `ac_sealed_votes`, at a random time within 60 minutes, or within 10 minutes for each member
@@ -194,7 +207,8 @@ what it does not protect against.
       votes again when it builds the commit. An Update that didn't land doesn't
       count. Once another instance of the owner has ended the round, it SHOULD
       follow within 5 minutes, if there is no vote in the new round.
-    - After 72 hours with the same key the instance SHOULD say so where its
+    - After 72 hours with the same key, or 11 days if an Update was due only
+      after 6 to 8, the instance SHOULD say so where its
       human can look, and not raise an event.
   - An Update gives way to a change that a human asked for, and to a leave:
     while one waits, the instance SHOULD start none, and drop one that is

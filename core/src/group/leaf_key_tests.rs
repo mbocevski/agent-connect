@@ -170,6 +170,22 @@ impl World {
         }
     }
 
+    /// Member 0 keeps `n` old keys, of leaves that nobody has, until others
+    /// are heard in the present epoch.
+    fn fill(&mut self, n: usize) {
+        let (c, g) = (&self.cs[0], &self.gs[0]);
+        let mut kept = KeptKeys::default();
+        let rng = Rng::for_test("leaf-key-limit");
+        for _ in 0..n {
+            let key = leaf_keys::LeafKey {
+                hash: rng.array().unwrap(),
+                private: rng.array::<32>().unwrap().to_vec().into(),
+            };
+            kept.keep(key, g.epoch(), true);
+        }
+        records::save_kept_leaf_keys(c.provider.records(), g.group_id(), &kept).unwrap();
+    }
+
     /// How many keys `i` keeps besides that of its own leaf.
     pub fn kept(&self, i: usize) -> usize {
         self.gs[i].leaf_key_hashes(&self.cs[i]).unwrap().len() - 1
@@ -785,16 +801,7 @@ fn keys_kept_before_go_with_the_membership() {
 #[test]
 fn at_the_limit_a_request_can_still_name_every_leaf() {
     let mut w = World::of(&["a", "b", "c"]);
-    let mut kept = KeptKeys::default();
-    let rng = Rng::for_test("leaf-key-limit");
-    for _ in 0..300 {
-        let key = leaf_keys::LeafKey {
-            hash: rng.array().unwrap(),
-            private: rng.array::<32>().unwrap().to_vec().into(),
-        };
-        kept.keep(key, w.gs[0].epoch(), true);
-    }
-    records::save_kept_leaf_keys(w.cs[0].provider.records(), w.gs[0].group_id(), &kept).unwrap();
+    w.fill(300);
     let named = |w: &World| {
         let leaves = w.gs[0].leaf_key_hashes(&w.cs[0]).unwrap();
         let request = crate::resync::tests::setup("leaf-key-limit").with(|f| f.leaves = leaves);
@@ -807,4 +814,117 @@ fn at_the_limit_a_request_can_still_name_every_leaf() {
     w.accept_alone(0, &out);
     assert_eq!(named(&w), 256);
     assert!(w.opens(0, 0) && w.opens(0, 1));
+}
+
+/// From 64 keys on, the current one counted, an Add goes without an update path and adds no key. The
+/// others take it, and the group works on, also for the one who joined.
+#[test]
+fn an_add_renews_the_leaf_until_there_are_64_keys() {
+    for (before, renews) in [(62, true), (63, false), (64, false)] {
+        let mut w = World::of(&["a", "b", "c"]);
+        w.fill(before);
+        let public = w.public(0, 0);
+        let (_, out) = w.commit_add(&client("d", &Arc::new(FakeClock::default())));
+        let own = w.gs[0].confirm_pending_commit(&w.cs[0], &out.msg_id);
+        assert_eq!(own.unwrap().leaf_kept, !renews, "{before}");
+        for by in 1..w.gs.len() {
+            let Event::Commit(seen) = w.gs[by].process(&w.cs[by], &out.commit).unwrap() else {
+                panic!("not a commit");
+            };
+            assert_eq!(seen.leaf_kept, !renews, "{before}");
+        }
+        assert_eq!(w.public(0, 0) != public, renews, "{before}");
+        assert_eq!(w.kept(0), before + usize::from(renews));
+        for by in 1..w.gs.len() {
+            assert_eq!(w.public(0, by), w.public(0, 0));
+        }
+        w.all_heard();
+        assert_eq!(w.kept(0), 0, "the others followed");
+        // So the next Add renews it again.
+        let public = w.public(0, 0);
+        w.add("e");
+        assert_ne!(w.public(0, 0), public);
+        assert_eq!(w.kept(0), 1);
+    }
+}
+
+/// Whatever a relay makes of such an Add, it costs no key.
+#[test]
+fn a_refused_add_adds_no_key_once_there_are_64() {
+    let mut w = World::of(&["a", "b", "c"]);
+    w.fill(63);
+    for label in ["d", "e"] {
+        w.commit_add(&client(label, &Arc::new(FakeClock::default())));
+        w.discard(0);
+        assert_eq!(w.kept(0), 63);
+    }
+}
+
+/// What MLS asks an update path for has one at any number of keys, and nothing
+/// is refused: a removal, a policy change, and an Add with either.
+#[test]
+fn other_commits_are_made_and_renew_the_leaf_at_any_number_of_keys() {
+    type Change = fn(&mut World) -> CommitOut;
+    let changes: [(&str, Change); 5] = [
+        ("update", |w| w.update(0)),
+        ("removal", |w| {
+            let who = w.cs[2].instance().identity().to_owned();
+            w.gs[0].remove(&w.cs[0], &who).unwrap()
+        }),
+        ("policy", |w| {
+            let mut policy = w.gs[0].policy().unwrap();
+            policy.admins = vec![w.cs[1].instance().identity().to_owned()];
+            w.gs[0].set_policy(&w.cs[0], &policy).unwrap()
+        }),
+        ("an Add with a leave", |w| {
+            let leave = w.gs[2].propose_leave(&w.cs[2]).unwrap();
+            for i in 0..2 {
+                w.gs[i].process(&w.cs[i], &leave).unwrap();
+            }
+            let clock = Arc::new(FakeClock::default());
+            w.commit_add(&client("d", &clock)).1
+        }),
+        ("an Add with a policy change", |w| {
+            // The third identity: the floor changes with it.
+            let clock = Arc::new(FakeClock::default());
+            let out = w.commit_add(&client("d", &clock)).1;
+            let staged = w.gs[0].mls.pending_commit().unwrap();
+            assert!(
+                !staged
+                    .group_context()
+                    .extensions()
+                    .eq(w.gs[0].mls.extensions())
+            );
+            out
+        }),
+    ];
+    for (name, change) in changes {
+        for before in [63, 255] {
+            let switches = name == "an Add with a policy change";
+            let labels = if switches {
+                &["a", "b"][..]
+            } else {
+                &["a", "b", "c"]
+            };
+            let mut w = World::of(labels);
+            w.fill(before);
+            let public = w.public(0, 0);
+            let out = change(&mut w);
+            w.accept(0, &out);
+            assert_ne!(w.public(0, 0), public, "{name}");
+            assert_eq!(w.public(0, 1), w.public(0, 0), "{name}");
+            assert_eq!(w.kept(0), (before + 1).min(255), "{name}");
+        }
+    }
+}
+
+/// While nothing is kept, what an earlier version stored changes no Add.
+#[test]
+fn an_add_renews_the_leaf_while_keeping_is_switched_off() {
+    let mut w = World::of(&["a", "b", "c"]);
+    w.fill(63);
+    w.cs[0].keep_leaf_keys_for_testing(false);
+    let public = w.public(0, 0);
+    w.add("d");
+    assert_ne!(w.public(0, 0), public);
 }

@@ -132,7 +132,7 @@ pub struct NewGroup {
     pub epoch: i64,
     /// When it was created or joined (unix seconds).
     pub created_at: i64,
-    /// When this instance last committed (unix seconds).
+    /// When this instance last committed with a new leaf key (unix seconds).
     pub last_own_commit_at: i64,
     /// Messages since that commit.
     pub msgs_since_commit: i64,
