@@ -208,6 +208,8 @@ struct Behind {
     since: f64,
     /// How many counted.
     tries: u32,
+    /// How many came since the last new epoch.
+    without_epoch: u32,
     /// The group whose next epoch the message waits for, the epoch it was
     /// sealed in, and until when it waits.
     waits: Option<(String, u64, f64)>,
@@ -520,8 +522,8 @@ impl Scheduler {
     /// the message waits for the next, at most [`REBUILD_WAIT_SECS`]. Each
     /// such answer counts toward the message's [`MAX_COMMIT_ATTEMPTS`]
     /// tries, but in the first [`BEHIND_SECS`] a new epoch starts the count
-    /// again. The messages queued behind one that waited until its last try
-    /// failed don't wait either, until a new epoch comes: the group has one
+    /// again. The messages queued behind one that used up all its tries with
+    /// no new epoch don't wait either, until one comes: the group has one
     /// limit, not one for each. The counts start again with the runtime.
     pub fn conflicted(
         &mut self,
@@ -535,8 +537,14 @@ impl Scheduler {
         let behind = self.behind.entry(seq).or_insert_with(|| Behind {
             since: now,
             tries: 0,
+            without_epoch: 0,
             waits: None,
         });
+        behind.without_epoch = if at > sealed {
+            0
+        } else {
+            behind.without_epoch + 1
+        };
         if at > sealed && now - behind.since < BEHIND_SECS {
             behind.tries = 0;
             return Conflict::Again;
@@ -549,7 +557,7 @@ impl Scheduler {
                 .get(group_id)
                 .is_some_and(|s| at <= s.epoch && s.through.is_none_or(|last| seq <= last));
         if spent || behind.tries >= MAX_COMMIT_ATTEMPTS {
-            if waits && !spent {
+            if waits && !spent && behind.without_epoch >= MAX_COMMIT_ATTEMPTS {
                 let new = Spent {
                     epoch: sealed,
                     through: None,
@@ -577,6 +585,7 @@ impl Scheduler {
                 if now - behind.since < BEHIND_SECS {
                     behind.tries = 0;
                 }
+                behind.without_epoch = 0;
                 behind.waits = None;
             } else if *until <= now {
                 behind.waits = None;
@@ -829,6 +838,27 @@ mod tests {
         queue.rows.remove(0);
         assert_eq!(next(&mut sched, &queue, now), Some(2));
         queue.epoch = 6;
+        used_up(&mut sched, &queue, 2, now);
+    }
+
+    /// Nor does one that failed although commits kept coming: the next may let
+    /// the others go.
+    #[test]
+    fn a_failure_while_commits_come_takes_no_tries_from_the_others() {
+        let mut sched = scheduler();
+        let mut queue = Lanes {
+            rows: vec![(1, "g"), (2, "g")],
+            epoch: 5,
+        };
+        let mut now = 0.0;
+        while sched.conflicted(1, "g", queue.epoch, queue.epoch, true, now) == Conflict::Wait {
+            queue.epoch += 1;
+            now += 5.0;
+            assert_eq!(next(&mut sched, &queue, now), Some(1));
+        }
+        assert!(now > BEHIND_SECS, "{now}");
+        sched.finished(1, false);
+        queue.rows.remove(0);
         used_up(&mut sched, &queue, 2, now);
     }
 
