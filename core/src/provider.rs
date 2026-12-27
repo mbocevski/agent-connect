@@ -546,7 +546,8 @@ impl StoreFaults {
     /// rollback journal emptied at each commit. So it asks what became of a
     /// commit that failed ([`crate::commit_check`]), and it ends once its
     /// connection has broken, as it isn't opened again in place. Its opener
-    /// says so, before the first transaction.
+    /// says so before anyone uses the store; what fills or migrates the core's
+    /// runs earlier, and if that fails the open does.
     pub fn set_lone(&self) {
         self.0.lone.store(true, Ordering::SeqCst);
     }
