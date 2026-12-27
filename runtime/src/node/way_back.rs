@@ -65,6 +65,40 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 && !super::lock(&self.unanswerable).contains(group_id)
     }
 
+    /// **Tests only**: this node asks its groups for a way back, as no release
+    /// does yet: its leaves list `ac_resync`, and it keeps the keys that a
+    /// return needs. For a node that isn't started, at every start.
+    ///
+    /// # Errors
+    ///
+    /// Why not; nothing changed then. In a group that it is in already its leaf
+    /// has to list it: what a node does after an upgrade isn't done here.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn enable_resync_for_tests(&self) -> Result<(), String> {
+        let said = |e: agentconnect_core::Error| e.kind().as_str().to_owned();
+        let held = self.tx(|tx| groups::all(tx)).map_err(|e| e.reason)?;
+        let databases = self.databases().ok_or("stopped")?;
+        let mut client = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let me = client.instance().mailbox_id().clone();
+        for row in held.iter().filter(|g| g.status == "active") {
+            let gid = b64_decode(&row.group_id, "group_id").map_err(said)?;
+            let Some(group) = client.load_group(&gid).map_err(said)? else {
+                continue;
+            };
+            let without = group.members_without_resync().map_err(said)?;
+            if without.iter().any(|m| m.mailbox_id == me) {
+                return Err("a group was joined without re-sync".into());
+            }
+        }
+        client.list_resync_for_testing();
+        client.keep_epoch_keys_for_testing(true);
+        client.keep_leaf_keys_for_testing(true);
+        Ok(())
+    }
+
     /// The commit `env`, held for a join of `group_id`, may be the answer to
     /// this instance's request: by the relay's `routing`, it replaces its leaf.
     /// The Welcome has ten minutes from then on.

@@ -735,6 +735,23 @@ impl Node {
         py.detach(|| testing::arm(&node, name, action))
     }
 
+    /// **Tests only** (the `test-hooks` build): have the node ask its groups
+    /// for a way back when it is out of sync, as no release does yet. Between
+    /// the open and the start, each time the node is opened.
+    ///
+    /// Raises `RuntimeError` for a node that was started, and for one that is
+    /// in a group which it joined without this.
+    #[cfg(feature = "test-hooks")]
+    fn _enable_resync_for_testing(&self, py: Python<'_>) -> PyResult<()> {
+        let node = self.running(py)?;
+        let started = lock_attached(py, &self.started);
+        if *started != Started::No {
+            return Err(PyRuntimeError::new_err("the node was started already"));
+        }
+        py.detach(|| node.enable_resync_for_tests())
+            .map_err(PyRuntimeError::new_err)
+    }
+
     /// **Tests only** (the `test-hooks` build): the node's failpoints that
     /// fired, in order, then its core's as `core.<point>`.
     #[cfg(feature = "test-hooks")]

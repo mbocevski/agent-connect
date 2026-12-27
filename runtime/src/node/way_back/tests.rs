@@ -360,3 +360,48 @@ async fn messages_wait_while_the_node_may_come_back() {
         }
     }
 }
+
+/// What a node's leaf and its core say of coming back: whether the leaf lists
+/// it, and whether the keys for it are kept.
+fn prepared(node: &Memory, group: &str) -> (bool, bool, bool) {
+    let databases = node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let gid = b64_decode(group, "group_id").unwrap();
+    let group = client.load_group(&gid).unwrap().unwrap();
+    let lists = group.members_without_resync().unwrap().is_empty();
+    let keeps_leaf_keys = group.own_leaf(&client).unwrap().keeps_keys;
+    (lists, client.keeps_removals(), keeps_leaf_keys)
+}
+
+/// No release asks for a way back yet. Only the tests' switch makes a node do
+/// it, all three parts at once, and not where its leaf doesn't list it.
+#[test]
+fn only_the_tests_switch_prepares_a_node_for_coming_back() {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (transport, _) = MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let (_dir, node, group) = node_with(clock, timer, Arc::new(transport));
+    assert_eq!(prepared(&node, &group), (false, false, false));
+    let refused = node.enable_resync_for_tests().unwrap_err();
+    assert_eq!(refused, "a group was joined without re-sync");
+    assert_eq!(prepared(&node, &group), (false, false, false));
+    let another = |node: &Memory| {
+        let databases = node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        // The seeded source's first id is the fixture group's.
+        let _ = client.create_group("", "");
+        b64(client.create_group("Trip", "Plan").unwrap().group_id())
+    };
+    assert_eq!(prepared(&node, &another(&node)), (false, false, false));
+
+    write(&node, "UPDATE groups SET status = 'left'");
+    node.enable_resync_for_tests().unwrap();
+    let made = another(&node);
+    assert_eq!(prepared(&node, &made), (true, true, true));
+    // On again after a restart: this group's leaf lists it.
+    write(
+        &node,
+        &format!("UPDATE groups SET status = 'active', group_id = '{made}'"),
+    );
+    node.enable_resync_for_tests().unwrap();
+}
