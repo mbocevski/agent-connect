@@ -29,6 +29,22 @@ pub(in crate::node) fn world() -> World {
     world_on(node())
 }
 
+/// [`world`], and what makes every read of its core fail from then on.
+pub(in crate::node) fn world_with_a_core_to_fail() -> (World, impl Fn()) {
+    use crate::node::test_support::{fail_core_store, node_on_keys};
+
+    let keys = std::sync::Arc::new(crate::platform::MemoryKeyStore::new());
+    let clock = agentconnect_core::clock::FakeClock::new(std::time::Duration::from_hours(482_136));
+    let timer = std::sync::Arc::new(crate::platform::TokioTimer);
+    let w = world_on(node_on_keys(
+        std::sync::Arc::new(clock),
+        timer,
+        keys.clone(),
+    ));
+    let dir = w.dir.path().to_owned();
+    (w, move || fail_core_store(&dir, keys.as_ref()))
+}
+
 fn world_on((dir, node, group): (tempfile::TempDir, Native, String)) -> World {
     node.databases()
         .unwrap()
@@ -227,6 +243,7 @@ async fn removals_from_before_the_notes_are_noted_at_the_start() {
     for state in ["queued", "refused"] {
         let w = world();
         w.old_row("{", state);
+        w.old_row("{}", state);
         w.old_row(&json!({"intent": w.one()}).to_string(), state);
         w.keep_notes(false);
         w.node.recover();
@@ -235,6 +252,28 @@ async fn removals_from_before_the_notes_are_noted_at_the_start() {
         w.node.recover();
         assert_eq!(w.noted(), [Some(w.mailbox.clone())], "{state}");
     }
+}
+
+/// The start can't record that it noted them: the next one does it again.
+#[tokio::test]
+async fn a_start_that_fails_to_note_them_is_followed_by_another() {
+    let w = world();
+    w.old_row(&json!({"intent": w.one()}).to_string(), "queued");
+    let sql = |sql: &str| w.node.tx(|tx| tx.execute(sql, &[])).unwrap();
+    let recorded = || {
+        let sql = format!("SELECT 1 FROM kv WHERE key = '{NOTED}'");
+        query(&w.node, &sql).len()
+    };
+    sql(&format!(
+        "CREATE TRIGGER stuck BEFORE INSERT ON kv WHEN new.key = '{NOTED}' \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END"
+    ));
+    w.node.recover();
+    assert_eq!(recorded(), 0);
+    sql("DROP TRIGGER stuck");
+    w.node.recover();
+    assert_eq!(recorded(), 1);
+    assert_eq!(w.noted(), [Some(w.mailbox.clone())]);
 }
 
 /// The core notes the old owner as it builds a succession. One that was built
@@ -282,7 +321,9 @@ async fn what_removes_nobody_is_queued_without_a_note() {
         "type": "remove_instances", "identity": w.peer, "instances": ["0000000000000000"],
     });
     let databases = w.node.databases().unwrap();
-    for intent in [json!({"type": "update"}), gone] {
+    // One that names nobody fails when its turn comes.
+    let nobody = json!({"type": "remove"});
+    for intent in [json!({"type": "update"}), gone, nobody] {
         let payload = Json::from(&json!({"intent": intent}));
         w.node
             .tx(|tx| enqueue_commit(&databases, tx, &w.group, &payload, 0))
@@ -293,7 +334,7 @@ async fn what_removes_nobody_is_queued_without_a_note() {
         .tx(|tx| enqueue_commit(&databases, tx, "bm9uZQ", &payload, 0))
         .unwrap();
     let (noted, queued) = w.state();
-    assert_eq!((noted, queued.len()), (vec![], 3));
+    assert_eq!((noted, queued.len()), (vec![], 4));
 }
 
 /// The approval of a knock fails once the knocker was added, or had failed

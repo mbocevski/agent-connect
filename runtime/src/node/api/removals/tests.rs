@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::node::group_timer::tests::core_member;
-use crate::node::noted::tests::{World, in_core, world};
+use crate::node::noted::tests::{World, in_core, world, world_with_a_core_to_fail};
 use crate::node::test_support::{node_on, query};
 use crate::platform::{FakeClock, SqlValue, TokioTimer};
 use crate::tokens::HumanDigest;
@@ -417,6 +417,41 @@ async fn a_removal_taken_back_before_its_build_isnt_built() {
         assert_eq!(query(&w.node, commits), before);
         let pending = in_core(&w.node, &w.group, |g, _| g.has_pending_commit());
         assert!(!pending, "nothing was built");
+    }
+}
+
+/// The store or the core fails: the human hears of it, and neither the note
+/// nor the removal is gone.
+#[tokio::test]
+async fn a_take_back_that_fails_changes_nothing() {
+    let w = world();
+    w.remove_one();
+    w.execute("DROP TABLE auto_connections");
+    assert_eq!(w.withdraw(Some(&w.mailbox)), refusal(500, "internal"));
+    assert_eq!(w.noted(), [Some(w.mailbox.clone())]);
+    assert_eq!(w.rows(), ["queued"]);
+
+    let (w, fail_core) = world_with_a_core_to_fail();
+    w.remove_one();
+    fail_core();
+    assert_eq!(w.withdraw(Some(&w.mailbox)), refusal(500, "internal"));
+    assert_eq!(w.rows(), ["queued"]);
+}
+
+/// A damaged row: what isn't an instance's id names none, and one that names
+/// no instances at all isn't a removal of this one.
+#[tokio::test]
+async fn a_row_that_names_no_instance_isnt_this_instances_removal() {
+    for (instances, state) in [("json_array(5, '{}')", "failed"), ("'{}'", "queued")] {
+        let w = world();
+        w.remove_one();
+        let instances = instances.replace("{}", &w.instance);
+        w.execute(&format!(
+            "UPDATE outbox SET payload = json_set(payload, '$.intent.instances', {instances}) \
+             WHERE kind = 'commit'"
+        ));
+        assert_eq!(w.withdraw(Some(&w.mailbox)), Ok(done()), "{state}");
+        assert_eq!((w.noted(), w.rows()), (vec![], vec![state.to_owned()]));
     }
 }
 
