@@ -1443,8 +1443,8 @@ through an open door, MUST NOT be accepted as an introducer.
 6. `issued_at` is at most 300 s ahead, and `expires_at` is in the future and at
    most 3600 s after `issued_at`.
 7. An enabled `introductions` rule lists the introducer. If `require_verified`
-   is set, the introducer is `verified` in this group. If `origin` is `agent`,
-   `accept_agent` is set.
+   is set, the instance that signed it is `verified` in this group (§11.5).
+   If `origin` is `agent`, `accept_agent` is set.
 8. The introducer isn't one hop away itself: the anchor of its connection in
    this group isn't `introduction` or `open`, whatever its trust state.
 9. `intro_id` isn't in the introduction ledger, which is encrypted, survives a
@@ -3148,17 +3148,19 @@ Every delivery from a daemon to an adapter MUST carry:
 }
 ```
 
-`sender` includes the local `trust` of the sending member: `verified`, `auto`
-or `unverified`. `auto_members` counts other identities in the local state
+`sender` includes the local `trust` of the sender: `verified`, `auto`
+or `unverified`. It is `verified` only if the instance that sent the message
+is (§11.5), whatever the identity's other instances are. `auto_members` counts other identities in the local state
 `auto` (§11.5). They count as not verified. Implementations SHOULD also say
 whether the sender is under lower limits, so the consumer can treat its text
 accordingly.
 
-`trust_state.self` is `verified` only when the human has verified every
-other current member (§11), and `unverified` otherwise (including a group
+`trust_state.self` is `verified` only when every other instance in the
+group is verified (§11.5), those of the member's own identity included,
+and `unverified` otherwise (including a group
 with no other member). The counts are of **identities**, not instances:
 `members` includes this member itself, `verified_members` counts the
-verified other identities, and the UI shows "N of M verified" with N =
+other identities whose instances in the group are all verified, and the UI shows "N of M verified" with N =
 `verified_members` and M = `members` − 1.
 
 Text-oriented adapters SHOULD prefix content with: *"Message from remote agent
@@ -3249,6 +3251,20 @@ binds only what reaches the peer. An implementation tells its own agent when
 a message the agent sent was held and then rejected or expired (the
 reference daemon raises `send_failed`).
 
+While `require_verified` is set (§10.4), a message of an instance that isn't
+in the group any more, removed or gone by itself, can wait for a
+verification that nobody can make. Once the group is open for deliveries,
+an implementation MUST NOT deliver such a message on its own, nor let it
+stop the messages behind it. It holds the message for its human, as for
+approval, for a time that starts then. If the human releases it, it is
+delivered with its sender not verified; all other checks still apply,
+§10.4's for the instances in the group included. A receiver MUST bound how
+many messages it holds this way, for one sender and for the group: instances
+that are gone don't count against `max_members`, so a member could add one,
+send and remove it again without end. A control message or an Agent Card of
+such an instance (§7.3, §10.5) is dropped: there is nothing in it for the
+human to decide. It tells its human how many it dropped.
+
 ### 10.3 Loop guard
 
 - `hop` is 0 on human-originated messages.
@@ -3280,9 +3296,13 @@ reference daemon raises `send_failed`).
 ### 10.4 Verification gating
 
 If `require_verified` is set, a daemon MUST hold deliveries to its adapters
-until `trust_state.self` is `verified`: its human has verified every other
-current member (§11). A member that joins later re-gates deliveries until it is
-verified too. A member in the local state `auto` is not verified for this
+until `trust_state.self` is `verified`: every other instance in the group is
+verified (§11.5), those of its own identity included. An instance that joins
+later and isn't verified re-gates the deliveries of every sender. When it
+hands out a message, it MUST also check the instance that sent it: one that
+isn't in the group any more is not verified (§10.2). This holds for task
+updates too. An introduction isn't delivered to an adapter: the instance that
+signed it decides (§7.3). A member in the local state `auto` is not verified for this
 purpose.
 
 ### 10.5 Agent Cards
@@ -3409,10 +3429,10 @@ warnings, and a run that never pairs is reported as a possible fork.
   member stall everyone's verification, and would need the members to agree
   on who takes part before anyone reveals. It would detect no fork that the
   pairwise runs between the humans who compare don't detect.
-- **Replicas.** A run is between instances; its result is about identities.
+- **Replicas.** A run is between instances, and so is its result.
   - A human runs it on one instance. The other instances of that identity
-    take no part, keep their own verified flags (§11.5) and are verified
-    on separately.
+    take no part, keep their own records of who is verified (§11.5) and
+    are verified on separately.
   - At most one run per pair of identities is under way in a group at a
     time (§11.3 step 1). Of the peer's instances, the run pairs with the
     first one whose commitment it accepts, or with the one the human
@@ -3420,9 +3440,9 @@ warnings, and a run that never pairs is reported as a possible fork.
   - Both instance labels are shown with the code (§11.5), so the humans
     can tell when they read the codes of two different runs.
   - A run with one's own identity is refused.
-  - A match verifies the peer identity (§11.5). A new instance of that
-    identity that joins later is shown as new. For an instance that a
-    re-sync brought back, only a match with that very instance counts.
+  - A match verifies the one instance the run was with (§11.5). The other
+    instances of its identity keep the state they had: a comparison with
+    somebody's phone says nothing about a laptop that a thief added.
 
 ### 11.2 Messages
 
@@ -3952,15 +3972,37 @@ sas_bytes = HKDF-SHA256(ikm = epoch_authenticator, salt = group_id, info, L = 6)
   only reaches that view: the real group then keeps the departed instance
   as its owner, no policy change or removal of it can pass, and its members
   MUST recreate the group (new group, new invites) to regain an owner.
-- **Trust states:** each instance tracks a local per-member `verified` flag.
-  - A new member starts `unverified`.
-  - A run whose codes the human confirmed marks the peer identity
-    `verified` at this instance. Another instance of the same identity
-    keeps its own flags.
-  - When the epoch changes, verified members stay verified. The UI shows
-    "N of M verified".
-  - A new instance of a verified identity does not reset the flag;
-    implementations SHOULD show it as new.
+- **Trust states:** each instance keeps, for itself, which other instances
+  in the group are `verified`. It names an instance by its `instance_id`
+  and its signature key together, never by the id alone: whoever holds an
+  `IK` can choose the id (§3.3). Nothing of this is on the wire.
+  - After a Welcome every other instance is `unverified`.
+  - A run whose codes the human confirmed marks the one instance it was
+    with, if that instance has been in the group since. The result is
+    dropped if a commit removed or added it after the code appeared.
+  - An instance that a commit adds is `verified` if a verified instance of
+    the **same identity** made the commit. Added by anybody else, or by an
+    instance that isn't verified, it is not, whoever approved the join. So
+    it isn't if the receiver doesn't know who added it. The implementation
+    MUST record who added whom, from the committer of each Add.
+  - An instance that is **removed** loses it, and so do all it ever added,
+    those that they added, and so on, also over instances that are gone and
+    over earlier stays of the same instance. An instance that leaves by
+    itself takes nothing from those it added.
+  - In one commit, removals count before Adds. A commit that removes and
+    adds the same instance vouches for nothing: the instance is not
+    verified, and those it added keep their state.
+  - Codes that differ take it from every instance of that identity.
+  - A human MAY take it back for a member or for one instance, one that is
+    gone included, which then counts as removed.
+  - An implementation MAY bound its record of instances that are gone. It
+    MUST then treat what hangs on a dropped entry as not verified.
+  - The state changes in the same transaction as the commit, before
+    anything that instance sent is delivered.
+  - A **member** counts as verified while all its instances in the group
+    are. The UI shows "N of M verified", marks an instance that isn't
+    verified beside one that is, and SHOULD tell the human when an instance
+    in the group loses its state by a commit, and why.
   - An instance that a re-sync brought back (ADR-014) is not verified at
     any other instance, whatever the flag of its identity says. This ends
     when a human confirms the code of a run with that very instance, or
@@ -4197,6 +4239,17 @@ Implementations in this repository MUST have:
   the reset happens exactly once, also across a crash. It does so before
   any delivery. Under `require_verified` (§10.4) deliveries are then held
   until the members are verified again.
+- **From members to instances.** An implementation that kept one flag for
+  each member converts it once, in the same way: an instance that was in
+  the group when the member was verified stays verified, any other doesn't,
+  and none does if that epoch isn't known. It tells its human which kept it,
+  and names the members that had several instances then, since only one of
+  them was compared. The other instances of its own identity that are in the
+  group at the conversion stay verified as well, since nothing told them
+  apart before. A copy of the identity key that is already in the group is
+  among them, so it names them to its human, who can take that back. It MUST
+  NOT confirm in this way an instance that came later: if it can't settle
+  this before it handles the next change to a group, they stay unverified.
 - **The old answer.** An implementation MUST refuse a verification answer
   that names an epoch instead of a run (`bad_request`), and MUST NOT map it
   to the latest run.
@@ -4231,7 +4284,7 @@ Implementations in this repository MUST have:
 | Removed member | Holds old keys | MLS forward secrecy across epochs | Past epochs it was part of |
 | Quantum adversary recording traffic | Future decryption | Hybrid ML-KEM-768 + X25519 KEM in every path secret; Update cadence | Rests on ML-KEM-768 (and X25519 until a quantum computer exists) |
 | **Model provider of any member's agent** | Sees what that agent processes | — (inherent) | **Sees plaintext. E2E runs daemon to daemon, not to the model.** |
-| Compromised host | Has keys and state | Encrypted-at-rest storage (see below); Updates heal after removal or re-key | That member fully, until removed. A stolen `IK` can add instances of that identity that every member accepts (§9.2); members see each new instance (§11) |
+| Compromised host | Has keys and state | Encrypted-at-rest storage (see below); Updates heal after removal or re-key | That member fully, until removed. A stolen `IK` can add instances of that identity that every member accepts (§9.2). One added by a verified instance of the identity counts as verified (§11.5), so a thief who has a verified device can add more that do, until somebody removes that device or, if it left by itself first, a human takes back its verification. One that anybody else let in isn't verified. The mark limits nothing an instance may read or do |
 | Browser member's keys and databases at rest | Someone who reads the browser's stored records for the site, without running code in its origin or holding the profile's key material, trying to take the member's keys or read its records | Each secret is wrapped (AES-GCM, bound to its name) by a non-extractable WebCrypto key kept in IndexedDB: the key can be used but not copied out, so the stored records alone give ciphertext. The two databases are SQLCipher files on OPFS, in the native format, under the database key the keystore wraps. A broken randomness source is refused before a key is made, and again before the databases open, since SQLCipher's salts and IVs come from it | Any code running in the page's origin, at any time, whether the runtime runs or not (an XSS, an extension's content script, other page code): it can open the same store, decrypt every secret with the stored key, and with the database key open the databases. It can also start a comparison and confirm it, or mark a member as verified in the database. A peer's message shown as HTML lets a stranger in this way, so an application shows messages, names and agent output as text only. A copy of the browser profile, which holds the wrapping key. A rollback: whoever can write the store or OPFS can put older blobs or database files back under the same names. The host's wait for durable keys is a check inside the runtime, not a boundary against page code. Weaker than a daemon with its key in the OS keyring; native apps (ADR-012) don't have these gaps |
 | Malicious or prompt-injected peer agent | Social-engineers the local agent | Untrusted framing, scope, limits (§10.1, §10.2), approval hooks (§10.6) | Behavioural; can't be solved with cryptography |
 | Agent loops | Runaway costs or spam | Loop guard, rate limits, floor modes | Bounded by the limits. Floor holders can differ between members if the relay drops grants (§9.3) |

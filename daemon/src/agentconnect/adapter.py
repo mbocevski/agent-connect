@@ -82,9 +82,10 @@ class GroupView:
 def new_since_verified(sender: dict[str, Any]) -> bool | None:
     """A payload's ``sender.new_since_verified``. ``None``, for not known, when
     a runtime from before the field sent the message."""
-    if sender.get("verified") is not True:
-        return False
-    new = sender.get("new_since_verified")
+    if "new_since_verified" not in sender:
+        # From before the field: nothing is known of a verified identity's.
+        return None if sender.get("verified") is True else False
+    new = sender["new_since_verified"]
     return new if isinstance(new, bool) else None
 
 
@@ -101,9 +102,10 @@ class Sender:
     trust: str = "unverified"
     #: For ``auto``: the anchor the rule rested on. Never the rule's name.
     anchor: str | None = None
-    #: Whether this instance joined after the human verified the identity: the
-    #: human has not confirmed it. ``None`` when that isn't known, ``False``
-    #: for an identity that isn't verified.
+    #: Whether the human has not confirmed this instance, though another one of
+    #: its identity. ``None`` for one that is gone from the group beside a
+    #: confirmed one, or when it isn't known. ``False`` also where no instance
+    #: of the identity is confirmed: read ``verified`` first.
     new_since_verified: bool | None = None
 
 
@@ -177,7 +179,8 @@ class Event:
     a held one), ``loop_guard`` (SPEC 10.3: a message past
     ``max_agent_turns`` did not trigger the agent and the group was paused),
     and from the safety policy ``message_held`` (a message waits for the
-    human's approval), ``held_expired`` (it waited too long and was dropped)
+    human's approval), ``held_expired`` (it waited too long and was dropped),
+    ``held_dropped`` (more waited from devices that are gone than are held)
     and ``repeated_violations`` (one sender broke the policy too often).
 
     ``event_id`` is stable: the same event sent again after a crash has the

@@ -351,6 +351,7 @@ where
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .map(|r| Row {
                 seq: r.seq,
+                sender: String::new(),
                 msg_id: r.msg_id.clone(),
                 group_id: Some(r.group.clone()),
                 delivery: Some(r.delivery()),
@@ -445,6 +446,10 @@ where
         ok(()) // no connection is ending here
     }
 
+    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<bool, Failure> {
+        ok(false) // no group of this host asks for verified members
+    }
+
     fn put_card(&self, _: &str, _: &str, _: &Json) -> Result<(), Failure> {
         ok(())
     }
@@ -473,7 +478,7 @@ where
         ok(Some(json_object! {"group_id": group}))
     }
 
-    fn member(&self, _: &str, _: &str, _: &str) -> Result<Option<Member>, Failure> {
+    fn member(&self, _: &str, _: &crate::admissions::Instance) -> Result<Option<Member>, Failure> {
         ok(None)
     }
 

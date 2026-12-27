@@ -13,7 +13,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::store::queue::{self, Audience};
 use agentconnect_runtime::store::schema::{SAS_RESET_NOTICE, SAS_RUN_MARKER};
-use agentconnect_runtime::store::{Store, events, groups, inbox, kv, members};
+use agentconnect_runtime::store::{Store, admissions, events, groups, inbox, kv, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -248,6 +248,60 @@ fn a_reset_of_the_verified_flags_that_is_cut_off_is_done_at_the_next_start() {
     let db = start(dir.path()).unwrap();
     let marked = Some(SAS_RUN_MARKER.1.to_owned());
     assert_eq!(flags(&db), (0, marked, Some(verified.to_string())));
+}
+
+/// The update that keeps "verified" for each device is one transaction with
+/// its marker: a start cut off in it leaves the members as they were, with
+/// nothing told, and the next one does it.
+#[test]
+fn an_update_to_verified_devices_that_is_cut_off_is_done_at_the_next_start() {
+    let (dir, store) = open();
+    let gid = expected()["group_id"].as_str().unwrap().to_owned();
+    let run = |db: &SqlCipherStorage, sql: &str| {
+        db.transaction(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+    };
+    let found = |db: &SqlCipherStorage| {
+        db.transaction(|tx| {
+            let verified = members::of(tx, &gid)?.iter().filter(|m| m.verified).count();
+            let confirmed = admissions::load(tx, &gid)?;
+            let confirmed = confirmed.all().iter().filter(|a| a.confirmed).count();
+            Ok((verified, confirmed, admissions::notices(tx)?.len()))
+        })
+        .unwrap()
+    };
+    let db = store.storage();
+    run(db, "DELETE FROM admissions");
+    run(db, "DELETE FROM kv WHERE key LIKE '%/admissions%'");
+    run(
+        db,
+        "INSERT OR REPLACE INTO members (group_id, identity, role, verified, verified_epoch, \
+         instances) SELECT group_id, 'ac:v0:early', 'member', 1, 3, \
+         '[{\"instance_id\": \"1\", \"mailbox_id\": \"1\", \"joined_epoch\": 1}, \
+         {\"instance_id\": \"2\", \"mailbox_id\": \"2\", \"joined_epoch\": 4}]' FROM groups LIMIT 1",
+    );
+    run(
+        db,
+        "CREATE TRIGGER cut_off BEFORE INSERT ON kv WHEN NEW.key = 'schema/admissions' \
+         BEGIN SELECT RAISE(ABORT, 'cut off'); END",
+    );
+    let (before, ..) = found(db);
+    assert!(before > 0);
+    drop(store);
+
+    assert!(start(dir.path()).is_err());
+
+    let key = DbKey::from_bytes(&Sha256::digest(DB_KEY_LABEL))
+        .unwrap()
+        .derive(DAEMON_DB_INFO);
+    let db = SqlCipherStorage::open(&dir.path().join("daemon.sqlite3"), &key).unwrap();
+    assert_eq!(found(&db), (before, 0, 0));
+    run(&db, "DROP TRIGGER cut_off");
+    drop(db);
+
+    let db = start(dir.path()).unwrap();
+    let (verified, confirmed, told) = found(&db);
+    assert!(verified < before, "one device came later");
+    assert_eq!((confirmed, told), (1, 1));
 }
 
 #[test]

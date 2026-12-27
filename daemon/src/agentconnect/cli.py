@@ -1309,6 +1309,34 @@ def _echo_freshness(fresh: dict[str, Any] | None) -> None:
         )
 
 
+#: Below the members, when a verified identity has a device nobody confirmed.
+NEW_DEVICE = (
+    "NEW DEVICE: you verified another device of this identity, not this one. Whoever holds the",
+    "identity's key can add one. The mark limits nothing it may read or do in the group.",
+    "  It is theirs: `agentconnect verify <group> <member> --instance <instance>`",
+    "  It isn't, or they don't know it: `agentconnect remove <group> <identity> "
+    "--instance <instance>`",
+)
+
+
+def _echo_instance(i: dict[str, Any]) -> None:
+    """A member's instance: whether it is the human's own or confirmed, and
+    who let it in."""
+    notes = "  (this one)" if i["self"] else ""
+    if i["new_since_verified"]:
+        notes += "  verified identity, NEW DEVICE: not verified"
+    elif i["new_since_verified"] is None:
+        notes += "  new since you verified? unknown: verify again"
+    elif i["verified"] and not i["self"]:
+        notes += "  verified"
+    if by := i["added_by"]:
+        notes += f"  let in by {by['identity']} instance {by['instance_id']}"
+    typer.echo(
+        f"    instance {i['instance_id']}  leaf {i['leaf_index']}  "
+        f"since epoch {i['joined_epoch']}{notes}"
+    )
+
+
 @groups_app.command("show", cls=IdArgsCommand)
 def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) -> None:
     """Show a group: members, roles, verified flags, pending approvals."""
@@ -1353,7 +1381,7 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
         _echo_unsealed_succession(view)
         typer.echo("Members (names are claimed by each member, not verified):")
         for m in view["members"]:
-            mark = "verified" if m["verified"] else ("you" if m["self"] else "not verified")
+            mark = "you" if m["self"] else ("verified" if m["verified"] else "not verified")
             if m["trust"] == "auto":
                 mark = f"auto ({m['anchor']}), not verified"
             typer.echo(
@@ -1361,15 +1389,10 @@ def groups_show(group: str, config: ConfigOpt = None, as_json: JsonOpt = False) 
                 f"{len(m['instances'])} instance(s)  {mark}  {m['fingerprint']}"
             )
             for i in m["instances"]:
-                notes = "  (this one)" if i["self"] else ""
-                if i["new_since_verified"]:
-                    notes += "  NEW since you verified this member: check it is theirs"
-                elif i["new_since_verified"] is None:
-                    notes += "  new since you verified? unknown: verify again"
-                typer.echo(
-                    f"    instance {i['instance_id']}  leaf {i['leaf_index']}  "
-                    f"since epoch {i['joined_epoch']}{notes}"
-                )
+                _echo_instance(i)
+        if any(i["new_since_verified"] for m in view["members"] for i in m["instances"]):
+            for line in NEW_DEVICE:
+                typer.echo(line.replace("<group>", view["group_id"]))
 
 
 # -- approvals (human) -----------------------------------------------------------------------
@@ -1493,6 +1516,13 @@ def _print_held(m: dict[str, Any], *, as_json: bool = False) -> None:
     _say(f"  group        {clean(m['group_id'])}", as_json=as_json)
     _say(f"  held         {_when(int(m['created_at']))}", as_json=as_json)
     _say(f"  expires      {_when(int(m['expires_at']))}", as_json=as_json)
+    if m.get("reason") == "device_gone":
+        _say(
+            "  why          the instance that sent it is gone from the group, so you can't "
+            "compare codes with it any more. If you approve it, your agent gets it with the "
+            "sender marked as not verified. If you do nothing, it is dropped when it expires.",
+            as_json=as_json,
+        )
     if m.get("clock_unsure"):
         _say(
             "  Can't be approved now: nobody can tell whether its time has passed. This "
@@ -1969,7 +1999,56 @@ def verify(
                 }
             )
         else:
-            typer.echo(f"Marked {name} as verified.")
+            typer.echo(f"Marked {name}'s instance {labels['peer']} as verified.")
+            if len(peer["instances"]) > 1:
+                typer.echo(
+                    f"Only that one: {name} has {len(peer['instances'])}. `agentconnect groups "
+                    f"show {gid}` lists the others."
+                )
+
+
+@app.command(
+    cls=IdArgsCommand,
+    help="Take back that you verified a member, or with --instance one of its instances (also of "
+    "your own identity, and one that is gone). What the instance let in isn't verified any more "
+    f"either. The member stays in the group. {HUMAN_ONLY_HELP}",
+)
+def unverify(
+    group: str,
+    member: Annotated[
+        str, typer.Argument(help="The member: identity, fingerprint or display name.")
+    ],
+    instance: Annotated[
+        str | None,
+        typer.Option(
+            "--instance",
+            help="Only this instance (its id, 16 hex characters, from `groups show`).",
+        ),
+    ] = None,
+    config: ConfigOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    with guard(as_json):
+        api = connect(config, human=True)
+        gid = resolve_group(api, group)
+        if instance is not None and member.startswith("ac:v0:"):
+            identity = member  # it may have left the group
+        else:
+            members = api.request("GET", f"/v0/groups/{gid}")["members"]
+            of = [m for m in members if instance is not None or not m["self"]]
+            identity = _pick_member(of, member)["identity"]
+        body: dict[str, Any] = {"verified": False}
+        if instance is not None:
+            body["instance"] = instance
+        api.request("POST", f"/v0/groups/{gid}/members/{identity}/verify", body)
+        if as_json:
+            emit_json(
+                {"group_id": gid, "identity": identity, "instance": instance, "verified": False}
+            )
+            return
+        what = "No instance" if instance is None else f"Instance {instance}"
+        rest = "is verified" if instance is None else "isn't verified"
+        typer.echo(f"{what} of {clean(identity)} {rest} any more, nor what it let in.")
 
 
 #: SPEC 11.5: a SAS run on a member a standing rule connected changes its
@@ -2408,8 +2487,9 @@ def events(
     human token: the safety policy's events (held messages, violations) are
     the human's, and kept until read here. Without --json it explains the
     events about who holds a role in a group, about a removal that failed,
-    about messages an MCP session left, about clocks that differ and about a
-    request from a device that claims to be you.
+    about messages an MCP session left, about clocks that differ, about a
+    request from a device that claims to be you and about devices that aren't
+    verified any more.
     Warns on stderr when events it asks for are gone
     (daemon.event_retention_days)."""
     with guard(as_json):

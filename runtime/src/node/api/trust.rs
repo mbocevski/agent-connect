@@ -635,7 +635,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 
     /// `POST /v0/groups/{gid}/members/{identity}/verify`
     /// (`Engine.mark_verified`): the member verified by the run the human
-    /// compared, or the flag cleared. `{verified}`.
+    /// compared, or the flag cleared: for all its instances, or with
+    /// `instance` for that one, which may be gone, and all it let in. Your own
+    /// identity's other instances can be named too. `{verified}`.
     ///
     /// # Errors
     ///
@@ -646,9 +648,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         group_id: &str,
         identity: &str,
         verified: bool,
-        run: Option<&str>,
+        (run, instance): (Option<&str>, Option<&str>),
     ) -> Result<Json, ApiError> {
-        let me = self.me();
+        let (me, mailbox) = (self.me(), self.mailbox());
         self.route(|t| {
             let host = ApiHost::new(t);
             let answer = (|| {
@@ -660,10 +662,18 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 if !active {
                     return Err(missing("no such active group"));
                 }
-                if identity == me {
+                if identity == me && instance.is_none() {
                     return Err(missing("no such member"));
                 }
-                if verified {
+                if let (false, Some(instance)) = (verified, instance) {
+                    let of = (identity, instance);
+                    let found = t
+                        .stored(|tx| crate::store::admissions::distrust(tx, group_id, &mailbox, of))
+                        .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
+                    if !found {
+                        return Err(missing("no such device of this member"));
+                    }
+                } else if verified {
                     let run =
                         run.ok_or_else(|| bad_request("marking verified needs the run compared"))?;
                     self.sas_on_route(t, group_id, |h, runs| {
@@ -671,11 +681,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     })?;
                 } else {
                     let found = t
-                        .stored(|tx| {
-                            crate::store::membership::set_verified(
-                                tx, group_id, identity, false, None,
-                            )
-                        })
+                        .stored(|tx| crate::store::admissions::mismatch(tx, group_id, identity))
                         .map_err(|e| Stop::Storage(StorageError::Backend(e.reason)))?;
                     if !found {
                         return Err(missing("no such member"));
@@ -1433,21 +1439,75 @@ mod tests {
         let human = digest.admit(TOKEN).unwrap();
         let (_dir, node, group) = node();
         let e = node
-            .verify_member(&human, &group, "ac:v0:nobody", false, None)
+            .verify_member(&human, &group, "ac:v0:nobody", false, (None, None))
             .unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (404, "not_found"));
         run_sql(&node, "DROP TABLE members");
         internal(
             &node
-                .verify_member(&human, &group, "ac:v0:nobody", false, None)
+                .verify_member(&human, &group, "ac:v0:nobody", false, (None, None))
                 .unwrap_err(),
         );
         run_sql(&node, "UPDATE groups SET tier = 'yes'");
         internal(
             &node
-                .verify_member(&human, &group, "ac:v0:nobody", false, None)
+                .verify_member(&human, &group, "ac:v0:nobody", false, (None, None))
                 .unwrap_err(),
         );
+    }
+
+    /// Taking back one instance reaches what it let in, and no other. This
+    /// instance itself can't be named, whatever id it is asked by.
+    #[tokio::test]
+    async fn a_confirmation_can_be_taken_back_for_one_instance() {
+        use crate::admissions::Instance;
+        use crate::node::test_support::let_in;
+        let digest = HumanDigest::for_tests(TOKEN);
+        let human = digest.admit(TOKEN).unwrap();
+        let (_dir, node, group) = node();
+        let me = node.me();
+        let of = |identity: &str, id: &str| Instance {
+            identity: identity.into(),
+            instance_id: id.into(),
+            mailbox_id: format!("mb-{id}"),
+        };
+        let known = [of("ac:v0:bob", "0a"), of("ac:v0:bob", "0b"), of(&me, "0c")];
+        for instance in &known {
+            let_in(&node, &group, instance, true);
+        }
+        let confirmed = || {
+            let found = node
+                .tx(|tx| crate::store::admissions::load(tx, &group))
+                .unwrap();
+            known.iter().map(|i| found.confirmed(i)).collect::<Vec<_>>()
+        };
+        let take_back = |identity: &str, id: &str| {
+            node.verify_member(&human, &group, identity, false, (None, Some(id)))
+        };
+        take_back("ac:v0:bob", "0a").unwrap();
+        assert_eq!(confirmed(), [false, true, true]);
+        take_back(&me, "0c").unwrap();
+        assert_eq!(confirmed(), [false, true, false]);
+        let own = node
+            .tx(|tx| crate::store::admissions::load(tx, &group))
+            .unwrap()
+            .all()[0]
+            .instance
+            .clone();
+        for (identity, id) in [
+            ("ac:v0:bob", "0c"),
+            ("ac:v0:nobody", "0a"),
+            (me.as_str(), own.instance_id.as_str()),
+        ] {
+            let e = take_back(identity, id).unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (404, "not_found"), "{id}");
+        }
+        let after = node
+            .tx(|tx| crate::store::admissions::load(tx, &group))
+            .unwrap();
+        assert!(after.confirmed(&own));
+        run_sql(&node, "DROP TABLE admissions");
+        internal(&take_back("ac:v0:bob", "0b").unwrap_err());
     }
 
     /// A withdrawal after a disable: the manager's refusal is the answer;

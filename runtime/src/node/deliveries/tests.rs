@@ -19,6 +19,8 @@ use crate::store::{inbox, tasks, trust};
 use super::super::Node;
 use super::*;
 
+mod gone;
+
 type Native = Node<NativeTransport, ManualTimer>;
 
 const PEER: &str = "ac:v0:peer";
@@ -261,15 +263,10 @@ fn state(node: &Native, msg_id: &str) -> String {
 }
 
 fn member(node: &Native, group: &str, verified: bool) {
-    write(
+    set_member(
         node,
-        "INSERT INTO members (group_id, identity, display_name, verified, instances) \
-         VALUES (?, ?, 'Peer', ?, '[{\"instance_id\": \"00\"}]')",
-        &[
-            text(group),
-            text(PEER),
-            SqlValue::Integer(i64::from(verified)),
-        ],
+        group,
+        &serde_json::json!([{"instance_id": "00", "mailbox_id": PEER, "confirmed": verified}]),
     );
 }
 
@@ -277,38 +274,38 @@ fn field<'j>(delivery: &'j Json, path: &[&str]) -> Option<&'j Json> {
     path.iter().try_fold(delivery, |d, k| d.get(k))
 }
 
-/// Make the peer a member as `row` says (`null`: not a member).
-fn set_member(node: &Native, group: &str, row: &serde_json::Value) {
-    write(
-        node,
-        "DELETE FROM members WHERE identity = ?",
-        &[text(PEER)],
-    );
-    if row.is_null() {
+/// Give the peer the instances that `member` lists (`null`: not a member).
+fn set_member(node: &Native, group: &str, member: &serde_json::Value) {
+    let known = |sql: &str| write(node, sql, &[text(PEER)]);
+    known("DELETE FROM members WHERE identity = ?");
+    known("DELETE FROM admissions WHERE identity = ?");
+    let Some(instances) = member.as_array() else {
         return;
-    }
+    };
     write(
         node,
-        "INSERT INTO members (group_id, identity, display_name, verified, verified_epoch, \
-         instances) VALUES (?, ?, 'Peer', ?, ?, ?)",
-        &[
-            text(group),
-            text(PEER),
-            SqlValue::Integer(i64::from(row["verified"].as_bool().unwrap())),
-            row["verified_epoch"]
-                .as_i64()
-                .map_or(SqlValue::Null, SqlValue::Integer),
-            text(&row["instances"].to_string()),
-        ],
+        "INSERT INTO members (group_id, identity, display_name, instances) \
+         VALUES (?, ?, 'Peer', ?)",
+        &[text(group), text(PEER), text(&member.to_string())],
     );
+    for i in instances {
+        let field = |name: &str| i[name].as_str().unwrap().to_owned();
+        let instance = crate::admissions::Instance {
+            identity: PEER.into(),
+            instance_id: field("instance_id"),
+            mailbox_id: field("mailbox_id"),
+        };
+        let confirmed = i["confirmed"].as_bool().unwrap();
+        crate::node::test_support::let_in(node, group, &instance, confirmed);
+    }
 }
 
-/// A message says whether the instance that sent it joined after the human
-/// verified its identity, for every case of
+/// A message says whether the instance that sent it is confirmed, and whether
+/// another one of its identity is instead, for every case of
 /// `testdata/runtime-instance-mark.json`, in the delivery and in the payload
 /// made of it, whatever the stored row said.
 #[tokio::test(flavor = "current_thread")]
-async fn a_message_says_whether_its_instance_is_new_since_the_verification() {
+async fn a_message_says_whether_its_instance_is_confirmed() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../testdata/runtime-instance-mark.json"
@@ -316,7 +313,7 @@ async fn a_message_says_whether_its_instance_is_new_since_the_verification() {
     let file: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = file["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 9);
     let (_dir, node, group, _timer) = opened();
     let a = Recorder::new("a", Mode::Ack);
     start(&node, &[&a], &["a"]);
@@ -334,9 +331,13 @@ async fn a_message_says_whether_its_instance_is_new_since_the_verification() {
         );
         write(
             &node,
-            "UPDATE inbox SET delivery = json_set(delivery, '$.sender.instance_id', ?) \
-             WHERE msg_id = ?",
-            &[text(instance), text(&msg_id)],
+            "UPDATE inbox SET delivery = json_set(delivery, '$.sender.instance_id', ?), \
+             sender = ? WHERE msg_id = ?",
+            &[
+                text(instance),
+                text(case["mailbox_id"].as_str().unwrap()),
+                text(&msg_id),
+            ],
         );
         crate::settle::Settle::wake_delivery(&*node);
         settle().await;
@@ -347,27 +348,6 @@ async fn a_message_says_whether_its_instance_is_new_since_the_verification() {
         let payload = crate::payloads::message_payload(&Json::Null, &delivery);
         assert_eq!(sender(&payload), case["sender"], "{case}");
     }
-}
-
-/// The rule itself, which the group view follows too: new only after the
-/// epoch the codes were compared in, unknown for an epoch that can't be read,
-/// and never new for a member that isn't verified.
-#[test]
-fn an_instance_is_new_only_after_the_epoch_that_was_verified() {
-    let mut row = crate::store::MemberRow {
-        identity: PEER.into(),
-        display_name: None,
-        role: "member".into(),
-        verified: true,
-        instances: vec![serde_json::json!({"instance_id": "00", "joined_epoch": "x"})],
-        verified_epoch: Some(3),
-    };
-    assert_eq!(row.instance_new("00"), None, "an epoch that can't be read");
-    assert_eq!(row.new_since_verified(3), Some(false));
-    assert_eq!(row.new_since_verified(4), Some(true));
-    row.verified = false;
-    assert_eq!(row.instance_new("00"), Some(false));
-    assert_eq!(row.new_since_verified(4), Some(false));
 }
 
 /// Pending deliveries reach each adapter of the group in order, and are

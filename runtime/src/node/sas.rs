@@ -260,18 +260,19 @@ impl<T: Transport + 'static, M: Timer + 'static> Host for SasHost<'_, '_, T, M> 
         ))
     }
 
-    fn set_verified(
+    fn confirm_instance(
         &mut self,
         group_id: &str,
         identity: &str,
-        epoch: Option<u64>,
+        instance: &str,
+        epoch: u64,
     ) -> Result<bool, Error> {
-        let epoch = epoch.map(|e| i64::try_from(e).unwrap_or(i64::MAX));
-        Ok(store::membership::set_verified(
+        let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
+        Ok(store::admissions::confirm(
             &mut **self.tx,
             group_id,
             identity,
-            true,
+            instance,
             epoch,
         )?)
     }
@@ -672,6 +673,12 @@ pub(super) mod tests {
                 .map(drop)
             })
             .unwrap();
+        let new = crate::admissions::Instance {
+            identity: identity.to_owned(),
+            instance_id: instance.to_owned(),
+            mailbox_id: "mb-peer".to_owned(),
+        };
+        crate::node::test_support::let_in(node, group, &new, false);
     }
 
     fn count(node: &Native, sql: &str) -> i64 {
@@ -1575,8 +1582,12 @@ pub(super) mod tests {
                 host.instance(),
                 format!("{:016x}", node.instance().instance_id())
             );
-            assert!(host.set_verified(&group, &peer(), Some(3)).unwrap());
-            assert!(!host.set_verified(&group, "ac:v0:nobody", None).unwrap());
+            let mut confirm = |who: &str, instance: &str| {
+                host.confirm_instance(&group, who, instance, 3).unwrap()
+            };
+            assert!(!confirm(&peer(), "00000000000000bb"), "another one's id");
+            assert!(!confirm("ac:v0:nobody", "00000000000000aa"));
+            assert!(confirm(&peer(), "00000000000000aa"));
             let unknown = b64(&[0; 16]);
             assert!(matches!(
                 host.has_pending_commit(&unknown),
@@ -1992,6 +2003,105 @@ pub(super) mod tests {
         }
     }
 
+    /// The routes of a node, as its human calls them.
+    struct Humans {
+        node: std::sync::Arc<Native>,
+        router: crate::api_server::router::Router<NativeTransport, TokioTimer>,
+        token: String,
+        group: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Humans {
+        fn new() -> Self {
+            let (dir, node, group) = node();
+            let token = std::fs::read_to_string(dir.path().join(crate::tokens::HUMAN_TOKEN_FILE))
+                .unwrap()
+                .trim()
+                .to_owned();
+            let node = std::sync::Arc::new(node);
+            Self {
+                router: crate::api_server::router::Router::new(std::sync::Arc::clone(&node)),
+                node,
+                token,
+                group,
+                _dir: dir,
+            }
+        }
+
+        async fn call(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+            let conn = crate::api_server::Conn {
+                restricted: false,
+                peer: None,
+                human_allowed: true,
+                restricted_allowed: false,
+            };
+            let target = format!("/v0/groups/{}{path}", self.group);
+            route_call(&self.router, &conn, &self.token, method, &target, body).await
+        }
+
+        /// A member joined, and a comparison with it whose code is shown: the
+        /// member, its instance and the run.
+        async fn compared(&self) -> (String, String, String) {
+            use agentconnect_core::rng::Rng;
+
+            let (node, group) = (&*self.node, &self.group);
+            let gid = b64_decode(group, "group_id").unwrap();
+            let (them, instance_id) = joined_member(node, &gid);
+            let instance = format!("{instance_id:016x}");
+            with_member(node, group, &them, &instance);
+            // The peer's commitment first, so the run pairs at once.
+            let theirs = Rng::for_test("node/sas route member nonce")
+                .array::<32>()
+                .unwrap();
+            let commitment = core_sas::commitment(&gid, 1, &them, instance_id, &node.me(), &theirs);
+            let from = (them.as_str(), instance.as_str(), 1);
+            receive_from(
+                node,
+                group,
+                from,
+                "control.sas_commit",
+                &json!({"commitment": b64(&commitment), "epoch": 1, "peer": node.me()}),
+            );
+            let start = format!("/members/{them}/sas");
+            let (status, started) = self.call("POST", &start, &json!({})).await;
+            assert_eq!(status, 200, "{started}");
+            let run = started["run"].as_str().unwrap().to_owned();
+            let said = format!("/sas/runs/{run}/peer-started");
+            let (status, said) = self.call("POST", &said, &json!({})).await;
+            assert_eq!(
+                (status, &said["peer_started"]),
+                (200, &json!(true)),
+                "{said}"
+            );
+            // The relay takes this instance's commitment, its reveal is
+            // sealed, and the peer's reveal completes the exchange.
+            let (meta, body) = queued(node, "control.sas_commit");
+            node.transact(None, |t| node.sas_sent(t, &meta)).unwrap();
+            let (reveal, _) = queued(node, "control.sas_reveal");
+            node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
+                .unwrap();
+            receive_from(
+                node,
+                group,
+                from,
+                "control.sas_reveal",
+                &json!({"answers": body["commitment"], "epoch": 1, "nonce": b64(&theirs)}),
+            );
+            let target = format!("/sas/runs/{run}");
+            let (status, shown) = self.call("GET", &target, &json!({})).await;
+            assert_eq!((status, &shown["state"]), (200, &json!("done")), "{shown}");
+            (them, instance, run)
+        }
+
+        /// The human read the same code.
+        async fn same(&self, them: &str, run: &str) {
+            let target = format!("/members/{them}/verify");
+            let (status, marked) = self.call("POST", &target, &json!({"run": run})).await;
+            assert_eq!((status, marked), (200, json!({"verified": true})));
+        }
+    }
+
     /// A whole comparison driven through the local API's router, as the
     /// human's client drives it: the run started by the route (its id the
     /// one the answer gives), the peer's start said, the exchange done, the
@@ -2001,89 +2111,106 @@ pub(super) mod tests {
     /// end.
     #[tokio::test]
     async fn a_member_is_verified_through_the_routes() {
-        use std::sync::Arc;
-
-        use agentconnect_core::rng::Rng;
-
-        use crate::api_server::Conn;
-        use crate::api_server::router::Router;
-        use crate::tokens::HUMAN_TOKEN_FILE;
-
-        let (dir, node, group) = node();
-        let gid = b64_decode(&group, "group_id").unwrap();
-        let (them, instance_id) = joined_member(&node, &gid);
-        let instance = format!("{instance_id:016x}");
-        with_member(&node, &group, &them, &instance);
-        let token = std::fs::read_to_string(dir.path().join(HUMAN_TOKEN_FILE))
-            .unwrap()
-            .trim()
-            .to_owned();
-        let node = Arc::new(node);
-        let router = Router::new(Arc::clone(&node));
-        let conn = Conn {
-            restricted: false,
-            peer: None,
-            human_allowed: true,
-            restricted_allowed: false,
-        };
-        let g = format!("/v0/groups/{group}");
-        // The peer's commitment first, so the run pairs at once.
-        let theirs = Rng::for_test("node/sas route member nonce")
-            .array::<32>()
-            .unwrap();
-        let commitment = core_sas::commitment(&gid, 1, &them, instance_id, &node.me(), &theirs);
-        let from = (them.as_str(), instance.as_str(), 1);
-        receive_from(
-            &node,
-            &group,
-            from,
-            "control.sas_commit",
-            &json!({"commitment": b64(&commitment), "epoch": 1, "peer": node.me()}),
-        );
-        let target = format!("{g}/members/{them}/sas");
-        let (status, started) =
-            route_call(&router, &conn, &token, "POST", &target, &json!({})).await;
-        assert_eq!(status, 200, "{started}");
-        let run = started["run"].as_str().unwrap().to_owned();
-        let target = format!("{g}/sas/runs/{run}/peer-started");
-        let (status, said) = route_call(&router, &conn, &token, "POST", &target, &json!({})).await;
-        assert_eq!(
-            (status, &said["peer_started"]),
-            (200, &json!(true)),
-            "{said}"
-        );
-        // The relay takes this instance's commitment, its reveal is sealed,
-        // and the peer's reveal completes the exchange.
-        let (meta, body) = queued(&node, "control.sas_commit");
-        node.transact(None, |t| node.sas_sent(t, &meta)).unwrap();
-        let (reveal, _) = queued(&node, "control.sas_reveal");
-        node.transact(None, |t| node.sas_sealed(t, Some(&reveal)))
-            .unwrap();
-        receive_from(
-            &node,
-            &group,
-            from,
-            "control.sas_reveal",
-            &json!({"answers": body["commitment"], "epoch": 1, "nonce": b64(&theirs)}),
-        );
-        let target = format!("{g}/sas/runs/{run}");
-        let (status, shown) = route_call(&router, &conn, &token, "GET", &target, &json!({})).await;
-        assert_eq!((status, &shown["state"]), (200, &json!("done")), "{shown}");
-        let target = format!("{g}/members/{them}/verify");
-        let body = json!({"run": run});
-        let (status, marked) = route_call(&router, &conn, &token, "POST", &target, &body).await;
-        assert_eq!((status, marked), (200, json!({"verified": true})));
+        let humans = Humans::new();
+        let (them, _, run) = humans.compared().await;
+        humans.same(&them, &run).await;
+        let (node, group) = (&humans.node, &humans.group);
         let member = node
             .databases()
             .unwrap()
             .store()
-            .transaction(|tx| members::of(tx, &group))
+            .transaction(|tx| members::of(tx, group))
             .unwrap()
             .into_iter()
             .find(|m| m.identity == them)
             .unwrap();
         assert!(member.verified);
         assert_eq!(member.verified_epoch, Some(1));
+    }
+
+    /// The run names the device that is confirmed, so an answer that names one
+    /// itself is refused; one that takes a mark back names it whole.
+    #[tokio::test]
+    async fn verify_takes_an_instance_only_to_take_its_mark_back() {
+        let humans = Humans::new();
+        let (them, instance, run) = humans.compared().await;
+        humans.same(&them, &run).await;
+        let verify = format!("/members/{them}/verify");
+        let named = "the run names the instance that was compared";
+        let shape = "instance must be 16 lowercase hex characters";
+        for (body, message) in [
+            (json!({"run": run, "instance": instance}), named),
+            (json!({"run": run, "instance": 1}), named),
+            (
+                json!({"verified": false, "instance": &instance[1..]}),
+                shape,
+            ),
+            (
+                json!({"verified": false, "instance": "A".repeat(16)}),
+                shape,
+            ),
+            (json!({"verified": false, "instance": 1}), shape),
+        ] {
+            let (status, said) = humans.call("POST", &verify, &body).await;
+            assert_eq!(
+                (status, &said["code"]),
+                (400, &json!("bad_request")),
+                "{body}"
+            );
+            assert_eq!(said["message"], json!(message), "{body}");
+        }
+        let unknown = json!({"verified": false, "instance": "0".repeat(16)});
+        assert_eq!(humans.call("POST", &verify, &unknown).await.0, 404);
+        assert_eq!(confirmed(&humans), [true, true], "nothing was taken back");
+        let known = json!({"verified": false, "instance": instance});
+        let back = humans.call("POST", &verify, &known).await;
+        assert_eq!(back, (200, json!({"verified": false})));
+        assert_eq!(confirmed(&humans), [true, false]);
+    }
+
+    /// Whether each device that was ever in the group is verified, this one
+    /// first.
+    fn confirmed(humans: &Humans) -> Vec<bool> {
+        let known = humans
+            .node
+            .tx(|tx| crate::store::admissions::load(tx, &humans.group))
+            .unwrap();
+        known.all().iter().map(|a| a.confirmed).collect()
+    }
+
+    /// "Same" says nothing of a device that left the group, or came back,
+    /// after the code was shown: it is refused, and nobody is verified.
+    #[tokio::test]
+    async fn same_code_is_refused_for_a_device_that_left_or_came_back() {
+        for (left, member_gone, expected) in [
+            (false, false, (409, "stale_epoch")),
+            (true, false, (409, "stale_epoch")),
+            (true, true, (404, "not_found")),
+        ] {
+            let humans = Humans::new();
+            let (them, _, run) = humans.compared().await;
+            humans
+                .node
+                .tx(|tx| {
+                    use crate::store::admissions;
+
+                    let mut all = admissions::load(tx, &humans.group)?.all().to_vec();
+                    let theirs = all.last_mut().unwrap();
+                    (theirs.in_group, theirs.since) = (!left, 2);
+                    if member_gone {
+                        tx.execute(
+                            "DELETE FROM members WHERE identity = ?",
+                            &[SqlValue::Text(them.clone())],
+                        )?;
+                    }
+                    admissions::save(tx, &humans.group, &crate::admissions::Admissions::new(all))
+                })
+                .unwrap();
+            let verify = format!("/members/{them}/verify");
+            let (status, said) = humans.call("POST", &verify, &json!({"run": run})).await;
+            assert_eq!((status, said["code"].as_str().unwrap()), expected, "{said}");
+            assert_eq!(confirmed(&humans), [true, false]);
+        }
     }
 
     /// A store that fails under the runs: recovery fails as the store's,

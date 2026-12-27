@@ -107,13 +107,13 @@ fn a_rejoin_leaves_every_member_unverified() {
     let verified = || {
         rows(
             &node,
-            "SELECT COUNT(*) FROM members WHERE group_id = ? AND verified = 1",
-            &[SqlValue::Text(group.clone())],
+            "SELECT COUNT(*) FROM members WHERE group_id = ? AND verified = 1 AND identity != ?",
+            &[SqlValue::Text(group.clone()), SqlValue::Text(node.me())],
         )
     };
-    assert_eq!(verified(), [json!([2])]);
+    assert_eq!(verified(), [json!([1])]);
     rejoin(&node, &group, "Again", "", "");
-    assert_eq!(verified(), [json!([0])], "nobody verified");
+    assert_eq!(verified(), [json!([0])], "nobody else verified");
     let told = rows(
         &node,
         "SELECT json_extract(data, '$.verification') FROM events WHERE type = 'group_rejoined'",
@@ -290,6 +290,18 @@ fn a_rejoin_that_cant_store_the_succession_changes_nothing() {
     assert_eq!(record(), before);
 }
 
+/// The recorded members, but for this instance's own row: the Python said
+/// nothing of its own instance, which counts as verified.
+fn with_own_verified(recorded: &Value, me: &str) -> Value {
+    let mut members = recorded.clone();
+    for m in members.as_array_mut().unwrap() {
+        if m[0] == me {
+            m[2] = json!(1);
+        }
+    }
+    members
+}
+
 /// Each case does to the group's record what the Python engine recorded.
 #[test]
 fn a_rejoin_does_what_the_python_records() {
@@ -335,7 +347,7 @@ fn a_rejoin_does_what_the_python_records() {
                 "SELECT identity, role, verified, verified_epoch FROM members WHERE group_id = ? \
                  ORDER BY identity"
             )),
-            recorded["members"],
+            with_own_verified(&recorded["members"], &node.me()),
             "{name}: members"
         );
         for table in ["agent_cards", "floor_writes"] {

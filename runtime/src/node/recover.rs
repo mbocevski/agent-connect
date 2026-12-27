@@ -18,6 +18,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// fails is logged by its kind and leaves its state for the next start:
     /// the node starts either way.
     pub(super) fn recover(&self) {
+        self.confirm_own_instances();
         match self.tx(|tx| groups::all(tx)) {
             Ok(all) => {
                 let (active, ended): (Vec<_>, Vec<_>) =

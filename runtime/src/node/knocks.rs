@@ -793,7 +793,6 @@ impl<T: Transport + 'static, M: Timer + 'static> DecidingHost for KnockIntros<'_
             .into_iter()
             .map(|m| Member {
                 identity: m.identity,
-                verified: m.verified,
                 instances: m
                     .instances
                     .iter()
@@ -802,6 +801,15 @@ impl<T: Transport + 'static, M: Timer + 'static> DecidingHost for KnockIntros<'_
             })
             .collect())
     }
+    fn confirmed(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        instance: &crate::admissions::Instance,
+    ) -> Result<bool, StorageError> {
+        Ok(crate::store::admissions::load(tx, group_id)?.confirmed(instance))
+    }
+
     fn group_status(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<String>, StorageError> {
         Ok(groups::get(tx, group_id)?.map(|g| g.status))
     }

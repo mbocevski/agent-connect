@@ -21,6 +21,7 @@ use super::decide;
 use super::inbound::stopped;
 use super::tx::InTx;
 use super::{ClockRef, Node, lock};
+use crate::admissions::Instance;
 use crate::deliver::{self, Cursors, Handed, Member, Row};
 use crate::inbound::{BoxFuture, Failure};
 use crate::limits::MAX_PAYLOAD_DEPTH;
@@ -28,7 +29,7 @@ use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::{self, Json, truthy};
 use crate::store::policy::{AuditRow, audit_add};
 use crate::store::queue::{self, Audience};
-use crate::store::{a2a_context, groups, inbox, kv, members, membership, tasks};
+use crate::store::{a2a_context, admissions, groups, inbox, kv, members, membership, tasks};
 
 /// The longest a waiting adapter's check waits for the store
 /// ([`Node::deliverable`]): it is called on the host's event loop, so its
@@ -141,6 +142,7 @@ pub(super) fn drop_waiting_from<T: Transport + 'static, M: Timer + 'static>(
         .into_iter()
         .map(|r| Row {
             seq: r.seq,
+            sender: r.sender,
             msg_id: r.msg_id,
             group_id: r.group_id,
             delivery: r.delivery,
@@ -314,6 +316,7 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
             .into_iter()
             .map(|r| Row {
                 seq: r.seq,
+                sender: r.sender,
                 msg_id: r.msg_id,
                 group_id: r.group_id,
                 delivery: r.delivery,
@@ -403,6 +406,18 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         })
     }
 
+    fn hold_if_gone(&self, group: &str, row: &Row) -> Result<bool, Failure> {
+        let Some(known) = self.tx(|tx| groups::get(tx, group))? else {
+            return Ok(false);
+        };
+        // The core is read outside the transaction, as `gated` reads it.
+        if !crate::gated::requires_verified(&known, || self.core_required(group)) {
+            return Ok(false);
+        }
+        self.node()?
+            .transact(None, |t| super::holds::hold_gone(t, group, row.seq))
+    }
+
     fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
         self.tx(|tx| membership::put_card(tx, group, identity, body))
     }
@@ -442,21 +457,18 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         self.tx(|tx| view(tx, group))
     }
 
-    fn member(
-        &self,
-        group: &str,
-        identity: &str,
-        instance: &str,
-    ) -> Result<Option<Member>, Failure> {
-        let found = self.tx(|tx| members::of(tx, group))?;
-        Ok(found
-            .into_iter()
-            .find(|m| m.identity == identity)
-            .map(|m| Member {
-                verified: m.verified,
-                new_since_verified: m.instance_new(instance),
-                display_name: m.display_name,
-            }))
+    fn member(&self, group: &str, sender: &Instance) -> Result<Option<Member>, Failure> {
+        self.tx(|tx| {
+            let known = admissions::load(tx, group)?;
+            Ok(members::of(tx, group)?
+                .into_iter()
+                .find(|m| m.identity == sender.identity)
+                .map(|m| Member {
+                    verified: known.confirmed(sender),
+                    new_since_verified: known.unconfirmed_beside(sender),
+                    display_name: m.display_name,
+                }))
+        })
     }
 
     fn trust_of(

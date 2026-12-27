@@ -34,6 +34,10 @@ mod unreadable;
 
 use std::cell::Cell;
 
+use serde_json::Value;
+
+use crate::pyjson::Json;
+
 use crate::errors::ApiError;
 use crate::inbound::{Failure, Kind};
 #[cfg(feature = "native")]
@@ -227,13 +231,113 @@ fn internal(reason: &str) -> ApiError {
     refuse(500, "internal", "internal error")
 }
 
+/// The data of `verified_by_device`, of what the update left (`told`), for
+/// an instance of the identity `me`.
+fn verified_by_device(told: &Value, me: &str, required: bool) -> Json {
+    let mut members = Vec::new();
+    let (mut compare_each, mut open) = (Vec::new(), false);
+    let own = told.get(me).map_or(&Value::Null, |of| &of["confirmed"]);
+    let own = own.as_array().map_or(&[][..], |v| v);
+    let all = told.as_object().into_iter().flatten();
+    for (identity, of) in all.filter(|(identity, _)| *identity != me) {
+        let ids = |k: &str| of.get(k).and_then(Value::as_array).map_or(&[][..], |v| v);
+        if ids("confirmed").len() > 1 {
+            compare_each.push(Value::from(identity.as_str()));
+        }
+        open |= !ids("unconfirmed").is_empty();
+        members.push(serde_json::json!({
+            "identity": identity,
+            "confirmed": ids("confirmed"),
+            "unconfirmed": ids("unconfirmed"),
+        }));
+    }
+    let unread = members.is_empty() && own.is_empty();
+    let mut reason = VERIFIED_BY_DEVICE.to_owned();
+    if unread {
+        reason.push_str(NOBODY_VERIFIED);
+    }
+    if required && (open || unread) {
+        reason.push_str(MESSAGES_WAIT);
+    }
+    if !own.is_empty() {
+        reason.push_str(OWN_DEVICES);
+    }
+    crate::json_object! {
+        "reason": reason,
+        "members": Json::from(&Value::from(members)),
+        "compare_each": Json::from(&Value::from(compare_each)),
+        "own": Json::from(&Value::from(own)),
+    }
+}
+
 /// Why every member is unverified again (`VERIFICATIONS_RESET`).
 const VERIFICATIONS_RESET: &str = "This version derives the short code from a comparison run \
     between two daemons (SPEC 11). Earlier verifications used a code an attacker in the middle \
     could choose, so every member is unverified again: run `agentconnect verify <group> <member>` \
     with each of them.";
 
+/// What changed for the members that were verified before "verified" was
+/// kept for each device.
+const VERIFIED_BY_DEVICE: &str = "This version keeps \"verified\" for each device, not for each \
+    member. A device that was in the group when you compared short codes keeps the mark. One \
+    under `unconfirmed` came later, or nobody knows when it came: compare codes with it. A \
+    member in `compare_each` had several devices when you compared, and only one of them was \
+    compared: compare codes with each. The command is `agentconnect verify <group> <member> \
+    --instance <instance>`. Ask the member to remove a device it doesn't know.";
+const MESSAGES_WAIT: &str = " This group asks for verified members: its messages wait until \
+    every device in it is compared or removed.";
+const NOBODY_VERIFIED: &str = " The list of this group's devices couldn't be read, so no member \
+    of it counts as verified any more: compare codes with each.";
+const OWN_DEVICES: &str = " The devices under `own` have your own identity and count as \
+    verified, since nothing told them apart before. If you don't know one, take that back with \
+    `agentconnect unverify <group> <your identity> --instance <instance>` and remove it.";
+
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// The part of the update to admissions that needs this instance's
+    /// identity. One that fails leaves its other instances unconfirmed. The
+    /// next start tries again, unless something changed in a group since.
+    pub(super) fn confirm_own_instances(&self) {
+        let own = self.transact(None, |t| {
+            t.stored(|tx| crate::store::admissions::confirm_own(tx, &self.me(), &self.mailbox()))
+        });
+        if let Err(failure) = own {
+            tracing::warn!(reason = %failure.reason, "own_instances_unconfirmed");
+        }
+    }
+
+    /// Tell the human once, for each group with a member that was verified,
+    /// which devices keep the mark since the update that keeps it for each
+    /// device (SPEC 11.5). The update left the notices; each goes in the
+    /// transaction that records its `verified_by_device` event. One that
+    /// can't be recorded is logged, and stays for the next start.
+    pub(super) fn announce_admissions(&self) {
+        let left = self.tx(|tx| crate::store::admissions::notices(tx));
+        let told = left.and_then(|all| {
+            all.iter()
+                .try_for_each(|(group, told)| self.announce_admissions_of(group, told))
+        });
+        if let Err(failure) = told {
+            tracing::warn!(reason = %failure.reason, "verified_by_device_unrecorded");
+        }
+    }
+
+    fn announce_admissions_of(&self, group_id: &str, told: &Value) -> Result<(), Failure> {
+        self.transact(None, |t| {
+            let group = t.stored(|tx| crate::store::groups::get(tx, group_id))?;
+            if let Some(g) = group.filter(|g| g.status == "active") {
+                let required = g.policy.get("require_verified") == Some(&Value::Bool(true));
+                let me = self.me();
+                let data = verified_by_device(told, &me, required);
+                // Its own devices alone may follow at a later start.
+                let more = told.as_object().is_some_and(|o| o.keys().any(|k| *k != me));
+                let own = told.get(&me).is_some() && !more;
+                let cause = if own { "own" } else { "update" };
+                t.emit(Some(group_id), "verified_by_device", Some(cause), &data)?;
+            }
+            t.stored(|tx| crate::store::admissions::noticed(tx, group_id))
+        })
+    }
+
     /// Tell the human why its members are unverified, once (SPEC 11.8): the
     /// open that reset them left a notice, which goes in the transaction
     /// that records the `verifications_reset` event. One that can't be
@@ -635,7 +739,8 @@ mod tests {
         .unwrap();
         node.stop().await;
         drop(node);
-        let verified = "SELECT COUNT(*) FROM members WHERE verified = 1";
+        let verified = "SELECT COUNT(*) FROM members \
+                        WHERE verified = 1 AND identity = 'ac:v0:early'";
         let told = "SELECT group_id, json_extract(data, '$.reason'), agent_seq FROM events \
                     WHERE type = 'verifications_reset'";
         for open in ["first", "second"] {
@@ -659,6 +764,175 @@ mod tests {
                 [[SqlValue::Text(String::new())]],
                 "{open}: the notice is used"
             );
+            node.stop().await;
+            drop(node);
+        }
+    }
+
+    /// A notice that can't be read is told to nobody and isn't lost: the start
+    /// goes on, and the next one finds it again.
+    #[tokio::test]
+    async fn a_notice_that_cant_be_read_stays() {
+        let (_dir, node, group) = crate::node::test_support::node();
+        let key = format!("notice/admissions/{group}");
+        let put = |value: &str| {
+            node.tx(|tx| crate::store::kv::set(tx, &key, value))
+                .unwrap();
+        };
+        put("not json");
+        node.announce_admissions();
+        assert_eq!(told_by_device(&node).len(), 0);
+        let kept = node.tx(|tx| crate::store::kv::get(tx, &key)).unwrap();
+        assert_eq!(kept.as_deref(), Some("not json"));
+        put("{}");
+        node.announce_admissions();
+        assert_eq!(told_by_device(&node).len(), 1);
+        node.announce_admissions();
+        assert_eq!(told_by_device(&node).len(), 1, "once");
+    }
+
+    /// Each `verified_by_device` event that only the human sees, by group.
+    fn told_by_device(node: &Native) -> Vec<(String, Value)> {
+        query(
+            node,
+            "SELECT group_id, data FROM events WHERE type = 'verified_by_device' \
+                 AND agent_seq IS NULL ORDER BY group_id",
+        )
+        .into_iter()
+        .map(|r| match &r[..] {
+            [SqlValue::Text(g), SqlValue::Text(d)] => (g.clone(), serde_json::from_str(d).unwrap()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+    }
+
+    /// Two groups with another device, `9`, of this node's identity, one of
+    /// them, `mine`, with nobody verified.
+    fn beside_own(tx: &mut dyn Tx, me: &str, mailbox: &str) -> Result<(), StorageError> {
+        tx.execute(
+            "INSERT INTO groups (group_id, name, purpose, policy, adapter, status, \
+             created_at, last_own_commit_at) VALUES ('mine', 'n', 'p', '{}', 'a', 'active', 0, 0)",
+            &[],
+        )?;
+        let devices = serde_json::json!([
+            {"instance_id": "0", "mailbox_id": mailbox, "joined_epoch": 0},
+            {"instance_id": "9", "mailbox_id": "9", "joined_epoch": 4},
+        ])
+        .to_string();
+        for group in ["both", "mine"] {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, verified, instances) \
+                 VALUES (?, ?, 0, ?)",
+                &[group, me, &devices].map(|s| SqlValue::Text(s.into())),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A database that kept "verified" for each member (SPEC 11.5): the
+    /// start says once, for each group, which devices keep the mark, and
+    /// whether messages wait for the others. A group that is gone is told
+    /// of nowhere.
+    #[tokio::test]
+    async fn what_the_update_did_to_verified_members_is_told_once() {
+        use crate::node::test_support::{node_on, open_at};
+        use crate::platform::{FakeClock, TokioTimer};
+        use crate::store::schema::ADMISSIONS_MARKER;
+
+        let clock = Arc::new(FakeClock::new(std::time::Duration::from_hours(482_136)));
+        let (dir, node, _) = node_on(Arc::clone(&clock), Arc::new(TokioTimer));
+        let of = |id: &str, joined: i64| serde_json::json!({"instance_id": id, "mailbox_id": id, "joined_epoch": joined});
+        node.tx(|tx| {
+            for (group, status, policy, devices) in [
+                (
+                    "both",
+                    "active",
+                    "{}",
+                    serde_json::json!([of("1", 1), of("2", 3)]),
+                ),
+                (
+                    "later",
+                    "active",
+                    r#"{"require_verified": true}"#,
+                    serde_json::json!([of("1", 1), of("2", 4)]),
+                ),
+                ("left", "left", "{}", serde_json::json!([of("1", 1)])),
+                (
+                    "unread",
+                    "active",
+                    r#"{"require_verified": true}"#,
+                    serde_json::json!([{}]),
+                ),
+            ] {
+                tx.execute(
+                    "INSERT INTO groups (group_id, name, purpose, policy, adapter, status, \
+                     created_at, last_own_commit_at) VALUES (?, 'n', 'p', ?, 'a', ?, 0, 0)",
+                    &[group, policy, status].map(|s| SqlValue::Text(s.into())),
+                )?;
+                tx.execute(
+                    "INSERT INTO members (group_id, identity, verified, verified_epoch, \
+                     instances) VALUES (?, 'ac:v0:early', 1, 3, ?)",
+                    &[group, &devices.to_string()].map(|s| SqlValue::Text(s.into())),
+                )?;
+            }
+            beside_own(tx, &node.me(), &node.mailbox())?;
+            tx.execute("DELETE FROM admissions", &[])?;
+            crate::store::kv::delete(tx, ADMISSIONS_MARKER.0)
+        })
+        .unwrap();
+        node.stop().await;
+        drop(node);
+        for open in ["first", "second"] {
+            let node =
+                Arc::new(open_at(dir.path(), Arc::clone(&clock), Arc::new(TokioTimer)).unwrap());
+            node.start(&TokioSpawn::new(tokio::runtime::Handle::current()));
+            let told = told_by_device(&node);
+            let early = |confirmed: Value, unconfirmed: Value| {
+                serde_json::json!([{
+                    "identity": "ac:v0:early",
+                    "confirmed": confirmed,
+                    "unconfirmed": unconfirmed,
+                }])
+            };
+            let each = serde_json::json!(["ac:v0:early"]);
+            let nobody = serde_json::json!([]);
+            let expected = [
+                (
+                    "both",
+                    early(serde_json::json!(["1", "2"]), nobody.clone()),
+                    &each,
+                    OWN_DEVICES.into(),
+                ),
+                (
+                    "later",
+                    early(serde_json::json!(["1"]), serde_json::json!(["2"])),
+                    &nobody,
+                    MESSAGES_WAIT.into(),
+                ),
+                ("mine", nobody.clone(), &nobody, OWN_DEVICES.into()),
+                (
+                    "unread",
+                    nobody.clone(),
+                    &nobody,
+                    format!("{NOBODY_VERIFIED}{MESSAGES_WAIT}"),
+                ),
+            ];
+            assert_eq!(told.len(), expected.len(), "{open}: {told:?}");
+            for ((group, data), (name, members, compare, more)) in told.iter().zip(expected) {
+                assert_eq!(group, name, "{open}");
+                assert_eq!(data["members"], members, "{open}: {name}");
+                assert_eq!(&data["compare_each"], compare, "{open}: {name}");
+                let own = ["both", "mine"].contains(&name);
+                let own = own.then_some("9").into_iter().collect::<Vec<_>>();
+                assert_eq!(data["own"], serde_json::json!(own), "{open}: {name}");
+                assert_eq!(
+                    data["reason"],
+                    format!("{VERIFIED_BY_DEVICE}{more}"),
+                    "{open}: {name}"
+                );
+            }
+            let left = "SELECT COUNT(*) FROM kv WHERE key LIKE 'notice/admissions/%'";
+            assert_eq!(query(&node, left), [[SqlValue::Integer(0)]], "{open}");
             node.stop().await;
             drop(node);
         }

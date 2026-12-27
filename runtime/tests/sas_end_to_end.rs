@@ -325,11 +325,12 @@ impl Host for RealHost<'_> {
         ))
     }
 
-    fn set_verified(
+    fn confirm_instance(
         &mut self,
         _group_id: &str,
         _identity: &str,
-        _epoch: Option<u64>,
+        _instance: &str,
+        _epoch: u64,
     ) -> Result<bool, Error> {
         Ok(true)
     }

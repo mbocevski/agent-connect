@@ -163,6 +163,11 @@ pub(super) fn mismatch<'a, T: Transport + 'static, M: Timer + 'static>(
     Box::pin(node.sas_mismatch(human, req.params.path("gid"), run))
 }
 
+/// Whether `s` is an instance id's shape (SPEC §2).
+fn instance_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// `POST /v0/groups/{gid}/members/{identity}/verify`: `verified` (a
 /// boolean, missing is true), never an `epoch`, and the `run` compared,
 /// which marking verified needs.
@@ -193,11 +198,19 @@ pub(super) fn verify<'a, T: Transport + 'static, M: Timer + 'static>(
         Some(Json::String(s)) => Some(s.as_str()),
         Some(_) => return ready(Err(bad("run must name the SAS run the human compared"))),
     };
+    let instance = match b.get("instance") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(s)) if !verified && instance_id(s) => Some(s.as_str()),
+        Some(_) if verified => {
+            return ready(Err(bad("the run names the instance that was compared")));
+        }
+        Some(_) => return ready(Err(bad("instance must be 16 lowercase hex characters"))),
+    };
     ready(node.verify_member(
         human,
         req.params.path("gid"),
         req.params.path("identity"),
         verified,
-        run,
+        (run, instance),
     ))
 }

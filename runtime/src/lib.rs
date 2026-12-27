@@ -55,6 +55,7 @@
 // The config's JSON form (config::Config::to_json) is one json! literal.
 #![recursion_limit = "256"]
 
+pub mod admissions;
 pub mod after_commit;
 pub mod agent_card;
 #[cfg(feature = "sqlite")]

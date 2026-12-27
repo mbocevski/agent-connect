@@ -23,8 +23,8 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// The version this code leaves a file at. Version 5 added `sas_held`, which
 /// [`SCHEMA`] makes in an older file: there is nothing to migrate. Version 6
 /// added its column `names`: a commitment held before is taken as one of a
-/// peer that names none.
-pub const SCHEMA_VERSION: i64 = 6;
+/// peer that names none. Version 7 added `admissions`.
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// The first version of 0.2.0. A lower one is a database of 0.1.x
 /// ([`refuse_retired`]).
@@ -45,6 +45,10 @@ pub const OWNER_CHECKS_MARKER: (&str, &str) = ("schema/owner_checks", "per_claim
 /// its kv marker. One of its own, as a file may have [`OWNER_CHECKS_MARKER`]
 /// already.
 pub const OWNER_STATES_MARKER: (&str, &str) = ("schema/stored_owner_states", "per_claim");
+
+/// The one-time update to "verified" for each instance (SPEC §11.5): its kv
+/// marker.
+pub const ADMISSIONS_MARKER: (&str, &str) = ("schema/admissions", "per_instance");
 
 /// The indexes made after the migrations: their columns may have just been
 /// added.
@@ -174,6 +178,7 @@ fn prepare_in(tx: &mut dyn Tx) -> Result<(), StorageError> {
     reset_verified_once(tx)?;
     drop_vouches_once(tx)?;
     mark_owner_states_once(tx)?;
+    admit_once(tx)?;
     let event_columns = columns(tx, "adapter_events")?;
     if !event_columns.iter().any(|c| c == "group_id") {
         run(tx, "ALTER TABLE adapter_events ADD COLUMN group_id TEXT")?;
@@ -325,6 +330,17 @@ fn migrate_knock_requests(tx: &mut dyn Tx) -> Result<(), StorageError> {
             ("intro_group", "TEXT"),
         ],
     )
+}
+
+/// Make the admissions of a file whose version kept "verified" for each
+/// identity, once, in one transaction with its marker: before anything is
+/// delivered, as an open that can't do it fails.
+fn admit_once(tx: &mut dyn Tx) -> Result<(), StorageError> {
+    if kv_get(tx, ADMISSIONS_MARKER.0)?.as_deref() == Some(ADMISSIONS_MARKER.1) {
+        return Ok(());
+    }
+    super::admissions::from_identities(tx)?;
+    kv_set(tx, ADMISSIONS_MARKER.0, ADMISSIONS_MARKER.1)
 }
 
 /// SPEC §11.8: reset every verified flag once, in one transaction with its

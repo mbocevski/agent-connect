@@ -23,9 +23,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use agentconnect_core::encoding::b64;
+use agentconnect_core::identity::mailbox_id;
 use agentconnect_core::introduction::{Context, Introduction, Origin};
 use serde_json::Value;
 
+use crate::admissions::Instance;
 use crate::errors::ApiError;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::{self, Json};
@@ -80,8 +82,6 @@ pub const AGENT_ALLOWED_KEY: &str = "introductions/agent_allowed";
 pub struct Member {
     /// Its identity.
     pub identity: String,
-    /// The human compared a SAS with it here.
-    pub verified: bool,
     /// Its instances' ids (16 lowercase hex).
     pub instances: Vec<String>,
 }
@@ -124,6 +124,19 @@ pub trait DecidingHost {
     ///
     /// The store's.
     fn members(&self, tx: &dyn Tx, group_id: &str) -> Result<Vec<Member>, StorageError>;
+
+    /// Whether `instance` is confirmed in `group_id` (SPEC §11.5). Another
+    /// instance of its identity says nothing about it.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn confirmed(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        instance: &Instance,
+    ) -> Result<bool, StorageError>;
 
     /// `group_id`'s status (`active`, `left`, …), `None` for no such group.
     ///
@@ -370,15 +383,20 @@ fn signer_here(
         .any(|m| m.identity == introducer && m.instances.iter().any(|i| i == instance_id)))
 }
 
+/// Whether the instance that signed with `sig_key` is confirmed.
 fn verified(
     h: &dyn DecidingHost,
     tx: &dyn Tx,
     group_id: &str,
-    identity: &str,
+    (introducer, instance_id): (&str, &str),
+    sig_key: &[u8],
 ) -> Result<bool, StorageError> {
-    Ok(h.members(tx, group_id)?
-        .iter()
-        .any(|m| m.identity == identity && m.verified))
+    let instance = Instance {
+        identity: introducer.to_owned(),
+        instance_id: instance_id.to_owned(),
+        mailbox_id: mailbox_id(sig_key),
+    };
+    h.confirmed(tx, group_id, &instance)
 }
 
 /// What a checked introduction carries into the ledger.
@@ -535,7 +553,7 @@ impl Introductions {
             Ok(checked) => checked,
             Err(reason) => return self.drop_one(h, tx, group_id, introducer, &reason),
         };
-        if let Some(reason) = refusal(h, tx, group_id, &checked.intro)? {
+        if let Some(reason) = refusal(h, tx, group_id, &checked)? {
             return self.drop_one(h, tx, group_id, introducer, reason);
         }
         let intro = &checked.intro;
@@ -643,11 +661,18 @@ fn refusal(
     h: &dyn IntroductionsHost,
     tx: &dyn Tx,
     group_id: &str,
-    intro: &Introduction,
+    checked: &Checked,
 ) -> Result<Option<&'static str>, StorageError> {
+    let intro = &checked.intro;
     let now = h.now();
     let introducer = intro.introducer.as_str();
-    let is_verified = verified(h, tx, group_id, introducer)?;
+    let is_verified = verified(
+        h,
+        tx,
+        group_id,
+        (introducer, &intro.instance_id),
+        &checked.key,
+    )?;
     if !listed(h, tx, introducer, intro.origin.as_str(), is_verified)? {
         return Ok(Some("no_rule"));
     }
@@ -698,7 +723,13 @@ pub fn introduced(
         intro_id: row.intro_id.clone(),
         introducer: introducer.to_owned(),
         origin: row.origin.clone(),
-        verified: verified(h, tx, group_id, introducer)?,
+        verified: verified(
+            h,
+            tx,
+            group_id,
+            (introducer, &row.instance_id),
+            &row.sig_key,
+        )?,
         eligible,
     })
 }

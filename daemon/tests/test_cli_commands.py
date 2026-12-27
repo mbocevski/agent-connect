@@ -33,7 +33,7 @@ def member(identity: str, *, me: bool = False, verified: bool = False) -> dict[s
         "display_name": identity[-3:],
         "display_name_verified": False,
         "role": "owner" if me else "member",
-        "verified": verified,
+        "verified": me or verified,
         "instances": [
             {
                 "instance_id": ("0" if me else "1") * 16,
@@ -41,6 +41,8 @@ def member(identity: str, *, me: bool = False, verified: bool = False) -> dict[s
                 "leaf_index": 0 if me else 1,
                 "joined_epoch": 0 if me else 1,
                 "self": me,
+                "verified": me or verified,
+                "added_by": None,
             }
         ],
         "instances_since_verified": [],
@@ -503,6 +505,8 @@ def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
     out = fake.run("groups", "show", GID).stdout
     assert f"instance {'0' * 16}  leaf 0  since epoch 0  (this one)" in out
     assert f"instance {'1' * 16}  leaf 1  since epoch 1" in out
+    # Your own row says so, whatever its devices are.
+    assert f"  :me  owner  1 instance(s)  you  fp-{ME[-3:]}" in out
     assert "Policy    invite owner, remove owner, at most 50 instances, 20 agent turns" in out
     assert "Floor     free, moderator none" in out
     assert "Leaving" not in out
@@ -521,6 +525,8 @@ def test_groups_show_lists_instances_and_a_blocked_leave(fake: Fake) -> None:
             "leaf_index": 0,
             "joined_epoch": 0,
             "self": True,
+            "verified": True,
+            "added_by": None,
             "new_since_verified": False,
         }
     ]
@@ -614,7 +620,9 @@ def test_a_change_that_waits_says_so(fake: Fake) -> None:
 def test_groups_show_flags_new_instances_pending_leaves_and_the_floor(fake: Fake) -> None:
     info = group_info(verified=True)
     bob = info["members"][1]
-    bob["instances"].append({**bob["instances"][0], "instance_id": "2" * 16, "joined_epoch": 3})
+    by = {"identity": ME, "instance_id": "0" * 16}
+    new = {"instance_id": "2" * 16, "joined_epoch": 3, "verified": False, "added_by": by}
+    bob["instances"].append(bob["instances"][0] | new)
     bob["instances_since_verified"] = ["2" * 16]
     info["pending_leaves"] = [{"identity": BOB, "instance_id": "1" * 16}]
     info["floor"] = {
@@ -626,19 +634,29 @@ def test_groups_show_flags_new_instances_pending_leaves_and_the_floor(fake: Fake
     }
     fake.routes[f"GET /v0/groups/{GID}"] = info
     out = fake.run("groups", "show", GID).stdout
-    assert f"instance {'2' * 16}  leaf 1  since epoch 3  NEW since you verified" in out
-    assert "NEW since you verified" not in out.split(f"instance {'1' * 16}")[1].split("\n")[0]
+    assert (
+        f"instance {'2' * 16}  leaf 1  since epoch 3  verified identity, NEW DEVICE: not verified"
+        f"  let in by {ME} instance {'0' * 16}\n"
+    ) in out
+    assert f"instance {'1' * 16}  leaf 1  since epoch 1  verified\n" in out
+    # What the mark means, that it limits nothing, and how to remove the device.
+    assert "The mark limits nothing it may read or do in the group." in out
+    assert f"`agentconnect remove {GID} <identity> --instance <instance>`" in out
     assert f"Leaving   {BOB} instance {'1' * 16}" in out
     assert f"Floor     moderated, pinned, moderator {BOB}" in out
     assert f"  triggered: the moderator {BOB} and the holder {ME}" in out
     _, view = fake.json("groups", "show", GID)
     assert conforms(view, SCHEMAS["groups show"])
-    assert [i["new_since_verified"] for i in view["members"][1]["instances"]] == [False, True]
+    shown = view["members"][1]["instances"]
+    assert [i["new_since_verified"] for i in shown] == [False, True]
+    assert [i["verified"] for i in shown] == [True, False]
+    assert [i["added_by"] for i in shown] == [None, by]
     assert view["pending_leaves"] == info["pending_leaves"]
     # Verified before the daemon recorded the epoch: unknown (review 52 F3).
     bob["instances_since_verified"] = None
     out = fake.run("groups", "show", GID).stdout
     assert out.count("unknown: verify again") == 2
+    assert "NEW DEVICE" not in out
     _, view = fake.json("groups", "show", GID)
     assert conforms(view, SCHEMAS["groups show"])
     assert [i["new_since_verified"] for i in view["members"][1]["instances"]] == [None, None]
@@ -845,6 +863,8 @@ def test_verify_runs_a_comparison_and_marks_the_member(fake: Fake) -> None:
     assert fake.posts(f"/members/{BOB}/sas")[0] == (True, {})  # the human token
     # The answer names the run whose code was shown (SPEC 11.5).
     assert fake.posts("/verify")[0] == (True, {"verified": True, "run": RUN})
+    assert "Marked bob's instance 11111111 as verified.\n" in out
+    assert "Only that one" not in out
     assert fake.pauses == [0.5, 0.5]  # waiting, exchanging, done
     sas_routes(fake)
     code, out_json = fake.json("verify", GID, input="y\ny\n")
@@ -899,6 +919,39 @@ def test_verify_names_a_member_and_an_instance(fake: Fake) -> None:
     assert result.exit_code == 0, result.output
     assert fake.posts(f"/members/{BOB}/sas")[-1][1] == {"instance": "1" * 16}
     assert fake.run("verify", GID, BOB, input="y\ny\n").exit_code == 0
+
+
+def test_verify_says_that_only_the_compared_instance_is_marked(fake: Fake) -> None:
+    info = group_info()
+    bob = info["members"][1]
+    bob["instances"].append(bob["instances"][0] | {"instance_id": "2" * 16})
+    fake.routes[f"GET /v0/groups/{GID}"] = info
+    sas_routes(fake)
+    out = fake.run("verify", GID, input="y\ny\n").stdout
+    assert "Marked bob's instance 11111111 as verified.\nOnly that one: bob has 2." in out
+
+
+def test_unverify_takes_back_a_member_or_one_instance(fake: Fake) -> None:
+    fake.routes[f"GET /v0/groups/{GID}"] = group_info(verified=True)
+    gone = "ac:v0:gone"
+    for who in (BOB, ME, gone):
+        fake.routes[f"POST /v0/groups/{GID}/members/{who}/verify"] = {"verified": False}
+    out = fake.run("unverify", GID, "bob").stdout
+    assert out == f"No instance of {BOB} is verified any more, nor what it let in.\n"
+    assert fake.posts(f"/members/{BOB}/verify")[-1] == (True, {"verified": False})
+    one = "2" * 16
+    named = {"verified": False, "instance": one}
+    out = fake.run("unverify", GID, "bob", "--instance", one).stdout
+    assert out == f"Instance {one} of {BOB} isn't verified any more, nor what it let in.\n"
+    assert fake.posts(f"/members/{BOB}/verify")[-1] == (True, named)
+    # One of your own, by name too, and one of a member that is gone.
+    for who, ref in ((ME, ":me"), (ME, ME), (gone, gone)):
+        code, data = fake.json("unverify", GID, ref, "--instance", one)
+        assert (code, data["identity"], data["instance"]) == (0, who, one)
+        assert conforms(data, SCHEMAS["unverify"])
+        assert fake.posts(f"/members/{who}/verify")[-1] == (True, named)
+    # Your own identity as a whole can't be: this instance is in it.
+    assert fake.json("unverify", GID, ME)[1]["error"]["code"] == "not_found"
 
 
 def test_verify_default_answer_is_no(fake: Fake) -> None:
@@ -1632,6 +1685,52 @@ def test_events_say_that_a_message_was_never_sent(fake: Fake) -> None:
     assert lines[1] == "    This message was never sent: nobody has it."
 
 
+def test_events_say_why_a_device_isnt_verified_any_more(fake: Fake) -> None:
+    def of(one: str) -> list[dict[str, str]]:
+        return [{"identity": BOB, "instance_id": one}]
+
+    data = {"epoch": 4, "by": BOB, "devices": of("0b"), "removed": of("0a"), "returned": []}
+    lines, _ = shown_event(fake, "devices_unverified", data)
+    assert lines[1:5] == [
+        f"    {BOB} removed:",
+        f"      {BOB} instance 0a",
+        "    What a removed device let in doesn't count as verified any more:",
+        f"      {BOB} instance 0b",
+    ]
+    assert "They are still in the group." in lines[5]
+    assert lines[-1] == f"      `agentconnect verify {GID} {BOB} --instance 0b`"
+    back = {**data, "devices": [], "removed": [], "returned": of("0c")}
+    lines, _ = shown_event(fake, "devices_unverified", back)
+    assert lines[1] == "    Removed and added again in one change, so not verified any more:"
+    assert lines[-1].endswith("--instance 0c`")
+    assert len(shown_event(fake, "devices_unverified", {"devices": "x"})[0]) == 1
+
+
+def test_events_say_what_the_update_left_verified(fake: Fake) -> None:
+    data = {
+        "reason": "Why.",
+        "members": [{"identity": BOB, "confirmed": ["0a"], "unconfirmed": ["0b"]}, "x"],
+        "compare_each": [BOB],
+        "own": ["0c"],
+    }
+    lines, _ = shown_event(fake, "verified_by_device", data)
+    assert lines[1:] == [
+        "    Why.",
+        f"      {BOB} instance 0a  verified",
+        f"      {BOB} instance 0b  NOT VERIFIED",
+        "      your own identity, instance 0c  verified",
+        f"    Compare with every instance (`agentconnect groups show {GID}`):",
+        f"      {BOB}",
+    ]
+    bare = {"reason": "Why.", "members": [], "compare_each": []}
+    assert shown_event(fake, "verified_by_device", bare)[0][1:] == ["    Why."]
+
+
+def test_events_say_how_many_messages_of_gone_devices_were_dropped(fake: Fake) -> None:
+    lines, _ = shown_event(fake, "held_dropped", {"count": 3, "reason": "device_gone"})
+    assert lines[1].startswith("    Dropped 3 message(s) of devices that are gone")
+
+
 def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
     bad = "ac:v0:\x1b[2J\n\u202eowner"
     holder = {"identity": bad, "roles": [bad], "seen": bad}
@@ -1641,6 +1740,8 @@ def test_events_clean_what_a_peer_chose(fake: Fake) -> None:
         ("removal_failed", {"identity": bad, "code": bad, "outcome": "unknown"}),
         ("member_silent", {"identity": bad}),
         ("succession_vote_void", {"new_owner": bad}),
+        ("devices_unverified", {"returned": [{"identity": bad, "instance_id": bad}]}),
+        ("verified_by_device", {"compare_each": [bad]}),
     ):
         lines, _ = shown_event(fake, kind, data)
         assert any("ac:v0:?[2J??owner" in line for line in lines)
@@ -2219,6 +2320,19 @@ def test_a_held_message_that_a_doubted_clock_keeps_says_why(held: Fake) -> None:
     assert "reject the message and have it sent again." in out
     code, data = held.json("approvals", "list")
     assert (code, data["messages"]) == (0, [unsure])
+    assert conforms(data, SCHEMAS["approvals list"])
+
+
+def test_a_held_message_of_a_gone_device_says_why(held: Fake) -> None:
+    assert "is gone from the group" not in held.run("approvals").stdout
+    gone = {**HELD_ITEM, "reason": "device_gone"}
+    held.routes["GET /v0/approvals"] = {"approvals": [], "messages": [gone]}
+    out = held.run("approvals").stdout
+    assert "the instance that sent it is gone from the group" in out
+    assert "sender marked as not verified" in out
+    assert "If you do nothing, it is dropped when it expires." in out
+    code, data = held.json("approvals", "list")
+    assert (code, data["messages"]) == (0, [gone])
     assert conforms(data, SCHEMAS["approvals list"])
 
 

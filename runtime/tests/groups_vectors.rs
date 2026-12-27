@@ -15,10 +15,20 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::membership::{self, NewGroup};
-use agentconnect_runtime::store::schema::{OWNER_CHECKS_MARKER, OWNER_STATES_MARKER};
+use agentconnect_runtime::store::schema::{
+    ADMISSIONS_MARKER, OWNER_CHECKS_MARKER, OWNER_STATES_MARKER,
+};
 use agentconnect_runtime::store::{GroupRow, MemberRow, Store, groups, members};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+/// Written when the recorded file is opened, since the recording.
+const NEW_KEYS: [&str; 4] = [
+    OWNER_CHECKS_MARKER.0,
+    OWNER_STATES_MARKER.0,
+    ADMISSIONS_MARKER.0,
+    "schema/admissions_own",
+];
 
 const TABLES: [&str; 26] = [
     "groups",
@@ -117,9 +127,9 @@ fn tables(tx: &dyn Tx) -> Value {
             .unwrap();
         let rows = rows
             .iter()
-            // Written when the recorded file is opened, since the recording.
             .filter(|r| {
-                table != "kv" || !matches!(&r[0], SqlValue::Text(k) if k == OWNER_CHECKS_MARKER.0 || k == OWNER_STATES_MARKER.0)
+                table != "kv"
+                    || !matches!(&r[0], SqlValue::Text(k) if NEW_KEYS.contains(&k.as_str()))
             })
             .map(|r| Value::Array(r.iter().map(cell).collect()))
             .collect();
@@ -240,13 +250,23 @@ fn run(tx: &mut dyn Tx, op: &str, a: &Value) -> Result<Value, StorageError> {
             let (joined, gone) = membership::set_members(tx, s(a, "group_id"), &given)?;
             json!([joined, gone])
         }
-        "set_verified" => json!(membership::set_verified(
-            tx,
-            s(a, "group_id"),
-            s(a, "identity"),
-            a["verified"].as_bool().unwrap(),
-            a["epoch"].as_i64(),
-        )?),
+        // The runtime has no such call since "verified" goes by instance
+        // (`store::admissions`): the rows it left for the other calls.
+        "set_verified" => {
+            let verified = a["verified"].as_bool().unwrap();
+            let epoch = a["epoch"].as_i64().filter(|_| verified);
+            let done = tx.execute(
+                "UPDATE members SET verified = ?, verified_epoch = ? \
+                 WHERE group_id = ? AND identity = ?",
+                &[
+                    SqlValue::Integer(i64::from(verified)),
+                    epoch.map_or(SqlValue::Null, SqlValue::Integer),
+                    SqlValue::Text(s(a, "group_id").into()),
+                    SqlValue::Text(s(a, "identity").into()),
+                ],
+            )?;
+            json!(done.changes == 1)
+        }
         "put_card" => {
             membership::put_card(tx, s(a, "group_id"), s(a, "identity"), &loads(s(a, "card")))?;
             Value::Null

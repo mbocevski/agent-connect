@@ -136,7 +136,9 @@ impl PolicyHost for Host<'_> {
                 identity: m["identity"].as_str().unwrap().into(),
                 display_name: None,
                 role: "member".into(),
-                verified: m["verified"].as_bool().unwrap(),
+                // The Python kept nothing of its own identity's instances,
+                // and counted them as verified.
+                verified: m["verified"].as_bool().unwrap() || m["identity"] == ME,
                 instances: m["instances"].as_array().unwrap().clone(),
                 verified_epoch: None,
             })
@@ -250,6 +252,11 @@ impl MemberHost for Host<'_> {
         let members = PolicyHost::members(self, group_id);
         self.calls.lock().unwrap().pop();
         members
+    }
+
+    /// No call: the Python runtime kept nothing for each instance.
+    fn admissions_after_commit(&self, _group_id: &str, _summary: &Json) -> Result<(), GroupError> {
+        Ok(())
     }
 
     fn set_members(

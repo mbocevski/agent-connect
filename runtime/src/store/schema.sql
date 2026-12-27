@@ -563,3 +563,16 @@ CREATE TABLE IF NOT EXISTS sas_warnings (
     committers TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (group_id, peer)
 );
+CREATE TABLE IF NOT EXISTS admissions (
+    group_id TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    identity TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    let_in_by INTEGER,
+    before INTEGER NOT NULL DEFAULT 0,
+    in_group INTEGER NOT NULL DEFAULT 1,
+    since INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, id)
+);

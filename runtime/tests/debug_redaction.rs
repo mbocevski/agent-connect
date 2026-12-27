@@ -334,6 +334,7 @@ fn a_stored_delivery_hides_its_json_wherever_it_is_kept_or_made() {
     redacted(&format!("{inbox:?}"), "delivery");
     let row = agentconnect_runtime::deliver::Row {
         seq: 1,
+        sender: SHOWN.into(),
         msg_id: SHOWN.into(),
         group_id: None,
         delivery: Some(body()),

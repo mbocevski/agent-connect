@@ -69,8 +69,9 @@ pub const MEMBERS_UNTOLD: &str = "members_untold";
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.
-const GROUP_TABLES: [&str; 18] = [
+const GROUP_TABLES: [&str; 19] = [
     "members",
+    "admissions",
     "agent_cards",
     "group_safety",
     "task_decisions",
@@ -543,35 +544,6 @@ pub fn set_display_name(
         &[t(name), t(group_id), t(identity)],
     )
     .map(drop)
-}
-
-/// Set a member's verified flag, with the epoch the human verified at
-/// while it is set (`Store.set_verified`); whether the member was there.
-///
-/// # Errors
-///
-/// [`StorageError::Backend`].
-pub fn set_verified(
-    tx: &mut dyn Tx,
-    group_id: &str,
-    identity: &str,
-    verified: bool,
-    epoch: Option<i64>,
-) -> Result<bool, StorageError> {
-    let epoch = epoch
-        .filter(|_| verified)
-        .map_or(SqlValue::Null, SqlValue::Integer);
-    let done = tx.execute(
-        "UPDATE members SET verified = ?, verified_epoch = ? \
-         WHERE group_id = ? AND identity = ?",
-        &[
-            SqlValue::Integer(i64::from(verified)),
-            epoch,
-            t(group_id),
-            t(identity),
-        ],
-    )?;
-    Ok(done.changes == 1)
 }
 
 /// Keep a member's Agent Card, replacing the one before (`put_card`).

@@ -76,9 +76,10 @@ class Sender:
     trust: str = "unverified"
     #: For ``auto``: what the rule rested on, such as ``pinned``.
     anchor: str | None = None
-    #: Whether this instance joined after your human verified the identity:
-    #: your human has not confirmed it. ``None`` when that isn't known,
-    #: ``False`` for an identity that isn't verified.
+    #: Whether your human has not confirmed this instance, though another one
+    #: of its identity. ``None`` for one that is gone from the group beside a
+    #: confirmed one, or when it isn't known. ``False`` also where no instance
+    #: of the identity is confirmed: read ``verified`` first.
     new_since_verified: bool | None = None
 
     @property
@@ -272,9 +273,10 @@ def _trust(sender: dict[str, Any]) -> str:
 
 def _new_since_verified(sender: dict[str, Any]) -> bool | None:
     """``None``, for not known, also from a daemon before the field."""
-    if sender.get("verified") is not True:
-        return False
-    new = sender.get("new_since_verified")
+    if "new_since_verified" not in sender:
+        # From before the field: nothing is known of a verified identity's.
+        return None if sender.get("verified") is True else False
+    new = sender["new_since_verified"]
     return new if isinstance(new, bool) else None
 
 

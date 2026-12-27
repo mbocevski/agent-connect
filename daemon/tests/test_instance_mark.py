@@ -62,9 +62,10 @@ def test_the_agent_is_told_what_the_mark_means() -> None:
 @pytest.mark.parametrize("sent", [{}, {"new_since_verified": "no"}, {"new_since_verified": 1}])
 def test_a_mark_that_isnt_there_is_unknown(sent: dict[str, Any]) -> None:
     """A runtime from before the field sends none: unknown, never "not new".
-    For an identity that isn't verified there is nothing to know."""
+    Where it isn't there for a sender that isn't verified there is nothing to
+    know; one that can't be read is unknown for every sender."""
     known = {"identity": "ac:v0:p", "instance_id": "1", "display_name": None, **sent}
-    for verified, mark in ((True, None), (False, False)):
+    for verified, mark in ((True, None), (False, None if sent else False)):
         payload = _payload({**known, "verified": verified})
         assert payload["sender"]["new_since_verified"] is mark
         payload["sender"] = {**known, "verified": verified}

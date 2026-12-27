@@ -209,17 +209,18 @@ pub trait Host {
         peer: &str,
         nonce: &Bytes32,
     ) -> Result<Bytes32, Error>;
-    /// Mark the member verified at `epoch` (`Store.set_verified`); whether
-    /// it is a member.
+    /// Confirm the member's `instance` (hex), compared in `epoch`; whether
+    /// it is still there as it was then (SPEC §11.5).
     ///
     /// # Errors
     ///
     /// The store's failure.
-    fn set_verified(
+    fn confirm_instance(
         &mut self,
         group_id: &str,
         identity: &str,
-        epoch: Option<u64>,
+        instance: &str,
+        epoch: u64,
     ) -> Result<bool, Error>;
     /// Queue one ceremony message: `inner` as the engine builds it for the
     /// human's origin, hop 0, `msg_id`, and the run's `sas` meta.
@@ -1389,9 +1390,19 @@ pub fn confirm(
              member started): compare again",
         ));
     }
-    let (group, who, epoch) = (run.group_id.clone(), run.peer.clone(), run.epoch);
-    if !h.set_verified(&group, &who, epoch)? {
-        return Err(refused("not_found", "no such member"));
+    let (group, who) = (run.group_id.clone(), run.peer.clone());
+    let (Some((instance, _)), Some(epoch)) = (run.paired.clone(), run.epoch) else {
+        return Err(refused("not_done", "this comparison has no code"));
+    };
+    if !h.confirm_instance(&group, &who, &instance, epoch)? {
+        if !h.members(&group)?.iter().any(|m| m.identity == who) {
+            return Err(refused("not_found", "no such member"));
+        }
+        return Err(refused(
+            "stale_epoch",
+            "the device this code was compared with has left the group or came back since: \
+             compare again",
+        ));
     }
     store::sas::set_warnings(h.tx(), &group, &who, 0, &[])?;
     runs.all[i].answered = true;

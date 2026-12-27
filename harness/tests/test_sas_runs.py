@@ -87,7 +87,7 @@ def instances(node: Node, gid: str, identity: str) -> list[str]:
 def verified(node: Node, gid: str) -> set[str]:
     info = node.group_info(gid)
     assert info is not None
-    return {m["identity"] for m in info["members"] if m["verified"]}
+    return {m["identity"] for m in info["members"] if m["verified"] and not m["self"]}
 
 
 async def committed(node: Node, gid: str) -> None:

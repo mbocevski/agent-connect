@@ -796,12 +796,17 @@ async fn the_stand_in_answers_as_its_docs_say() {
     let seq = s.inbox.receive("g", "p", "m1", "x");
     let names = ["fake".to_owned()];
     assert_eq!(host.me(), "");
+    let peer = crate::admissions::Instance {
+        identity: "p".into(),
+        instance_id: "i".into(),
+        mailbox_id: "mb-p".into(),
+    };
     assert!(host.now() > 0);
     assert_eq!(host.adapter_names("g").unwrap(), names);
     assert_eq!(host.unavailable("g").unwrap(), None);
     assert!(!host.gated("g").unwrap() && !host.restricted("g").unwrap());
     assert!(!host.ending("g", "p", "").unwrap());
-    assert_eq!(host.member("g", "p", "i").unwrap(), None);
+    assert_eq!(host.member("g", &peer).unwrap(), None);
     assert_eq!(
         host.trust_of("g", "p", false).unwrap(),
         ("unverified".into(), None)
