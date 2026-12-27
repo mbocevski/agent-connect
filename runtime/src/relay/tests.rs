@@ -255,8 +255,50 @@ async fn it_signs_in_to_a_relay_with_and_without_features() {
         say(&peer, &ready);
         link.wait_connected().await;
         assert!(link.connected() && link.draining(), "{case}");
+        let takes = link.supports(Feature::ResyncRequest);
+        assert_eq!(takes, case == "with_features");
         link.stop();
     }
+}
+
+/// What the relay takes is known for this connection only: not once it is
+/// lost, and not on the next one if that `ready` doesn't name it. Names that
+/// aren't known, and a field that isn't a list of names, say nothing.
+#[tokio::test]
+async fn a_feature_counts_only_for_the_connection_that_named_it() {
+    let w = world("relay-features-of-a-connection");
+    let (link, mut incoming, _frames) = running(&w);
+    assert!(!link.supports(Feature::ResyncRequest), "not connected yet");
+    let known = "resync_request";
+    let cases = [
+        (json!([known]), true),
+        (json!([]), false),
+        (json!(["another", 7, null, known]), true),
+        (json!(["another", "resync_request "]), false),
+        (json!(known), false),
+        (json!({ known: true }), false),
+        (json!(null), false),
+    ];
+    for (features, takes) in cases {
+        let (_, mut peer) = incoming.recv().await.unwrap();
+        say(&peer, &json!({"t": "challenge", "nonce": nonce(&w.rng)}));
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        let mailbox = w.instance.mailbox_id();
+        say(
+            &peer,
+            &json!({"t": "ready", "mailbox_id": mailbox, "features": features}),
+        );
+        link.wait_connected().await;
+        assert_eq!(link.supports(Feature::ResyncRequest), takes, "{features}");
+        drop(peer);
+        while w.timer.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!link.connected());
+        assert!(!link.supports(Feature::ResyncRequest), "{features}: lost");
+        w.timer.advance(Duration::from_secs(8));
+    }
+    link.stop();
 }
 
 #[tokio::test]
