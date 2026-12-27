@@ -38,7 +38,9 @@ jobs:
   # (scripts/tests/test_browser_tests_cache.py).
   browsers:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Preparing takes up to 20 minutes and the tests up to as many on a slow
+    # runner. A run that takes longer than this hangs.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,4 +65,8 @@ jobs:
             'Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-ci-timeouts >/dev/null
       - run: uv run --all-packages --group browser playwright install-deps chromium firefox webkit
         timeout-minutes: 15
+      # Each test is named as it starts and as it ends, so a run that was cut
+      # off shows which one it was in.
       - run: just test-browser
+        env:
+          PYTEST_ADDOPTS: "-vv --durations=15"
