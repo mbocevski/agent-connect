@@ -162,6 +162,9 @@ def _by_device(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
             ids = m.get(name)
             for one in ids if isinstance(ids, list) else []:
                 lines.append(f"  {who} instance {clean(one)}  {what}")
+    own = data.get("own")
+    for one in own if isinstance(own, list) else []:
+        lines.append(f"  your own identity, instance {clean(one)}  verified")
     each = data.get("compare_each")
     if isinstance(each, list) and each:
         lines.append(f"Compare with every instance (`agentconnect groups show {group}`):")

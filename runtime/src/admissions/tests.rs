@@ -745,3 +745,40 @@ proptest! {
         }
     }
 }
+
+/// Taking back what is known of an instance says whether there was one: not
+/// for a stranger's, another member's with the same id, nor this one.
+#[test]
+fn taking_back_says_whether_the_record_had_it() {
+    let mut known = View::of(&["b1", "c2"]).0;
+    known.confirm(&i("b1"));
+    let before = known.clone();
+    for (identity, id) in [("b", "2"), ("d", "1"), ("a", "1")] {
+        assert!(!known.distrust_id(identity, id, &i("a1")), "{identity}{id}");
+    }
+    assert_eq!(known, before);
+    assert!(known.distrust_id("b", "1", &i("a1")));
+    assert!(!known.confirmed(&i("b1")));
+}
+
+/// An instance that comes back is there since that epoch. The others keep
+/// theirs.
+#[test]
+fn only_the_one_that_comes_back_gets_a_new_epoch() {
+    let mut known = View::of(&["b1", "c1"]).0;
+    let since = |known: &Admissions, name: &str| {
+        let of = known.all().iter().find(|a| a.instance == i(name));
+        of.unwrap().since
+    };
+    let before = since(&known, "c1");
+    let change = Change {
+        epoch: 7,
+        committer: &i("a1"),
+        added: &[],
+        removed: &[],
+        left: &[],
+        returned: &all(&["b1"]),
+    };
+    known.settle(&change, &i("a1"));
+    assert_eq!((since(&known, "b1"), since(&known, "c1")), (7, before));
+}

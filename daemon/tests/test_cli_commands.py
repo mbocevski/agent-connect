@@ -1711,12 +1711,14 @@ def test_events_say_what_the_update_left_verified(fake: Fake) -> None:
         "reason": "Why.",
         "members": [{"identity": BOB, "confirmed": ["0a"], "unconfirmed": ["0b"]}, "x"],
         "compare_each": [BOB],
+        "own": ["0c"],
     }
     lines, _ = shown_event(fake, "verified_by_device", data)
     assert lines[1:] == [
         "    Why.",
         f"      {BOB} instance 0a  verified",
         f"      {BOB} instance 0b  NOT VERIFIED",
+        "      your own identity, instance 0c  verified",
         f"    Compare with every instance (`agentconnect groups show {GID}`):",
         f"      {BOB}",
     ]

@@ -13,6 +13,7 @@ use std::path::Path;
 
 use agentconnect_core::DbKey;
 use agentconnect_core::encoding::b64;
+use agentconnect_runtime::admissions::{Change, Instance};
 use agentconnect_runtime::platform::{
     MemoryStorage, SqlCipherStorage, SqlValue, Storage, StorageError,
 };
@@ -521,12 +522,42 @@ fn a_version_6_files_verified_members_are_kept_by_instance() {
         })
     );
     // This instance's own identity follows once it is known, and only once.
+    // One that somebody added since the update isn't confirmed by it.
+    db.transaction(|tx| {
+        let mut known = admissions::load(tx, "g")?;
+        let named = |id: &str| known.all().iter().find(|a| a.instance.instance_id == id);
+        let me = named("1").unwrap().instance.clone();
+        let by = named("a").unwrap().instance.clone();
+        let copy = Instance {
+            instance_id: "b".into(),
+            mailbox_id: "mb-b".into(),
+            ..me.clone()
+        };
+        let change = Change {
+            epoch: 9,
+            committer: &by,
+            added: &[copy],
+            removed: &[],
+            left: &[],
+            returned: &[],
+        };
+        known.settle(&change, &me);
+        admissions::save(tx, "g", &known)
+    })
+    .unwrap();
     let own = || {
-        db.transaction(|tx| admissions::confirm_own(tx, "me"))
+        db.transaction(|tx| admissions::confirm_own(tx, "me", "mb-1"))
             .unwrap()
     };
     own();
     assert_eq!(confirmed(), ["1", "2", "3", "4", "5"]);
+    let told = query(
+        &db,
+        "SELECT value FROM kv WHERE key = 'notice/admissions/g'",
+    );
+    let told: Value = serde_json::from_str(told[0][0].as_str().unwrap()).unwrap();
+    assert_eq!(told["me"], json!({"confirmed": ["2"]}));
+    assert_eq!(told.as_object().unwrap().len(), 5, "the others stay");
     db.transaction(|tx| admissions::mismatch(tx, "g", "both").map(drop))
         .unwrap();
     db.transaction(|tx| admissions::mismatch(tx, "g", "me").map(drop))

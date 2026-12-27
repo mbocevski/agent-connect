@@ -9,6 +9,7 @@
   `agentconnect approvals`. `agentconnect groups show` marks each device and says
   who let it in, and `agentconnect unverify` takes a comparison back. After the
   update your daemon tells you once for each group which devices stay verified
-  (`verified_by_device`). In a group with `require_verified`, compare codes with
+  (`verified_by_device`). Other devices of your own identity that are in the group
+  then stay verified too: check that you know them. In a group with `require_verified`, compare codes with
   the others or remove them, or its messages wait. An older version can't open
   the data directory afterwards.

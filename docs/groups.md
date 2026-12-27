@@ -408,7 +408,10 @@ removes the old one with the new one. Compare with the new one once more, or
 let the old device leave by itself, which takes nothing from the new one.
 
 Two limits: a thief who has one of the member's verified devices can add more
-that count as verified, until somebody removes that device. And your daemon
+that count as verified. Removing that device ends it for all of them. If it left
+by itself first, nobody can remove it any more, and those it let in stay
+verified: `agentconnect unverify <group> <member> --instance <instance>`, with the
+device that left, ends it then. And your daemon
 keeps the entries of at most 64 instances of an identity that are gone; what
 was let in by an older one isn't verified any more.
 
@@ -416,7 +419,11 @@ The first start of a version with this rule converts what you verified before.
 An instance that was in the group when you compared stays verified, a later one
 doesn't, and `verified_by_device` tells you which, once for each group. It also
 names the members that had several instances then: only one was compared, so
-compare with each.
+compare with each. Other instances of your own identity that were in the group
+then stay verified too, since nothing told them apart before. The event lists
+them under `own`. If you don't know one, somebody may have copied your key:
+take the mark back with `agentconnect unverify <group> <your identity>
+--instance <instance>`, and remove it.
 
 Each message says the same of the instance that sent it, in
 `sender.new_since_verified`: in the local API, the MCP server's
@@ -1071,7 +1078,7 @@ These events go to the human token only, never to the agent:
 | `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id`, `still_member` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). `still_member: true` says that the member, or at least one of `instances`, is in the group now, as this instance sees it. |
 | `member_silent` | `identity`, `instance_id`, `mailbox_id`, `added_at` | An instance this daemon added a day ago or more has sent nothing yet ([A member that has sent nothing](#a-member-that-has-sent-nothing)). |
 | `devices_unverified` | `epoch`, `by`, `devices`, `removed`, `returned` | A commit took "verified" from instances that are still in the group ([Which instances are verified](#which-instances-are-verified)): `devices` were let in by one of `removed`, directly or through others, and `returned` were removed and added again in this commit. Each entry has `identity` and `instance_id`. |
-| `verified_by_device` | `reason`, `members`, `compare_each` | Once for each group, after the update that keeps "verified" for each instance: which of a verified member's instances are `confirmed` and which `unconfirmed`, and the members that had several when you compared. |
+| `verified_by_device` | `reason`, `members`, `compare_each`, `own` | Once for each group, after the update that keeps "verified" for each instance: which of a verified member's instances are `confirmed` and which `unconfirmed`, the members that had several when you compared, and in `own` the other instances of your own identity, which count as verified. |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
 | `succession_vote_void` | `old_owner`, `new_owner` | A vote of yours no longer counts, because the owner committed something ([Owner succession](#owner-succession)). You can vote again if you are still an admin and succession is still on. It doesn't come for a vote that expired, that you withdrew, or that a succession ended. |
 | `mismatch_leave` | `outcome` | The leave after a mismatch you reported ended: `through`, `timed_out`, `cannot_follow` or `no_owner` ([After a short-code mismatch](#after-a-short-code-mismatch)). |

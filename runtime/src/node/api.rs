@@ -231,11 +231,15 @@ fn internal(reason: &str) -> ApiError {
     refuse(500, "internal", "internal error")
 }
 
-/// The data of `verified_by_device`, of what the update left (`told`).
-fn verified_by_device(told: &Value, required: bool) -> Json {
+/// The data of `verified_by_device`, of what the update left (`told`), for
+/// an instance of the identity `me`.
+fn verified_by_device(told: &Value, me: &str, required: bool) -> Json {
     let mut members = Vec::new();
     let (mut compare_each, mut open) = (Vec::new(), false);
-    for (identity, of) in told.as_object().into_iter().flatten() {
+    let own = told.get(me).map_or(&Value::Null, |of| &of["confirmed"]);
+    let own = own.as_array().map_or(&[][..], |v| v);
+    let all = told.as_object().into_iter().flatten();
+    for (identity, of) in all.filter(|(identity, _)| *identity != me) {
         let ids = |k: &str| of.get(k).and_then(Value::as_array).map_or(&[][..], |v| v);
         if ids("confirmed").len() > 1 {
             compare_each.push(Value::from(identity.as_str()));
@@ -247,7 +251,7 @@ fn verified_by_device(told: &Value, required: bool) -> Json {
             "unconfirmed": ids("unconfirmed"),
         }));
     }
-    let unread = members.is_empty();
+    let unread = members.is_empty() && own.is_empty();
     let mut reason = VERIFIED_BY_DEVICE.to_owned();
     if unread {
         reason.push_str(NOBODY_VERIFIED);
@@ -255,10 +259,14 @@ fn verified_by_device(told: &Value, required: bool) -> Json {
     if required && (open || unread) {
         reason.push_str(MESSAGES_WAIT);
     }
+    if !own.is_empty() {
+        reason.push_str(OWN_DEVICES);
+    }
     crate::json_object! {
         "reason": reason,
         "members": Json::from(&Value::from(members)),
         "compare_each": Json::from(&Value::from(compare_each)),
+        "own": Json::from(&Value::from(own)),
     }
 }
 
@@ -280,6 +288,9 @@ const MESSAGES_WAIT: &str = " This group asks for verified members: its messages
     every device in it is compared or removed.";
 const NOBODY_VERIFIED: &str = " The list of this group's devices couldn't be read, so no member \
     of it counts as verified any more: compare codes with each.";
+const OWN_DEVICES: &str = " The devices under `own` have your own identity and count as \
+    verified, since nothing told them apart before. If you don't know one, take that back with \
+    `agentconnect unverify <group> <your identity> --instance <instance>` and remove it.";
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// The part of the update to admissions that needs this instance's
@@ -287,7 +298,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// is tried again by the next start.
     pub(super) fn confirm_own_instances(&self) {
         let own = self.transact(None, |t| {
-            t.stored(|tx| crate::store::admissions::confirm_own(tx, &self.me()))
+            t.stored(|tx| crate::store::admissions::confirm_own(tx, &self.me(), &self.mailbox()))
         });
         if let Err(failure) = own {
             tracing::warn!(reason = %failure.reason, "own_instances_unconfirmed");
@@ -315,8 +326,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let group = t.stored(|tx| crate::store::groups::get(tx, group_id))?;
             if let Some(g) = group.filter(|g| g.status == "active") {
                 let required = g.policy.get("require_verified") == Some(&Value::Bool(true));
-                let data = verified_by_device(told, required);
-                t.emit(Some(group_id), "verified_by_device", Some("update"), &data)?;
+                let me = self.me();
+                let data = verified_by_device(told, &me, required);
+                // Its own devices alone may follow at a later start.
+                let more = told.as_object().is_some_and(|o| o.keys().any(|k| *k != me));
+                let own = told.get(&me).is_some() && !more;
+                let cause = if own { "own" } else { "update" };
+                t.emit(Some(group_id), "verified_by_device", Some(cause), &data)?;
             }
             t.stored(|tx| crate::store::admissions::noticed(tx, group_id))
         })
@@ -768,6 +784,29 @@ mod tests {
         .collect()
     }
 
+    /// Two groups with another device, `9`, of this node's identity, one of
+    /// them, `mine`, with nobody verified.
+    fn beside_own(tx: &mut dyn Tx, me: &str, mailbox: &str) -> Result<(), StorageError> {
+        tx.execute(
+            "INSERT INTO groups (group_id, name, purpose, policy, adapter, status, \
+             created_at, last_own_commit_at) VALUES ('mine', 'n', 'p', '{}', 'a', 'active', 0, 0)",
+            &[],
+        )?;
+        let devices = serde_json::json!([
+            {"instance_id": "0", "mailbox_id": mailbox, "joined_epoch": 0},
+            {"instance_id": "9", "mailbox_id": "9", "joined_epoch": 4},
+        ])
+        .to_string();
+        for group in ["both", "mine"] {
+            tx.execute(
+                "INSERT INTO members (group_id, identity, verified, instances) \
+                 VALUES (?, ?, 0, ?)",
+                &[group, me, &devices].map(|s| SqlValue::Text(s.into())),
+            )?;
+        }
+        Ok(())
+    }
+
     /// A database that kept "verified" for each member (SPEC 11.5): the
     /// start says once, for each group, which devices keep the mark, and
     /// whether messages wait for the others. A group that is gone is told
@@ -814,6 +853,7 @@ mod tests {
                     &[group, &devices.to_string()].map(|s| SqlValue::Text(s.into())),
                 )?;
             }
+            beside_own(tx, &node.me(), &node.mailbox())?;
             tx.execute("DELETE FROM admissions", &[])?;
             crate::store::kv::delete(tx, ADMISSIONS_MARKER.0)
         })
@@ -839,7 +879,7 @@ mod tests {
                     "both",
                     early(serde_json::json!(["1", "2"]), nobody.clone()),
                     &each,
-                    String::new(),
+                    OWN_DEVICES.into(),
                 ),
                 (
                     "later",
@@ -847,6 +887,7 @@ mod tests {
                     &nobody,
                     MESSAGES_WAIT.into(),
                 ),
+                ("mine", nobody.clone(), &nobody, OWN_DEVICES.into()),
                 (
                     "unread",
                     nobody.clone(),
@@ -859,6 +900,9 @@ mod tests {
                 assert_eq!(group, name, "{open}");
                 assert_eq!(data["members"], members, "{open}: {name}");
                 assert_eq!(&data["compare_each"], compare, "{open}: {name}");
+                let own = ["both", "mine"].contains(&name);
+                let own = own.then_some("9").into_iter().collect::<Vec<_>>();
+                assert_eq!(data["own"], serde_json::json!(own), "{open}: {name}");
                 assert_eq!(
                     data["reason"],
                     format!("{VERIFIED_BY_DEVICE}{more}"),

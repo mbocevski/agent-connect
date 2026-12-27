@@ -266,7 +266,8 @@ pub fn follow(tx: &mut dyn Tx, group_id: &str, mailbox: &str) -> Result<(), Stor
 
 /// Where the update leaves what it did in a group, for the human's notice: a
 /// JSON object of its once verified members, each with the instances that are
-/// `confirmed` and those that are `unconfirmed`. Empty for a group whose
+/// `confirmed` and those that are `unconfirmed`, and of this instance's own
+/// other instances, if it has any ([`confirm_own`]). Empty for a group whose
 /// members can't be read, in which nobody is confirmed any more.
 pub const NOTICE: &str = "notice/admissions";
 /// Set by the update until this instance's own identity is confirmed
@@ -374,14 +375,17 @@ pub fn noticed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     kv::delete(tx, &format!("{NOTICE}/{group_id}"))
 }
 
-/// The part of the update that needs this instance's identity, `me`: its
-/// other instances are confirmed, as nothing told them apart before. Done
-/// once, before any commit is handled.
+/// The part of the update that needs to know this instance, `mailbox` of the
+/// identity `me`: the instances of `me` that were there at the update are
+/// confirmed, as nothing told them apart before, and the group's notice
+/// names those other than this one. Done once, before any commit is handled.
+/// If a start couldn't do it, the next one does, and leaves out an instance
+/// that came in between.
 ///
 /// # Errors
 ///
 /// [`save`]'s.
-pub fn confirm_own(tx: &mut dyn Tx, me: &str) -> Result<(), StorageError> {
+pub fn confirm_own(tx: &mut dyn Tx, me: &str, mailbox: &str) -> Result<(), StorageError> {
     if kv::get(tx, OWN_PENDING)?.is_none() {
         return Ok(());
     }
@@ -391,15 +395,27 @@ pub fn confirm_own(tx: &mut dyn Tx, me: &str) -> Result<(), StorageError> {
     )? {
         let group_id = text(&r[0], "admissions.group_id")?;
         let mut known = load(tx, &group_id)?;
-        let own = |a: &&Admission| a.instance.identity == me;
+        let own = |a: &&Admission| a.instance.identity == me && a.origin == Origin::Before;
         let own: Vec<Instance> = known
             .all()
             .iter()
             .filter(own)
             .map(|a| a.instance.clone())
             .collect();
+        let mut others = Vec::new();
         for instance in &own {
             known.confirm(instance);
+            if known.in_group(instance) && instance.mailbox_id != mailbox {
+                others.push(instance.instance_id.as_str());
+            }
+        }
+        if !others.is_empty() {
+            let key = format!("{NOTICE}/{group_id}");
+            let told = kv::get(tx, &key)?.unwrap_or_else(|| "{}".into());
+            let mut told: Value =
+                serde_json::from_str(&told).map_err(|_| bad("the update's notice"))?;
+            told[me] = serde_json::json!({"confirmed": others});
+            kv::set(tx, &key, &told.to_string())?;
         }
         save(tx, &group_id, &known)?;
     }
