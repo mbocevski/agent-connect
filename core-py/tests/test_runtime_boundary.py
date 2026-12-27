@@ -11,9 +11,14 @@ import asyncio
 import threading
 from typing import Any
 
+import pytest
+
 import agentconnect_core as ac
 
 WAIT = 10.0
+# Above WAIT, so that a wait that is too slow on a loaded machine fails with
+# what it waited for; at the default limit the two end together.
+pytestmark = pytest.mark.timeout(30)
 
 
 class Recorder:
