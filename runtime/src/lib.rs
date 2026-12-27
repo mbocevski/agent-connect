@@ -120,6 +120,7 @@ pub mod pyjson;
 pub mod receive;
 pub(crate) mod redact;
 pub mod relay;
+pub mod resync;
 pub mod retention;
 pub mod rules;
 pub mod runner;
