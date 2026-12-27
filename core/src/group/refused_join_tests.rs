@@ -618,6 +618,8 @@ fn whatever_call_of_the_store_fails_the_whole_refusal_runs_again() {
     let mut made = Vec::new();
     for (name, times) in [("", 1), (UNDO, 2)] {
         for skip in 0.. {
+            // A fault that fired whatever `skip` says would never let it end.
+            assert!(skip < 300, "{name:?} still fails after {skip} calls");
             n += 1;
             let b = w.killed(n);
             let faults = b.store_faults();
@@ -715,6 +717,7 @@ fn a_full_disk_uses_nothing_up() {
     };
     let mut full = 0;
     for n in 0.. {
+        assert!(n < 300, "the disk is still full with {n} pages more");
         let b = w.killed(n);
         let conn = b.store().conn_for_testing();
         conn.execute_batch("VACUUM").unwrap(); // no free pages to use

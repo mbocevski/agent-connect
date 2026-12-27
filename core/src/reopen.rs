@@ -110,7 +110,7 @@ impl Reopen {
     fn open_again(&self, conn: &mut Connection) -> Result<()> {
         self.same_file()?;
         // Neither opening nor setting the key reads the file. Never created.
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
         let new = crate::db::open_connection(&self.path, flags)
             .map_err(|e| Error::Storage(e.to_string()))?;
         set_key(&new, &self.key)?;
