@@ -332,6 +332,16 @@ impl<T: Transport + 'static, M: Timer + 'static> RevokeHost for ApiHost<'_, '_, 
         introductions::candidates(&host, tx, identity, now, now)
     }
 
+    fn removal_may_land(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<bool, StorageError> {
+        let refused = outbox::removals_in(tx, outbox::REFUSED, group_id, identity)?;
+        Ok(refused.iter().any(|r| r.payload.get("env").is_some()))
+    }
+
     fn queued_removals(
         &self,
         tx: &dyn Tx,

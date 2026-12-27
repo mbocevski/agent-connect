@@ -512,6 +512,7 @@ SCHEMAS: dict[str, Any] = {
         "identity": "str",
         "status": "str",
         "rules_still_matching": ["str"],
+        "may_still_land?": "bool",
         "introduced?": [{"group_id": "str", "identity": "str", "rule": "str"}],
     },
     "knock (joined)": {

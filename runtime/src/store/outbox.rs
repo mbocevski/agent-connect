@@ -789,8 +789,22 @@ pub fn queued_removals(
     group_id: &str,
     identity: &str,
 ) -> Result<Vec<OutboxRow>, StorageError> {
+    removals_in(tx, "queued", group_id, identity)
+}
+
+/// [`queued_removals`], of the rows in `state`.
+///
+/// # Errors
+///
+/// As [`queued_removals`].
+pub fn removals_in(
+    tx: &dyn Tx,
+    state: &str,
+    group_id: &str,
+    identity: &str,
+) -> Result<Vec<OutboxRow>, StorageError> {
     let mut out = Vec::new();
-    for r in in_state(tx, "queued")? {
+    for r in in_state(tx, state)? {
         if r.kind != "commit" || r.group_id.as_deref() != Some(group_id) {
             continue;
         }

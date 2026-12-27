@@ -501,6 +501,36 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
         answer.map(built).map_err(not_built)
     }
 
+    fn build_row(
+        &self,
+        seq: i64,
+        group_id: &str,
+        intent: &Json,
+        payload: &mut dyn FnMut(Built) -> Json,
+    ) -> Result<(), NotBuilt> {
+        if !matches!(text(intent, "type"), Some("remove" | "remove_instances")) {
+            let out = self.build(group_id, intent)?;
+            return self
+                .store_payload(seq, &payload(out))
+                .map_err(NotBuilt::Retry);
+        }
+        self.stored(|tx| {
+            let row = outbox::get(tx, seq)?.filter(|r| r.state == "queued");
+            let Some(row) = row else {
+                return Ok(Err(NotBuilt::Benign));
+            };
+            if row.payload.get("intent") != Some(intent) {
+                // Its next turn reads what it is now.
+                return Ok(Err(NotBuilt::Retry(Stop::Transient)));
+            }
+            match self.build(group_id, intent) {
+                Ok(out) => outbox::update(tx, seq, Some(&payload(out)), None).map(Ok),
+                Err(why) => Ok(Err(why)),
+            }
+        })
+        .map_err(NotBuilt::Retry)?
+    }
+
     fn change_landed(&self, seq: i64, group: &GroupRow, intent: &Json) -> Result<(), Stop> {
         let kind = text(intent, "type").unwrap_or_default();
         if matches!(kind, "knock_add" | "succession") {
@@ -563,11 +593,20 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
                 members.push(("env".into(), env.clone()));
                 members.extend(part("welcome").map(|w| ("welcome".into(), w)));
             }
-            self.stored(|tx| {
+            let room = self.stored(|tx| {
+                // Dropped or changed since it was read: as in `build_row`.
+                let now = outbox::get(tx, row.seq)?.filter(|r| r.state == "queued");
+                let Some(now) = now else {
+                    return Ok(Some(Room::Full));
+                };
+                if now.payload.get("intent") != intent {
+                    return Ok(None);
+                }
                 outbox::update(tx, row.seq, Some(&taken), None)?;
-                outbox::update(tx, old.seq, None, Some("failed"))
+                outbox::update(tx, old.seq, None, Some("failed"))?;
+                Ok(Some(Room::Same(env, part("welcome"))))
             })?;
-            return Ok(Room::Same(env, part("welcome")));
+            return room.ok_or(Stop::Transient);
         }
         if !self.node.link_drained() {
             // The outbox is woken once it is.
@@ -1254,8 +1293,19 @@ mod tests {
         answer: impl Fn(&Value) -> Value,
     ) -> (Result<Ran, Stop>, Vec<Value>) {
         let (row, g) = row_and_group(node, seq, group);
+        run_taken(node, peer, &row, &g, answer).await
+    }
+
+    /// [`run_once`] for a row as the outbox took it up.
+    async fn run_taken(
+        node: &Memory,
+        peer: &mut Peer,
+        row: &OutboxRow,
+        g: &GroupRow,
+        answer: impl Fn(&Value) -> Value,
+    ) -> (Result<Ran, Stop>, Vec<Value>) {
         let committer = Committer::new(node);
-        let run = committer.run(&row, &g);
+        let run = committer.run(row, g);
         tokio::pin!(run);
         let mut sent = Vec::new();
         loop {
@@ -2398,6 +2448,147 @@ mod tests {
                 SqlValue::Text("bad_request".into())
             ]]
         );
+    }
+
+    /// Another member of `group`, there through a standing rule.
+    fn ruled_member(node: &Memory, group: &str) -> String {
+        let member = super::super::group_timer::tests::core_peer(node, group);
+        let (instance, mailbox) = Committer::new(node)
+            .core(group, |_, g| {
+                let members = g.members()?;
+                let m = members.iter().find(|m| m.identity == member).unwrap();
+                Ok((m.instance_id_hex(), m.mailbox_id.clone()))
+            })
+            .ok()
+            .unwrap();
+        let instances = json!([{"instance_id": instance, "mailbox_id": mailbox}]);
+        write(
+            node,
+            &format!(
+                "INSERT INTO members (group_id, identity, instances) \
+                 VALUES ('{group}', '{member}', '{instances}')"
+            ),
+        );
+        write(
+            node,
+            &format!(
+                "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+                 rule_hash, approved_at, mailbox_id) VALUES ('{group}', '{member}', 'od', \
+                 'owner_domain', 'knock', 'kn-1', 'h', 0, '{mailbox}')"
+            ),
+        );
+        member
+    }
+
+    /// The human abandons the removal of a connection after the outbox took up
+    /// its row: nothing is built, and a commit that the relay refused before for
+    /// the same removal isn't sent again.
+    #[tokio::test]
+    async fn a_removal_abandoned_before_its_build_isnt_sent() {
+        for refused_before in [false, true] {
+            let (_dir, node, group, mut peer) = connected().await;
+            let member = ruled_member(&node, &group);
+            let proof = crate::tokens::HumanDigest::for_tests("human token");
+            let human = proof.admit("human token").unwrap();
+            let revoke = |abandon| {
+                let answer = node.trust_revoke(&human, &group, Some(&member), false, abandon);
+                Value::from(&answer.unwrap())
+            };
+            queue_read(&node);
+            assert_eq!(revoke(false)["status"], "ending");
+            let removal = |tx: &mut dyn crate::platform::Tx| {
+                Ok(outbox::queued_removals(tx, &group, &member)?.remove(0))
+            };
+            if refused_before {
+                let row = node.outbox_stored(removal).unwrap();
+                let (ran, _) =
+                    run_once(&node, &mut peer, row.seq, &group, refused("bad_request")).await;
+                assert_eq!(ran, Ok(Ran::Refused("bad_request".into())));
+                node.outbox_stored(|tx| outbox::set_refused(tx, row.seq, None))
+                    .unwrap();
+                assert_eq!(revoke(false)["status"], "ending");
+            }
+            let row = node.outbox_stored(removal).unwrap();
+            let (_, g) = row_and_group(&node, row.seq, &group);
+            let abandoned = revoke(true);
+            assert_eq!(abandoned["status"], "abandoned");
+            // Only a removal that the relay refused may still land.
+            let may_land = abandoned.get("may_still_land") == Some(&json!(true));
+            assert_eq!(may_land, refused_before);
+            let rows = "SELECT state, payload FROM outbox WHERE kind = 'commit'";
+            let before = query(&node, rows);
+
+            let (ran, sent) = run_taken(&node, &mut peer, &row, &g, accepted).await;
+            assert_eq!(sent, Vec::<Value>::new(), "{refused_before}");
+            assert_eq!(ran, Ok(Ran::Failed("benign".into())), "{refused_before}");
+            assert_eq!(query(&node, rows), before);
+        }
+    }
+
+    /// The relay refuses the removal that ends a connection, the human abandons
+    /// it, and then it lands after all: the member is out, the human hears that
+    /// the removal took effect, and the connection isn't ended a second time.
+    #[tokio::test]
+    async fn an_abandoned_removal_that_lands_late_is_told() {
+        let (_dir, node, group, mut peer) = connected().await;
+        let member = ruled_member(&node, &group);
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = proof.admit("human token").unwrap();
+        let revoke = |abandon| {
+            let answer = node.trust_revoke(&human, &group, Some(&member), false, abandon);
+            Value::from(&answer.unwrap())
+        };
+        queue_read(&node);
+        assert_eq!(revoke(false)["status"], "ending");
+        let turn = super::super::outbox::tests::step(&node);
+        let relay = async {
+            let frame = next(&mut peer).await;
+            say(&peer, &refused("bad_request")(&frame));
+            frame["env"].clone()
+        };
+        let ((), env) = tokio::join!(turn, relay);
+        let abandoned = revoke(true);
+        assert_eq!(abandoned["status"], "abandoned");
+        assert_eq!(abandoned["may_still_land"], true);
+        let ended = "SELECT ending, ended_at FROM auto_connections";
+        let before = query(&node, ended);
+        assert_ne!(before[0][1], SqlValue::Null);
+        let told = || {
+            let types = query(&node, "SELECT type FROM events ORDER BY seq").into_iter();
+            types
+                .map(|mut r| match r.remove(0) {
+                    SqlValue::Text(kind) => kind,
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let failed = [
+            "auto_connection_end_failed",
+            "commit_failed",
+            "removal_failed",
+            "auto_connection_ended",
+        ];
+        assert_eq!(told(), failed);
+
+        own_copy(&node, &group, &env).await;
+        super::super::outbox::tests::step(&node).await;
+        let landed = told().split_off(failed.len());
+        assert_eq!(
+            landed,
+            [
+                "member_removed",
+                "epoch_changed",
+                "relay_misbehaviour",
+                "change_landed"
+            ]
+        );
+        assert_eq!(query(&node, ended), before, "ended once");
+        let gone = format!("SELECT 1 FROM members WHERE identity = '{member}'");
+        assert_eq!(query(&node, &gone), Vec::<Vec<SqlValue>>::new());
+        let members = Committer::new(&node).core(&group, |_, g| g.members());
+        let members = members.ok().unwrap();
+        assert!(members.iter().all(|m| m.identity != member));
+        super::super::outbox::tests::queue(&node, &group);
     }
 
     /// The Add of the approval `r1`, refused by the relay and told as failed:

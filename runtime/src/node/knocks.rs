@@ -722,7 +722,26 @@ impl<T: Transport + 'static, M: Timer + 'static> KnockOwnerHost for NodeKnockHos
         if let Some(node) = self.node.get() {
             node.count_running();
         }
-        self.with_rules(|h| crate::rules::connections::end_due(h))
+        // Each in a transaction of its own: one that fails keeps no other
+        // alive, and is tried again at the next pass.
+        let open = self.with_rules(|h| connections::open(h))?;
+        let mut failed = Ok(());
+        for c in &open {
+            let ended = self.with_rules(|h| {
+                let now = connections::open(h)?;
+                let same = |o: &&trust::AutoConnection| {
+                    (&o.group_id, &o.identity, &o.request_id)
+                        == (&c.group_id, &c.identity, &c.request_id)
+                };
+                now.iter()
+                    .find(same)
+                    .map_or(Ok(()), |c| connections::end_if_due(h, c))
+            });
+            if ended.is_err() && failed.is_ok() {
+                failed = ended;
+            }
+        }
+        failed
     }
     fn next_end(&self) -> Result<Option<i64>, StorageError> {
         self.with_rules(|h| crate::rules::connections::next_end(h))
@@ -2641,6 +2660,29 @@ mod tests {
             query(&node, "SELECT 1 FROM kv WHERE key LIKE 'open-%'", &[]).len(),
             0
         );
+    }
+
+    /// The store refuses to end the first of two connections that are due: the
+    /// other one ends all the same, and the first at the next pass.
+    #[tokio::test]
+    async fn a_connection_that_cant_be_ended_keeps_no_other() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let at = node.now_secs() - 2 * 86_400;
+        made(&node, &group, at);
+        execute(&node, "UPDATE auto_connections SET expires_at = 1", &[]);
+        execute(
+            &node,
+            "CREATE TRIGGER stuck BEFORE UPDATE ON auto_connections \
+             WHEN old.identity = 'ac:v0:a' \
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+            &[],
+        );
+        let host = NodeKnockHost::new(&node).unwrap();
+        assert!(host.end_due().is_err());
+        assert_eq!(open_of(&node, at), [true, false]);
+        execute(&node, "DROP TRIGGER stuck", &[]);
+        host.end_due().unwrap();
+        assert_eq!(open_of(&node, at), [false, false]);
     }
 
     /// The clock is behind for an hour, by an hour or by years, and then put

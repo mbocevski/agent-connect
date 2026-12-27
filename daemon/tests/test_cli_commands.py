@@ -2735,6 +2735,12 @@ def test_trust_revoke_abandon_says_the_peer_stays(fake: Fake) -> None:
     result = fake.run("trust", "revoke", GID, BOB, "--abandon", input="y\n")
     assert result.exit_code == 0, result.output
     assert "stays in the group" in result.output
+    assert "may still take effect" not in result.output
+    fake.routes["POST /v0/trust/connections/revoke"] = {**answer, "may_still_land": True}
+    result = fake.run("trust", "revoke", GID, BOB, "--abandon", input="y\n")
+    assert "may still take effect" in result.output
+    _, out = fake.json("trust", "revoke", GID, BOB, "--abandon", "--yes")
+    assert conforms(out, SCHEMAS["trust revoke"])
     assert fake.posts("/v0/trust/connections/revoke")[-1] == (
         True,
         {"group_id": GID, "identity": BOB, "abandon": True},
