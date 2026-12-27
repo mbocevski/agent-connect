@@ -82,18 +82,21 @@ async def test_the_owner_hears_who_holds_a_role_after_a_rejoin_and_as_a_new_inst
     if back_as == "the same instance":
         back = c
         await c.accept_invite((await b.create_invite(gid))["url"], rejoin=gid)
+        # Still an admin by the policy: b's human is asked.
+        await b.wait(lambda: len(b.approvals()) == 1)
+        await b.approve(b.approvals()[0]["request_id"])
         await c.wait(lambda: status(c, gid) == "active")
     else:
         back = await cluster.node(identity_of=c)
         await cluster.invite(b, back, gid, approve=False)
-        await back.wait(lambda: back.has_group(gid))
+        await cluster.admitted(b, back, gid)
     await converged([b, back], gid)
     assert c.me in info(b, gid)["policy"]["admins"], "the role was left over"
 
     # A new instance of the owner: nothing to compare with.
     second = await cluster.node(identity_of=a)
     await cluster.invite(b, second, gid, approve=False)
-    await second.wait(lambda: second.has_group(gid))
+    await cluster.admitted(b, second, gid)
     await converged([b, back, second], gid)
     (told,) = second.human_events(gid, "roles_held")
     assert {r["identity"]: r["seen"] for r in told["roles"]} == {

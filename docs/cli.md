@@ -2034,7 +2034,7 @@ There is no group-wide short code: each pair of members compares its own with `a
 
 ### `approvals list`
 
-`scope` is `human`, or `agent` when only the agent token is at hand (an agent's user in the separate-OS-user mode): then the list holds only the agent's own held sends, whatever waits for the human. `messages` are the messages the safety policy holds: `direction` is `in` (from `sender`) or `out` (your agent's). `claims` and `warning` are there for a join by a device that claims to be you: `own_identity`, and what to check.
+`scope` is `human`, or `agent` when only the agent token is at hand (an agent's user in the separate-OS-user mode): then the list holds only the agent's own held sends, whatever waits for the human. `messages` are the messages the safety policy holds: `direction` is `in` (from `sender`) or `out` (your agent's). `claims` and `warning` are there for a join by a device that claims to be you (`own_identity`), or to belong to the group's owner (`group_owner`) or an admin (`group_admin`), and say what to check.
 
 ```text
 {

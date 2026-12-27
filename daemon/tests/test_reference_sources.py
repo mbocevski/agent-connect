@@ -97,6 +97,10 @@ NEVER_ANSWERED = {
         "an automatic approval's Add found its connection's lifetime over: the worker records "
         "it as the request's failure reason; no request is answering"
     ),
+    "needs_human": (
+        "an automatic approval's Add found that its identity is the group's owner or an admin "
+        "by now: the request waits for the human again; no request is answering"
+    ),
     "rule_withdrawn": (
         "an automatic approval's Add found its rule gone: the worker records it as the "
         "request's failure reason; no request is answering"

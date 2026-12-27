@@ -316,6 +316,11 @@ impl RecordHost for Host<'_> {
         Ok(false)
     }
 
+    /// Not in the vectors: the Python doesn't ask.
+    fn role_held(&self, _: &dyn Tx, _: &str, _: &str) -> Result<Option<&'static str>, GroupError> {
+        Ok(None)
+    }
+
     fn group(&self, _: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
         self.fail()?;
         self.call(format!("group:{group_id}"));

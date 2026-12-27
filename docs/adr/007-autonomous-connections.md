@@ -429,6 +429,12 @@ the certificate binds that key to `IK`.
 - `policy.auto_approve` doesn't apply to a `--pinned-only` invite, so turning it
   on can't undo the restriction. Elsewhere it stays as it is: it approves link
   holders, and those members are `unverified`, not `auto`. See open question 1.
+- **No rule approves a new device of the group's owner or of an admin**, and
+  neither does `policy.auto_approve`: a role belongs to the identity, so the
+  device would have it at once. The request waits for the human (SPEC §6.2),
+  also if the identity got its role after a rule approved it and before it was
+  added. Replica invites pinned to a device key are the way to add such a device
+  with nobody there.
 - **The inviter must be able to end the connection.** Creating a `--pinned-only`
   invite is refused unless this identity may remove members under the group's
   policy, because caps and revocation depend on it.

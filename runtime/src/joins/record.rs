@@ -13,7 +13,9 @@ use agentconnect_core::encoding::b64;
 
 use super::receive::{Verified, flood_event};
 use super::{JOIN_IDENTITY_FULL, MAX_PENDING_PER_IDENTITY};
-use crate::approvals::{APPROVAL_TIMEOUT_SECS, ApproveHost, own_identity_fields, pinned_to_key};
+use crate::approvals::{
+    APPROVAL_TIMEOUT_SECS, ApproveHost, own_identity_fields, pinned_to_key, role_holder_fields,
+};
 use crate::device_key::Pin;
 use crate::evaluation::Decision;
 use crate::groups::{GroupError, may_remove};
@@ -84,6 +86,19 @@ pub trait RecordHost: ApproveHost {
     ///
     /// The store's.
     fn listed(&self, tx: &dyn Tx, group_id: &str, mailbox_id: &str) -> Result<bool, GroupError>;
+
+    /// The role above a member's that the group's policy gives `identity`, if
+    /// any (`approvals::role_held`).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn role_held(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<Option<&'static str>, GroupError>;
 
     /// The group, as stored.
     ///
@@ -254,7 +269,8 @@ pub trait RecordHost: ApproveHost {
         request_id: &str,
     ) -> Result<(), GroupError>;
 
-    /// Approve the request (`_approve_join`, `approvals::approve_join`).
+    /// Approve the request without asking the human
+    /// (`approvals::approve_join`).
     ///
     /// # Errors
     ///
@@ -402,7 +418,14 @@ fn body<H: RecordHost + ?Sized>(
     // the human decides, unless they made the invite for its key (`early_drop`
     // refused any other).
     let own = verified.identity == host.me();
-    let ruled = if listed || own {
+    // So would one of the group's owner or of an admin have the role at once:
+    // the human decides (SPEC 6.2 step 4).
+    let holds = if own {
+        None
+    } else {
+        host.role_held(tx, group_id, &verified.identity)?
+    };
+    let ruled = if listed || own || holds.is_some() {
         None
     } else {
         rule_decision(host, tx, invite, verified)?
@@ -453,12 +476,15 @@ fn body<H: RecordHost + ?Sized>(
     if own {
         let key = Some(&verified.sig_key);
         told.extend(own_identity_fields(key, pinned_to_key(invite)));
+    } else if let Some(role) = holds {
+        told.extend(role_holder_fields(role, Some(&verified.sig_key)));
     }
     host.emit(tx, Some(group_id), "pending_approval", Json::Object(told))?;
     if !rule_approves(host, tx, r, ruled, capped)?
         && host.auto_approve()
         && !listed
         && (!own || pinned_to_key(invite))
+        && holds.is_none()
         // Only the pinned rule decides on a --pinned-only invite.
         && !invite.pinned_only
     {

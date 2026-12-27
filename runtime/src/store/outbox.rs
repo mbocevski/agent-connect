@@ -627,6 +627,28 @@ pub fn fail_queued_add(tx: &mut dyn Tx, request_id: &str) -> Result<(), StorageE
     .map(drop)
 }
 
+/// The mark in the payload of a join's Add that no human approved.
+pub(crate) const UNASKED: &str = "unasked";
+
+/// Whether the queued Add of the join request `request_id` was approved
+/// without asking the human.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn added_unasked(tx: &dyn Tx, request_id: &str) -> Result<bool, StorageError> {
+    let found = tx.query(
+        &format!(
+            "SELECT 1 FROM outbox WHERE state = 'queued' AND kind = 'commit' \
+             AND json_extract(payload, '$.intent.type') = 'add' \
+             AND json_extract(payload, '$.intent.request_id') = ? \
+             AND json_extract(payload, '$.{UNASKED}')"
+        ),
+        &[t(request_id)],
+    )?;
+    Ok(!found.is_empty())
+}
+
 /// Whether a knock's queued Add is built (its envelope stored): it may be
 /// on its way, and the relay may still take it.
 ///

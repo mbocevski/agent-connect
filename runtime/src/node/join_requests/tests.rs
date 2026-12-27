@@ -2053,6 +2053,158 @@ async fn auto_approve_still_takes_another_device_of_another_member() {
     w.node.stop().await;
 }
 
+/// Give `joiner` the role in the group's policy. This node stays able to
+/// remove members, as a standing rule needs.
+fn give_role(w: &World, joiner: &str, role: &str) {
+    let me = w.node.transact(None, |t| Ok(t.node.me())).unwrap();
+    let (owner, admins) = match role {
+        "owner" => (joiner, json!([me])),
+        _ => (me.as_str(), json!([joiner])),
+    };
+    w.node
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE groups SET policy = json_set(policy, '$.owner', ?, '$.admins', json(?), \
+                 '$.remove', 'admins') WHERE group_id = ?",
+                &[text(owner), text(&admins.to_string()), text(&w.group)],
+            )
+        })
+        .unwrap();
+}
+
+/// The requests that the human's list shows.
+fn listed_for_the_human(w: &World) -> Vec<Value> {
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    let rows = w.node.transact(None, |t| {
+        let me = t.node.me();
+        let host = super::TxJoins::new(t);
+        let rows = crate::approvals::join_approvals(&host, &mut **t.lend(), &me, &human);
+        Ok(rows.unwrap())
+    });
+    rows.unwrap()
+        .iter()
+        .map(|r| serde_json::from_str(&crate::pyjson::dumps(r)).unwrap())
+        .collect()
+}
+
+/// A new device of the group's owner or of an admin is let in by nobody but
+/// the human, whatever lets others in unasked. The human is told whose device
+/// it would be, in the event and in the list.
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_device_of_the_owner_or_an_admin_waits_for_the_human() {
+    for role in ["owner", "admin"] {
+        for pinned_only in [false, true] {
+            let label = format!("role-{role}-{pinned_only}");
+            let w = world(&label, |c| c.auto_approve = true);
+            let identity = w.joiner.instance().identity().to_owned();
+            give_role(&w, &identity, role);
+            pin(&w, &identity);
+            let secret = invite_pinned(&w, 1, pinned_only);
+            let (raw, mailbox) = request(&w.joiner, &secret);
+            let env = envelope(&w, &mailbox, &raw);
+            w.node.route_env(&env).await.unwrap();
+            let id = env["msg_id"].as_str().unwrap();
+            assert_eq!(statuses(&w, &[id]), ["pending"], "{label}");
+            for sql in [
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'commit'",
+                "SELECT COUNT(*) FROM auto_connections",
+                "SELECT COUNT(*) FROM rule_uses",
+            ] {
+                assert_eq!(count(&w, sql), 0, "{label}: {sql}");
+            }
+            let told = events(&w, "pending_approval").pop().unwrap();
+            let shown = listed_for_the_human(&w).pop().unwrap();
+            let key = crate::device_key::device_key(&w.joiner.instance().public_key());
+            for seen in [&told, &shown] {
+                assert_eq!(seen["claims"], format!("group_{role}"), "{label}");
+                assert_eq!(seen["device_key"], key.as_str(), "{label}");
+                let warning = seen["warning"].as_str().unwrap();
+                assert!(warning.contains("another device of"), "{warning}");
+                assert!(warning.contains(role), "{warning}");
+            }
+            // The human's approval lets it in, also when its Add is built.
+            approval(&w, id).unwrap();
+            assert_eq!(build(&w, id), None, "{label}");
+            w.node.stop().await;
+        }
+    }
+}
+
+/// Build the queued Add of request `id`: the code it is refused with, if any.
+fn build(w: &World, id: &str) -> Option<String> {
+    use crate::joins::add::AddError;
+    match crate::node::joins::build_join_add(&w.node, &w.group, id) {
+        Ok(_) => None,
+        Err(AddError::Refused(e)) => Some(e.code),
+        Err(e) => panic!("the Add failed otherwise: {:?}", e.not_built()),
+    }
+}
+
+/// The owner's own node lets in the device that its human named in a replica
+/// invite, unasked and also when its Add is built.
+#[tokio::test(flavor = "current_thread")]
+async fn a_replica_of_the_owner_that_was_named_by_its_key_gets_in_unasked() {
+    let w = world("role-replica", |c| c.auto_approve = true);
+    let copy = copy_of_own_key(&w, "node-join-request/role-replica/copy");
+    let me = copy.instance().identity().to_owned();
+    let policy = query(
+        &w.node,
+        "SELECT json_extract(policy, '$.owner') FROM groups",
+    );
+    assert_eq!(policy[0][0], text(&me), "this node owns the group");
+    let secret = invite(&w, 1);
+    let key = crate::device_key::device_key(&copy.instance().public_key());
+    make_replica(&w, &secret, Some(&key));
+    let (raw, mailbox) = request(&copy, &secret);
+    let env = envelope(&w, &mailbox, &raw);
+    w.node.route_env(&env).await.unwrap();
+    let id = env["msg_id"].as_str().unwrap();
+    assert_eq!(statuses(&w, &[id]), ["approving"]);
+    assert_eq!(build(&w, id), None);
+    w.node.stop().await;
+}
+
+/// An identity that became an admin after its device was approved unasked:
+/// no Add of it is built, and the request goes back to the human, a rule's
+/// connection ended. One that the human approved is added.
+#[tokio::test(flavor = "current_thread")]
+async fn a_role_given_before_the_add_is_built_sends_the_request_to_the_human() {
+    for by in ["setting", "rule", "human"] {
+        let label = format!("role-later-{by}");
+        let w = world(&label, |c| c.auto_approve = by == "setting");
+        let identity = w.joiner.instance().identity().to_owned();
+        if by == "rule" {
+            pin(&w, &identity);
+        }
+        let secret = invite_pinned(&w, 1, by == "rule");
+        let (raw, mailbox) = request(&w.joiner, &secret);
+        let env = envelope(&w, &mailbox, &raw);
+        w.node.route_env(&env).await.unwrap();
+        let id = env["msg_id"].as_str().unwrap();
+        if by == "human" {
+            approval(&w, id).unwrap();
+        }
+        assert_eq!(statuses(&w, &[id]), ["approving"], "{label}");
+        give_role(&w, &identity, "admin");
+        if by == "human" {
+            assert_eq!(build(&w, id), None, "the human's approval stands");
+        } else {
+            assert_eq!(build(&w, id).as_deref(), Some("needs_human"), "{label}");
+            assert_eq!(statuses(&w, &[id]), ["pending"], "{label}");
+            let queued = "SELECT COUNT(*) FROM outbox WHERE kind = 'commit' AND state = 'queued'";
+            assert_eq!(count(&w, queued), 0, "{label}");
+            let open = "SELECT COUNT(*) FROM auto_connections WHERE ended_at IS NULL";
+            assert_eq!(count(&w, open), 0, "{label}");
+            assert_eq!(listed_for_the_human(&w)[0]["claims"], "group_admin");
+            // Approved by the human, it is added.
+            approval(&w, id).unwrap();
+            assert_eq!(build(&w, id), None, "{label}");
+        }
+        w.node.stop().await;
+    }
+}
+
 /// A device of the node's own identity with `like`'s instance id and a signing
 /// key of its own: a host with a copy of the identity key can make one.
 fn copy_with_the_id_of(w: &World, label: &str, like: &Client<MemoryStore>) -> Client<MemoryStore> {

@@ -622,6 +622,15 @@ impl<T: Transport + 'static, M: Timer + 'static> RecordHost for TxJoins<'_, '_, 
         Ok(crate::approvals::listed(tx, group_id, mailbox_id)?)
     }
 
+    fn role_held(
+        &self,
+        tx: &dyn Tx,
+        group_id: &str,
+        identity: &str,
+    ) -> Result<Option<&'static str>, GroupError> {
+        Ok(crate::approvals::role_held(tx, group_id, identity)?)
+    }
+
     fn group(&self, tx: &dyn Tx, group_id: &str) -> Result<Option<GroupRow>, GroupError> {
         Ok(groups::get(tx, group_id)?)
     }

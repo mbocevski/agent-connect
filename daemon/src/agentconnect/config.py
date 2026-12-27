@@ -527,7 +527,8 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         "changes that. Nor does it apply to an invite created with `--pinned-only`, "
         "whose joins only the pinned rule approves "
         "([discovery.md](discovery.md#pinned-identities)), or to another device of your "
-        "own identity, which waits for you ([groups.md](groups.md)).",
+        "own identity, of the group's owner or of an admin, which waits for you "
+        "([groups.md](groups.md)).",
     ),
     *_POLICY_KEYS,
     ConfigKey(

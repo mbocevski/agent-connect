@@ -8,7 +8,7 @@ use agentconnect_core::group::KEY_PACKAGE_ENDS_TOO_SOON;
 use agentconnect_core::invite::Invite;
 use agentconnect_core::{Error as CoreError, ErrorKind};
 
-use crate::approvals::{ApproveHost, check_approval_sender, rule_still_approves};
+use crate::approvals::{ApproveHost, check_approval_sender, role_needs_human, rule_still_approves};
 use crate::commit::{Built, NotBuilt};
 use crate::errors::{ApiError, status_for};
 use crate::groups::GroupError;
@@ -129,8 +129,8 @@ fn failed(e: &dyn std::fmt::Display) -> AddError {
 ///
 /// # Errors
 ///
-/// [`AddError`]: refused as `gone`, `expired`, `rule_withdrawn` or
-/// `lifetime`; the core's refusal; or the store's.
+/// [`AddError`]: refused as `gone`, `expired`, `rule_withdrawn`, `lifetime`
+/// or `needs_human`; the core's refusal; or the store's.
 pub fn build_add<H: AddHost>(
     host: &H,
     tx: &mut dyn Tx,
@@ -160,6 +160,7 @@ pub fn build_add<H: AddHost>(
     };
     check_approval_sender(tx, &approval)?;
     rule_still_approves(host, tx, group_id, &approval)?;
+    role_needs_human(host, tx, group_id, &approval)?;
     let raw = b64_decode(&approval.request, "request").map_err(|e| failed(&e))?;
     let request = host
         .verify(&raw, &obj, &approval.mailbox_id)
