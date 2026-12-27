@@ -618,7 +618,8 @@ impl Group {
         let epoch = self.epoch();
         if let Some(mut kept) = kept {
             let now = leaf_keys::current(&client.provider, &self.mls)?;
-            kept.keep(now, epoch + 1, true);
+            // The return sets the epoch it was replaced in.
+            kept.keep(now, epoch, true);
             records::save_kept_leaf_keys(client.provider.records(), self.group_id(), &kept)?;
         }
         // The committer was in this epoch.
@@ -683,7 +684,7 @@ impl Group {
     /// Another member was in `epoch` of this instance's view.
     pub(super) fn shared<S: Store>(&self, client: &Client<S>, epoch: u64) -> Result<()> {
         match self.standing(client)? {
-            Some(s) if s.shared < epoch => {
+            Some(s) if epoch > s.shared => {
                 let now = self.view()?;
                 self.stand(client, |s| s.share(epoch, &now))
             }

@@ -3047,7 +3047,8 @@ impl Group {
             let k = usize::try_from(k).map_err(|_| Error::Internal("freshness identities"))?;
             kept.erase_followed(&me, &self.members()?, k);
         }
-        if self.mls.is_active() && !unconfirmed {
+        if self.mls.is_active() {
+            // As no key goes in an unconfirmed group, neither does a request.
             self.settle_requests(client, &kept)?;
         }
         records::save_kept_leaf_keys(client.provider.records(), self.group_id(), &kept)

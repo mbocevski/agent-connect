@@ -1005,6 +1005,35 @@ mod tests {
         super::authorize(&GroupPolicy::default_for(&id[0]), &f).unwrap();
     }
 
+    /// Each thing that is wrong with a commit that lets an instance back in is
+    /// enough to refuse it.
+    #[test]
+    fn a_resync_commit_replaces_one_instance_and_nothing_else() {
+        let id = ids(3);
+        let p = GroupPolicy::default_for(&id[0]);
+        let removal = |of: &String, self_proposed| Removal {
+            identity: of.clone(),
+            self_proposed,
+        };
+        let mut good = facts(&id[1]);
+        good.resync = true;
+        good.adds = vec![id[0].clone()];
+        good.removes = vec![removal(&id[0], false)];
+        super::authorize(&p, &good).unwrap();
+        let refused = |change: &dyn Fn(&mut CommitFacts)| {
+            let mut f = good.clone();
+            change(&mut f);
+            assert!(super::authorize(&p, &f).is_err(), "{f:?}");
+        };
+        refused(&|f| f.removes = vec![removal(&id[0], true)]);
+        refused(&|f| f.removes = vec![removal(&id[2], false)]);
+        refused(&|f| f.removes.push(removal(&id[2], false)));
+        refused(&|f| f.removes.clear());
+        refused(&|f| f.adds.push(id[2].clone()));
+        refused(&|f| f.adds.clear());
+        refused(&|f| f.new_policy = Some(p.clone()));
+    }
+
     fn set(ids: &[&String]) -> BTreeSet<String> {
         ids.iter().map(|s| (*s).clone()).collect()
     }

@@ -121,12 +121,9 @@ impl Standing {
         self.views.push(view);
     }
 
-    /// Another member was in `epoch` of this instance's view. `now` is the
-    /// view of the current epoch.
+    /// Another member was in `epoch` of this instance's view, a later one than
+    /// the last shared. `now` is the view of the current epoch.
     pub fn share(&mut self, epoch: u64, now: &View) {
-        if epoch <= self.shared {
-            return;
-        }
         self.shared = epoch;
         self.views.retain(|v| v.epoch >= epoch);
         if self.before.is_none() {

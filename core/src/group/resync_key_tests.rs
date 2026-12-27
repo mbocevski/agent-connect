@@ -4,6 +4,7 @@
 use super::leaf_key_tests::World;
 use super::*;
 use crate::failpoint::Action;
+use crate::provider::sealed::Backend as _;
 use crate::resync::seal::{Outer, open_request, seal_request};
 use crate::resync::tests::setup;
 
@@ -35,6 +36,27 @@ fn keep(w: &mut World, on: bool) {
     for c in &mut w.cs {
         c.keep_epoch_keys_for_testing(on);
     }
+}
+
+/// An epoch without a key can't be named: nothing could be sealed for it.
+#[test]
+fn only_epochs_whose_key_is_there_are_named() {
+    let mut w = World::of(&["a", "b"]);
+    keep(&mut w, true);
+    for _ in 0..3 {
+        let out = w.update(0);
+        w.accept(0, &out);
+        w.hear(0, 1);
+    }
+    let named = w.gs[0].resync_epochs(&w.cs[0]).unwrap();
+    assert!(named.len() > 2, "{named:?}");
+    let gid = w.gs[0].group_id().to_vec();
+    let mut key = crate::records::group_key("resync-key", &gid);
+    key.extend(named[1].to_be_bytes());
+    w.cs[0].store().put_record(&key, None).unwrap();
+    let now = w.gs[0].resync_epochs(&w.cs[0]).unwrap();
+    assert!(!now.contains(&named[1]));
+    assert_eq!(now.len(), named.len() - 1);
 }
 
 /// Creating, joining, an own commit and another member's.

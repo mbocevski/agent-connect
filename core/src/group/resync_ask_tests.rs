@@ -728,11 +728,12 @@ fn a_full_list_of_leaves_makes_no_room_for_itself() {
     let rng = Rng::for_test("full-kept");
     let epoch = w.gs[1].epoch();
     // The current leaf and that of the first request count as well.
-    while kept.hashes().count() < MAX_LEAVES - 2 {
+    for _ in 0..MAX_LEAVES - 2 {
         let private = rng.array::<32>().unwrap().to_vec().into();
         let hash = rng.array().unwrap();
         kept.keep(leaf_keys::LeafKey { hash, private }, epoch + 9, true);
     }
+    assert_eq!(kept.hashes().count(), MAX_LEAVES - 2);
     records::save_kept_leaf_keys(w.cs[1].store(), &gid, &kept).unwrap();
     ask(&mut w, 1);
     ask(&mut w, 1);
@@ -743,6 +744,71 @@ fn a_full_list_of_leaves_makes_no_room_for_itself() {
     // The largest request is one that a member can open.
     let asked = w.cs[1].asked(&gid).unwrap();
     assert_eq!(asked[1].request.leaves.len(), MAX_LEAVES);
+}
+
+/// Own commits lead on, and members are heard in epochs before the current one.
+#[test]
+fn the_last_shared_epoch_is_known_as_it_was() {
+    let mut w = group_of("views", 3);
+    let begin = w.gs[0].epoch();
+    let views = |w: &World| {
+        let kept = serde_json::to_value(standing(w, 0)).unwrap();
+        kept["views"].as_array().unwrap().len()
+    };
+    let early = w.sealed(1);
+    let mut own = w.gs[0].policy().unwrap();
+    own.admins = vec![identity(&w, 1)];
+    let out = w.gs[0].set_policy(&w.cs[0], &own).unwrap();
+    w.accept(0, &out);
+    let late = w.sealed(1);
+    for more in 0..3 {
+        let out = w.update(0);
+        w.accept_alone(0, &out);
+        // Only the shared one and the one before the current are needed.
+        assert!(views(&w) <= 2);
+        if more == 0 {
+            assert_eq!(standing(&w, 0).confirmed_epoch(), begin);
+            w.gs[0].process(&w.cs[0], &late).unwrap();
+            assert_eq!(standing(&w, 0).confirmed_epoch(), begin + 1);
+            let _ = w.gs[0].process(&w.cs[0], &early);
+            assert_eq!(standing(&w, 0).confirmed_epoch(), begin + 1);
+        }
+    }
+    let known = standing(&w, 0);
+    let view = known.confirmed_view_kept().unwrap();
+    assert_eq!((view.epoch, &view.policy), (begin + 1, &own));
+    assert_eq!(ask(&mut w, 0).epoch, begin + 1);
+}
+
+/// The request's KeyPackage is valid from an hour before it, for as long as
+/// any other.
+#[test]
+fn the_key_package_of_a_request_lasts_84_days() {
+    let mut w = group_of("lasts", 2);
+    let gid = w.gs[1].group_id().to_vec();
+    w.cs[1].resync_ends = None;
+    ask(&mut w, 1);
+    let request = w.cs[1].asked(&gid).unwrap().remove(0).request;
+    let kp = validate_key_package_with(
+        w.cs[1].provider.crypto(),
+        &request.key_package,
+        LeafNodeLifetimePolicy::Skip,
+    );
+    let lifetime = *kp.unwrap().0.life_time();
+    assert_eq!(request.issued_at - lifetime.not_before(), 3600);
+    assert_eq!(lifetime.not_after() - request.issued_at, 84 * DAY);
+}
+
+/// What was kept about epochs of the state that a return replaces is gone.
+#[test]
+fn a_return_leaves_no_record_of_the_epochs_it_replaces() {
+    let mut w = group_of("replaced", 3);
+    let gid = w.gs[0].group_id().to_vec();
+    let previous = |w: &World| PreviousMembers::load(w.cs[0].store(), &gid).unwrap();
+    assert!(previous(&w).is_some());
+    fall_behind(&mut w, 0);
+    let_in(&mut w, 0, 1, "k");
+    assert!(previous(&w).is_none());
 }
 
 /// The latest epoch it sealed a message or a commit in, whoever saw it.
@@ -953,6 +1019,9 @@ fn what_is_noted_can_be_read_and_an_empty_list_is_nobody() {
         .unwrap();
     g.note_removal(c, &target, None).unwrap();
     assert_eq!(g.noted_removals(c).unwrap().len(), 4);
+    // Hearing someone in the epoch that is known to be shared is no news.
+    w.hear(0, 2);
+    assert_eq!(noted(&w).len(), 4);
     let out = w.update(2);
     w.accept(2, &out);
     assert_eq!(noted(&w), [single.clone(), whole]);
