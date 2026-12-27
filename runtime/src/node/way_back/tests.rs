@@ -1,0 +1,298 @@
+//! A group that this instance fell out of is asked for a way back, over a
+//! relay that takes the request, and no more often than ADR-014 says.
+
+use std::time::Duration;
+
+use agentconnect_core::Rng;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::node::outbox::tests::{Memory, next, query, say, write};
+use crate::node::test_support::node_with;
+use crate::platform::{FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError};
+
+type Incoming = tokio::sync::mpsc::UnboundedReceiver<(String, Peer)>;
+
+struct World {
+    _dir: tempfile::TempDir,
+    node: Memory,
+    group: String,
+    /// The fixture's own group, whose leaf lists no re-sync.
+    old: String,
+    clock: Arc<FakeClock>,
+    incoming: Incoming,
+}
+
+/// A node that keeps what a way back needs, alone in a group where its leaf
+/// says so. The group is out of sync.
+fn world() -> World {
+    let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+    let (transport, incoming) =
+        MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, fixture) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+    let group = {
+        let databases = node.databases().unwrap();
+        let mut client = databases.client().lock().unwrap();
+        client.list_resync_for_testing();
+        client.keep_epoch_keys_for_testing(true);
+        client.keep_leaf_keys_for_testing(true);
+        // The seeded source's first id is the fixture group's.
+        assert!(client.create_group("", "").is_err());
+        let group = client.create_group("Trip", "Plan").unwrap();
+        b64(group.group_id())
+    };
+    write(
+        &node,
+        &format!(
+            "UPDATE groups SET group_id = '{group}', out_of_sync = 1, \
+             out_of_sync_reason = 'queue_overflow' WHERE group_id = '{fixture}'"
+        ),
+    );
+    World {
+        _dir: dir,
+        node,
+        group,
+        old: fixture,
+        clock,
+        incoming,
+    }
+}
+
+impl World {
+    /// The next connection's handshake, with a relay that names `features`.
+    async fn connect(&mut self, features: Value) -> Peer {
+        let link = Arc::clone(&self.node.link);
+        tokio::spawn(async move { link.run().await });
+        let (_, mut peer) = self.incoming.recv().await.unwrap();
+        let nonce = Rng::for_test("way-back-relay")
+            .array::<{ crate::relay::NONCE_LEN }>()
+            .unwrap();
+        say(&peer, &json!({"t": "challenge", "nonce": b64(&nonce)}));
+        assert_eq!(next(&mut peer).await["t"], "auth");
+        let mailbox = self.node.mailbox();
+        say(
+            &peer,
+            &json!({"t": "ready", "mailbox_id": mailbox, "features": features}),
+        );
+        self.node.link.wait_connected().await;
+        peer
+    }
+
+    /// One pass, and what the relay is asked meanwhile, answered by `answer`:
+    /// when the next pass is due from now, and what was sent.
+    async fn pass(
+        &self,
+        peer: &mut Peer,
+        connecting: bool,
+        answer: impl Fn(&str) -> Value,
+    ) -> (Option<i64>, Option<Value>) {
+        let mut step = std::pin::pin!(self.node.ask_step(connecting, || 5.0));
+        let mut sent = None;
+        let (due, _) = loop {
+            tokio::select! {
+                biased;
+                done = &mut step => break done.unwrap(),
+                frame = next(peer) => {
+                    assert!(sent.is_none(), "one request in a pass");
+                    say(peer, &answer(frame["env"]["msg_id"].as_str().unwrap()));
+                    sent = Some(frame);
+                }
+            }
+        };
+        #[allow(clippy::cast_possible_truncation)] // whole seconds
+        let due = due.map(|at| at as i64 - self.node.now_secs());
+        (due, sent)
+    }
+
+    fn live(&self) -> Option<Live> {
+        let kept = self.node.tx(|tx| resyncs::get(tx, &self.group)).unwrap();
+        kept.and_then(|k| k.live)
+    }
+
+    fn rows(&self) -> usize {
+        query(&self.node, "SELECT 1 FROM resyncs").len()
+    }
+}
+
+fn accepted(msg_id: &str) -> Value {
+    json!({"t": "accepted", "msg_id": msg_id})
+}
+
+fn refused(code: &'static str) -> impl Fn(&str) -> Value {
+    move |msg_id| json!({"t": "error", "msg_id": msg_id, "code": code, "detail": "no"})
+}
+
+const HOUR: i64 = 3600;
+
+fn taken() -> Value {
+    json!(["resync_request"])
+}
+
+/// The request goes out as SPEC §8.3 has it, and again after six hours: the
+/// same bytes under a new `msg_id`.
+#[tokio::test]
+async fn a_group_out_of_sync_is_asked_for_a_way_back() {
+    let mut w = world();
+    let mut peer = w.connect(taken()).await;
+    let (due, sent) = w.pass(&mut peer, true, accepted).await;
+    let first = sent.unwrap();
+    let live = w.live().unwrap();
+    assert_eq!(first["t"], "send");
+    let env = &first["env"];
+    assert_eq!(
+        *env,
+        json!({
+            "v": 0, "kind": "resync_request", "group_id": w.group, "epoch": live.epoch,
+            "msg_id": env["msg_id"], "sender": w.node.mailbox(), "ct": b64(&live.ct),
+        })
+    );
+    assert_eq!(live.expires_at, w.node.now_secs() + 7 * 24 * HOUR);
+    assert_eq!(due, Some(6 * HOUR));
+
+    let (due, sent) = w.pass(&mut peer, false, accepted).await;
+    assert_eq!((due, sent), (Some(6 * HOUR), None), "nothing is due yet");
+
+    w.clock.advance(Duration::from_hours(6));
+    let (_, sent) = w.pass(&mut peer, false, accepted).await;
+    let again = sent.unwrap();
+    assert_eq!(again["env"]["ct"], env["ct"]);
+    assert_ne!(again["env"]["msg_id"], env["msg_id"]);
+    assert_eq!(w.live(), Some(live));
+
+    // A day after the first one there is a new one.
+    w.clock.advance(Duration::from_hours(18));
+    let (_, sent) = w.pass(&mut peer, false, accepted).await;
+    assert_ne!(sent.unwrap()["env"]["ct"], env["ct"]);
+}
+
+/// A relay that doesn't name the feature is sent nothing, and no request is
+/// made for it. Nor is one without a connection.
+#[tokio::test]
+async fn an_older_relay_is_sent_nothing() {
+    let mut w = world();
+    let step = w.node.ask_step(true, || 5.0).await.unwrap();
+    assert_eq!(step, (None, false), "not connected");
+    let mut peer = w.connect(json!([])).await;
+    assert_eq!(w.pass(&mut peer, true, accepted).await, (None, None));
+    assert_eq!(w.rows(), 0);
+}
+
+/// No version that is out keeps what a way back needs: it asks nobody.
+#[tokio::test]
+async fn an_instance_that_keeps_no_keys_asks_nobody() {
+    let mut w = world();
+    let databases = w.node.databases().unwrap();
+    let mut client = databases.client().lock().unwrap();
+    client.keep_epoch_keys_for_testing(false);
+    drop(client);
+    let mut peer = w.connect(taken()).await;
+    assert_eq!(w.pass(&mut peer, true, accepted).await, (None, None));
+    assert_eq!(w.rows(), 0);
+}
+
+#[tokio::test]
+async fn a_group_in_step_or_gone_isnt_asked() {
+    for change in ["out_of_sync = 0", "status = 'left'"] {
+        let mut w = world();
+        write(&w.node, &format!("UPDATE groups SET {change}"));
+        let mut peer = w.connect(taken()).await;
+        assert_eq!(w.pass(&mut peer, true, accepted).await, (None, None));
+        assert_eq!(w.rows(), 0, "{change}");
+    }
+}
+
+/// "Not now" is tried again soon. Any other refusal waits for the next time:
+/// the same bytes would be refused at once again.
+#[tokio::test]
+async fn a_refusal_for_now_is_tried_again_and_a_final_one_waits() {
+    for (code, due) in [
+        ("storage_full", 5),
+        ("over_budget", 5),
+        ("internal", 5),
+        ("epoch_conflict", 6 * HOUR),
+        ("quota_exceeded", 6 * HOUR),
+        ("not_member", 6 * HOUR),
+    ] {
+        let mut w = world();
+        let mut peer = w.connect(taken()).await;
+        let (next_at, sent) = w.pass(&mut peer, true, refused(code)).await;
+        assert_eq!(next_at, Some(due), "{code}");
+        let live = w.live().unwrap();
+        if due == 5 {
+            let (_, again) = w.pass(&mut peer, false, accepted).await;
+            assert_eq!(again.unwrap()["env"]["ct"], sent.unwrap()["env"]["ct"]);
+        }
+        assert_eq!(w.live(), Some(live), "{code}: the same request");
+    }
+}
+
+/// A commit of this instance's that the relay may still answer ends first.
+#[tokio::test]
+async fn no_request_is_made_while_a_commit_may_be_under_way() {
+    let mut w = world();
+    let row = json!({"env": {}}).to_string();
+    write(
+        &w.node,
+        &format!(
+            "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+             VALUES ('commit', '{}', '{row}', 'queued', 0)",
+            w.group
+        ),
+    );
+    let mut peer = w.connect(taken()).await;
+    assert_eq!(w.pass(&mut peer, true, accepted).await, (Some(60), None));
+    write(&w.node, "DELETE FROM outbox");
+    // One that no row holds any more is discarded.
+    {
+        let databases = w.node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let gid = b64_decode(&w.group, "group_id").unwrap();
+        let mut group = client.load_group(&gid).unwrap().unwrap();
+        group.update(&client).unwrap();
+    }
+    let (_, sent) = w.pass(&mut peer, false, accepted).await;
+    assert!(sent.is_some());
+}
+
+/// The fixture's leaf lists no re-sync, so nobody in its group would take a
+/// request: none is made, and the look comes again a day later.
+#[tokio::test]
+async fn a_group_that_cant_answer_isnt_asked() {
+    let mut w = world();
+    write(
+        &w.node,
+        &format!("UPDATE groups SET group_id = '{}'", w.old),
+    );
+    let mut peer = w.connect(taken()).await;
+    assert_eq!(
+        w.pass(&mut peer, true, accepted).await,
+        (Some(24 * HOUR), None)
+    );
+    assert_eq!(w.rows(), 0);
+}
+
+/// The worker by itself: a group that falls out of sync while it runs wakes it.
+#[tokio::test]
+async fn the_worker_asks_once_a_group_falls_out() {
+    let mut w = world();
+    write(&w.node, "UPDATE groups SET out_of_sync = 0");
+    let mut peer = w.connect(taken()).await;
+    let mut worker = std::pin::pin!(w.node.ask_worker());
+    for _ in 0..50 {
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(peer.from_runtime.try_recv().is_err());
+    w.node
+        .out_of_sync(&w.group, "queue_overflow", None, Vec::new())
+        .unwrap();
+    let frame = tokio::select! {
+        () = &mut worker => unreachable!("it runs on"),
+        frame = next(&mut peer) => frame,
+    };
+    assert_eq!(frame["env"]["kind"], "resync_request");
+    let events = query(&w.node, "SELECT 1 FROM events WHERE type = 'out_of_sync'");
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0][0], SqlValue::Integer(1)));
+}

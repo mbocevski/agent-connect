@@ -163,6 +163,7 @@ mod unseen;
 mod unstarted;
 mod unusable;
 mod waiting;
+mod way_back;
 
 use crate::runner::{SUPERVISOR_BASE, SUPERVISOR_CAP};
 
@@ -453,6 +454,8 @@ pub struct Node<T: Transport, M: Timer> {
     introductions: Arc<Mutex<crate::introductions::Introductions>>,
     /// Wakes the group timer (`GroupService.wake`).
     group_wake: Arc<tokio::sync::Notify>,
+    /// The requests for a way back into a group ([`way_back`]).
+    ask_wake: Arc<tokio::sync::Notify>,
     /// The leaves after a mismatch (`MismatchLeaves`).
     mismatch_leaves: mismatch_leave::Leaves,
     /// The groups whose state in the core is still to erase.
@@ -800,6 +803,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             fresh: fresh::FreshState::default(),
             introductions: Arc::new(Mutex::new(crate::introductions::Introductions::new())),
             group_wake: Arc::new(tokio::sync::Notify::new()),
+            ask_wake: Arc::new(tokio::sync::Notify::new()),
             mismatch_leaves: mismatch_leave::Leaves::default(),
             erasing: Arc::default(),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),
@@ -1086,24 +1090,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Box::pin(async move { node.clocks_worker().await })
             });
         }
-        // The membership timer: the invites closed meanwhile revoked first.
-        let node = Arc::clone(self);
-        self.spawn_worker(spawn, "group_timer", move || {
-            let node = Arc::clone(&node);
-            Box::pin(async move { node.group_timer().await })
-        });
-        // The changes that neither landed nor failed for a long time.
-        let node = Arc::clone(self);
-        self.spawn_worker(spawn, "change_watch", move || {
-            let node = Arc::clone(&node);
-            Box::pin(async move { node.change_watch().await })
-        });
-        // The leaves after a mismatch, tried until a member commits them.
-        let node = Arc::clone(self);
-        self.spawn_worker(spawn, "mismatch_leave_timer", move || {
-            let node = Arc::clone(&node);
-            Box::pin(async move { node.mismatch_leave_timer().await })
-        });
+        self.start_group_workers(spawn);
         // What couldn't be erased, tried until it is gone.
         let node = Arc::clone(self);
         self.spawn_worker(spawn, "erase_timer", move || {
@@ -1131,6 +1118,34 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         });
         let (identity, keystore) = (crate::log::hid_str(Some(&self.me())), self.keystore_kind);
         tracing::info!(identity = %identity, keystore, "daemon_started");
+    }
+
+    /// The workers that look after the groups, apart from any one message.
+    fn start_group_workers(self: &Arc<Self>, spawn: &dyn Spawn) {
+        // The membership timer: the invites closed meanwhile revoked first.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "group_timer", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.group_timer().await })
+        });
+        // The groups that this instance fell out of, asked for a way back.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "ask_worker", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.ask_worker().await })
+        });
+        // The changes that neither landed nor failed for a long time.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "change_watch", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.change_watch().await })
+        });
+        // The leaves after a mismatch, tried until a member commits them.
+        let node = Arc::clone(self);
+        self.spawn_worker(spawn, "mismatch_leave_timer", move || {
+            let node = Arc::clone(&node);
+            Box::pin(async move { node.mismatch_leave_timer().await })
+        });
     }
 
     /// The inbound worker (`Engine._inbound`): the processing journal's

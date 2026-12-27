@@ -1,0 +1,274 @@
+//! Asking the group for a way back once this instance is out of sync
+//! (ADR-014): the worker that makes a request, sends it, and sends it again.
+//! [`crate::resync`] says when.
+//!
+//! It asks only while the core keeps what the way back needs, and only over
+//! a connection whose relay names the feature. An older relay refuses the
+//! envelope without saying which one it refused.
+//!
+//! The core makes a request in the transaction that records it, and commits
+//! first. After a crash between the two the core has one request that was
+//! never sent. It names one leaf more in the next one, and expires.
+
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, UNIX_EPOCH};
+
+use agentconnect_core::encoding::{b64, b64_decode};
+use agentconnect_core::group::Group;
+use agentconnect_core::{Client, SqliteStore};
+
+use super::Node;
+use super::inbound::stopped;
+use crate::after_commit;
+use crate::inbound::Failure;
+use crate::json_object;
+use crate::platform::{StorageError, Timer, Transport};
+use crate::relay::Feature;
+use crate::resync::{self, LIFETIME_SECS, Step};
+use crate::send::Stop;
+use crate::store::resyncs::{self, Live};
+use crate::store::{groups, outbox};
+
+/// How long until a commit that may be under way is looked at again.
+const COMMIT_SECS: i64 = 60;
+/// How long until a group that can't be asked now is looked at again.
+const UNABLE_SECS: i64 = 24 * 3600;
+
+/// What a look at one group found.
+enum Found {
+    /// The live request is to go out.
+    Send(Live),
+    /// Nothing before this time.
+    Wait(i64),
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Wake the worker once the transaction open on this thread commits, or
+    /// now if none is: a look before that wouldn't find the group.
+    pub(super) fn wake_asking(&self) {
+        let wake = Arc::clone(&self.ask_wake);
+        after_commit::after_commit(Box::new(move || wake.notify_one()));
+    }
+
+    /// A pass, then a wait for a wake, a change of the link or the pass's
+    /// next due time.
+    pub(super) async fn ask_worker(&self) {
+        let mut link = self.link.connected_changes();
+        let mut again = self.timer_backoff();
+        let mut seen = 0;
+        loop {
+            let connections = self.link.connections();
+            let due = self
+                .ask_step(connections != seen, || again.next_delay())
+                .await;
+            seen = connections;
+            let due = match due {
+                Ok((due, held_up)) => {
+                    if !held_up {
+                        again.reset();
+                    }
+                    due
+                }
+                Err(failure) => {
+                    tracing::warn!(reason = ?failure.kind, "resync_request_failed");
+                    #[allow(clippy::cast_precision_loss)] // unix seconds
+                    Some(self.now_secs() as f64 + again.next_delay())
+                }
+            };
+            let sleep = async {
+                match due {
+                    Some(at) => {
+                        let at = UNIX_EPOCH + Duration::try_from_secs_f64(at).unwrap_or_default();
+                        self.timer.sleep_until(at).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = self.ask_wake.notified() => {}
+                // The link lives as long as the node: it never ends.
+                Ok(()) = link.changed() => {}
+                () = sleep => {}
+            }
+        }
+    }
+
+    /// Ask for each group whose time has come. When the next is due (unix
+    /// seconds), and whether the relay said "not now", so that it is tried
+    /// again after `pause` seconds. One group's failure doesn't stop the
+    /// others'.
+    #[allow(clippy::cast_precision_loss)] // unix seconds
+    pub(super) async fn ask_step(
+        &self,
+        connecting: bool,
+        mut pause: impl FnMut() -> f64,
+    ) -> Result<(Option<f64>, bool), Failure> {
+        if !self.link.supports(Feature::ResyncRequest) || !self.keeps_a_way_back() {
+            return Ok((None, false));
+        }
+        let mut due: Option<f64> = None;
+        let mut held_up = false;
+        for group in self.tx(|tx| groups::all(tx))? {
+            if group.status != "active" || !group.out_of_sync {
+                continue;
+            }
+            let id = group.group_id.as_str();
+            let at = match self.ask(id, connecting).await {
+                Ok(Some(at)) => at as f64,
+                Ok(None) => {
+                    held_up = true;
+                    self.now_secs() as f64 + pause()
+                }
+                Err(failure) => {
+                    tracing::warn!(
+                        group = %crate::log::hid_str(Some(id)),
+                        reason = ?failure.kind,
+                        "resync_request_failed"
+                    );
+                    held_up = true;
+                    self.now_secs() as f64 + pause()
+                }
+            };
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
+        Ok((due, held_up))
+    }
+
+    fn keeps_a_way_back(&self) -> bool {
+        self.databases().is_some_and(|databases| {
+            let client = databases.client().lock();
+            client
+                .unwrap_or_else(PoisonError::into_inner)
+                .keeps_removals()
+        })
+    }
+
+    /// The step that is due for one group, and when the next is. `None` if
+    /// the relay didn't take the request now.
+    async fn ask(&self, group_id: &str, connecting: bool) -> Result<Option<i64>, Failure> {
+        let live = match self.look(group_id, connecting)? {
+            Found::Wait(at) => return Ok(Some(at)),
+            Found::Send(live) => live,
+        };
+        if !self.send_ask(group_id, &live).await {
+            return Ok(None);
+        }
+        let now = self.now_secs();
+        self.tx(|tx| {
+            let Some(mut kept) = resyncs::get(tx, group_id)? else {
+                return Ok(());
+            };
+            // Another request may have taken its place meanwhile.
+            if kept.live.as_ref() == Some(&live) {
+                kept.asked.sent_at = Some(now);
+                resyncs::put(tx, group_id, &kept)?;
+            }
+            Ok(())
+        })?;
+        match self.look(group_id, false)? {
+            Found::Wait(at) => Ok(Some(at)),
+            Found::Send(_) => Ok(Some(now)),
+        }
+    }
+
+    /// What is due for the group, a new request made and recorded if one is.
+    fn look(&self, group_id: &str, connecting: bool) -> Result<Found, Failure> {
+        let now = self.now_secs();
+        let databases = self.databases().ok_or_else(stopped)?;
+        self.tx(|tx| {
+            let mut kept = resyncs::get(tx, group_id)?.unwrap_or_default();
+            // One that can't be answered any more isn't sent again.
+            let expired = kept.live.as_ref().is_none_or(|l| l.expires_at <= now);
+            let step = match resync::next(&kept.asked, now, connecting) {
+                Step::Send if expired => Step::Make { early: false },
+                step => step,
+            };
+            let early = match (step, &kept.live) {
+                (Step::Wait(at), _) => return Ok(Found::Wait(at)),
+                (Step::Send, Some(live)) => return Ok(Found::Send(live.clone())),
+                (Step::Send, None) => false,
+                (Step::Make { early }, _) => early,
+            };
+            if outbox::groups_with_a_commit(tx)?.contains(group_id) {
+                // Its answer may still be under way: it ends first.
+                return Ok(Found::Wait(now.saturating_add(COMMIT_SECS)));
+            }
+            let made = {
+                let client = databases
+                    .client()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                make(&client, group_id)
+            };
+            let live = match made {
+                Ok(live) => live,
+                Err(agentconnect_core::Error::Storage(_)) => {
+                    return Err(StorageError::Backend("no request could be made".into()));
+                }
+                Err(why) => {
+                    // A member that can't take one back, or a group that this
+                    // instance isn't in: later, when that may have changed.
+                    tracing::info!(
+                        group = %crate::log::hid_str(Some(group_id)),
+                        error = why.kind().as_str(),
+                        "resync_not_possible"
+                    );
+                    return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
+                }
+            };
+            kept.asked.note_made(now, early);
+            kept.live = Some(live.clone());
+            resyncs::put(tx, group_id, &kept)?;
+            Ok(Found::Send(live))
+        })
+    }
+
+    /// Send the request under a new `msg_id`; whether the relay answered for
+    /// good. A final refusal counts as sent: the same bytes would be refused
+    /// again at once, and by the next time the group may have moved on.
+    async fn send_ask(&self, group_id: &str, live: &Live) -> bool {
+        let Some(msg_id) = self.try_new_msg_id() else {
+            return false; // no randomness now
+        };
+        let env = json_object! {
+            "v": 0_i64,
+            "kind": "resync_request",
+            "group_id": group_id,
+            "epoch": live.epoch,
+            "msg_id": msg_id.as_str(),
+            "sender": self.mailbox(),
+            "ct": b64(&live.ct),
+        };
+        let frame = json_object! {"t": "send", "env": env};
+        match self.outbox_request(&frame, &msg_id).await {
+            Ok(Err(refusal)) => !crate::outbox::retryable(&refusal.code),
+            Ok(Ok(())) | Err(Stop::Error(_)) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+/// A new request of this instance's. A commit of its own that is still
+/// pending goes first; the core keeps that one's key.
+fn make(client: &Client<SqliteStore>, group_id: &str) -> agentconnect_core::Result<Live> {
+    let gid = b64_decode(group_id, "group_id")?;
+    let mut group: Group = client
+        .load_group(&gid)?
+        .ok_or(agentconnect_core::Error::NotMember)?;
+    if group.has_pending_commit() {
+        group.discard_pending_commit(client)?;
+    }
+    let out = group.request_resync(client, LIFETIME_SECS)?;
+    let number = |n: u64| {
+        i64::try_from(n).map_err(|_| agentconnect_core::Error::Internal("request out of range"))
+    };
+    Ok(Live {
+        epoch: number(out.epoch)?,
+        ct: out.ct,
+        digest: out.digest,
+        expires_at: number(out.expires_at)?,
+    })
+}
+
+#[cfg(test)]
+mod tests;

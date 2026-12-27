@@ -22,6 +22,8 @@ pub const WELCOME_SECS: i64 = 10 * 60;
 pub const DAILY: u32 = 7;
 /// So many in a day are made early, for a Welcome that didn't come.
 pub const EARLY: usize = 2;
+/// How long a request can be answered: until the next one, at the latest.
+pub const LIFETIME_SECS: u64 = 7 * 24 * 3600;
 const DAY_SECS: i64 = 24 * 3600;
 const WEEK_SECS: i64 = 7 * DAY_SECS;
 
