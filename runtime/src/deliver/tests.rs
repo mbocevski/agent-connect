@@ -130,6 +130,9 @@ impl Host for Fake {
     ) -> Result<(), Failure> {
         ok(())
     }
+    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<bool, Failure> {
+        ok(false)
+    }
     fn put_card(&self, _: &str, _: &str, _: &Json) -> Result<(), Failure> {
         ok(())
     }

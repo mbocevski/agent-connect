@@ -446,6 +446,10 @@ where
         ok(()) // no connection is ending here
     }
 
+    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<bool, Failure> {
+        ok(false) // no group of this host asks for verified members
+    }
+
     fn put_card(&self, _: &str, _: &str, _: &Json) -> Result<(), Failure> {
         ok(())
     }

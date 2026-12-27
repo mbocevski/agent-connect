@@ -24,6 +24,7 @@ use serde_json::Value;
 use super::Node;
 use super::inbound::{Stored, storage};
 use super::tx::InTx;
+use crate::admissions::Instance;
 use crate::held::{self, Held, HeldRoutes, Holding, ToHold};
 use crate::inbound::{BoxFuture, Failure};
 use crate::platform::{StorageError, Timer, Transport, Tx};
@@ -300,6 +301,11 @@ impl<T: Transport + 'static, M: Timer + 'static> HeldRoutes for NodeHolds<'_, '_
         };
         self.stored(|tx| inbox::set_state(tx, seq, "pending"))?;
         self.t.rewind_delivery(&item.group_id);
+        if held::is_gone(&item.hold_id) {
+            // It triggered this instance and went into the transcript when
+            // it arrived.
+            return Ok(());
+        }
         if delivery.get("addressed_to_me") == Some(&Json::Bool(true)) {
             // The delivery's hop, as the decision wrote it: a whole number.
             let hop = Value::from(&delivery)["hop"].as_u64().unwrap_or(0);
@@ -495,6 +501,137 @@ pub(super) fn hold_inbound<T: Transport + 'static, M: Timer + 'static>(
         payload: None,
     };
     held::hold(&host, &m).map(drop)
+}
+
+/// Every message of `group_id` that waits for the agent and whose sender's
+/// device is gone becomes a held one (SPEC §10.4), except one the human
+/// released already. What is over the limits is dropped, with one
+/// `held_dropped` that says how many. Whether the inbox row `asked` was one
+/// of either.
+///
+/// # Errors
+///
+/// The store's failure.
+pub(super) fn hold_gone<T: Transport + 'static, M: Timer + 'static>(
+    t: &InTx<'_, T, M>,
+    group_id: &str,
+    asked: i64,
+) -> Result<bool, Failure> {
+    let host = NodeHolds::new(t);
+    let gone = host.stored(|tx| gone_rows(tx, group_id))?;
+    if !gone.iter().any(|g| g.seq == asked) {
+        return Ok(false);
+    }
+    let settings = {
+        let tx = t.lend();
+        t.node.safety.settings(&**tx, group_id)
+    }
+    .map_err(|_| storage("settings"))?;
+    let knob = |name: &str| settings.get(name).and_then(Value::as_i64).unwrap_or(0);
+    let mut dropped = 0_i64;
+    for g in &gone {
+        let inner = g.delivery.get("inner").unwrap_or(&Json::Null);
+        let size = i64::try_from(crate::pyjson::dumps(inner).len()).unwrap_or(i64::MAX);
+        let (items, ours, bytes) =
+            host.stored(|tx| table::gone_load(tx, group_id, &g.from.identity))?;
+        let full = items >= knob("max_held_per_group")
+            || ours >= knob("max_held_per_sender")
+            || bytes.saturating_add(size) > knob("max_held_bytes");
+        let (state, decision, reason) = if full {
+            ("dropped", "drop", "hold_overflow")
+        } else {
+            ("held", "hold_for_approval", "device_gone")
+        };
+        let audited = AuditRow {
+            group_id,
+            at: t.now_secs(),
+            direction: "in",
+            sender: &g.from.identity,
+            msg_id: &g.msg_id,
+            kind: text_of(inner.get("kind")),
+            size,
+            decision,
+            reason,
+        };
+        host.stored(|tx| {
+            inbox::set_state(tx, g.seq, state)?;
+            audit_add(tx, &audited, t.node.kept.audit)
+        })?;
+        if full {
+            dropped += 1;
+            continue;
+        }
+        let m = ToHold {
+            group_id,
+            direction: "in",
+            inner,
+            sender: &g.from.identity,
+            instance: &g.from.instance_id,
+            msg_id: &g.msg_id,
+            size,
+            inbox_seq: Some(g.seq),
+            payload: None,
+        };
+        held::hold_gone(&host, &g.from.mailbox_id, &m)?;
+    }
+    if dropped > 0 {
+        let data = crate::json_object! {"count": dropped, "reason": "device_gone"};
+        t.emit(
+            Some(group_id),
+            "held_dropped",
+            Some(&format!("gone={asked}")),
+            &data,
+        )?;
+    }
+    Ok(true)
+}
+
+fn text_of(v: Option<&Json>) -> &str {
+    match v {
+        Some(Json::String(s)) => s,
+        _ => "",
+    }
+}
+
+/// A waiting message whose sender's device is gone.
+struct Gone {
+    seq: i64,
+    msg_id: String,
+    from: Instance,
+    delivery: Json,
+}
+
+fn gone_rows(tx: &dyn Tx, group_id: &str) -> Result<Vec<Gone>, StorageError> {
+    let known = store::admissions::load(tx, group_id)?;
+    let mut gone = Vec::new();
+    for row in inbox::pending(tx, Some(group_id), None, None, 0)? {
+        let Some(delivery) = row.delivery else {
+            continue;
+        };
+        let text = |k: &str| {
+            let of = delivery.get("sender").and_then(|s| s.get(k));
+            text_of(of).to_owned()
+        };
+        let from = Instance {
+            identity: text("identity"),
+            instance_id: text("instance_id"),
+            mailbox_id: row.sender,
+        };
+        if known.in_group(&from) {
+            continue;
+        }
+        let id = held::gone_hold_id(group_id, &from.mailbox_id, &row.msg_id);
+        if table::held_status(tx, &id)?.as_deref() == Some("approved") {
+            continue;
+        }
+        gone.push(Gone {
+            seq: row.seq,
+            msg_id: row.msg_id,
+            from,
+            delivery,
+        });
+    }
+    Ok(gone)
 }
 
 #[cfg(test)]

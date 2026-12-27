@@ -192,7 +192,7 @@ fn text(value: &str) -> Json {
 /// A held item's event data, its keys in the Python's order: metadata
 /// only, the human reads the content with the human token (`_held_event`).
 fn held_event(item: &Held) -> Json {
-    object(vec![
+    let mut data = vec![
         ("hold_id", text(&item.hold_id)),
         ("direction", text(&item.direction)),
         ("sender", text(&item.sender)),
@@ -200,7 +200,11 @@ fn held_event(item: &Held) -> Json {
         ("size", Json::Number(item.size.into())),
         ("expires_at", Json::Number(item.expires_at.into())),
         ("message_kind", text(&item.kind)),
-    ])
+    ];
+    if is_gone(&item.hold_id) {
+        data.push(("reason", text(DEVICE_GONE)));
+    }
+    object(data)
 }
 
 /// The body of [`drop_hold`], inside its transaction.
@@ -639,6 +643,28 @@ pub fn hold_id(group_id: &str, direction: &str, msg_id: &str) -> String {
     b64(&Sha256::digest(canonical(&key))[..16])
 }
 
+/// What the id of a hold for a device that is gone starts with. No other
+/// hold's id has a dot in it, so neither kind is ever taken for the other.
+const GONE: &str = "gone.";
+
+/// The `reason` of such a hold, in its events and in the listings.
+const DEVICE_GONE: &str = "device_gone";
+
+/// The id of the hold for message `msg_id` from the instance at `mailbox`,
+/// which is gone (SPEC §10.4). The mailbox is in it, so another sender's
+/// message with the same id has a hold of its own.
+#[must_use]
+pub fn gone_hold_id(group_id: &str, mailbox: &str, msg_id: &str) -> String {
+    let key = Json::Array(vec![text(group_id), text(mailbox), text(msg_id)]);
+    format!("{GONE}{}", b64(&Sha256::digest(canonical(&key))[..16]))
+}
+
+/// Whether `hold_id` is that of a message whose sender's device is gone.
+#[must_use]
+pub fn is_gone(hold_id: &str) -> bool {
+    hold_id.starts_with(GONE)
+}
+
 /// The item the drop path reads, from a full row.
 pub(crate) fn held_of(row: &HeldRow) -> Held {
     Held {
@@ -696,10 +722,39 @@ crate::redact::redacting_debug!(ToHold<'a> {
 ///
 /// The store's failure, or such a row.
 pub fn hold<H: HeldRoutes + ?Sized>(host: &H, m: &ToHold<'_>) -> Result<Vec<Json>, Failure> {
+    hold_as(host, hold_id(m.group_id, m.direction, m.msg_id), m)
+}
+
+/// As [`hold`], for a message that waited until the device at `mailbox` was
+/// gone. It is held on its own, not as an update of its task: the policy
+/// decided about the task when the message arrived, and releasing it says
+/// nothing about the others.
+///
+/// # Errors
+///
+/// As [`hold`].
+pub fn hold_gone<H: HeldRoutes + ?Sized>(
+    host: &H,
+    mailbox: &str,
+    m: &ToHold<'_>,
+) -> Result<Vec<Json>, Failure> {
+    hold_as(host, gone_hold_id(m.group_id, mailbox, m.msg_id), m)
+}
+
+fn hold_as<H: HeldRoutes + ?Sized>(
+    host: &H,
+    hold_id: String,
+    m: &ToHold<'_>,
+) -> Result<Vec<Json>, Failure> {
     let now = host.now();
     let inner = Value::from(m.inner);
     let item = HeldRow {
-        hold_id: hold_id(m.group_id, m.direction, m.msg_id),
+        task_id: inner
+            .as_object()
+            .and_then(task_of)
+            .filter(|_| !is_gone(&hold_id))
+            .map(str::to_owned),
+        hold_id,
         group_id: m.group_id.to_owned(),
         direction: m.direction.to_owned(),
         sender: m.sender.to_owned(),
@@ -710,7 +765,6 @@ pub fn hold<H: HeldRoutes + ?Sized>(host: &H, m: &ToHold<'_>) -> Result<Vec<Json
             .get("kind")
             .map_or_else(|| "None".to_owned(), python_str),
         size: m.size,
-        task_id: inner.as_object().and_then(task_of).map(str::to_owned),
         inbox_seq: m.inbox_seq,
         payload: m.payload.cloned(),
         created_at: now,
@@ -762,7 +816,7 @@ fn python_str(value: &Value) -> String {
 /// A held row as the human's listings show it, in the Python's key order:
 /// without its content, where it waits, or its status.
 fn listed(row: &HeldRow) -> Vec<(String, Json)> {
-    let members: Vec<(&str, Json)> = vec![
+    let mut members: Vec<(&str, Json)> = vec![
         ("hold_id", row.hold_id.as_str().into()),
         ("group_id", row.group_id.as_str().into()),
         ("direction", row.direction.as_str().into()),
@@ -778,6 +832,9 @@ fn listed(row: &HeldRow) -> Vec<(String, Json)> {
         ("created_at", row.created_at.into()),
         ("expires_at", row.expires_at.into()),
     ];
+    if is_gone(&row.hold_id) {
+        members.push(("reason", DEVICE_GONE.into()));
+    }
     debug_assert!(members.iter().all(|(k, _)| !HELD_PRIVATE.contains(k)));
     members
         .into_iter()

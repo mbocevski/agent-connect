@@ -265,6 +265,10 @@ impl Host for Fake<'_> {
         Ok(())
     }
 
+    fn hold_if_gone(&self, _: &str, _: &Row) -> Result<bool, Failure> {
+        Ok(false) // no recorded group has a sender that is gone
+    }
+
     fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
         let body = pyjson::dumps(body);
         self.call(format!("put_card:{group}:{identity}:{body}"))

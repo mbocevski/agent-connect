@@ -348,7 +348,8 @@ pub fn held_load(
         "SELECT COUNT(*), COALESCE(SUM(instance = ?), 0), COALESCE(SUM(sender = ?), 0), \
          COALESCE(SUM(size), 0), COUNT(DISTINCT sender), \
          COALESCE(SUM(CASE WHEN sender = ? THEN size ELSE 0 END), 0) FROM held \
-         WHERE group_id = ? AND direction = ? AND status = 'pending'",
+         WHERE group_id = ? AND direction = ? AND status = 'pending' \
+         AND hold_id NOT LIKE 'gone.%'",
         &[
             t(instance),
             t(identity),
@@ -367,6 +368,30 @@ pub fn held_load(
         senders: int(&r[4], "held load")?,
         identity_bytes: int(&r[5], "held load")?,
     })
+}
+
+/// How many messages of devices that are gone wait for the human in
+/// `group_id`: all of them, `identity`'s, and the bytes of all. They have
+/// limits of their own ([`held_load`] doesn't count them), so they take no
+/// place from other senders' messages.
+///
+/// # Errors
+///
+/// As [`held`].
+pub fn gone_load(
+    tx: &dyn Tx,
+    group_id: &str,
+    identity: &str,
+) -> Result<(i64, i64, i64), StorageError> {
+    let rows = tx.query(
+        "SELECT COUNT(*), COALESCE(SUM(sender = ?), 0), COALESCE(SUM(size), 0) FROM held \
+         WHERE group_id = ? AND status = 'pending' AND hold_id LIKE 'gone.%'",
+        &[t(identity), t(group_id)],
+    )?;
+    // An aggregate always has its one row.
+    let r = rows.first().ok_or_else(|| bad("held load"))?;
+    let at = |i: usize| int(&r[i], "held load");
+    Ok((at(0)?, at(1)?, at(2)?))
 }
 
 #[cfg(test)]

@@ -118,6 +118,12 @@ impl Admissions {
         }
     }
 
+    /// Whether `instance` is in the group.
+    #[must_use]
+    pub fn in_group(&self, instance: &Instance) -> bool {
+        self.present(instance).is_some()
+    }
+
     /// Who added `instance`, which is in the group, if this instance saw it.
     #[must_use]
     pub fn added_by(&self, instance: &Instance) -> Option<&Instance> {

@@ -17,6 +17,18 @@ use crate::policy::verification_holds;
 use crate::pyjson::{Json, truthy};
 use crate::store::GroupRow;
 
+/// Whether `group` asks for its members to be verified before its messages
+/// reach the agent. `core_required` is as in [`gated`].
+pub fn requires_verified(g: &GroupRow, core_required: impl FnOnce() -> Option<bool>) -> bool {
+    if g.status == "active" {
+        core_required().unwrap_or(true)
+    } else {
+        g.policy
+            .get("require_verified")
+            .is_some_and(|v| truthy(&Json::from(v)))
+    }
+}
+
 /// Whether `group`'s deliveries wait (`_gated`).
 ///
 /// - `core_required` is the core's policy's `require_verified` for the
@@ -43,12 +55,6 @@ pub fn gated<E>(
     if hidden_from_agent && !visible_to_restricted {
         return Ok(true);
     }
-    let required = if g.status == "active" {
-        core_required().unwrap_or(true)
-    } else {
-        g.policy
-            .get("require_verified")
-            .is_some_and(|v| truthy(&Json::from(v)))
-    };
+    let required = requires_verified(g, core_required);
     Ok(verification_holds(required, &trust_state()?))
 }

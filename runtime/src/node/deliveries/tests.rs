@@ -19,6 +19,8 @@ use crate::store::{inbox, tasks, trust};
 use super::super::Node;
 use super::*;
 
+mod gone;
+
 type Native = Node<NativeTransport, ManualTimer>;
 
 const PEER: &str = "ac:v0:peer";

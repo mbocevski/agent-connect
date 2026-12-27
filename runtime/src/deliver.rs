@@ -321,6 +321,17 @@ pub trait Host: Sync {
     /// The store's failure.
     fn unavailable(&self, group: &str) -> Result<Option<Vec<String>>, Failure>;
 
+    /// Hold `row` for the human, with every other message of the group that
+    /// waits for the agent and whose sender's device is gone, in a group that
+    /// asks for verified members (SPEC §10.4). Whether `row` was one of them:
+    /// nobody can compare codes with such a device any more, and it would
+    /// block what is behind it. One that the human released is none.
+    ///
+    /// # Errors
+    ///
+    /// The store's failure.
+    fn hold_if_gone(&self, group: &str, row: &Row) -> Result<bool, Failure>;
+
     /// Whether the group's deliveries wait (`_gated`, SPEC §10.4).
     ///
     /// # Errors
@@ -1156,6 +1167,11 @@ async fn batch(
         }
         let stored = Stored::read(stored)?;
         if drop_if_ending(host, &row, &stored)? {
+            continue;
+        }
+        if host.hold_if_gone(group, &row)? {
+            // Fewer are pending now: what the relay waits for may go.
+            release(host, group).await?;
             continue;
         }
         let delivery = framed(host, &stored, &row.sender, adapter)?;

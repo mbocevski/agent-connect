@@ -406,6 +406,18 @@ impl<T: Transport + 'static, M: Timer + 'static> deliver::Host for Host<T, M> {
         })
     }
 
+    fn hold_if_gone(&self, group: &str, row: &Row) -> Result<bool, Failure> {
+        let Some(known) = self.tx(|tx| groups::get(tx, group))? else {
+            return Ok(false);
+        };
+        // The core is read outside the transaction, as `gated` reads it.
+        if !crate::gated::requires_verified(&known, || self.core_required(group)) {
+            return Ok(false);
+        }
+        self.node()?
+            .transact(None, |t| super::holds::hold_gone(t, group, row.seq))
+    }
+
     fn put_card(&self, group: &str, identity: &str, body: &Json) -> Result<(), Failure> {
         self.tx(|tx| membership::put_card(tx, group, identity, body))
     }
