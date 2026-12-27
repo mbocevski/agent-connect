@@ -8,7 +8,7 @@ use super::*;
 use crate::commit::BENIGN;
 use crate::groups::renewal::{OVERDUE_SECS, RENEW_AFTER_SECS, Renewal, SPREAD_SECS, key};
 use crate::node::mismatch_leave::tests::World;
-use crate::node::outbox::tests::{next, query, say, step, write};
+use crate::node::outbox::tests::{next, query, queue as queue_message, say, step, write};
 use crate::node::renewal;
 use crate::platform::SqlValue;
 use crate::receive::Dispatching as _;
@@ -483,6 +483,78 @@ async fn an_update_before_a_message_is_built_again_at_once() {
     let (ran, sent) = run(&mut w, seq, 1).await;
     assert_eq!((ran, sent.len()), (Ok(Ran::Done), 2));
     assert_eq!(stored(&w), before);
+}
+
+/// A renewal queued before an upgrade doesn't say which key it is for, and is made.
+#[tokio::test]
+async fn a_renewal_of_no_named_key_is_made() {
+    let mut w = admin().await;
+    let row = r#"{"intent": {"type": "update"}, "renewal": true}"#;
+    queue(&w, &w.id, "commit", row);
+    let seq = started(&w).unwrap();
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+}
+
+/// A message is sent as the renewal starts, and an update is due before it too:
+/// the key is renewed once, whichever comes first, also if the timer looks at the
+/// new key before the renewal's row is run. Nobody is told of that row, and the
+/// next renewal is due as after any update.
+#[tokio::test]
+async fn a_message_and_the_renewal_make_one_update() {
+    for (message_first, looks) in [(true, false), (true, true), (false, false)] {
+        let what = format!("message first: {message_first}, looks: {looks}");
+        let mut w = admin().await;
+        let day = w.node.now_secs() - 2 * 86_400;
+        write(
+            &w.node,
+            &format!("UPDATE groups SET last_own_commit_at = {day}"),
+        );
+        due(&w);
+        if message_first {
+            queue_message(&w.node, &w.id);
+        }
+        check(&w);
+        let renewal = started(&w).expect("it is due");
+        if !message_first {
+            queue_message(&w.node, &w.id);
+        }
+        let old = stored(&w).leaf;
+        let mut kinds = Vec::new();
+        while !query(&w.node, "SELECT 1 FROM outbox WHERE state = 'queued'").is_empty() {
+            let turn = step(&w.node);
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    () = &mut turn => break,
+                    frame = next(&mut w.peer) => {
+                        kinds.push(frame["env"]["kind"].as_str().unwrap().to_owned());
+                        say(&w.peer, &accepted(&frame));
+                    }
+                }
+            }
+            if looks {
+                check(&w);
+            }
+        }
+        assert_eq!(kinds, ["commit", "application"], "{what}");
+        let rows = query(
+            &w.node,
+            &format!("SELECT state FROM outbox WHERE seq = {renewal}"),
+        );
+        assert!(
+            !rows.contains(&vec![SqlValue::Text("queued".into())]),
+            "{what}"
+        );
+        let told = "SELECT type FROM events WHERE type IN ('commit_failed', 'change_landed')";
+        assert_eq!(query(&w.node, told), Vec::<Vec<SqlValue>>::new(), "{what}");
+        check(&w);
+        let (now, new) = (w.node.now_secs(), stored(&w));
+        assert_ne!(new.leaf, old, "{what}");
+        let range = now + RENEW_AFTER_SECS.0..=now + RENEW_AFTER_SECS.1;
+        assert!(range.contains(&new.due()), "{what}: {new:?}");
+        assert_eq!(started(&w), None, "{what}");
+    }
 }
 
 /// The relay refuses an update: nobody is told, nor when it lands after all.

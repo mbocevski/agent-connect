@@ -271,7 +271,7 @@ pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
     if step.start {
         let row = Json::Object(vec![
             ("intent".into(), json_object! {"type": "update"}),
-            (RENEWAL.into(), Json::Bool(true)),
+            (RENEWAL.into(), Json::String(step.renewal.leaf)),
         ]);
         let host = GroupsHost::new(t);
         host.enqueue_commit(group_id, &row)
@@ -282,7 +282,9 @@ pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
 
 /// Whether an update of [`check`]'s that is queued isn't to be built now
 /// ([`Renewal::holds`]); nor is one of an owner's instance before the relay's
-/// queue is read, since a vote may be in there.
+/// queue is read, since a vote may be in there, nor one of the key `renews` once
+/// another commit, such as the one before a message, has renewed that. A row
+/// from before an upgrade doesn't say which key it is for.
 ///
 /// # Errors
 ///
@@ -290,6 +292,7 @@ pub(super) fn check<T: Transport + 'static, M: Timer + 'static>(
 pub(super) fn held<T: Transport + 'static, M: Timer + 'static>(
     t: &InTx<'_, T, M>,
     group_id: &str,
+    renews: Option<&str>,
 ) -> Result<bool, Failure> {
     let stored = t.stored(|tx| load(tx, group_id))?;
     let ages = t.stored(|tx| Ages::load(tx, group_id, stored.as_ref(), t.now_secs()))?;
@@ -301,6 +304,9 @@ pub(super) fn held<T: Transport + 'static, M: Timer + 'static>(
     let Some(mut view) = view else {
         return Ok(true); // left or removed: there is nothing to build on
     };
+    if renews.is_some_and(|key| key != view.leaf) {
+        return Ok(true);
+    }
     voted(t, group_id, &mut view)?;
     let unread = view.presence.is_some() && !t.node.link_drained();
     Ok(unread || stored.holds(&view, &|time, at| ages.of(time, at)))

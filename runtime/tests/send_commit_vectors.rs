@@ -176,7 +176,7 @@ impl CommitHost for Host<'_> {
         Ok(false)
     }
 
-    fn renewal_held(&self, _: &str) -> Result<bool, Stop> {
+    fn renewal_held(&self, _: &str, _: Option<&str>) -> Result<bool, Stop> {
         unreachable!()
     }
 
