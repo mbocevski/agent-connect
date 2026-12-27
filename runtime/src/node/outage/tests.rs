@@ -1104,7 +1104,7 @@ fn a_message_outlasts_each_damaged_page_of_the_runtime(pages: Pages, enough: usi
         (pages, enough),
     )
 }
-shared_out!(a_message_outlasts_each_damaged_page_of_the_runtime: a b c d e f; one_is_needed);
+shared_out!(a_message_outlasts_each_damaged_page_of_the_runtime: a b c d e f g h i j k l; one_is_needed);
 
 fn a_commit_outlasts_each_damaged_page_of_the_runtime(pages: Pages, enough: usize) -> usize {
     outlasts_damaged_pages(

@@ -4219,8 +4219,36 @@ mod tests {
     /// Rounds of a rollback that leave SQLCipher's wrong page 1 (see
     /// [`drop_cached_pages`]) most likely: about one in 5,000 does. The
     /// bytes come from OpenSSL's generator, which no test seeds: with the
-    /// fix every run passes, and without it few do.
-    const ROLLBACKS: u32 = 20_000;
+    /// fix every run passes, and without it few do. Each of the four parts of
+    /// a test ([`in_parts`]) makes this many.
+    const ROLLBACKS: u32 = 5_000;
+
+    /// `$test` in four parts, so that none takes long.
+    macro_rules! in_parts {
+        ($test:ident) => {
+            mod $test {
+                #[test]
+                fn a() {
+                    super::$test();
+                }
+
+                #[test]
+                fn b() {
+                    super::$test();
+                }
+
+                #[test]
+                fn c() {
+                    super::$test();
+                }
+
+                #[test]
+                fn d() {
+                    super::$test();
+                }
+            }
+        };
+    }
 
     /// `store` with quick rollbacks, and the tables it lists.
     fn quick(store: SqliteStore) -> (SqliteStore, Vec<String>) {
@@ -4235,7 +4263,6 @@ mod tests {
 
     /// Regression: after a rollback the list of tables could fail as "database
     /// disk image is malformed", and a group's erase with it.
-    #[test]
     fn a_rollback_leaves_the_schema_readable() {
         use sealed::Backend as _;
         let dir = tempfile::tempdir().unwrap();
@@ -4253,10 +4280,10 @@ mod tests {
             );
         }
     }
+    in_parts!(a_rollback_leaves_the_schema_readable);
 
     /// The same for a rollback inside a transaction that then commits: page 1
     /// is in use until that ends.
-    #[test]
     fn an_inner_rollback_leaves_the_schema_readable() {
         use sealed::Backend as _;
         let dir = tempfile::tempdir().unwrap();
@@ -4275,12 +4302,12 @@ mod tests {
             );
         }
     }
+    in_parts!(an_inner_rollback_leaves_the_schema_readable);
 
     /// The same when `SQLite` rolls the whole transaction back by itself, as it
     /// may on a full disk: the savepoint is gone then. In the browser's
     /// mode, which holds the file alone: natively the lock goes with the
     /// transaction, and page 1 is read again.
-    #[test]
     fn a_rollback_of_sqlites_own_leaves_the_schema_readable() {
         use sealed::Backend as _;
         let dir = tempfile::tempdir().unwrap();
@@ -4303,11 +4330,11 @@ mod tests {
             );
         }
     }
+    in_parts!(a_rollback_of_sqlites_own_leaves_the_schema_readable);
 
     /// A refused step and then a group's erase and a record in
     /// one transaction: the erase must not read the schema, which is wrong
     /// until the transaction ends.
-    #[test]
     fn an_erase_after_an_inner_rollback_leaves_the_schema_readable() {
         use sealed::Backend as _;
         let dir = tempfile::tempdir().unwrap();
@@ -4330,10 +4357,10 @@ mod tests {
         let kept = store.get_record(b"kept").unwrap().unwrap();
         assert_eq!(kept, (ROLLBACKS - 1).to_be_bytes());
     }
+    in_parts!(an_erase_after_an_inner_rollback_leaves_the_schema_readable);
 
     /// The same while a statement is still being read, which holds page 1
     /// after the rollback: the pages go at the next transaction's end.
-    #[test]
     fn a_rollback_under_an_open_statement_leaves_the_schema_readable() {
         use sealed::Backend as _;
         let dir = tempfile::tempdir().unwrap();
@@ -4361,6 +4388,7 @@ mod tests {
             );
         }
     }
+    in_parts!(a_rollback_under_an_open_statement_leaves_the_schema_readable);
 
     /// Whether what `store` commits now is there for a fresh open.
     fn keeps_what_it_commits(store: SqliteStore, path: &Path) {

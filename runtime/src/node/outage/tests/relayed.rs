@@ -1798,15 +1798,32 @@ fn a_new_message_waits_for_an_unfinished_step() {
 /// has an unfinished step: nothing the relay sends is handled or acked before
 /// that step, whatever it is, whether the relay still has a copy of its message
 /// or not.
-#[test]
-fn nothing_passes_a_step_that_cant_be_read() {
-    for step in ["message", "commit", "own commit", "welcome"] {
-        for next in ["message", "commit"] {
-            for (copy, heals) in [(false, true), (false, false), (true, true), (true, false)] {
-                unread_step(step, next, copy, heals);
-            }
+fn nothing_passes_a_step_that_cant_be_read(step: &str) {
+    for next in ["message", "commit"] {
+        for (copy, heals) in [(false, true), (false, false), (true, true), (true, false)] {
+            unread_step(step, next, copy, heals);
         }
     }
+}
+
+#[test]
+fn nothing_passes_a_message_that_cant_be_read() {
+    nothing_passes_a_step_that_cant_be_read("message");
+}
+
+#[test]
+fn nothing_passes_a_commit_that_cant_be_read() {
+    nothing_passes_a_step_that_cant_be_read("commit");
+}
+
+#[test]
+fn nothing_passes_an_own_commit_that_cant_be_read() {
+    nothing_passes_a_step_that_cant_be_read("own commit");
+}
+
+#[test]
+fn nothing_passes_a_welcome_that_cant_be_read() {
+    nothing_passes_a_step_that_cant_be_read("welcome");
 }
 
 fn unread_step(step: &str, next: &str, copy: bool, heals: bool) {
@@ -2371,51 +2388,58 @@ fn what_follows_a_join_the_replay_finishes_comes_again() {
 /// One read fails while a rejoin's Welcome is handled, whichever it is, and an
 /// earlier message of its group waits: the Welcome passes nothing, also under
 /// the name of another group.
-#[test]
-fn a_welcome_passes_nothing_when_one_read_fails() {
-    for lie in [false, true] {
-        let mut after = 0;
-        loop {
-            let what = format!("wrong name: {lie}, after {after} reads");
-            let mut r = Relayed::new();
-            let named = r.w.another_group();
-            let mut group = r.w.another_group();
-            r.falls_out_of_sync(&group);
-            let old = r.w.message_in(&mut group, "m-1");
-            let sent = ids(&[&old]);
-            // Not sent: the Welcome comes right after the message.
-            drop(r.removal(&mut group, "c-0"));
-            let mut welcome = r.joins(&mut group, "w-1", true);
-            if lie {
-                welcome["env"]["group_id"] = json!(b64(named.group_id()));
-            }
-            r.fails = Fails::Runtime;
-            r.send(old);
-            r.deliver();
-            r.fails = Fails::Nothing;
-            r.send(welcome);
-            r.one_read = Some(after);
-            let before = r.w.node.outages();
-            r.deliver();
-            let failed = r.w.node.outages() > before;
-            r.settle(400, &what);
-            r.has_all(&group, &sent, &what);
-            assert_eq!(r.told("application_gap"), 0, "{what}");
-            if !failed {
-                break;
-            }
-            after += 1;
+fn a_welcome_passes_nothing_when_one_read_fails(lie: bool) {
+    let mut after = 0;
+    loop {
+        let what = format!("wrong name: {lie}, after {after} reads");
+        let mut r = Relayed::new();
+        let named = r.w.another_group();
+        let mut group = r.w.another_group();
+        r.falls_out_of_sync(&group);
+        let old = r.w.message_in(&mut group, "m-1");
+        let sent = ids(&[&old]);
+        // Not sent: the Welcome comes right after the message.
+        drop(r.removal(&mut group, "c-0"));
+        let mut welcome = r.joins(&mut group, "w-1", true);
+        if lie {
+            welcome["env"]["group_id"] = json!(b64(named.group_id()));
         }
-        assert!(after > 5, "only {after} reads");
+        r.fails = Fails::Runtime;
+        r.send(old);
+        r.deliver();
+        r.fails = Fails::Nothing;
+        r.send(welcome);
+        r.one_read = Some(after);
+        let before = r.w.node.outages();
+        r.deliver();
+        let failed = r.w.node.outages() > before;
+        r.settle(400, &what);
+        r.has_all(&group, &sent, &what);
+        assert_eq!(r.told("application_gap"), 0, "{what}");
+        if !failed {
+            break;
+        }
+        after += 1;
     }
+    assert!(after > 5, "only {after} reads");
+}
+
+#[test]
+fn a_welcome_passes_nothing_when_one_read_fails_under_its_own_name() {
+    a_welcome_passes_nothing_when_one_read_fails(false);
+}
+
+#[test]
+fn a_welcome_passes_nothing_when_one_read_fails_under_a_wrong_name() {
+    a_welcome_passes_nothing_when_one_read_fails(true);
 }
 
 /// Copies wait for a group's failing rows when nobody can tell whether a commit
 /// was saved: any one made for another group's message or commit, or for the
 /// waiting message itself. The node ends and is opened again: every message is
 /// recorded once and in order, and none was acked that isn't recorded.
-fn an_unknown_commit_loses_nothing(whose: &str) {
-    for (core, saved) in [(true, true), (true, false), (false, true), (false, false)] {
+fn an_unknown_commit_loses_nothing(whose: &str, core: bool) {
+    for saved in [true, false] {
         let mut after = 0;
         while ends_while_copies_wait(whose, Unknown { core, saved, after }) {
             after += 1;
@@ -2425,18 +2449,33 @@ fn an_unknown_commit_loses_nothing(whose: &str) {
 }
 
 #[test]
-fn an_unknown_commit_of_another_groups_message_loses_nothing() {
-    an_unknown_commit_loses_nothing("o-1");
+fn an_unknown_commit_of_another_groups_message_loses_nothing_in_the_core() {
+    an_unknown_commit_loses_nothing("o-1", true);
 }
 
 #[test]
-fn an_unknown_commit_of_another_groups_commit_loses_nothing() {
-    an_unknown_commit_loses_nothing("o-2");
+fn an_unknown_commit_of_another_groups_message_loses_nothing_in_the_runtime() {
+    an_unknown_commit_loses_nothing("o-1", false);
 }
 
 #[test]
-fn an_unknown_commit_of_the_waiting_message_loses_nothing() {
-    an_unknown_commit_loses_nothing("m-1");
+fn an_unknown_commit_of_another_groups_commit_loses_nothing_in_the_core() {
+    an_unknown_commit_loses_nothing("o-2", true);
+}
+
+#[test]
+fn an_unknown_commit_of_another_groups_commit_loses_nothing_in_the_runtime() {
+    an_unknown_commit_loses_nothing("o-2", false);
+}
+
+#[test]
+fn an_unknown_commit_of_the_waiting_message_loses_nothing_in_the_core() {
+    an_unknown_commit_loses_nothing("m-1", true);
+}
+
+#[test]
+fn an_unknown_commit_of_the_waiting_message_loses_nothing_in_the_runtime() {
+    an_unknown_commit_loses_nothing("m-1", false);
 }
 
 /// Whether the node made the commit `unknown` for the message `whose`, and so
