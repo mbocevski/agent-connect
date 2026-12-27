@@ -494,9 +494,9 @@ fn a_message_under_a_wrong_sender_is_acked_only_once_its_warning_is_kept() {
     assert_eq!((w.node.acks_sent(), events.len()), (1, 1));
 }
 
-/// A refused message whose step the core's store can't undo leaves a
-/// transaction open. While that can't be ended, the next message waits,
-/// uncounted; then it is handled.
+/// A message to be refused whose step the core's store can't undo leaves a
+/// transaction open. While that can't be ended, the message and the next one
+/// wait, uncounted; then the first is refused and the next is handled.
 #[test]
 fn a_transaction_that_cant_be_undone_loses_nothing() {
     let mut w = world();
@@ -506,18 +506,22 @@ fn a_transaction_that_cant_be_undone_loses_nothing() {
     *raw.last_mut().unwrap() ^= 1;
     bad["env"]["ct"] = json!(b64(&raw));
     let good = w.message("m-good");
-    let key = Frames::key(&*w.node, &good).unwrap();
+    let keys = [&bad, &good].map(|frame| Frames::key(&*w.node, frame).unwrap());
     let databases = w.node.databases().unwrap();
     databases.core_faults().fail(UNDO, IOERR);
     w.take(&bad);
-    assert_eq!(w.node.acks_sent(), 1, "refused before the store failed");
     for _ in 0..=MAX_ENTRY_ATTEMPTS {
         w.take(&good);
     }
-    assert_eq!(w.node.acks_sent(), 1);
-    assert_eq!(w.node.count(&key).unwrap(), 0, "uncounted");
+    w.later(1000);
+    assert_eq!(w.node.acks_sent(), 0);
+    for key in &keys {
+        assert_eq!(w.node.count(key).unwrap(), 0, "uncounted");
+    }
     assert_eq!((w.state("m-good"), w.told()), (None, 1));
     w.heal();
+    w.later(120);
+    assert_eq!((w.node.acks_sent(), w.state("m-bad")), (1, None), "refused");
     w.take(&good);
     assert_eq!(w.node.acks_sent(), 2);
     assert_eq!(w.state("m-good"), Some(SqlValue::Text("pending".into())));
@@ -1154,3 +1158,152 @@ fn a_replayed_long_message_outlasts_each_damaged_page_of_the_core(
     outlasts_damaged_pages("mls.sqlite3", make, &[false, true], true, (pages, enough))
 }
 shared_out!(a_replayed_long_message_outlasts_each_damaged_page_of_the_core: a b c d e f; one_is_needed by 3);
+
+/// A page of a journalled message is damaged, a transaction can't be undone,
+/// and the database can't be opened again, all at once. What is cached of the
+/// page doesn't pass for the entry, which would be told as lost: it waits,
+/// and is finished once the file is right again.
+#[test]
+fn a_replayed_message_outlasts_a_database_that_cant_be_opened_again() {
+    use std::os::unix::fs::FileExt as _;
+
+    const PAGE: usize = 4096;
+    let mut w = world();
+    let frame = w.long_message("m-1");
+    let points = w.node.failpoints_for_tests();
+    let fails = crate::platform::Action::Error;
+    points.arm("receive.after_core", fails, 100).unwrap();
+    w.take(&frame);
+    // Closed, so that the files are whole. Each case starts from them.
+    let World {
+        dir,
+        clock,
+        timer,
+        node,
+        ann,
+        cat,
+    } = w;
+    drop(node);
+    let files = ["mls.sqlite3", "daemon.sqlite3"].map(|name| {
+        let path = dir.path().join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let (path, bytes) = &files[0];
+    let away = dir.path().join("away.sqlite3");
+    let mut peers = (dir, ann, cat);
+    let mut stuck = 0;
+    for page in 1..bytes.len() / PAGE {
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let right = &bytes[page * PAGE..(page + 1) * PAGE];
+        let put = |bytes: &[u8]| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.write_all_at(bytes, (page * PAGE) as u64).unwrap();
+        };
+        let mut wrong = right.to_vec();
+        wrong[100..164].fill(0x5a);
+        put(&wrong);
+        let opened = open_at(peers.0.path(), Arc::clone(&clock), Arc::clone(&timer));
+        let Ok(node) = opened else {
+            continue; // read at the start: it says so there
+        };
+        let (dir, ann, cat) = peers;
+        let w = World {
+            dir,
+            clock: Arc::clone(&clock),
+            timer: Arc::clone(&timer),
+            node: Arc::new(node),
+            ann,
+            cat,
+        };
+        let replay = || {
+            let mut replay = Box::pin(w.node.replay());
+            let mut context = Context::from_waker(Waker::noop());
+            while replay.as_mut().poll(&mut context).is_pending() {
+                w.timer.advance(Duration::from_secs(20));
+            }
+        };
+        let databases = w.node.databases().unwrap();
+        let faults = databases.core_faults().clone();
+        faults.fail(UNDO, IOERR);
+        std::fs::rename(path, &away).unwrap();
+        let core = databases.client().lock().unwrap();
+        // There is no such entry, so its transaction ends with an undo.
+        let _ = core.journal_consume(None, "none");
+        drop(core);
+        for _ in 0..3 {
+            replay();
+        }
+        let at = format!("page {page}");
+        let lost = "SELECT 1 FROM events WHERE type = 'message_failed'";
+        assert_eq!(w.rows(lost).len(), 0, "{at}: told as lost");
+        stuck += usize::from(faults.broken());
+
+        w.heal();
+        std::fs::rename(&away, path).unwrap();
+        put(right);
+        w.clock.advance(Duration::from_mins(5));
+        replay();
+        take_with(&w, &frame, &|| ());
+        assert!(w.node.acks_sent() > 0, "{at}");
+        handled_once(&w, &at);
+        peers = (w.dir, w.ann, w.cat);
+    }
+    assert!(stuck > 0, "no database stayed broken");
+}
+
+/// The core's step for what comes from the relay fails at each of its points,
+/// and can't be undone, for a moment or as long as the database fails. The step
+/// isn't taken for one that was saved: it is done once, the core and the runtime
+/// agree on the group's epoch, and what comes after it is handled.
+#[test]
+fn a_step_that_cant_be_undone_is_done_again() {
+    let kinds: [fn(&mut World, &str) -> Value; 3] =
+        [World::message, World::proposal, World::commit];
+    let points = [
+        "process.before_mls",
+        "process.after_mls",
+        "process.after_merge",
+        "process.before_commit",
+        "consume.before_commit",
+    ];
+    for (kind, make) in kinds.into_iter().enumerate() {
+        for point in points {
+            if point == "process.after_merge" && kind != 2 {
+                continue;
+            }
+            for undos in [1, 2, 3, usize::MAX] {
+                let at = format!("kind {kind}, {point}, {undos}");
+                let mut w = world();
+                let frame = make(&mut w, "m-1");
+                let databases = w.node.databases().unwrap();
+                let core = databases.client().lock().unwrap();
+                let error = agentconnect_core::failpoint::Action::Error;
+                core.failpoints().arm(point, error, 1).unwrap();
+                drop(core);
+                databases.core_faults().fail_some(UNDO, IOERR, 0, undos);
+                w.take(&frame);
+                w.later(5);
+                w.heal();
+                w.later(120);
+                // The relay's copy, which comes again if it wasn't acked.
+                w.take(&frame);
+                assert!(w.node.acks_sent() > 0, "{at}");
+                handled_once(&w, &at);
+                for id in ["m-2", "m-3"] {
+                    let next = w.message(id);
+                    w.take(&next);
+                    w.later(5);
+                    assert_eq!(w.state(id), Some(SqlValue::Text("pending".into())), "{at}");
+                }
+                let gid = w.ann.group.group_id();
+                let core = databases.client().lock().unwrap();
+                let group = core.load_group(gid).unwrap().unwrap();
+                assert_eq!(group.epoch(), w.ann.group.epoch(), "{at}");
+                assert!(core.journal_pending().unwrap().is_empty(), "{at}");
+            }
+        }
+    }
+}

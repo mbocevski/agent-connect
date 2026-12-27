@@ -171,6 +171,9 @@ pub(crate) mod sealed {
         /// database that can be opened again.
         #[cfg_attr(not(unix), allow(dead_code))]
         pub(crate) checks: bool,
+        /// How many transactions are open, one inside the other. After an undo
+        /// that failed there is none, though the connection still has one.
+        pub(crate) depth: std::cell::Cell<usize>,
     }
 
     /// The OpenMLS storage behind a [`super::Store`], plus `core`'s own
@@ -754,8 +757,6 @@ pub struct SqliteStore {
     /// changes the schema, and a transaction with an inner rollback mustn't
     /// read it.
     group_tables: Vec<String>,
-    /// How many transactions are open, one inside the other.
-    depth: std::cell::Cell<usize>,
     /// An inner one couldn't be rolled back: the outermost won't commit.
     undo_all: std::cell::Cell<bool>,
     /// `total_changes` when the outermost transaction began.
@@ -814,11 +815,28 @@ impl SqliteMls {
         name: &'static str,
         call: impl FnOnce() -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        let out = match self.faults.injected(name) {
-            Some(e) => Err(e),
-            None => call(),
-        };
+        let out = self.end_leftover().and_then(|()| {
+            let injected = self.faults.injected(name);
+            injected.map_or_else(call, Err)
+        });
         self.checked(out)
+    }
+
+    /// Undoes a transaction that is over but couldn't be undone then. Called
+    /// before anything is read or written: what it did would be read as if it
+    /// were saved, and what is written would be undone with it.
+    fn end_leftover(&self) -> rusqlite::Result<()> {
+        if self.depth.get() > 0 || self.conn.is_autocommit() {
+            return Ok(());
+        }
+        if let Some(e) = self.faults.injected(UNDO) {
+            return Err(e);
+        }
+        self.conn.execute_batch("ROLLBACK")?;
+        if self.conn.is_busy() {
+            return Ok(());
+        }
+        drop_cached_pages(&self.conn)
     }
 
     /// Notes a failure, and lets nothing out that may have been read wrong
@@ -833,14 +851,25 @@ impl SqliteMls {
         out
     }
 
-    /// Fails if the connection has broken without a call having said so.
-    /// Nothing is looked at in a transaction, or if it is known.
+    /// Fails if the connection has broken, whether a call has said so or not.
+    /// Nothing is looked at in a transaction.
     #[cfg_attr(not(unix), allow(clippy::unused_self, clippy::unnecessary_wraps))]
     fn check(&self) -> rusqlite::Result<()> {
         #[cfg(unix)]
-        if self.checks && !self.faults.broken() && self.conn.is_autocommit() && !self.conn.is_busy()
-        {
-            crate::reopen::check(&self.conn, &self.faults)?;
+        if self.checks && self.depth.get() == 0 {
+            if self.faults.broken() {
+                // What is cached of a damaged page may be read without an
+                // error, until the database is opened again.
+                self.faults.unusable(None);
+                let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+                let why = "the connection has broken".to_owned();
+                return Err(rusqlite::Error::SqliteFailure(code, Some(why)));
+            }
+            // Also in a transaction that couldn't be undone: nothing else looks
+            // at what is read in that.
+            if !self.conn.is_busy() {
+                crate::reopen::check(&self.conn, &self.faults)?;
+            }
         }
         Ok(())
     }
@@ -1968,9 +1997,9 @@ impl SqliteStore {
                 conn,
                 faults: StoreFaults::default(),
                 checks: false,
+                depth: std::cell::Cell::new(0),
             },
             group_tables,
-            depth: std::cell::Cell::new(0),
             undo_all: std::cell::Cell::new(false),
             rolled_back: std::cell::Cell::new(false),
             changes: std::cell::Cell::new(0),
@@ -1991,7 +2020,7 @@ impl SqliteStore {
         let Some(reopen) = self.reopen.as_ref().filter(|_| self.mls.faults.broken()) else {
             return Ok(false);
         };
-        if self.depth.get() > 0 {
+        if self.mls.depth.get() > 0 {
             return Err(Error::Internal("reopened in a transaction"));
         }
         reopen.replace(&mut self.mls.conn, &self.mls.faults)?;
@@ -2053,25 +2082,27 @@ impl SqliteStore {
         storage(e)
     }
 
-    /// What a read of `core`'s own gave, checked as OpenMLS's are.
-    fn read<T>(&self, out: rusqlite::Result<T>) -> Result<T> {
+    /// A read of `core`'s own, checked as OpenMLS's are.
+    fn read<T>(&self, read: impl FnOnce() -> rusqlite::Result<T>) -> Result<T> {
+        let out = self.mls.end_leftover().and_then(|()| read());
         self.mls.checked(out).map_err(storage)
     }
 
-    /// Rolls back whatever transaction is still open. If even that fails, the
-    /// next [`begin`](sealed::Backend::begin) tries again, and is refused
-    /// until it works.
+    /// A write of `core`'s own.
+    fn write<T>(&self, write: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let out = self.mls.end_leftover().and_then(|()| write(self.conn()));
+        out.map_err(|e| self.failed(e))
+    }
+
+    /// Rolls back whatever transaction is still open. If even that fails,
+    /// whatever uses the store next tries again, and is refused until it works
+    /// ([`SqliteMls::end_leftover`]).
     fn end_transaction(&self) -> Result<()> {
         if self.conn().is_autocommit() {
             return Ok(());
         }
         self.rolled_back.set(true);
-        if let Some(e) = self.mls.faults.injected(UNDO) {
-            return Err(self.failed(e));
-        }
-        self.conn()
-            .execute_batch("ROLLBACK")
-            .map_err(|e| self.failed(e))
+        self.mls.end_leftover().map_err(|e| self.failed(e))
     }
 
     /// Drops the cached pages if anything was rolled back since the last
@@ -2119,7 +2150,7 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn begin(&self) -> Result<()> {
-        if self.depth.get() == 0 {
+        if self.mls.depth.get() == 0 {
             if self.mls.faults.ended() {
                 return Err(Error::OutcomeUnknown);
             }
@@ -2131,12 +2162,12 @@ impl sealed::Backend for SqliteStore {
         self.conn()
             .execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))
             .map_err(|e| self.failed(e))?;
-        self.depth.set(self.depth.get() + 1);
+        self.mls.depth.set(self.mls.depth.get() + 1);
         Ok(())
     }
 
     fn commit(&self) -> Result<()> {
-        if self.depth.get() == 1 && self.undo_all.get() {
+        if self.mls.depth.get() == 1 && self.undo_all.get() {
             return Err(storage("a step in the transaction couldn't be undone"));
         }
         let release = || self.conn().execute_batch(&format!("RELEASE {SAVEPOINT}"));
@@ -2146,7 +2177,7 @@ impl sealed::Backend for SqliteStore {
         // damaged.
         #[cfg(unix)]
         let look_first = changed && !self.rolled_back.get();
-        if self.depth.get() == 1 {
+        if self.mls.depth.get() == 1 {
             #[cfg(unix)]
             if self.reopen.is_some() && look_first {
                 crate::reopen::check(self.conn(), &self.mls.faults).map_err(storage)?;
@@ -2168,23 +2199,23 @@ impl sealed::Backend for SqliteStore {
         } else {
             release().map_err(|e| self.failed(e))?;
         }
-        self.depth.set(self.depth.get().saturating_sub(1));
+        self.mls.depth.set(self.mls.depth.get().saturating_sub(1));
         // Committed, whatever becomes of the cache: a failure here isn't the
         // commit's, and the next transaction's end tries again.
         let _ = self.drop_rolled_back_pages();
         // One that only read says what it read, which may be wrong. One that
         // changed something was looked at above, while it could be undone.
-        if self.depth.get() == 0 && !changed {
+        if self.mls.depth.get() == 0 && !changed {
             self.mls.check().map_err(storage)?;
         }
         Ok(())
     }
 
     fn rollback(&self) -> Result<()> {
-        let Some(outer) = self.depth.get().checked_sub(1) else {
+        let Some(outer) = self.mls.depth.get().checked_sub(1) else {
             return Err(Error::Internal("rollback without a transaction"));
         };
-        self.depth.set(outer);
+        self.mls.depth.set(outer);
         self.rolled_back.set(true);
         let undone = self
             .mls
@@ -2225,23 +2256,23 @@ impl sealed::Backend for SqliteStore {
     }
 
     fn journal_get(&self, scope: &[u8], key: &str) -> Result<Option<JournalRow>> {
-        let row = self
-            .conn()
-            .query_row(
-                &format!(
-                    "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
-                     WHERE scope = ?1 AND key = ?2"
-                ),
-                (scope, key),
-                journal_row,
-            )
-            .optional();
-        self.read(row)
+        self.read(|| {
+            self.conn()
+                .query_row(
+                    &format!(
+                        "SELECT {JOURNAL_COLUMNS} FROM agentconnect_journal \
+                         WHERE scope = ?1 AND key = ?2"
+                    ),
+                    (scope, key),
+                    journal_row,
+                )
+                .optional()
+        })
     }
 
     fn journal_put(&self, row: &JournalRow) -> Result<()> {
-        self.conn()
-            .execute(
+        self.write(|conn| {
+            conn.execute(
                 &format!(
                     "INSERT OR REPLACE INTO agentconnect_journal ({JOURNAL_COLUMNS}) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
@@ -2256,8 +2287,8 @@ impl sealed::Backend for SqliteStore {
                     &row.context,
                 ),
             )
-            .map(drop)
-            .map_err(|e| self.failed(e))
+        })
+        .map(drop)
     }
 
     fn journal_pending(&self) -> Result<Vec<JournalRow>> {
@@ -2275,38 +2306,38 @@ impl sealed::Backend for SqliteStore {
         };
         // Checked: a damaged page may read as zeros, and an entry that is only
         // read wrong mustn't be taken for a damaged one.
-        self.read(rows())
+        self.read(rows)
     }
 
     fn journal_delete_group(&self, group_id: &[u8]) -> Result<()> {
-        self.conn()
-            .execute(
+        self.write(|conn| {
+            conn.execute(
                 "DELETE FROM agentconnect_journal WHERE group_id = ?1",
                 (group_id,),
             )
-            .map(drop)
-            .map_err(|e| self.failed(e))
+        })
+        .map(drop)
     }
 
     fn journal_purge(&self, before: u64) -> Result<u64> {
-        self.conn()
-            .execute(
+        self.write(|conn| {
+            conn.execute(
                 "DELETE FROM agentconnect_journal WHERE result IS NULL AND at < ?1",
                 (i64::try_from(before).unwrap_or(i64::MAX),),
             )
-            .map(|n| n as u64)
-            .map_err(|e| self.failed(e))
+        })
+        .map(|n| n as u64)
     }
 
     fn delete_group_mls_rows(&self, group_id: &[u8]) -> Result<()> {
         let key = mls_group_key(group_id)?;
         for table in &self.group_tables {
-            self.conn()
-                .execute(
+            self.write(|conn| {
+                conn.execute(
                     &format!("DELETE FROM \"{table}\" WHERE group_id = ?1"),
                     (&key,),
                 )
-                .map_err(|e| self.failed(e))?;
+            })?;
         }
         Ok(())
     }
@@ -2321,22 +2352,19 @@ impl sealed::Backend for SqliteStore {
                 .query_row((key,), |row| row.get(0))
                 .optional()
         };
-        self.read(value())
+        self.read(value)
     }
 
     fn put_record(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
-        match value {
-            Some(v) => self.conn().execute(
+        self.write(|conn| match value {
+            Some(v) => conn.execute(
                 "INSERT INTO agentconnect_records (key, value) VALUES (?1, ?2) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, v),
             ),
-            None => self
-                .conn()
-                .execute("DELETE FROM agentconnect_records WHERE key = ?1", (key,)),
-        }
-        .map(|_| ())
-        .map_err(|e| self.failed(e))
+            None => conn.execute("DELETE FROM agentconnect_records WHERE key = ?1", (key,)),
+        })
+        .map(drop)
     }
 }
 
@@ -4411,6 +4439,77 @@ mod tests {
         keeps_what_it_commits(store, &path);
     }
 
+    /// What a transaction did that couldn't be undone is never read, and a
+    /// write after it isn't lost with it. Until the undo works, both fail as
+    /// the database does.
+    #[test]
+    fn what_couldnt_be_undone_is_neither_read_nor_written_to() {
+        use sealed::Backend as _;
+
+        /// Whether it saw the row that was undone.
+        type Uses = fn(&SqliteStore) -> Result<bool>;
+
+        let row = JournalRow {
+            scope: b"s".to_vec(),
+            key: "undone".into(),
+            group_id: b"g".to_vec(),
+            hash: "h".into(),
+            at: 1,
+            result: Some(b"r".to_vec()),
+            context: None,
+        };
+        let uses: [(&str, Uses); 8] = [
+            ("get_record", |s| Ok(s.get_record(b"undone")?.is_some())),
+            ("journal_get", |s| {
+                Ok(s.journal_get(b"s", "undone")?.is_some())
+            }),
+            ("journal_pending", |s| Ok(!s.journal_pending()?.is_empty())),
+            ("put_record", |s| {
+                s.put_record(b"alone", Some(b"1"))?;
+                s.put_record(b"later", Some(b"v")).map(|()| false)
+            }),
+            ("journal_purge", |s| Ok(s.journal_purge(u64::MAX)? > 0)),
+            ("journal_delete_group", |s| {
+                s.journal_delete_group(b"g").map(|()| false)
+            }),
+            ("delete_group_mls_rows", |s| {
+                s.delete_group_mls_rows(b"g").map(|()| false)
+            }),
+            ("begin", |s| {
+                s.begin()?;
+                let seen = s.get_record(b"undone")?.is_some();
+                s.commit()?;
+                Ok(seen)
+            }),
+        ];
+        for (name, uses) in uses {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db(&dir);
+            let store = SqliteStore::open(&path, &key("rolled-back")).unwrap();
+            store.begin().unwrap();
+            store.put_record(b"undone", Some(b"v")).unwrap();
+            store.journal_put(&row).unwrap();
+            store
+                .faults()
+                .unwrap()
+                .fail(UNDO, rusqlite::ffi::SQLITE_IOERR);
+            store.rollback().unwrap_err();
+            for _ in 0..3 {
+                let refused = uses(&store).unwrap_err();
+                assert!(matches!(refused, Error::Storage(_)), "{name}: {refused:?}");
+            }
+            assert!(!store.conn().is_autocommit(), "{name}: still open");
+            store.faults().unwrap().heal();
+            assert_eq!(uses(&store), Ok(false), "{name}");
+            let alone = store.get_record(b"alone").unwrap();
+            assert_eq!(alone.is_some(), name == "put_record");
+            assert_eq!(store.journal_pending().unwrap().len(), 0, "{name}");
+            keeps_what_it_commits(store, &path);
+            let store = SqliteStore::open(&path, &key("rolled-back")).unwrap();
+            assert_eq!(store.get_record(b"alone").unwrap(), alone, "{name}");
+        }
+    }
+
     /// A transaction someone left open is undone before the next begins.
     #[test]
     fn a_transaction_left_open_is_undone_first() {
@@ -4418,8 +4517,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db(&dir);
         let store = SqliteStore::open(&path, &key("rolled-back")).unwrap();
-        store.conn().execute_batch("BEGIN").unwrap();
-        store.put_record(b"undone", Some(b"v")).unwrap();
+        let open = "BEGIN; INSERT INTO agentconnect_records (key, value) \
+                    VALUES (CAST('undone' AS BLOB), x'76')";
+        store.conn().execute_batch(open).unwrap();
         store.begin().unwrap();
         store.put_record(b"kept", Some(b"v")).unwrap();
         store.commit().unwrap();
