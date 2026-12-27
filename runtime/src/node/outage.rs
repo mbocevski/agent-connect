@@ -1196,7 +1196,7 @@ pub(super) fn rejoin_loss_told(tx: &mut dyn Tx, group_id: &str) -> Result<(), St
 
 /// The `queue_overflow` marker `frame` with only what one is known to say, each
 /// field as far as it is well formed: the relay wrote it, and it may be long.
-fn known_marker(frame: &Value) -> Value {
+pub(super) fn known_marker(frame: &Value) -> Value {
     let lost = text(frame, "lost").filter(|lost| ["application", "handshake"].contains(lost));
     json!({"t": "queue_overflow", "group_id": frame["group_id"],
         "msg_id": known_id(frame.get("msg_id")),

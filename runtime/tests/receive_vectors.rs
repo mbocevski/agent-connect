@@ -514,6 +514,11 @@ impl Dispatching for Frames<'_> {
         self.held()
     }
 
+    /// No join is pending.
+    fn holds_marker(&self, _: &str, _: &Value) -> Result<bool, Failure> {
+        Ok(false)
+    }
+
     fn emit<'b>(
         &'b self,
         _: &'b str,

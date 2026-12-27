@@ -24,7 +24,7 @@ use crate::journal::{self, Bare, Write};
 use crate::limits::DrainBudget;
 use crate::platform::{Storage, Timer, Transport};
 use crate::pyjson::Json;
-use crate::receive::{self, Dispatching};
+use crate::receive::{self, Dispatching, Lookups, text};
 use crate::relay::DRAIN_KEY;
 use crate::settle::{self, Settle};
 use crate::store::{attempts, groups, inbox};
@@ -40,6 +40,8 @@ pub(super) struct InboundState {
     /// from `parked`: only the human names such a group, and anybody's
     /// messages for unknown ones mustn't take its places.
     rejoining: Mutex<crate::welcome::Parked>,
+    /// The notices of lost messages held for either.
+    notices: Mutex<crate::welcome::Notices>,
     /// The journal entry the last replay stopped at.
     pub(super) stopped: Mutex<Option<JournalEntry>>,
     /// What the frame being handled has counted: the worker's counter and
@@ -554,7 +556,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     ///
     /// Before them comes what the group sent since the Welcome's epoch and the
     /// parking had no room for, told as what a relay's full queue dropped is
-    /// ([`receive::dispatch_frame`]).
+    /// ([`receive::dispatch_frame`]), and the relay's own notices of that.
     pub(super) fn release_parked(&self, group_id: &str) {
         let joined = self.group_epoch(group_id).unwrap_or(0);
         let mut released = lock(&self.inbound.parked).release(group_id);
@@ -582,8 +584,77 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let new = new
             .into_iter()
             .map(|env| json!({"t": "deliver", "env": env}));
+        let notices = self.release_notices(group_id, joined);
         self.joined_after_outage(group_id);
-        lock(&self.inbound.followups).extend(missed.chain(new));
+        lock(&self.inbound.followups).extend(missed.chain(notices).chain(new));
+    }
+
+    /// The notices held for `group_id`, joined at epoch `joined`, that may tell
+    /// of a loss since; the others are acked. The relay still takes an
+    /// application message of the epoch before its own, and the notice of one
+    /// also stands for what is lost after it. One of a group that was on record
+    /// tells at least of what the old membership lost.
+    fn release_notices(&self, group_id: &str, joined: u64) -> Vec<Value> {
+        let Some(held) = lock(&self.inbound.notices).release(group_id) else {
+            return Vec::new();
+        };
+        let on_record = held.on_record;
+        let (new, old): (Vec<_>, Vec<_>) = held.notices.into_iter().partition(|notice| {
+            let Some(epoch) = notice.get("epoch").and_then(Value::as_u64) else {
+                return true;
+            };
+            if receive::lost_application(notice) {
+                on_record || epoch.saturating_add(1) >= joined
+            } else {
+                epoch >= joined
+            }
+        });
+        for notice in &old {
+            self.send_ack(text(notice, "msg_id").unwrap_or_default());
+        }
+        new
+    }
+
+    /// Handle the notices held for groups that no join can come for any more,
+    /// as if they came now. One that can't be handled stays held.
+    pub(super) async fn give_up_notices(&self) {
+        let groups = lock(&self.inbound.notices).groups();
+        for group_id in groups {
+            if !matches!(self.marker_waits(&group_id, None), Ok((_, false))) {
+                continue;
+            }
+            let Some(held) = lock(&self.inbound.notices).release(&group_id) else {
+                continue;
+            };
+            for notice in &held.notices {
+                if receive::dispatch_frame(self, notice).await.is_err() {
+                    self.hold_notice(&group_id, held.on_record, notice);
+                    tracing::warn!("held_notice_failed");
+                }
+            }
+        }
+    }
+
+    /// Whether `group_id` is on record, and whether a Welcome may come that joins
+    /// it in the epoch `epoch` or before, `None` for any: a pending join that
+    /// rejoins it, or, if it isn't on record, any.
+    fn marker_waits(&self, group_id: &str, epoch: Option<u64>) -> Result<(bool, bool), Failure> {
+        let on_record = Lookups::group_status(self, group_id)?.is_some();
+        let waits = if on_record {
+            self.rejoins(group_id, epoch.or(Some(u64::MAX)))?
+        } else {
+            self.may_a_join_come()
+        };
+        Ok((on_record, waits))
+    }
+
+    fn hold_notice(&self, group_id: &str, on_record: bool, notice: &Value) {
+        let notice = super::outage::known_marker(notice);
+        if !lock(&self.inbound.notices).hold(group_id, on_record, notice) {
+            // It comes again after the join.
+            self.not_held(group_id);
+            tracing::debug!("notices_full");
+        }
     }
 
     /// Consume the entry `key` in the core's journal, under `group_id` for a
@@ -1100,6 +1171,22 @@ impl<T: Transport + 'static, M: Timer + 'static> Dispatching for Node<T, M> {
         };
         let marked = Node::out_of_sync(self, group_id, reason, None, fields);
         Box::pin(async move { marked })
+    }
+
+    /// Held as `Node::marker_waits` says. One without an id of a message, or
+    /// for a name that is no group's, is none of an honest relay's.
+    fn holds_marker(&self, group_id: &str, frame: &Value) -> Result<bool, Failure> {
+        if receive::known_id(Some(&Value::from(group_id))).is_none()
+            || receive::known_id(frame.get("msg_id")).is_none()
+        {
+            return Ok(false);
+        }
+        let epoch = frame.get("epoch").and_then(Value::as_u64);
+        let (on_record, waits) = self.marker_waits(group_id, epoch)?;
+        if waits {
+            self.hold_notice(group_id, on_record, frame);
+        }
+        Ok(waits)
     }
 
     fn ack<'a>(&'a self, msg_id: &'a str) -> BoxFuture<'a, ()> {

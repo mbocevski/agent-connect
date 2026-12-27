@@ -741,6 +741,16 @@ acks what it held from epochs before the Welcome's, and makes nothing of it.
 memory only. After a restart the relay delivers again what wasn't acked, and
 messages acked before the restart aren't reported as missed.)
 
+The relay queues a `queue_overflow` marker (§8.3) for what it dropped after B's
+Add ahead of the Welcome too. While a join is pending that may join the marker's
+group, B MUST NOT ack it: it MUST apply it after the join if its `epoch` is the
+Welcome's or later, or isn't valid. A marker with `lost: "application"` MUST be
+applied also if its `epoch` is the one before the Welcome's, whose messages the
+relay still accepts. Messages MUST NOT take a marker's place, and B MUST NOT
+take one it had no place for as a loss: it comes again. If B is a member of the
+group, a marker with `lost: "handshake"` also puts the group out of sync at once.
+If no join can come any more, B handles the marker as any other.
+
 A leaf in the Welcome's tree whose lifetime is over MUST NOT make B refuse
 the Welcome (RFC 9420 §7.3 recommends that check, but doesn't require it). An
 instance that never commits keeps the lifetime of the KeyPackage it was added

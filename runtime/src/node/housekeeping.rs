@@ -135,6 +135,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Err(failure) = expire::expire(&Housekeeper(self), now).await {
             tracing::warn!(kind = ?failure.kind, reason = %failure.reason, "housekeeping_failed");
         }
+        self.give_up_notices().await;
     }
 
     /// What follows each (re)connect (`Engine._on_connected`): a
