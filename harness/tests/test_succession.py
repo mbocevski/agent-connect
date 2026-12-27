@@ -185,27 +185,33 @@ async def test_two_admins_replace_a_lost_owner(cluster: Cluster, partition: Cut,
     await o.wait(lambda: held(o, gid)["status"] != "active")
 
 
-async def test_other_commits_keep_votes_and_the_owners_end_them(
-    cluster: Cluster, advance: Advance
-) -> None:
+async def test_other_commits_keep_votes_and_the_owners_end_them(cluster: Cluster) -> None:
     (o, a, b, c), gid = await succession_group(cluster)
     await a.succession_vote(gid, c.me)
     await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
-    # A day later the admins renew their leaves by themselves, up to an hour
-    # after a time that they missed (SPEC 3.1). The owner doesn't while a vote
-    # is open. An admin's commit leaves the round alone.
+    # An admin renews its leaf by itself, up to an hour after a time that it
+    # missed (SPEC 3.1). Its commit leaves the round alone. The day passes for
+    # b only: two that commit at once have to try again, a while later.
     epoch = c.epoch(gid)
-    await advance(UPDATE_AFTER_SECS)
-    await advance_until(advance, 600, lambda: c.epoch(gid) > epoch)
+
+    async def b_alone(seconds: float) -> None:
+        b.advance_alone(seconds)
+
+    await b_alone(UPDATE_AFTER_SECS)
+    await advance_until(b_alone, 600, lambda: c.epoch(gid) > epoch)
     await converged([o, a, b, c], gid)
+    assert c.epoch(gid) == epoch + 1
     assert kept(c, gid) == [(a.me, c.me)]
-    # The owner's commit ends the round: the vote is void. Its message begins
-    # with one (SPEC 3.1).
+    # The owner's commit ends the round: the vote is void. After a day its
+    # message begins with one (SPEC 3.1).
+    o.advance_alone(UPDATE_AFTER_SECS)
     await o.post(gid, text="o renews its leaf")
     await converged([o, a, b, c], gid)
+    assert c.epoch(gid) == epoch + 2
     assert kept(c, gid) == []
-    await b.succession_vote(gid, c.me)
-    await c.wait(lambda: kept(c, gid) == [(b.me, c.me)])
+    # The next round takes votes again: from a, whose clock agrees with c's.
+    await a.succession_vote(gid, c.me)
+    await c.wait(lambda: kept(c, gid) == [(a.me, c.me)])
     await converged([o, a, b, c], gid)
     assert policy(c, gid)["owner"] == o.me
 
