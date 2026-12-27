@@ -4,7 +4,7 @@
 #
 # Refuses unless: PR is open, not draft, targets main (or is the release PR of a
 # release branch, `release/<version>`, see below), has no do-not-merge
-# label, has no merge conflicts, has only GitHub-verified (signed) commits, has
+# label or unresolved review thread, has no merge conflicts, has only GitHub-verified (signed) commits, has
 # a Conventional Commit title, and every check listed in
 # .github/required-checks.txt has passed on the PR. Merged by itself (no merge
 # queue, no train branch) it must also have passed on macOS, which its own run
@@ -96,6 +96,7 @@ fi
 if jq -e '.labels[].name | select(. == "do-not-merge")' <<<"$pr_json" >/dev/null; then
     fail "PR #$pr has the do-not-merge label"
 fi
+"$here/review-threads.sh" "$pr" || fail "see above"
 
 # Whether main has a merge queue decides who keeps it tested against the latest
 # base. Not being able to tell is not an answer: nothing here guesses.

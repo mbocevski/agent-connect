@@ -92,6 +92,11 @@ elif tool == "just":
         sys.exit(99)
 elif args[:2] == ["repo", "view"]:
     print("octo/repo")
+elif args[:2] == ["api", "graphql"] and "reviewThreads(" in " ".join(args):
+    n = [a.split("=", 1)[1] for a in args if a.startswith("pr=")][0]
+    nodes = state[n].get("threads", [])
+    threads = {"nodes": nodes}
+    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}))
 elif args[:2] == ["api", "graphql"] and "mergeQueue(branch" in " ".join(args):
     log("gh api graphql mergeQueue")
     mode = os.environ.get("FAKE_QUEUE", "queue")

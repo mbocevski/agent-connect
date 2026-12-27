@@ -1076,6 +1076,10 @@ cancel_superseded() {
 try_batch() {
     local name why
     pin_batch "$@"
+    # Asked again: code scanning comments only once its check has run.
+    for pr in "$@"; do
+        "$here/review-threads.sh" "$pr" || stop_batch "#$pr is refused"
+    done
     build_train "$@"
     if [[ -z "$built" ]]; then
         # Every PR of it was left out: nothing to test or merge.
@@ -1189,6 +1193,12 @@ case "$queue_status" in
         exit 1
         ;;
 esac
+
+# A thread the ruleset would refuse the merge for, asked of every PR before any
+# of them is rebased, built or pushed.
+for pr in "$@"; do
+    "$here/review-threads.sh" "$pr" || { echo "merge-train: stopped: #$pr is refused; nothing was done" >&2; exit 1; }
+done
 
 if [[ "$batch" == 1 ]]; then
     [[ "$queue_status" == 1 ]] || { echo "merge-train: main has a merge queue, which batches itself; run it without --batch" >&2; exit 2; }

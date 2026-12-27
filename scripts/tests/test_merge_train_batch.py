@@ -162,6 +162,15 @@ elif tool == "just":
     sys.exit(code)
 elif args[:2] == ["repo", "view"]:
     print("octo/repo")
+elif args[:2] == ["api", "graphql"] and "reviewThreads(" in " ".join(args):
+    n = [a.split("=", 1)[1] for a in args if a.startswith("pr=")][0]
+    nodes = state.get("threads", {}).get(n, [])
+    # A thread that opens once the PR has been asked about.
+    if n in state.get("late_threads", {}):
+        state.setdefault("threads", {})[n] = state["late_threads"].pop(n)
+        save()
+    threads = {"nodes": nodes}
+    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}))
 elif args[:2] == ["api", "graphql"]:
     text = " ".join(args)
     if "mergeQueue(branch" in text:
@@ -2098,3 +2107,28 @@ def test_a_pr_with_no_macos_run_merges_in_a_batch_and_not_by_itself(world: World
     result = world.train("--batch", "1", "2")
     assert result.returncode == 0, result.stderr
     assert world.merged() == ["1", "2"]
+
+
+THREAD = {"isResolved": False, "path": "core/src/x.rs", "line": 12, "originalLine": 9}
+
+
+def test_an_unresolved_review_thread_stops_a_batch_before_anything_is_built(world: World) -> None:
+    world.prs(1, 2)
+    world.update(threads={"2": [THREAD]})
+    result = world.train("--batch", "1", "2")
+    assert result.returncode == 1
+    assert "  core/src/x.rs:12" in result.stderr
+    assert "#2 has unresolved review threads" in result.stderr
+    _nothing_happened(world)
+
+
+def test_a_thread_that_opens_during_the_wait_stops_the_batch_before_the_train(
+    world: World,
+) -> None:
+    """Code scanning comments only once its check has run."""
+    world.prs(1)
+    world.update(late_threads={"1": [THREAD]})
+    result = world.train("--batch", "1")
+    assert result.returncode == 1
+    assert "stopped: #1 is refused" in result.stderr
+    _nothing_happened(world)
