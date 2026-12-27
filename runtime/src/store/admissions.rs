@@ -461,3 +461,90 @@ fn mark(tx: &mut dyn Tx, group_id: &str, known: &Admissions) -> Result<(), Stora
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::platform::{MemoryStorage, Storage as _};
+    use crate::store::schema;
+
+    fn of(id: &str) -> Instance {
+        Instance {
+            identity: "ann".into(),
+            instance_id: id.into(),
+            mailbox_id: format!("mb-{id}"),
+        }
+    }
+
+    /// A group `g` with this instance, `me`, and two more, let in by it and by
+    /// nobody known.
+    fn group() -> MemoryStorage {
+        let db = MemoryStorage::new();
+        schema::prepare(&db).unwrap();
+        let origins = [Origin::Before, Origin::By(1), Origin::Unknown];
+        let all = ["me", "a", "b"].iter().zip(origins).zip(1..);
+        let all = all.map(|((id, origin), n)| Admission {
+            id: n,
+            instance: of(id),
+            confirmed: true,
+            origin,
+            in_group: true,
+            since: 1,
+        });
+        let known = Admissions::new(all.collect());
+        db.transaction(|tx| save(tx, "g", &known)).unwrap();
+        assert_eq!(db.transaction(|tx| load(tx, "g")).unwrap(), known);
+        db
+    }
+
+    /// A commit's summary that doesn't name its instances is an error, and
+    /// nobody's mark changes for it: what it did isn't known. One that names
+    /// none added or removed did nothing to them.
+    #[test]
+    fn a_summary_that_names_nobody_changes_nothing() {
+        let db = group();
+        let before = db.transaction(|tx| load(tx, "g")).unwrap();
+        let leaf = |id: &str| json!({"identity": "ann", "instance_id_hex": id, "mailbox_id": format!("mb-{id}")});
+        let told = |summary: Value| {
+            db.transaction(|tx| after_commit(tx, "g", "mb-me", &Json::from(&summary)))
+        };
+        for bad in [
+            json!({"epoch": 2}),
+            json!({"committer": leaf("a")}),
+            json!({"epoch": 2, "committer": leaf("a"), "removed": [{"identity": "ann"}]}),
+        ] {
+            let refused = told(bad.clone());
+            assert!(
+                matches!(refused, Err(StorageError::Corrupt(_))),
+                "{bad}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            told(json!({"epoch": 2, "committer": leaf("a")})).unwrap(),
+            None
+        );
+        assert_eq!(db.transaction(|tx| load(tx, "g")).unwrap(), before);
+    }
+
+    /// Nothing is taken back in a group that this instance isn't in.
+    #[test]
+    fn nothing_is_taken_back_in_a_group_this_instance_left() {
+        let db = group();
+        let take_back =
+            |mailbox: &str| db.transaction(|tx| distrust(tx, "g", mailbox, ("ann", "a")));
+        assert!(!take_back("mb-gone").unwrap());
+        assert!(
+            db.transaction(|tx| load(tx, "g"))
+                .unwrap()
+                .confirmed(&of("a"))
+        );
+        assert!(take_back("mb-me").unwrap());
+        assert!(
+            !db.transaction(|tx| load(tx, "g"))
+                .unwrap()
+                .confirmed(&of("a"))
+        );
+    }
+}

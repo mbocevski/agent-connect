@@ -1506,6 +1506,8 @@ mod tests {
             .tx(|tx| crate::store::admissions::load(tx, &group))
             .unwrap();
         assert!(after.confirmed(&own));
+        run_sql(&node, "DROP TABLE admissions");
+        internal(&take_back("ac:v0:bob", "0b").unwrap_err());
     }
 
     /// A withdrawal after a disable: the manager's refusal is the answer;

@@ -134,6 +134,12 @@ async fn a_message_of_a_device_that_is_gone_is_held_and_the_next_goes_out() {
     assert_eq!(told[0]["reason"], "device_gone");
     assert_eq!(told[0]["sender"], PEER);
     assert_eq!(events(&node, "held_dropped"), NONE);
+    // The human's list says why it waits.
+    let digest = crate::tokens::HumanDigest::for_tests("t");
+    let human = digest.admit("t").unwrap();
+    let listed = serde_json::Value::from(&node.held_messages(&human, None).unwrap());
+    assert_eq!(listed[0]["hold_id"], told[0]["hold_id"]);
+    assert_eq!(listed[0]["reason"], "device_gone");
 
     approve(&node, told[0]["hold_id"].as_str().unwrap());
     wake(&node).await;
@@ -411,4 +417,40 @@ async fn an_adapter_that_had_the_message_in_hand_gets_it_once() {
     for id in ["m-1", "m-2"] {
         assert_eq!(state(&node, id), "done");
     }
+}
+
+/// A message that another step has settled meanwhile isn't looked at, nor is
+/// the next one taken for it. One whose content is no more is left alone, and
+/// one without a kind is nothing a human could read: it is dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_message_asked_about_is_looked_at() {
+    let (_dir, node, group, _timer) = verified_group();
+    let gone = device(PEER, "mb-gone");
+    for id in ["m-settled", "m-empty", "m-odd"] {
+        waits(&node, &group, &gone, id, "{}");
+    }
+    let checked = |msg_id: &str| {
+        let seq = number(
+            &node,
+            &format!("SELECT seq FROM inbox WHERE msg_id = '{msg_id}'"),
+        );
+        node.transact(None, |t| crate::node::holds::hold_gone(t, &group, seq))
+            .unwrap()
+    };
+    let set = |what: &str, msg_id: &str| {
+        write(
+            &node,
+            &format!("UPDATE inbox SET {what} WHERE msg_id = ?"),
+            &[text(msg_id)],
+        );
+    };
+    set("state = 'done'", "m-settled");
+    set("delivery = NULL", "m-empty");
+    set("delivery = json_remove(delivery, '$.inner.kind')", "m-odd");
+    assert!(!checked("m-settled"));
+    assert!(!checked("m-empty"));
+    assert_eq!(state(&node, "m-odd"), "pending", "it wasn't asked about");
+    assert!(checked("m-odd"));
+    assert_eq!(state(&node, "m-odd"), "dropped");
+    assert_eq!(events(&node, "message_held"), NONE);
 }

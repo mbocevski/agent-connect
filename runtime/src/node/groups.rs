@@ -1141,6 +1141,20 @@ mod tests {
             "epoch": 5, "by": "ac:v0:b", "devices": [], "removed": [], "returned": named("0b"),
         });
         assert_eq!(told(), [removal, returned]);
+        // A notice that can't be recorded fails the commit's step, which is
+        // done again: the human isn't left without it.
+        node.tx(|tx| crate::store::admissions::confirm(tx, &group, "ac:v0:b", "0b", 5))
+            .unwrap();
+        let summary = Json::from(&json!({
+            "epoch": 6, "committer": leaf("0b"), "added": [leaf("0b")], "removed": [leaf("0b")],
+        }));
+        let failed = node.transact(None, |t| {
+            t.stored(|tx| tx.execute("DROP TABLE events", &[]).map(drop))?;
+            let done = GroupsHost::new(t).admissions_after_commit(&group, &summary);
+            assert!(matches!(done, Err(GroupError::Failed(_))));
+            Err::<(), _>(not_ported("test roll back"))
+        });
+        assert!(failed.is_err());
     }
 
     /// A commit that removed nobody (a plain Update, most commits) passes

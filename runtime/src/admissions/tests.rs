@@ -224,6 +224,21 @@ fn a_removal_after_two_returns_still_reaches_what_it_let_in() {
     v.confirmed(&["a1"]);
 }
 
+/// One that comes back without a record of its own here gets one: it is there,
+/// not verified, and nobody is said to have let it in.
+#[test]
+fn a_return_of_an_unknown_instance_is_recorded() {
+    let mut v = View::of(&["b1"]);
+    v.compare("b1");
+    v.returns("b1", "b2");
+    v.confirmed(&["a1", "b1"]);
+    assert!(v.0.in_group(&i("b2")));
+    assert_eq!(v.0.added_by(&i("b2")), None);
+    // It can be compared with, like any other.
+    v.compare("b2");
+    v.confirmed(&["a1", "b1", "b2"]);
+}
+
 /// A commit that brings an instance back vouches for no other Add either.
 #[test]
 fn a_returns_commit_vouches_for_nobody() {

@@ -478,6 +478,12 @@ fn a_version_6_files_verified_members_are_kept_by_instance() {
             "INSERT INTO members (group_id, identity, verified, verified_epoch, instances) \
              VALUES ('h', 'p', 1, 5, '[{}]')",
             &[],
+        )?;
+        // Another, that trusted nobody before: there is nothing to tell.
+        tx.execute(
+            "INSERT INTO members (group_id, identity, verified, instances) \
+             VALUES ('i', 'p', 0, '[{}]')",
+            &[],
         )
     })
     .unwrap();

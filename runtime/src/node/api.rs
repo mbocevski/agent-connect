@@ -769,6 +769,28 @@ mod tests {
         }
     }
 
+    /// A notice that can't be read is told to nobody and isn't lost: the start
+    /// goes on, and the next one finds it again.
+    #[tokio::test]
+    async fn a_notice_that_cant_be_read_stays() {
+        let (_dir, node, group) = crate::node::test_support::node();
+        let key = format!("notice/admissions/{group}");
+        let put = |value: &str| {
+            node.tx(|tx| crate::store::kv::set(tx, &key, value))
+                .unwrap();
+        };
+        put("not json");
+        node.announce_admissions();
+        assert_eq!(told_by_device(&node).len(), 0);
+        let kept = node.tx(|tx| crate::store::kv::get(tx, &key)).unwrap();
+        assert_eq!(kept.as_deref(), Some("not json"));
+        put("{}");
+        node.announce_admissions();
+        assert_eq!(told_by_device(&node).len(), 1);
+        node.announce_admissions();
+        assert_eq!(told_by_device(&node).len(), 1, "once");
+    }
+
     /// Each `verified_by_device` event that only the human sees, by group.
     fn told_by_device(node: &Native) -> Vec<(String, Value)> {
         query(
