@@ -11,6 +11,7 @@ use openmls::prelude::KeyPackageRef;
 use openmls_traits::types::HpkePrivateKey;
 
 use super::*;
+use crate::encoding::MAX_SAFE_INTEGER;
 use crate::mls::{leaf_key_hash, validate_key_package_with};
 use crate::records::group_key;
 use crate::resync::seal::{Outer, seal_request};
@@ -138,13 +139,13 @@ impl Returning {
     }
 
     /// The group's creator is the one on record, the Welcome is newer than
-    /// what was confirmed, and `sender` was in the last confirmed epoch and
+    /// what was confirmed, in an epoch that a request can name, and `sender` was in the last confirmed epoch and
     /// isn't one this instance tried to remove.
     pub(super) fn check(&self, created_by: &str, epoch: u64, sender: &LeafInfo) -> Result<()> {
         if created_by != self.created_by {
             return Err(Error::RejoinMismatch("created_by"));
         }
-        if epoch <= self.standing.confirmed_epoch() {
+        if epoch <= self.standing.confirmed_epoch() || epoch > MAX_SAFE_INTEGER {
             return Err(Error::RejoinMismatch("epoch"));
         }
         self.answerer(sender).map(|_| ())
@@ -423,7 +424,8 @@ impl Group {
         let fields = RequestFields {
             group_id: *gid,
             epoch: view.epoch,
-            last_sent: standing.last_sent,
+            // A fork can go on past the largest number there is for it.
+            last_sent: standing.last_sent.min(MAX_SAFE_INTEGER),
             leaves: leaves.into_iter().collect(),
             key_package: key_package.tls_serialize_detached().map_err(mls)?,
             issued_at: now,

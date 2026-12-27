@@ -1094,3 +1094,104 @@ fn a_client_that_keeps_no_keys_records_nothing() {
     w.accept_alone(0, &out);
     assert_eq!(standing(&w, 0).shared, epoch);
 }
+
+/// Something OpenMLS stores, as the JSON it is kept in.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+struct Stored(serde_json::Value);
+impl openmls_traits::storage::Entity<{ openmls_traits::storage::CURRENT_VERSION }> for Stored {}
+impl openmls_traits::storage::traits::GroupContext<{ openmls_traits::storage::CURRENT_VERSION }>
+    for Stored
+{
+}
+impl openmls_traits::storage::traits::HpkeKeyPair<{ openmls_traits::storage::CURRENT_VERSION }>
+    for Stored
+{
+}
+
+/// Member `i` goes on in a state of its own making, which says `epoch`.
+fn pretend_epoch(w: &mut World, i: usize, epoch: u64) {
+    use openmls_traits::storage::StorageProvider as _;
+    let (c, g) = (&w.cs[i], &w.gs[i]);
+    let (id, leaf) = (g.mls.group_id().clone(), g.own_leaf_index());
+    let storage = c.provider.storage();
+    let mut context: Stored = storage.group_context(&id).unwrap().unwrap();
+    context.0["epoch"] = epoch.into();
+    storage.write_context(&id, &context).unwrap();
+    let old = g.mls.epoch();
+    let pairs: Vec<Stored> = storage.encryption_epoch_key_pairs(&id, &old, leaf).unwrap();
+    let new = openmls::group::GroupEpoch::from(epoch);
+    storage
+        .write_encryption_epoch_key_pairs(&id, &new, leaf, &pairs)
+        .unwrap();
+    w.gs[i] = c.load_group(id.as_slice()).unwrap().unwrap();
+    assert_eq!(w.gs[i].epoch(), epoch);
+}
+
+/// Instance 0 asks, and member 1 answers with a Welcome of `epoch`, in a fork
+/// where only the two of them are.
+fn led_to(w: &mut World, epoch: u64) -> Vec<u8> {
+    fall_behind(w, 0);
+    let asked = ask(w, 0);
+    pretend_epoch(w, 1, epoch - 1);
+    let opened = open_ask(w, 1, 0, &asked);
+    let out = answer(w, 1, &opened).unwrap();
+    w.accept_alone(1, &out);
+    out.welcome.unwrap()
+}
+
+/// Every number in a request is at most 2^53 - 1. A fork can start there and
+/// go on, and the instance still has to be able to ask.
+#[test]
+fn a_fork_with_huge_epochs_doesnt_stop_the_next_request() {
+    use crate::encoding::MAX_SAFE_INTEGER as MAX;
+    for (epoch, joins) in [(MAX, true), (MAX + 1, false), (u64::MAX, false)] {
+        let mut w = group_of(&format!("huge-{epoch}"), 3);
+        let shared = w.gs[0].epoch();
+        let welcome = led_to(&mut w, epoch);
+        if joins {
+            back(&mut w, 0, &welcome, "k");
+            let out = w.update(1);
+            w.accept_alone(1, &out);
+            w.gs[0].process(&w.cs[0], &out.commit).unwrap();
+            assert_eq!(w.gs[0].epoch(), MAX + 1);
+            w.sealed(0);
+            assert_eq!(standing(&w, 0).last_sent, MAX + 1);
+        } else {
+            let before = state(&w, 0);
+            let refused = join(&w, 0, &welcome, "k").unwrap_err();
+            assert_eq!(refused, Error::RejoinMismatch("epoch"));
+            assert_eq!(state(&w, 0), before);
+        }
+        let asked = ask(&mut w, 0);
+        assert_eq!(asked.epoch, shared);
+        let opened = open_ask(&w, 2, 0, &asked);
+        let out = answer(&mut w, 2, &opened).unwrap();
+        w.accept_alone(2, &out);
+        back(&mut w, 0, &out.welcome.unwrap(), "k2");
+    }
+}
+
+/// However far ahead a fork is, the keys up to the last confirmed epoch stay,
+/// so that a request can be sealed for the members there.
+#[test]
+fn keys_of_confirmed_epochs_stay_in_a_fork_far_ahead() {
+    let mut w = group_of("far-ahead", 3);
+    let gid = w.gs[0].group_id().to_vec();
+    let shared = w.gs[0].epoch();
+    let up_to_shared = |w: &World| {
+        let mut kept = keys::epochs(w.cs[0].store(), &gid).unwrap();
+        kept.retain(|e| *e <= shared);
+        kept
+    };
+    let before = up_to_shared(&w);
+    assert!(before.len() > 1, "{before:?}");
+    let welcome = led_to(&mut w, 1_000_001);
+    back(&mut w, 0, &welcome, "k");
+    assert_eq!(up_to_shared(&w), before);
+    let asked = ask(&mut w, 0);
+    open_ask(&w, 2, 0, &asked);
+    // Once that is the group, they go by their age.
+    confirm(&mut w, 0);
+    assert!(up_to_shared(&w).len() < before.len());
+}

@@ -2868,7 +2868,8 @@ ResyncRequest = {
   latest in which it merged another member's commit or authenticated another
   member's message, or the one it joined in.
 - `last_sent` is the latest epoch in which the instance sealed a message or a
-  commit, or 0 if there is none. It may be before or after `epoch`.
+  commit, or 0 if there is none, and 2^53 − 1 if that epoch is a later one, as
+  it can be in a fork. It may be before or after `epoch`.
 - `leaves` names every leaf the group may hold for the instance: 1 to 256
   hashes, strictly ascending when compared as bytes. So a set of leaves has
   one spelling, and the order doesn't show which leaf is the newest.
@@ -3029,7 +3030,7 @@ it made and a leaf that this request names. It MUST refuse the Welcome unless
 
 - it passes the checks of §6.3 on a Welcome, its group and its leaves;
 - `group_id` and `created_by` are those of the group it asked;
-- its epoch is after the last confirmed one (below);
+- its epoch is after the last confirmed one (below) and at most 2^53 − 1;
 - its own leaf in it is the one from the KeyPackage of that request;
 - the member that sent it was in the last confirmed epoch with the same identity
   and `signature_key`, and isn't barred (below).
