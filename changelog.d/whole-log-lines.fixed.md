@@ -1,1 +1,0 @@
-- A panic report or a daemon log line can no longer end up on the same line of stderr as another record, which made both unreadable to anything reading the log line by line.
