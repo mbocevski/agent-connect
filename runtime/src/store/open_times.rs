@@ -93,7 +93,8 @@ fn open(tx: &dyn Tx) -> Result<BTreeMap<String, i64>, StorageError> {
         }
     }
     for r in tx.query(
-        "SELECT request_id, received_at FROM approvals WHERE status = 'pending'",
+        "SELECT request_id, received_at FROM approvals \
+         WHERE status IN ('pending', 'approving')",
         &[],
     )? {
         if let (Ok(id), SqlValue::Integer(at)) = (text(&r[0], "approvals"), &r[1]) {

@@ -211,6 +211,10 @@ mod tests {
             node.timer.advance(secs(2000));
             node.count_running();
             node.timer.set_clock(node.timer.now() - secs(back));
+            // Being approved for a while, and then not after all.
+            run("UPDATE approvals SET status = 'approving'", &[]);
+            node.count_running();
+            run("UPDATE approvals SET status = 'pending'", &[]);
             let step = u64::from(back > 0);
             node.timer.advance(secs(1600 + step));
             assert_eq!(counted(), Some(1), "{back}");

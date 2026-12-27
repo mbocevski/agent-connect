@@ -1856,7 +1856,7 @@ fn a_rejoin_passes_a_step_that_fails_for_good() {
 /// cases one was left unfinished at first.
 fn the_steps_of_a_group_keep_their_order(reads: Pages, enough: usize) -> usize {
     let mut failed = 0;
-    for after in reads.take_while(|after| *after <= 40) {
+    for after in reads.take_while(|after| *after <= READS) {
         let after = after - 1;
         let what = format!("after {after} reads");
         let mut r = Relayed::new();
@@ -1888,10 +1888,13 @@ fn the_steps_of_a_group_keep_their_order(reads: Pages, enough: usize) -> usize {
 }
 shared_out!(the_steps_of_a_group_keep_their_order: a b c d; one_is_needed);
 
+/// More than the replay has.
+const READS: usize = 80;
+
 /// The replay has fewer reads than are tried there: a later one fails nothing.
 #[test]
 fn each_read_of_the_replay_is_tried() {
-    let failed = the_steps_of_a_group_keep_their_order((40..).step_by(1), usize::MAX);
+    let failed = the_steps_of_a_group_keep_their_order((READS..).step_by(1), usize::MAX);
     assert_eq!(failed, 0);
 }
 
