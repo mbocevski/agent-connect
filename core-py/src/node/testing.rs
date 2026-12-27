@@ -89,14 +89,18 @@ pub(super) fn api_clock(now_secs: f64) -> PyResult<Arc<ManualTimer>> {
     Ok(Arc::new(ManualTimer::new(Arc::new(FakeClock::new(start)))))
 }
 
-/// Arm the node's failpoint `name` for one pass ([`Action`]); `core.<point>`
-/// is one of its core's, which fails or panics.
+/// Arm the node's failpoint `name` for `times` passes ([`Action`]);
+/// `core.<point>` is one of its core's, which fails or panics, once.
 ///
 /// # Errors
 ///
-/// `ValueError` for an action that isn't one, or a point the core hasn't.
-pub(super) fn arm(node: &Native, name: &str, action: &str) -> PyResult<()> {
+/// `ValueError` for an action that isn't one, a point the core hasn't, or a
+/// core point armed more than once.
+pub(super) fn arm(node: &Native, name: &str, action: &str, times: u32) -> PyResult<()> {
     if let Some(point) = name.strip_prefix("core.") {
+        if times != 1 {
+            return Err(PyValueError::new_err("a core point is armed once"));
+        }
         let action = match action {
             "raise" => CoreAction::Error,
             "crash" => CoreAction::Panic,
@@ -114,6 +118,6 @@ pub(super) fn arm(node: &Native, name: &str, action: &str) -> PyResult<()> {
         _ => return Err(PyValueError::new_err("an action is raise, crash or kill")),
     };
     node.failpoints_for_tests()
-        .arm(name, action, 1)
+        .arm(name, action, times)
         .map_err(PyValueError::new_err)
 }
