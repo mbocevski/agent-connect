@@ -1587,18 +1587,13 @@ fn key_setup_failed(e: rusqlite::Error) -> Error {
 /// The OpenMLS tables keyed by group id (every table of the provider's
 /// schema with a `group_id` column), whatever its migrations added.
 #[cfg(feature = "sqlite")]
-fn mls_group_tables(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c \
-             WHERE m.type = 'table' AND c.name = 'group_id' \
-             AND m.name NOT LIKE 'agentconnect!_%' ESCAPE '!' ORDER BY m.name",
-        )
-        .map_err(storage)?;
-    stmt.query_map((), |r| r.get(0))
-        .map_err(storage)?
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .map_err(storage)
+fn mls_group_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c \
+         WHERE m.type = 'table' AND c.name = 'group_id' \
+         AND m.name NOT LIKE 'agentconnect!_%' ESCAPE '!' ORDER BY m.name",
+    )?;
+    stmt.query_map((), |r| r.get(0))?.collect()
 }
 
 /// The finished schema of a new store: what OpenMLS's migrations leave in an
@@ -1652,24 +1647,21 @@ impl NewStore {
     /// migrations cost one each. `after` is called after each statement.
     fn write(&self, store: &SqliteStore, after: impl FnMut() -> Result<()>) -> Result<()> {
         let tx = crate::journal::Tx::begin(store)?;
-        self.run(store.conn(), after)?;
+        self.run(store, after)?;
         tx.commit()
     }
 
-    fn run(&self, conn: &Connection, mut after: impl FnMut() -> Result<()>) -> Result<()> {
+    fn run(&self, store: &SqliteStore, mut after: impl FnMut() -> Result<()>) -> Result<()> {
         for sql in &self.schema {
-            conn.execute(sql, ()).map_err(storage)?;
+            store.write(|c| c.execute(sql, ()))?;
             after()?;
         }
         for (version, name, applied_on, checksum) in &self.migrations {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum) \
-                     VALUES (?, ?, ?, ?)"
-                ),
-                (version, name, applied_on, checksum),
-            )
-            .map_err(storage)?;
+            let sql = format!(
+                "INSERT INTO {MIGRATIONS_TABLE} (version, name, applied_on, checksum) \
+                 VALUES (?, ?, ?, ?)"
+            );
+            store.write(|c| c.execute(&sql, (version, name, applied_on, checksum)))?;
             after()?;
         }
         Ok(())
@@ -1698,14 +1690,13 @@ fn is_empty(conn: &Connection) -> Result<bool> {
 /// deleting a group left behind before SR-61 was fixed. A group's state is
 /// always written with its key pairs, so these belong to no group.
 #[cfg(feature = "sqlite")]
-fn sweep_orphan_epoch_keys(conn: &Connection) -> Result<()> {
+fn sweep_orphan_epoch_keys(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM openmls_epoch_keys_pairs \
          WHERE group_id NOT IN (SELECT group_id FROM openmls_group_data)",
         (),
     )
     .map(drop)
-    .map_err(storage)
 }
 
 /// Drops the connection's cached pages that aren't in use. To be called after
@@ -2096,8 +2087,8 @@ impl SqliteStore {
         if new {
             NewStore::get()?.write(&store, || Ok(()))?;
         }
-        sweep_orphan_epoch_keys(store.conn())?;
-        store.group_tables = mls_group_tables(store.conn())?;
+        store.write(sweep_orphan_epoch_keys)?;
+        store.group_tables = store.read(mls_group_tables)?;
         Ok(store)
     }
 
@@ -3058,10 +3049,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(&db(&dir), &key("new")).unwrap();
         assert_eq!(
-            new_store_content(store.conn()),
+            new_store_content(store.unchecked_conn()),
             new_store_content(&migrated)
         );
-        for conn in [store.conn(), &migrated] {
+        for conn in [store.unchecked_conn(), &migrated] {
             let tables: Vec<String> = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap()
@@ -3112,13 +3103,17 @@ mod tests {
             })
             .unwrap();
         assert!(n > 20 && spilled > 0, "{n} statements, {spilled} spilled");
-        let made = new_store_content(store.conn());
+        let made = new_store_content(store.unchecked_conn());
         for n in 0..n {
             let conn = open_keyed(&copy(n), &k, OpenFlags::default()).unwrap();
             assert!(is_empty(&conn).unwrap(), "statement {n}");
             drop(conn);
             let store = SqliteStore::open(&copy(n), &k).unwrap();
-            assert_eq!(new_store_content(store.conn()), made, "statement {n}");
+            assert_eq!(
+                new_store_content(store.unchecked_conn()),
+                made,
+                "statement {n}"
+            );
         }
     }
 
@@ -3139,7 +3134,7 @@ mod tests {
                 break;
             };
             assert!(e.to_string().contains("is full"), "{full} pages: {e}");
-            assert!(is_empty(store.conn()).unwrap(), "{full} pages");
+            assert!(is_empty(store.unchecked_conn()).unwrap(), "{full} pages");
             full += 1;
         }
         assert!(full > 10, "{full}");
@@ -3161,7 +3156,7 @@ mod tests {
             Ok(())
         });
         assert!(failed.is_err());
-        assert!(is_empty(store.conn()).unwrap());
+        assert!(is_empty(store.unchecked_conn()).unwrap());
     }
 
     /// An earlier version ran the migrations on a new file one by one: one
@@ -3182,7 +3177,7 @@ mod tests {
         let mut migrated = crate::db::open_memory().unwrap();
         migrate(&mut migrated).unwrap();
         assert_eq!(
-            new_store_content(store.conn()),
+            new_store_content(store.unchecked_conn()),
             new_store_content(&migrated)
         );
     }
