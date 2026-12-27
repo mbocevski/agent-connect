@@ -171,6 +171,46 @@ fn vectors() -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// A mark of a waiting Welcome that isn't a number, or lies in the future, counts
+/// from now: the pending joins stay for seven days, and then end, and the mark
+/// goes. Written by hand: the Python stopped there at every pass.
+#[test]
+fn a_damaged_waiting_mark_keeps_the_joins_for_seven_days() {
+    let now = 1_800_000_000;
+    for damaged in ["soon", "99999999999999999999", "1800000001"] {
+        let case = json!({
+            "connected": false,
+            "invites": [],
+            "pending": [{"invite_id": "j0", "meta": {"expires_at": now - 100 - HOP_MEMORY_SECS}}],
+            "keystore": {},
+            "may_join": false,
+        });
+        let engine = Engine {
+            case: &case,
+            calls: RefCell::default(),
+            kv: RefCell::new(BTreeMap::from([(
+                WELCOME_WAITING.to_owned(),
+                damaged.to_owned(),
+            )])),
+            parked: RefCell::new(false),
+        };
+        for (at, mark, over) in [
+            (now, now.to_string(), false),
+            (now + HOP_MEMORY_SECS - 1, now.to_string(), false),
+            (now + HOP_MEMORY_SECS, String::new(), true),
+        ] {
+            block_on(expire::expire(&engine, at)).unwrap();
+            assert_eq!(
+                engine.kv.borrow()[WELCOME_WAITING],
+                mark,
+                "{damaged} at {at}"
+            );
+            let ended = engine.calls.borrow().iter().any(|c| c.contains("j0"));
+            assert_eq!(ended, over, "{damaged} at {at}");
+        }
+    }
+}
+
 #[test]
 fn the_limits_are_the_pythons() {
     let v = vectors();

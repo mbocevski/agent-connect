@@ -292,15 +292,35 @@ fn forget_kept_secrets<E: Expiring + ?Sized>(host: &E) -> Result<(), Failure> {
 /// Whether a Welcome waits for a locked keystore and may still come
 /// (`_welcome_waiting`).
 fn welcome_waiting<E: Expiring + ?Sized>(host: &E, now: i64) -> Result<bool, Failure> {
-    let since = host.kv_get(WELCOME_WAITING)?.unwrap_or_default();
-    if since.is_empty() {
+    let kept = host.kv_get(WELCOME_WAITING)?;
+    welcome_waits(kept.as_deref(), now, |again| {
+        host.kv_set(WELCOME_WAITING, again)
+    })
+}
+
+/// Whether the Welcome that `kept` marks as waiting may still come at `now`. A
+/// time that can't be right, because it isn't a number (a damaged store) or is
+/// in the future (the clock was ahead, and was put right since), counts as now
+/// and is kept `again`: a Welcome that does wait gets its whole time, and no mark
+/// keeps the joins pending for good.
+///
+/// # Errors
+///
+/// `again`'s.
+pub(crate) fn welcome_waits(
+    kept: Option<&str>,
+    now: i64,
+    again: impl FnOnce(&str) -> Result<(), Failure>,
+) -> Result<bool, Failure> {
+    let Some(kept) = kept.filter(|k| !k.is_empty()) else {
         return Ok(false);
+    };
+    // As Python's `int()` reads it, with blanks around it.
+    let since = kept.trim().parse().ok().filter(|since: &i64| *since <= now);
+    if since.is_none() {
+        again(&now.to_string())?;
     }
-    let since: i64 = since
-        .trim()
-        .parse()
-        .map_err(|_| bug("the waiting Welcome's time isn't a number"))?;
-    Ok(now - since < HOP_MEMORY_SECS)
+    Ok(now.saturating_sub(since.unwrap_or(now)) < HOP_MEMORY_SECS)
 }
 
 /// Python's `isinstance(v, int)` for a JSON value, as its integer: a
