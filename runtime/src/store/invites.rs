@@ -132,6 +132,20 @@ pub fn add_invite(tx: &mut dyn Tx, invite: &NewInvite<'_>, now: i64) -> Result<(
     .map(drop)
 }
 
+/// Whether `group_id` has or had an invite: an ended one's row stays as long as
+/// the group.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn any_of(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    let rows = tx.query(
+        "SELECT 1 FROM invites WHERE group_id = ? LIMIT 1",
+        &[t(group_id)],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// Forget an invite.
 ///
 /// # Errors

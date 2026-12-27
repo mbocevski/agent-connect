@@ -436,6 +436,56 @@ pub fn in_states(tx: &dyn Tx, statuses: &[&str]) -> Result<Vec<KnockRequestRow>,
     rows.iter().map(|r| row_of(r)).collect()
 }
 
+/// The ids of the requests in these states, oldest first: also of one whose
+/// row [`get`] can't read.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn ids_in_states(tx: &dyn Tx, statuses: &[&str]) -> Result<Vec<String>, StorageError> {
+    let wanted = serde_json::to_string(statuses).unwrap_or_default();
+    let rows = tx.query(
+        "SELECT request_id FROM knock_requests WHERE status IN \
+         (SELECT value FROM json_each(?)) ORDER BY received_at, request_id",
+        &[t(&wanted)],
+    )?;
+    let ids = rows
+        .iter()
+        .map(|r| text(&r[0], "knock_requests.request_id"));
+    // One without an id can't be decided on.
+    Ok(ids.filter_map(Result::ok).collect())
+}
+
+/// The knocker and the group of a request whose row [`get`] can't read, each if
+/// it can be told; the group also by the Add that is queued for it.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn whom_and_where(
+    tx: &dyn Tx,
+    request_id: &str,
+) -> Result<(Option<String>, Option<String>), StorageError> {
+    let rows = tx.query(
+        "SELECT identity, group_id FROM knock_requests WHERE request_id = ?",
+        &[t(request_id)],
+    )?;
+    let read = |v: Option<&SqlValue>| v.and_then(|v| text(v, "knock_requests").ok());
+    let row = rows.first();
+    let mut group = read(row.and_then(|r| r.get(1)));
+    if group.is_none() {
+        let adds = tx.query(
+            "SELECT group_id FROM outbox WHERE kind = 'commit' AND \
+             CASE WHEN json_valid(payload) THEN \
+             json_extract(payload, '$.intent.type') = 'knock_add' AND \
+             json_extract(payload, '$.intent.request_id') = ? END",
+            &[t(request_id)],
+        )?;
+        group = read(adds.first().and_then(|r| r.first()));
+    }
+    Ok((read(row.and_then(|r| r.first())), group))
+}
+
 /// How many requests are in `status` (`len(knock_requests(status))`), no
 /// row read.
 ///

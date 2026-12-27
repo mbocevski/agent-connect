@@ -125,13 +125,30 @@ pub fn build_add<H: KnockOwnerHost + ?Sized>(
 /// the agent (SPEC 6.6.4 steps 5-6). A knocker that has stopped waiting,
 /// or a rule's knock that may no longer be shown, is removed again.
 /// Each step is recorded in row `seq`'s payload, so a retry repeats
-/// neither.
+/// neither. If a step fails for good, nothing tries it again: the approval
+/// ends here, as one that can't be completed ([`super::add_failed`]).
 ///
 /// # Errors
 ///
 /// [`Stop::RateLimited`] or [`Stop::Transient`] when the relay asks for
 /// the Welcome later; the store's, as a [`Stop`].
 pub async fn after_add<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    seq: i64,
+    group: &GroupRow,
+    intent: &Json,
+    payload: &Json,
+) -> Result<(), Stop> {
+    let done = follow_up(host, seq, group, intent, payload).await;
+    if let Err(Stop::Error(reason)) = &done {
+        tracing::warn!(reason = %reason, "knock_add_unfinished");
+        failed(host, &py_str(intent.get("request_id")), "failed")?;
+    }
+    done
+}
+
+/// [`after_add`]'s steps.
+async fn follow_up<H: KnockOwnerHost + ?Sized>(
     host: &H,
     seq: i64,
     group: &GroupRow,

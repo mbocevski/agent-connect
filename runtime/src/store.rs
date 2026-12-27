@@ -595,6 +595,22 @@ pub mod members {
             })
             .collect()
     }
+
+    /// Who is in `group_id`, by the key alone: also a member whose row [`of`]
+    /// can't read.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Backend`].
+    pub fn identities(tx: &dyn Tx, group_id: &str) -> Result<Vec<String>, StorageError> {
+        let rows = tx.query(
+            "SELECT identity FROM members WHERE group_id = ? ORDER BY identity",
+            &[t(group_id)],
+        )?;
+        rows.iter()
+            .map(|r| text(&r[0], "members.identity"))
+            .collect()
+    }
 }
 
 /// The typed store over a [`Storage`]: each table's functions in a
