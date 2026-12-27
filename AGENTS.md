@@ -181,7 +181,10 @@ Python. Don't use `pip install` or global venvs.
   (`just apply-ruleset`).
 - Hooks run via `prek`: pre-commit (lint/format, docs), commit-msg (Conventional
   Commits), pre-push (`just test`, changelog fragment and docs checks). If a hook fails, fix the
-  cause and re-stage. **Never use `--no-verify`.**
+  cause and re-stage. **Never use `--no-verify`.** The pre-push hooks see one
+  ref of a push and test what is checked out, so push one branch at a time, from
+  its own checkout: a push of several refs, or of a commit that isn't `HEAD`, is
+  refused.
 - One full test run at a time on a machine. The pre-push hook takes the suite
   lock itself, around `just test` only (`scripts/suite-lock.sh`), and a second
   push waits its turn there and says so. It compiles first (`just test-build`),
