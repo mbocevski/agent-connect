@@ -1370,7 +1370,7 @@ mod tests {
     use super::*;
     use crate::node::api::Isolation;
     use crate::node::test_support::{Native, end_groups, node};
-    use crate::platform::{NativeTransport, SqlValue, Storage};
+    use crate::platform::{ManualTimer, NativeTransport, SqlValue, Storage};
 
     fn text(s: &str) -> SqlValue {
         SqlValue::Text(s.to_owned())
@@ -2262,6 +2262,8 @@ mod tests {
                 execute(&node, statement[0].as_str().unwrap(), &args);
             }
             node.believe_clock();
+            // What the open connections are counted by is noted once.
+            node.count_running();
             let before = everything(&node);
             node.end_lapsed_connections();
             let want = &case["recorded"];
@@ -2498,11 +2500,11 @@ mod tests {
             host.end_due().unwrap();
             let left = || host.next_end().unwrap().map(|e| e - node.now_secs());
             assert_eq!(left(), Some(86_400), "{ahead}");
-            // Counted from the first pass after the one that noticed it.
+            // Counted from the second after the pass that noticed it.
             node.timer.advance(hour);
             host.end_due().unwrap();
-            assert_eq!(left(), Some(86_400), "{ahead}");
-            node.timer.advance(std::time::Duration::from_secs(86_399));
+            assert_eq!(left(), Some(86_401 - 3600), "{ahead}");
+            node.timer.advance(std::time::Duration::from_hours(23));
             host.end_due().unwrap();
             assert_eq!(left(), Some(1), "{ahead}");
             assert_eq!(open_of(&node, at), [true, true], "{ahead}");
@@ -2511,6 +2513,134 @@ mod tests {
             assert_eq!(open_of(&node, at), [false, true], "{ahead}");
             assert_eq!(left(), None);
         }
+    }
+
+    /// Set the clock by `secs`; nothing has run.
+    fn set_by<T: Transport + 'static>(node: &Node<T, ManualTimer>, secs: i64) {
+        let by = std::time::Duration::from_secs(secs.unsigned_abs());
+        let now = node.timer.now();
+        let to = if secs < 0 { now - by } else { now + by };
+        node.timer.set_clock(to);
+    }
+
+    /// The clock is put back while a rule's connection is open, by less than it
+    /// has lasted, by more, or by years: it ends when it would have, with a
+    /// restart in between too. What the runtime was off isn't counted then.
+    #[tokio::test]
+    async fn a_clock_put_back_makes_no_connection_last_longer() {
+        let secs = std::time::Duration::from_secs;
+        for (back, restart) in [
+            (3600, false),
+            (40_000, false),
+            (1_700_000_000, false),
+            (40_000, true),
+        ] {
+            let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+            let at = node.now_secs();
+            made(&node, &group, at);
+            let host = NodeKnockHost::new(&node).unwrap();
+            let left = || host.next_end().unwrap().map(|e| e - node.now_secs());
+            host.end_due().unwrap();
+            node.timer.advance(secs(36_000));
+            host.end_due().unwrap();
+            assert_eq!(left(), Some(86_400 - 36_000));
+            if restart {
+                node.forget_count();
+            }
+            set_by(&node, -back);
+            host.end_due().unwrap();
+            // The second under way when it was noticed isn't counted.
+            assert_eq!(left(), Some(86_401 - 36_000), "{back}");
+            node.timer.advance(secs(86_400 - 36_000));
+            host.end_due().unwrap();
+            assert_eq!((left(), open_of(&node, at)), (Some(1), vec![true, true]));
+            node.timer.advance(secs(1));
+            host.end_due().unwrap();
+            assert_eq!(open_of(&node, at), [false, true], "{back} {restart}");
+        }
+    }
+
+    /// A connection put under another rule lasts that one's lifetime from then,
+    /// whether the clock is put back before or after it.
+    #[tokio::test]
+    async fn a_pinned_connection_lasts_its_new_lifetime() {
+        let secs = std::time::Duration::from_secs;
+        for (before, after) in [(0, 0), (3600, 0), (0, 3600), (3600, 3600), (50_000, 90_000)] {
+            let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+            let at = node.now_secs();
+            made(&node, &group, at);
+            let host = NodeKnockHost::new(&node).unwrap();
+            let left = || host.next_end().unwrap().map(|e| e - node.now_secs());
+            host.end_due().unwrap();
+            node.timer.advance(secs(36_000));
+            host.end_due().unwrap();
+            set_by(&node, -before);
+            // Not stored yet when it is pinned.
+            node.timer.advance(secs(200));
+            let now = node.now_secs();
+            node.tx(|tx| {
+                let ends = Some(now + 86_400);
+                crate::store::trust::move_auto(
+                    tx, &group, "ac:v0:a", "gone", "pinned", "h", ends, now,
+                )
+            })
+            .unwrap();
+            assert_eq!(left(), Some(86_400), "{before} {after}");
+            host.end_due().unwrap();
+            assert_eq!(left(), Some(86_400), "{before} {after}");
+            set_by(&node, -after);
+            node.timer.advance(secs(86_399));
+            host.end_due().unwrap();
+            assert_eq!(open_of(&node, at), [true, true], "{before} {after}");
+            node.timer.advance(secs(2));
+            host.end_due().unwrap();
+            assert_eq!(open_of(&node, at), [false, true], "{before} {after}");
+        }
+    }
+
+    /// With a clock that is right a rule's connection ends to the second as its
+    /// times say, whatever has run and however long the runtime was off, and the
+    /// count is stored every few minutes, not at every pass.
+    #[tokio::test]
+    async fn a_right_clock_ends_a_connection_as_stored() {
+        let (_dir, node, group, _peer) = crate::node::outbox::tests::connected().await;
+        let secs = std::time::Duration::from_secs;
+        let at = node.now_secs();
+        made(&node, &group, at);
+        let host = NodeKnockHost::new(&node).unwrap();
+        let kept = || query(&node, "SELECT value FROM kv WHERE key = 'open-ran'", &[]);
+        host.end_due().unwrap();
+        let before = kept();
+        node.timer.advance(secs(299));
+        host.end_due().unwrap();
+        assert_eq!(kept(), before, "not at every pass");
+        node.timer.advance(secs(1));
+        host.end_due().unwrap();
+        assert_eq!(kept(), [[text("300")]]);
+        // Corrected in passing: no reason to store it either.
+        node.timer.advance(secs(10));
+        set_by(&node, -5);
+        host.end_due().unwrap();
+        assert_eq!(kept(), [[text("300")]]);
+        set_by(&node, 5);
+        node.forget_count();
+        set_by(&node, 40_000);
+        host.end_due().unwrap();
+        assert_eq!(host.next_end().unwrap(), Some(at + 86_400));
+        node.timer.advance(secs(86_399 - 40_310));
+        host.end_due().unwrap();
+        assert_eq!(host.next_end().unwrap(), Some(at + 86_400));
+        assert_eq!(open_of(&node, at), [true, true]);
+        node.timer.advance(secs(1));
+        host.end_due().unwrap();
+        assert_eq!(open_of(&node, at), [false, true]);
+        // Ended, or approved anew, a connection's count goes with it.
+        execute(&node, "UPDATE auto_connections SET ended_at = 1", &[]);
+        host.end_due().unwrap();
+        assert_eq!(
+            query(&node, "SELECT 1 FROM kv WHERE key LIKE 'open-%'", &[]).len(),
+            0
+        );
     }
 
     /// The clock is behind for an hour, by an hour or by years, and then put

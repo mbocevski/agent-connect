@@ -47,8 +47,8 @@ use crate::retention::{self, Forgetting, Trimmed, Trimming};
 use crate::store::held_times::Ran;
 use crate::store::trusted::Trusted;
 use crate::store::{
-    attempts, clocks, events, held_times, inbox, invites, kv, leaves, policy, running, savepoint,
-    settled, trusted,
+    attempts, clocks, events, held_times, inbox, invites, kv, leaves, open_times, policy, running,
+    savepoint, settled, trusted,
 };
 use crate::violations::{self, Purging};
 
@@ -95,6 +95,8 @@ struct Counted {
     saved: Trusted,
     /// The seconds counted for the held messages.
     ran: Ran,
+    /// Those not stored yet for what is open ([`open_times::pass`]).
+    unsaved: i64,
 }
 
 /// When a join whose invite was seen closed is next checked, in unix
@@ -301,7 +303,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// be waiting for the store.
     pub(super) fn count_running(&self) {
         if let Some(databases) = self.databases() {
-            self.count_running_in(databases.store());
+            self.count_running_in(databases.store(), false);
         }
     }
 
@@ -392,11 +394,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             trusted,
             saved: trusted,
             ran,
+            unsaved: 0,
         });
     }
 
-    /// [`Self::count_running`] in `store`, for a stop, which has taken it.
-    pub(super) fn count_running_in(&self, store: &SqlCipherStorage) {
+    /// [`Self::count_running`] in `store`; the `stop`, which has taken it, stores
+    /// all of it.
+    pub(super) fn count_running_in(&self, store: &SqlCipherStorage, stop: bool) {
         let _one = super::lock(&self.housekeeping.counting);
         let last = *super::lock(&self.housekeeping.counted);
         let done = store.transaction(|tx| {
@@ -408,13 +412,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let ran = running.saturating_sub(since).as_secs();
             let secs = i64::try_from(ran).unwrap_or(i64::MAX);
             let since = since + Duration::from_secs(ran);
+            running::pass(tx, now, secs)?;
+            let unsaved = last.map_or(0, |c| c.unsaved).saturating_add(secs);
+            let stored = open_times::pass(tx, now, unsaved, stop)?;
             let counted = |trusted, saved, ran| Counted {
                 since,
                 trusted,
                 saved,
                 ran,
+                unsaved: if stored { 0 } else { unsaved },
             };
-            running::pass(tx, now, secs)?;
             leaves::pass(tx, secs)?;
             clocks::pass(tx, secs)?;
             let stored = match last {

@@ -51,7 +51,7 @@ use crate::groups::GroupError;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
 use crate::store::invites::{self, Approval, InviteRow};
-use crate::store::{self, inbox, outbox, savepoint};
+use crate::store::{self, inbox, open_times, outbox, savepoint};
 use crate::tokens::Human;
 use crate::trust::{Introduced, Request, identity_fingerprint};
 
@@ -290,7 +290,7 @@ fn approved(
             return Ok(Err(refuse("expired", msg)));
         }
         let now = h.now();
-        if join_request_lapsed(now, approval.received_at) {
+        if join_request_lapsed(&*tx, now, &approval)? {
             invites::set_approval_status(tx, request_id, "expired")?;
             let msg = "the approval window (1 hour) has passed";
             return Ok(Err(refuse("expired", msg)));
@@ -615,11 +615,21 @@ fn join_request_of(
     })
 }
 
-/// Whether a join request received at `received_at` waited past its hour
-/// at `now` (`APPROVAL_TIMEOUT_SECS`): it expires rather than wait. The one
-/// rule for the approvals list, an approval and the daemon's status.
-pub(crate) fn join_request_lapsed(now: i64, received_at: i64) -> bool {
-    now.saturating_sub(received_at) > APPROVAL_TIMEOUT_SECS
+/// Whether the join request `a` waited past its hour at `now`
+/// (`APPROVAL_TIMEOUT_SECS`), by the clock or by what the runtime has run
+/// ([`open_times::counted`]): it expires rather than wait. The one rule for the
+/// approvals list, an approval and the daemon's status.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) fn join_request_lapsed(
+    tx: &dyn Tx,
+    now: i64,
+    a: &Approval,
+) -> Result<bool, StorageError> {
+    let ran = open_times::counted(tx, &open_times::join_request(&a.request_id), a.received_at)?;
+    Ok(now.saturating_sub(a.received_at).max(ran) > APPROVAL_TIMEOUT_SECS)
 }
 
 /// Expire the join requests that waited past their hour at `now`
@@ -631,7 +641,7 @@ pub(crate) fn join_request_lapsed(now: i64, received_at: i64) -> bool {
 /// The store's.
 pub(crate) fn expire_lapsed(tx: &mut dyn Tx, now: i64) -> Result<(), StorageError> {
     for a in invites::approvals(&*tx, "pending")? {
-        if join_request_lapsed(now, a.received_at) {
+        if join_request_lapsed(&*tx, now, &a)? {
             invites::set_approval_status(tx, &a.request_id, "expired")?;
         }
     }

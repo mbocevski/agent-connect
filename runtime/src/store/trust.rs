@@ -406,7 +406,9 @@ pub fn move_auto(
     expires_at: Option<i64>,
     now: i64,
 ) -> Result<(), StorageError> {
-    super::running::restart(tx, &super::running::connection(group_id, identity))?;
+    let name = super::running::connection(group_id, identity);
+    super::running::restart(tx, &name)?;
+    super::open_times::restart(tx, &name, now)?;
     tx.execute(
         "UPDATE auto_connections SET rule = ?, anchor = ?, rule_hash = ?, \
          expires_at = ? + MAX(approved_at - ?, 0), \

@@ -47,6 +47,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         if let Some(done) = self.knock_approve(human, request_id, purpose)? {
             return Ok(done);
         }
+        self.count_running();
         self.route(|t| super::super::joins::human_approve(t, human, request_id, purpose, None))?
     }
 
@@ -66,6 +67,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         purpose: Option<&str>,
         device_key: &str,
     ) -> Result<Json, ApiError> {
+        self.count_running();
         self.route(|t| {
             let expected = Some(device_key);
             super::super::joins::human_approve(t, human, request_id, purpose, expected)

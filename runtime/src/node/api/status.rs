@@ -99,10 +99,10 @@ pub fn status(
         .collect();
     let counted = |group: Option<&str>| !agent || group.is_some_and(|g| visible.contains(g));
     let shown: Vec<_> = all.iter().filter(|g| counted(Some(&g.group_id))).collect();
-    let joins = invites::approvals(tx, "pending")?
-        .into_iter()
-        .filter(|a| !join_request_lapsed(now, a.received_at) && counted(Some(&a.group_id)))
-        .count();
+    let mut joins = 0;
+    for a in invites::approvals(tx, "pending")? {
+        joins += usize::from(counted(Some(&a.group_id)) && !join_request_lapsed(tx, now, &a)?);
+    }
     let knocking = if agent {
         0
     } else {
