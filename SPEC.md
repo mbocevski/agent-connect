@@ -150,6 +150,14 @@ what it does not protect against.
   carry an update path, although MLS doesn't ask for one. Without it the
   committer's leaf keeps its key, and a member that adds others but writes
   nothing could have an old one for long.
+- **An instance that keeps many old leaf keys** adds none by itself. It can keep
+  the keys of its earlier leaves until the others are seen to have followed
+  its commits, to have a way back if the relay lied about one
+  ([ADR-014](docs/adr/014-resync-request.md)). With 64 leaf keys, the current one
+  counted, it SHOULD commit no Update by itself, neither the one before a send nor one with
+  nothing to send, and its Adds SHOULD carry an update path only where
+  MLS asks for one, as with a policy change or a removal. Every other commit
+  is made as before. Both go on once the old keys are gone.
 - **Update cadence:** a member instance SHOULD commit an empty-path Update (a
   commit with a path) once 24 hours or 1000 application messages (sent and
   received, both use the epoch's keys) have passed since its last own

@@ -1886,6 +1886,12 @@ impl WelcomeWrap<'_> {
     }
 }
 
+/// With this many leaf keys, the current one and those of earlier leaves that
+/// are kept, this instance adds none by a change that can do without: an Add
+/// goes without an update path, and the caller makes no Update by itself
+/// (ADR-014).
+pub const QUIET_AT_KEYS: usize = 64;
+
 /// This instance's leaf, for whoever decides when to renew its key
 /// ([`Group::own_leaf`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2102,9 +2108,13 @@ macro_rules! with_gce {
 /// Builds, stages and checks a commit; `$build` maps the commit builder.
 /// The commit carries every stored proposal (the pending leaves) but the
 /// owner leave [`Group::kept_owner_leaf`] leaves out, and it renews this
-/// instance's leaf, which lists what this version lists from then on.
+/// instance's leaf, which lists what this version lists from then on. One
+/// that `$renews` says no for does so only where MLS asks for an update path.
 macro_rules! commit {
-    ($self:ident, $client:ident, $wrap:expr, |$b:ident| $build:expr) => {{
+    ($self:ident, $client:ident, $wrap:expr, |$b:ident| $build:expr) => {
+        commit!($self, $client, $wrap, renews: true, |$b| $build)
+    };
+    ($self:ident, $client:ident, $wrap:expr, renews: $renews:expr, |$b:ident| $build:expr) => {{
         $self.ready()?;
         let kept = $self.leaves_for_commit()?;
         // OpenMLS clears the AAD once the commit is staged: keep it for the
@@ -2112,10 +2122,13 @@ macro_rules! commit {
         let aad = $self.mls.aad().to_vec();
         $self.handshake_padding($client)?;
         let signer = $client.signer();
+        let renews: bool = $renews;
+        // Any parameter would make OpenMLS add a path too.
+        let leaf = renews.then(|| $client.renewed_leaf()).unwrap_or_default();
         let $b = $self.mls.commit_builder();
         let bundle = $build
-            .force_self_update(true)
-            .leaf_node_parameters($client.renewed_leaf())
+            .force_self_update(renews)
+            .leaf_node_parameters(leaf)
             .load_psks($client.provider.storage())
             .map_err(mls)?
             .build(
@@ -2141,7 +2154,8 @@ impl Group {
     /// identities also moves from `free` to `mention` in the same commit
     /// (SPEC §9.1), unless its policy has `floor_pinned`. Another instance
     /// of an identity already in the group never switches it. The commit also
-    /// renews this instance's leaf (SPEC §3.1).
+    /// renews this instance's leaf (SPEC §3.1), unless it
+    /// [keeps many keys](Group::keeps_many_keys) and MLS doesn't ask for it.
     ///
     /// The request is only borrowed: after a failure (e.g. another commit
     /// pending, or an `epoch_conflict` that discarded this one) the inviter
@@ -2934,6 +2948,17 @@ impl Group {
             kept_keys: hashes.len() - 1,
             keeps_keys: client.keeps_leaf_keys,
         })
+    }
+
+    /// Whether this instance has [`QUIET_AT_KEYS`] leaf keys or more: then the
+    /// caller makes no Update by itself. Never while keeping is switched off.
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn keeps_many_keys<S: Store>(&self, client: &Client<S>) -> Result<bool> {
+        let kept = self.kept_leaf_keys(client)?;
+        Ok(kept.is_some_and(|k| k.len() + 1 >= QUIET_AT_KEYS))
     }
 
     /// The SHA-256 of the `encryption_key` of each leaf this instance has the
@@ -3732,10 +3757,15 @@ impl Group {
             });
         let gce = self.commit_gce(client, switched)?;
         let key_package = request.key_package.clone();
+        let renews = !self.keeps_many_keys(client)?;
         guard(|| {
-            commit!(self, client, Some(WelcomeWrap::Invite(invite)), |b| {
-                with_gce!(b.propose_adds([key_package]), gce)
-            })
+            commit!(
+                self,
+                client,
+                Some(WelcomeWrap::Invite(invite)),
+                renews: renews,
+                |b| with_gce!(b.propose_adds([key_package]), gce)
+            )
         })
     }
 
