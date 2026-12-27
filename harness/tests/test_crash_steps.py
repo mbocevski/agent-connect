@@ -10,7 +10,6 @@ counts once."""
 
 from __future__ import annotations
 
-import asyncio
 import base64
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -173,12 +172,7 @@ async def test_an_entry_that_cant_be_consumed_holds_up_nobody_for_good(
         assert one not in acked
         if n < tries:
             arm(b, point, "raise")  # for the next try, which waits for the clock
-            async with asyncio.timeout(WAIT):
-                while failures() == n:
-                    wake = started(b)._next_wake_for_testing()
-                    if wake is not None:
-                        await advance(wake + 0.001)
-                    await asyncio.sleep(0.005)
+            await retried(b, advance, lambda n=n: failures() > n)
     # Given up. The next message is handled on the same connection.
     await b.wait(lambda: "two" in texts(b, gid))
     await until(lambda: [e["data"]["reason"] for e in failed()] == ["StorageError"])

@@ -27,8 +27,9 @@ from agentconnect_harness.rust_node import RustNode
 
 Advance = Callable[..., Awaitable[None]]
 
-#: The longest backoff a retried step waits out.
-RETRY_SECS = 60
+#: The longest backoff a retried step waits out: the one before its eighth
+#: and last try (1 s, doubled six times).
+RETRY_SECS = 64
 
 
 def expect(held: bool, what: str) -> None:
@@ -154,9 +155,11 @@ async def retried(node: Node, advance: Advance, done: Callable[[], bool]) -> Non
             settled = loop.time() + QUIET
             while not done() and loop.time() < settled:  # noqa: ASYNC110 - any state
                 await asyncio.sleep(0.005)
+            # The timer first. If the retry ends in between, the timer read
+            # after it is the one of the retry that follows.
+            wake = started(node)._next_wake_for_testing()
             if done():
                 return
-            wake = started(node)._next_wake_for_testing()
             if wake is not None and wake <= RETRY_SECS:
                 # A row is due by the clock's whole milliseconds: past the
                 # timer, never a fraction of one short of the row's time.
