@@ -11,8 +11,9 @@ use serde_json::Value;
 use super::{
     Abort, KnockAudit, KnockOwnerHost, OwnerError, OwnerKnocks, event, in_tx, n, obj, opt, s,
 };
+use crate::emit::Event;
 use crate::errors::ApiError;
-use crate::inbound::Failure;
+use crate::inbound::{Failure, Kind};
 use crate::introductions;
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
@@ -32,6 +33,10 @@ pub const ADD_MARGIN_SECS: i64 = 60;
 #[allow(clippy::cast_possible_wrap)] // far below i64::MAX
 pub const GIVE_UP_SECS: i64 = (agentconnect_core::knock::KNOCK_LIFETIME_SECS
     + agentconnect_core::knock::KNOCK_FUTURE_SECS) as i64;
+
+/// Why an approval failed that added somebody who can't be told: a row that
+/// doesn't read. They may still be in the group.
+const KNOCKER_UNKNOWN: &str = "knocker_unknown";
 
 /// The failpoint between the core's new group and its rows.
 const AFTER_GROUP: &str = "knock_approve.after_group";
@@ -159,6 +164,9 @@ fn close_invites<H: KnockOwnerHost + ?Sized>(
 /// recheck, say, commits with it. The core's delete of the group and the
 /// event's notice go once that transaction commits, never on a rollback.
 ///
+/// If a row it goes by can't be read, the approval ends all the same, by the
+/// columns that can.
+///
 /// # Errors
 ///
 /// The store's, or the event's as the store's.
@@ -168,7 +176,141 @@ pub fn add_failed<H: KnockOwnerHost + ?Sized>(
     request_id: &str,
     code: &str,
 ) -> Result<(), StorageError> {
-    savepoint(tx, |tx| fail(host, tx, request_id, code))
+    match savepoint(tx, |tx| fail(host, tx, request_id, code)) {
+        Err(StorageError::Corrupt(what)) => {
+            tracing::warn!(what = %what, "knock_approval_unreadable");
+            savepoint(tx, |tx| fail_unread(host, tx, request_id, code))
+        }
+        done => done,
+    }
+}
+
+/// [`add_failed`] for an approval whose rows don't all read, by single
+/// columns: it fails, its secret goes, the human hears of it, and the knocker
+/// is removed again ([`undo_add`]). The group is kept: it can't be told whether
+/// it is this instance's alone.
+fn fail_unread<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    request_id: &str,
+    code: &str,
+) -> Result<(), StorageError> {
+    let decision = Decision {
+        expect: &["pending", "auto", "approving"],
+        ..Decision::default()
+    };
+    if !knocks::decide(tx, request_id, "failed", host.now(), &decision)? {
+        return Ok(());
+    }
+    let group_id = knocks::group_of(tx, request_id)?;
+    let known = match &group_id {
+        None => true,
+        Some(group_id) => undo_add(host, tx, request_id, group_id)?,
+    };
+    let code = if known { code } else { KNOCKER_UNKNOWN };
+    let mut batch = Vec::new();
+    told_failed(host, tx, &mut batch, request_id, group_id.as_deref(), code)?;
+    host.notify_soon(batch);
+    tracing::info!(code, "knock_approval_failed");
+    Ok(())
+}
+
+/// The Add of `request_id` is in, but nothing follows it. If the approval had
+/// failed before (it lapsed, say, or the relay delivered an Add that it had
+/// refused), the knocker is removed again. Once, however often this runs.
+pub(super) fn landed_after_failure<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    batch: &mut Vec<Event>,
+    request_id: &str,
+    group_id: &str,
+) -> Result<(), StorageError> {
+    if knocks::failed(tx, request_id)? && !undo_add(host, tx, request_id, group_id)? {
+        let group_id = Some(group_id);
+        told_failed(host, tx, batch, request_id, group_id, KNOCKER_UNKNOWN)?;
+    }
+    Ok(())
+}
+
+/// Ends what the approval of `request_id` made in `group_id`: the rule's
+/// connection, and the knocker's place if they were added. The knocker is who
+/// the request names or, if that can't be read, the only other member of a group
+/// that never had an invite: the approval made the group. Nobody is removed on a
+/// guess: `false` if a knocker may be there who can't be told.
+fn undo_add<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    request_id: &str,
+    group_id: &str,
+) -> Result<bool, StorageError> {
+    match groups::get(tx, group_id) {
+        Err(StorageError::Corrupt(_)) => {} // it is there
+        group => {
+            if group?.is_none_or(|g| g.status != "active") {
+                return Ok(true);
+            }
+        }
+    }
+    let now = host.now();
+    let everyone = members::identities(tx, group_id)?;
+    let unread = everyone.iter().any(Option::is_none);
+    let mut others: Vec<String> = everyone.into_iter().flatten().collect();
+    others.retain(|other| *other != host.me());
+    let knocker = match (knocks::knocker_of(tx, request_id)?, &others[..]) {
+        (Some(identity), _) => identity,
+        (None, []) => return Ok(!unread),
+        (None, [only]) if !unread && !invites::any_of(tx, group_id)? => only.clone(),
+        (None, _) => return Ok(false),
+    };
+    trust_store::end_auto(tx, group_id, &knocker, now)?;
+    if !others.contains(&knocker) {
+        return Ok(!unread);
+    }
+    if !outbox::removes(tx, group_id, &knocker)? {
+        remove(host, tx, group_id, &knocker, now)?;
+    }
+    Ok(true)
+}
+
+/// Queues the removal of `identity`, which an approval added.
+fn remove<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    now: i64,
+) -> Result<(), StorageError> {
+    let payload = obj(vec![(
+        "intent",
+        obj(vec![("type", s("remove")), ("identity", s(identity))]),
+    )]);
+    outbox::enqueue(tx, "commit", Some(group_id), &payload, now)?;
+    host.wake_outbox();
+    Ok(())
+}
+
+/// Records for the human that the approval of `request_id` failed.
+fn told_failed<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    batch: &mut Vec<Event>,
+    request_id: &str,
+    group_id: Option<&str>,
+    code: &str,
+) -> Result<(), StorageError> {
+    let data = obj(vec![
+        ("request_id", s(request_id)),
+        ("group_id", opt(group_id)),
+        ("code", s(code)),
+    ]);
+    // An Add that lands later may show what the first event couldn't say.
+    let what = if code == KNOCKER_UNKNOWN {
+        code
+    } else {
+        "failed"
+    };
+    let cause = format!("knock={request_id}/{what}");
+    event(host, tx, batch, "knock_approval_failed", &cause, &data).map_err(aborted)
 }
 
 /// [`add_failed`]'s reads and writes, in its savepoint.
@@ -219,12 +361,7 @@ fn fail<H: KnockOwnerHost + ?Sized>(
         trust_store::end_auto(tx, &g.group_id, &req.identity, now)?;
         if g.status == "active" {
             if added {
-                let payload = obj(vec![(
-                    "intent",
-                    obj(vec![("type", s("remove")), ("identity", s(&req.identity))]),
-                )]);
-                outbox::enqueue(tx, "commit", Some(&g.group_id), &payload, now)?;
-                host.wake_outbox();
+                remove(host, tx, &g.group_id, &req.identity, now)?;
             } else if !shared {
                 // Nobody else was ever in it: it goes, here and in the
                 // core. Any invite it had is closed like a leaver's.
@@ -238,13 +375,8 @@ fn fail<H: KnockOwnerHost + ?Sized>(
         }
     }
     let mut batch = Vec::new();
-    let data = obj(vec![
-        ("request_id", s(request_id)),
-        ("group_id", opt(req.group_id.as_deref())),
-        ("code", s(code)),
-    ]);
-    let cause = format!("knock={request_id}/failed");
-    event(host, tx, &mut batch, "knock_approval_failed", &cause, &data).map_err(aborted)?;
+    let group_id = req.group_id.as_deref();
+    told_failed(host, tx, &mut batch, request_id, group_id, code)?;
     // Only once the failure is kept: the core's delete can't be undone.
     if let Some(gid) = gone {
         host.delete_group_soon(tx, &gid)?;
@@ -653,20 +785,36 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
     pub fn expire_due(&self, force: Option<&str>) -> Result<(), Failure> {
         let host = &self.host;
         let now = host.now();
-        let waiting = in_tx(host, |tx, _| {
-            Ok(knocks::in_states(tx, &["pending", "auto", "checking"])?)
-        })?;
-        for r in waiting {
+        // One by one: a row that doesn't read keeps no other from lapsing.
+        let ids = |states: &'static [&str]| {
+            in_tx(host, move |tx, _| Ok(knocks::ids_in_states(tx, states)?))
+        };
+        let read = |id: &str| match in_tx(host, |tx, _| Ok(knocks::get(tx, id)?)) {
+            Err(failure) if failure.kind == Kind::Fails => {
+                tracing::warn!(reason = %failure.reason, "knock_request_unreadable");
+                Ok(None)
+            }
+            read => read,
+        };
+        for id in ids(&["pending", "auto", "checking"])? {
+            let Some(r) = read(&id)? else {
+                continue;
+            };
             if knock_lapsed(now, r.lapses_at) || force == Some(r.request_id.as_str()) {
                 self.decide(&r, "expired", "knock_expired")?;
             }
         }
-        let approving = in_tx(host, |tx, _| Ok(knocks::in_states(tx, &["approving"])?))?;
-        for r in approving {
-            if now >= r.ts.saturating_add(GIVE_UP_SECS) {
-                in_tx(host, |tx, _| {
-                    Ok(add_failed(host, tx, &r.request_id, "lapsed")?)
-                })?;
+        for id in ids(&["approving"])? {
+            // One that doesn't read can't be completed either.
+            let due = read(&id)?.is_none_or(|r| now >= r.ts.saturating_add(GIVE_UP_SECS));
+            if !due {
+                continue;
+            }
+            match in_tx(host, |tx, _| Ok(add_failed(host, tx, &id, "lapsed")?)) {
+                Err(failure) if failure.kind == Kind::Fails => {
+                    tracing::warn!(reason = %failure.reason, "knock_approval_not_ended");
+                }
+                ended => ended?,
             }
         }
         Ok(())

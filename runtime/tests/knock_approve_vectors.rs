@@ -26,7 +26,7 @@ use agentconnect_runtime::platform::{
 };
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::store::Store;
-use agentconnect_runtime::store::{doors, knocks, trust};
+use agentconnect_runtime::store::{doors, groups, knocks, trust};
 use agentconnect_runtime::tokens::{Human, HumanDigest};
 use agentconnect_runtime::trust::{Introduced, Request};
 use serde_json::{Value, json};
@@ -1155,8 +1155,8 @@ fn the_deadlines_are_the_cores() {
     assert_eq!(owner::ADD_MARGIN_SECS, 60);
 }
 
-/// A stored group id that isn't one fails the approval's failure as a row
-/// that can't be read, and keeps nothing of it: the core's group is never
+/// A stored group id that isn't one is a row that can't be read: the approval
+/// fails and the human is told, but the group is kept, and the core's is never
 /// asked to go.
 #[test]
 fn a_stored_group_id_that_is_not_one_fails_closed() {
@@ -1187,14 +1187,14 @@ fn a_stored_group_id_that_is_not_one_fails_closed() {
             .transaction(|tx| Ok(owner::add_failed(host, tx, "kn-1", "lapsed")))
     })
     .unwrap();
-    assert!(matches!(r, Err(StorageError::Corrupt(_))), "{r:?}");
-    assert_eq!(status(&owner), "approving", "nothing kept");
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(status(&owner), "failed");
     let log = host.log.lock().unwrap().clone();
-    assert!(
-        !log.iter()
-            .any(|e| e[0] == "delete_group" || e[0] == "notify"),
-        "{log:?}"
-    );
+    assert!(!log.iter().any(|e| e[0] == "delete_group"), "{log:?}");
+    let told = log.iter().filter(|e| e[0] == "notify").count();
+    assert_eq!(told, 1, "{log:?}");
+    let kept = host.store.transaction(|tx| groups::get(tx, "not one!"));
+    assert!(kept.unwrap().is_some(), "the group's row");
 }
 
 /// A rule gone since it decided (its re-check scripted to stand): its knock's

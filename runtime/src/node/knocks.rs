@@ -2979,9 +2979,9 @@ mod tests {
     }
 
     /// A knock row the store can't read fails alone, as every other store
-    /// failure that won't pass does: the build fails the intent, and the
-    /// failure and the after-Add hooks fail the row. Retried, it would come
-    /// back on every pass and hold its group's commits.
+    /// failure that won't pass does: the build fails the intent, the failure
+    /// ends the approval, and there is nothing left to do after an Add.
+    /// Retried, it would come back on every pass and hold its group's commits.
     #[tokio::test]
     async fn a_corrupt_knock_row_fails_rather_than_waiting() {
         let (_dir, node, group) = node();
@@ -2996,10 +2996,9 @@ mod tests {
         execute(&node, "UPDATE knock_requests SET lapses_at = 'x'", &[]);
         let gid = agentconnect_core::encoding::b64_decode(&group, "group").unwrap();
         assert_eq!(build_add(&node, &gid, &intent()), Err(NotBuilt::Other));
-        assert!(
-            matches!(add_failed(&node, "kn-1", "failed"), Err(Stop::Error(_))),
-            "add_failed"
-        );
+        assert_eq!(add_failed(&node, "kn-1", "failed"), Ok(()));
+        assert_eq!(status(&node), text("failed"));
+        execute(&node, "UPDATE knock_requests SET status = 'approving'", &[]);
         let mut payload = crate::pyjson::loads(
             br#"{"intent": {"type": "knock_add", "request_id": "kn-1"}}"#,
             64,
@@ -3007,6 +3006,272 @@ mod tests {
         .unwrap();
         let after = after_add(&node, 1, &row, &intent(), &mut payload).await;
         assert!(matches!(after, Err(Stop::Error(_))), "after_add: {after:?}");
+    }
+
+    /// The knocker of [`seed`]'s request is in `group`, which its rule made a
+    /// connection of.
+    fn added(node: &Native, group: &str) {
+        execute(
+            node,
+            "INSERT INTO members (group_id, identity) VALUES (?, 'ac:v0:knocker')",
+            &[text(group)],
+        );
+        execute(
+            node,
+            "INSERT INTO auto_connections (group_id, identity, rule, anchor, via, request_id, \
+             rule_hash, approved_at) VALUES (?, 'ac:v0:knocker', 'od', 'owner_domain', \
+             'knock', 'kn-1', 'h-od', 0)",
+            &[text(group)],
+        );
+    }
+
+    /// What `after_add` leaves of [`seed`]'s request: its state, whether its
+    /// secret is kept, the codes the human is told and whose removal is queued.
+    async fn after_add_leaves(node: &Native, group: &str) -> (SqlValue, bool, Vec<String>, usize) {
+        let row = node
+            .tx(|tx| crate::store::groups::get(tx, group))
+            .unwrap()
+            .unwrap();
+        let mut payload = crate::pyjson::loads(
+            br#"{"intent": {"type": "knock_add", "request_id": "kn-1"}, "welcome": "x",
+                "welcome_sent": true}"#,
+            64,
+        )
+        .unwrap();
+        let after = after_add(node, 1, &row, &intent(), &mut payload).await;
+        assert!(matches!(after, Err(Stop::Error(_))), "{after:?}");
+        left(node)
+    }
+
+    fn left(node: &Native) -> (SqlValue, bool, Vec<String>, usize) {
+        let told = query(
+            node,
+            "SELECT json_extract(data, '$.code') FROM events \
+             WHERE type = 'knock_approval_failed'",
+            &[],
+        );
+        let told = told.into_iter().map(|mut r| match r.remove(0) {
+            SqlValue::Text(code) => code,
+            other => panic!("{other:?}"),
+        });
+        let kept = "SELECT 1 FROM knock_requests WHERE knock IS NOT NULL";
+        let removed = "SELECT 1 FROM outbox WHERE kind = 'commit' AND state = 'queued' \
+             AND payload LIKE '%\"remove\"%ac:v0:knocker%'";
+        (
+            status(node),
+            !query(node, kept, &[]).is_empty(),
+            told.collect(),
+            query(node, removed, &[]).len(),
+        )
+    }
+
+    /// A step after the Add that fails for good ends the approval at once: the
+    /// human hears of it, the secret goes, and the knocker is removed again.
+    #[tokio::test]
+    async fn a_step_that_fails_for_good_after_the_add_ends_the_approval() {
+        for damage in [
+            // Not the knock's own row, then that one.
+            "UPDATE auto_connections SET expires_at = 'x'",
+            "UPDATE knock_requests SET lapses_at = 'x'",
+            "UPDATE knock_requests SET received_at = 'x', group_id = x'00'",
+            "UPDATE knock_requests SET identity = x'00'",
+        ] {
+            let (_dir, node, group) = node();
+            seed(&node, "approving", &group, Some("od"));
+            added(&node, &group);
+            let add = r#"{"intent": {"type": "knock_add", "request_id": "kn-1"}}"#;
+            execute(
+                &node,
+                "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                 VALUES ('commit', ?, ?, 'sent', 0)",
+                &[text(&group), text(add)],
+            );
+            execute(&node, damage, &[]);
+            let ended = (text("failed"), false, vec!["failed".to_owned()], 1);
+            assert_eq!(after_add_leaves(&node, &group).await, ended, "{damage}");
+            let live = "SELECT 1 FROM auto_connections WHERE ended_at IS NULL";
+            assert!(query(&node, live, &[]).is_empty(), "{damage}");
+            // Nothing of it is told or queued again.
+            add_failed(&node, "kn-1", "failed").unwrap();
+            assert_eq!(left(&node), ended, "{damage}, again");
+        }
+    }
+
+    /// An Add that lands once its approval has failed, in a group that was kept:
+    /// the knocker is removed again, and queued for it once.
+    #[tokio::test]
+    async fn an_add_that_lands_after_its_approval_failed_is_undone() {
+        for (kept, told) in [
+            // The request can't be read, nor a member, and one that a human
+            // invited is there.
+            ("UPDATE knock_requests SET lapses_at = 'x'", "lapsed"),
+            ("UPDATE members SET instances = 'x'", "lapsed"),
+            (
+                "INSERT INTO members (group_id, identity) \
+                 SELECT group_id, 'ac:v0:guest' FROM groups",
+                "lapsed",
+            ),
+        ] {
+            let (_dir, node, group) = node();
+            seed(&node, "approving", &group, Some("od"));
+            execute(&node, "UPDATE knock_requests SET ts = 0", &[]);
+            execute(&node, kept, &[]);
+            let owner = OwnerKnocks::new(NodeKnockHost::new(&node).unwrap()).unwrap();
+            owner.expire_due(None).unwrap();
+            let ended = |removals| (text("failed"), false, vec![told.to_owned()], removals);
+            assert_eq!(left(&node), ended(0), "{kept}");
+
+            added(&node, &group);
+            let row = node
+                .tx(|tx| crate::store::groups::get(tx, &group))
+                .unwrap()
+                .unwrap();
+            for _ in 0..2 {
+                let mut payload = crate::pyjson::loads(
+                    br#"{"intent": {"type": "knock_add", "request_id": "kn-1"}, "welcome": "x"}"#,
+                    64,
+                )
+                .unwrap();
+                let _ = after_add(&node, 1, &row, &intent(), &mut payload).await;
+                assert_eq!(left(&node), ended(1), "{kept}");
+                assert!(payload.get("welcome_sent").is_none(), "{kept}");
+            }
+            let live = "SELECT 1 FROM auto_connections WHERE ended_at IS NULL";
+            assert!(query(&node, live, &[]).is_empty(), "{kept}");
+        }
+    }
+
+    /// The steps after an Add run again once the knock is approved: the knocker
+    /// stays.
+    #[tokio::test]
+    async fn an_approved_knocker_stays_when_the_steps_run_again() {
+        let (_dir, node, group) = node();
+        seed(&node, "approved", &group, Some("od"));
+        added(&node, &group);
+        let row = node
+            .tx(|tx| crate::store::groups::get(tx, &group))
+            .unwrap()
+            .unwrap();
+        let mut payload = crate::pyjson::loads(br#"{"welcome": "x"}"#, 64).unwrap();
+        let again = after_add(&node, 1, &row, &intent(), &mut payload).await;
+        assert_eq!(again, Ok(()));
+        let (state, _, told, removals) = left(&node);
+        assert_eq!((state, told, removals), (text("approved"), vec![], 0));
+        let live = "SELECT 1 FROM auto_connections WHERE ended_at IS NULL";
+        assert_eq!(query(&node, live, &[]).len(), 1);
+    }
+
+    /// A member whose name can't be read may be the knocker: the human is told
+    /// so, and other approvals lapse all the same.
+    #[tokio::test]
+    async fn an_unreadable_member_keeps_no_other_approval_from_lapsing() {
+        for known in [true, false] {
+            let (_dir, node, group) = node();
+            seed(&node, "approving", &group, None);
+            added(&node, &group);
+            execute(
+                &node,
+                "INSERT INTO knock_requests SELECT 'kn-2', 'k-2', door_id, directory, name, \
+                 'ac:v0:other', mailbox_id, kp_ref, display_name, note, 0, 0, received_at + 1, \
+                 knock, 'approving', NULL, purpose, decided_at, NULL, NULL, NULL, owner_domain, \
+                 owner_check, intro_id FROM knock_requests",
+                &[],
+            );
+            execute(&node, "UPDATE knock_requests SET ts = 0", &[]);
+            execute(
+                &node,
+                "UPDATE members SET identity = x'00' WHERE identity = 'ac:v0:knocker'",
+                &[],
+            );
+            if !known {
+                let unread = "UPDATE knock_requests SET identity = x'00' WHERE request_id = 'kn-1'";
+                execute(&node, unread, &[]);
+            }
+            let owner = OwnerKnocks::new(NodeKnockHost::new(&node).unwrap()).unwrap();
+            owner.expire_due(None).unwrap();
+            let states = "SELECT DISTINCT status, knock IS NULL FROM knock_requests";
+            assert_eq!(
+                query(&node, states, &[]),
+                [[text("failed"), SqlValue::Integer(1)]]
+            );
+            let (_, _, told, removals) = left(&node);
+            assert_eq!(
+                (told, removals),
+                (vec!["knocker_unknown".into(), "lapsed".into()], 0)
+            );
+        }
+    }
+
+    /// In a group this instance has left there is nobody to remove.
+    #[tokio::test]
+    async fn an_unreadable_approval_queues_nothing_in_a_group_that_was_left() {
+        let (_dir, node, group) = node();
+        seed(&node, "approving", &group, None);
+        added(&node, &group);
+        execute(&node, "UPDATE groups SET status = 'left'", &[]);
+        execute(&node, "UPDATE knock_requests SET lapses_at = 'x'", &[]);
+        assert_eq!(
+            after_add_leaves(&node, &group).await,
+            (text("failed"), false, vec!["failed".to_owned()], 0)
+        );
+    }
+
+    /// A request whose row can't be read keeps no other from lapsing, and an
+    /// approval among them ends as one that can't be completed.
+    #[tokio::test]
+    async fn an_unreadable_request_keeps_no_other_from_lapsing() {
+        for (unread, ends) in [("pending", "pending"), ("approving", "failed")] {
+            let (_dir, node, group) = node();
+            seed(&node, unread, &group, None);
+            execute(
+                &node,
+                "INSERT INTO knock_requests SELECT 'kn-2', 'k-2', door_id, directory, name, \
+                 'ac:v0:other', mailbox_id, kp_ref, display_name, note, 0, 0, received_at + 1, \
+                 knock, 'pending', NULL, purpose, decided_at, NULL, NULL, NULL, owner_domain, \
+                 owner_check, intro_id FROM knock_requests",
+                &[],
+            );
+            execute(
+                &node,
+                "UPDATE knock_requests SET ts = 'x', lapses_at = 'x' WHERE request_id = 'kn-1'",
+                &[],
+            );
+            let owner = OwnerKnocks::new(NodeKnockHost::new(&node).unwrap()).unwrap();
+            owner.expire_due(None).unwrap();
+            assert_eq!(
+                query(
+                    &node,
+                    "SELECT status FROM knock_requests ORDER BY request_id",
+                    &[]
+                ),
+                [[text(ends)], [text("expired")]],
+                "{unread}"
+            );
+        }
+    }
+
+    /// Nobody is removed on a guess: the approval ends, and the human is told
+    /// that it isn't known who was added.
+    #[tokio::test]
+    async fn an_approval_whose_knocker_cant_be_told_removes_nobody() {
+        for guest in [
+            // Two others, and one who may have come by an invite.
+            "INSERT INTO members (group_id, identity) VALUES (?, 'ac:v0:another')",
+            "INSERT INTO invites (invite_id, group_id, expires_at, max_uses, created_at, status) \
+             VALUES ('i-1', ?, 0, 1, 0, 'exhausted')",
+        ] {
+            let (_dir, node, group) = node();
+            seed(&node, "approving", &group, None);
+            added(&node, &group);
+            execute(&node, guest, &[text(&group)]);
+            execute(&node, "UPDATE knock_requests SET identity = x'00'", &[]);
+            let unknown = vec!["knocker_unknown".to_owned()];
+            assert_eq!(
+                after_add_leaves(&node, &group).await,
+                (text("failed"), false, unknown, 0),
+                "{guest}"
+            );
+        }
     }
 
     /// A store error that may pass (here a missing table, which the store

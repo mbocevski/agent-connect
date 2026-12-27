@@ -697,6 +697,12 @@ agentconnect trust rule disable front-door --end-connections --withdraw-listing
 | `introduction_received` | owner | `intro_id`, `group_id`, `introducer`, `introduced`, `fingerprint`, `origin`, `expires_at` | human |
 | `introduction_used` | owner | `intro_id`, `introducer`, `request_id` | human |
 
+`knock_approval_failed` comes at once when a step after the approval fails for
+good, and the knocker is removed again if they were added. With the code
+`knocker_unknown` the daemon could not read who that was, so nobody was removed:
+look at the members of the group in `group_id`, and remove whoever should not be
+there.
+
 No event carries a knocker's name or note: those are shown to the human
 only, in the approval, and deleted once it is decided.
 
