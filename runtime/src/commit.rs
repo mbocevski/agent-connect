@@ -387,8 +387,9 @@ pub trait CommitHost: Sync {
     /// The store's.
     fn invite_revoked(&self, invite_id: &str) -> Result<bool, Stop>;
 
-    /// Whether something waits in the group that a key update gives way to:
-    /// a change that the runtime doesn't make by itself, or a leave.
+    /// Whether a queued key update isn't to be made: something waits in the
+    /// group that it gives way to, a change that the runtime doesn't make by
+    /// itself or a leave, or so many old keys are kept that it makes none.
     ///
     /// # Errors
     ///

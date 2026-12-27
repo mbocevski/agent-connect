@@ -1402,6 +1402,13 @@ and raises no event. If the key hasn't been renewed for 72 hours, the log says
 so (`own_key_overdue`), and `agentconnect groups show` marks the key as overdue.
 It also names a reason that keeps the renewals from being made.
 
+One such reason is `kept_keys`: the instance has 64 keys for the group, old ones
+included, because the other members haven't been seen to follow its changes.
+Until they are, it renews its key neither daily nor before a message, nor when
+you add a member. What you change yourself, such as removing a member, still
+works. This version doesn't keep old keys yet, so you won't see this
+reason.
+
 After an upgrade, a daemon that has learned something the group's other members
 need to know of renews its key once in each group. This holds for every member.
 It takes up to an hour in a group of up to 6 instances, and about 10 minutes

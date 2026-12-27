@@ -564,7 +564,12 @@ impl<T: Transport + 'static, M: Timer + 'static> CommitHost for Committer<'_, T,
     }
 
     fn gives_way(&self, group_id: &str) -> Result<bool, Stop> {
-        self.stored(|tx| outbox::asked_change(tx, group_id))
+        if self.stored(|tx| outbox::asked_change(tx, group_id))? {
+            return Ok(true);
+        }
+        // Building the commit meets the same failure, and says what comes of it.
+        let many = self.core(group_id, |c, g| g.keeps_many_keys(c));
+        Ok(many.unwrap_or(false))
     }
 
     fn renewal_held(&self, group_id: &str, renews: Option<&str>) -> Result<bool, Stop> {

@@ -38,8 +38,8 @@ pub const LOST_IN_A_ROW: u32 = 3;
 /// is kept.
 pub const REFUSED_HOLDS_SECS: i64 = 24 * HOUR;
 
-/// Old leaf keys beside which no Update is made.
-pub const KEPT_KEYS: usize = 64;
+/// Old leaf keys beside which no Update is made: the current one counts too.
+pub const KEPT_KEYS: usize = agentconnect_core::group::QUIET_AT_KEYS - 1;
 
 /// A leaf this old is overdue: the group's details and the log say so.
 pub const OVERDUE_SECS: i64 = 72 * HOUR;

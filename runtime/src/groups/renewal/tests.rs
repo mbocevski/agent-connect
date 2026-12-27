@@ -199,8 +199,13 @@ fn who_renews_its_key_by_itself() {
             false,
             Some("succession"),
         ),
-        ("63 keys", |v| v.kept_keys = 63, true, None),
-        ("64 keys", |v| v.kept_keys = 64, false, Some("kept_keys")),
+        ("62 old keys", |v| v.kept_keys = 62, true, None),
+        (
+            "63 old keys",
+            |v| v.kept_keys = 63,
+            false,
+            Some("kept_keys"),
+        ),
         (
             "plain member after an upgrade",
             |v| (v.in_charge, v.is_current) = (false, false),

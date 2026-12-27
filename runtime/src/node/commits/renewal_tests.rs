@@ -831,3 +831,106 @@ async fn each_of_the_keys_times_is_counted() {
         0
     );
 }
+
+/// Lets the node keep old keys, and has it drop updates of its own until it
+/// keeps `n`, besides its current one.
+fn keeps(w: &World, n: usize) {
+    let databases = w.node.databases().unwrap();
+    let mut client = databases.client().lock().unwrap();
+    client.keep_leaf_keys_for_testing(true);
+    let gid = b64_decode(&w.id, "group_id").unwrap();
+    let mut group = client.load_group(&gid).unwrap().unwrap();
+    while group.own_leaf(&client).unwrap().kept_keys < n {
+        group.update(&client).unwrap();
+        group.discard_pending_commit(&client).unwrap();
+    }
+}
+
+/// The other member's next two commits: by the second it has followed.
+async fn follows(w: &mut World) {
+    for _ in 0..2 {
+        let commit = w.update();
+        arrives(w, &commit).await;
+    }
+}
+
+/// With 64 keys, the current one counted, no daily update starts, until the others are seen to
+/// have followed.
+#[tokio::test]
+async fn no_update_starts_while_there_are_64_keys() {
+    let mut w = admin().await;
+    keeps(&w, 63);
+    due(&w);
+    check(&w);
+    assert_eq!(started(&w), None);
+    follows(&mut w).await;
+    check(&w);
+    assert!(started(&w).is_some());
+}
+
+/// Nor does one go before a message, which goes by itself. One key fewer, or
+/// once the others have followed, it does.
+#[tokio::test]
+async fn a_message_goes_without_an_update_while_there_are_64_keys() {
+    let mut w = admin().await;
+    keeps(&w, 62);
+    for (kinds, then) in [
+        (&["commit", "application"][..], "fill"),
+        (&["application"], "follow"),
+        (&["commit", "application"], "end"),
+    ] {
+        write(&w.node, "UPDATE groups SET last_own_commit_at = 0");
+        crate::node::outbox::tests::queue(&w.node, &w.id);
+        let relay = async {
+            for kind in kinds {
+                let sent = next(&mut w.peer).await;
+                assert_eq!(sent["env"]["kind"], *kind, "before: {then}");
+                say(&w.peer, &accepted(&sent));
+                if *kind == "commit" {
+                    let commit = sent["env"]["ct"].as_str().unwrap();
+                    let commit = b64_decode(commit, "ct").unwrap();
+                    w.theirs.process(&w.them, &commit).unwrap();
+                }
+            }
+        };
+        tokio::join!(step(&w.node), relay);
+        match then {
+            "fill" => keeps(&w, 63),
+            "follow" => follows(&mut w).await,
+            _ => {}
+        }
+    }
+}
+
+/// An update that was queued before is dropped, and nothing is said of it. A
+/// change that a person made is built all the same.
+#[tokio::test]
+async fn a_queued_update_is_dropped_once_there_are_64_keys() {
+    let floor = r#"{"type": "policy", "changes": {"floor": "moderated"}}"#;
+    let dropped = Ran::Failed(BENIGN.into());
+    for (intent, ends, commits) in [(r#"{"type": "update"}"#, dropped, 0), (floor, Ran::Done, 1)] {
+        let mut w = admin().await;
+        let seq = queue_commit(&w.node, &w.id, intent);
+        keeps(&w, 63);
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!((ran, sent.len()), (Ok(ends), commits));
+    }
+}
+
+/// An update of a group that the core doesn't have ends, and isn't tried again
+/// and again.
+#[tokio::test]
+async fn a_queued_update_of_a_group_the_core_doesnt_have_ends() {
+    let mut w = admin().await;
+    let seq = queue_commit(&w.node, &w.id, r#"{"type": "update"}"#);
+    {
+        let databases = w.node.databases().unwrap();
+        let client = databases.client().lock().unwrap();
+        let gid = b64_decode(&w.id, "group_id").unwrap();
+        let group = client.load_group(&gid).unwrap().unwrap();
+        group.delete(&client).unwrap();
+    }
+    let (ran, sent) = run(&mut w, seq, 0).await;
+    assert!(matches!(ran, Ok(Ran::Failed(_))), "{ran:?}");
+    assert_eq!(sent.len(), 0);
+}
