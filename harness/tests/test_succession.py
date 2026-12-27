@@ -198,7 +198,9 @@ async def test_other_commits_keep_votes_and_the_owners_end_them(cluster: Cluster
         b.advance_alone(seconds)
 
     await b_alone(UPDATE_AFTER_SECS)
-    await advance_until(b_alone, 600, lambda: c.epoch(gid) > epoch)
+    # A step that comes while b confirms its commit makes it try again later,
+    # by its own clock: that goes on until b is done.
+    await advance_until(b_alone, 600, lambda: c.epoch(gid) > epoch and not b.outbox_queued)
     await converged([o, a, b, c], gid)
     assert c.epoch(gid) == epoch + 1
     assert kept(c, gid) == [(a.me, c.me)]
