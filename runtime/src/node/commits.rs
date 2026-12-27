@@ -1232,7 +1232,7 @@ mod policy_tests;
 #[cfg(test)]
 mod removal_tests;
 #[cfg(test)]
-mod renewal_tests;
+pub(super) mod renewal_tests;
 
 #[cfg(test)]
 mod tests {

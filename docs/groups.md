@@ -574,6 +574,11 @@ works like this (SPEC [§9.2](../SPEC.md#92-authorisation-of-commits)):
 3. One member commits it: the one with the lowest leaf that isn't leaving
    itself. If the leave is still pending 60 seconds after a member first saw
    it, the next member commits it, then the one after that, a minute apart.
+   A member that keeps many old keys of the group (64 or more, see
+   [Key updates](#key-updates)) goes after everyone's turn, at most 30 minutes
+   later than otherwise, and tries again every 30 minutes instead of every
+   minute, since each such commit adds one more key. This version doesn't keep
+   old keys yet, so all members take their ordinary turn.
    Another commit ends the proposal, and the leaver proposes again; that is
    the same leave, and the wait goes on. So committing often no longer restarts
    the wait. Once the member is out, its next leave after it came back is a new

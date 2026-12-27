@@ -525,6 +525,11 @@ impl FollowupHost for Host<'_> {
             .collect())
     }
 
+    /// None, and no call: the recorded cases know nothing of old keys.
+    fn kept_leaf_keys(&self, _: &str) -> Result<usize, GroupError> {
+        Ok(0)
+    }
+
     fn pending_approval(&self, _: &str) -> Result<bool, GroupError> {
         self.call("approvals:pending".into());
         Ok(self.case["approvals"].as_bool().unwrap())

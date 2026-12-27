@@ -19,7 +19,8 @@ pub mod rejoin;
 pub mod renewal;
 pub mod roles;
 pub use cadence::{
-    Pace, UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, update_due, update_threshold, weekly_update_due,
+    Pace, UPDATE_AFTER_MESSAGES, UPDATE_AFTER_SECS, turn, update_due, update_threshold,
+    weekly_update_due,
 };
 
 /// The fields a policy change may set (`POLICY_FIELDS`), as a request
@@ -2113,6 +2114,14 @@ pub trait FollowupHost: MemberHost {
     /// The core's.
     fn pending_leaves(&self, group_id: &str) -> Result<Vec<Json>, GroupError>;
 
+    /// How many old leaf keys this instance keeps for the group beside its
+    /// current one, none while it keeps no more of them.
+    ///
+    /// # Errors
+    ///
+    /// The core's.
+    fn kept_leaf_keys(&self, group_id: &str) -> Result<usize, GroupError>;
+
     /// Whether a join request for the group waits for the human
     /// (`Store.approvals("pending")`).
     ///
@@ -2132,6 +2141,11 @@ pub trait FollowupHost: MemberHost {
 /// How long each staying instance, after the lowest, waits its turn to
 /// commit the epoch's pending leaves (`LEAVE_COMMIT_GRACE_SECS`).
 pub const LEAVE_COMMIT_GRACE_SECS: i64 = 60;
+
+/// How long an instance with 64 leaf keys or more waits after a try to commit
+/// the pending leaves, instead of [`LEAVE_COMMIT_GRACE_SECS`]: a refused commit
+/// can add a key too.
+pub const LEAVE_COMMIT_RARE_SECS: i64 = 30 * LEAVE_COMMIT_GRACE_SECS;
 
 fn proposals_queued<H: FollowupHost + ?Sized>(
     host: &H,
@@ -2181,7 +2195,8 @@ struct LeavesSeen {
     /// leave whose proposal ended with its epoch is kept, since it may be
     /// proposed again, until its leaf is gone ([`forget_leaves`]).
     first: Vec<(String, i64)>,
-    /// This instance's last try to commit them, in `epoch` only.
+    /// This instance's last try to commit them, in `epoch` only, or in an
+    /// earlier one if its tries are rare ([`LEAVE_COMMIT_RARE_SECS`]).
     tried: Option<i64>,
 }
 
@@ -2193,6 +2208,7 @@ impl LeavesSeen {
         leaves: &[Json],
         leaving: &[i64],
         epoch: i64,
+        rare: bool,
         now: i64,
     ) -> Result<Self, GroupError> {
         // Python's `type(v) is int`: neither a bool nor a float is one. And
@@ -2224,7 +2240,7 @@ impl LeavesSeen {
         let current = old
             .get("epoch")
             .is_some_and(|e| py_eq(e, &Json::Number(epoch.into())));
-        let tried = old.get("tried").filter(|_| current).and_then(time);
+        let tried = old.get("tried").filter(|_| current || rare).and_then(time);
         Ok(Self {
             epoch,
             first,
@@ -2295,8 +2311,9 @@ pub fn forget_leaves<H: MemberHost + ?Sized>(
 /// (`check_leaves`): the lowest leaf not itself leaving at once, the next
 /// one after [`LEAVE_COMMIT_GRACE_SECS`], and so on, counted from when this
 /// instance first saw one of them, in whatever epoch: a member that commits
-/// often without the leave can't restart the wait. When to check again, or
-/// `None`.
+/// often without the leave can't restart the wait. One with 64 leaf keys or
+/// more goes after everyone's turn ([`turn`]), and tries again after
+/// [`LEAVE_COMMIT_RARE_SECS`] (ADR-014). When to check again, or `None`.
 ///
 /// # Errors
 ///
@@ -2320,7 +2337,9 @@ pub fn check_leaves<H: FollowupHost + ?Sized>(
     let epoch = host.epoch(group_id)?;
     let leaves = host.leaves(group_id)?;
     let leaving_leaves: Vec<i64> = pending.iter().map(leaf_of).collect::<Result<_, _>>()?;
-    let mut seen = LeavesSeen::read(&text, &leaves, &leaving_leaves, epoch, now)?;
+    let kept_keys = host.kept_leaf_keys(group_id)?;
+    let rare = Pace::of(kept_keys) != Pace::Daily;
+    let mut seen = LeavesSeen::read(&text, &leaves, &leaving_leaves, epoch, rare, now)?;
     let kept = seen.record();
     if kept != text {
         host.kv_set(&key, &kept)?;
@@ -2356,14 +2375,21 @@ pub fn check_leaves<H: FollowupHost + ?Sized>(
             first = first.min(*at);
         }
     }
-    let turn = i64::try_from(position)
+    let turn = i64::try_from(turn(kept_keys, candidates.len(), position))
         .map_err(|_| GroupError::Corrupt("more leaves than turns".into()))?;
     let mut due = first.saturating_add(turn.saturating_mul(LEAVE_COMMIT_GRACE_SECS));
     if let Some(tried) = seen.tried {
-        due = due.max(tried.saturating_add(LEAVE_COMMIT_GRACE_SECS));
+        let wait = if rare {
+            LEAVE_COMMIT_RARE_SECS
+        } else {
+            LEAVE_COMMIT_GRACE_SECS
+        };
+        due = due.max(tried.saturating_add(wait));
     }
+    let soon = now.saturating_add(LEAVE_COMMIT_GRACE_SECS);
     if now < due {
-        return Ok(Some(due));
+        // Its old keys may go before then, and its ordinary turn is back.
+        return Ok(Some(if rare { due.min(soon) } else { due }));
     }
     if !proposals_queued(host, group_id)? {
         let intent = object(vec![("type", Json::String("proposals".into()))]);
@@ -2372,7 +2398,7 @@ pub fn check_leaves<H: FollowupHost + ?Sized>(
         host.kv_set(&key, &seen.record())?;
     }
     // Check again later: the commit may lose a race or fail.
-    Ok(Some(now.saturating_add(LEAVE_COMMIT_GRACE_SECS)))
+    Ok(Some(soon))
 }
 
 /// Another member proposed its own removal (`on_leave_proposed`), in the

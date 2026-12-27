@@ -2435,8 +2435,10 @@ Notes on the table:
   commits them is the one with the lowest leaf index among those not
   themselves leaving. If it doesn't, the others SHOULD step in one after the
   other, by leaf index (the reference daemon has each wait 60 s for the one
-  before it). Each member counts that wait from when it first saw the leave,
-  not from the start of the epoch: a leave proposed again after a commit is
+  before it, and one that keeps many old leaf keys go after everyone's
+  turn, at most 30 turns later than its own; ADR-014). Each member counts
+  that wait from when it first saw the leave, not from the start of the
+  epoch: a leave proposed again after a commit is
   the same leave until its leaf is gone. Otherwise a member that commits
   often, without the leave, could hold it up for good. MLS encrypts no
   application message while a proposal waits for its commit (RFC 9420
