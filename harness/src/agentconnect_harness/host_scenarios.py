@@ -38,6 +38,22 @@ HOST_SCENARIOS: Mapping[str, tuple[str, ...] | None] = {
 }
 
 
+#: The scenarios a browser member runs so far, as above. Every other one is
+#: expected to fail on the ``browser`` host (harness/CONTRACT.md).
+BROWSER_SCENARIOS: Mapping[str, tuple[str, ...]] = {
+    "scenarios": (
+        "test_one_to_one_lifecycle",
+        "test_restart_mid_conversation_loses_nothing",
+    ),
+}
+
+
+def in_a_browser(module: str, test: str) -> bool:
+    """Whether the browser member runs the scenario ``test`` of ``module``."""
+    name = module.rpartition(".")[2].removeprefix("test_")
+    return test in BROWSER_SCENARIOS.get(name, ())
+
+
 def on_shipped_hosts(module: str, test: str) -> bool:
     """Whether the scenario ``test`` of the file ``module`` (``test_api``) is
     about a host itself."""

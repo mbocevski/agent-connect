@@ -2,18 +2,19 @@
 
 What the AgentConnect runtime must pass, on every host it runs under. The
 runtime is the Rust one ([ADR-011](../docs/adr/011-runtime-in-rust.md)); a
-browser member will run the same code as WebAssembly.
+browser member runs the same code as WebAssembly.
 
 ## What is in it
 
 - **The harness scenarios** (`harness/tests`). Each runs once per host:
   - `rust`: the runtime with no host around it, opened through core-py's
     `agentconnect_core.Node`;
-  - `browser`: the runtime as WebAssembly, a browser member (ADR-011
-    phase 4). Every scenario is expected to fail on it
-    (`BrowserRuntimeMissingError`, strict) until the browser member runs it,
-    so one that starts passing shows up, and its mark comes off. In the fast
-    tier it will run as WebAssembly in Node, on a test storage without OPFS.
+  - `browser`: the runtime as WebAssembly in Node, a browser member (ADR-011
+    phase 4). It runs the scenarios in `BROWSER_SCENARIOS`
+    (`agentconnect_harness/host_scenarios.py`); every other one is expected to
+    fail on it (`BrowserRuntimeMissingError`) until it is listed there.
+    The listed ones need the WebAssembly build, so `just wasm` runs them, in CI
+    too, and `just test` skips them ([below](#the-browser-host)).
 
   The scenarios about a host itself (`HOST_SCENARIOS` in
   `agentconnect_harness/host_scenarios.py`: its start and stop, its
@@ -137,6 +138,25 @@ record a node logs to stderr, one redacted JSON line each, which pytest
 shows for a failed scenario. Every node in the run writes to the same
 stderr: a node's `daemon_started` names its identity as
 `agentconnect.log.hid(node.me)` (`TESTING.md`, the multi-node harness).
+
+## The `browser` host
+
+`Cluster.node` starts a browser member in a Node process of its own
+(`agentconnect_harness/browser_node.py`, `runtime-wasm/tests/member.mjs`), on
+the test build of runtime-wasm, SQLite's memory VFS and a keystore in memory,
+both kept over a `restart`. OPFS and IndexedDB are for the headless-browser
+set. A cluster's first node is native, on `rust`: a browser member creates no
+group.
+
+The process serves the node's routes on a socket, so the harness drives it as
+it does the `rust` host's. It answers them through the two handles an
+application has and nothing else: a call with the human's token goes through
+the agent's handle, and through the human's only if the route is the human's.
+What a browser member may not do is refused there as it is in a browser.
+The one read past the handles is the view's fingerprint (`state`).
+
+Its time is the cluster's: it moves with `Cluster.advance` only, and wakes the
+node's timers that are due.
 
 Moving the clock:
 
