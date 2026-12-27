@@ -535,6 +535,11 @@ So an application on the browser host:
 **Creating a group is refused in a browser** (`403 not_permitted`), since its
 creator owns it.
 
+**Creating an invite is refused there too** (`403 not_permitted`), also in a
+group that lets its members invite. The member that invited has to approve the
+join (SPEC §6.2), and nobody can do that in a browser: whoever used such an
+invite would wait until it is over. A member outside a browser invites.
+
 ### 8. Effort
 
 The figures first written here were a pre-code estimate, from the code's

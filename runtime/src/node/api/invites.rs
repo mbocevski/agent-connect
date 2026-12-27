@@ -213,7 +213,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// # Errors
     ///
     /// The request's (a field of the wrong type, `400`; the agent's replica
-    /// or `--pinned-only` invite, `403 human_only`); `404 not_found` for a
+    /// or `--pinned-only` invite, `403 human_only`); `403 not_permitted` for
+    /// a browser's member; `404 not_found` for a
     /// group the agent doesn't see; the
     /// invite service's refusals; `500 internal` for a failure.
     pub async fn create_invite(
@@ -227,6 +228,15 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Caller::Agent => None,
             Caller::Restricted => return Err(not_for_the_tier()),
         };
+        // Only this member could approve the join (SPEC §6.2), and nobody can
+        // in a browser: the joiner would wait until the invite is over.
+        if !self.may_own {
+            return Err(refuse(
+                403,
+                "not_permitted",
+                "nobody can approve a join in a browser: ask a member outside a browser to invite",
+            ));
+        }
         let host = self.invites_host();
         let created = match create(group_id, body, human)? {
             Create::Plain(new) => {

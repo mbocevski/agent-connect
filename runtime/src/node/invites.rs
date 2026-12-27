@@ -586,6 +586,34 @@ mod tests {
         );
     }
 
+    /// A browser member (ADR-011 §7) makes no invite of any kind, since
+    /// nobody there could approve the join: nothing is kept, and nothing
+    /// reaches the relay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_browser_member_makes_no_invite() {
+        let mut w = world();
+        w.node.may_own = false;
+        let digest = HumanDigest::for_tests("t");
+        let human = Caller::Human(digest.admit("t").unwrap());
+        for (caller, new) in [
+            (&Caller::Agent, json!({})),
+            (&human, json!({})),
+            (&human, json!({"replica": true})),
+        ] {
+            let refused = w
+                .node
+                .create_invite(caller, &w.group, &body(&new))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.status, refused.code.as_str()),
+                (403, "not_permitted"),
+                "{new}"
+            );
+        }
+        assert_eq!(requests(&w), []);
+    }
+
     /// A plain invite is the agent's API's, for the human too: a group the
     /// agent doesn't see is no group. Nothing reaches the relay.
     #[tokio::test(flavor = "current_thread")]
