@@ -275,6 +275,81 @@ def test_removing_a_worktree_removes_the_build_directory_the_hook_gave_it(repo: 
     assert cache.parent.is_dir(), "the root stays"
 
 
+def _list_of(repo: Repo, where: Path) -> Path:
+    return Path(repo.git("rev-parse", "--absolute-git-dir", cwd=where)) / "ac-target-dirs"
+
+
+def _name_of(worktree: Path) -> str:
+    return subprocess.run(
+        [str(SCRIPT.parent / "target-dir.sh"), "--name", str(worktree)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _built(directory: Path) -> Path:
+    directory.mkdir(parents=True)
+    (directory / "artifact").write_text("x", encoding="utf-8")
+    return directory
+
+
+def test_removing_a_worktree_removes_what_the_hook_built_in_a_named_directory(
+    repo: Repo, tmp_path: Path
+) -> None:
+    where = merged(repo, "feat-1")
+    shared = (tmp_path / "named").resolve()
+    built = _built(shared / _name_of(where))
+    beside = _built(shared / "debug")
+    _list_of(repo, where).write_text(f"{built}\n{shared / 'gone'}\n", encoding="utf-8")
+    result = repo.run("--mine", "feat-1", "--yes")
+    assert result.returncode == 0, result.stderr
+    assert not built.exists()
+    assert beside.exists()
+    assert f"removed its build directory {built}" in result.stdout
+
+
+def test_only_a_directory_with_the_worktrees_own_name_and_checksum_is_removed(
+    repo: Repo, tmp_path: Path
+) -> None:
+    """The list is only a list: whatever else it names stays."""
+    where = merged(repo, "feat-1")
+    other = repo.branch("feat-2")
+    shared = (tmp_path / "named").resolve()
+    name = _name_of(where)
+    kept = [
+        _built(shared / _name_of(other)),
+        _built(shared / f"{name.rsplit('-', 1)[0]}-1"),
+        _built(shared / "debug"),
+        shared,
+    ]
+    _list_of(repo, where).write_text("".join(f"{d}\n" for d in kept), encoding="utf-8")
+    result = repo.run("--mine", "feat-1", "--yes")
+    assert result.returncode == 0, result.stderr
+    assert not where.exists()
+    assert all(d.is_dir() for d in kept)
+
+
+@pytest.mark.parametrize("link_at", ["the directory", "its parent"])
+def test_a_listed_directory_reached_through_a_link_is_not_followed(
+    repo: Repo, tmp_path: Path, link_at: str
+) -> None:
+    where = merged(repo, "feat-1")
+    root = tmp_path.resolve()
+    name = _name_of(where)
+    victim = _built(root / "elsewhere" / name)
+    named = root / "named"
+    if link_at == "the directory":
+        named.mkdir()
+        (named / name).symlink_to(victim)
+    else:
+        named.symlink_to(victim.parent)
+    _list_of(repo, where).write_text(f"{named / name}\n", encoding="utf-8")
+    result = repo.run("--mine", "feat-1", "--yes")
+    assert result.returncode == 0, result.stderr
+    assert (victim / "artifact").exists()
+
+
 def test_a_worktree_that_is_kept_keeps_its_build_directory(repo: Repo) -> None:
     where = merged(repo, "feat-1")
     (where / "scratch.txt").write_text("not committed", encoding="utf-8")

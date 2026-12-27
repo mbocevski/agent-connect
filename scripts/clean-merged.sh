@@ -44,6 +44,17 @@ usage() {
     exit 2
 }
 
+# Delete a build directory that one of the two functions below has judged.
+delete_dir() {
+    local dir="$1"
+    if command -v ionice >/dev/null 2>&1; then
+        nice -n 19 ionice -c3 rm -rf -- "$dir"
+    else
+        nice -n 19 rm -rf -- "$dir"
+    fi
+    echo "clean-merged: removed its build directory $dir"
+}
+
 # Remove a worktree's build directory under the per-user root, at idle
 # priority. Only a directory the hook derives is removed: one component under
 # a root that scripts/target-dir.sh finds safe (a real directory of yours that
@@ -58,12 +69,21 @@ remove_cache() {
     }
     [[ -n "$root" ]] || return 0 # no root, nothing built under it
     [[ "$dir" == "$root"/* && "${dir#"$root"/}" =~ ^[^/]+-[0-9]+$ && -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 0
-    if command -v ionice >/dev/null 2>&1; then
-        nice -n 19 ionice -c3 rm -rf -- "$dir"
-    else
-        nice -n 19 rm -rf -- "$dir"
-    fi
-    echo "clean-merged: removed its build directory $dir"
+    delete_dir "$dir"
+}
+
+# Remove the build directories the hook made inside a CARGO_TARGET_DIR that was
+# named: those listed for the worktree ($1, one path a line) whose name is the
+# worktree's own ($2, its name and the checksum of its path). The list is only
+# a list: a directory of another name, one that isn't yours, and one that is
+# reached through a link are left alone.
+remove_named_caches() {
+    local dir
+    while IFS= read -r dir; do
+        [[ -n "$2" && "$dir" == /* && "${dir##*/}" == "$2" && -d "$dir" && ! -L "$dir" && -O "$dir" ]] || continue
+        [[ "$(cd "$dir" 2>/dev/null && pwd -P)" == "$dir" ]] || continue
+        delete_dir "$dir"
+    done <<<"$1"
 }
 
 scripts="$(cd "$(dirname "$0")" && pwd)"
@@ -276,11 +296,15 @@ while IFS= read -r branch; do
         removed=$((removed + 1))
         continue
     fi
-    cache=""
+    cache="" named="" name=""
     if [[ -n "$path" ]]; then
         # Where the pre-push hook builds for this worktree when no target
         # directory is named (tens of gigabytes), found before the worktree goes.
         cache="$("$scripts/target-dir.sh" --no-create "$path" || true)"
+        # And where it built inside a directory that was named: the list goes
+        # with the worktree.
+        name="$("$scripts/target-dir.sh" --name "$path" || true)"
+        named="$(cat "$(git -C "$path" rev-parse --absolute-git-dir)/ac-target-dirs" 2>/dev/null || true)"
         # Without --force: git refuses a worktree with changes, a second lock on
         # what was checked above.
         if ! git worktree remove "$path" 2>/dev/null; then
@@ -289,6 +313,7 @@ while IFS= read -r branch; do
             continue
         fi
         remove_cache "$cache"
+        remove_named_caches "$named" "$name"
     fi
     if ! git branch -q -D "$branch" 2>/dev/null; then
         say keep "$branch" "" "git would not delete the branch"

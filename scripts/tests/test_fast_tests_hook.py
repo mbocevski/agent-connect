@@ -270,6 +270,17 @@ def test_a_named_target_directory_gets_one_for_this_checkout_inside(pushed: Push
     assert "CARGO_TARGET_DIR is not set" not in result.stdout
 
 
+def test_each_directory_built_in_is_listed_once_in_the_worktrees_git_directory(
+    pushed: Pushed,
+) -> None:
+    """`just clean-merged` reads the list before it removes the worktree."""
+    for named in ("one", "one", "two"):
+        assert pushed.hook(CARGO_TARGET_DIR=str(pushed.tmp / named)).returncode == 0
+    listed = Path(pushed.git("rev-parse", "--absolute-git-dir")) / "ac-target-dirs"
+    want = [f"{(pushed.tmp / n).resolve()}/{_own_name()}" for n in ("one", "two")]
+    assert listed.read_text(encoding="utf-8").splitlines() == want
+
+
 def test_a_directory_that_is_this_checkouts_own_already_is_built_in_as_it_is(
     pushed: Pushed,
 ) -> None:
