@@ -1285,7 +1285,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let mut calls = self.host_calls.subscribe();
         let _ = calls.wait_for(|n| *n == 0).await;
         if let Some(databases) = &databases {
-            self.count_running_in(databases.store());
+            self.count_running_in(databases.store(), true);
         }
         drop(databases);
         self.stopping.ended();

@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use crate::platform::{StorageError, Tx};
 use crate::pyjson::Json;
-use crate::store::running;
 use crate::store::trust::{self as store, AutoConnection};
+use crate::store::{open_times, running};
 use crate::trust::{INTRODUCTION_ANCHOR, OWNER_DOMAIN, PINNED, identity_fingerprint, lifetime};
 
 /// A member of a group, as the runtime's store keeps it.
@@ -775,12 +775,14 @@ pub fn ends_at_with(
     Ok(ends.into_iter().min().map(|e| e.saturating_sub(early)))
 }
 
-/// How much earlier than its stored times a connection ends: 0, unless its
-/// approval lies in the future, or did. What it has lasted is counted then
-/// ([`running::age`]), and the rest is left from `now`.
+/// How much earlier than its stored times a connection ends: 0, unless the clock
+/// was put back since its approval, or that lies in the future, or did. What it
+/// has lasted is counted then ([`open_times::counted`], [`running::age`]), and
+/// the rest is left from `now`.
 fn early(tx: &dyn Tx, c: &AutoConnection, now: i64) -> Result<i64, StorageError> {
     let name = running::connection(&c.group_id, &c.identity);
-    let age = running::age(tx, &name, c.approved_at, now)?;
+    let ran = open_times::counted(tx, &name, c.approved_at)?;
+    let age = running::age(tx, &name, c.approved_at, now)?.max(ran);
     let by_the_clock = now.saturating_sub(c.approved_at);
     Ok(age.saturating_sub(by_the_clock))
 }

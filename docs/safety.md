@@ -1105,8 +1105,14 @@ corrected, it takes a held message for younger than it is.
 A step of less than a day is believed here, too: a clock that goes 2 hours ahead
 ends a message with a window of one hour.
 
+A connection that a rule made and a join request that waits for you end by the
+clock, also when it is ahead. If the clock is put back while one of them is open, it
+ends once the daemon has run for its lifetime, or for the request's hour, unless
+the clock says so sooner. The time that the daemon is off isn't counted. With a clock
+that is right nothing changes.
+
 Everything else with a time limit still ends by the clock, also when it is ahead:
-invites, pending joins and connections that a rule made. You are told when a held
+invites and pending joins, for example. You are told when a held
 message expires and when one that was set aside is lost. A message that waits to
 be sent stays queued.
 

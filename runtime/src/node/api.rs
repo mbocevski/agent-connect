@@ -428,6 +428,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         // `join_approvals`, then for the human `knocks.approvals()`: what is
         // due expires before it is counted. The knocks' service lapses them
         // once it has started; before that the count leaves them out alone.
+        self.count_running();
         let now = self.now_secs();
         self.api_tx(|tx| crate::approvals::expire_lapsed(tx, now))?;
         if let (Caller::Human(human), Some(knocks)) = (caller, self.owner_knocks()) {

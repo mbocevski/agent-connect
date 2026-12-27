@@ -149,7 +149,9 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{MemoryStorage, Storage as _};
+    use crate::platform::{FakeClock, ManualTimer, MemoryStorage, SqlValue, Storage as _};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// The list's host answers the time and nothing it would need to
     /// approve: asked to approve, it fails rather than act.
@@ -167,6 +169,68 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// A join request waits for the human for an hour, also if the clock is put
+    /// back meanwhile: then it isn't listed, counted or approved any more. With a
+    /// clock that is right it waits for the hour to the second.
+    #[tokio::test]
+    async fn a_clock_put_back_makes_no_join_request_wait_longer() {
+        let secs = Duration::from_secs;
+        let proof = crate::tokens::HumanDigest::for_tests("human token");
+        let human = || Caller::Human(proof.admit("human token").unwrap());
+        for back in [0, 1800, 40_000] {
+            let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+            let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+            let (_dir, node, group) = crate::node::test_support::node_on(clock, timer);
+            let node = Arc::new(node);
+            node.start_knocks();
+            let run = |sql: &str, params: &[SqlValue]| {
+                node.tx(|tx| tx.execute(sql, params).map(drop)).unwrap();
+            };
+            let txt = |s: &str| SqlValue::Text(s.to_owned());
+            let me = node.me();
+            run("DELETE FROM approvals", &[]);
+            let now = SqlValue::Integer(node.now_secs());
+            run(
+                "INSERT INTO approvals (request_id, invite_id, group_id, request, identity, \
+                 display_name, mailbox_id, received_at) \
+                 VALUES ('r', 'i', ?, '', ?, 'J', 'mb', ?)",
+                &[txt(&group), txt(&me), now.clone()],
+            );
+            run(
+                "INSERT INTO inbox (sender, msg_id, state, received_at) \
+                 VALUES ('mb', 'r', 'done', ?)",
+                &[now],
+            );
+            let counted = || {
+                let status = serde_json::Value::from(&node.status(&Caller::Agent).unwrap());
+                status["pending_approvals"].as_i64()
+            };
+            node.count_running();
+            node.timer.advance(secs(2000));
+            node.count_running();
+            node.timer.set_clock(node.timer.now() - secs(back));
+            let step = u64::from(back > 0);
+            node.timer.advance(secs(1600 + step));
+            assert_eq!(counted(), Some(1), "{back}");
+            let listed = || {
+                let list = serde_json::Value::from(&node.approvals_list(&human()).unwrap());
+                list["approvals"].as_array().unwrap().len()
+            };
+            assert_eq!(listed(), 1, "{back}");
+            node.timer.advance(secs(1));
+            let Caller::Human(by) = human() else {
+                unreachable!()
+            };
+            let refused = node.approve(&by, "r", None).unwrap_err();
+            assert_eq!(refused.code, "expired", "{back}");
+            assert!(refused.message.contains("1 hour"), "{}", refused.message);
+            run("UPDATE approvals SET status = 'pending'", &[]);
+            assert_eq!(counted(), Some(0), "{back}");
+            run("UPDATE approvals SET status = 'pending'", &[]);
+            assert_eq!(listed(), 0, "{back}");
+        }
     }
 
     /// What waits for the human isn't the restricted tier's agent's to read:
