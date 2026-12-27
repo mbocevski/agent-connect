@@ -11,6 +11,10 @@
 //!   database may refuse meanwhile. Of a failure that is over by then they say
 //!   what it was, that it is over, and when it happened.
 //!
+//! In a browser it has words of its own ([`Place`]): who uses a web page has no
+//! disk to check and no directory to empty, and must not be led to clear the
+//! site's data, which is the member.
+//!
 //! Every text here is fixed: nothing of `SQLite`'s, which may quote a
 //! statement, and no path.
 
@@ -39,6 +43,22 @@ const TRY_KEY: &str = "try_a_write";
 /// The databases, the runtime's own first.
 const FILES: [&str; 2] = ["daemon.sqlite3", "mls.sqlite3"];
 
+/// Where the node runs, for the words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// On a computer, with files of its own.
+    Native,
+    /// In a browser, on what it stores for the site.
+    Browser,
+}
+
+/// Where this one runs.
+const HERE: Place = if cfg!(feature = "native") {
+    Place::Native
+} else {
+    Place::Browser
+};
+
 /// A database that can't work now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unusable {
@@ -58,8 +78,52 @@ impl Unusable {
             })
     }
 
+    /// What is wrong.
+    fn problem(self, place: Place) -> String {
+        match (place, self.trouble) {
+            (Place::Native, trouble) => trouble.to_string(),
+            (Place::Browser, Trouble::Full) => "there is no room left".into(),
+            (Place::Browser, Trouble::Io) => "its storage can't be read or written".into(),
+            (Place::Browser, Trouble::Damaged) => "its data is damaged or can't be read".into(),
+            (Place::Browser, Trouble::Refused) => "its storage can't be opened or written".into(),
+            (Place::Browser, Trouble::Busy) => "another tab or window uses it".into(),
+            (Place::Browser, Trouble::Moved) => "its data is gone or was replaced".into(),
+            (Place::Browser, Trouble::Other) => "it failed".into(),
+        }
+    }
+
     /// What helps.
-    fn help(self) -> &'static str {
+    fn help(self, place: Place) -> &'static str {
+        match place {
+            Place::Native => self.native_help(),
+            Place::Browser => self.browser_help(),
+        }
+    }
+
+    /// What helps in a browser. A node there whose connection has broken ends,
+    /// and its page opens it anew, so these are for one that stays.
+    fn browser_help(self) -> &'static str {
+        match self.trouble {
+            Trouble::Full | Trouble::Io => {
+                "It goes on by itself once the storage works again. The device may be full: free \
+                 some space elsewhere on it. Don't clear this site's data: that deletes your \
+                 identity and groups on this device for good."
+            }
+            Trouble::Damaged => {
+                "Restart the browser. If it stays like this, this member can't go on: ask to be \
+                 invited again as a new one. Don't clear this site's data: that deletes your \
+                 identity and groups on this device for good."
+            }
+            Trouble::Busy => "Close the other tab or window that runs this member.",
+            Trouble::Refused | Trouble::Moved | Trouble::Other => {
+                "Reload the page. If that doesn't help, close the browser completely and open it \
+                 again. Don't clear this site's data: that deletes your identity and groups on \
+                 this device for good."
+            }
+        }
+    }
+
+    fn native_help(self) -> &'static str {
         match self.trouble {
             Trouble::Full => "Free some disk space: it goes on by itself then.",
             Trouble::Io => "Check the disk: it goes on by itself once the file can be used.",
@@ -83,8 +147,8 @@ impl Unusable {
         format!(
             "{} can't be used: {}. {}",
             self.file,
-            self.trouble,
-            self.help()
+            self.problem(HERE),
+            self.help(HERE)
         )
     }
 
@@ -93,8 +157,8 @@ impl Unusable {
         let text = |s: &str| Json::String(s.to_owned());
         vec![
             ("database".into(), text(self.file)),
-            ("problem".into(), Json::String(self.trouble.to_string())),
-            ("help".into(), text(self.help())),
+            ("problem".into(), Json::String(self.problem(HERE))),
+            ("help".into(), text(self.help(HERE))),
         ]
     }
 }
@@ -118,11 +182,18 @@ impl Over {
     }
 
     /// What to do about `trouble` now.
-    fn help(trouble: Trouble) -> &'static str {
-        match trouble {
-            Trouble::Full => "It works again. See that the disk doesn't fill up once more.",
-            Trouble::Io | Trouble::Damaged => {
+    fn help(trouble: Trouble, place: Place) -> &'static str {
+        match (place, trouble) {
+            (Place::Native, Trouble::Full) => {
+                "It works again. See that the disk doesn't fill up once more."
+            }
+            (Place::Native, Trouble::Io | Trouble::Damaged) => {
                 "It works again. Check the disk, so that it doesn't come back."
+            }
+            (Place::Browser, Trouble::Full | Trouble::Io) => {
+                "It works again. If the device is nearly full, free some space elsewhere on it. \
+                 Don't clear this site's data: that deletes your identity and groups on this \
+                 device for good."
             }
             _ => "It works again: there is nothing to do now.",
         }
@@ -254,7 +325,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             let mut data = unusable.fields();
             data.push(("failures".into(), Json::Number(failures.into())));
             if let Some(over) = over {
-                let help = Json::String(Over::help(unusable.trouble).into());
+                let help = Json::String(Over::help(unusable.trouble, HERE).into());
                 if let Some((_, said)) = data.iter_mut().find(|(k, _)| k == "help") {
                     *said = help;
                 }

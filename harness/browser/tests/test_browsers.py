@@ -1133,6 +1133,59 @@ async def test_a_step_of_unknown_outcome_is_neither_repeated_nor_lost(
     assert set(await main.ends()) == {"storage"}
 
 
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("mode", ["full", "stuck"])
+async def test_what_a_member_says_of_its_storage_is_true(
+    page: Page, listed_relay: RelayProcess, mode: str
+) -> None:
+    """The member's files fail for a while, for want of room or in every call,
+    and then work again. Until then it says what is wrong and what helps, in
+    words for a web page. Afterwards it sends again and nobody had to do
+    anything: the same node, or the next one if it had ended."""
+    main, other, group = await in_a_group(page, listed_relay)
+    path = f"/v0/groups/{group}/messages"
+    said: list[str] = []
+    for n in (1, 12, 40, 80):
+        await main.worker("memberFilesFail", n, mode)
+        for _ in range(3):
+            done, answer = await main.said(
+                "memberCall", "POST", path, json.dumps({"text": "text 1"})
+            )
+            if not done:
+                break
+            if answer["status"] >= 500:
+                assert answer["body"]["code"] == "database_unusable", answer
+                said.append(answer["body"]["message"])
+            done, status = await main.said("memberCall", "GET", "/v0/status", "")
+            if not done:
+                break
+            if status["status"] < 300:
+                for failed in status["body"].get("databases_unusable", []):
+                    said += [failed["problem"], failed["help"]]
+        ended = await page.evaluate("() => window.told.at(-1).state !== 'running'")
+        print(f"{mode} from call {n}: the node {'ended' if ended else 'stayed'}")
+        if not ended:
+            # It may still end, or have been replaced already.
+            await main.said("memberFilesFail", 0, "")
+        await page.wait_for_function("() => window.told.at(-1).state === 'running'")
+        async with asyncio.timeout(60):
+            while True:
+                done, answer = await main.said(
+                    "memberCall", "POST", path, json.dumps({"text": "text 2"})
+                )
+                if done and answer["status"] < 300:
+                    break
+                print(f"not yet: {answer}")
+                await asyncio.sleep(0.5)
+        got: list[str] = []
+        while "text 2" not in got:
+            got += await texts(other, 1)
+    print("\n".join(sorted(set(said))))
+    assert said
+    for text in said:
+        assert not re.search(r"\b(disks?|director(y|ies)|permissions?|owner|program)\b", text), text
+
+
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("database", ["daemon.sqlite3", "mls.sqlite3"])
 async def test_a_damaged_page_loses_no_message_and_gives_no_wrong_one(
