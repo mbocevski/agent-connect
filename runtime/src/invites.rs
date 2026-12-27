@@ -119,12 +119,17 @@ pub trait InviteApiHost: InviteRevokeHost {
     /// inside one, as a rollback would leave a working invite at the relay.
     fn in_transaction(&self) -> bool;
 
-    /// Add an invite created now (`store.add_invite`).
+    /// Add an invite created now (`store.add_invite`), unless `allowed` refuses
+    /// its group as it is stored in the same transaction.
     ///
     /// # Errors
     ///
-    /// The store's.
-    fn add_invite(&self, invite: &NewInvite<'_>) -> Result<(), GroupError>;
+    /// `allowed`'s refusal, or the store's.
+    fn add_invite(
+        &self,
+        invite: &NewInvite<'_>,
+        allowed: &dyn Fn(Option<&GroupRow>) -> Result<(), GroupError>,
+    ) -> Result<(), GroupError>;
 
     /// Forget an invite (`store.delete_invite`).
     ///
@@ -401,8 +406,32 @@ fn active_group<H: InviteApiHost + ?Sized>(
 ) -> Result<GroupRow, GroupError> {
     match host.group(group_id)? {
         Some(g) if g.status == "active" => Ok(g),
-        _ => Err(refused("not_found", "no such active group")),
+        _ => Err(no_such_group()),
     }
+}
+
+fn no_such_group() -> GroupError {
+    refused("not_found", "no such active group")
+}
+
+/// Whether `me` may create an invite for the active `group`; a `replica` one, for
+/// another instance of its own, needs no permission (SPEC 9.2).
+fn takes_invites(group: &GroupRow, replica: bool, me: &str) -> Result<(), GroupError> {
+    if group.out_of_sync {
+        // Its commits can't land, so no one could join through it.
+        let reason = group.out_of_sync_reason.as_deref().unwrap_or("None");
+        return Err(refused(
+            "out_of_sync",
+            format!("the group is out of sync ({reason}): start a new group"),
+        ));
+    }
+    if !replica && !may_invite(&Json::from(&group.policy), me) {
+        return Err(refused(
+            "forbidden",
+            "the group policy does not let this identity invite",
+        ));
+    }
+    Ok(())
 }
 
 /// What one open invite can hold in the join ledger at most
@@ -604,21 +633,8 @@ async fn create<H: InviteApiHost + ?Sized>(
     check_instance_pin(host, new.instance.as_deref(), new.replica)?;
     let group = active_group(host, &new.group_id)?;
     check_pinned_only(host, &group, new)?;
-    if group.out_of_sync {
-        // Its commits can't land, so no one could join through it.
-        let reason = group.out_of_sync_reason.as_deref().unwrap_or("None");
-        return Err(refused(
-            "out_of_sync",
-            format!("the group is out of sync ({reason}): start a new group"),
-        ));
-    }
-    let policy = Json::from(&group.policy);
-    if !new.replica && !may_invite(&policy, &host.me()) {
-        return Err(refused(
-            "forbidden",
-            "the group policy does not let this identity invite",
-        ));
-    }
+    let me = host.me();
+    takes_invites(&group, new.replica, &me)?;
     check_reserve(host, new.max_uses)?;
     let invite = host.new_invite(new.ttl_secs)?;
     let members = host.member_count(&new.group_id)?;
@@ -663,7 +679,7 @@ async fn create<H: InviteApiHost + ?Sized>(
         invite_id: &invite_id,
         opened: false,
     };
-    host.add_invite(&NewInvite {
+    let row = NewInvite {
         invite_id: &invite_id,
         group_id: &new.group_id,
         expires_at: expires,
@@ -674,6 +690,12 @@ async fn create<H: InviteApiHost + ?Sized>(
         pinned_only: new.pinned_only,
         no_fallback: new.no_fallback,
         or_introduced: new.or_introduced,
+    };
+    // A commit since the check above closed the invites that it found, and this
+    // one would stay open.
+    host.add_invite(&row, &|group| {
+        let group = group.filter(|g| g.status == "active");
+        takes_invites(group.ok_or_else(no_such_group)?, new.replica, &me)
     })?;
     host.put_secret(&format!("invite/{invite_id}"), invite.secret().secret())?;
     // The relay and the caller hear of an invite only once its secret can't

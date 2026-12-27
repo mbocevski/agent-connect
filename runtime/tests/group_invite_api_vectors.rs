@@ -319,7 +319,12 @@ impl InviteApiHost for Host<'_> {
         self.case["in_transaction"].as_bool().unwrap_or(false)
     }
 
-    fn add_invite(&self, i: &NewInvite<'_>) -> Result<(), GroupError> {
+    // Nothing changes its group between the check and this.
+    fn add_invite(
+        &self,
+        i: &NewInvite<'_>,
+        _allowed: &dyn Fn(Option<&GroupRow>) -> Result<(), GroupError>,
+    ) -> Result<(), GroupError> {
         self.step()?;
         self.call(format!(
             "add_invite:{}:{}:{}:{}:{START}:instance={}:no_fallback={}:or_introduced={}:\
