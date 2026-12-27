@@ -190,6 +190,61 @@ async fn a_crash_leaves_a_note_too_many() {
     assert_eq!(w.state(), (noted, vec![]));
 }
 
+impl World {
+    /// A commit's row as an earlier version left it, with no note.
+    fn old_row(&self, payload: &str, state: &str) {
+        let row = [&self.group, payload, state].map(|v: &str| SqlValue::Text(v.to_owned()));
+        let queue = "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+             VALUES ('commit', ?, ?, ?, 0)";
+        self.node.tx(|tx| tx.execute(queue, &row)).unwrap();
+    }
+
+    fn keep_notes(&self, on: bool) {
+        let databases = self.node.databases().unwrap();
+        let mut client = databases.client().lock().unwrap();
+        client.keep_epoch_keys_for_testing(on);
+    }
+
+    fn noted(&self) -> Vec<Option<String>> {
+        let noted = in_core(&self.node, &self.group, |g, c| g.noted_removals(c).unwrap());
+        noted.into_iter().map(|n| n.mailbox).collect()
+    }
+}
+
+/// Removals that were queued, or refused by the relay, before the core kept
+/// notes are noted at the first start at which it does, not at one before it.
+/// A row that can't be read keeps no other from it.
+#[tokio::test]
+async fn removals_from_before_the_notes_are_noted_at_the_start() {
+    for state in ["queued", "refused"] {
+        let w = world();
+        w.old_row("{", state);
+        w.old_row(&json!({"intent": w.one()}).to_string(), state);
+        w.keep_notes(false);
+        w.node.recover();
+        w.keep_notes(true);
+        assert_eq!(w.noted(), [], "{state}: nothing is kept yet");
+        w.node.recover();
+        assert_eq!(w.noted(), [Some(w.mailbox.clone())], "{state}");
+    }
+}
+
+/// A note that ended, as when the person took the removal back or added the
+/// member again, doesn't come back at a later start: the refused row is still
+/// there.
+#[tokio::test]
+async fn a_note_that_ended_stays_ended_after_a_restart() {
+    let w = world();
+    w.old_row(&json!({"intent": w.one()}).to_string(), "refused");
+    w.node.recover();
+    in_core(&w.node, &w.group, |g, c| {
+        let mailboxes = [w.mailbox.clone()];
+        g.withdraw_removal(c, &w.peer, Some(&mailboxes)).unwrap();
+    });
+    w.node.recover();
+    assert_eq!(w.noted(), []);
+}
+
 /// Other commits note nobody. Nor does an instance that isn't in the group, or
 /// a group the core doesn't have: the commit fails by itself later.
 #[tokio::test]

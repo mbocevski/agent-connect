@@ -496,6 +496,12 @@ impl<S: Store> Client<S> {
         self.keeps_epoch_keys = on;
     }
 
+    /// Whether this client keeps what [`Group::note_removal`] is told.
+    #[must_use]
+    pub fn keeps_removals(&self) -> bool {
+        self.keeps_epoch_keys
+    }
+
     /// This client's failpoints. **Tests only** (see [`crate::failpoint`]).
     #[doc(hidden)]
     #[must_use]

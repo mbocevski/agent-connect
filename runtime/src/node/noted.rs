@@ -4,10 +4,10 @@
 
 use agentconnect_core::encoding::b64_decode;
 
-use super::Databases;
-use crate::platform::{StorageError, Tx};
+use super::{Databases, Node};
+use crate::platform::{StorageError, Timer, Transport, Tx};
 use crate::pyjson::Json;
-use crate::store::outbox;
+use crate::store::{kv, outbox};
 
 /// Queues the commit in `payload` for `group_id`. Whom it removes is noted
 /// first, in the core's own transaction, so a crash or a rollback leaves a
@@ -28,6 +28,43 @@ pub(in crate::node) fn enqueue_commit(
         note(databases, group_id, intent)?;
     }
     outbox::enqueue(tx, "commit", Some(group_id), payload, now).map(drop)
+}
+
+/// Set once the removals from before the core kept notes are noted.
+const NOTED: &str = "queued_removals_noted";
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Notes the removals that already waited when the core began to keep
+    /// notes, at the first start at which it does. Only once: the row of a
+    /// refused removal stays, and by then its note may have ended.
+    pub(super) fn note_queued_removals(&self) {
+        let Some(databases) = self.databases() else {
+            return;
+        };
+        let keeps = databases
+            .client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keeps_removals();
+        if !keeps {
+            return;
+        }
+        let done = self.tx(|tx| {
+            if kv::get(tx, NOTED)?.is_some() {
+                return Ok(());
+            }
+            for (group_id, payload) in outbox::open_commits(tx)? {
+                if let Some(intent) = payload.get("intent") {
+                    note(&databases, &group_id, intent)?;
+                }
+            }
+            kv::set(tx, NOTED, "1")
+        });
+        if let Err(failure) = done {
+            // Tried again at the next start.
+            tracing::warn!(reason = %failure.reason, "queued_removals_not_noted");
+        }
+    }
 }
 
 /// Notes whom `intent` removes; nothing for any other commit, nor for a group

@@ -210,6 +210,25 @@ pub fn in_state(tx: &dyn Tx, state: &str) -> Result<Vec<OutboxRow>, StorageError
     )
 }
 
+/// The commits that wait or that the relay refused, each with its group. A row
+/// that can't be read is left out.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn open_commits(tx: &dyn Tx) -> Result<Vec<(String, Json)>, StorageError> {
+    let found = tx.query(
+        "SELECT group_id, payload FROM outbox \
+         WHERE kind = 'commit' AND state IN ('queued', ?) ORDER BY seq",
+        &[t(REFUSED)],
+    )?;
+    let read = |r: &Vec<SqlValue>| {
+        let (group_id, payload) = (text(&r[0], "outbox").ok()?, text(&r[1], "outbox").ok()?);
+        Some((group_id, pyjson::loads(payload.as_bytes(), 64).ok()?))
+    };
+    Ok(found.iter().filter_map(read).collect())
+}
+
 /// The queued changes, in order, and when each was queued. A row that can't be
 /// read is left out: it fails when its turn comes.
 ///
