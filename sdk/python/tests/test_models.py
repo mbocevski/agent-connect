@@ -50,11 +50,12 @@ def test_the_sender_says_whether_its_instance_is_new(make_payload: Payload) -> N
 def test_an_instance_mark_that_isnt_there_is_unknown(
     make_payload: Payload, sent: dict[str, Any], verified: bool
 ) -> None:
-    """A daemon from before the field sends none."""
+    """A daemon from before the field sends none; one that can't be read is
+    unknown for every sender."""
     sender = {"identity": "i", "instance_id": "1", "verified": verified, **sent}
     msg = parse_payload(make_payload(sender=sender))
     assert isinstance(msg, Message)
-    assert msg.sender.new_since_verified is (None if verified else False)
+    assert msg.sender.new_since_verified is (None if verified or sent else False)
 
 
 def test_text_comes_from_parts_or_a_plain_body(make_payload: Payload) -> None:

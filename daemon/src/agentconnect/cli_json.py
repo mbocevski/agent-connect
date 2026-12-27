@@ -69,6 +69,8 @@ GROUP_VIEW: dict[str, Any] = {
                     "leaf_index": "int",
                     "joined_epoch": "int",
                     "self": "bool",
+                    "verified": "bool",
+                    "added_by": Opt({"identity": "str", "instance_id": "str"}),
                     "new_since_verified": Opt("bool"),
                 }
             ],
@@ -91,6 +93,7 @@ HELD: dict[str, Any] = {
     "created_at": "int",
     "expires_at": "int",
     "clock_unsure?": "bool",
+    "reason?": "str",
 }
 # The runtime's listing (`GET /v0/listing`, `listing status`).
 LISTING: dict[str, Any] = {
@@ -451,6 +454,7 @@ SCHEMAS: dict[str, Any] = {
         "hint?": "str",
         "mismatch_leave": Opt({"state": "str", "until": "int"}),
     },
+    "unverify": {"group_id": "str", "identity": "str", "instance": Opt("str"), "verified": "bool"},
     "leave": {"group_id": "str", "status": "str", "waiting?": "bool"},
     "end-leave": {"group_id": "str", "status": "str"},
     "stay": {"group_id": "str", "status": "str"},
@@ -591,8 +595,13 @@ NOTES: dict[str, str] = {
         "fell between a sender's oldest and newest half of its share: they are not kept."
     ),
     "verify (verified)": (
-        "`outcome` is `verified`; `verified` lists the identity marked, `run` the SAS run "
-        "whose code (`sas`) and instance labels (`labels`) both humans read."
+        "`outcome` is `verified`; `verified` lists the identity compared with, `run` the SAS "
+        "run whose code (`sas`) and instance labels (`labels`) both humans read. Only the "
+        "instance that `labels.peer` begins is marked."
+    ),
+    "unverify": (
+        "`verified` is `false`. `instance` is the one named with --instance, or null for "
+        "every instance of the member."
     ),
     "verify (mismatch)": (
         "`outcome` is `mismatch` and `status` is `left`. When `confirmed` is "

@@ -2,8 +2,8 @@
 holds a role, about a removal that failed, about a member that has sent nothing
 (docs/groups.md, "Departed roles" and "Membership events"), about a change that
 waits, may have failed or landed late, about a message that was never sent or
-that a rejoin leaves unread, and about a request from a device that claims to be
-the human's own. Identities
+that a rejoin leaves unread, about a request from a device that claims to be
+the human's own, and about devices that aren't verified any more. Identities
 and names come from peers: every value is cleaned."""
 
 from __future__ import annotations
@@ -75,6 +75,15 @@ def notice(event: Mapping[str, Any]) -> list[str]:
             lines = _silent(event, data)
         case "succession_vote_void":
             lines = _void(event, data)
+        case "devices_unverified":
+            lines = _unverified(event, data)
+        case "verified_by_device":
+            lines = _by_device(event, data)
+        case "held_dropped":
+            lines = [
+                f"Dropped {clean(data.get('count'))} message(s) of devices that are gone from "
+                "the group: more waited than can be held for you."
+            ]
         case kind:
             lines = _unanswered(kind, data)
     return lines
@@ -106,6 +115,58 @@ def _silent(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
         "the group up. Ask whoever runs it: if the group isn't there, remove that instance",
         f"(`agentconnect remove {group} {whom} --instance {instance}`) and send a new invite.",
     ]
+
+
+def _devices(named: Any) -> list[tuple[str, str]]:
+    """The ``{identity, instance_id}`` of an event's list."""
+    listed = named if isinstance(named, list) else []
+    of = [d for d in listed if isinstance(d, Mapping)]
+    return [(clean(d.get("identity")), clean(d.get("instance_id"))) for d in of]
+
+
+def _compare(group: str, devices: list[tuple[str, str]]) -> list[str]:
+    return [f"  `agentconnect verify {group} {who} --instance {one}`" for who, one in devices]
+
+
+def _unverified(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
+    group = clean(event.get("group_id"))
+    lines = []
+    if removed := _devices(data.get("removed")):
+        lines.append(f"{clean(data.get('by'))} removed:")
+        lines += [f"  {who} instance {one}" for who, one in removed]
+    if others := _devices(data.get("devices")):
+        lines.append("What a removed device let in doesn't count as verified any more:")
+        lines += [f"  {who} instance {one}" for who, one in others]
+    if returned := _devices(data.get("returned")):
+        lines.append("Removed and added again in one change, so not verified any more:")
+        lines += [f"  {who} instance {one}" for who, one in returned]
+    if not others and not returned:
+        return []
+    return [
+        *lines,
+        "They are still in the group. Ask whoever they belong to, then compare codes with each",
+        "or remove it (`agentconnect remove`):",
+        *_compare(group, others + returned),
+    ]
+
+
+def _by_device(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
+    group = clean(event.get("group_id"))
+    lines = [clean(data["reason"])] if data.get("reason") else []
+    members = data.get("members")
+    for m in members if isinstance(members, list) else []:
+        if not isinstance(m, Mapping):
+            continue
+        who = clean(m.get("identity"))
+        for name, what in (("confirmed", "verified"), ("unconfirmed", "NOT VERIFIED")):
+            ids = m.get(name)
+            for one in ids if isinstance(ids, list) else []:
+                lines.append(f"  {who} instance {clean(one)}  {what}")
+    each = data.get("compare_each")
+    if isinstance(each, list) and each:
+        lines.append(f"Compare with every instance (`agentconnect groups show {group}`):")
+        lines += [f"  {clean(who)}" for who in each]
+    return lines
 
 
 def _void(event: Mapping[str, Any], data: Mapping[str, Any]) -> list[str]:
