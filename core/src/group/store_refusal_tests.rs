@@ -129,20 +129,28 @@ fn a_refused_write_isnt_a_bad_welcome() {
     assert!(refused(|_| Vec::new(), join) > 3);
 }
 
+/// What `kind` makes is refused by no write to B's store as a bad one.
+fn a_refused_write_isnt_a_bad(kind: fn(&mut World) -> Vec<u8>) {
+    let make = |w: &mut World| {
+        join(&w.b, &w.added).unwrap();
+        kind(w)
+    };
+    assert!(refused(make, process) > 0);
+}
+
 #[test]
 fn a_refused_write_isnt_a_bad_message() {
-    let kinds: [fn(&mut World) -> Vec<u8>; 3] = [
-        hello,
-        |w| w.gc.propose_leave(&w.c).unwrap(),
-        |w| w.ga.update(&w.a).unwrap().commit,
-    ];
-    for kind in kinds {
-        let make = |w: &mut World| {
-            join(&w.b, &w.added).unwrap();
-            kind(w)
-        };
-        assert!(refused(make, process) > 0);
-    }
+    a_refused_write_isnt_a_bad(hello);
+}
+
+#[test]
+fn a_refused_write_isnt_a_bad_proposal() {
+    a_refused_write_isnt_a_bad(|w| w.gc.propose_leave(&w.c).unwrap());
+}
+
+#[test]
+fn a_refused_write_isnt_a_bad_commit() {
+    a_refused_write_isnt_a_bad(|w| w.ga.update(&w.a).unwrap().commit);
 }
 
 /// Once the store failed, a step's answer is the store's error, whatever it
