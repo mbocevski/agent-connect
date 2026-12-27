@@ -430,8 +430,12 @@ pub fn node_surface() -> String {
         .iter()
         .map(|r| json!({"method": r.method, "path": r.path, "human": r.human}))
         .collect();
-    json!({"routes": routes, "human_events": agentconnect_runtime::emit::HUMAN_EVENTS.as_slice()})
-        .to_string()
+    json!({
+        "routes": routes,
+        "human_events": agentconnect_runtime::emit::HUMAN_EVENTS.as_slice(),
+        "comparison_events": agentconnect_runtime::sas::COMPARISON_EVENTS.as_slice(),
+    })
+    .to_string()
 }
 
 // -- the browser keystore (phase 4b) ----------------------------------------

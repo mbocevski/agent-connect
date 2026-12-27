@@ -153,14 +153,20 @@ pub(crate) fn answer(
         feed.mark_read(last.seq)?;
     }
     let purged = feed.purged(reader)?;
-    Ok(Json::Object(vec![
+    Ok(page(rows, after, purged))
+}
+
+/// `rows` as the route answers them, for a reader at `after` whose events up
+/// to `purged` are gone.
+fn page(rows: Vec<Event>, after: i64, purged: i64) -> Json {
+    Json::Object(vec![
         (
             "events".into(),
             Json::Array(rows.into_iter().map(event_json).collect()),
         ),
         ("gap".into(), Json::Bool(after < purged)),
         ("oldest_available".into(), Json::Number((purged + 1).into())),
-    ]))
+    ])
 }
 
 impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
@@ -198,6 +204,32 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             Caller::Restricted => Reader::Restricted,
         };
         self.api_tx(|mut tx| answer(&mut tx, reader, after, group))
+    }
+
+    /// What the human's handle in a browser gets as `GET /v0/events`: the
+    /// events of comparing codes ([`crate::sas::COMPARISON_EVENTS`]) after
+    /// `after`, as [`Node::events`] answers. The human's other events stay
+    /// unread: whoever reads here doesn't see them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::events`].
+    #[cfg(any(test, not(feature = "native")))]
+    pub fn comparison_events(
+        &self,
+        _human: &crate::tokens::Human<'_>,
+        after: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let After::Int(after) = after
+            .filter(|a| !a.is_empty())
+            .map_or(After::Int(0), cursor)
+        else {
+            return Err(refuse(400, "bad_request", "malformed request"));
+        };
+        self.api_tx(|tx| {
+            let rows = events::of_kinds(&*tx, after, PAGE, &crate::sas::COMPARISON_EVENTS)?;
+            Ok(page(rows, after, events::purged(&*tx)?.0))
+        })
     }
 
     /// Whether `caller` may stream `group`'s items (`ApiServer._events`):

@@ -204,8 +204,8 @@ impl Tokens {
         }
     }
 
-    /// These, with a test's `human`.
-    #[cfg(all(feature = "testing", not(feature = "native")))]
+    /// These, with the token of the human's handle (or of a test's human).
+    #[cfg(not(feature = "native"))]
     pub(crate) fn with_human(self, human: &Presented) -> Self {
         Self {
             human: Some(HumanDigest::new(human.as_str())),
