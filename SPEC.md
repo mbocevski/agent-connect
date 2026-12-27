@@ -3271,7 +3271,7 @@ later and isn't verified re-gates the deliveries of every sender. When it
 hands out a message, it MUST also check the instance that sent it: one that
 isn't in the group any more is not verified (§10.2). This holds for task
 updates too. An introduction isn't delivered to an adapter: the instance that
-signed it decides (§6.6.5). A member in the local state `auto` is not verified for this
+signed it decides (§7.3). A member in the local state `auto` is not verified for this
 purpose.
 
 ### 10.5 Agent Cards
