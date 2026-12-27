@@ -325,7 +325,7 @@ class Node:
         """**Tests only**: the API server's sleeps waiting on its test
         clock: the certificate's renewal and each open connection's
         deadline."""
-    def _arm_node_failpoint_for_testing(self, name: str, action: str, times: int = 1) -> None:
+    def _arm_node_failpoint_for_testing(self, name: str, action: str) -> None:
         """**Tests only**: make the next pass of a failpoint fail
         (``"raise"``), cut the node off (``"crash"``) or kill the process
         (``"kill"``). ``core.<point>`` is one of its core's: a failure of

@@ -720,23 +720,18 @@ impl Node {
     /// **Tests only** (the `test-hooks` build): make the node's next pass of
     /// the failpoint `name` fail (`"raise"`), cut the node off there
     /// (`"crash"`) or kill this process (`"kill"`). `core.<point>` is one of
-    /// its core's: a failure of the store there, or a panic. `times` passes
-    /// of the node's own failpoint do so: a panic cuts off one task, and
-    /// another may reach the same point before the node stops.
+    /// its core's: a failure of the store there, or a panic.
     ///
-    /// Raises `ValueError` for a failpoint the node or its core doesn't have,
-    /// and for a core one armed more than once.
+    /// Raises `ValueError` for a failpoint the node or its core doesn't have.
     #[cfg(feature = "test-hooks")]
-    #[pyo3(signature = (name, action, times=1))]
     fn _arm_node_failpoint_for_testing(
         &self,
         py: Python<'_>,
         name: &str,
         action: &str,
-        times: u32,
     ) -> PyResult<()> {
         let node = self.running(py)?;
-        py.detach(|| testing::arm(&node, name, action, times))
+        py.detach(|| testing::arm(&node, name, action))
     }
 
     /// **Tests only** (the `test-hooks` build): the node's failpoints that
