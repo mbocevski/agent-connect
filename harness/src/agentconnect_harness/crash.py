@@ -68,10 +68,9 @@ async def members(cluster: Cluster, n: int, **overrides: Any) -> tuple[list[Node
     return nodes, gid
 
 
-def arm(node: Node, point: str, mode: str = "crash", times: int = 1) -> None:
-    """The node's next ``times`` passes of ``point`` crash it, or fail
-    (``raise``)."""
-    started(node)._arm_node_failpoint_for_testing(point, mode, times)
+def arm(node: Node, point: str, mode: str = "crash") -> None:
+    """The node's next pass of ``point`` crashes it, or fails (``raise``)."""
+    started(node)._arm_node_failpoint_for_testing(point, mode)
 
 
 def fired(node: Node, point: str) -> bool:

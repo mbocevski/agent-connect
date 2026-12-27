@@ -237,10 +237,7 @@ async def test_a_listing_is_published_once(world: World, point: str, mode: str) 
 async def test_a_listing_is_withdrawn_once(world: World, mode: str) -> None:
     node = await world.node("owner")
     name = await world.published_and_quiet(node)
-    # A crash here is a panic of one task: the request's end wakes the listing
-    # worker, which would finish the withdrawal before the node has stopped,
-    # so its pass of the point panics too.
-    arm(node, "withdraw.after_close", mode, times=2 if mode == "crash" else 1)
+    arm(node, "withdraw.after_close", mode)
     await fails(node, "withdraw.after_close", withdraw(node))
     if mode == "crash":
         # The doors' keys are gone, and the directory still lists it.

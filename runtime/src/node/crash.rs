@@ -77,7 +77,10 @@ struct CutOff<'a, T: Transport + 'static, M: Timer + 'static>(&'a Node<T, M>);
 impl<T: Transport + 'static, M: Timer + 'static> Drop for CutOff<'_, T, M> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            drop(super::lock(&self.0.databases).take());
+            // Another task may hold them open for a while yet.
+            if let Some(databases) = super::lock(&self.0.databases).take() {
+                databases.store().cut_off_for_tests();
+            }
         }
     }
 }
@@ -245,6 +248,30 @@ mod tests {
         assert!(crashed.is_err());
         assert!(node.databases().is_none());
         assert_eq!(points.fired(), ["receive.after_tx", "receive.after_tx"]);
+    }
+
+    /// Nor does a worker write while another still holds the databases open.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_crash_ends_the_store_whoever_still_holds_it() {
+        use crate::node::storage::NodeStorage;
+        use crate::platform::Storage as _;
+        let (_dir, node, _) = node();
+        let held = node.databases().unwrap();
+        let worker = NodeStorage::new(&held);
+        assert!(worker.transaction(|_| Ok(())).is_ok());
+        node.failpoints_for_tests()
+            .arm("receive.after_tx", Action::Crash, 1)
+            .unwrap();
+        let crashed = catch_unwind(AssertUnwindSafe(|| node.failpoint("receive", "after_tx")));
+        assert!(crashed.is_err());
+        let mut ran = false;
+        let write = worker.transaction(|_| {
+            ran = true;
+            Ok(())
+        });
+        assert!(write.is_err());
+        assert!(held.store().transaction(|_| Ok(())).is_err());
+        assert!(!ran);
     }
 
     /// An armed failpoint of the core fires once, in the core's own
