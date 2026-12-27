@@ -456,6 +456,8 @@ pub struct Node<T: Transport, M: Timer> {
     group_wake: Arc<tokio::sync::Notify>,
     /// The requests for a way back into a group ([`way_back`]).
     ask_wake: Arc<tokio::sync::Notify>,
+    /// The groups that couldn't be asked for one when they were last looked at.
+    unanswerable: Mutex<std::collections::HashSet<String>>,
     /// The leaves after a mismatch (`MismatchLeaves`).
     mismatch_leaves: mismatch_leave::Leaves,
     /// The groups whose state in the core is still to erase.
@@ -804,6 +806,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             introductions: Arc::new(Mutex::new(crate::introductions::Introductions::new())),
             group_wake: Arc::new(tokio::sync::Notify::new()),
             ask_wake: Arc::new(tokio::sync::Notify::new()),
+            unanswerable: Mutex::default(),
             mismatch_leaves: mismatch_leave::Leaves::default(),
             erasing: Arc::default(),
             succession: Arc::new(Mutex::new(crate::succession::Succession::new().recording())),

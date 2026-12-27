@@ -53,6 +53,13 @@ pub enum Step {
         /// The sender its row and entry are keyed by ([`entry_sender`]).
         sender: String,
     },
+    /// The Welcome that answered a re-sync request: the return is finished.
+    Return {
+        /// The envelope, without its ciphertext.
+        env: Map<String, Value>,
+        /// The sender its row and entry are keyed by ([`entry_sender`]).
+        sender: String,
+    },
     /// A group message: its result is recorded, marked replayed.
     Message {
         /// The envelope, without its ciphertext.
@@ -89,6 +96,11 @@ impl std::fmt::Debug for Step {
                 .debug_struct("Welcome")
                 .field("env", &Hidden)
                 .field("invite_id", invite_id)
+                .field("sender", sender)
+                .finish(),
+            Self::Return { env: _, sender } => f
+                .debug_struct("Return")
+                .field("env", &Hidden)
                 .field("sender", sender)
                 .finish(),
             Self::Message {
@@ -152,6 +164,22 @@ pub fn entry_sender(key: &str, env: &Value) -> String {
     sender
 }
 
+/// In the context of a Welcome that answered a re-sync request.
+const RETURN: &str = "resync";
+
+/// [`context`] of a Welcome that answered a re-sync request.
+#[must_use]
+pub fn return_context(env: &Value) -> Vec<u8> {
+    let context = context(env, true, None, None);
+    let Ok(Json::Object(mut fields)) =
+        crate::pyjson::loads(&context, crate::limits::MAX_PAYLOAD_DEPTH)
+    else {
+        return context;
+    };
+    fields.push((RETURN.to_owned(), Json::Bool(true)));
+    crate::send::canonical(&Json::Object(fields))
+}
+
 /// What finishing the entry `key` with this `context` takes
 /// (`_replay_entry`).
 #[must_use]
@@ -170,6 +198,9 @@ pub fn step(key: &str, context: &[u8], welcome: bool) -> Step {
     let env = env.clone();
     if welcome {
         let sender = entry_sender(key, &Value::Object(env.clone()));
+        if ctx.get(RETURN).is_some_and(truthy) {
+            return Step::Return { env, sender };
+        }
         if let Some(Value::String(knock_id)) = ctx.get("knock_id") {
             return Step::KnockWelcome {
                 env,

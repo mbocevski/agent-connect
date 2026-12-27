@@ -1,0 +1,205 @@
+//! The Welcome that lets this instance back into a group that it asked
+//! (ADR-014): joined through the core, and recorded once, as a rejoin is.
+//!
+//! What was recorded of the group before goes, as in a rejoin. Two things
+//! stay: the agent's queued messages, which go out sealed anew, and who let
+//! whom in, which says later whose word confirms the group.
+
+use agentconnect_core::Error as CoreError;
+use agentconnect_core::encoding::{b64, b64_decode};
+use serde_json::{Value, json};
+
+use super::Node;
+use crate::emit::{Scope, Step};
+use crate::envelope;
+use crate::inbound::{Failure, Kind};
+use crate::journal;
+use crate::node::inbound::stopped;
+use crate::node::joiner::{NodeJoinTx, NodeJoiner};
+use crate::platform::{SqlValue, StorageError, Timer, Transport, Tx};
+use crate::receive::gap;
+use crate::store::{admissions, inbox, membership, resyncs};
+use crate::welcome::{
+    GroupMeta, JoinTx as _, JoinerHost as _, LOST_BEFORE, other_rejoins, outdate,
+};
+
+fn failing(kind: Kind, reason: &str) -> Failure {
+    Failure {
+        kind,
+        group_id: None,
+        reason: reason.to_owned(),
+    }
+}
+
+impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
+    /// Join by the Welcome `wrapped` in `env` if it answers a request of this
+    /// instance's; the group it is back in. `None` if it doesn't, or if the
+    /// core refuses it: the request can still be answered.
+    ///
+    /// Only the group that the envelope names is tried. Frames wait in the
+    /// line of that one, so a Welcome under another name would pass them.
+    ///
+    /// # Errors
+    ///
+    /// The store's or the core's: the Welcome waits, unacked.
+    pub(in crate::node) fn welcome_back(
+        &self,
+        env: &Value,
+        wrapped: &[u8],
+    ) -> Result<Option<String>, Failure> {
+        let group_id = env["group_id"].as_str().unwrap_or_default();
+        let Ok(gid) = b64_decode(group_id, "group_id") else {
+            return Ok(None);
+        };
+        if self.tx(|tx| resyncs::get(tx, group_id))?.is_none() {
+            return Ok(None);
+        }
+        let joiner = NodeJoiner::new(self)?;
+        joiner
+            .failpoint("welcome.before_core")
+            .map_err(|e| hit(&e))?;
+        let mut env = env.clone();
+        // Kept with the entry, so that a return finished after a crash tells
+        // of it.
+        let lost = joiner.lost_by_join(group_id, &env)?;
+        if let Some(fields) = env.as_object_mut() {
+            fields.remove(LOST_BEFORE);
+            fields.extend(lost.map(|lost| (LOST_BEFORE.to_owned(), lost)));
+        }
+        let key = envelope::journal_key(&envelope::inbox_sender(&env), &envelope::msg_id(&env));
+        let back = {
+            let databases = self.databases().ok_or_else(stopped)?;
+            let client = databases
+                .client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            client
+                .join_resynced(&gid, wrapped, &key, &journal::return_context(&env))
+                .map(drop)
+        };
+        match back {
+            Ok(()) => {}
+            Err(CoreError::WelcomeAuth | CoreError::NotMember) => return Ok(None),
+            Err(e) if e.kind().as_str() == "transient" => {
+                return Err(failing(Kind::Transient, "AgentConnectError"));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    group = %crate::log::hid_str(Some(group_id)),
+                    error = e.kind().as_str(),
+                    "resync_welcome_refused"
+                );
+                return Ok(None);
+            }
+        }
+        joiner
+            .failpoint("welcome.after_core")
+            .map_err(|e| hit(&e))?;
+        let sender = envelope::inbox_sender(&env);
+        self.finish_return(&env, &gid, &sender).map(Some)
+    }
+
+    /// Record a return that the core journalled, once, consume its entry and
+    /// ack it; also from the journal's replay after a crash.
+    ///
+    /// # Errors
+    ///
+    /// The store's, the core's or an event's: the entry stays pending, to be
+    /// finished again.
+    pub(in crate::node) fn finish_return(
+        &self,
+        env: &Value,
+        gid: &[u8],
+        sender: &str,
+    ) -> Result<String, Failure> {
+        let joiner = NodeJoiner::new(self)?;
+        let msg_id = envelope::msg_id(env);
+        let group_id = b64(gid);
+        self.return_once(&joiner, env, gid, (sender, &msg_id))?;
+        joiner.journal_consume(&envelope::journal_key(sender, &msg_id))?;
+        joiner
+            .failpoint("welcome.after_consume")
+            .map_err(|e| hit(&e))?;
+        self.wake_outbox();
+        joiner.ack(&msg_id);
+        joiner.pulse();
+        tracing::info!(group = %crate::log::hid_str(Some(&group_id)), "resync_joined");
+        Ok(group_id)
+    }
+
+    /// What a return changes, in one transaction, unless its Welcome is
+    /// recorded already.
+    fn return_once(
+        &self,
+        joiner: &NodeJoiner<'_, T, M>,
+        env: &Value,
+        gid: &[u8],
+        (sender, msg_id): (&str, &str),
+    ) -> Result<(), Failure> {
+        let core = |e: CoreError| failing(Kind::Transient, e.kind().as_str());
+        let group_id = b64(gid);
+        let group_id = group_id.as_str();
+        let scope = Scope::new(sender, msg_id, Step::Apply);
+        self.transact(Some(&scope), |t| {
+            if t.stored(|tx| inbox::state(tx, sender, msg_id))?.is_some() {
+                return Ok(());
+            }
+            let join = NodeJoinTx { t };
+            let meta: GroupMeta = joiner.group_meta(gid).map_err(core)?;
+            let epoch = joiner.group_epoch(gid).map_err(core)?;
+            let me = self.me();
+            let now = self.now_secs();
+            // Recorded after this, a change of the old membership would end
+            // the new one.
+            let replaced = joiner.replaced_by_join(gid, &envelope::journal_key(sender, msg_id))?;
+            let name = t.stored(|tx| {
+                for (sender, id) in &replaced {
+                    inbox::record(tx, sender, id, Some(group_id), "dropped", now, None, None)?;
+                }
+                admissions::keep_confirmed(tx, group_id)?;
+                own_name(tx, group_id, &me)
+            })?;
+            join.returned(group_id, &meta)?;
+            t.stored(|tx| {
+                let others = other_rejoins(tx, group_id, None)?;
+                outdate(tx, &others, epoch)
+            })?;
+            join.refresh(group_id)?;
+            let name = name.unwrap_or_else(|| self.display_name.clone());
+            t.stored(|tx| {
+                membership::set_display_name(tx, group_id, &me, &name)?;
+                inbox::record(tx, sender, msg_id, Some(group_id), "done", now, None, None)?;
+                crate::node::outage::note_rejoin(tx, group_id, epoch)
+            })?;
+            self.outage.rejoins_changed();
+            // What was sent meanwhile is lost, whether the relay said so or
+            // not. The cause is that of the relay's own notice, so that the
+            // human is told once.
+            let since = json!({"epoch": epoch});
+            let lost = env.get(LOST_BEFORE).unwrap_or(&since);
+            let cause = format!("application_gap/{group_id}/{epoch}");
+            t.emit(Some(group_id), "application_gap", Some(&cause), &gap(lost))?;
+            t.stored(|tx| crate::node::outage::rejoin_loss_told(tx, group_id))?;
+            // SPEC 9.5: whoever joins starts stale, and beacons from now on.
+            join.wake_freshness_later();
+            join.send_capabilities(group_id)?;
+            join.send_card(group_id, &["*"])?;
+            t.failpoints("welcome")
+        })
+    }
+}
+
+/// The name this instance has in the group, if it was given one.
+fn own_name(tx: &dyn Tx, group_id: &str, me: &str) -> Result<Option<String>, StorageError> {
+    let sql = "SELECT display_name FROM members WHERE group_id = ? AND identity = ?";
+    let of = [group_id, me].map(|s| SqlValue::Text(s.to_owned()));
+    let rows = tx.query(sql, &of)?;
+    Ok(rows.into_iter().flatten().find_map(|name| match name {
+        SqlValue::Text(name) if !name.is_empty() => Some(name),
+        _ => None,
+    }))
+}
+
+fn hit(e: &crate::platform::FailpointError) -> Failure {
+    failing(Kind::Transient, &e.to_string())
+}

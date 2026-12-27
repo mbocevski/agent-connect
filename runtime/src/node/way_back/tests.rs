@@ -7,9 +7,11 @@ use agentconnect_core::Rng;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::node::outbox::tests::{Memory, next, query, say, write};
+use crate::node::outbox::tests::{Memory, held_since_now, next, query, say, write};
 use crate::node::test_support::node_with;
 use crate::platform::{FakeClock, ManualTimer, MemoryTransport, Peer, SqlValue, TransportError};
+
+mod back;
 
 type Incoming = tokio::sync::mpsc::UnboundedReceiver<(String, Peer)>;
 
@@ -295,4 +297,66 @@ async fn the_worker_asks_once_a_group_falls_out() {
     let events = query(&w.node, "SELECT 1 FROM events WHERE type = 'out_of_sync'");
     assert_eq!(events.len(), 1);
     assert!(matches!(events[0][0], SqlValue::Integer(1)));
+}
+
+/// The agent's message, sealed before the group fell out, waits as long as the
+/// node may come back, and a change of the group fails at once. With an older
+/// relay, or in a group that can't answer, the message fails as before.
+#[tokio::test]
+async fn messages_wait_while_the_node_may_come_back() {
+    for (what, features, old, waits) in [
+        ("may come back", taken(), false, true),
+        ("an older relay", json!([]), false, false),
+        ("nobody could answer", taken(), true, false),
+    ] {
+        let mut w = world();
+        if old {
+            w.group.clone_from(&w.old);
+            write(
+                &w.node,
+                &format!("UPDATE groups SET group_id = '{}'", w.old),
+            );
+        }
+        let mut peer = w.connect(features).await;
+        held_since_now(&w.node);
+        w.clock.advance(Duration::from_secs(61));
+        w.pass(&mut peer, true, accepted).await;
+        write(&w.node, "DELETE FROM outbox");
+        let inner = json!({"kind": "a2a.message", "body": {}});
+        let sealed = json!({"inner": inner, "msg_id": "m-1", "env": {"epoch": 1}});
+        let change = json!({"intent": {"type": "update"}});
+        for (kind, payload) in [("app", sealed), ("commit", change)] {
+            write(
+                &w.node,
+                &format!(
+                    "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                     VALUES ('{kind}', '{}', '{payload}', 'queued', 0)",
+                    w.group
+                ),
+            );
+        }
+        w.node.wake_outbox();
+        let mut worker = std::pin::pin!(w.node.outbox_worker());
+        for _ in 0..50 {
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert!(peer.from_runtime.try_recv().is_err(), "{what}: sent");
+        let rows = query(
+            &w.node,
+            "SELECT state, json_extract(payload, '$.env') IS NULL FROM outbox \
+             WHERE created_at = 0 ORDER BY seq",
+        );
+        let state = |i: usize| rows[i][0].clone();
+        let is = |s: &str| SqlValue::Text(s.into());
+        assert_eq!(
+            state(0),
+            is(if waits { "queued" } else { "failed" }),
+            "{what}"
+        );
+        assert_eq!(state(1), is("failed"), "{what}");
+        if waits {
+            assert_eq!(rows[0][1], SqlValue::Integer(1), "sealed anew then");
+        }
+    }
 }

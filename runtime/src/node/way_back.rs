@@ -46,8 +46,21 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Wake the worker once the transaction open on this thread commits, or
     /// now if none is: a look before that wouldn't find the group.
     pub(super) fn wake_asking(&self) {
+        super::lock(&self.unanswerable).clear();
         let wake = Arc::clone(&self.ask_wake);
         after_commit::after_commit(Box::new(move || wake.notify_one()));
+    }
+
+    /// Whether this instance may still come back into `group_id`, which it is
+    /// out of sync with: a request can be answered, or one will be made. Its
+    /// messages wait for that. While the store can't say, they do too.
+    pub(super) fn may_return(&self, group_id: &str) -> bool {
+        let now = self.now_secs();
+        let live = self.tx(|tx| resyncs::live_groups(tx, now));
+        live.map_or(true, |live| live.iter().any(|g| g == group_id))
+            || self.link.supports(Feature::ResyncRequest)
+                && self.keeps_a_way_back()
+                && !super::lock(&self.unanswerable).contains(group_id)
     }
 
     /// A pass, then a wait for a wake, a change of the link or the pass's
@@ -213,6 +226,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                         error = why.kind().as_str(),
                         "resync_not_possible"
                     );
+                    super::lock(&self.unanswerable).insert(group_id.to_owned());
                     return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
                 }
             };
@@ -269,6 +283,8 @@ fn make(client: &Client<SqliteStore>, group_id: &str) -> agentconnect_core::Resu
         expires_at: number(out.expires_at)?,
     })
 }
+
+mod welcome;
 
 #[cfg(test)]
 mod tests;

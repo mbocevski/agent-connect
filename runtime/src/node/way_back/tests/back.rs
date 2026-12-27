@@ -1,0 +1,344 @@
+//! A member answers, and the node is back in the group, once, whatever fails
+//! meanwhile.
+
+use agentconnect_core::{
+    Identity, Instance, Invite, InviteLink, InviteMeta, JoinRequest, MemoryStore, Store,
+};
+
+use super::*;
+use crate::journal::step;
+use crate::platform::Action;
+
+/// When the fixture's instance was certified: a KeyPackage of an earlier time
+/// would be refused.
+const NOW: u64 = 1_796_216_536;
+
+struct Member {
+    client: Client<MemoryStore>,
+    group: Group,
+}
+
+struct Trip {
+    _dir: tempfile::TempDir,
+    node: Memory,
+    group: String,
+    ann: Member,
+    cat: Member,
+}
+
+fn keeping<S: Store>(client: &mut Client<S>) {
+    client.list_resync_for_testing();
+    client.keep_epoch_keys_for_testing(true);
+    client.keep_leaf_keys_for_testing(true);
+}
+
+fn member(clock: &Arc<FakeClock>, label: &str) -> Client<MemoryStore> {
+    let rng = Rng::for_test(&format!("way-back/{label}"));
+    let identity = Identity::generate(&rng).unwrap();
+    let instance = identity.create_instance(&rng, clock.as_ref()).unwrap();
+    let mut client = Client::new(MemoryStore::new(), rng, instance, clock.clone()).unwrap();
+    keeping(&mut client);
+    client
+}
+
+/// `joiner` joins `ann`'s group.
+fn let_in<S: Store>(
+    ann: &Client<MemoryStore>,
+    group: &mut Group,
+    joiner: &Client<S>,
+) -> (Group, Vec<u8>) {
+    let hour = Duration::from_hours(1);
+    let invite = Invite::create(ann.rng(), ann.clock(), "relay.example.org", hour).unwrap();
+    let link = InviteLink::parse(&invite.url()).unwrap();
+    let request = joiner.create_join_request(link.secret(), "x").unwrap();
+    let request = JoinRequest::from_json(&request.to_json().unwrap()).unwrap();
+    let verified = ann
+        .verify_join_request(&request, &invite, &request.mailbox_id)
+        .unwrap();
+    let out = group.add_member(ann, &verified, &invite, true).unwrap();
+    group.confirm_pending_commit(ann, &out.msg_id).unwrap();
+    let meta = InviteMeta::expected(invite.secret().id(), "Trip", "Plan");
+    let member = joiner
+        .join_from_wrapped_welcome(link.secret(), &meta, out.welcome.as_ref().unwrap())
+        .unwrap();
+    (member, out.commit)
+}
+
+/// The node, Ann, who made the group, and Cat. All keep what a way back needs.
+fn trip() -> Trip {
+    let clock = Arc::new(FakeClock::new(Duration::from_secs(NOW)));
+    let (transport, _) = MemoryTransport::new(|_| Err(TransportError::Request("none".into())));
+    let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+    let (dir, node, fixture) = node_with(Arc::clone(&clock), timer, Arc::new(transport));
+    let (ann, cat) = (member(&clock, "ann"), member(&clock, "cat"));
+    let mut group = ann.create_group("Trip", "Plan").unwrap();
+    let (mut cats, _) = let_in(&ann, &mut group, &cat);
+    let id = b64(group.group_id());
+    {
+        let databases = node.databases().unwrap();
+        let mut core = databases.client().lock().unwrap();
+        keeping(&mut core);
+        let (_, commit) = let_in(&ann, &mut group, &core);
+        cats.process(&cat, &commit).unwrap();
+    }
+    write(
+        &node,
+        &format!(
+            "UPDATE groups SET group_id = '{id}', epoch = {} WHERE group_id = '{fixture}'",
+            group.epoch()
+        ),
+    );
+    node.transact(None, |t| crate::node::groups::refresh_view_in(t, &id))
+        .unwrap();
+    Trip {
+        _dir: dir,
+        node,
+        group: id,
+        ann: Member { client: ann, group },
+        cat: Member {
+            client: cat,
+            group: cats,
+        },
+    }
+}
+
+/// A message of `from`, as it is sealed.
+fn saying(from: &Instance) -> Vec<u8> {
+    let inner = json!({"v": 0, "seq": 1, "sender": from.identity(),
+        "instance_id": from.cert().instance_id_hex(), "to": ["*"], "hop": 0,
+        "origin": "agent", "kind": "a2a.message", "body": {"parts": [{"text": "hello"}]}});
+    inner.to_string().into_bytes()
+}
+
+impl Trip {
+    /// The group moves on, and the node learns that it missed something.
+    fn missed(&mut self) {
+        let ann = &mut self.ann;
+        let out = ann.group.update(&ann.client).unwrap();
+        ann.group
+            .confirm_pending_commit(&ann.client, &out.msg_id)
+            .unwrap();
+        let cat = &mut self.cat;
+        cat.group.process(&cat.client, &out.commit).unwrap();
+        self.node
+            .out_of_sync(&self.group, "queue_overflow", None, Vec::new())
+            .unwrap();
+    }
+
+    /// The request that is due.
+    fn asks(&self) -> Live {
+        match self.node.look(&self.group, true).unwrap() {
+            Found::Send(live) => live,
+            Found::Wait(at) => panic!("nothing is due before {at}"),
+        }
+    }
+
+    /// Ann answers `asked`: the Welcome, as the relay delivers it.
+    fn answer(&mut self, asked: &Live) -> Value {
+        let ann = &mut self.ann;
+        let epoch = u64::try_from(asked.epoch).unwrap();
+        let mailbox = self.node.mailbox();
+        let opened = ann
+            .group
+            .open_resync(&ann.client, &mailbox, epoch, &asked.ct)
+            .unwrap()
+            .unwrap();
+        let out = ann.group.answer_resync(&ann.client, &opened).unwrap();
+        ann.group
+            .confirm_pending_commit(&ann.client, &out.msg_id)
+            .unwrap();
+        let cat = &mut self.cat;
+        cat.group.process(&cat.client, &out.commit).unwrap();
+        let id: [u8; 16] = ann.client.rng().array().unwrap();
+        json!({"v": 0, "kind": "welcome_wrapped", "msg_id": b64(&id), "group_id": self.group,
+            "epoch": ann.group.epoch(), "sender": ann.client.instance().mailbox_id(),
+            "ct": b64(&out.welcome.unwrap())})
+    }
+
+    /// Rows that wait to be sent: the agent's message, sealed before the node
+    /// fell out, one of a short-code run, and a change of the group.
+    fn queue_some(&self) {
+        let inner = json!({"kind": "a2a.message", "body": {}});
+        let sealed = json!({"inner": inner, "msg_id": "m-1", "env": {"epoch": 1}});
+        let run = json!({"inner": inner, "msg_id": "m-2", "sas": {"run": "r"}});
+        let change = json!({"intent": {"type": "update"}});
+        for (kind, payload) in [("app", sealed), ("app", run), ("commit", change)] {
+            write(
+                &self.node,
+                &format!(
+                    "INSERT INTO outbox (kind, group_id, payload, state, created_at) \
+                     VALUES ('{kind}', '{}', '{payload}', 'queued', 0)",
+                    self.group
+                ),
+            );
+        }
+    }
+
+    fn texts(&self, sql: &str) -> Vec<String> {
+        query(&self.node, sql)
+            .into_iter()
+            .flatten()
+            .map(|v| match v {
+                SqlValue::Text(s) => s,
+                SqlValue::Integer(n) => n.to_string(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// The node reads what the group sends now, and the others read it.
+    fn talks(&mut self) {
+        let databases = self.node.databases().unwrap();
+        let core = databases.client().lock().unwrap();
+        let gid = b64_decode(&self.group, "group_id").unwrap();
+        let mut own = core.load_group(&gid).unwrap().unwrap();
+        let hello = saying(self.ann.client.instance());
+        let sealed = self.ann.group.seal(&self.ann.client, &hello).unwrap();
+        own.process(&core, &sealed).unwrap();
+        let sealed = own.seal(&core, &saying(core.instance())).unwrap();
+        self.cat.group.process(&self.cat.client, &sealed).unwrap();
+    }
+
+    /// The node is back, and all that goes with it was done once.
+    fn is_back(&mut self) {
+        let epoch = self.ann.group.epoch().to_string();
+        let group = self.texts("SELECT status, out_of_sync, epoch FROM groups");
+        assert_eq!(group, ["active", "0", &epoch]);
+        assert_eq!(self.texts("SELECT COUNT(*) FROM resyncs"), ["0"]);
+        let members = self.texts("SELECT COUNT(*) FROM members m JOIN groups g USING (group_id)");
+        assert_eq!(members, ["3"], "read anew from the core");
+        let gaps = "SELECT COUNT(*) FROM events WHERE type = 'application_gap'";
+        assert_eq!(self.texts(gaps), ["1"]);
+        let handled = "SELECT state FROM inbox WHERE group_id IS NOT NULL";
+        assert_eq!(self.texts(handled), ["done"]);
+        assert_eq!(self.node.journal_pending().unwrap().len(), 0);
+        self.talks();
+    }
+}
+
+const STATES: &str = "SELECT kind || ' ' || state FROM outbox WHERE created_at = 0 ORDER BY seq";
+
+#[tokio::test]
+async fn an_answered_request_brings_the_node_back() {
+    let mut w = trip();
+    w.missed();
+    w.queue_some();
+    let asked = w.asks();
+    let welcome = w.answer(&asked);
+    let of = |table: &str, w: &Trip| {
+        let group = &w.group;
+        w.texts(&format!(
+            "SELECT identity FROM {table} WHERE group_id = '{group}' ORDER BY id"
+        ))
+    };
+    let known = of("admissions", &w);
+    w.node.on_welcome_env(&welcome).unwrap();
+    w.is_back();
+    // The agent's message goes out sealed anew, and says that it may have
+    // been sent. The rest is over.
+    let rows = w.texts(STATES);
+    assert_eq!(rows, ["app queued", "app failed", "commit failed"]);
+    let kept = w
+        .texts("SELECT payload FROM outbox WHERE created_at = 0 ORDER BY seq")
+        .remove(0);
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["msg_id"], "m-1");
+    assert_eq!(kept.get("env"), None);
+    assert_eq!(kept[crate::store::outbox::SENT_BEFORE], true);
+    // Who let whom in before says whose word confirms the group.
+    assert_eq!(known.len(), 3);
+    assert_eq!(of("admissions_confirmed", &w), known);
+}
+
+/// The Welcome comes again, as the relay may deliver it.
+#[tokio::test]
+async fn a_repeated_welcome_changes_nothing() {
+    let mut w = trip();
+    w.missed();
+    let asked = w.asks();
+    let welcome = w.answer(&asked);
+    for _ in 0..2 {
+        w.node.route_env(&welcome).await.unwrap();
+    }
+    assert_eq!(w.node.acks_sent(), 2);
+    w.is_back();
+}
+
+/// The node stops at any point after the core joined: the return is finished
+/// from the journal, and the Welcome, delivered again, changes nothing.
+#[tokio::test]
+async fn a_return_cut_off_is_finished_from_the_journal() {
+    for (point, recorded, pending) in [
+        ("welcome.after_core", false, 1),
+        ("welcome.in_tx", false, 1),
+        ("welcome.after_tx", true, 1),
+        ("welcome.after_consume", true, 0),
+    ] {
+        let mut w = trip();
+        w.missed();
+        w.queue_some();
+        let asked = w.asks();
+        let welcome = w.answer(&asked);
+        let points = w.node.failpoints_for_tests();
+        points.arm(point, Action::Error, 1).unwrap();
+        w.node.route_env(&welcome).await.unwrap_err();
+        assert_eq!(w.node.acks_sent(), 0, "{point}");
+        let still = if recorded { "0" } else { "1" };
+        assert_eq!(
+            w.texts("SELECT out_of_sync FROM groups"),
+            [still],
+            "{point}"
+        );
+        assert_eq!(w.texts("SELECT COUNT(*) FROM resyncs"), [still], "{point}");
+        let entries = w.node.journal_pending().unwrap();
+        assert_eq!(entries.len(), pending, "{point}");
+        for entry in entries {
+            let step = step(&entry.key, &entry.context, entry.welcome);
+            w.node.finish_entry(&entry, step).await.unwrap();
+        }
+        w.node.route_env(&welcome).await.unwrap();
+        w.is_back();
+        let rows = w.texts(STATES);
+        let expected = ["app queued", "app failed", "commit failed"];
+        assert_eq!(rows, expected, "{point}");
+    }
+}
+
+/// A Welcome that doesn't open, or names another group, is no answer. The
+/// request can still be answered.
+#[tokio::test]
+async fn a_welcome_that_is_no_answer_leaves_the_request() {
+    let mut w = trip();
+    w.missed();
+    let asked = w.asks();
+    let welcome = w.answer(&asked);
+    let right = b64_decode(welcome["ct"].as_str().unwrap(), "ct").unwrap();
+    let mut spoilt = right.clone();
+    *spoilt.last_mut().unwrap() ^= 1;
+    let mut other = welcome.clone();
+    other["group_id"] = b64(&[7; 16]).into();
+    for (what, env, ct) in [
+        ("another group's", &other, &right),
+        ("spoilt", &welcome, &spoilt),
+    ] {
+        assert_eq!(w.node.welcome_back(env, ct).unwrap(), None, "{what}");
+        assert_eq!(w.texts("SELECT out_of_sync FROM groups"), ["1"], "{what}");
+        assert_eq!(w.asks(), asked, "{what}");
+    }
+    w.node.on_welcome_env(&welcome).unwrap();
+    w.is_back();
+}
+
+/// What the group sends after the answer may come before the Welcome, so it is
+/// held from the request on.
+#[tokio::test]
+async fn a_request_holds_what_comes_for_the_return() {
+    let mut w = trip();
+    w.missed();
+    assert_eq!(w.node.rejoined_groups().unwrap(), Vec::<String>::new());
+    let asked = w.asks();
+    assert_eq!(w.node.rejoined_groups().unwrap(), [w.group.clone()]);
+    let welcome = w.answer(&asked);
+    w.node.on_welcome_env(&welcome).unwrap();
+    assert_eq!(w.node.rejoined_groups().unwrap(), Vec::<String>::new());
+}

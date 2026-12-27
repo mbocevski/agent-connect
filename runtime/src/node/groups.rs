@@ -990,6 +990,14 @@ impl<T: Transport + 'static, M: Timer + 'static> RejoinHost for GroupsHost<'_, '
         self.stored(|tx| crate::store::introductions::forget_group(tx, group_id).map(drop))
     }
 
+    fn delete_for_return(&self, group_id: &str) -> Result<(), GroupError> {
+        self.stored(|tx| membership::delete_for_return(tx, group_id))
+    }
+
+    fn requeue(&self, seq: i64, payload: &Json) -> Result<(), GroupError> {
+        self.stored(|tx| outbox::update(tx, seq, Some(payload), None))
+    }
+
     fn welcome_sender(&self, group_id: &str) -> Result<Option<String>, GroupError> {
         let gid = b64_decode(group_id, "group_id").map_err(|e| Self::core(&e))?;
         self.with_group(group_id, |_, client| client.welcome_sender(&gid))

@@ -71,7 +71,7 @@ pub const MEMBERS_UNTOLD: &str = "members_untold";
 
 /// The tables whose rows of a group [`delete_data`] deletes, in the order
 /// the Python store deletes them.
-const GROUP_TABLES: [&str; 19] = [
+const GROUP_TABLES: [&str; 20] = [
     "members",
     "admissions",
     "agent_cards",
@@ -92,6 +92,7 @@ const GROUP_TABLES: [&str; 19] = [
     "sas_warnings",
     // Signed votes naming the voter and both owners.
     "succession_votes",
+    "resyncs",
 ];
 
 /// A value bound as Python's `sqlite3` binds the Python value this JSON
@@ -299,6 +300,20 @@ fn delete_keys(tx: &mut dyn Tx, group_id: &str, prefixes: &[&str]) -> Result<(),
 ///
 /// [`StorageError::Backend`].
 pub fn delete_data(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    super::savepoint(tx, |tx| {
+        super::admissions::drop_confirmed(tx, group_id)?;
+        delete_for_return(tx, group_id)
+    })
+}
+
+/// [`delete_data`] for a return by re-sync: who let whom in before it stays
+/// ([`super::admissions::keep_confirmed`]), as it says whose word confirms the
+/// group.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn delete_for_return(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
     super::savepoint(tx, |tx| {
         tx.execute(
             "DELETE FROM auto_connections WHERE group_id = ? AND ended_at IS NULL",

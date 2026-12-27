@@ -228,7 +228,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     }
 
     /// Finish `entry` by `step`.
-    async fn finish_entry(&self, entry: &JournalEntry, step: Step) -> Result<(), Failure> {
+    pub(super) async fn finish_entry(
+        &self,
+        entry: &JournalEntry,
+        step: Step,
+    ) -> Result<(), Failure> {
         if entry.is_damaged() {
             return self.finish_damaged(entry);
         }
@@ -278,6 +282,16 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 tracing::info!(kind, msg = %msg, "journal_replay");
                 let env = Value::Object(env);
                 self.finish_welcome(&env, &invite_id, &entry.group_id, &sender)
+            }
+            // Finishing a return that the core journalled.
+            Step::Return { env, sender } => {
+                let kind = env.get("kind").and_then(Value::as_str).unwrap_or_default();
+                let msg = crate::log::hid_str(env.get("msg_id").and_then(Value::as_str));
+                tracing::info!(kind, msg = %msg, "journal_replay");
+                let env = Value::Object(env);
+                let group_id = self.finish_return(&env, &entry.group_id, &sender)?;
+                self.release_parked(&group_id);
+                Ok(())
             }
             // Finishing a knock's join, under the knocker's Welcome and
             // lapse lock (`KnockService.finish_welcome`).

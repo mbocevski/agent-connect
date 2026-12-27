@@ -53,6 +53,21 @@ pub trait RejoinHost: FollowupHost {
     /// The store's.
     fn forget_introductions(&self, group_id: &str) -> Result<(), GroupError>;
 
+    /// Forget the group's data for a return by re-sync
+    /// ([`crate::store::membership::delete_for_return`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn delete_for_return(&self, group_id: &str) -> Result<(), GroupError>;
+
+    /// Row `seq` stays queued, with `payload`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn requeue(&self, seq: i64, payload: &Json) -> Result<(), GroupError>;
+
     /// The identity that sent the Welcome this instance joined through
     /// (`Client.welcome_sender`), if the core knows it.
     ///
@@ -118,6 +133,31 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
     name: &str,
     purpose: &str,
 ) -> Result<Before, GroupError> {
+    replaced(host, group_id, (name, purpose), false).await
+}
+
+/// This instance is back in `group_id` by re-sync (ADR-014): as [`rejoined`],
+/// but the messages that wait to be sent stay queued, to be sealed for the
+/// group as it is now. One of a short-code run fails: the run is over.
+///
+/// # Errors
+///
+/// As [`rejoined`].
+pub async fn returned<H: RejoinHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    name: &str,
+    purpose: &str,
+) -> Result<Before, GroupError> {
+    replaced(host, group_id, (name, purpose), true).await
+}
+
+async fn replaced<H: RejoinHost + ?Sized>(
+    host: &H,
+    group_id: &str,
+    (name, purpose): (&str, &str),
+    returned: bool,
+) -> Result<Before, GroupError> {
     let owner = PolicyHost::group(host, group_id)?.and_then(|g| owner_of(&g.policy));
     let mut members = identities(host, group_id)?;
     let mut known = Known::from_rows(&PolicyHost::members(host, group_id)?);
@@ -147,7 +187,11 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
         host.emit(group_id, "sas_mismatch", None, data).await?;
     }
     host.drop_group_holds(group_id).await?;
-    host.delete_group_data(group_id)?;
+    if returned {
+        host.delete_for_return(group_id)?;
+    } else {
+        host.delete_group_data(group_id)?;
+    }
     host.forget_introductions(group_id)?;
     host.kv_delete(&roster_key)?;
     for key in LEAVE_KEYS.iter().chain(&REJOIN_KEYS) {
@@ -172,6 +216,10 @@ pub async fn rejoined<H: RejoinHost + ?Sized>(
     )?;
     for row in host.outbox()? {
         if row.group_id.as_deref() == Some(group_id) {
+            if returned && let Some(payload) = crate::send::to_seal_again(&row) {
+                host.requeue(row.seq, &payload)?;
+                continue;
+            }
             host.row_failed(&row, "rejoined").await?;
         }
     }
