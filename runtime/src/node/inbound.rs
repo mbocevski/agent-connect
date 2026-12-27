@@ -485,12 +485,24 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
     /// Whether no join can lose the message `frame`: it is recorded, or
     /// journalled, so that the replay records it.
     pub(super) fn is_safe(&self, frame: &Value) -> bool {
+        self.safety(frame) == Some(true)
+    }
+
+    /// The same; `None` if a database that fails keeps it from being known.
+    pub(super) fn safety(&self, frame: &Value) -> Option<bool> {
         let Some(env) = frame.get("env") else {
-            return false;
+            return Some(false);
         };
         let (sender, msg_id) = (envelope::inbox_sender(env), envelope::msg_id(env));
-        let recorded = || self.tx(|tx| crate::store::inbox::state(tx, &sender, &msg_id));
-        matches!(recorded(), Ok(Some(_))) || matches!(self.journal_entry(env), Ok(Some(_)))
+        let recorded = self.tx(|tx| crate::store::inbox::state(tx, &sender, &msg_id));
+        if matches!(recorded, Ok(Some(_))) {
+            return Some(true);
+        }
+        match (recorded, self.journal_entry(env)) {
+            (_, Ok(Some(_))) => Some(true),
+            (Ok(_), Ok(None)) => Some(false),
+            _ => None,
+        }
     }
 
     /// Hold `env` in `place`. Past a bound it isn't kept, and neither is

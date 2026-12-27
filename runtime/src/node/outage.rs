@@ -92,6 +92,10 @@ const MAYBE_DONE: &str = "the database can't say whether this was saved: it may 
 /// could name any number while the runtime's own database fails.
 const MAX_GROUPS: usize = 1024;
 
+/// The most messages of a group that are noted while nobody can tell whether
+/// they are safe. The last one counts as lost: what comes after it isn't noted.
+const MAX_UNSURE: usize = 16;
+
 /// The most frames kept for a later try, and their bytes. Past either a frame
 /// is left to the relay, which delivers it again on a later connection.
 const MAX_KEPT: usize = 64;
@@ -139,9 +143,9 @@ struct Shut {
     closed: Option<u64>,
     /// The arrival of the first that was refused on that connection.
     since: u64,
-    /// The first application message refused on a connection, the last one
-    /// that any was refused on.
-    refused: Option<Refused>,
+    /// The application messages refused on a connection, the last one that any
+    /// was refused on, up to the first that a join is sure to lose.
+    refused: Vec<Refused>,
 }
 
 impl Shut {
@@ -159,6 +163,9 @@ struct Refused {
     arrival: u64,
     /// What tells of its loss ([`lost`]).
     lost: Value,
+    /// Enough of its frame to ask whether it is safe ([`Node::is_safe`]).
+    /// `None` if it isn't, or if there is no room to note what comes after it.
+    ask: Option<Value>,
 }
 
 /// A frame kept for a later try.
@@ -355,20 +362,32 @@ impl State {
     }
 
     /// The message in hand, `frame` of `group`, is refused on `connection`, or
-    /// failed on it without a copy.
-    fn note_refused(&mut self, group: &str, frame: &Value, connection: u64) {
+    /// failed on it without a copy. It isn't known to be safe, and is `sure` not
+    /// to be, or that is asked again once a join would lose it.
+    fn note_refused(&mut self, group: &str, frame: &Value, connection: u64, sure: bool) {
         let arrival = self.in_hand.arrival;
         let (Some(shut), Some(lost)) = (self.groups.get_mut(group), lost(frame)) else {
             return;
         };
-        let first = shut.refused.as_ref();
-        if first.is_none_or(|first| first.connection < connection) {
-            shut.refused = Some(Refused {
-                connection,
-                arrival,
-                lost,
-            });
+        if let Some(last) = shut.refused.last() {
+            if last.connection < connection {
+                shut.refused.clear();
+            } else if last.connection > connection || last.ask.is_none() {
+                return;
+            }
         }
+        let env = frame
+            .get("env")
+            .filter(|_| !sure && shut.refused.len() + 1 < MAX_UNSURE);
+        shut.refused.push(Refused {
+            connection,
+            arrival,
+            lost,
+            ask: env.map(|env| {
+                json!({"env": {"kind": env["kind"], "sender": env["sender"],
+                    "msg_id": env["msg_id"]}})
+            }),
+        });
     }
 
     /// The Welcome in hand, if it is one, is given up on `connection` and not
@@ -450,7 +469,7 @@ impl State {
     /// What tells of what the join of the Welcome at `place` loses, which
     /// passes the message its group waits for: that one, or the first refused
     /// between the two. `None` if none is an application message; one that is
-    /// `safe` isn't lost.
+    /// `safe` isn't lost, also if nobody could tell when it was refused.
     fn lost_by(&self, place: &Place<'_>, safe: impl Fn(&Value) -> bool) -> Option<Value> {
         let shut = self.groups.get(place.group)?;
         let waiting = shut.waiting.as_ref();
@@ -458,13 +477,16 @@ impl State {
             .kept
             .iter()
             .find(|k| waiting.is_some_and(|w| w.key == k.key));
-        let refused = shut
+        let mut refused = shut
             .refused
-            .as_ref()
+            .iter()
             .filter(|r| r.connection == place.came.connection && r.arrival < place.came.arrival);
         let failed = failed.filter(|k| !safe(&k.frame));
         let failed = failed.and_then(|k| lost(&k.frame));
-        failed.or_else(|| refused.map(|r| r.lost.clone()))
+        failed.or_else(|| {
+            let first = refused.find(|r| r.ask.as_ref().is_none_or(|frame| !safe(frame)));
+            first.map(|r| r.lost.clone())
+        })
     }
 
     fn forget(&mut self, key: &str) -> Option<Value> {
@@ -606,7 +628,9 @@ impl Outage {
         if !fits || state.kept.len() >= MAX_KEPT {
             if let Some(group) = group {
                 state.close(group, connection);
-                state.note_refused(group, frame, connection);
+                if well_formed(frame) {
+                    state.note_refused(group, frame, connection, false);
+                }
             }
             state.leave_welcome(connection);
             return None;
@@ -1041,6 +1065,14 @@ impl Outage {
     }
 }
 
+/// Whether `frame` has no envelope, or a sound one. A message with another is
+/// dropped once it is handled, so no join loses it, and what a relay may write
+/// into it has no limit.
+fn well_formed(frame: &Value) -> bool {
+    let env = frame.get("env");
+    env.is_none_or(|env| envelope::problem(env).is_none())
+}
+
 /// Whether `frame` delivers a Welcome.
 fn is_welcome(frame: &Value) -> bool {
     let env = frame
@@ -1303,9 +1335,13 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         }
         if self.outage.refuses(group, &key, marked, connections) {
             // What is journalled is no loss: the replay records it.
-            if !self.is_held(group, frame) && !self.is_safe(frame) {
-                let on = marked.unwrap_or(connections);
-                self.outage.state().note_refused(group, frame, on);
+            if !self.is_held(group, frame) && well_formed(frame) {
+                let safety = self.safety(frame);
+                if safety != Some(true) {
+                    let on = marked.unwrap_or(connections);
+                    let mut state = self.outage.state();
+                    state.note_refused(group, frame, on, safety == Some(false));
+                }
             }
             return Err(behind(Some(group)));
         }

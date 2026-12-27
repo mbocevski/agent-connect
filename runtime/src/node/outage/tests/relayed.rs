@@ -1356,6 +1356,76 @@ fn a_rejoin_that_passes_a_message_tells_of_the_loss() {
     assert_eq!(r.told("application_gap"), 1);
 }
 
+/// The core has processed a message that the runtime can't record yet. It comes
+/// again while the journal can't be read, so nobody knows then that it is
+/// safe, and later a rejoin's Welcome passes it: it is recorded, not told as
+/// lost. One that came behind it is really lost, and is told. Also if the
+/// journal can't be read yet when the Welcome comes, and if the daemon restarts
+/// before the Welcome is handled, or before the message is recorded.
+#[test]
+fn a_step_refused_while_the_journal_cant_be_read_isnt_told_as_lost() {
+    for (loses, reads_late, restarts) in [
+        (false, false, None),
+        (false, true, None),
+        (false, false, Some(0)),
+        (false, false, Some(1)),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some(0)),
+        (true, false, Some(1)),
+    ] {
+        let what = format!("one is lost: {loses}, late: {reads_late}, restarts: {restarts:?}");
+        let mut r = Relayed::new();
+        let mut group = r.w.another_group();
+        let step = r.w.message_in(&mut group, "m-1");
+        let next = r.w.message_in(&mut group, "m-2");
+        let removal = r.removal(&mut group, "c-0");
+        r.fails = Fails::Writes;
+        r.send(step.clone());
+        while r.deliver() {}
+        assert_eq!(r.w.node.journal_pending().unwrap().len(), 1, "{what}");
+        r.fails = Fails::Nothing;
+        // The group's messages can't be recorded, its Welcome can be handled.
+        r.unreadable = Some((b64(group.group_id()), false));
+        r.restart();
+        r.unlisted = true;
+        if loses {
+            r.send(next.clone());
+        }
+        while r.deliver() {}
+        r.unlisted = reads_late;
+        r.falls_out_of_sync(&group);
+        r.send(removal);
+        let welcome = r.joins(&mut group, "w-1", true);
+        let new = r.w.message_in(&mut group, "m-new");
+        r.send(welcome);
+        r.send(new.clone());
+        if restarts == Some(0) {
+            while r.deliver() {}
+            r.restart();
+        }
+        if reads_late {
+            r.settle_for(300);
+            assert_eq!(r.told("application_gap"), 0, "{what}: nobody knows yet");
+            r.unlisted = false;
+        }
+        r.settle_for(600);
+        assert_eq!(r.told("joined"), 1, "{what}: the Welcome passed it");
+        if restarts == Some(1) {
+            r.restart();
+        }
+        r.unreadable = None;
+        r.settle(600, &what);
+        r.has_all(&group, &ids(&[&step, &new]), &what);
+        assert_eq!(r.told("application_gap"), usize::from(loses), "{what}");
+        let of_it = format!(
+            "SELECT 1 FROM events WHERE type = 'application_gap' AND instr(data, '{}')",
+            msg_id_of(&next)
+        );
+        assert_eq!(r.w.rows(&of_it).len(), usize::from(loses), "{what}");
+    }
+}
+
 /// A Welcome whose envelope names another group than it joins, by a relay's or
 /// a sender's lie, stands in its real group's line all the same: nothing is
 /// lost. The named group keeps its own messages.
