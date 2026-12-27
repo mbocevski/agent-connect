@@ -1900,11 +1900,12 @@ fn each_read_of_the_replay_is_tried() {
 
 /// The relay has no copy left of a message whose step is unfinished, and one
 /// read fails in the replay, whichever it is: what the group sends next isn't
-/// recorded, or acked, before it.
-#[test]
-fn a_new_message_waits_for_an_unfinished_step() {
+/// recorded, or acked, before it. Gives in how many cases the step was left
+/// unfinished at first.
+fn a_new_message_waits_for_an_unfinished_step(reads: Pages, enough: usize) -> usize {
     let mut failed = 0;
-    for after in 0..20 {
+    for after in reads.take_while(|after| *after <= READS) {
+        let after = after - 1;
         let what = format!("after {after} reads");
         let mut r = Relayed::new();
         let mut group = r.w.another_group();
@@ -1919,15 +1920,19 @@ fn a_new_message_waits_for_an_unfinished_step() {
         r.one_read = Some(after);
         r.restart();
         let waits = r.recorded(&group).is_empty();
-        failed += u32::from(waits);
+        failed += usize::from(waits);
         r.send(new);
         while r.deliver() {}
         assert_eq!(r.queued.len(), usize::from(waits), "{what}: acked");
         r.settle(300, &what);
         r.has_all(&group, &sent, &what);
+        if failed >= enough {
+            break;
+        }
     }
-    assert!((1..20).contains(&failed), "{failed}");
+    failed
 }
+shared_out!(a_new_message_waits_for_an_unfinished_step: a b c d; one_is_needed);
 
 /// The pending entries can't be read at a start, so nobody knows which group
 /// has an unfinished step: nothing the relay sends is handled or acked before
