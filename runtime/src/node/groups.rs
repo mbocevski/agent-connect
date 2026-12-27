@@ -859,6 +859,11 @@ impl<T: Transport + 'static, M: Timer + 'static> FollowupHost for GroupsHost<'_,
             .collect())
     }
 
+    fn kept_leaf_keys(&self, group_id: &str) -> Result<usize, GroupError> {
+        let leaf = self.with_group(group_id, Group::own_leaf)?;
+        Ok(if leaf.keeps_keys { leaf.kept_keys } else { 0 })
+    }
+
     fn pending_approval(&self, group_id: &str) -> Result<bool, GroupError> {
         Ok(self
             .stored(|tx| invites::approvals(tx, "pending"))?

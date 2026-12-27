@@ -844,10 +844,19 @@ async fn each_of_the_keys_times_is_counted() {
 /// Lets the node keep old keys, and has it drop updates of its own until it
 /// keeps `n`, besides its current one.
 fn keeps(w: &World, n: usize) {
-    let databases = w.node.databases().unwrap();
+    keeps_in(&w.node, &w.id, n);
+}
+
+/// [`keeps`] for `node` in the group `id`.
+pub(in crate::node) fn keeps_in<T: Transport + 'static, M: Timer + 'static>(
+    node: &Node<T, M>,
+    id: &str,
+    n: usize,
+) {
+    let databases = node.databases().unwrap();
     let mut client = databases.client().lock().unwrap();
     client.keep_leaf_keys_for_testing(true);
-    let gid = b64_decode(&w.id, "group_id").unwrap();
+    let gid = b64_decode(id, "group_id").unwrap();
     let mut group = client.load_group(&gid).unwrap().unwrap();
     while group.own_leaf(&client).unwrap().kept_keys < n {
         group.update(&client).unwrap();
@@ -1070,4 +1079,230 @@ async fn an_add_that_keeps_the_leaf_doesnt_put_the_next_update_off() {
         let want = [[SqlValue::Integer(kept), SqlValue::Integer(messages)]];
         assert_eq!(query(&w.node, times), want, "{old} old keys");
     }
+}
+
+/// A third member, which joins through the other one and asks to leave.
+struct Leaver {
+    client: Client<agentconnect_core::MemoryStore>,
+    group: agentconnect_core::group::Group,
+}
+
+impl Leaver {
+    async fn new(w: &mut World) -> Self {
+        Self::named(w, "leaver").await
+    }
+
+    async fn named(w: &mut World, name: &str) -> Self {
+        use agentconnect_core::clock::FakeClock;
+        use agentconnect_core::invite::InviteMeta;
+        use agentconnect_core::{Identity, Invite, MemoryStore, Rng};
+        let rng = Rng::for_test(&format!("leave-turns/{name}"));
+        let clock = std::sync::Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+        let instance = Identity::generate(&rng)
+            .unwrap()
+            .create_instance(&rng, clock.as_ref())
+            .unwrap();
+        let client = Client::new(MemoryStore::new(), rng, instance, clock).unwrap();
+        let minute = Duration::from_mins(1);
+        let invite =
+            Invite::create(w.them.rng(), w.them.clock(), "relay.example.org", minute).unwrap();
+        let asked = client.create_join_request(invite.secret(), "Jo").unwrap();
+        let asked = w
+            .them
+            .verify_join_request(&asked, &invite, &asked.mailbox_id)
+            .unwrap();
+        let out = w.theirs.add_member(&w.them, &asked, &invite, true).unwrap();
+        let commit = w.commit(&out);
+        arrives(w, &commit).await;
+        let meta = w.theirs.meta().unwrap();
+        let meta = InviteMeta::expected(invite.secret().id(), &meta.name, &meta.purpose);
+        let group = client
+            .join_from_wrapped_welcome(invite.secret(), &meta, out.welcome.as_ref().unwrap())
+            .unwrap();
+        Self { client, group }
+    }
+
+    /// Its leave, pending with both others.
+    async fn leaving(w: &mut World) {
+        let leave = Self::new(w).await.asks(w);
+        w.theirs.process(&w.them, &leave).unwrap();
+    }
+
+    /// Its leave, pending with the node alone.
+    fn asks(&mut self, w: &World) -> Vec<u8> {
+        let leave = self.group.propose_leave(&self.client).unwrap();
+        crate::node::group_timer::tests::take_leave(&w.node, &w.id, &leave);
+        leave
+    }
+
+    /// The other member, which hasn't seen the leave, commits something else,
+    /// and the leave is asked for again.
+    async fn is_passed_over(&mut self, w: &mut World) {
+        let out = w.theirs.update(&w.them).unwrap();
+        self.group.process(&self.client, &out.commit).unwrap();
+        let commit = w.commit(&out);
+        arrives(w, &commit).await;
+        self.asks(w);
+    }
+}
+
+/// The leaves that the node has the key of, the current one first.
+fn keys(w: &World) -> Vec<[u8; 32]> {
+    let databases = w.node.databases().unwrap();
+    let client = databases.client().lock().unwrap();
+    let gid = b64_decode(&w.id, "group_id").unwrap();
+    let group = client.load_group(&gid).unwrap().unwrap();
+    group.leaf_key_hashes(&client).unwrap()
+}
+
+/// One look of the group timer at the pending leaves.
+fn look(w: &World) -> Option<i64> {
+    w.node
+        .transact(None, |t| {
+            let host = crate::node::groups::GroupsHost::new(t);
+            crate::groups::check_leaves(&host, &w.id).map_err(|e| host.failure(&w.id, e))
+        })
+        .unwrap()
+}
+
+/// The commit of the leaves that is queued, if one is.
+fn committing(w: &World) -> Option<i64> {
+    let rows = query(
+        &w.node,
+        "SELECT seq FROM outbox WHERE state = 'queued' \
+         AND json_extract(payload, '$.intent.type') = 'proposals'",
+    );
+    assert!(rows.len() <= 1, "{rows:?}");
+    rows.first().map(|r| match r[0] {
+        SqlValue::Integer(seq) => seq,
+        ref other => panic!("{other:?}"),
+    })
+}
+
+/// Looks once a minute until the commit is queued: which one, and after how
+/// many minutes.
+fn waits(w: &World) -> (i64, u64) {
+    for minutes in 0..100 {
+        let next = look(w).unwrap();
+        if let Some(seq) = committing(w) {
+            return (seq, minutes);
+        }
+        let now = w.node.now_secs();
+        assert!((now + 1..=now + 60).contains(&next), "the keys may go");
+        w.node.timer.advance(Duration::from_mins(1));
+    }
+    panic!("no commit");
+}
+
+/// The node is the second of the two that can commit a leave. With 64 keys, the
+/// current one counted, it goes after both turns, and with fewer in its own.
+#[tokio::test]
+async fn an_instance_with_64_keys_commits_leaves_after_everyones_turn() {
+    for (old, keeping, minutes) in [(62, true, 1), (63, true, 3), (255, true, 3), (63, false, 1)] {
+        let mut w = admin().await;
+        Leaver::leaving(&mut w).await;
+        let leaf = keys(&w)[0];
+        keeps(&w, old);
+        {
+            let databases = w.node.databases().unwrap();
+            let mut client = databases.client().lock().unwrap();
+            client.keep_leaf_keys_for_testing(keeping);
+        }
+        let (seq, waited) = waits(&w);
+        assert_eq!(waited, minutes, "{old} old keys, {keeping}");
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+        w.theirs.process(&w.them, &commit).unwrap();
+        assert_eq!(w.theirs.members().unwrap().len(), 2, "the leave is done");
+        // Its own old leaf stays, also when a key has to go at the limit.
+        let added = usize::from(keeping);
+        assert_eq!(keys(&w).len(), (old + 1 + added).min(256));
+        assert_eq!(keys(&w).contains(&leaf), keeping);
+    }
+}
+
+/// Once the old keys are gone, the ordinary turn is back at the next look.
+#[tokio::test]
+async fn the_ordinary_turn_is_back_with_fewer_keys() {
+    let mut w = admin().await;
+    let mut leaver = Leaver::new(&mut w).await;
+    leaver.asks(&w);
+    keeps(&w, 63);
+    look(&w);
+    w.node.timer.advance(Duration::from_mins(1));
+    look(&w);
+    assert_eq!(committing(&w), None);
+    // It counts from the first sight of the leave.
+    leaver.is_passed_over(&mut w).await;
+    leaver.is_passed_over(&mut w).await;
+    look(&w);
+    assert!(committing(&w).is_some());
+}
+
+/// A leave that another member commits in its turn costs no key.
+#[tokio::test]
+async fn a_leave_that_another_commits_costs_no_key() {
+    let mut w = admin().await;
+    Leaver::leaving(&mut w).await;
+    keeps(&w, 63);
+    look(&w);
+    w.node.timer.advance(Duration::from_mins(1));
+    let out = w.theirs.commit_pending_proposals(&w.them).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    w.node.timer.advance(Duration::from_hours(1));
+    assert_eq!((look(&w), committing(&w)), (None, None));
+    assert!(keys(&w).len() <= 64);
+}
+
+/// Each attempt can add a key. With 64 the next comes after 30 minutes, also in
+/// a later epoch, and with fewer after one, or at once in a later epoch.
+#[tokio::test]
+async fn attempts_at_a_leave_are_rarer_with_64_keys() {
+    for (old, passed_over, minutes) in [
+        (62, false, 1),
+        (62, true, 0),
+        (63, false, 30),
+        (63, true, 30),
+    ] {
+        let mut w = admin().await;
+        let mut leaver = Leaver::new(&mut w).await;
+        leaver.asks(&w);
+        keeps(&w, old);
+        let (seq, _) = waits(&w);
+        ended(&w, seq);
+        if passed_over {
+            leaver.is_passed_over(&mut w).await;
+            // That was the sign that the others follow.
+            keeps(&w, old);
+        }
+        assert_eq!(waits(&w).1, minutes, "{old} old keys, {passed_over}");
+    }
+}
+
+/// One that asked to leave once, was passed over and never asked again doesn't
+/// make the leaves of others wait for the next attempt: the last one worked.
+#[tokio::test]
+async fn a_leave_never_asked_for_again_holds_up_no_other() {
+    let mut w = admin().await;
+    let mut silent = Leaver::named(&mut w, "silent").await;
+    silent.asks(&w);
+    look(&w);
+    let out = w.theirs.update(&w.them).unwrap();
+    let commit = w.commit(&out);
+    arrives(&mut w, &commit).await;
+    for name in ["first", "second", "third"] {
+        let leave = Leaver::named(&mut w, name).await.asks(&w);
+        w.theirs.process(&w.them, &leave).unwrap();
+        keeps(&w, 63);
+        let (seq, minutes) = waits(&w);
+        assert_eq!(minutes, 4, "{name}: after the turns of all three");
+        let (ran, sent) = run(&mut w, seq, 0).await;
+        assert_eq!((ran, sent.len()), (Ok(Ran::Done), 1));
+        let commit = b64_decode(sent[0]["env"]["ct"].as_str().unwrap(), "ct").unwrap();
+        w.theirs.process(&w.them, &commit).unwrap();
+        ended(&w, seq);
+    }
+    assert_eq!(w.theirs.members().unwrap().len(), 3, "the silent one is in");
 }

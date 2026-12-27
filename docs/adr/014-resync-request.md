@@ -307,8 +307,27 @@ to remove someone in a hurry, after a theft for instance.
 | Automatic Update | Yes. About one a week is made while 64 keys or more are kept, and none at 256 |
 | Add | Yes, up to 64 keys. After that it goes without an Update, as today, and adds none |
 | Add that also changes the policy, removal, policy change, owner transfer | Yes, always |
-| Commit of other members' leaves, answer to a re-sync | Yes. While 64 keys are kept, this instance goes last: it commits only if no other member has after everyone's turn |
+| Commit of other members' leaves, answer to a re-sync | Yes. While 64 keys or more are kept, also at 256, this instance goes last, see below |
 | A new request | Yes, its KeyPackage's |
+
+**Who goes last.** The instances that could make such a commit take turns by leaf
+index, 60 seconds apart. One with 64 keys or more takes its turn after everyone's,
+but at most 30 places later than its own. No instance knows how many keys the others
+have, and if all have that many, a leave would otherwise wait longer in a large group
+than its shortest timeout of one hour. In a group of more than 30, some of these turns
+fall on ordinary ones, and the relay's order decides, as for any two commits.
+
+Its next try at other members' leaves comes 30 minutes after the last instead of 60
+seconds, also in a later epoch, since a refused commit can add a key too. Once a
+commit has removed a member, the next leave doesn't wait for that. It goes by
+the keys it has at each look, so its ordinary turn is back once the old keys are gone.
+At 256 keys it still commits: a group whose instances all have that many must be able
+to let a member go.
+
+Messages wait while a leave does. If all instances have that many keys, a member
+that leaves and comes back again and again stops them each time, for about a minute
+for each instance in the group and at most 30. An owner or admin ends that by
+removing it, which no number of keys holds back.
 
 **A refused commit is kept, not built again.** Today the runtime builds a
 refused commit again, up to 8 times, and tries other members' leaves again

@@ -745,6 +745,34 @@ pub(super) mod tests {
         node.stop().await;
     }
 
+    /// The one with the lowest leaf doesn't commit at once with 64 keys, but
+    /// after everyone's turn: here its own is the only one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_lowest_leaf_with_64_keys_doesnt_commit_a_leave_at_once() {
+        for (old, first) in [(62, 1), (63, 0)] {
+            let clock = Arc::new(FakeClock::new(Duration::from_hours(482_136)));
+            let timer = Arc::new(ManualTimer::new(Arc::clone(&clock)));
+            let keys = Arc::new(MemoryKeyStore::new());
+            let (_dir, node, group) = node_on_keys(clock, Arc::clone(&timer), keys);
+            peer_leaving(&node, &group);
+            crate::node::commits::renewal_tests::keeps_in(&node, &group, old);
+            let mut revoke = node.timer_backoff();
+            for queued in [first, 1] {
+                node.group_timer_step(&mut revoke).await.unwrap();
+                let rows = sql(&node, |tx| {
+                    tx.query(
+                        "SELECT 1 FROM outbox WHERE kind = 'commit' \
+                         AND json_extract(payload, '$.intent.type') = 'proposals'",
+                        &[],
+                    )
+                });
+                assert_eq!(rows.len(), queued, "{old} old keys");
+                timer.advance(Duration::from_mins(1));
+            }
+            node.stop().await;
+        }
+    }
+
     /// This instance leaving, past its leave's timeout, which it has been running,
     /// with `owner` the core's owner of the group (another member joined
     /// first, if it isn't this instance).

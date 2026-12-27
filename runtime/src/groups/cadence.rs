@@ -31,6 +31,23 @@ impl Pace {
     }
 }
 
+/// How many places an instance with [`QUIET_AT_KEYS`] leaf keys or more goes
+/// after its own, at most, when it commits what any member may: each such commit
+/// adds a key. Not more, since no instance knows how many the others have, and
+/// all may wait like that.
+const LAST_PLACES: usize = 30;
+
+/// Whose turn it is, from 0: that of the instance at `place` among `all` that
+/// could commit what any member may, with `kept_keys` old keys beside its
+/// current one. With [`QUIET_AT_KEYS`] or more it goes after everyone's turn.
+#[must_use]
+pub fn turn(kept_keys: usize, all: usize, place: usize) -> usize {
+    match Pace::of(kept_keys) {
+        Pace::Daily => place,
+        Pace::Weekly | Pace::Never => place + all.min(LAST_PLACES),
+    }
+}
+
 /// [`UPDATE_AFTER_SECS`] at [`Pace::Weekly`]. The messages don't count then: a
 /// busy group would use up the keys' places quickly.
 pub const WEEKLY_UPDATE_AFTER_SECS: i64 = 7 * 24 * 3600;
@@ -111,6 +128,25 @@ mod tests {
             (256, Pace::Never),
         ] {
             assert_eq!(Pace::of(kept), pace, "{kept}");
+        }
+    }
+
+    #[test]
+    fn with_64_keys_the_turn_comes_after_everyones() {
+        for (kept, all, place, turn) in [
+            (0, 3, 0, 0),
+            (62, 3, 2, 2),
+            (63, 3, 0, 3),
+            (63, 3, 2, 5),
+            (255, 3, 0, 3),
+            (63, 1, 0, 1),
+            // At most 30 places later.
+            (62, 100, 40, 40),
+            (63, 30, 0, 30),
+            (63, 31, 0, 30),
+            (63, 100, 40, 70),
+        ] {
+            assert_eq!(super::turn(kept, all, place), turn, "{kept} {all} {place}");
         }
     }
 
