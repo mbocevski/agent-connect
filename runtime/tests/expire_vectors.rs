@@ -1,6 +1,10 @@
 //! Contract vector `testdata/runtime-expire.json`: the housekeeping pass
 //! (`expire::expire`) makes the calls the Python runtime's `Engine.expire`
-//! makes, in order, and leaves the same key-value entries (ADR-011).
+//! makes, in order, and leaves the same key-value entries (ADR-011). The file, recorded
+//! from the Python, is written by this suite now (`TESTING.md`).
+
+#[path = "common/replay.rs"]
+mod replay;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -16,6 +20,8 @@ use agentconnect_runtime::log::{Collector, Record};
 use agentconnect_runtime::pyjson::{self, Json};
 use agentconnect_runtime::retention::HOP_MEMORY_SECS;
 use serde_json::{Value, json};
+
+const FILE: &str = "runtime-expire.json";
 
 /// The Python generator's stand-in engine.
 struct Engine<'a> {
@@ -159,7 +165,9 @@ fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
 }
 
 fn vectors() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/runtime-expire.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(FILE);
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -176,36 +184,40 @@ fn the_limits_are_the_pythons() {
     assert_eq!(limits["WELCOME_WAITING"], json!(WELCOME_WAITING));
 }
 
+/// What the pass does in `case`: its calls, what it leaves, and whether it failed.
+fn passed(case: &Value) -> Value {
+    let kv = case["kv"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+        .collect();
+    let engine = Engine {
+        case,
+        calls: RefCell::default(),
+        kv: RefCell::new(kv),
+        parked: RefCell::new(case["parked"].as_bool().unwrap()),
+    };
+    let result = block_on(expire::expire(&engine, case["now"].as_i64().unwrap()));
+    json!({
+        "calls": engine.calls.into_inner(),
+        "kv_after": engine.kv.into_inner(),
+        "parked_after": engine.parked.into_inner(),
+        "failed": result.is_err(),
+    })
+}
+
 #[test]
 fn the_pass_does_what_the_python_does() {
+    replay::check(
+        FILE,
+        &["calls", "kv_after", "parked_after", "failed"],
+        passed,
+    );
     let v = vectors();
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 300);
-    let mut failures = 0;
-    for case in cases {
-        let kv = case["kv"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
-            .collect();
-        let engine = Engine {
-            case,
-            calls: RefCell::default(),
-            kv: RefCell::new(kv),
-            parked: RefCell::new(case["parked"].as_bool().unwrap()),
-        };
-        let result = block_on(expire::expire(&engine, case["now"].as_i64().unwrap()));
-        assert_eq!(json!(engine.calls.into_inner()), case["calls"], "{case}");
-        assert_eq!(json!(engine.kv.into_inner()), case["kv_after"], "{case}");
-        assert_eq!(
-            json!(engine.parked.into_inner()),
-            case["parked_after"],
-            "{case}"
-        );
-        assert_eq!(result.is_err(), case["failed"].as_bool().unwrap(), "{case}");
-        failures += usize::from(result.is_err());
-    }
+    let failures = cases.iter().filter(|c| c["failed"] == true).count();
     assert!(failures > 10, "{failures}");
 }
 
