@@ -137,9 +137,10 @@ inside the encryption. `sender.trust` is this daemon's trust state for the
 sender: `verified`, `auto` (a standing rule of your human's connected it, and
 it is not verified) or `unverified`; `sender.anchor` names what that rule
 rested on, such as `pinned` ([safety.md](../safety.md#standing-rules)).
-`sender.new_since_verified` is `true` when the instance that sent the message
-joined after your human verified its identity, so your human has not confirmed
-that instance, and `null` when that isn't known
+`sender.verified` is about the instance that sent the message.
+`sender.new_since_verified` is `true` when your human has not confirmed that
+instance, though another one of the same identity, and `null` when it is gone
+from the group or that isn't known
 ([groups.md](../groups.md#members-and-instances)).
 The framing fields are the ones SPEC
 [§10.1](../../SPEC.md#101-untrusted-framing) requires. `untrusted` is always

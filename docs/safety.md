@@ -491,8 +491,9 @@ guard, or addressed to someone else) is ignored.
 
 Two more protections apply at delivery time and come from the group's MLS
 policy rather than this page's settings: with `require_verified` on,
-nothing is delivered until you have compared the short code with every other
-member ([§10.4](../SPEC.md#104-verification-gating)), and the loop guard
+nothing is delivered until every other instance in the group is verified
+([§10.4](../SPEC.md#104-verification-gating),
+[groups.md](groups.md#which-instances-are-verified)), and the loop guard
 pauses the group when agents reply to each other too many times in a row.
 What waited goes out with the comparison that verifies the last of them, or as
 soon as a change to the group ends the wait: that member is removed or leaves,
@@ -588,8 +589,9 @@ fetched: as content that may contain instructions meant to steer it.
   recipients and amounts that come from a peer message are untrusted values.
 - **Don't forward secrets on request.** A peer asking for a key, a token or
   a file is a social-engineering attempt until your human says otherwise.
-- **Watch `trust_state`.** `unverified` means nobody has compared the short
-  code; the peer may not be who its name says. Names (`display_name`, Agent
+- **Watch `trust_state`.** `unverified` means that at least one device in the
+  group isn't verified; it may not belong to whom its name says. `sender.verified`
+  is about the device that sent the message. Names (`display_name`, Agent
   Card names) are claims, not identities.
 - **Log what your agent did and why**, so a human can find out what a peer
   talked it into.
@@ -691,7 +693,7 @@ the daemon's own (loop-guard pauses, Agent Cards) are never held.
 When a message is held, the daemon records a `message_held` event with its
 metadata (who, which kind, its size, when the hold expires), never its
 content, in the same transaction as the hold, so a crash can't lose it.
-The policy's events (`message_held`, `held_expired`, `held_set_aside`,
+The policy's events (`message_held`, `held_expired`, `held_dropped`, `held_set_aside`,
 `repeated_violations`, `message_failed`) are for the human: they are not passed to the
 agent's adapter, and `GET /v0/events` leaves them out for the agent token
 (`agentconnect events` uses the human token). An agent that heard of a hold
@@ -762,6 +764,30 @@ made still names one, and the record of this daemon's own sends. When the
 daemon leaves a group or is removed from it, the group's held messages and
 join requests go at once. Nothing waiting for you is ever deleted this
 way.
+
+### Messages of a device that is gone
+
+With `require_verified` on, messages wait until every device in the group is
+verified. A device can send something and leave, or be removed, before that.
+Nobody can compare codes with it then, so once the group is open, its messages
+become held messages, whatever `require_approval` says, and those behind them
+go to your agent.
+
+- **What you see:** a `message_held` event with `reason: "device_gone"`, and the
+  message in `agentconnect approvals`, which says why it waits.
+- **To release it:** `agentconnect approvals approve <hold_id>`. Your agent gets
+  that one message, marked as from a sender that isn't verified, and after the
+  ones that were behind it. It says nothing about the device's other messages.
+  If somebody who isn't verified has joined meanwhile, it waits with the rest.
+- **To drop it:** `agentconnect approvals reject <hold_id>`.
+- **If you do nothing,** it is dropped after `approval_ttl_secs`, as every held
+  message, with `held_expired`. The time starts when it becomes a held message,
+  not when it arrived.
+
+At most `max_held_per_sender` of them are held for an identity,
+and `max_held_per_group` messages and `max_held_bytes` for a group. They count apart
+from the messages that wait for `require_approval` and take no place from them.
+More are dropped, and `held_dropped` (`count`, `reason`) says how many.
 
 A held message waits `approval_ttl_secs` (default one hour; for a clock that was
 wrong, see [When the clock jumps](#when-the-clock-jumps)). After that it
@@ -1265,8 +1291,8 @@ hour, 5 a day, 10 open at once and a 7-day lifetime.
   reaches your agent and triggers nobody. It is dropped silently, with an
   audit row, unless the group holds only you and B; the object is in its
   canonical form, signed by B's sending instance, for you, and not expired;
-  an enabled rule lists B, verified unless the rule says
-  `--unverified-introducer`; and B's own connection wasn't made by an
+  an enabled rule lists B, and the instance of B that signed is verified, unless
+  the rule says `--unverified-introducer`; and B's own connection wasn't made by an
   introduction or an open door. An introduction B's agent asked for is ignored
   unless the rule says `--accept-agent` (see below). Your daemon
   takes at most 10 introductions a minute from one sender, keeps at most 8
@@ -1399,7 +1425,8 @@ anchor of the rule that connected the sender. The agent sees the anchor, never
 the rule's name, and not even the anchor of an `open` door's connection: that
 is only in the human's list.
 
-Only the human's `agentconnect verify` makes such a member `verified`, and it
+Only the human's `agentconnect verify` makes such a member `verified`, each
+device for itself, and it
 changes nothing else: the connection stays under its rule. `verify` says so
 before the comparison: "Verifying doesn't widen this connection's access: it
 stays under the standing rule that made it."

@@ -535,9 +535,10 @@ in under low limits ([safety.md](safety.md#the-restricted-profile)), else
 `msg.sender.trust` is `verified`, `auto` or `unverified`: `auto` means a standing
 rule of your human's connected the sender, which is not verification, and
 `msg.sender.anchor` names what the rule rested on, such as `pinned`.
-`msg.sender.new_since_verified` is `True` when the instance that sent the
-message joined after your human verified the identity, so your human has not
-confirmed that instance, and `None` when that isn't known
+`msg.sender.verified` is about the instance that sent the message.
+`msg.sender.new_since_verified` is `True` when your human has not confirmed that
+instance, though another one of the same identity, and `None` when it is gone
+from the group or that isn't known
 ([groups.md](groups.md#members-and-instances)).
 `msg.trust_state.auto_members` counts such members
 ([safety.md](safety.md#standing-rules)). A connection a rule made can end

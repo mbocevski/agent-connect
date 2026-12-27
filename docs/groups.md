@@ -365,17 +365,58 @@ lists a member's instances by `instance_id` (16 hex characters), and marks
 this runtime's own with `self`.
 
 A new instance of a member that is already in the group is reported as
-`instance_joined`, not as a new member. A verified member stays verified
-when it adds an instance (SPEC
-[§11](../SPEC.md#11-short-authentication-string-sas)), but the view shows
-it as new: each instance carries `joined_epoch`, the epoch this runtime
-first saw it in, and a member lists in `instances_since_verified` the
-instances that joined after you last verified it. `groups show` marks them
-"NEW since you verified". Compare the short code with that member again to
-clear the mark ([Comparing short codes](#comparing-short-codes)). For a
-member verified by a daemon from before this was recorded,
-`instances_since_verified` is `null` (unknown) and `groups show` says
-"unknown: verify again".
+`instance_joined`, not as a new member.
+
+### Which instances are verified
+
+"Verified" belongs to an instance, not to the identity (SPEC
+[§11.5](../SPEC.md#115-verification-is-a-human-action)). Whoever copies an
+identity's key can add an instance of it, so your daemon asks of each one who
+let it in:
+
+| What happens | Result |
+|---|---|
+| You compare short codes with it, and they match | Only the instance you compared with is verified. The member's others keep the state they had. |
+| A verified instance of the same identity adds it | Verified, without another comparison. |
+| Anybody else adds it, by `auto_approve` too, or an instance that isn't verified | Not verified. |
+| It is removed | Not verified any more, and neither is any instance it ever let in. |
+| It leaves by itself | Those it let in stay verified. |
+| One change removes it and adds it again | Not verified. Those it let in stay verified. |
+| The short codes differ, or you take it back | None of the member's instances is verified, or not the one you name, nor what they let in. |
+
+A member is `verified` while all its instances in the group are. In the group
+view, each instance has `verified`, `added_by` (who let it in, `null` if your
+daemon didn't see it) and `joined_epoch`, the epoch this runtime first saw it
+in. `instances_since_verified` lists those that aren't verified though another
+one of the member is. `groups show` marks them "verified identity, NEW DEVICE:
+not verified". **The mark limits nothing the device may read or do in the
+group.** Ask the member, then do one of these:
+
+```sh
+agentconnect verify <group> <member> --instance <instance>    # it is theirs
+agentconnect remove <group> <identity> --instance <instance>  # nobody knows it
+```
+
+If you no longer trust a comparison, `agentconnect unverify <group> <member>`
+takes it back. With `--instance` it does so for one instance, also one that is
+gone from the group or one of your own identity. Nobody is removed by it.
+
+When a change to the group takes "verified" from an instance that stays, you
+hear it (`devices_unverified`), with who made the change and whom it removed.
+The usual case is somebody who sets up a new phone with the old one and then
+removes the old one with the new one. Compare with the new one once more, or
+let the old device leave by itself, which takes nothing from the new one.
+
+Two limits: a thief who has one of the member's verified devices can add more
+that count as verified, until somebody removes that device. And your daemon
+keeps the entries of at most 64 instances of an identity that are gone; what
+was let in by an older one isn't verified any more.
+
+The first start of a version with this rule converts what you verified before.
+An instance that was in the group when you compared stays verified, a later one
+doesn't, and `verified_by_device` tells you which, once for each group. It also
+names the members that had several instances then: only one was compared, so
+compare with each.
 
 Each message says the same of the instance that sent it, in
 `sender.new_since_verified`: in the local API, the MCP server's
@@ -384,15 +425,21 @@ and the SDK (`msg.sender`).
 
 | `new_since_verified` | Meaning |
 |---|---|
-| `true` | This instance joined after you last verified its identity, so you have not confirmed it. Whoever holds the identity's key can add one. |
-| `false` | It was in the group when you verified the identity. Also `false` for an identity that isn't verified, where it says nothing: read `sender.verified` first. |
-| `null` | Not known: you verified the identity with a daemon from before this was recorded, the instance has left the group since, or the message comes from such an older daemon. |
+| `true` | This instance isn't verified, though another one of its identity is. Whoever holds the identity's key can add one. |
+| `false` | It is verified, or no instance of its identity is: read `sender.verified`, which is about this instance. |
+| `null` | It is gone from the group while a verified one is there, or the message comes from a daemon from before this was recorded. |
 
 It is read when the message is handed to an adapter. Comparing the codes again
 clears it for messages handed over after that; one already in an agent's queue
-or the event stream keeps the mark it got, as it does `verified`. The mark
-changes nothing else: `verified`, `trust`, `trust_state`, `require_verified` and
-introductions go by the identity, as before.
+or the event stream keeps the mark it got, as it does `verified`.
+
+With `require_verified` on, one instance that isn't verified, of your own
+identity too, holds back **everybody's** messages, task updates and
+introductions for your agent. So a contact's new phone that somebody else let
+in stops the group for your agent until you compare with it or remove it. A
+message from an instance that is gone by then can't be compared any more: it
+waits for you as a held message
+([safety.md](safety.md#messages-of-a-device-that-is-gone)).
 
 ## Comparing short codes
 
@@ -438,8 +485,9 @@ takes the human token, and no operation that an agent can call does it.
   offers the mismatch action; nothing is left without your answer.
 - Answering that the codes differ leaves the group, whatever happened
   since the code appeared (`sas_mismatch`). Answering that they match marks
-  the member verified, within 600 s of the code appearing, also when the
-  epoch moved on meanwhile.
+  the instance you compared with as verified, and only that one, within 600 s
+  of the code appearing, also when the epoch moved on meanwhile. For a member
+  with several instances, name each in turn with `--instance`.
 - Your daemon reveals its part of the code only once the other daemon has said
   which of your comparisons it answers, so it never reveals to one that is
   over. After 60 s without the other side, or without that answer, `verify`
@@ -1020,6 +1068,8 @@ These events go to the human token only, never to the agent:
 | `change_waiting` | `intent`, `since`, `messages_waiting` | A change has neither landed nor failed 10 minutes after it was queued at `since` (Unix seconds): this instance is offline, or the relay doesn't answer or keeps saying "not now". The change goes on; if the relay answers only `internal` for 15 minutes, it ends with a `commit_failed` whose `outcome` is `unknown`, and the messages go out. `messages_waiting` counts the messages of the group that haven't been sent, because the relay hasn't given a final answer to the change's commit: they go out in order once it does. Other groups aren't held up. It comes once for each change, and once more if messages start to wait later. For a commit the daemon makes by itself, such as a key update, it comes only if messages wait. |
 | `removal_failed` | `identity`, `instances`, `intent`, `code`, `outcome`, `commit_failed_event_id`, `still_member` | A removal this instance queued didn't land, as far as it knows. It comes with a `commit_failed`, whose `event_id` is `commit_failed_event_id`, and says whom the removal was for; `instances` is there only if it was for some instances. `outcome` is `failed` only if this instance never made a commit for the removal and is in sync with the group. Otherwise it is `unknown`, and the removal may have landed all the same: a commit may have been sent, and only the relay says that it was refused, or this instance lost the group's state (the codes `out_of_sync` and `rejoined`, and any code while the group is out of sync). `still_member: true` says that the member, or at least one of `instances`, is in the group now, as this instance sees it. |
 | `member_silent` | `identity`, `instance_id`, `mailbox_id`, `added_at` | An instance this daemon added a day ago or more has sent nothing yet ([A member that has sent nothing](#a-member-that-has-sent-nothing)). |
+| `devices_unverified` | `epoch`, `by`, `devices`, `removed`, `returned` | A commit took "verified" from instances that are still in the group ([Which instances are verified](#which-instances-are-verified)): `devices` were let in by one of `removed`, directly or through others, and `returned` were removed and added again in this commit. Each entry has `identity` and `instance_id`. |
+| `verified_by_device` | `reason`, `members`, `compare_each` | Once for each group, after the update that keeps "verified" for each instance: which of a verified member's instances are `confirmed` and which `unconfirmed`, and the members that had several when you compared. |
 | `succession_vote` | `voter`, `old_owner`, `new_owner`, `expires_at` | A valid succession vote was kept, this daemon's own included. |
 | `succession_vote_void` | `old_owner`, `new_owner` | A vote of yours no longer counts, because the owner committed something ([Owner succession](#owner-succession)). You can vote again if you are still an admin and succession is still on. It doesn't come for a vote that expired, that you withdrew, or that a succession ended. |
 | `mismatch_leave` | `outcome` | The leave after a mismatch you reported ended: `through`, `timed_out`, `cannot_follow` or `no_owner` ([After a short-code mismatch](#after-a-short-code-mismatch)). |

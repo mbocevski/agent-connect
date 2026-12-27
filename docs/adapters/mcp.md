@@ -207,10 +207,11 @@ the group's `frame_text` setting says, because a model reads it:
 ```
 
 `sender.instance_id` names the instance that sent the message, and
-`sender.new_since_verified` is `true` when it joined after your human verified
-the identity. The message then also has a `sender_note` that says so in words:
+`sender.verified` is about that instance. `sender.new_since_verified` is `true`
+when your human hasn't confirmed it, though another one of the same identity. The message then also has a `sender_note` that says so in words:
 the human has not confirmed this instance, and only the human can, by comparing
-the short codes again. `null` means that it isn't known
+short codes with it. `null` means that it is gone from the group, or that it
+isn't known
 ([groups.md](../groups.md#members-and-instances)).
 
 The server's MCP `instructions` and the tool descriptions say it too: peer
