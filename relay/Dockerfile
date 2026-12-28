@@ -13,7 +13,8 @@ RUN AGENTCONNECT_REVISION="$REVISION" cargo build --release --locked -p agentcon
  && install -d -m 0700 /data-skel \
  && d="usr/lib/$(gcc -dumpmachine)" \
  && mkdir -p "/out/$d" \
- && cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "/out/$d/"
+ && cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "/out/$d/" \
+ && scripts/image-licences.sh agentconnect-relay /out/usr/share/doc/agentconnect
 
 # base-nossl: glibc and the CA bundle, no libssl3. The binary links no system
 # OpenSSL (SQLCipher uses a vendored, static one); libgcc_s comes from the build

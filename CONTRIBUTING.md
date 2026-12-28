@@ -267,6 +267,7 @@ a GitHub ruleset on `main` and on the release branches (`release/<version>`):
 | Markdown lint, offline link check, prose rules | `pre-commit` hook and the CI `lint` job (rumdl, lychee, Vale) |
 | All required CI checks green, every commit verified on GitHub, title OK, no conflicts, up to date with `main` or part of a tested batch whose tree is what lands; then the squash-merge (or, with a merge queue, the PR enters it) | `just merge` (`scripts/merge.sh`) |
 | Rust and Python dependency licences on the allowlist | `just lint`, the CI `rust` job and the `quick-checks` job's `licences` step, nightly audit (`cargo deny`, `scripts/check_licences.py`) |
+| Licence text of everything compiled into the browser module and the images | the CI `quick-checks` job's `web package` step (`just web`) and `image` job (`scripts/third_party_notices.py`, `scripts/check_licence_files.py`) |
 | Container images (relay, directory) free of fixable HIGH and CRITICAL vulnerabilities | CI `image` job and nightly `image-scan` job (Trivy, `.github/actions/scan-image`); not part of `ci-ok`; accepted CVEs in `.trivyignore.yaml` |
 | PR required, `ci-ok` green on the PR (and again in the merge queue, if the repository has one), squash-only, linear history, signed commits, no force-push or deletion | GitHub ruleset (`.github/rulesets/main.json`) |
 
@@ -364,6 +365,29 @@ member is in no component (give a new crate or package a component, or extend
 one's `paths` to `<dir>/**`), and when a `.rs` or `.py` file under a `src`
 directory is in no rule's `code` and not in `internal`. Put a new file in a
 rule if users read about its behaviour, and in `internal` if not.
+
+### Licence texts of what is compiled in
+
+What we publish has to carry the licences of everything compiled into it. The
+build writes them: `just web` into `sdk/web/THIRD-PARTY-LICENCES.txt`, the
+relay and directory images into `/usr/share/doc/agentconnect/`.
+`scripts/third_party_notices.py` takes the crates from `Cargo.lock` and the
+texts from their sources and from the toolchain. After an update of a crate or
+of Rust it can stop and name what it needs:
+
+- **The text of a licence is missing.** The crate doesn't ship it. Take it from
+  the crate's repository, at the commit in its `.cargo_vcs_info.json`, put it
+  into `third-party-licences/` and add a `[[text]]` to `records.toml` there.
+- **C code that no record speaks of.** Find out whether it is compiled in and
+  whose it is: a `[[part]]` or `[[source]]` with its text if it is,
+  `[[not_compiled]]` with the reason if it isn't.
+- **A library isn't in the toolchain's notices.** Rust's own list leaves some of
+  its standard library out: add a `[[library]]` with the text from the crate.
+- **Nothing uses this record.** The crate has another version, or is gone. Look
+  at the new version's licence and code, then change the version or remove the
+  record.
+- **A licence isn't allowed.** The policy is `deny.toml`
+  ([ADR-001](docs/adr/001-stack.md)).
 
 ### Writing docs
 

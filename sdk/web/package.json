@@ -18,7 +18,9 @@
     "./worker": "./dist/worker.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "NOTICE",
+    "THIRD-PARTY-LICENCES.txt"
   ],
   "scripts": {
     "build": "node scripts/routes.mjs && tsc && node scripts/assemble.mjs",

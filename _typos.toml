@@ -4,6 +4,7 @@ extend-exclude = [
     "Cargo.lock",
     "uv.lock",
     "LICENSE",
+    "third-party-licences/*.txt",
     "testdata/sas-emoji.json",
     "testdata/hpke-pq-test-vectors.json",
     "testdata/instance-cert.json",
