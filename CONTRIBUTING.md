@@ -370,7 +370,9 @@ rule if users read about its behaviour, and in `internal` if not.
 
 What we publish has to carry the licences of everything compiled into it. The
 build writes them: `just web` into `sdk/web/THIRD-PARTY-LICENCES.txt`, the
-relay and directory images into `/usr/share/doc/agentconnect/`.
+relay and directory images into `/usr/share/doc/agentconnect/`, a release into
+the core wheels and into `agentconnect-licences-<target>.txt` beside the
+binaries.
 `scripts/third_party_notices.py` takes the crates from `Cargo.lock` and the
 texts from their sources and from the toolchain. After an update of a crate or
 of Rust it can stop and name what it needs:

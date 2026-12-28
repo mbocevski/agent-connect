@@ -108,8 +108,21 @@ def test_a_text_that_names_no_code_is_refused(
     )
 
 
+@pytest.mark.parametrize("name", [*OWN, "THIRD-PARTY-LICENCES.txt"])
+def test_the_text_beside_the_binaries_has_all_of_theirs(tmp_path: Path, name: str) -> None:
+    parts = {**OWN, "THIRD-PARTY-LICENCES.txt": TEXTS}
+    path = tmp_path / "agentconnect-licences-x86_64-linux.txt"
+    path.write_text("\n".join(parts.values()), encoding="utf-8")
+    assert check.missing(path) == []
+    path.write_text("\n".join(_without(parts, name).values()), encoding="utf-8")
+    [problem] = check.missing(path)
+    assert problem.startswith(f"{name} is missing")
+
+
 def test_what_it_does_not_know_is_refused(tmp_path: Path) -> None:
-    assert check.missing(tmp_path / "agentconnect-relay") == ["it is no wheel, sdist or folder"]
+    assert check.missing(tmp_path / "agentconnect-relay") == [
+        "it is no wheel, sdist, folder or text"
+    ]
 
 
 @pytest.mark.parametrize("package", ["core-py", "daemon", "sdk/python"])
@@ -125,3 +138,9 @@ def test_a_python_package_has_the_projects_licence(package: str) -> None:
 def test_the_images_are_checked_where_they_are_tested() -> None:
     smoke = (ROOT / "scripts" / "smoke-image.sh").read_text(encoding="utf-8")
     assert "check_licence_files.py" in smoke
+
+
+def test_a_release_looks_into_everything_it_built() -> None:
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "dist/*.whl dist/*.tar.gz dist/agentconnect-licences-*.txt\n" in release
+    assert '"dist/agentconnect-licences-$TARGET.txt"' in release

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Check that what is published carries its licences.
 
-usage: check_licence_files.py <wheel | sdist | image's /usr/share/doc>...
+usage: check_licence_files.py <wheel | sdist | image's /usr/share/doc | text>...
 
 A wheel, an sdist and an image have the project's LICENSE and NOTICE. The core
 wheel and the images also have the texts of the code compiled into them
 (scripts/third_party_notices.py writes them), and an image those of the files
-it takes from Debian.
+it takes from Debian. The text is the file beside a release's binaries, with all
+of theirs in one.
 """
 
 from __future__ import annotations
@@ -57,6 +58,7 @@ def image_files(path: Path) -> dict[str, str]:
 
 def missing(path: Path) -> list[str]:
     """What is missing from an artifact."""
+    own = {name: (ROOT / name).read_text(encoding="utf-8") for name in OWN}
     third_party = ""
     more: tuple[str, ...] = ()
     if path.is_dir():
@@ -69,12 +71,16 @@ def missing(path: Path) -> list[str]:
             third_party = f"third-party-licences/{THIRD_PARTY}"
     elif path.name.endswith(".tar.gz"):
         files = sdist_files(path)
+    elif path.suffix == ".txt":
+        whole = path.read_text(encoding="utf-8")
+        files = {name: text for name, text in own.items() if text in whole}
+        files[third_party := THIRD_PARTY] = whole
     else:
-        return ["it is no wheel, sdist or folder"]
+        return ["it is no wheel, sdist, folder or text"]
     problems = [
         f"{name} is missing or isn't the project's"
-        for name in OWN
-        if files.get(name) != (ROOT / name).read_text(encoding="utf-8")
+        for name, text in own.items()
+        if files.get(name) != text
     ]
     problems += [f"{name} is missing or empty" for name in more if not files.get(name, "").strip()]
     if third_party and not all(one in files.get(third_party, "") for one in NAMED):

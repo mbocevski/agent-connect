@@ -82,5 +82,8 @@ runs:
         rustup override set "$channel"
         bin="$RUNNER_TEMP/maturin-bin"
         scripts/install-maturin.sh "$bin"
+        # The licence texts of what is compiled in; the sdist takes none.
+        scripts/core-wheel-licences.sh
+        trap 'rm -f "$GITHUB_WORKSPACE/core-py/third-party-licences/THIRD-PARTY-LICENCES.txt"' EXIT
         cd core-py
         "$bin/maturin" build --release --locked --out "../$OUT_DIR"

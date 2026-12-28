@@ -108,6 +108,6 @@ def test_every_place_that_ships_a_binary_ships_the_licence() -> None:
         image = (ROOT / component / "Dockerfile").read_text(encoding="utf-8")
         assert f"image-licences.sh agentconnect-{component} " in image
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    assert "third-party-licences/aws-lc-LICENSE" in release
+    assert "agentconnect-licences.txt" in release
     core_py = (ROOT / "core-py" / "pyproject.toml").read_text(encoding="utf-8")
     assert "third-party-licences/*" in core_py
