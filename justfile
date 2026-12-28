@@ -156,7 +156,7 @@ demo-record: demo-image
 
 # The nightly workflow also runs nightly-fuzz for each crate.
 # Nightly tier: mutation testing, quarantined tests, long property runs
-test-nightly: nightly-mutants nightly-py nightly-crashes nightly-outages nightly-relay-load
+test-nightly: nightly-mutants nightly-py nightly-released-relay nightly-crashes nightly-outages nightly-relay-load
 
 # Needs a nightly toolchain and cargo-fuzz. A crash stops it, with the input
 # in <crate>/fuzz/artifacts/<target>/.
@@ -242,6 +242,10 @@ nightly-relay-load:
 
 nightly-py: build-relay-dev
     AC_RUN_QUARANTINE=1 HYPOTHESIS_PROFILE=nightly scripts/ram-tmp.sh uv run --all-packages --frozen pytest -q -n auto --durations=15
+
+# The harness against the released relay of integration/released-relay.image (needs docker and the image's registry)
+nightly-released-relay *args: build-relay-dev
+    scripts/released-relay-tests.sh {{ args }}
 
 # Members send, commit, join and leave while nodes crash and restart, in rounds
 # until the time is up; each round has a seed of its own, which it prints. A round

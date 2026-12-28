@@ -541,6 +541,14 @@ lines.
    a development version that the newest release tag has reached or passed,
    so the step can't be forgotten, and no later release can be cut from a
    commit before it.
+8. Whoever makes the release also decides which released relay the nightly
+   tests today's clients against (`TESTING.md`, "Against a released relay").
+   It stays the oldest one that clients still have to work with. To move on to
+   the relay of this release, open a pull request to `main` that puts the
+   version and the digest of the image's index (`docker buildx imagetools
+   inspect ghcr.io/mbocevski/agentconnect-relay:X.Y.Z`) into the one line of
+   `integration/released-relay.image`, and takes the mark `current_relay` off
+   the scenarios that this release can run.
 
 The tag builds the artifacts and the per-architecture images on every
 platform, signs the artifacts (Sigstore), verifies the signatures and

@@ -100,6 +100,7 @@ tmp_path_retention_policy = "failed"
 markers = [
     "quarantine: known-flaky test; excluded from gating runs (see TESTING.md)",
     "multiuser: needs root and a second OS user; integration tier only (AC_RUN_MULTIUSER=1)",
+    "current_relay: needs a relay feature that the released relay of the nightly lacks (TESTING.md)",
     "hosts(*names): run a harness scenario on these hosts only (harness/CONTRACT.md)",
     "browser_member: a harness scenario that the browser member runs; needs runtime-wasm's bindings (`just wasm`)",
 ]
