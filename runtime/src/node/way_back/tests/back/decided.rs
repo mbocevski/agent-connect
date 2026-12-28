@@ -57,13 +57,14 @@ async fn a_leave_goes_on_after_the_return() {
     }
 }
 
-const CONNECTIONS: &str = "SELECT COALESCE(ending, '-') || ' ' || COALESCE(expires_at, '-') || \
+pub(super) const CONNECTIONS: &str = "SELECT COALESCE(ending, '-') || ' ' || COALESCE(expires_at, '-') || \
                            ' ' || (ended_at IS NULL) FROM auto_connections";
-const QUEUED: &str =
+pub(super) const QUEUED: &str =
     "SELECT payload FROM outbox WHERE state = 'queued' AND payload LIKE '%\"remove%'";
-const TOLD: &str = "SELECT type FROM events WHERE type LIKE '%connection%' OR type LIKE '%failed'";
+pub(super) const TOLD: &str =
+    "SELECT type FROM events WHERE (type LIKE '%connection%' OR type LIKE '%failed')";
 /// When the connection's time is up.
-const ENDS: i64 = 4_000_000_000;
+pub(super) const ENDS: i64 = 4_000_000_000;
 
 impl Trip {
     /// Ann changes the policy. Her commit.
@@ -80,14 +81,22 @@ impl Trip {
     }
 
     /// Ann changes the policy, and the node reads her commit too.
-    fn both_read(&mut self, change: impl FnOnce(&mut agentconnect_core::GroupPolicy)) {
+    pub(super) fn both_read(
+        &mut self,
+        change: impl FnOnce(&mut agentconnect_core::GroupPolicy),
+    ) -> Vec<u8> {
         let commit = self.ann_sets(change);
+        self.node_reads(&commit);
+        commit
+    }
+
+    pub(super) fn node_reads(&self, commit: &[u8]) {
         {
             let databases = self.node.databases().unwrap();
             let core = databases.client().lock().unwrap();
             let gid = b64_decode(&self.group, "group_id").unwrap();
             let mut own = core.load_group(&gid).unwrap().unwrap();
-            own.process(&core, &commit).unwrap();
+            own.process(&core, commit).unwrap();
         }
         self.node
             .transact(None, |t| {
@@ -103,9 +112,12 @@ impl Trip {
 
     /// The node's person is an admin, and Cat is there through a rule of
     /// theirs. Her identity.
-    fn ruled_cat(&mut self) -> String {
+    pub(super) fn ruled_cat(&mut self) -> String {
         write(&self.node, "DELETE FROM outbox");
-        self.is_admin();
+        let me = self.node.me();
+        if !self.ann.group.policy().unwrap().admins.contains(&me) {
+            self.is_admin();
+        }
         let id = self.group.clone();
         let cat = self.cat.client.instance();
         let (identity, mailbox) = (cat.identity().to_owned(), cat.mailbox_id());
@@ -120,7 +132,7 @@ impl Trip {
         identity
     }
 
-    fn revokes(&self, identity: &str, all_instances: bool) {
+    pub(super) fn revokes(&self, identity: &str, all_instances: bool) {
         let proof = crate::tokens::HumanDigest::for_tests("human token");
         let human = proof.admit("human token").unwrap();
         self.node
@@ -139,14 +151,14 @@ impl Trip {
         self.cat_reads(&out.commit);
     }
 
-    fn returns(&mut self) {
+    pub(super) fn returns(&mut self) {
         let asked = self.asks();
         let welcome = self.answer(&asked);
         self.node.on_welcome_env(&welcome).unwrap();
         assert_eq!(self.texts("SELECT out_of_sync FROM groups"), ["0"]);
     }
 
-    fn held(&self) -> bool {
+    pub(super) fn held(&self) -> bool {
         let ending =
             |tx: &mut dyn crate::platform::Tx| crate::store::trust::ending(tx, &self.group);
         !self.node.tx(ending).unwrap().is_empty()
@@ -175,6 +187,7 @@ async fn a_revoked_connection_stays_revoked() {
             );
         }
         w.returns();
+        w.confirmed();
         assert!(w.held(), "{what}");
         assert_eq!(
             w.texts(CONNECTIONS),
@@ -222,6 +235,7 @@ async fn a_connection_ends_if_its_peer_is_gone() {
         w.cat_goes();
         w.missed();
         w.returns();
+        w.confirmed();
         let reason = if revoked { "revoked" } else { "-" };
         assert_eq!(w.texts(CONNECTIONS), [format!("{reason} {ENDS} 0")]);
         assert_eq!(w.texts(QUEUED), Vec::<String>::new(), "{revoked}");
@@ -253,6 +267,7 @@ async fn a_connection_ends_if_only_its_device_is_gone() {
         }
         w.missed();
         w.returns();
+        w.confirmed();
         let live = i32::from(stays);
         assert_eq!(w.texts(CONNECTIONS), [format!("- {ENDS} {live}")]);
         let told = if stays {
@@ -305,6 +320,7 @@ async fn only_what_the_connection_brought_in_is_removed() {
         );
         w.missed();
         w.returns();
+        w.confirmed();
         assert_eq!(w.texts(CONNECTIONS), [format!("revoked {ENDS} {live}")]);
         let removals = w.texts(QUEUED);
         assert_eq!(removals.len().to_string(), live, "{removals:?}");
@@ -534,6 +550,8 @@ const KEYS_KEPT: [&str; 24] = [
     "trigger_from",
     "trigger_hop",
     "trigger_msg",
+    // Set by the return itself, until the group is confirmed.
+    "unconfirmed",
     "vote-came",
 ];
 
@@ -700,7 +718,8 @@ async fn a_return_leaves_everything_else_as_it_was() {
          WHERE group_id = '{group}' AND identity != '{me}'"
     );
     assert_eq!(w.texts(&others), ["0", "0"]);
-    for key in KEYS_KEPT.iter().filter(|k| **k != REJOINED) {
+    let anew = [REJOINED, "unconfirmed"];
+    for key in KEYS_KEPT.iter().filter(|k| !anew.contains(k)) {
         let kept = w.texts(&format!("SELECT value FROM kv WHERE key = '{key}/{group}'"));
         assert_eq!(kept, ["7"], "{key}");
     }

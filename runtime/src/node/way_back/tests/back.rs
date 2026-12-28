@@ -11,6 +11,7 @@ use crate::journal::step;
 use crate::platform::Action;
 
 mod decided;
+mod unconfirmed;
 
 /// When the fixture's instance was certified: a KeyPackage of an earlier time
 /// would be refused.
@@ -116,8 +117,9 @@ fn saying(from: &Instance) -> Vec<u8> {
 }
 
 impl Trip {
-    /// The group moves on, and the node learns that it missed something.
-    fn missed(&mut self) {
+    /// The group moves on, and the node learns that it missed something. The
+    /// commit.
+    fn missed(&mut self) -> Vec<u8> {
         let ann = &mut self.ann;
         let out = ann.group.update(&ann.client).unwrap();
         ann.group
@@ -127,6 +129,7 @@ impl Trip {
         self.node
             .out_of_sync(&self.group, "queue_overflow", None, Vec::new())
             .unwrap();
+        out.commit
     }
 
     /// Cat follows the group while she is in it.
@@ -209,6 +212,23 @@ impl Trip {
                 other => panic!("{other:?}"),
             })
             .collect()
+    }
+
+    /// The group that the node came back to is confirmed.
+    fn confirmed(&self) {
+        let gid = b64_decode(&self.group, "group_id").unwrap();
+        let request = {
+            let databases = self.node.databases().unwrap();
+            let core = databases.client().lock().unwrap();
+            let group = core.load_group(&gid).unwrap().unwrap();
+            group.unconfirmed(&core).unwrap().unwrap().request
+        };
+        let confirm = |t: &InTx<'_, _, _>| {
+            let host = crate::node::groups::GroupsHost::new(t);
+            host.confirm(&self.group, &request).unwrap();
+            Ok(())
+        };
+        self.node.transact(None, confirm).unwrap();
     }
 
     fn core_holds_it(&self) -> bool {

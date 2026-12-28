@@ -16,7 +16,7 @@ use crate::pyjson::{self, Json};
 /// `kv` keys `{prefix}/{group_id}` (and, for `trigger_from`, `/{sender}`
 /// after it) that hold a group's state while it runs
 /// (`Store.GROUP_KEYS`): [`delete_data`] forgets them.
-pub const GROUP_KEYS: [&str; 23] = [
+pub const GROUP_KEYS: [&str; 24] = [
     "close_pending",
     "card_held",
     "trigger_msg",
@@ -40,7 +40,40 @@ pub const GROUP_KEYS: [&str; 23] = [
     "owner-in-browser",
     "changes-unseen",
     "resync-waits",
+    UNCONFIRMED,
 ];
+
+/// The `kv` key of a group that this instance came back to by re-sync and that
+/// isn't confirmed yet: when it came back. It may be a false copy (ADR-014), so
+/// nothing the human decided ends by who is missing from it.
+const UNCONFIRMED: &str = "unconfirmed";
+
+/// Whether the group isn't confirmed yet ([`set_unconfirmed`]).
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn is_unconfirmed(tx: &dyn Tx, group_id: &str) -> Result<bool, StorageError> {
+    Ok(super::kv::get(tx, &format!("{UNCONFIRMED}/{group_id}"))?.is_some())
+}
+
+/// This instance came back to the group at `at` by re-sync.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn set_unconfirmed(tx: &mut dyn Tx, group_id: &str, at: i64) -> Result<(), StorageError> {
+    super::kv::set(tx, &format!("{UNCONFIRMED}/{group_id}"), &at.to_string())
+}
+
+/// The group is confirmed.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn clear_unconfirmed(tx: &mut dyn Tx, group_id: &str) -> Result<(), StorageError> {
+    delete_keys(tx, group_id, &[UNCONFIRMED])
+}
 
 /// The `kv` key, with the group and the identity, of the last message (its
 /// `inbox.seq`) that a member had sent before it returned to the group, if one

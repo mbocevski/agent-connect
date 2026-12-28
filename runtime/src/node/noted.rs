@@ -121,8 +121,13 @@ pub(in crate::node) fn note(
             Some(Json::Array(ids)) => ids.contains(&Json::String(id)),
             _ => false,
         };
-        let members = group.members()?.into_iter();
-        let mailboxes: Vec<String> = members
+        // Whoever is missing from a false copy is still in the real group.
+        let known = group.unconfirmed(&client)?.map(|last| last.roster);
+        let known = known.into_iter().flatten().map(|known| known.member);
+        let mailboxes: Vec<String> = group
+            .members()?
+            .into_iter()
+            .chain(known)
             .filter(|m| m.identity == identity && named(m.instance_id_hex()))
             .map(|m| m.mailbox_id)
             .collect();
