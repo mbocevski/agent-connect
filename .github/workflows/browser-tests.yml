@@ -70,6 +70,25 @@ jobs:
         timeout-minutes: 15
       # Each test is named as it starts and as it ends, so a run that was cut
       # off shows which one it was in.
-      - run: just test-browser
+      # The log is kept, for the artifact below. DEBUG=pw:browser adds what each
+      # browser prints, such as the signal a tab's process ended on, which is
+      # otherwise lost when a tab crashes.
+      - run: just test-browser 2>&1 | tee browser-tests.log
+        shell: bash
         env:
           PYTEST_ADDOPTS: "-vv --durations=15"
+          DEBUG: "pw:browser"
+      # What the kernel saw: a process killed for memory, or a fault.
+      - name: the machine after a failure
+        if: failure()
+        run: |
+          { free -m; df -h /dev/shm; sudo dmesg --ctime | tail -n 300; } >machine.txt 2>&1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: browser-failure-${{ github.run_attempt }}
+          path: |
+            browser-tests.log
+            machine.txt
+          if-no-files-found: warn
+          retention-days: 30
