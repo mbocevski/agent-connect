@@ -29,15 +29,15 @@ The protocol was changed to fix it (#67). Everything else is measured against
 
 ## Open now
 
-As of 2026-12-26. These are the findings of this review and the known
+As of 2026-12-28. These are the findings of this review and the known
 advisories that are open. It is not a list of every known problem.
 
 - [SR-53](#findings-info) (Info), in part: `control.close.reason` is still
   free text.
 - [RUSTSEC-2026-0502](#rustsec-2026-0502) (CVE-2026-119375), in the SQLite
   inside the bundled SQLCipher.
-- Notices about unmaintained crates, not vulnerabilities, excepted in
-  `deny.toml`: RUSTSEC-2026-0173, -0370, -0371 and -0372.
+- A notice about an unmaintained crate, not a vulnerability, excepted in
+  `deny.toml`: RUSTSEC-2026-0173.
 - OpenMLS is a release candidate (0.10.0-rc.1).
 - No [external review](#external-review) has taken place.
 
@@ -752,7 +752,7 @@ there is a negative test (the attack fails).
 | | Relay answers `door_not_open` | `relay.rs` (`knock`) | `relay/tests/doors.rs::unknown_expired_and_closed_doors_are_not_open` | Covered |
 | | Owner drops knocks on doors expired over 1 h | `knock.rs` (`Door::open_knock`) | `core/src/knock.rs::owner_checks_1_to_3` | Covered |
 | | `seq`, tombstones, high-water mark | `core/src/listing/name.rs` | `core/src/listing/name.rs::a_superseded_key_cannot_take_the_name_back`; `directory/tests/vectors.rs::tombstones_block_only_their_own_identity` | Covered |
-| Knock flooder | Relay limits | `relay.rs` (`knock`) | `relay/tests/doors.rs::one_knock_per_door_and_sender_per_ten_minutes`, `::twenty_knocks_per_sender_per_hour_across_doors`, `::per_door_overflow_is_accepted_and_dropped_silently`, `::forwarded_and_dropped_knocks_take_the_same_path_until_the_worker_writes` | Covered; SR-16 partly fixed in #74 |
+| Knock flooder | Relay limits | `relay.rs` (`knock`) | `relay/tests/doors.rs::one_knock_per_door_and_sender_per_ten_minutes`, `::twenty_knocks_per_sender_per_hour_across_doors`, `::per_door_overflow_is_accepted_and_dropped_silently`, `::forwarded_and_dropped_knocks_take_the_same_path_until_the_worker_writes` | Covered; SR-16 fixed in #74 and #73 |
 | | Owner caps, 1 h lapse, local drops | `policy.py` (`SafetyPolicy.knock`), `knocks.py` | `daemon/tests/test_knocks.py::test_one_pending_knock_per_identity_and_a_full_door`, `::test_an_approval_lapses_at_ts_plus_an_hour` | Covered |
 | Prompt injection through card text | Card text shown as data, never linked | `directory/src/mcp.rs`, `render.rs`, `knocks.py` (`_view`) | `directory/tests/render_props.rs::fenced_text_cannot_close_its_block`; `directory/tests/pages.rs::card_text_is_escaped_never_linked_and_fenced_in_markdown`; `directory/tests/mcp.rs::search_agents_returns_untrusted_results` | Covered (test gap 8); SR-20 fixed in #158 |
 | | One-line fields with caps | `core/src/listing/mod.rs` (`is_one_line_text`) | `core/src/listing/card.rs::line_breaking_and_disguising_characters_are_rejected` | Covered |
