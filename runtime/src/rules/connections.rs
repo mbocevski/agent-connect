@@ -519,7 +519,7 @@ pub fn withdraw_join(
     {
         h.set_approval_status(tx, request_id, "expired")?;
     }
-    store::end_auto(tx, group_id, identity, h.now())?;
+    store::end_auto_of(tx, group_id, identity, request_id, h.now())?;
     h.fail_queued_add(tx, request_id)
 }
 

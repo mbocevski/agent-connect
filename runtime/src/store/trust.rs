@@ -446,6 +446,33 @@ pub fn end_auto(
     Ok(done.changes == 1)
 }
 
+/// End at `at` the live connection that `request_id` made, as its admission is
+/// taken back. One that another request made with the same identity goes on: the
+/// human may have revoked it, and its hold lasts until its removal lands.
+///
+/// # Errors
+///
+/// [`StorageError::Backend`].
+pub fn end_auto_of(
+    tx: &mut dyn Tx,
+    group_id: &str,
+    identity: &str,
+    request_id: &str,
+    at: i64,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE auto_connections SET ended_at = ? \
+         WHERE group_id = ? AND identity = ? AND request_id = ? AND ended_at IS NULL",
+        &[
+            SqlValue::Integer(at),
+            t(group_id),
+            t(identity),
+            t(request_id),
+        ],
+    )
+    .map(drop)
+}
+
 /// The instances an ending connection holds back, as the store keeps them:
 /// `NULL` for none given (every instance of the identity), else their sorted
 /// JSON list.
