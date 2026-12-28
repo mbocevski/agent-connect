@@ -382,7 +382,7 @@
   {
     "status": 409,
     "code": "resync_unconfirmed",
-    "meaning": "Create an invite, approve a join request, remove a member, take back a removal, or change the policy, a role or the owner: this instance came back to the group, and the group isn't confirmed yet. Nothing was changed. A join request stays pending."
+    "meaning": "Create an invite, approve a join request, remove a member, take back a removal, change the policy, a role or the owner, or abandon the end of a connection that a standing rule made: this instance came back to the group, and the group isn't confirmed yet. Nothing was changed. A join request stays pending."
   },
   {
     "status": 409,
