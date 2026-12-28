@@ -459,7 +459,8 @@ pub struct Node<T: Transport, M: Timer> {
     /// The received succession votes' rates (`Succession`).
     succession: Arc<Mutex<crate::succession::Succession>>,
     tokens: Tokens,
-    /// Whether this member may own a group: not in a browser (ADR-011 §7).
+    /// Whether this member may own a group, and invite: not in a browser
+    /// (ADR-011 §7), where nobody can approve a join either.
     may_own: bool,
     /// The pinned Agent Card signing keys (`a2a.card_keys_file`).
     #[cfg(feature = "native")]

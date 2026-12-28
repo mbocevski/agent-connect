@@ -243,6 +243,16 @@ try {
   await done(bob.agent("POST", `/v0/groups/${group}/messages`, { text: "hello alice" }));
   assert.match(await alice.next(), /hello alice/);
 
+  // -- a browser member makes no invite, though the group lets it -------------
+  await done(alice.tester("POST", `/v0/groups/${group}/policy`, { invite: "members" }));
+  await until("the policy at bob's", async () =>
+    (await bob.agent("GET", `/v0/groups/${group}`)).policy.invite === "members",
+  );
+  const uninvited = await bob.agent("POST", `/v0/groups/${group}/invites`, {});
+  assert.deepEqual([uninvited.http, uninvited.code], [403, "not_permitted"]);
+  assert.match(uninvited.message, /member outside a browser/);
+  await done(alice.agent("POST", `/v0/groups/${group}/invites`, {}));
+
   // -- a browser member is made nobody's owner -------------------------------
   // Bob's node says in its leaf that it runs in a browser, so alice's refuses.
   const [{ identity: toBob }] = (await alice.agent("GET", `/v0/groups/${group}`)).members.filter((x) => !x.self);
