@@ -588,13 +588,19 @@ pub(crate) fn end_requests_of(
 /// Withdraw the approved joins of `identity` whose Add isn't in yet, whoever
 /// approved them; how many. Each approval expires, which gives its use of the
 /// invite back, and a rule's connection ends. An Add that is on its way is
-/// undone once it lands ([`join_withdrawn`]).
+/// undone once it lands ([`join_withdrawn`]). The groups too in which the
+/// connection is held instead of ended, as they aren't confirmed and the Add may
+/// be in the real one: the caller queues the removal there.
 ///
 /// # Errors
 ///
 /// The store's.
-pub(crate) fn withdraw_of(tx: &mut dyn Tx, identity: &str, now: i64) -> Result<i64, StorageError> {
-    let mut withdrawn = 0;
+pub(crate) fn withdraw_of(
+    tx: &mut dyn Tx,
+    identity: &str,
+    now: i64,
+) -> Result<(i64, Vec<String>), StorageError> {
+    let (mut withdrawn, mut held) = (0, Vec::new());
     for a in invites::approvals(&*tx, "approving")? {
         if a.identity != identity {
             continue;
@@ -602,12 +608,15 @@ pub(crate) fn withdraw_of(tx: &mut dyn Tx, identity: &str, now: i64) -> Result<i
         invites::set_approval_status(tx, &a.request_id, "expired")?;
         let auto = store::trust::autos(&*tx, &a.group_id)?.remove(identity);
         if auto.is_some_and(|c| c.request_id == a.request_id && c.ended_at.is_none()) {
-            store::trust::end_auto(tx, &a.group_id, identity, now)?;
+            let why = Ended::TakenBack(&a.request_id, &[]);
+            if !ended(tx, &a.group_id, identity, why, now)? {
+                held.push(a.group_id.clone());
+            }
         }
         outbox::fail_queued_add(tx, &a.request_id)?;
         withdrawn += 1;
     }
-    Ok(withdrawn)
+    Ok((withdrawn, held))
 }
 
 /// Whether the Add of an approved request isn't waiting to be built any

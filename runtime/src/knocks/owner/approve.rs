@@ -298,6 +298,23 @@ fn undo_add<H: KnockOwnerHost + ?Sized>(
     Ok((!queued).then_some(NOT_NOTED))
 }
 
+/// Withdraws the approved joins of `identity`, whom the human blocks; how many.
+/// Where the group isn't confirmed, the Add may be in the real one: what it
+/// brought in is held then, and its removal queued.
+pub(crate) fn withdraw_joins<H: KnockOwnerHost + ?Sized>(
+    host: &H,
+    tx: &mut dyn Tx,
+    identity: &str,
+) -> Result<i64, StorageError> {
+    let now = host.now();
+    let (withdrawn, held) = crate::approvals::withdraw_of(tx, identity, now)?;
+    for group in held {
+        // One that can't be noted stays held.
+        let _ = outbox::removes(tx, &group, identity)? || remove(host, tx, &group, identity, now)?;
+    }
+    Ok(withdrawn)
+}
+
 /// Queues the removal of `identity`, which an approval added; `false` if it
 /// couldn't be noted.
 fn remove<H: KnockOwnerHost + ?Sized>(

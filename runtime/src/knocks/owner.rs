@@ -40,6 +40,8 @@ mod pass;
 
 #[cfg(feature = "sqlite")]
 pub(crate) use approve::knock_lapsed;
+#[cfg(test)]
+pub(crate) use approve::withdraw_joins;
 
 pub use add::{BuildError, after_add, build_add, refused_after_add};
 pub use approve::{ADD_MARGIN_SECS, GIVE_UP_SECS, add_failed};
@@ -1322,7 +1324,7 @@ impl<H: KnockOwnerHost> OwnerKnocks<H> {
         let (rejected, withdrawn, groups) = in_tx(&self.host, |tx, batch| {
             knockers::block(tx, identity, self.host.now())?;
             let mut rejected = 0;
-            let mut withdrawn = crate::approvals::withdraw_of(tx, identity, self.host.now())?;
+            let mut withdrawn = approve::withdraw_joins(&self.host, tx, identity)?;
             // By id: a row of somebody else that can't be read stops no block.
             for id in knocks::ids_in_states(tx, &["pending", "auto", "checking", "approving"])? {
                 if knocks::knocker_of(tx, &id)?.as_deref() != Some(identity) {
