@@ -14,6 +14,7 @@ from agentconnect_harness.cluster import Cluster, Node, advance_until
 from agentconnect_harness.ids import named_id
 from agentconnect_harness.limits import NO_WINNER_LIMIT, REBUILD_WAIT_SECS, REQUEST_TIMEOUT
 from agentconnect_harness.proxy import Frame, RelayProxy
+from agentconnect_harness.rust_node import ApiCallError
 
 GroupFixture = Callable[..., Awaitable[tuple[list[Node], str]]]
 Advance = Callable[[float], Awaitable[None]]
@@ -111,8 +112,13 @@ async def test_a_message_sent_as_a_commit_puts_the_others_out_of_sync(
         (alert,) = node.adapter.of_type("relay_misbehaviour")
         assert alert.data["reason"] == "kind_mismatch"
         assert node.epoch(gid) == epoch
-    # A commit asked for now fails; none waits and loops.
-    await committed(a, gid)
+    # A change is refused now, and a removal that is asked for fails: none waits
+    # and loops.
+    with pytest.raises(ApiCallError, match="out_of_sync"):
+        await committed(a, gid)
+    assert a.outbox_queued == 0
+    await a.remove_member(gid, c.me)
+    await a.wait(lambda: any(e["type"] == "commit_failed" for e in a.event_rows(gid)))
     await a.wait(lambda: a.outbox_queued == 0)
     assert a.epoch(gid) == epoch
 
