@@ -233,11 +233,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                     self.now_secs() as f64 + pause()
                 }
                 Err(failure) => {
-                    tracing::warn!(
-                        group = %crate::log::hid_str(Some(id)),
-                        reason = ?failure.kind,
-                        "resync_request_failed"
-                    );
+                    let (group, why) = (crate::log::hid_str(Some(id)), failure.kind);
+                    tracing::warn!(%group, reason = ?why, "resync_request_failed");
                     held_up = true;
                     self.now_secs() as f64 + pause()
                 }
@@ -327,11 +324,8 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
                 Err(why) => {
                     // A member that can't take one back, or a group that this
                     // instance isn't in: later, when that may have changed.
-                    tracing::info!(
-                        group = %crate::log::hid_str(Some(group_id)),
-                        error = why.kind().as_str(),
-                        "resync_not_possible"
-                    );
+                    let (group, why) = (crate::log::hid_str(Some(group_id)), why.kind());
+                    tracing::info!(%group, error = why.as_str(), "resync_not_possible");
                     self.give_up_waiting(group_id);
                     return Ok(Found::Wait(now.saturating_add(UNABLE_SECS)));
                 }
@@ -359,11 +353,11 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         };
         let frame = json_object! {"t": "send", "env": env};
         match self.outbox_request(&frame, &msg_id).await {
-            Ok(Err(refusal)) if crate::outbox::retryable(&refusal.code) => Sent::NotNow,
-            Ok(Err(refusal)) if NO_MEMBER.contains(&&*refusal.code) => Sent::NoMember,
-            Ok(Err(_)) | Err(Stop::Error(_)) => Sent::Refused,
             Ok(Ok(())) => Sent::Taken,
-            Err(_) => Sent::NotNow,
+            Ok(Err(refusal)) if NO_MEMBER.contains(&&*refusal.code) => Sent::NoMember,
+            Ok(Err(refusal)) if !crate::outbox::retryable(&refusal.code) => Sent::Refused,
+            Err(Stop::Error(_)) => Sent::Refused,
+            _ => Sent::NotNow,
         }
     }
 }

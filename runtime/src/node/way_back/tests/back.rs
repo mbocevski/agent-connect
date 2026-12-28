@@ -688,3 +688,24 @@ async fn a_group_that_ended_isnt_brought_back() {
         assert_eq!(w.texts(gaps), ["0"], "{cut_off}");
     }
 }
+
+/// While a return waits to be finished, another Welcome under the name of its
+/// own is refused. The return is finished all the same.
+#[tokio::test]
+async fn another_welcome_under_the_same_name_is_refused() {
+    let mut w = trip();
+    w.missed();
+    let asked = w.asks();
+    let welcome = w.answer(&asked);
+    let points = w.node.failpoints_for_tests();
+    points.arm("welcome.in_tx", Action::Error, 1).unwrap();
+    w.node.on_welcome_env(&welcome).unwrap_err();
+    let mut other = b64_decode(welcome["ct"].as_str().unwrap(), "ct").unwrap();
+    *other.last_mut().unwrap() ^= 1;
+    let (guard, events) = logged();
+    assert_eq!(w.node.welcome_back(&welcome, &other).unwrap(), None);
+    drop(guard);
+    assert_eq!(*events.lock().unwrap(), ["resync_welcome_refused"]);
+    w.node.on_welcome_env(&welcome).unwrap();
+    w.is_back();
+}
