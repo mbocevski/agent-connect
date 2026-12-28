@@ -2319,7 +2319,12 @@ def _running(seconds: int) -> str:
 
 
 def _echo_own_leave(view: dict[str, Any]) -> None:
-    """This instance's own leave: an ordinary one, or after a mismatch."""
+    """This instance's own leave: one the owner asked for, an ordinary one, or
+    after a mismatch."""
+    if view["close_pending"]:
+        typer.echo("Close     the owner asked everyone to leave, and you haven't answered. Answer")
+        typer.echo(f"  with `agentconnect leave {view['group_id']}`")
+        typer.echo(f"  or `agentconnect stay {view['group_id']}`.")
     if view["leaving"] is not None:
         typer.echo(f"Leaving   since {_when(view['leaving']['since'])}")
         if view["leaving"]["blocked"]:

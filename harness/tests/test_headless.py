@@ -682,9 +682,11 @@ async def test_after_a_close_the_agent_token_cant_leave_until_the_human_answers(
 ) -> None:
     """SR-34 over the API: `409 human_decides` for the agent token's leave
     while the owner's close waits; `POST /v0/groups/{gid}/stay` is the
-    human's answer (`403 human_only` for the agent token)."""
+    human's answer (`403 human_only` for the agent token). The group's
+    details say to both tokens that the answer is open."""
     alice, bob, gid = await pair(cluster, sockdir)
     close = {"body": {"reason": "done"}, "kind": "control.close"}
+    assert (await ask(bob, "GET", f"/v0/groups/{gid}"))["close_pending"] is False
     await alice.api("POST", f"/v0/groups/{gid}/messages", close)
     agent = {"authorization": f"Bearer {bob.node.token('agent')}"}
     human = {"authorization": f"Bearer {bob.node.token('human')}"}
@@ -696,15 +698,21 @@ async def test_after_a_close_the_agent_token_cant_leave_until_the_human_answers(
             events = (await c.get("/v0/events", headers=human)).json()["events"]
             return "close_requested" in {e["type"] for e in events}
 
+        async def open_for() -> list[bool]:
+            shown = [await c.get(f"/v0/groups/{gid}", headers=h) for h in (agent, human)]
+            return [s.json()["close_pending"] for s in shown]
+
         async with asyncio.timeout(WAIT):
             while not await requested():  # noqa: ASYNC110 - only the human's route says it
                 await asyncio.sleep(0.02)
+        assert await open_for() == [True, True]
         resp = await c.post(f"/v0/groups/{gid}/leave", headers=agent)
         assert (resp.status_code, resp.json()["code"]) == (409, "human_decides")
         resp = await c.post(f"/v0/groups/{gid}/stay", headers=agent)
         assert (resp.status_code, resp.json()["code"]) == (403, "human_only")
         resp = await c.post(f"/v0/groups/{gid}/stay", headers=human)
         assert (resp.status_code, resp.json()) == (200, {"status": "staying"})
+        assert await open_for() == [False, False]
         resp = await c.post(f"/v0/groups/{gid}/leave", headers=agent)
         assert resp.status_code == 200
     await bob.close()

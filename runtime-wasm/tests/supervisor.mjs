@@ -455,9 +455,15 @@ assert.match(HELP.storage, /may be full, or the data may be damaged/);
   });
   const waits = noCodes(group(true, "unverified"));
   assert.ok(waits.startsWith(noCodes()) && waits.length > noCodes().length);
-  // Not after the owner's request: that answer is only the person's.
-  assert.match(waits, /You can leave the group\. If its owner .* ask them to remove you\.$/);
+  assert.match(waits, /You can leave the group\.$/);
   assert.ok(!waits.includes("Kept"));
+  // While the request is open, leaving is no way out, in any group.
+  for (const strict of [true, false]) {
+    const asked = noCodes({ ...group(strict, "unverified"), close_pending: true });
+    assert.match(asked, /The owner has asked to close this group\. Only you can answer that, and this app has no way to\. The owner can remove you\.$/);
+    assert.ok(asked.startsWith(noCodes()) && !asked.includes("You can leave"));
+    assert.equal(asked.includes("holds messages back"), strict);
+  }
   const others = [group(true, "verified"), group(true, "unverified", 1), group(false, "unverified"),
     group(undefined, "unverified"), {}];
   for (const other of others)

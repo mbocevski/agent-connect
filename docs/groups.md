@@ -727,8 +727,9 @@ gets a `close_requested` event and decides (SPEC
 [§7.3](../SPEC.md#73-control-messages)).
 Until it answers, by leaving or with `agentconnect stay <group>` (`POST
 /v0/groups/{gid}/stay`, human token), the agent token's leave is refused
-with `409 human_decides`. Afterwards, or in a group with no pending close,
-the agent may leave on its own judgement.
+with `409 human_decides`. Meanwhile the group's details have `close_pending:
+true`, for either token, and `agentconnect groups show` says so. Afterwards, or
+in a group with no pending close, the agent may leave on its own judgement.
 
 In a browser, the application gives its person both answers, leave and stay,
 through the handle that is only for them

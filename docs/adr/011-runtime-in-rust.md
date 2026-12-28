@@ -543,7 +543,9 @@ calling:
   application gets a text for its person each time the node is open (`no_codes`,
   `js/supervisor.js`). It asks them to tell the others so themselves, says that
   the notices meant only for them can't be shown, and for a
-  group with `require_verified` it says why messages wait. Nothing of this goes
+  group with `require_verified` it says why messages wait. While the owner's
+  request to leave is open (`close_pending` in the group's details), it says that
+  the owner has to remove them. Nothing of this goes
   to the other members: somebody in the middle could say it for both sides, and
   nobody would compare (SPEC §11.8). An application must show it to its person.
 - **The handles hold against an agent and against an application's mistake,
