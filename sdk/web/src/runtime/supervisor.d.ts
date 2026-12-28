@@ -33,6 +33,7 @@ export interface PersonHandle {
 export const DELAYS_MS: readonly number[];
 export const SOUND_MS: number;
 export const SLOW_MS: number;
+export const END_MS: number;
 export const HELP: Readonly<Record<Why, string>>;
 
 export function noCodes(group?: unknown): string;
