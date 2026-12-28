@@ -1895,7 +1895,7 @@ fn take(w: &World, frame: &Value) -> u64 {
     let counter = Counter::new(&*w.node, w.clock.as_ref());
     let backoff = Backoff::new(1.0, 300.0, 2.0, Rng::for_test("joiner/take")).unwrap();
     let mut worker = Inbound::new(&*w.node, &counter, w.clock.as_ref(), &timer, backoff);
-    let mut taken = Box::pin(worker.take(frame.clone()));
+    let mut taken = std::pin::pin!(worker.take(frame.clone()));
     let mut waited = Duration::ZERO;
     while taken
         .as_mut()
