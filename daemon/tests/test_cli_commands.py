@@ -1841,6 +1841,14 @@ def test_groups_show_says_what_isnt_seen_yet(fake: Fake) -> None:
     assert f"Not heard since then: {BOB} instance 0a" in text
     out = fake.json("groups", "show", GID)[1]
     assert out["changes_unseen"] == unseen
+    # After a return nobody may be left to name, and the changes still count.
+    fake.routes[f"GET /v0/groups/{GID}"] = {
+        **shown,
+        "changes_unseen": {**unseen, "not_heard": []},
+    }
+    text = fake.run("groups", "show", GID).stdout
+    assert "Unseen" in text
+    assert "Not heard" not in text
     assert conforms(out, SCHEMAS["groups show"])
 
 
