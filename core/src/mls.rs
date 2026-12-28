@@ -477,6 +477,17 @@ pub(crate) fn validate_leaf(leaf: &LeafNode) -> Result<LeafInfo> {
     })
 }
 
+/// The KeyPackage decoder, compiled in this crate alone. Its callers are
+/// generic, so without this every crate that uses one compiles its own copy,
+/// and in such a copy LLVM (of rustc 1.100.1) ordered one merge point either
+/// way from build to build, so two builds of the aarch64 wheel differed. It
+/// can go once two builds agree without it, under a compiler where that is so
+/// (`repro` compares them).
+#[inline(never)]
+fn decode_key_package(bytes: &[u8]) -> Result<KeyPackageIn> {
+    KeyPackageIn::tls_deserialize_exact(bytes).map_err(|_| Error::InvalidKeyPackage("encoding"))
+}
+
 /// SPEC §6.2 step 3: everything about a peer's KeyPackage, checked
 /// before it is used for anything.
 pub(crate) fn validate_key_package(
@@ -495,8 +506,7 @@ pub(crate) fn validate_key_package_with(
 ) -> Result<(KeyPackage, LeafInfo)> {
     precheck_key_package(bytes)?;
     let kp = guard(|| {
-        KeyPackageIn::tls_deserialize_exact(bytes)
-            .map_err(|_| Error::InvalidKeyPackage("encoding"))?
+        decode_key_package(bytes)?
             .validate_with_lifetime_policy(crypto, ProtocolVersion::Mls10, lifetime)
             .map_err(|_| Error::InvalidKeyPackage("signature or lifetime"))
     })?;
