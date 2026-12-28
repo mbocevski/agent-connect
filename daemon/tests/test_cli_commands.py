@@ -609,6 +609,17 @@ def test_groups_show_names_an_overdue_or_paused_key(
     assert view["own_key"] == key
 
 
+def test_groups_show_says_that_the_owner_asked_everyone_to_leave(fake: Fake) -> None:
+    for pending in (False, True):
+        fake.routes[f"GET /v0/groups/{GID}"] = {**group_info(), "close_pending": pending}
+        out = fake.run("groups", "show", GID).stdout
+        assert ("Close     the owner asked everyone to leave" in out) == pending
+        assert (f"agentconnect stay {GID}" in out) == pending
+        _, view = fake.json("groups", "show", GID)
+        assert conforms(view, SCHEMAS["groups show"])
+        assert view["close_pending"] is pending
+
+
 def test_a_change_that_waits_says_so(fake: Fake) -> None:
     base = f"POST /v0/groups/{GID}"
     changes = {

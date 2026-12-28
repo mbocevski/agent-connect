@@ -194,6 +194,13 @@ fn instance_of(identity: &str, i: &Json) -> Result<Instance, Stop> {
     })
 }
 
+/// Whether the owner's request to leave waits for the human's answer. Nothing
+/// else of the request is told.
+fn close_waits(tx: &dyn Tx, group_id: &str) -> Result<bool, Stop> {
+    let waits = kv::get(tx, &format!("close_pending/{group_id}")).map_err(stored)?;
+    Ok(waits.is_some_and(|message| !message.is_empty()))
+}
+
 /// `{since, blocked, seconds_left}` while this instance is leaving the group
 /// (`leave_state`), else `null`. `seconds_left` is what the leave's `timeout`
 /// has left of running time, as last counted. It is `null` while the leave is
@@ -252,6 +259,17 @@ pub(in crate::node) struct CoreView {
     pub unsealed_by: Option<Json>,
     /// The own changes the others haven't been seen to follow.
     pub unseen: Option<ChangesUnseen>,
+}
+
+impl CoreView {
+    /// For a group this instance isn't in: the core has none.
+    fn of_none() -> Self {
+        Self {
+            pending_leaves: Json::Array(Vec::new()),
+            unsealed_by: None,
+            unseen: None,
+        }
+    }
 }
 
 /// Which instances they are.
@@ -489,6 +507,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
         let timeout = (!mine).then_some(t.node.leave_timeout_secs);
         let leaving = leave_state(&**tx, group_id, timeout)?;
         let mismatch_leave = crate::node::mismatch_leave::view(&**tx, group_id).map_err(stored)?;
+        let close_pending = active && close_waits(&**tx, group_id)?;
         let summary = policy_summary(&policy);
         let listed = member_views(&**tx, group_id, &me, &self.mailbox())?;
         let cards = membership::cards(&**tx, group_id).map_err(stored)?;
@@ -501,11 +520,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             };
             core
         } else {
-            CoreView {
-                pending_leaves: Json::Array(Vec::new()),
-                unsealed_by: None,
-                unseen: None,
-            }
+            CoreView::of_none()
         };
         let own_key = crate::node::renewal::details(t, group_id).map_err(|f| corrupt(&f.reason))?;
         let Some(own_key) = own_key else {
@@ -542,6 +557,7 @@ impl<T: Transport + 'static, M: Timer + 'static> Node<T, M> {
             ),
             ("delivery_held".into(), Json::Bool(held)),
             ("trust_state".into(), trust),
+            ("close_pending".into(), Json::Bool(close_pending)),
             ("leaving".into(), leaving),
             ("mismatch_leave".into(), mismatch_leave),
             ("own_key".into(), own_key),
@@ -1043,6 +1059,35 @@ mod tests {
         assert_eq!(left().await, leaving(Value::Null));
         run("UPDATE groups SET policy = json_set(policy, '$.owner', 'ac:v0:other')");
         assert_eq!(left().await, leaving(node.leave_timeout_secs.into()));
+    }
+
+    /// The owner's request to leave shows until the human answered it, and in
+    /// a group this instance is still in: only that it is open.
+    #[tokio::test]
+    async fn an_open_request_to_leave_shows_in_the_view() {
+        let (_dir, node, _timer, group) = with_a_pending_leave();
+        let run = |sql: &str| node.tx(|tx| tx.execute(sql, &[]).map(drop)).unwrap();
+        let shown = async || {
+            let info = node.group_info(&Caller::Agent, &group).await.unwrap();
+            assert!(!info_text(&info).contains("m-close"));
+            Value::from(&info)["close_pending"].clone()
+        };
+        assert_eq!(shown().await, false);
+        run(&format!(
+            "INSERT INTO kv (key, value) VALUES ('close_pending/{group}', 'm-close')"
+        ));
+        assert_eq!(shown().await, true);
+        run("UPDATE groups SET status = 'left'");
+        assert_eq!(shown().await, false);
+        run("UPDATE groups SET status = 'active'");
+        run(&format!(
+            "UPDATE kv SET value = '' WHERE key = 'close_pending/{group}'"
+        ));
+        assert_eq!(shown().await, false);
+    }
+
+    fn info_text(info: &Json) -> String {
+        pyjson::dumps(info)
     }
 
     /// A member's leave that isn't committed yet shows in the view, by its

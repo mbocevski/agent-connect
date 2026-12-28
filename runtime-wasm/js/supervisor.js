@@ -37,18 +37,24 @@ const HOPELESS = ["lost", "version", "settings"];
 
 // What a person reads whose application didn't ask for their handle (`human`
 // below), so that nobody can compare codes with them here, and nobody shows
-// them their notices. They tell the others
-// themselves: a member that said it to them would be believed, and somebody in
-// the middle could say the same. With a group's status (`GET /v0/groups/{gid}`)
-// it adds why messages wait there, if they do for want of a comparison (SPEC
-// §10.4).
+// them their notices. They tell the others themselves: a member that said it to
+// them would be believed, and somebody in the middle could say the same. With a
+// group's status (`GET /v0/groups/{gid}`) it adds why messages wait there, if
+// they do for want of a comparison (SPEC §10.4), and that its owner asked
+// everyone to leave (`close_pending`), which the agent can't answer.
 export function noCodes(group) {
   const text =
     "This app can't compare codes. If somebody asks you to, tell them so, in person or on a call. " +
     "It also can't show you the notices meant only for you, such as that a message was lost.";
   const { self, members } = group?.trust_state ?? {};
-  if (!group?.policy?.require_verified || self === "verified" || !(members > 1)) return text;
-  return `${text} This group holds messages back until codes were compared with every device in it. This app can't do that, so messages don't arrive here. You can leave the group. If its owner has already asked everyone to leave, this app can't do that either: ask them to remove you.`;
+  const says = [text];
+  const waits = group?.policy?.require_verified && self !== "verified" && members > 1;
+  if (waits)
+    says.push("This group holds messages back until codes were compared with every device in it. This app can't do that, so messages don't arrive here.");
+  if (group?.close_pending)
+    says.push("The owner has asked to close this group. Only you can answer that, and this app has no way to. The owner can remove you.");
+  else if (waits) says.push("You can leave the group.");
+  return says.join(" ");
 }
 
 // Why a call got no answer: `interrupted` if it may have been carried out,

@@ -31,6 +31,7 @@ GROUP_VIEW: dict[str, Any] = {
         "members": "int",
     },
     "verified_summary": "str",
+    "close_pending": "bool",
     "leaving": Opt({"since": "int", "blocked": "bool", "seconds_left": Opt("int")}),
     "mismatch_leave": Opt({"state": "str", "until": "int"}),
     "own_key": Opt(

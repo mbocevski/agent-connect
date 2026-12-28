@@ -1592,7 +1592,8 @@ async def test_an_app_without_the_persons_handle_says_that_it_cant_compare(
 ) -> None:
     """The person of such an app reads that codes can't be compared there, and
     in a group that waits for a comparison also why no message comes. The
-    message stays where it is, and the person can leave the group."""
+    message stays where it is, and the person can leave the group, until its
+    owner asks everyone to: that answer needs the handle."""
     main, other = Supervised(page, listed_relay), Member(page, listed_relay, "other")
     await main.open()
     await other.open()
@@ -1618,7 +1619,20 @@ async def test_an_app_without_the_persons_handle_says_that_it_cant_compare(
     # It has arrived, and the agent gets nothing.
     await main.until("GET", "/v0/status", lambda s: s["inbox_pending"] == 1)
     assert (await main.done("GET", "/v0/deliveries"))["deliveries"] == []
-    await main.done("POST", f"{group}/leave", {})
+
+    # Its owner asks everyone to leave: from then on the person has no way out
+    # here, and reads who can help.
+    assert (await said(group)).endswith("You can leave the group.")
+    close = {"kind": "control.close", "body": {"reason": "all done"}, "to": ["*"]}
+    await other.done("POST", f"{group}/messages", close)
+    await main.until("GET", group, lambda g: g["close_pending"])
+    # As the app's agent: `call` has the test's own human here.
+    refused = await main.worker("memberAgent", "POST", f"{group}/leave", "{}")
+    assert (refused["status"], refused["body"]["code"]) == (409, "human_decides")
+    text = await said(group)
+    assert text.endswith("The owner can remove you.")
+    assert "You can leave" not in text
+    assert "all done" not in text
 
 
 async def test_a_second_tab_gets_no_handle_for_the_person(
