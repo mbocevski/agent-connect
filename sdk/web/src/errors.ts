@@ -16,7 +16,11 @@ export type Reason =
   | "held"
   /** Part of the stored data is gone, so this member can't go on. */
   | "lost"
+  /** Nothing is stored here of the member that was named: the browser deleted it,
+   * or it never was here. A new one only if the person wants it. */
   | "gone"
+  /** A different member than the named one is stored here. Don't open that one in
+   * its place. */
   | "another"
   /** The stored data is from another version of this package. */
   | "version"
