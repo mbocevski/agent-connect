@@ -834,7 +834,7 @@ async fn a_request_that_ends_leaves_a_later_one_on_the_same_msg_id_alone() {
     link.link().pending.insert(
         "m".into(),
         Waiter {
-            arrived_by: Duration::ZERO,
+            mark: Duration::ZERO,
             request: u64::MAX,
             answer: later,
         },
@@ -2414,6 +2414,77 @@ async fn an_answered_upload_gives_a_dead_line_no_time() {
         let gone = if page { 2 * GONE_AFTER } else { GONE_AFTER };
         looks(&w, PING_AFTER + gone + 1).await;
         assert!(!link.connected(), "page {page}");
+    }
+}
+
+/// An answer says nothing about what was handed over after its message, also
+/// when an earlier answer came sooner than expected.
+#[tokio::test]
+async fn answers_of_overlapping_uploads_dont_count_for_a_later_one() {
+    let w = world("relay-page-overlap");
+    let (link, mut incoming, _frames) = on_a_page(&w);
+    let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+    link.wait_connected().await;
+    let accepted = |msg_id: &str| say(&peer, &json!({"t": "accepted", "msg_id": msg_id}));
+    let first = requested(&link, "a", LARGE);
+    settle().await;
+    let second = requested(&link, "b", LARGE);
+    settle().await;
+    accepted("a");
+    assert!(first.await.unwrap().is_ok());
+    let third = requested(&link, "c", LARGE);
+    settle().await;
+    accepted("b");
+    assert!(second.await.unwrap().is_ok());
+    looks(&w, PING_AFTER + 1).await;
+    assert!(peer.pings.try_recv().is_ok(), "no ping");
+    let waited = PING_AFTER + 1 + patience(&w, &link).await;
+    assert!((takes(1)..=takes(1) + 1).contains(&waited), "{waited}");
+    assert!(third.await.unwrap().is_err());
+}
+
+/// How long a request waits is the node's own doing: neither the acks of all
+/// that a relay delivers, nor large messages that it has, as its answer to a
+/// ping shows, give a later request more time.
+#[tokio::test]
+async fn what_a_relay_has_or_makes_the_node_send_stretches_no_request() {
+    for (page, acks, large) in [
+        (true, 10_000, false),
+        (false, 10_000, false),
+        (true, 0, true),
+        (false, 0, true),
+    ] {
+        let w = world("relay-stretch");
+        let (link, mut incoming, _frames) = if page {
+            on_a_page(&w)
+        } else {
+            pinging(&w, FRAME_QUEUE)
+        };
+        let mut peer = accept_as(&w, &mut incoming, &names_ping()).await;
+        link.wait_connected().await;
+        let before = large.then(|| requested(&link, "large", LARGE));
+        for _ in 0..acks {
+            link.post(&json!({"t": "ack", "msg_id": "m".repeat(22)}))
+                .unwrap();
+        }
+        settle().await;
+        if let Some(before) = before {
+            looks(&w, PING_AFTER).await;
+            assert!(peer.pings.try_recv().is_ok(), "no ping");
+            answers_ping(&peer, page);
+            looks(&w, DEADLINE - PING_AFTER).await;
+            assert!(before.await.unwrap().is_err(), "the relay has it");
+        }
+        let small = requested(&link, "small", 10);
+        let mut waited = 0;
+        while !small.is_finished() {
+            looks(&w, 1).await;
+            say(&peer, &json!({"t": "something"}));
+            peer.traffic.add_received(1);
+            waited += 1;
+            assert!(waited < 100, "never given up");
+        }
+        assert_eq!(waited, DEADLINE, "page {page}, {acks} acks, large {large}");
     }
 }
 
